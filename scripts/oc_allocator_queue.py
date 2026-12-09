@@ -242,6 +242,19 @@ def queue_flags(parser, *, keep=False):
         parser.add_argument("--keep-hold", action="store_true", help="keep the allocator hold across this resume")
 
 
+# @beacon[
+#   id=oc-allocator-queue@require_holds,
+#   slice_labels=opc-allocator-agent,opc-addressing,
+#   kind=ast,
+#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms, a normalize entry) is checked through conductor_fence.require_conductor_hold, so a retired Conductor edits nobody's overlay. Reads (show, check) never ask, and every non-Conductor caller passes.,
+# ]
+def require_holds(programs) -> None:
+    """Refuse a retired Conductor before an overlay edit names any program it no longer holds."""
+    from conductor_fence import require_conductor_hold
+    for program in dict.fromkeys(p for p in programs if p):
+        require_conductor_hold(program)
+
+
 async def event(program, args=None, **kwargs):
     """Use a separate client so an overlay failure never invalidates its caller's client."""
     try:
@@ -460,20 +473,29 @@ async def run(args):
                 if isinstance(data, dict) and data.get("hold") is True:
                     entry = next(e for e in queue["entries"] if e["program"] == data["program"])
                     if entry["hold"]:
+                        require_holds([data.get("program")])
                         await edit(wf, data["program"], {"hold": entry["hold"]}, page=args.page, stamp_hold=False)
         elif args.command == "spike":
             values = {k: v for k, v in vars(args).items() if k in ("from", "pace", "release_by", "why", "on") and v is not None}
             if args.action == "add":
                 values["for"] = args.programs
                 values["pace"] = float(values["pace"])
+                require_holds(args.programs)
+            else:
+                spikes = queue.get("spikes") or []
+                held = spikes[args.number - 1] if 0 < args.number <= len(spikes) else None
+                names = (held or {}).get("for")
+                require_holds([names] if isinstance(names, str) else names or [])
             await edit(wf, getattr(args, "number", None), values, page=args.page, key="spikes",
                        remove=args.action == "remove")
         elif args.command == "move":
+            require_holds([args.program])
             raw = next((raw for raw, data, _ in sections(note, "allocator_queue")[2]
                         if (data or {}).get("program") == args.program), None)
             if raw and await edit(wf, args.program, remove=True, page=args.page):
                 await edit(wf, args.program, page=args.page, raw_entry=raw, before=args.before, after=args.after)
         else:
+            require_holds([args.program])
             changes = {k: v for k, v in vars(args).items()
                        if k in ("words", "care", "note", "release", "unlined") and v is not None}
             if getattr(args, "klass", None) is not None:
@@ -492,7 +514,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show (one line per program by default, full YAML for one named program or --verbose), check and targeted entry edits share the posture parser. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
+#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show (one line per program by default, full YAML for one named program or --verbose), check and targeted entry edits share the posture parser. A Conductor that no longer holds a program the verb names is refused before the edit; reads never ask. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
 # ]
 def main(argv=None):
     try:

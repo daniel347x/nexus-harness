@@ -2361,7 +2361,8 @@ _DEFAULT_RESOLVE_CONDUCTOR = resolve_conductor
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
-    Record failures never redeliver, and only confirmed Conductors stamp a resume."""
+    Record failures never redeliver, and only confirmed Conductors stamp a resume. A Conductor caller must still hold
+    its own program before any send or record; Managers, workers, the Desk and scripts are unaffected."""
     allocator = getattr(args, "allocator", False)
     relay = getattr(args, "relay", None)
     if allocator and args.rules:
@@ -2396,6 +2397,9 @@ async def run(args: argparse.Namespace) -> int:
     if getattr(args, "engine", None):   # the engine's own card (code only: P3 §4.6's owner path), never the caller's
         who = {**who, "kind": "engine", "label": args.engine, "reply": None, "manager": False, "fork": False,
                "stamp": None, "program": None, "socket": None}
+    if who.get("program"):   # a Conductor steers only while it still holds its own program; every other kind passes
+        from conductor_fence import require_conductor_hold
+        require_conductor_hold(who["program"])
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
     if not args.sid and (mgr_handle := _manager_positional_handle(args.program)):

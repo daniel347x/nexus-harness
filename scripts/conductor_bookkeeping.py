@@ -5660,7 +5660,7 @@ async def _saved_step(page, *, runtime):
 #   id=conductor-bookkeeping@execute_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. Freeze only the final exact receipt and then cut its full input to identity; never freeze the return page or human child or decide work.,
+#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. A Conductor that no longer holds the plan's program is refused before the first effect. Freeze only the final exact receipt and then cut its full input to identity; never freeze the return page or human child or decide work.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Replay a finished receipt, or resume the full plan and cut it after final publication."""
@@ -5668,6 +5668,8 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     if plan and _operation_finished(plan):
         return copy.deepcopy(plan)
     plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(plan["program"])   # a retired Conductor cuts no step for the program
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
     async with journal.executing():
         # A duplicate admitted while the first call was active joins its lock.
@@ -6253,7 +6255,7 @@ async def _handoff_mutation_section(journal, step):
 #   id=conductor-bookkeeping@execute_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
+#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. A Conductor that no longer holds the program is refused before the stop, the tidy or a seated successor. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
 # ]
 async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
     """Replay a finished stop, or resume its full input through the final receipt and cut."""
@@ -6263,6 +6265,8 @@ async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
     if plan and _operation_finished(plan):
         return copy.deepcopy(plan)
     plan = plan or await plan_handoff(program, request, runtime=runtime)
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(plan["program"])   # before the stop, the tidy or a successor is seated
     _require(plan["state_plan"]["selection_complete"],
              "Every entry in the reviewed tidy inventory needs its keep or retire disposition before execution.")
     journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))

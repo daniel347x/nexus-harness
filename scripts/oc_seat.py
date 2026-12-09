@@ -38,6 +38,7 @@ import oc_stamp  # noqa: E402  — the launch stamp (row · leg · socket · lau
 import oc_receipt  # noqa: E402  — Contract C (§3) command receipts under --json
 import session_kinds  # noqa: E402 — the sole kind, birth class and accounting-owner catalog
 from engine.meta import vocab  # noqa: E402  — every relationship key a start writes, in each backend's spelling
+from conductor_fence import ConductorHoldUnknown, require_conductor_hold  # noqa: E402 — the one retired-Conductor CLI fence
 
 
 # No worker clause is rendered into a snapshot or passed on the command line (Manager-Session-069): the snapshot is
@@ -1102,7 +1103,7 @@ def render_snapshot(lines: list[tuple[str, str]], *, role: str, maps: list[str],
 #   role=create_base,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Render and reuse an existing byte-identical manifest base or park one fresh OpenCode conversation through oc_pack.warm under existing model admission. Store its sb handle-to-session mapping separately from native role model program and launch metadata; no keep-warm loop is started.,
+#   comment=Render and reuse an existing byte-identical manifest base or park one fresh OpenCode conversation through oc_pack.warm under existing model admission. A Conductor caller must still hold its program before the warm-up. Store its sb handle-to-session mapping separately from native role model program and launch metadata; no keep-warm loop is started.,
 # ]
 def create_base(*, program: str, agent: str, model: str, role: str, maps: list[str], skyview: str | None,
                 skyview_note: str, lines: list[tuple[str, str]], label: str | None,
@@ -1111,7 +1112,9 @@ def create_base(*, program: str, agent: str, model: str, role: str, maps: list[s
     """Render; reuse the parked session of a byte-identical snapshot if it is alive, else park a new one and write ONE
     map line. → (handle, parked session id, newly parked?). The thinking level (`variant`, else the agent file's) is part
     of the parked session's model, stamped in its metadata and part of its handle, so every fork and resume of it runs
-    at that same level. Reuse starts nothing; new bases apply Dan's model ruling and Kimi admission."""
+    at that same level. Reuse starts nothing; new bases apply Dan's model ruling and Kimi admission. A Conductor that no
+    longer holds `program` is refused before the warm-up; Managers, workers and operators pass unchanged."""
+    require_conductor_hold(program)
     level = variant or agent_variant(agent)
     text = render_snapshot(lines, role=role, maps=maps, skyview=skyview, skyview_note=skyview_note, label=label)
     bid = base_id(text, agent, model, level)
@@ -1317,6 +1320,8 @@ def cmd_fork(a) -> int:
         print(f"⚠️  seat base {a.base} was parked on {day:%Y-%m-%d}; OpenCode's system prompt carries today's date, so "
               "this fork's first turn will MISS the cache. For a hit, run `create` again today.")
     program = md.get("program")
+    if program:
+        require_conductor_hold(program)   # a Conductor must still hold the program its fork joins
     then_start(a, program)   # --then-start's check, before anything starts
     cond = conductor_of(program)
     kind = "seat" if role == "lead" else "helper"
@@ -1443,6 +1448,8 @@ def fork_claude(a) -> int:
         print(f"   level {choice['effort']} (the base's is {base_effort}): a level change keeps the cache", flush=True)
     guard_socket(a.socket, a.force, claude=True)
     program, agent = record.get("program"), record.get("agent")
+    if program:
+        require_conductor_hold(program)   # a Conductor must still hold the program its fork joins
     then_start(a, program)   # --then-start's check, before anything starts
     cond = conductor_of(program)
     facts: dict = {}
@@ -1541,6 +1548,8 @@ def fork_agy(a) -> int:
               flush=True)
     guard_socket(a.socket, a.force)
     program, agent = record.get("program"), record.get("agent") or choice["agent"]
+    if program:
+        require_conductor_hold(program)   # a Conductor must still hold the program its fork joins
     then_start(a, program)
     cond = conductor_of(program)
     facts: dict = {}
@@ -1861,17 +1870,17 @@ def then_start(a, program: str | None, sid: str | None = None) -> int | None:
 #   id=oc-seat@helper_seat,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program line, and skipping Neon when background is set (background_seat_policy). Explicit --model pins a pool unless its program closes it; company-facing uses its own order. A program line that cannot be read in time binds as last read live (closed_families last_known; the ladders page likewise), so a slow read never starts a helper on a family the line closes, and it never skips the by-room choice (no earlier reading: closes nothing, named in the one line). One printed explanation; unreadable posture starts as asked with one warning while known closures still bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
+#   comment=One helper start choice for quick helpers and new helper bases: ordinary DeepSeek subscription agent names choose the coldest open pool through read_bands and step_down on the helpers ladder with ladder order breaking ties, never landing on OpenRouter cash unless named in allocator cash_routes or the program policy, and skipping Neon when background is set (background_seat_policy). Explicit --model pins a pool unless its program closes it; company-facing uses its own order. closed_families is the one fail-closed Room.allocator read: an unreadable closure refuses the start instead of starting as asked, and the by-room choice still runs on an answered read. One printed explanation; unreadable bands warn while answered closures bind. Non-DeepSeek choices stay as asked unless closed; OC_SEAT_POSTURE=off skips the check.,
 # ]
 def helper_seat(agent: str, *, model: str | None = None, variant: str | None = None,
                 program: str | None = None, background: bool = False) -> tuple[str, str | None, str | None]:
     """(agent, model, variant) for a helper, with or without a program. Ordinary DeepSeek subscription names choose
-    by room at start; --model is a deliberate pool choice, subject to the existing program closures. When `background`
+    by room at start; --model is a deliberate pool choice, subject to the existing program policy. When `background`
     is True (a background parent or stamp from background_seat_policy.background_role), step_down skips Neon even on a
     cached or edited helpers ladder; ordinary parents' helpers keep Neon as today. New helper bases use the same choice
-    with cast names, then keep their fixed model for forks. A program line that cannot be read binds as last read live
-    and still takes the by-room choice, the warning in its one line. Unreadable posture warns and keeps the request
-    unless a known closure requires the old step-down. No new marker or stored helper choice."""
+    with cast names, then keep their fixed model for forks. The program's closed families come from the one fail-closed
+    Room.allocator read; an unreadable closure refuses the start rather than starting as asked. Unreadable bands warn
+    and keep the request unless a known closure requires the old step-down. No new marker or stored helper choice."""
     import oc_seat_posture as posture
     if posture.disabled():
         return agent, model, variant
@@ -1879,20 +1888,21 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if not family:
         return agent, model, variant
-    closure = posture.closed_families(program, last_known=True) if program else posture.Closure()
+    closure = posture.closed_families(program) if program else posture.Closure()
     from oc_view_research import company_facing
+
     company = company_facing(program)
     deepseek = family in posture.DEEPSEEK_POOLS
     closed = family in closure.families
     by_room = deepseek and not model and not company
+    if closure.warning:   # the answered read carries no warning; a constructed one is never a licence to start
+        raise SystemExit(f"❌ {closure.warning}: no helper seat is started (the program's closure is unreadable).")
     if not (by_room or closed or deepseek and company):
-        if closure.warning:
-            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
-        elif deepseek and model:
+        if deepseek and model:
             print(f"🎛️ this helper starts on {agent} ({family}): explicit --model keeps this pool; "
                   "program closed families still bind.", flush=True)
         return agent, model, variant
-    warning = closure.warning   # an unreadable line no longer skips the by-room choice: it rides the one line
+    warning = None   # the closed families came from an answered read; only the band read can warn below
     bands, at = None, None
     if deepseek and not company:
         bands, at, error = posture.read_bands()
@@ -1983,6 +1993,8 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     asked, and no open rung refuses in helper shape. Open families and hot bands start as asked."""
     import oc_seat_posture as posture
     closure = closure or posture.Closure()
+    if closure.warning:   # a constructed warning is never a licence to start: the answered read cannot carry one
+        raise SystemExit(f"❌ {closure.warning}: no worker seat is started (the program's closure is unreadable).")
     families = posture.call_families()
     load_policy = read_policy or posture.read_ladder_policy
     if row in {"RESEARCH.explain", "MGR_TOOL.desk_report"} and not posture.disabled():
@@ -2038,8 +2050,6 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
         return agent, model, variant
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if not family or family not in closure.families:
-        if closure.warning:
-            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
         return agent, model, variant
     origin = f"{program}'s allocator line closes {family} ({', '.join(closure.where[family])}): "
     from oc_view_research import company_facing
@@ -2086,8 +2096,6 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
     raw_role = socket_role() if callable(socket_role) else socket_role
     ladder_name, role_label = resolve_worker_ladder(raw_role, row, policy)
     if not ladder_name:
-        if closure.warning:
-            print(f"⚠️🎛️ {closure.warning}: {agent} starts as asked.", flush=True)
         who = repr(role_label) if role_label else "unknown"
         print(f"⚠️🎛️ {origin}role {who} is not mapped to a seat ladder in {source}: {agent} starts as asked.",
               flush=True)
@@ -2127,7 +2135,7 @@ def worker_seat(agent: str, *, model: str | None = None, variant: str | None = N
 #   id=oc-seat@start_quick,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Start a registered explicit kind or existing seat helper or standing default across all three backends; preserve inherited birth owner and inline OpenCode memory doctrine directory metadata and preallocated ids. Install doctrine before exact first-input delivery and retain background admission result attribution cached socket reads and allocation receipts.,
+#   comment=Start a registered quick kind through its native owner after the Conductor hold fence. Preserve birth attribution, exact first-input delivery, admission and allocation receipts; ANALYST.tower carries optimizer_mode tower as identity only, never a scheduling hook.,
 # ]
 def start_quick(*, agent: str, socket: str | None, program: str | None = None, title: str | None = None,
                 model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2177,6 +2185,9 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
         raise SystemExit(f"❌ attachment: text, not {type(attachment).__name__}: nothing started")
     helper = bool(parent_seat) or helper
     parent = quick_parent(parent_seat) if parent_seat else None   # the one read of the lead, for either backend
+    bound_program = program or (parent[1] if parent else None)
+    if bound_program:
+        require_conductor_hold(bound_program)   # before the warm-up, the metadata and the sent message
     from background_seat_policy import background_role, check_launch
     helper_role = "background helper" if parent and parent[0] in _BACKGROUND_PARENTS else None
     if helper:
@@ -2263,6 +2274,8 @@ def start_quick(*, agent: str, socket: str | None, program: str | None = None, t
     if extra_metadata:
         meta.update({key: value for key, value in extra_metadata.items()
                      if kind is None or key not in ("kind", "lifetime_class", "accounting_owner")})
+    if row == "ANALYST.tower":
+        meta["optimizer_mode"] = "tower"   # Birth identity only; no optimizer scheduling hook.
     if directory is None:
         wait_quick_mcp()
     else:
@@ -2451,7 +2464,7 @@ def _trim_fork_wait_output(captured: str, fork: str, report: str) -> str:
 #   id=oc-seat@start_quick_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start a Claude quick session with registered kind class row and birth owner including standing role or inherited helper attribution; retain composed doctrine maps exact first input and result boundary native allocation hook quota cap parent numbering and compact delivery output.,
+#   comment=Start a Claude quick session with registered birth attribution and exact first-input identity. ANALYST.tower also stamps optimizer_mode tower; preserve doctrine, maps, result boundary, native allocation receipts, existing quota admission and compact output.,
 # ]
 def start_quick_claude(*, agent: str, socket: str, program: str | None = None, title: str | None = None,
                        model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -2512,6 +2525,8 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
                                       title=full_title, variant=choice["effort"], model_ref=choice["model_ref"],
                                       **({"standing_role": standing_role} if standing_role else {}),
                                       **prompt_labels(composed))
+    if row == "ANALYST.tower":
+        labels["optimizer_mode"] = "tower"
     eid = oc_claude.new_execution_id()
 
     def announce(execution_id: str, _record: dict) -> None:
@@ -3026,7 +3041,7 @@ def validate_quick_runtime(model_ref: dict, *, agent: str | None = None, dry_run
 #   role=start_quick_fork,
 #   slice_labels=opc-basic,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Copy a verified OpenCode boundary into a seat_fork with explicit registry class and program or inherited owner replacing stale Manager relationships; keep model admission allocation hook source history exact first-input id and result boundary unchanged.,
+#   comment=Copy a verified OpenCode boundary into a seat_fork with explicit registry class and program or inherited owner replacing stale Manager relationships; a Conductor caller must still hold the fork's program; keep model admission allocation hook source history exact first-input id and result boundary unchanged.,
 # ]
 def start_quick_fork(*, source: str, before: str | None, socket: str, program: str | None = None,
                      title: str | None = None, model: str | None = None, map_handles: list[str] | None = None,
@@ -3039,7 +3054,10 @@ def start_quick_fork(*, source: str, before: str | None, socket: str, program: s
     cross-checks every supplied Project Map. Every launch-stamp and relationship key is written through
     engine.meta.vocab (the copied Manager metadata has none of its own to keep): `launcher` (oc_quick's fork route
     passes its own), row from --row or the declared role, the line from --line or typed `dispatch.line` in the socket note.
+    A Conductor caller must still hold the fork's program before the fork is made.
     Dan's model ruling and Kimi admission use the final model, not the source's agent name."""
+    if program:
+        require_conductor_hold(program)
     refuse_claude_fork(source)
     source = resolve_sid(source)
     src = session_of(source)
@@ -5294,7 +5312,7 @@ def conductor_fork_exit(run: Callable[[], int]) -> int:
 #   id=oc-seat@conductor_fork_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=A Conductor fork's one bell (the fork --self call's own wait, and `wait --fork` on a Conductor fork): when it ends, `── account ──`, its last message whole, then on Claude or Antigravity (via oc_agy.wait_turn) the HIT/MISS cache line and its final context, on OpenCode do_wait's idle summary and first new turn's cache read/write lines, exit 0; ended without an account or on an error 4, still running at max 2 and UNKNOWN 5, each with the exact `wait --fork` re-arm; the wait's own lines are held and printed only when no account follows. When the fork is attempt 1 of an adopted manual handling action (read-only in the engine store, _adopted_manual_action) and ends without a page, its 4 says the engine reconciles it, retries once and hands the returns back only by its own notice — never to fork again or take the return (U3F-W1); every other fork keeps today's words. No Manager bell, no launched-program logic. On the command line conductor_fork_exit adds the final `🍴 fork exit N` (R18); its stage-1 mirrored row is open while it waits (spec VXED27 §18).,
+#   comment=Wait for a Conductor fork through its native owner with the caller's program hold checked at arm time and every lap. Retirement returns 9 and unknown authority 5. Preserve the whole account, native cache and context lines, exact re-arms, mirrored wait row and the engine-owned adopted-action recovery notice.,
 # ]
 def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     """Wait on Conductor fork `fork` and print its account ([ap:CCKOJZ] §9.2, §10). Exit codes: 0 the account is
@@ -5302,6 +5320,9 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     same returns and a note; for attempt 1 of an adopted manual handling action, the engine's own retry instead,
     [ap:1AJIEE] §6.3, §6.5) · 5 UNKNOWN. The wait's own progress lines are printed only when no account follows (on
     OpenCode do_wait's prints are held for that, and printed at once if the wait raises)."""
+    refused, superseded = _arm_conductor_wait(None)
+    if refused is not None:
+        return refused
     rearm = f"--fork {fork} --max {FORK_WAIT_MAX}"
     final: list[str] = []
     lines: list[str] = []
@@ -5310,17 +5331,25 @@ def conductor_fork_wait(fork: str, *, max_s: int) -> int:
     from engine.switchboard import waiting
     with waiting(fork):   # stage 1's row for this wait too (spec VXED27 §18, [ap:E9JV6R] point 6), best-effort, quiet
         if claude:
-            with claude_hints():
-                code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
+            try:
+                with claude_hints():
+                    code = oc_claude.wait(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final,
+                                          out=lines.append, superseded=superseded)
+            except ConductorHoldUnknown as error:
+                return _unknown_wait(error)
         elif agy:
-            code = oc_agy.wait_turn(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final, out=lines.append)
+            try:
+                code = oc_agy.wait_turn(fork, max_s=max_s, tail=FORK_RESULT_TAIL, result_text=final,
+                                        out=lines.append, superseded=superseded)
+            except ConductorHoldUnknown as error:
+                return _unknown_wait(error)
         else:   # an OpenCode Conductor fork: do_wait's own lines held like the above
             import contextlib
             import io
             held = io.StringIO()
             try:
                 with contextlib.redirect_stdout(held):
-                    code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final)
+                    code = wait_any(fork, max_s, tail=FORK_RESULT_TAIL, result_text=final, superseded=superseded)
             except BaseException:
                 print(held.getvalue(), end="", flush=True)
                 raise
@@ -5943,7 +5972,10 @@ def cmd_quick(a) -> int:
         socket_source = None
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
-            closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
+            try:
+                closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
+            except Exception as error:  # noqa: BLE001 — an unreadable closure refuses the start, never starts as asked
+                raise SystemExit(f"❌ {program}: {error}: nothing started") from None
             company = False
             if not posture.disabled() and program:
                 from oc_view_research import company_facing
@@ -6083,7 +6115,7 @@ def compose_cast_prompt(agent: str) -> dict:
 #   id=oc-seat@start_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, prints one concise worker header before delivery, then sends the first prompt under existing admission and under a msg_ id minted before the send, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for. A pre-pass reads once for later native forks rather than creating an sb base.,
+#   comment=Dispatch a fresh top-level worker or lead through its backend owner; OpenCode creates an explicit-model default-location session with program socket line and pre-pass metadata, prints one concise worker header before delivery, then sends the first prompt under existing admission and under a msg_ id minted before the send, whose result boundary (P3 E1.3, result_stamp) is kept in the first-input record and whose attribution line the prompt asks for. A Conductor caller must still hold the program, checked before creation. A pre-pass reads once for later native forks rather than creating an sb base.,
 # ]
 def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False, title: str | None = None,
                    model: str | None = None, variant: str | None = None, target: float | None = None,
@@ -6093,6 +6125,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     """Start one fresh seat → its session id (`ses_…` or `cc-…`), printed before the first message is sent so a failed
     send still leaves it on screen. No seat base, no fork, no subagent: Dan's rule is that every program agent is a
     top-level session started by a script. Raises SystemExit, or oc_backend.SeatError (exit codes 4–8) on Claude.
+    A Conductor that no longer holds `program` is refused before creation; every other caller passes unchanged.
     The unchanged socket handle is followed by its own role/remediation marker, then automatic or --title detail
     and a best-effort stored per-socket run number; numbering never waits or refuses. A lead pre-pass reads the
      socket's background assignment once and gets PLAN, THEN READ; independent jobs later fork its conversation. Launch stamp:
@@ -6102,6 +6135,7 @@ def start_dispatch(*, agent: str, socket: str, program: str, lead: bool = False,
     cast_agent(agent)
     if not ap_core(program or ""):
         raise SystemExit("❌ --program \"[ap:PROG]\" is required: a dispatched worker belongs to a program")
+    require_conductor_hold(program)
     if target is not None and not 0 < target <= 1:
         raise SystemExit(f"❌ --target {target}: a fraction of the window, above 0 and at most 1 (e.g. 0.40)")
     if pre_pass and not lead:
@@ -6444,7 +6478,7 @@ UNSENT_GRACE = 120.0
 #   role=do_wait,
 #   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Follow OpenCode's stored card versions and the one verdict with no timer or repeated live-state observation. Caps printed turn lines to the last 3 via oc_common.cap_list (--all shows every turn), retains one terminal messages read and own-turn accounting, proxy diagnostics, final text and exits 0, 2, 4, 5 and 9, checks the Manager doorbell after yields and empty held returns, and never interrupts, archives or deletes the session.,
+#   comment=Follow OpenCode's stored cards with the canonical verdict and a Conductor hold fence at arm time and each lap. Preserve Manager doorbells, final accounting and exits; retirement returns 9 and unread authority returns 5, never completion. No session is interrupted, archived or deleted.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500,
             result_text: list[str] | None = None, *, all_turns: bool = False) -> int:
@@ -6460,6 +6494,9 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     A turn that ended on an error is attention, exit 4, as on Claude (seat_turn.turn_end's reading, its error printed);
     `tail` is the result budget on either runtime; Manager forks also signal interrupted work with exit 4.
     Callers that need typed end facts read seat_turn.turn_end; no prompt text binds an outcome."""
+    refused, superseded = _arm_conductor_wait(superseded)
+    if refused is not None:
+        return refused
     from oc_relay_marker import relay_marker
     from oc_stream_status import retry_lines
     import seat_turn
@@ -6553,6 +6590,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
         if phase == "attention" or (manager and (outcome_of(msgs) == "interrupted" or not final)):
             return oc_backend.EXIT_ATTENTION
         return 0
+    except ConductorHoldUnknown as error:
+        return _unknown_wait(error)
     except seat_turn._HandedOver as error:
         print(str(error), flush=True)
         return oc_backend.EXIT_HANDED_OVER
@@ -6567,20 +6606,26 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
 #   id=oc-seat@wait_any,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Route waits to their explicit native owner before OpenCode fallback. Preserve numeric outcomes handover optional tail and final text across backends. Typed end facts have their own seat_turn entry; no prompt-wording terminal side channel remains.,
+#   comment=Route waits through the native owner with the shared Conductor hold callback armed once, including direct callers outside cmd_wait. Preserve tail, final text and existing outcomes; unread authority is unknown and supersession is handed over.,
 # ]
 def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None,
              result_text: list[str] | None = None) -> int:
     """Wait through the id's backend, optionally returning final text; typed facts use seat_turn.turn_end."""
+    refused, superseded = _arm_conductor_wait(superseded)
+    if refused is not None:
+        return refused
     extra = {"result_text": result_text} if result_text is not None else {}
-    if oc_backend.is_agy_handle(sid):
-        return oc_agy.wait(sid, max_s=max_s, superseded=superseded, **extra,
-                           **({"tail": tail} if tail is not None else {}))
-    if oc_backend.is_claude_handle(sid):
-        with claude_hints():
-            return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **extra,
-                                  **({"tail": tail} if tail is not None else {}))
-    return do_wait(sid, max_s, superseded=superseded, **extra, **({"tail": tail} if tail is not None else {}))
+    try:
+        if oc_backend.is_agy_handle(sid):
+            return oc_agy.wait(sid, max_s=max_s, superseded=superseded, **extra,
+                               **({"tail": tail} if tail is not None else {}))
+        if oc_backend.is_claude_handle(sid):
+            with claude_hints():
+                return oc_claude.wait(sid, max_s=max_s, superseded=superseded, **extra,
+                                      **({"tail": tail} if tail is not None else {}))
+        return do_wait(sid, max_s, superseded=superseded, **extra, **({"tail": tail} if tail is not None else {}))
+    except ConductorHoldUnknown as error:
+        return _unknown_wait(error)
 
 
 def rang(target: str, code: int, *, wait: str | None = None, why: str = oc_doorbell.WAIT_ENDED) -> int:
@@ -7184,15 +7229,124 @@ forklift_wait = fork_wait   # the older name
 
 
 # @beacon[
+#   id=oc-seat@conductor_hold_answer,
+#   slice_labels=opc-addressing,opc-engine,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The caller read as a Conductor bound to a program: one index-only Room.me, then one index-only Room.holds answer, both readers closed. None for Managers, workers, helpers and operators, and for any identity the engine cannot read, so only a Conductor pays the hold question.,
+# ]
+def conductor_hold_answer():
+    """(program, session, Room.holds answer) when this process is a bound Conductor; None for every other identity."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+        try:
+            me = room.me(index_only=True)
+            data = me.get("data") if isinstance(me.get("data"), dict) else {}
+            program, session = data.get("program"), data.get("session")
+            if me.get("ok") is not True or data.get("lifetime_class") != "conductor" or not program or not session:
+                return None
+            return program, session, room.holds(f"program:{program}", session=session, role="conductor",
+                                                index_only=True)
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — an unreadable identity shows no Conductor, as Room.me's not_found does
+        return None
+
+
+# @beacon[
+#   id=oc-seat@conductor_wait_fence,
+#   slice_labels=opc-addressing,opc-engine,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Arm-time retired-Conductor fence for one seat wait: a held Conductor arms, a definitive retirement prints Room's canonical refusal and returns EXIT_HANDED_OVER, and unreadable holder authority returns EXIT_UNKNOWN instead of waiting blind. Every other caller arms today's wait unchanged.,
+# ]
+def conductor_wait_fence():
+    """(program, session, exit code) before a wait is armed; (None, None, None) for a non-Conductor caller."""
+    found = conductor_hold_answer()
+    if found is None:
+        return None, None, None
+    program, session, holds = found
+    data = holds.get("data") if isinstance(holds.get("data"), dict) else {}
+    if holds.get("ok") is True and data.get("ok") is True:
+        return program, session, None
+    if data.get("ok") is False:
+        print(data.get("refusal") or f"You are retired: a successor holds {program}; end your turn.", flush=True)
+        return program, session, oc_backend.EXIT_HANDED_OVER
+    why = (holds.get("error") or {}).get("message") or data.get("refusal") or "the holder authority is unreadable"
+    print(f"❓ {program}: {why}", flush=True)
+    print(f"   a wait cannot prove you still hold {program}: end it as UNKNOWN, then end your turn.", flush=True)
+    return program, session, oc_backend.EXIT_UNKNOWN
+
+
+# @beacon[
+#   id=oc-seat@conductor_wait_superseded,
+#   slice_labels=opc-addressing,opc-engine,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The poll-lap callback one Conductor wait arms: a successor's definitive retirement returns Room's own refusal line, a still-held seat returns None, and unreadable holder authority raises ConductorHoldUnknown so the wait ends UNKNOWN and never as a completion or a fabricated handover.,
+# ]
+def conductor_wait_superseded(program: str, session: str):
+    """One Conductor wait's `superseded` callback, with the line seat_turn prints when a successor holds the seat."""
+    from conductor_fence import conductor_wait_superseded as shared
+
+    ask = shared(program, session)
+
+    def superseded():
+        if not ask():
+            return None
+        try:
+            from conductor_fence import room_hold_refusal
+            line = room_hold_refusal(program, session)
+        except Exception:  # noqa: BLE001 — the retirement already stands; the fallback line still carries it
+            line = None
+        return line or f"You are retired: a successor holds {program}; end your turn."
+    superseded._conductor_fenced = True
+    return superseded
+
+
+def _wait_superseded(*checks):
+    """One poll-lap callback from several: the first line wins, and only a line ends the wait."""
+    live = [check for check in checks if check]
+    if not live:
+        return None
+    if len(live) == 1:
+        return live[0]
+
+    def superseded():
+        for check in live:
+            line = check()
+            if line:
+                return line
+        return None
+    superseded._conductor_fenced = any(getattr(check, "_conductor_fenced", False) for check in live)
+    return superseded
+
+
+def _unknown_wait(error):
+    print(f"❓ {error.program}: {error.why}; this wait ends as UNKNOWN, never as completion.", flush=True)
+    return oc_backend.EXIT_UNKNOWN
+
+
+def _arm_conductor_wait(superseded):
+    """Reuse an already-armed hold callback; every direct wait entry otherwise arms its caller's hold once."""
+    if getattr(superseded, "_conductor_fenced", False):
+        return None, superseded
+    program, session, refused = conductor_wait_fence()
+    if refused is not None:
+        return refused, superseded
+    hold = conductor_wait_superseded(program, session) if program else None
+    return None, _wait_superseded(superseded, hold)
+
+
+# @beacon[
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-opencode-sessions,opc-host-callers,
 #   kind=ast,
-#   comment=Route blocking waits by native ID socket or fork through the backend presenters on seat_turn.follow; ses_ reaches do_wait. Retain Manager doorbells and mirrored Switchboard waiting rows; ID-less socket observation keeps its separate note owner.,
+#   comment=Route blocking waits by native ID socket or fork through the backend presenters on seat_turn.follow; ses_ reaches do_wait. Retain Manager doorbells and mirrored Switchboard waiting rows; ID-less socket observation keeps its separate note owner. A Conductor caller is fenced at arm time and on every poll lap by Room.holds: a successor ends the wait with EXIT_HANDED_OVER, unreadable authority as EXIT_UNKNOWN.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/fork bell. --tail applies to either backend (default 1500, a
     Manager's 20000); fork_wait owns its two Bells and uses the full fork-result tail. `--fork SID` and its older
-    spelling `--forklift SID` are the same fork bell."""
+    spelling `--forklift SID` are the same fork bell. A Conductor's wait is checked against its program's hold before
+    it arms and on every poll lap: a successor retires it at once, and an unreadable answer ends it as UNKNOWN."""
     if bool(a.sid) == bool(a.socket):
         raise SystemExit("❌ wait takes one target: a session id (ses_… or cc-…) or --socket \"[ap:JOB]\""
                          + (", not both" if a.sid else ""))
@@ -7224,7 +7378,13 @@ def cmd_wait(a) -> int:
 
 def _wait_target(a, sid, claude, caller, forklift) -> int:
     """The existing cmd_wait target dispatch, inside the Manager-only notification boundary. `--fork` on a Conductor
-    fork (conductor_fork_of) re-arms its own bell (conductor_fork_wait), never a Manager fork's."""
+    fork (conductor_fork_of) re-arms its own bell (conductor_fork_wait), never a Manager fork's. A Conductor caller is
+    checked against its program before anything is armed, and every poll lap of the wait that follows carries the same
+    hold, so a successor ends it at once and unreadable authority ends it UNKNOWN."""
+    program, session, refused = conductor_wait_fence()
+    if refused is not None:
+        return refused
+    hold = conductor_wait_superseded(program, session) if program else None
     if forklift:
         if conductor_fork_of(sid, claude):
             def bell() -> int:
@@ -7243,6 +7403,7 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
             print(line, flush=True)
         if bell.refused:
             return oc_backend.EXIT_HANDED_OVER
+    superseded = _wait_superseded(bell.handed_over if bell else None, hold)
     tail = getattr(a, "tail", None)
     if tail is None:   # a Manager's bell prints the whole final message, as a fork bell does
         tail = FORK_RESULT_TAIL if caller else 1500
@@ -7250,22 +7411,27 @@ def _wait_target(a, sid, claude, caller, forklift) -> int:
     try:
         if a.socket:
             label = oc_socket_wait.canonical(a.socket)
-            return rang(f"the job on {label}", socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None),
+            return rang(f"the job on {label}", socket_wait(a.socket, a.max, superseded=superseded),
                         wait=f'--socket "{label}" --max {oc_doorbell.WAKE_MAX}{flags}')
         rearm = f"{sid} --max {oc_doorbell.WAKE_MAX}" + (f" --tail {tail}" if tail != 1500 else "") + flags
         from engine.switchboard import waiting   # stage 1's own row for this wait (spec VXED27 §18): quiet
         with waiting(sid):
             if claude:
                 with claude_hints():
-                    code = oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
+                    code = oc_claude.wait(sid, max_s=a.max, superseded=superseded, tail=tail)
             elif oc_backend.is_agy_handle(sid):
-                code = oc_agy.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None, tail=tail)
+                code = oc_agy.wait(sid, max_s=a.max, superseded=superseded, tail=tail)
             else:
-                code = do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail,
+                code = do_wait(sid, a.max, superseded=superseded, tail=tail,
                                **({"all_turns": True} if getattr(a, "all", False) else {}))
         if code in (oc_backend.EXIT_DONE, oc_backend.EXIT_ATTENTION) and not oc_backend.is_agy_handle(sid):
             quick_result(sid)
         return rang(sid, code, wait=rearm)
+    except ConductorHoldUnknown as unknown:
+        print(f"❓ {unknown.program}: {unknown.why}", flush=True)
+        print("   holder authority is unreadable: this wait ends as UNKNOWN, never as a completion; read your "
+              "program's record and end your turn.", flush=True)
+        return oc_backend.EXIT_UNKNOWN
     finally:
         if bell:
             bell.disarm()

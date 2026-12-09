@@ -1566,6 +1566,20 @@ def series_core(handle: str) -> str:
     return value[4:-1]
 
 
+# @beacon[
+#   id=oc-relay@require_program_hold,
+#   slice_labels=opc-addressing,opc-engine,
+#   kind=ast,
+#   comment=The shared retired-Conductor fence before a relay mutation (arm, resume, cancel, a leg start): one index-only Room.holds through conductor_fence for the series' program. A programless call and every non-Conductor caller pass at once, and a refusal exits 5 before any series or session write.,
+# ]
+def require_program_hold(program) -> None:
+    """Refuse a retired Conductor before a relay mutation; a programless or non-Conductor call returns at once."""
+    if not program:
+        return
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(program)
+
+
 def state_root() -> Path:
     return Path.home() / ".local/state/opencode-companion/relay"
 
@@ -1785,6 +1799,7 @@ class Runtime:
     def start_leg(self, agent, socket, program, role) -> str:
         import oc_seat
         import oc_seat_posture as posture
+        require_program_hold(program)   # a retired Conductor starts no leg
         row = START_ROWS.get(role, "IMPL.primary")
         if role == "step-down implementer" and program and not posture.disabled():
             family = posture.family_of(posture.model_of_agent(agent), posture.call_families())
@@ -2988,9 +3003,10 @@ def append_evaluation_facts(store: SeriesStore, runtime: Runtime, leg: dict, pay
 #   id=oc-relay@start,
 #   slice_labels=opc-relay-series,
 #   kind=ast,
-#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line with a runtime-specific background hint.,
+#   comment=Validates and arms one locked series, registers its scratch for the receiving program's seal without gating on that write, then detaches its owner or runs it in the test foreground and prints the canonical stable_entry wait line with a runtime-specific background hint. A Conductor caller must still hold the series' program before the arm; a programless or non-Conductor caller arms unchanged.,
 # ]
 def start(args, *, runtime: Runtime | None = None) -> int:
+    require_program_hold(getattr(args, "program", None))
     runtime = runtime or Runtime()
     store = SeriesStore(args.series)
     # Validation is read-only; the series lock serializes competing arms and resumes.
@@ -4530,7 +4546,12 @@ def seats(args, *, runtime: Runtime | None = None) -> int:
 
 def cancel(args) -> int:
     store = SeriesStore(args.series)
-    store.update(lambda state: state.update(cancel_requested=True))
+
+    def mark(state):
+        require_program_hold(state.get("program"))   # a retired Conductor records no cancellation
+        state.update(cancel_requested=True)
+
+    store.update(mark)
     print(f"Cancellation recorded: {store.series}; a running leg is not interrupted")
     return 0
 
@@ -4793,6 +4814,7 @@ def resume(args, *, runtime: Runtime | None = None) -> int:
     store = SeriesStore(args.series)
     while True:
         state = store.read()
+        require_program_hold(state.get("program"))   # before the resume writes the series or spawns its owner
         admitted = resume_admission(state, args, runtime)
         cast_changed = any(getattr(args, flag, None) is not None
                            for flag in ("agent", "step_up_agent", "piece_check_agent",
@@ -6043,8 +6065,9 @@ def main(argv=None) -> int:
         print(f"Usage error: {exc}", file=sys.stderr)
         return 1
     except SystemExit as exc:
-        # argparse keeps the relay's stable usage exit 1 rather than its usual 2.
-        return 0 if exc.code == 0 else 1
+        # argparse keeps the relay's stable usage exit 1 rather than its usual 2; the shared Conductor hold fence's
+        # exit 5 (a retired Conductor, nothing written) passes through unchanged.
+        return 0 if exc.code == 0 else exc.code if exc.code == 5 else 1
     except Exception as exc:
         print(f"Internal error: {exc}", file=sys.stderr)
         return 1

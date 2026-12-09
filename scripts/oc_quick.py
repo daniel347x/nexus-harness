@@ -590,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
     Dan's model ruling is checked before writes; an explicit replay override reaches both actual starters.
     Only explicit queue flags create this quick program's overlay entry, before its worker starts.
     Full programs start no worker and pass their optional shape Brief to the existing seeded INIT ignition.
+    A Conductor caller must still hold its own program before the first write; every other caller is unchanged.
     """
     ap = argparse.ArgumentParser(
         usage="oc.sh quick --parent AP --title-file F --job FILE (--route R | --full) --row CODE --authority-file F --purpose-file F [options]",
@@ -681,10 +682,33 @@ def main(argv: list[str] | None = None) -> int:
 
 
 # @beacon[
+#   id=oc-quick@conductor_launch_fence,
+#   slice_labels=opc-addressing,opc-engine,
+#   kind=ast,
+#   comment=A Conductor that seeds a quick program must still hold the program it is bound to: one index-only Room.me decides eligibility, and Room.holds through the shared fence refuses a retired one before the first write. Managers, operators and every non-Conductor caller pass unchanged.,
+# ]
+def conductor_launch_fence() -> None:
+    """Refuse a retired Conductor before `oc.sh quick` writes anything; every other caller returns at once."""
+    from conductor_fence import require_conductor_hold
+    from engine.room import Room
+    try:
+        room = Room.open()
+        try:
+            data = room.me(index_only=True).get("data")
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — an unreadable identity shows no Conductor, as Room.me's not_found does
+        return
+    data = data if isinstance(data, dict) else {}
+    if data.get("lifetime_class") == "conductor" and data.get("program"):
+        require_conductor_hold(data["program"])
+
+
+# @beacon[
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and write its first-child card before launching the Conductor. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
+#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and write its first-child card before launching the Conductor. A Conductor caller must still hold its own program before the first write. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
 # ]
 def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
@@ -826,6 +850,8 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
         return 0
     for line in actionable_posture:
         print(line, flush=True)
+
+    conductor_launch_fence()   # a retired Conductor writes nothing below this line
 
     # ---- 1–2. the home and the job
     root, root_uuid, job = asyncio.run(create_home(a, job_text))

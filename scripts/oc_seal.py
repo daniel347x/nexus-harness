@@ -1424,7 +1424,8 @@ def unexpected(error: Exception, reply: Reply) -> Refusal:
 
 async def run(args: argparse.Namespace) -> int:
     """One seal, unseal or listing; the contract's reply and exit code. With --json exactly one JSON object reaches
-    stdout, whatever happens: every other print goes to stderr, and an unexpected error is a refusal."""
+    stdout, whatever happens: every other print goes to stderr, and an unexpected error is a refusal. A Conductor that
+    no longer holds the program is refused before any write (exit 5); `--unsealed` stays a read."""
     out = sys.stdout
     with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
         if args.unsealed:
@@ -1433,6 +1434,9 @@ async def run(args: argparse.Namespace) -> int:
         try:
             check_args(args)
             reply.data.update(core=args.core, program=f"[ap:{args.core}]")
+            if not args.dry_run:
+                from conductor_fence import require_conductor_hold
+                require_conductor_hold(f"[ap:{args.core}]")   # a retired Conductor seals or reopens nothing
             args.nnn = ""
             if not args.via.startswith("app:"):
                 raw_session, session_source = ((args.session, "--session") if args.session is not None

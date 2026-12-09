@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -88,15 +89,37 @@ def parser():
 
 
 # @beacon[
+#   id=oc-card@require_hold,
+#   slice_labels=opc-addressing,opc-engine,
+#   kind=ast,
+#   comment=The program-card write fence: a card named by an AP, or resolved from the local card when the handle is a UUID, is checked through conductor_fence.require_conductor_hold before any card or pin write. A handle that names no program scope passes, as does every non-Conductor caller.,
+# ]
+def require_hold(handle: str) -> None:
+    """Refuse a retired Conductor's card or pin write; a handle naming no program scope passes."""
+    scope = str(handle or "").strip()
+    if not re.fullmatch(r"\[?ap:[A-Za-z0-9]+\]?", scope, re.I):
+        try:
+            scope = str((ProgramCards().load(handle) or {}).get("root") or "")
+        except Exception:  # noqa: BLE001 — an unknown local card names no program scope
+            scope = ""
+    if not scope:
+        return
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(scope)
+
+
+# @beacon[
 #   id=oc-card@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --seal-request "why" writes the typed Seal part (the program's request that the Manager seal it, R8 of R8L9XH; none withdraws it), alone or beside another part; it is never an Owed line. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. Every prose flag also takes a --X-file PATH (or - for stdin), read literally. No flag adds a Reports line: that part is oc.sh html's.,
+#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. A Conductor that no longer holds the card's program is refused before the first card or pin write. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --seal-request "why" writes the typed Seal part (the program's request that the Manager seal it, R8 of R8L9XH; none withdraws it), alone or beside another part; it is never an Owed line. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. Every prose flag also takes a --X-file PATH (or - for stdin), read literally. No flag adds a Reports line: that part is oc.sh html's.,
 # ]
 async def run(args):
     cards = ProgramCards()
     writing = any(value is not None for value in (args.purpose, args.progress, args.result, args.owed,
                                                   args.seal_request))
+    if writing or args.pin:
+        require_hold(args.program)   # before the card write and before any halt pin
     if args.state and args.result is None:
         raise ValueError('--done/--halted accompanies --result')
     if (args.report is not None or args.no_report is not None) and args.result is None:

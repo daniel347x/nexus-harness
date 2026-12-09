@@ -1720,6 +1720,9 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         if resolved.redirect:
             print(f"↪️  {resolved.redirect}", flush=True)
     asking = asker() if asking is None else asking
+    if asking.get("program"):   # a Conductor asks only while it still holds its own program; other kinds pass
+        from conductor_fence import require_conductor_hold
+        require_conductor_hold(asking["program"])
     manager = asking.get("kind") == "manager" and not asking.get("fork")
     notes: list[str] = []
     copy = 'live'

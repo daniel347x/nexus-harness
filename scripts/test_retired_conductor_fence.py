@@ -468,3 +468,95 @@ def test_the_exact_launcher_answers_holds_in_a_whole_isolated_snapshot(tmp_path)
     assert unknown.returncode == 5
     envelope = json.loads(unknown.stdout)
     assert envelope["data"] is None and envelope["error"]["code"] == "unknown_coverage"
+
+
+@pytest.mark.parametrize("sid,code", [(N, None), (C, 9), (W, None)])
+def test_cli_wait_arm_uses_real_hold_tristate(engine_dir, monkeypatch, sid, code):
+    import oc_seat
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", sid)
+    program, session, refused = oc_seat.conductor_wait_fence()
+    assert refused == code
+    assert (program, session) == ((None, None) if sid == W else (P, sid))
+
+
+@pytest.mark.parametrize("target", ["cc-target", "agy-target", "ses_target"])
+def test_wait_any_detects_real_mid_wait_retirement_on_each_backend(engine_dir, monkeypatch, target):
+    import oc_seat
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", N)
+
+    def wait(sid, *args, superseded=None, **kwargs):
+        assert superseded() is None
+        with Store.open(engine_dir / FILE_NAME) as store:
+            with store.write("meta") as tx:
+                index.put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N},
+                                         {"number": 4, "session": W}])
+        assert "Conductor -004" in superseded()
+        return 9
+
+    monkeypatch.setattr(oc_seat.oc_claude, "wait", wait)
+    monkeypatch.setattr(oc_seat.oc_agy, "wait", wait)
+    monkeypatch.setattr(oc_seat, "do_wait", wait)
+    assert oc_seat.wait_any(target, 30) == 9
+
+
+def test_wait_any_unknown_lap_is_not_completion_or_handover(engine_dir, monkeypatch):
+    import oc_seat
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", N)
+
+    def wait(sid, *args, superseded=None, **kwargs):
+        _engine_dir(engine_dir, silent=("antigravity",))
+        superseded()
+        raise AssertionError("unknown authority must not complete the wait")
+
+    monkeypatch.setattr(oc_seat.oc_agy, "wait", wait)
+    assert oc_seat.wait_any("agy-target", 30) == 5
+
+
+def test_program_cli_owners_refuse_the_retired_before_effects(engine_dir, monkeypatch):
+    import argparse
+    import asyncio
+    import oc_allocator_queue
+    import oc_card
+    import oc_pause
+    import oc_quick
+    import oc_registry
+    import oc_relay
+    import oc_seal
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", C)
+    actions = [
+        lambda: asyncio.run(oc_registry.run(argparse.Namespace(command="close", program=P))),
+        lambda: asyncio.run(oc_pause.run(argparse.Namespace(program=P, status=False, undo=False, by="Dan",
+                                                            why=None, ref=None, via="cli", dry_run=False, json=False))),
+        lambda: asyncio.run(oc_seal.run(argparse.Namespace(program=P, unsealed=False, via="manager",
+                                                           dry_run=False, json=False, authority="[ap:AUTH01]",
+                                                           reopen=False, root_missing=False))),
+        oc_quick.conductor_launch_fence, lambda: oc_card.require_hold(P),
+        lambda: oc_allocator_queue.require_holds([P]), lambda: oc_relay.require_program_hold(P),
+    ]
+    for action in actions:
+        with pytest.raises(SystemExit) as stop:
+            action()
+        assert stop.value.code == 5
+
+
+def test_seat_and_launch_funnels_refuse_the_retired_before_starting(engine_dir, monkeypatch):
+    import argparse
+    import asyncio
+    import oc_launch
+    import oc_seat
+    monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", C)
+    monkeypatch.setattr(oc_seat, "cast_agent", lambda agent: None)
+    args = argparse.Namespace(program=P, dry_run=False, seeded=True, resume=False, self_resume=False,
+                              authority="[ap:AUTH01]", model="provider/model", brief=[])
+    actions = [
+        lambda: asyncio.run(oc_launch._run_launch(args, {})),
+        lambda: oc_seat.create_base(program=P, agent="quick-x", model="provider/model", role="worker", maps=[],
+                                    skyview=None, skyview_note="", lines=[], label=None, conductor=None),
+        lambda: oc_seat.start_quick_fork(source="ses_source", before=None, socket="[ap:SOCK01]", program=P),
+        lambda: oc_seat.start_dispatch(agent="quick-x", socket="[ap:SOCK01]", program=P),
+        lambda: oc_seat.start_quick(agent="quick-x", socket="[ap:SOCK01]", program=P),
+    ]
+    for action in actions:
+        with pytest.raises(SystemExit) as stop:
+            action()
+        assert stop.value.code == 5
