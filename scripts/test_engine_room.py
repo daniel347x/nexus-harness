@@ -972,11 +972,11 @@ def test_c1_f3_closed_and_ended_lists_match_live_a1_projection_before_and_after_
 
 
 def test_c1_f3_cardless_fresh_socket_gone_and_archived_rows_are_ended_not_unknown():
-    store = make_meta_store(sessions=[{"id": C}, {"id": N}])
+    store = make_meta_store(sessions=[{"id": C}, make_card1(N)])
     with store.write("meta") as tx:
         index.put_sessions(tx, [
             {**index.session(store, C), "state": "ended", "end_reason": "fresh_socket_gone", "facts": {}},
-            {**index.session(store, N), "state": "ended", "archived": 1, "facts": {}},
+            {**index.session(store, N), "state": "closed", "archived": 1},
         ])
     room = room_over(store)
     ended = room.sessions(state="ended")["items"]
