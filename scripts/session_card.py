@@ -643,7 +643,7 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole only_if_idle Send admission over card/1 for Claude and Neon; operator_force_closed refuses without resume beside forgotten; preserves own_turn, unknown, bg_rpc_open (or M9-A consumed-input bg wait) and episode_open; strictly pre-input.,
+#   comment=Sole strictly pre-input only_if_idle Send gate for Claude and Neon; the True default admits qualified consumed-input parked background waits; active turns refuse own_turn and work-free open episodes refuse episode_open; bg_rpc_open requires explicit bg_prompt_supported=False; forgotten and operator_force_closed still refuse.,
 # ]
 def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
     """``{ok, code, resume}``: sole ``only_if_idle`` Send admission predicate over ``card/1`` for Claude and Neon

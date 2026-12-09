@@ -1653,7 +1653,7 @@ def agy_target(handle: str) -> dict:
 #   id=oc_steer@agy_gate,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-seat-lifecycle,opc-manager,
 #   kind=ast,
-#   comment=Delegates to idle_blocker/may_send; admits idle-turn bg waits under M9-A or surfaces truthful bg_rpc_open/episode_open under M9-B, never misnaming them own_turn; explicit Manager opt-in and same-execution resume remain local.,
+#   comment=Delegate to idle_blocker/may_send; the current True default admits qualified idle-turn parked background waits while preserving typed turn, input, episode and wake blockers; Manager opt-in and same-execution resume remain local.,
 # ]
 def agy_gate(record: dict, *, manager: bool = False) -> tuple[str, str]:
     """Can an idle-only steer reach this Antigravity session now? Uses shared idle_blocker(include_tasks=False)
