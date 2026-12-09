@@ -287,7 +287,11 @@ def test_O01_opencode_programs_use_room_membership_and_keep_native_browser_ids(r
     assert {row["id"] for row in answer["sessions"]} == wanted
     assert all(row["program"] == "PROG01" and row.get("parent") == parent for row in answer["sessions"])
     assert all(row["id"].startswith("ses_") for row in answer["sessions"])
-    assert all(row["key"].startswith("opencode:ses_") for row in rig.evidence.snapshot()[1])
+    evidence = rig.evidence.snapshot()[1]
+    session_evidence = [row for row in evidence if not row.get('key', '').startswith('activity:')]
+    assert all(row['key'].startswith('opencode:ses_') for row in session_evidence)
+    assert len(session_evidence) == len(wanted)
+    assert any(row.get('key', '').startswith('activity:opencode:') for row in evidence)
 
 
 def test_O02_room_inventory_preserves_week_month_all_and_whole_old_program_units(room_app):
