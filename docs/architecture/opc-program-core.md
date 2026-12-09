@@ -98,16 +98,17 @@ is index-only: starting, open and closed are resumable; ended is not; unread is 
 identity, observation, lifecycle, work, collection and diagnostics, with the 13
 orthogonal facts kept apart. `session_card.LIVE_PHASES` is the sole live-phase set,
 `effective_phase` owns `done` + owned watches → `waiting`, and `rules.session_state`
-delegates to `session_card.lifecycle_state`, so an unspawned Claude `launch_failed`
-or an unattached Neon `native_id is None` row reads `ended` (A1 Fix 1);
+delegates to `session_card.lifecycle_state`, so an absent unspawned Claude
+`launch_failed` at generation 0 without a run directory, or an absent unoccupied
+Neon `done`/`attention` card without a native ID, reads `ended` (A1 Fix 1);
 `Meta._lifecycle_fix1_reclassify` moves historical `closed` rows once on restart.
 Unknown coverage reads `unknown`/`None` throughout, and `socket_occupied` fails closed.
 Room keeps legacy `Reading` separate from canonical card phase and lifecycle, and
 opens file stores with `Store.reader()` only. It reads Meta facts through Meta and
 its index functions, standing tenures and event tails through read-only SQL.
 `Room.turns` delegates to `oc_claude_view.conversation`; it adds no second copy reader.
-Room answers thirteen read-only questions: `programs`, `program --running`, `holds`
-and `health` join the original ten. `Room.sessions(running=True)` selects
+Room adds `programs`, `holds` and `health` to its original ten read-only questions,
+and `program` gains `--running`. `Room.sessions(running=True)` selects
 `state IN ('starting','open')` with canonical `LIVE_PHASES` (a `starting` session, or
 `done` with owned watches, is live; unknown cards and silent feeds are not), and
 `Room.program(..., running=True)` applies the same member filter on indexed and fresh
@@ -118,7 +119,7 @@ holder authority is unknown, and it never falls back to Workflowy registry YAML.
 (`ensure()` and host RPC never run). `session_kinds.catalog()` is one immutable catalog
 over the single cache; `rules.worked_at` calls it once (0 stats with no members, 1
 otherwise). `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness that W1-F2
-consumers use.
+consumers will use.
 `Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
 preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
 member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`

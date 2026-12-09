@@ -52,7 +52,8 @@ performs no I/O and reads no clock: every time is a parameter, and unknown evide
 stays `unknown`/`None`. Its single-rule companions are:
 
 - `session_card.LIVE_PHASES = frozenset({"starting", "running", "waiting", "recovering"})`
-  is the repository's sole canonical live-phase set; no module spells its own copy.
+  is the sole canonical live-phase set. W1-F1 readers import it; W1-F2 migrates the
+  remaining consumers.
 - `session_card.effective_phase(card, watched_count=…)` is the sole owner of the
   `done` + owned-watches → `waiting` promotion.
 - `session_card.lifecycle_state(card, archived=…, fresh_socket_gone=…)` is the sole
