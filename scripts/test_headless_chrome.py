@@ -6,10 +6,11 @@ rollback journal included — where the WSL backup then refused to delete them a
 
 Every test here starts the production wrapper itself (no stand-in, no mocked Chrome) inside a sandboxed HOME that
 already holds its own .config and .cache, and then asserts that the account-side home is untouched while the run's
-private tree is gone when the wrapper exits: after a normal run, after a real fixture page screenshot (the recipe the
-six HTML headers now point at), after OC_CHROME_TIMEOUT expires, and after a real SIGKILL of the browser process. The
-protections are removal-verified: with XDG_CONFIG_HOME/XDG_CACHE_HOME dropped the sandboxed HOME gains .config/.cache,
-and without the trap's cleanup the private tree survives every kind of exit.
+private tree is gone when the wrapper exits: after a normal --dump-dom run, after a real fixture page screenshot (the
+recipe the six HTML headers now point at), after OC_CHROME_TIMEOUT expires, and after a real SIGKILL of the browser
+process. The protections are removal-verified: with XDG_CONFIG_HOME/XDG_CACHE_HOME dropped the sandboxed HOME gains
+.config/.cache, without the trap's cleanup the private tree survives every kind of exit, and without the headless-shell
+preference a --dump-dom run launches the full browser.
 """
 import functools
 import http.server
