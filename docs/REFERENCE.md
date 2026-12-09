@@ -1731,12 +1731,14 @@ over is tried again at the next look. It never restarts, stops or thaws the keep
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
 table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E],
-all but `wsl-backup-library.service`, which the daily backup unit's success starts) from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
+`wsl-backup-library.service` included: the daily backup unit's success starts it and `wsl-backup-daily.timer` is its
+switch) from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a systemd unit in `JOBS` is not installed (`LoadState=not-found`, lasting five minutes),
 a service stays down, or the exporter's bookmark stands still while the journal grows,
 and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
 `--uninstall` raises `UNINSTALLED` until reinstalled or removed from `JOBS`). `JOBS` also holds the seven parts with no
-systemd unit. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
+systemd unit described here, the four Tailscale rows (below) and `native-surface` (`docs/native-surface.md`): 40 rows in
+all. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
 daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
 host's health with its session counts, set against the native `claude` processes counted in `/proc` and judged as two
