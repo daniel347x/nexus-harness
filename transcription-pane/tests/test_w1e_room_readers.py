@@ -278,6 +278,8 @@ def memory_room_app(room_app, monkeypatch):
 
 @pytest.mark.parametrize("backend", ["claude", "antigravity"])
 def test_L07_follow_invalidates_every_held_backend_row_without_session_events_and_recovers(memory_room_app, backend):
+    import server
+
     rig = memory_room_app
     rig.program()
     other_backend = "antigravity" if backend == "claude" else "claude"
@@ -285,11 +287,17 @@ def test_L07_follow_invalidates_every_held_backend_row_without_session_events_an
     other = execution(other_backend, 302)
     phases = dict(zip(ids, ("done", "running")))
     for sid, phase in {**phases, other: "running"}.items():
-        rig.session(sid, phase=phase)
-    natives = {sid: (claude_record(sid) if sid.startswith("cc-") else neon_record(sid))
+        rig.session(sid, phase=phase, kind="manager" if phase == "done" else "worker",
+                    role="Manager" if phase == "done" else "worker")
+    natives = {sid: (claude_record(sid, role="Manager" if sid == ids[0] else "worker")
+                    if sid.startswith("cc-") else neon_record(sid, role="Manager" if sid == ids[0] else "worker"))
                for sid in (*ids, other)}
-    facade, _ = rig.facade([row for sid, row in natives.items() if sid.startswith("cc-")],
-                           [row for sid, row in natives.items() if sid.startswith("agy-")])
+    for sid, native in natives.items():
+        if sid != ids[0]:
+            native.update(primary_turn_open=True, native_session_state="running",
+                          own_turn="running", active_response=True, fully_idle=False, busy=True, phase="running")
+    facade, host = rig.facade([row for sid, row in natives.items() if sid.startswith("cc-")],
+                              [row for sid, row in natives.items() if sid.startswith("agy-")])
     follower = facade.claude_list
     for sid in ids:
         follower.watch_card(sid)
@@ -297,6 +305,13 @@ def test_L07_follow_invalidates_every_held_backend_row_without_session_events_an
     _, initial = full(facade)
     assert all(follower.snapshot.records.get(sid)["_room_state"] == "open" for sid in ids)
     assert {sid: follower.snapshot.records.get(sid)["phase"] for sid in ids} == phases
+    initial_cards = {sid: follower.card_for(sid)[0] for sid in ids}
+    initial_revs = {sid: follower.snapshot.card_revs.get(sid) for sid in ids}
+    initial_states = {sid: server._project_card_state(
+        facade, sid, initial_cards[sid], base=follower.snapshot.records.get(sid)) for sid in ids}
+    assert {sid: state["phase"] for sid, state in initial_states.items()} == phases
+    assert initial_states[ids[0]]["maySend"] is True and initial_states[ids[0]]["sendCode"] is None
+    host_versions = (host.version, host.agy_version)
     cursor = follower.room_cursor
     with rig.writer.write("meta") as tx:
         index.set_silent(tx, backend, "Fixture source is silent without a session event", now=rig.now)
@@ -312,11 +327,16 @@ def test_L07_follow_invalidates_every_held_backend_row_without_session_events_an
             held = follower.snapshot.records.get(sid)
             assert held["_room_state"] == "unknown" and held["phase"] == "unknown"
             assert held["own_turn"] == "unknown" and held["busy"] is False
-            card, _ = follower.card_for(sid)
-            assert session_card.phase(card) == "unknown"
+            card, base = follower.card_for(sid)
+            assert session_card.phase(card) == "unknown" and "room_unknown" in card["unknown"]
+            state = server._project_card_state(facade, sid, card, base=base)
+            assert state["phase"] == "unknown" and state["maySend"] is False and state["sendCode"] == "not_ready"
+            assert follower.snapshot.card_revs.get(sid) > initial_revs[sid]
         assert follower.snapshot.records.get(other)["phase"] == "running"
     delta = facade.sessions(storeRef=facade.store_ref, since=initial["version"])
     assert set(ids) <= {row["executionId"] for row in delta["sessions"]}
+    silent_revs = {sid: follower.snapshot.card_revs.get(sid) for sid in ids}
+    silent_rev = follower.snapshot.card_rev
     with rig.writer.write("meta") as tx:
         index.set_cursor(tx, backend, "0", now=rig.now)
     rig.clear_calls()
@@ -326,6 +346,20 @@ def test_L07_follow_invalidates_every_held_backend_row_without_session_events_an
     assert all(kw["limit"] == 1 for _, kw, _ in rig.calls["sessions"])
     assert {sid: follower.snapshot.records.get(sid)["phase"] for sid in ids} == phases
     assert all(follower.snapshot.records.get(sid)["_room_state"] == "open" for sid in ids)
+    assert (host.version, host.agy_version) == host_versions
+    for sid in ids:
+        card, base = follower.card_for(sid)
+        assert "room_unknown" not in (card.get("unknown") or ())
+        assert card["version"] == initial_cards[sid]["version"]
+        assert session_card.phase(card) == phases[sid]
+        state = server._project_card_state(facade, sid, card, base=base)
+        assert state["phase"] == phases[sid]
+        assert state["maySend"] == initial_states[sid]["maySend"]
+        assert state["sendCode"] == initial_states[sid]["sendCode"]
+        assert state["capabilities"] == initial_states[sid]["capabilities"]
+        assert server._card_flags_for_row(follower.snapshot, sid)["cardPhase"] == phases[sid]
+        assert follower.snapshot.card_revs.get(sid) > silent_revs[sid]
+    assert follower.snapshot.card_rev > silent_rev
 
 
 @pytest.mark.parametrize("backend", ["claude", "antigravity"])
@@ -413,16 +447,25 @@ def test_L10_room_only_codebook_rows_map_to_host_display_vocabulary(room_app, ba
 @pytest.mark.parametrize("backend", ["claude", "antigravity"])
 @pytest.mark.parametrize("fault", ["missing_backend", "unavailable_answer", "exception"])
 def test_L11_unknown_backend_coverage_publishes_unknown_without_failing_a_clean_drain(memory_room_app, monkeypatch, backend, fault):
+    import server
+
     rig = memory_room_app
     rig.program()
     sid = execution(backend, 340)
-    rig.session(sid, phase="running")
-    native = claude_record(sid) if backend == "claude" else neon_record(sid)
-    facade, _ = rig.facade([native] if backend == "claude" else [],
-                           [native] if backend == "antigravity" else [])
+    rig.session(sid, phase="done", kind="manager", role="Manager")
+    native = claude_record(sid, role="Manager") if backend == "claude" else neon_record(sid, role="Manager")
+    facade, host = rig.facade([native] if backend == "claude" else [],
+                              [native] if backend == "antigravity" else [])
     follower = facade.claude_list
+    follower.watch_card(sid)
     follower.follow()
     assert follower.snapshot.records.get(sid)["_room_state"] == "open"
+    initial_card, base = follower.card_for(sid)
+    initial_state = server._project_card_state(facade, sid, initial_card, base=base)
+    initial_rev = follower.snapshot.card_revs.get(sid)
+    assert initial_state["phase"] == "done" and initial_state["maySend"] is True
+    assert initial_state["sendCode"] is None
+    host_versions = (host.version, host.agy_version)
     real_sessions = Room.sessions
 
     def unknown_coverage(room, **kwargs):
@@ -443,11 +486,165 @@ def test_L11_unknown_backend_coverage_publishes_unknown_without_failing_a_clean_
     held = follower.snapshot.records.get(sid)
     assert held["_room_state"] == "unknown" and held["phase"] == "unknown"
     assert follower.snapshot.rows.get(sid)["liveState"]["phase"] == "unknown"
+    card, base = follower.card_for(sid)
+    assert "room_unknown" in card["unknown"]
+    state = server._project_card_state(facade, sid, card, base=base)
+    assert state["phase"] == "unknown" and state["maySend"] is False and state["sendCode"] == "not_ready"
+    silent_rev = follower.snapshot.card_revs.get(sid)
+    assert silent_rev > initial_rev
     monkeypatch.setattr(Room, "sessions", real_sessions)
+    rig.clear_calls()
     follower.follow()
     assert follower.last_error is None
     assert follower.snapshot.records.get(sid)["_room_state"] == "open"
-    assert follower.snapshot.records.get(sid)["phase"] == "running"
+    assert follower.snapshot.records.get(sid)["phase"] == "done"
+    assert rig.calls["changes"] and all(not answer["items"] for _, _, answer in rig.calls["changes"])
+    assert (host.version, host.agy_version) == host_versions
+    card, base = follower.card_for(sid)
+    assert "room_unknown" not in (card.get("unknown") or ())
+    assert card["version"] == initial_card["version"]
+    state = server._project_card_state(facade, sid, card, base=base)
+    assert state["phase"] == "done" and state["maySend"] is True and state["sendCode"] is None
+    assert state["capabilities"] == initial_state["capabilities"]
+    assert server._card_flags_for_row(follower.snapshot, sid)["cardPhase"] == "done"
+    assert follower.snapshot.card_revs.get(sid) > silent_rev
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+@pytest.mark.parametrize("room_state", ["starting", "open", "closed", "ended"])
+@pytest.mark.parametrize("obsolete_lookup", [False, True])
+def test_L12_recovered_lookup_precedence_cannot_keep_or_restore_room_unknown(
+        memory_room_app, backend, room_state, obsolete_lookup):
+    from claude_live import _LookupRow, _row_newer
+
+    rig = memory_room_app
+    rig.program()
+    sid = execution(backend, 350)
+    rig.session(sid, phase="done")
+    native = claude_record(sid) if backend == "claude" else neon_record(sid)
+    facade, _ = rig.facade([native] if backend == "claude" else [],
+                           [native] if backend == "antigravity" else [])
+    follower = facade.claude_list
+    follower.watch_card(sid)
+    follower.follow()
+    live_card = deepcopy(follower.cards[sid])
+    item = {**follower._room_items[sid], "state": room_state, "phase": "done"}
+    recovered = follower._merge_room_host(item, follower.rows[sid])
+    unknown = follower._merge_room_host({**item, "state": "unknown"}, recovered)
+    synthetic = follower._room_card(sid, live_card, record=unknown)
+    follower._apply_room_place(sid, item)
+    follower._hold([recovered], set())
+    follower.cards[sid] = live_card if obsolete_lookup else synthetic
+    follower._cards_dirty.add(sid)
+    follower._build({sid}, follower.snapshot.members, complete=False)
+    candidate = deepcopy(synthetic if obsolete_lookup else live_card)
+    # Even a queued synthetic lookup at a higher native version must not revive Room unknown.
+    if obsolete_lookup:
+        candidate["version"] += 1
+    entry = _LookupRow(candidate, unknown if obsolete_lookup else recovered,
+                       follower.snapshot.rows.get(sid), rig.now, candidate["version"])
+    with follower.lookup_lock:
+        follower.lookup_rows[sid] = entry
+    assert _row_newer(entry, follower.cards[sid], recovered) is (not obsolete_lookup)
+    card, _ = follower.card_for(sid)
+    assert "room_unknown" not in (card.get("unknown") or ())
+    assert session_card.phase(card) == session_card.phase(live_card)
+    follower._drain_lookups(set())
+    assert "room_unknown" not in (follower.cards[sid].get("unknown") or ())
+    assert session_card.phase(follower.snapshot.cards.get(sid)) == session_card.phase(live_card)
+    # The storage overlay itself also refuses to reintroduce an obsolete synthetic reading.
+    follower._store_card(sid, synthetic, force=True)
+    assert "room_unknown" not in (follower.cards[sid].get("unknown") or ())
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_L13_known_lookup_still_obeys_current_room_unknown(memory_room_app, backend):
+    from claude_live import _LookupRow
+    import server
+
+    rig = memory_room_app
+    rig.program()
+    sid = execution(backend, 360)
+    rig.session(sid, phase="done", kind="manager", role="Manager")
+    native = claude_record(sid, role="Manager") if backend == "claude" else neon_record(sid, role="Manager")
+    facade, _ = rig.facade([native] if backend == "claude" else [],
+                           [native] if backend == "antigravity" else [])
+    follower = facade.claude_list
+    follower.watch_card(sid)
+    follower.follow()
+    live_card, recovered = deepcopy(follower.cards[sid]), deepcopy(follower.rows[sid])
+    with rig.writer.write("meta") as tx:
+        index.set_silent(tx, backend, "Fixture source is silent during lookup intake", now=rig.now)
+    follower.follow()
+    live_card["version"] += 1
+    with follower.lookup_lock:
+        follower.lookup_rows[sid] = _LookupRow(
+            live_card, recovered, follower.snapshot.rows.get(sid), rig.now, live_card["version"])
+    card, base = follower.card_for(sid)
+    assert "room_unknown" in card["unknown"]
+    assert server._project_card_state(facade, sid, card, base=base)["maySend"] is False
+    follower._drain_lookups(set())
+    assert "room_unknown" in follower.snapshot.cards.get(sid)["unknown"]
+    assert follower.snapshot.records.get(sid)["_room_state"] == "unknown"
+
+
+@pytest.mark.parametrize("backend,mode", [
+    (backend, mode) for backend in ("claude", "antigravity")
+    for mode in ("event", "refill", "native_missing", "lookup_in_flight")
+] + [("antigravity", "native_disabled")])
+def test_L14_recovery_clears_watched_overlay_on_all_existing_intake_paths(
+        memory_room_app, monkeypatch, backend, mode):
+    from claude_live import _LookupRead
+    import server
+
+    rig = memory_room_app
+    rig.program()
+    sid = execution(backend, 370)
+    rig.session(sid, phase="done", kind="manager", role="Manager")
+    native = claude_record(sid, role="Manager") if backend == "claude" else neon_record(sid, role="Manager")
+    facade, host = rig.facade([native] if backend == "claude" else [],
+                              [native] if backend == "antigravity" else [])
+    follower = facade.claude_list
+    follower.watch_card(sid)
+    follower.follow()
+    initial_card = deepcopy(follower.cards[sid])
+    host_versions = (host.version, host.agy_version)
+    with rig.writer.write("meta") as tx:
+        index.set_silent(tx, backend, "Fixture source is silent before alternate recovery", now=rig.now)
+    follower.follow()
+    assert "room_unknown" in follower.snapshot.cards.get(sid)["unknown"]
+    silent_rev = follower.snapshot.card_revs.get(sid)
+    with rig.writer.write("meta") as tx:
+        index.set_cursor(tx, backend, "0", now=rig.now)
+    if mode == "event":
+        rig.event(sid)
+    elif mode == "refill":
+        follower.loaded.clear()
+    elif mode == "native_missing":
+        (host.rows if backend == "claude" else host.agy).clear()
+    elif mode == "native_disabled":
+        monkeypatch.setattr(follower, "_agy_enabled", lambda: False)
+    elif mode == "lookup_in_flight":
+        follower.lookup_reads[sid] = _LookupRead()
+    host.clear_calls()
+    follower.follow()
+    follower.lookup_reads.pop(sid, None)
+    assert follower.last_error is None
+    assert follower.snapshot.records.get(sid)["_room_state"] == "open"
+    assert (host.version, host.agy_version) == host_versions
+    assert follower.snapshot.card_revs.get(sid) > silent_rev
+    card, base = follower.card_for(sid)
+    assert "room_unknown" not in (card.get("unknown") or ())
+    assert "room_unknown" not in (follower.snapshot.cards.get(sid).get("unknown") or ())
+    state = server._project_card_state(facade, sid, card, base=base)
+    if mode in ("native_missing", "native_disabled"):
+        assert "room_only" in card["unknown"] and card["version"] == 0
+    else:
+        assert card["version"] == initial_card["version"]
+        assert state["phase"] == "done" and state["maySend"] is True and state["sendCode"] is None
+        exact_reads = (host.reads("session", id=sid, fields="card") if backend == "claude"
+                       else host.reads("antigravity", operation="card"))
+        assert exact_reads
 
 
 def test_O01_opencode_programs_use_room_membership_and_keep_native_browser_ids(room_app):

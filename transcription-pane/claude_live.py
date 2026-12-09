@@ -254,15 +254,24 @@ def _card_version(record):
 
 
 def _row_newer(lookup, held, held_record=None):
-    """True when a versioned lookup row is newer than the held card/record for its id: none is held, the held
-    entry carries no card/1 version yet, or its version is lower than lookup.version. Applies identically to
-    Claude, Neon and OpenCode (P3 W2.1 deletes W2.6's unversioned-Claude presence-only rule)."""
+    """Compare native versions, letting a known equal-version lookup replace a recovered Room overlay.
+
+    A queued Room-unknown lookup cannot supersede a record whose Room lifecycle is already known.
+    Ordinary Claude, Neon and OpenCode cards retain their existing version ordering.
+    """
+    room_record = held_record if isinstance(held_record, dict) else lookup.record
+    room_known = isinstance(room_record, dict) and room_record.get('_room_state') not in (None, 'unknown')
+    lookup_unknown = 'room_unknown' in (lookup.card.get('unknown') or ())
+    if room_known and lookup_unknown:
+        return False
     if held is None and held_record is None:
         return True
     version = _card_version(held)
     if version is None:
         version = _card_version(held_record)
-    return version is None or version < lookup.version
+    recovered_equal = (room_known and version == lookup.version and isinstance(held, dict)
+                       and 'room_unknown' in (held.get('unknown') or ()) and not lookup_unknown)
+    return version is None or version < lookup.version or recovered_equal
 
 
 _BASE_SESSION_FIELDS = (
@@ -609,7 +618,8 @@ class ClaudeList:
 
     def card_for(self, execution):
         """Return ``(card/1, base_record)`` from the follower's snapshot card map or lookup table (zero host
-        calls once watched). On a cold first touch absent from both, runs one bounded seat_turn.card lookup."""
+        calls once watched). A known equal-version lookup supersedes a recovered Room overlay; current unknown
+        Room records still overlay request answers. Cold first touches run one bounded seat_turn.card lookup."""
         self.watch_card(execution)
         snapshot = self.snapshot
         snap_card = snapshot.cards.get(execution) if snapshot is not None else None
@@ -617,9 +627,11 @@ class ClaudeList:
         with self.lookup_lock:
             entry = self.lookup_rows.get(execution)
         if snap_card is not None or entry is not None:
-            if entry is not None and _row_newer(entry, snap_card):
-                return entry.card, base or entry.record
-            return snap_card, base or (entry.record if entry is not None else None)
+            if entry is not None and _row_newer(entry, snap_card, base):
+                base = base or entry.record
+                return self._room_card(execution, entry.card, record=base), base
+            base = base or (entry.record if entry is not None else None)
+            return self._room_card(execution, snap_card, record=base), base
         card = self._lookup_card(execution)
         snapshot = self.snapshot
         base = snapshot.records.get(execution) if snapshot is not None else None
@@ -628,9 +640,10 @@ class ClaudeList:
         if card is None:
             return None, base
         snap_card = snapshot.cards.get(execution) if snapshot is not None else None
-        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card)):
-            return snap_card, base
-        return card, base or (entry.record if entry is not None else None)
+        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card, base)):
+            return self._room_card(execution, snap_card, record=base), base
+        base = base or (entry.record if entry is not None else None)
+        return self._room_card(execution, card, record=base), base
 
     def request_view(self, view):
         with self.condition:
@@ -933,19 +946,23 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._room_card,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Overlay an unknown Room lifecycle onto card/1 without changing Send rules; preserves version and valid store identity, removes not_found, and supports request-local records without follower mutation.,
+    #   comment=Overlay current Room-unknown lifecycle onto card/1 while preserving its native version and store; after recovery replace missing or synthetic native facts with an honest version-zero room_only card, including request-local records without follower mutation.,
     # ]
     def _room_card(self, sid: str, card: dict | None, *, record: dict | None = None) -> dict | None:
+        """Keep unknown Room readings authoritative; recovered missing native facts become Room-only, not live."""
         rec = record if isinstance(record, dict) else self.rows.get(sid)
-        if not isinstance(rec, dict) or rec.get('_room_state') != 'unknown':
+        if not isinstance(rec, dict) or '_room_state' not in rec:
             return card
-        ver = _card_version(card) or 0
-        if record is None:
+        unknown = rec.get('_room_state') == 'unknown'
+        if not unknown and isinstance(card, dict) and 'room_unknown' not in (card.get('unknown') or ()):
+            return card
+        ver = (_card_version(card) or 0) if unknown else 0
+        if unknown and record is None:
             ver = max(ver, _card_version(self.cards.get(sid)) or 0)
-        raw_store = card.get('store') if isinstance(card, dict) and isinstance(card.get('store'), dict) else None
+        raw_store = card.get('store') if unknown and isinstance(card, dict) and isinstance(card.get('store'), dict) else None
         store = (raw_store if raw_store and raw_store.get('kind') in session_card.STORE_KINDS else
                  {'kind': 'engine', 'identity': self.room_store_id[0] if self.room_store_id else None})
-        prior_codes = [c for c in ((card.get('unknown') or ()) if isinstance(card, dict) else ())
+        prior_codes = [c for c in ((card.get('unknown') or ()) if unknown and isinstance(card, dict) else ())
                        if isinstance(c, str) and c and c != 'not_found']
         return session_card.unknown_card(
             id=sid, runtime='neon' if is_agy_execution(sid) else 'claude',
@@ -954,7 +971,7 @@ class ClaudeList:
                       if rec.get(k) is not None},
             labels=rec.get('labels') or {}, store=store, version=ver,
             updated_at=rec.get('last_activity_at') or (card.get('updated_at') if isinstance(card, dict) else None),
-            codes=tuple(dict.fromkeys(prior_codes + ['room_unknown'])))
+            codes=tuple(dict.fromkeys(prior_codes + ['room_unknown' if unknown else 'room_only'])))
 
     def _hold(self, records, touched):
         for raw in records:
@@ -978,10 +995,10 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._drain_lookups,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Follower intake of newer versioned lookup rows; holds Room lifecycle and authoritative placement before card storage, preserves native enrichment, and publishes with existing membership without legacy placement overwrites or host reads.,
+    #   comment=Follower intake of newer lookup rows, including known equal-version cards replacing recovered Room overlays; ignores queued Room-unknown cards after recovery, holds authoritative lifecycle and placement before storage, and publishes with existing membership without host reads.,
     # ]
     def _drain_lookups(self, touched):
-        """Hold lookup records before cards, preserving Room lifecycle and placement through partial builds."""
+        """Hold newer or recovered equal-version lookups before cards; never revive an obsolete Room overlay."""
         with self.lookup_lock:
             entries = dict(self.lookup_rows)
         if not entries:
@@ -1600,14 +1617,23 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._sync_cards,
     #   slice_labels=opc-programs,opc-host-callers,opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=Maintain watched card/1 sessions through existing native changes and exact reads, then overlay every Room-unknown lifecycle even when native rows are absent or Neon is disabled; retains native feed reuse, writer metadata, and watched-entry expiry.,
+    #   comment=Maintain watched card/1 sessions through native changes and exact reads; replace recovered Room overlays on this lap even at unchanged host versions or with a lookup in flight, retain room_only when native facts are absent, and still overlay every current Room-unknown lifecycle.,
     # ]
     def _sync_cards(self, wanted_cards, lap_feed):
-        """Advance native watched cards, then enforce Room-unknown readings on every wanted card."""
+        """Recover watched Room overlays immediately, advance native cards, and enforce current unknown readings."""
+        recovering = set()
         for sid in list(self.cards):
             if sid not in wanted_cards:
                 self.cards.pop(sid, None)
                 self._cards_dirty.add(sid)
+            elif ('room_unknown' in (self.cards[sid].get('unknown') or ())
+                  and (self.rows.get(sid) or {}).get('_room_state') != 'unknown'):
+                recovering.add(sid)
+                self.cards.pop(sid, None)
+                self._cards_dirty.add(sid)
+                # Native reads can be absent or fail. Clear the obsolete Room overlay either way,
+                # then replace this honest Room-only card with the exact native card on this lap.
+                self._store_card(sid, self._room_card(sid, None), force=True)
         if lap_feed.get('refill_claude_reset'):
             self.card_cursor.pop('claude', None)
             for sid in [k for k in self.cards if seat_turn._store_of(k) == 'claude']:
@@ -1704,7 +1730,8 @@ class ClaudeList:
                 with self.lookup_lock:
                     in_flight = set(self.lookup_reads)
                 for sid in store_ids:
-                    if sid not in self.cards and sid not in in_flight:
+                    if ((sid in recovering and sid not in returned_ids)
+                            or (sid not in self.cards and sid not in in_flight)):
                         client.last_error = None
                         card = seat_turn.card(sid, fresh_if_stale=False)
                         if client.last_error is not None and client.last_error is self._host_error:
