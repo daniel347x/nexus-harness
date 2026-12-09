@@ -750,8 +750,16 @@ def collector_autonomous_sites(host_text, collector_text):
     return sorted(set(found))
 
 
-def test_no_syncer_fallback_mode():
-    """Planted violations must bite even before the R2 live-repository negative can pass at G5."""
+def syncer_fallback_references(root):
+    """Scan every production Python file, including catalog callers, for retired durability vocabulary."""
+    return sorted(f"{path.relative_to(root).as_posix()}:{number}"
+                  for path in python_files(root) if not _is_test(path.relative_to(root).as_posix())
+                  for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                  if "_fall_back" in line or "fallen_back" in line)
+
+
+def test_no_syncer_fallback_mode(tmp_path):
+    """Reject planted runtime fallback paths and obsolete production callers, preserving startup selection."""
     assert syncer_fallback_sites("class Syncer:\n    mode = 'group'\n") == []
     for text in (
         "class Syncer:\n    def _fall_back(self): pass\n",
@@ -762,6 +770,17 @@ def test_no_syncer_fallback_mode():
         assert syncer_fallback_sites(text)
     path = SCRIPTS / "claude_headless" / "syncer.py"
     assert syncer_fallback_sites(path.read_text(encoding="utf-8")) == []
+    assert syncer_fallback_references(SCRIPTS) == []
+    catalog = tmp_path / "claude_headless" / "catalog"
+    catalog.mkdir(parents=True)
+    planted = catalog / "cards.py"
+    for text in ("state = 'fallen_back'\n", "def f(s): s._fall_back('slow')\n"):
+        planted.write_text(text, encoding="utf-8")
+        assert syncer_fallback_references(tmp_path) == ["claude_headless/catalog/cards.py:1"]
+    planted.unlink()
+    (catalog / "test_cards.py").write_text("state = 'fallen_back'\n", encoding="utf-8")
+    (catalog / "startup.py").write_text("_start_mode = 'inline'\nMODES = ('inline', 'group')\n", encoding="utf-8")
+    assert syncer_fallback_references(tmp_path) == []
 
 
 def test_no_collector_autonomous_close_or_stalled_promotion():

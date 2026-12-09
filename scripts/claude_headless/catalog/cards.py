@@ -527,11 +527,11 @@ class Cards:
         return bool(self.work or self.stale or self.pending)
 
     def step_budget(self):
-        """This step's work budget, by the host's sync mode now ([ap:BQKQDF] 128(1)): ``STEP_SECONDS_GROUP`` while
-        line R2's group sync runs (the commit writes the log only), else ``STEP_SECONDS`` (inline, or after a fall
-        back: each commit is a sync, so fewer, larger steps)."""
+        """Use ``STEP_SECONDS_GROUP`` with an attached group Syncer ([ap:BQKQDF] 128(1)).
+        Explicit startup inline mode attaches no Syncer and uses ``STEP_SECONDS``:
+        each commit synchronizes, so its work steps are fewer and larger."""
         syncer = getattr(self.host, 'syncer', None)
-        return STEP_SECONDS_GROUP if syncer is not None and syncer.state != 'fallen_back' else STEP_SECONDS
+        return STEP_SECONDS_GROUP if syncer is not None else STEP_SECONDS
 
     # @beacon[
     #   id=opc@Cards.step,
