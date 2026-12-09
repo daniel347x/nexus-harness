@@ -2,6 +2,7 @@
 
 **Companion topics:** `opc-view`, retaining `opc-pane`.
 **External NEXUS topics:** `nexus--broker`, `ra-carto-jobs`, `ra-workflowy-cache`.
+**CLI `oc.sh view` / NOW / boom readers:** this document covers the desktop/`/m` NEXUS View render controller and refresh-activity observer; CLI session, program, NOW, running, and boom reader architecture (Room-backed across Claude, OpenCode, and Neon) lives in [opc-addressing.md](opc-addressing.md).
 
 Desktop and `/m` retain one render controller and held document. One pending
 View observer now reads refresh evidence independently of MCP initialization.
