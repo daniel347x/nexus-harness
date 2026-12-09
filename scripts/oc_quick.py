@@ -10,7 +10,8 @@ r"""oc_quick.py — launch a quick or job-seeded full program in one command (�
 
 For a full program, replace --route and all worker/fork flags with --full [--brief-file B].
 The job stays the contract; B holds Dan's shape words for the Conductor alone. The launcher
-creates the root, card, job and optional Brief, then starts an INIT Conductor, never a worker.
+creates the root, job and optional Brief, writes the root note and first-child card, then starts an INIT Conductor,
+never a worker.
 The Conductor writes the StageConfiguration from that job. --dry-run shows the records and ignition.
 
 T holds the title, A the authority, P the purpose and O one Owed item. Each file is written first.
@@ -43,8 +44,7 @@ Everything is checked before the first write:
 Then, in order:
   1. the program root: a local Anchor Dock under --parent titled `⚡ QUICK PROGRAM · ‹title›`, with an AP-ID and the five
      tags of a Manager-created program root (prog-root · sift-programs--expand · sift-sessions--suppress ·
-     curated--suppress · meta-meta--suppress); left unstarred, then its Purpose card
-      before the job (a failed card warns with the repair command and never blocks the launch);
+     curated--suppress · meta-meta--suppress); left unstarred;
   2. the job: `⚡ QUICK · ‹title›` under the root (AP-ID, tag prog-result), its note the job file, verbatim;
   3. fork and fresh routes: the worker starts NOW, before the Conductor, so the work begins as this command returns
      (oc_seat.start_quick_fork / start_quick). A failed start is recorded in quick_state and left to the Conductor.
@@ -54,7 +54,9 @@ Then, in order:
      field the boom's orientation frame reads; first step: prepare and run the bounded job with its useful
      support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
      profile quick; `row` the job's codebook row, which the Conductor passes to the workers it starts) and quick_state
-     (running with its worker, or seeded; no support runs or history summary yet);
+     (running with its worker, or seeded; no support runs or history summary yet). After that write is acknowledged,
+     write the Purpose card and place it first among the children (a failed card warns with the repair command and
+     never blocks the Conductor launch);
   5. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
      verifies the session, ignites it and binds it. Not confirmed, it prints the one way to finish: the same launch
      again, which starts the Conductor if none was created, binds the Claude Conductor an earlier attempt created and
@@ -519,10 +521,10 @@ async def check(a, job_text: str) -> dict:
 #   id=oc-quick@create_home,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a program-kind quick or full root without an automatic star, write its first-child card, then capture the verbatim job as socket or spec and the optional shape Brief as brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition. Stars and Keep remain Dan's choices.,
+#   comment=Create a program-kind quick or full root without an automatic star, then capture the verbatim job as socket or spec and the optional shape Brief as brief. Return root and job handles, with the Brief handle on the launch namespace for row 001 and its ignition; the birth card follows the acknowledged canonical root note in write_root. Stars and Keep remain Dan's choices.,
 # ]
 async def create_home(a, job_text: str) -> tuple[str, str, str]:
-    """Create an unstarred root, card, job and optional full Brief → (root AP-ID, root uuid, job AP-ID).
+    """Create an unstarred root, job and optional full Brief → (root AP-ID, root uuid, job AP-ID).
     Pass each record's kind; keep the optional shape Brief's handle as a.brief_handle for launch."""
     full = getattr(a, "full", False)
     async with Workflowy() as wf:
@@ -536,7 +538,6 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
         root = reply_ap(j)
         if not root:
             raise SystemExit(f"❌ assigning the root's AP-ID returned none (root {root_uuid}): {json.dumps(j)[:300]}")
-        await write_birth(wf, root, purpose=a.purpose, owed=a.owed, by=a.card_by, kind='full' if full else 'quick')
         j = await wf_call(wf, "anchor", "point.capture", {"parent_handle": root_uuid,
                       "name": f"{'📋 Job' if full else '⚡ QUICK'} · {a.title}", "content": job_text, "ap_id": "auto",
                       "tags": ["prog-spec--expand"] if full else ["prog-result"],
@@ -554,10 +555,21 @@ async def create_home(a, job_text: str) -> tuple[str, str, str]:
     return root, root_uuid, job
 
 
-async def write_root(root: str, note: str, *, full: bool = False):
-    """Write the machine root note; this launcher writes no Board row for either kind of program."""
+# @beacon[
+#   id=oc-quick@write_root,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Acknowledge the canonical root note before calling the ordinary birth-card writer on the same client; ProgramCards retains its identity validator and first-child placement. A card failure keeps the root and job and reports the existing repair command without blocking the Conductor.,
+# ]
+async def write_root(root: str, note: str, *, purpose: str, owed=None, by: str = 'launcher', full: bool = False):
+    """Write the canonical identity, then its first-child card; never publish a birth card against an empty root.
+
+    The ordinary best-effort card writer owns card failures and repair messages. A failed root write reaches no card.
+    This launcher writes no Board row for either kind of program.
+    """
     async with Workflowy() as wf:
         await wf_call(wf, "node", "edit", {"node_handle": root, "note": note, "return_diff": False})
+        await write_birth(wf, root, purpose=purpose, owed=owed, by=by, kind='full' if full else 'quick')
 
 
 # ----------------------------------------------------------------------------- main
@@ -567,7 +579,7 @@ async def write_root(root: str, note: str, *, full: bool = False):
 #   id=oc-quick@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker, without starring new programs. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, print a concise launch receipt without echoing authority prose, bars or child oc_launch chatter on success, carry the same Contract C receipt and root fact through under --json, and preserve root/card/job order and the final wake line.,
+#   comment=Launch quick routes including native quick worker aliases, or a job-seeded full program with no worker, without starring new programs. Reuse Purpose runtime queue and SkyView checks, skip irrelevant file-based Kimi checks for native aliases, consume oc_launch's --json receipt rather than parsing printed sid/CREATED lines, print a concise launch receipt without echoing authority prose, bars or child oc_launch chatter on success, carry the same Contract C receipt and root fact through under --json, and write the canonical root note before its first-child card while preserving the final wake line.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Launch one quick or job-seeded full program, including a registered native quick worker.
@@ -668,6 +680,12 @@ def main(argv: list[str] | None = None) -> int:
     return rc
 
 
+# @beacon[
+#   id=oc-quick@_run_quick,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and write its first-child card before launching the Conductor. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
+# ]
 def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
     # ---- local checks
@@ -839,13 +857,13 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
             record = f"worker start failed at launch: {str(e)[:300]}"
             print(f"⚠️  {record}: the Conductor will start it (state seeded)")
 
-    # ---- 4. the root note (the card tracks the program; no Board row)
+    # ---- 4. the canonical root note, then the card (no Board row)
     note = root_note_text(root=root, job=job, parent=parent, route=a.route, map_handles=map_handles, worker=a.worker,
                           fork_from=fork_from, before=before, authority=a.authority,
                           state=state, worker_sid=worker_sid, record=record, now=now, day=day, row=a.row,
                           skyview=skyview,
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
-    asyncio.run(write_root(root, note, **({"full": True} if a.full else {})))
+    asyncio.run(write_root(root, note, purpose=a.purpose, owed=a.owed, by=a.card_by, full=a.full))
     if worker_limit:
         import oc_receipt
         rec.update(outcome="failed", bound=False, ignited=False,

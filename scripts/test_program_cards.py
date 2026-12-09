@@ -101,14 +101,20 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_card_write_checks_missing_identity_but_keeps_legacy_cards_writable(tmp_path):
+@pytest.mark.parametrize("root_note,problem", [
+    ("", "missing program_interface"),
+    (quick_note(), "missing program_interface"),
+    ("```yaml\nprogram_interface:\n  seal: [\n```", "program_interface does not parse"),
+])
+def test_card_write_checks_missing_identity_but_keeps_legacy_cards_writable(tmp_path, root_note, problem):
     wf = Workflowy()  # The original hand-made fixture has policy/quick_state but no program_interface.
+    wf.root["note"] = root_note
     warnings = []
     cards = pc.ProgramCards(tmp_path / "cards", tmp_path / "locks", warn=warnings.append)
     card = run(cards.write(wf, ROOT, by="Manager", purpose="A hand-made scratch program."))
     assert card["core"] == CORE
-    assert len(warnings) == 1 and "missing program_interface" in warnings[0] and "records_check" in warnings[0]
-    assert "program_interface" not in wf.root["note"]  # no invented identity or authorization
+    assert len(warnings) == 1 and problem in warnings[0] and "records_check" in warnings[0]
+    assert wf.root["note"] == root_note  # no invented identity or authorization
 
 
 @pytest.fixture(autouse=True)
