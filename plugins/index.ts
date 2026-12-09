@@ -1,7 +1,7 @@
 /**
  * index.ts — native OpenCode directory plugin package entry for opencode-companion.
  *
- * Loads all eleven companion plugins in deterministic lexical order from the bound
+ * Loads all twelve companion plugins in deterministic lexical order from the bound
  * commit snapshot, rolls back partial cleanups on setup failure, and registers the
  * opencode-companion.source/status RPC only after every child plugin succeeds.
  */
@@ -14,6 +14,7 @@ import McpFetchTimeoutPlugin, { getCapturedFetchSource } from "./mcp-fetch-timeo
 import OpenAIUsageTapPlugin, { getObserverSource } from "./openai-usage-tap.ts"
 import ReadableProsePlugin from "./readable-prose.ts"
 import RelayLegGuardPlugin from "./relay-leg-guard.ts"
+import RetiredConductorGuardPlugin from "./retired-conductor-guard.ts"
 import RunOnSafeguardPlugin from "./runon-safeguard.ts"
 import ToolOutputStubPlugin from "./tool-output-stub.ts"
 import { pluginDir, sourceIdentity } from "./source-context.ts"
@@ -28,6 +29,7 @@ const CHILD_PLUGINS = [
   OpenAIUsageTapPlugin,
   ReadableProsePlugin,
   RelayLegGuardPlugin,
+  RetiredConductorGuardPlugin,
   RunOnSafeguardPlugin,
   ToolOutputStubPlugin,
 ] as const
@@ -59,7 +61,7 @@ async function runCleanupsReverse(cleanups: Array<() => unknown | Promise<unknow
 //   id=opc-plugin@CompanionPluginBundle,
 //   slice_labels=opc-runtime-code,
 //   kind=ast,
-//   comment=Native OpenCode directory plugin entry loading all eleven companion plugins in deterministic order from the bound commit snapshot and registering opencode-companion.source/status RPC only after complete setup.,
+//   comment=Native OpenCode directory plugin entry loading all twelve companion plugins in deterministic order from the bound commit snapshot and registering opencode-companion.source/status RPC only after complete setup.,
 // ]
 const CompanionPluginBundle = {
   id: "opencode-companion.bundle",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record a Conductor-authored stop and, for a context hand-over, seat its successor."""
+"""Record a stop through the fenced bookkeeping owner and, for a context hand-over, seat its successor."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,7 @@ def parser():
 
 
 async def run(args, *, runtime=None):
+    """The executor checks the old caller's program hold before any stop, tidy or successor effect."""
     if args.file != "-":
         path = Path(args.file)
         if not path.is_absolute():
@@ -191,7 +192,7 @@ def render(receipt):
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public hand-over command executes the authored facts file (or stdin) by default or prints a concise read-only plan summary (--json prints the full structured plan or receipt); expose concise receipts, actual successor evidence, projected/actual sizes and recovery details without dumping state/report payloads or weakening doubtful-launch recovery.,
+#   comment=The public hand-over adapter delegates writes to execute_handoff and propagates its retired-Conductor exit 5 before stop or successor effects. Keep read-only dry-run plans, concise receipts, actual successor evidence and existing doubtful-launch recovery.,
 # ]
 def main(argv=None):
     """The shared engine owns the operation; this adapter reads, prints and maps exits."""

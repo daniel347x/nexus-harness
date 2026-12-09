@@ -5474,10 +5474,27 @@ class Runtime:
         return {'callback_id': key, 'response_text': hook['response_text']}
 
     # @beacon[
+    #   id=opc@Runtime.retired_conductor_refusal,
+    #   slice_labels=opc-manager,opc-addressing,
+    #   kind=ast,
+    #   comment=The Neon side of the retired-Conductor fence: one Workflowy MCP call (native mcp_workflowy_* or lazy call_mcp_tool) from a session whose birth is a Conductor with a bound program is answered by index-only Room.holds through the shared conductor_fence, returning the canonical refusal for a mutating call and None for every other role, read-only verb and pass.,
+    # ]
+    def retired_conductor_refusal(self, session, call):
+        """The canonical refusal for one retired Conductor's mutating Workflowy call, or None."""
+        try:
+            from conductor_fence import workflowy_refusal
+            return workflowy_refusal(session.record, session.record.get('execution_id') or session.sid,
+                                     call.get('name'), call.get('args'))
+        except Exception as error:  # a guard failure never becomes a refusal or a broken hook answer
+            self.store.agy_event(session.sid, session.record['generation'], 'retired_conductor_guard_error',
+                                 {'failure': type(error).__name__})
+            return None
+
+    # @beacon[
     #   id=opc-manager@Runtime.pre_tool,
     #   slice_labels=opc-manager,opc-claude-seats,
     #   kind=ast,
-    #   comment=Deny every native schedule and retain its de-duplicated generation denial (only an unhonoured deny latches an effective hook); retain shared shell policy, Manager invocation bindings, and Workflowy's lexical injector, uncertain-effect rule and open call native step tracking.,
+    #   comment=Deny every native schedule and retain its de-duplicated generation denial (only an unhonoured deny latches an effective hook); retain shared shell policy, Manager invocation bindings, the retired-Conductor refusal before any Workflowy call, and Workflowy's lexical injector, uncertain-effect rule and open call native step tracking.,
     # ]
     async def pre_tool(self, session, payload, raw, response, cursor):
         """Deny native schedule; otherwise apply shared shell policy, bind a self-call, or inject and track one open Workflowy invocation."""
@@ -5530,6 +5547,12 @@ class Runtime:
             return None
         if not workflowy_call(call) or not isinstance(call.get('id'), str):
             return None
+        refusal = self.retired_conductor_refusal(session, call)
+        if refusal:
+            self.store.agy_event(session.sid, session.record['generation'], 'retired_conductor_guard',
+                                 {'tool_call_id': call['id'], 'hook_cursor': cursor, 'tool_name': call.get('name'),
+                                  'refusal': refusal})
+            return canonical({'decision': 'deny', 'reason': refusal})
         args_raw = member_raw(raw, 'toolCall', 'args')
         lazy = call['name'] == 'call_mcp_tool'
         input_raw = member_raw(args_raw, 'Arguments') if lazy else args_raw

@@ -28,6 +28,7 @@ import threading
 import uuid
 
 import native_surface
+from proc_witness import proc_witness
 
 from .errors import (ADMISSION_MISSING, DURABILITY_UNAVAILABLE, EXECUTION_EXISTS, EXECUTION_NOT_FOUND,
                      FORK_UNAVAILABLE, INPUT_PENDING, INVALID_LIST_CURSOR, NATIVE_NOT_READY, OPERATION_FAILED,
@@ -77,13 +78,23 @@ SYSTEM_SUBTYPES = native_surface.names('claude', 'system_subtype')
 TASK_SUBTYPES = ('task_started', 'task_updated', 'task_progress', 'background_tasks_changed', 'task_notification')
 """The `system` subtypes that carry native task lifetime; one tuple, so `subtype` is only ever a membership test."""
 ROOT_SEARCH_HOOK = 'root-search-guard'
-INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': '|'.join(
+RETIRED_CONDUCTOR_HOOK = 'retired-conductor-guard'
+RETIRED_CONDUCTOR_TOOLS = ('mcp__workflowy__node', 'mcp__workflowy__anchor', 'mcp__workflowy__tag')
+"""The mutating Workflowy MCP tools the second PreToolUse entry names: their read-only verbs stay allowed."""
+INITIALIZE_HOOKS = {'PreToolUse': [
+    {'matcher': '|'.join(
         tool for tool in ('Bash', 'Grep', 'Glob') if tool in native_surface.names('claude', 'tool', status='consumed')),
-    'hookCallbackIds': [ROOT_SEARCH_HOOK], 'timeout': 3600}]}
-"""The host's own SDK hook, registered by every launch's initialize: Claude Code then sends every Bash, Grep
+     'hookCallbackIds': [ROOT_SEARCH_HOOK], 'timeout': 3600},
+    {'matcher': '|'.join(
+        tool for tool in RETIRED_CONDUCTOR_TOOLS if tool in native_surface.names('claude', 'tool', status='consumed')),
+     'hookCallbackIds': [RETIRED_CONDUCTOR_HOOK], 'timeout': 3600}]}
+"""The host's own SDK hooks, registered by every launch's initialize: Claude Code then sends every Bash, Grep
 and Glob call (auto-approved ones included) as a hook_callback with the folder its shell stands in, before
 any permission check (NativeSession.hook_callback: the root-search guard, docs/root-search-guard.md, and on
-Bash the delete guard, docs/delete-guard.md). A later initialize without
+Bash the delete guard, docs/delete-guard.md). The second entry is a deny-only guard, never an injector: it
+sends the mutating Workflowy tools (node, anchor, tag) and NativeSession.retired_conductor_hook answers a
+Conductor whose program a successor now holds with the canonical refusal before Workflowy runs; read-only
+verbs and every other role pass untouched. A later initialize without
 `hooks` (the collector's readback) keeps it; one with `hooks` replaces it. Callback hooks are not settings:
 the effective-settings readback carries none. The host answers at once while present; the one-hour callback
 budget lets the generation wait through a host gap. A host that stopped answering for `timeout` (3600 s)
@@ -107,6 +118,14 @@ def fresh_root_search_witness(generation):
     """A generation's root-search hook witness before its first Bash/Grep/Glob call (NativeSession.root_search_witness)."""
     return {'generation': generation, 'seen_answering': False, 'answered': 0, 'denied': 0, 'results_checked': 0,
             **{name: 0 for name in ROOT_SEARCH_FLAGS}, 'flags': {}}
+
+
+def hook_response(rid, denial):
+    """One PreToolUse callback answer: deny with the reason, or an empty answer (no opinion)."""
+    answer = ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                      'permissionDecisionReason': denial}} if denial else {})
+    return ('{"type":"control_response","response":{"subtype":"success","request_id":' +
+            json.dumps(rid) + ',"response":' + json.dumps(answer) + '}}')
 
 
 def native_id(value):
@@ -195,15 +214,14 @@ def released_receipt(receipt):
 
 
 def witness(pid):
-    try:
-        stat = Path(f'/proc/{pid}/stat').read_text()
-        fields = stat[stat.rfind(')') + 2:].split()
-        if fields[0] == 'Z':
-            return None
-        return {'pid': pid, 'start_ticks': fields[19],
-                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip()}
-    except (FileNotFoundError, ProcessLookupError):
+    """One live process's identity witness in the host's recorded shape, or None when it is not live.
+
+    The reading is `scripts/proc_witness.py` (zombies in Z or X, absent PIDs and a foreign boot are none);
+    `start_ticks` keeps its historical string spelling so every stored `process_witness` compares unchanged."""
+    proof = proc_witness(pid)
+    if proof is None:
         return None
+    return {'pid': proof['pid'], 'start_ticks': str(proof['start_ticks']), 'boot_id': proof['boot_id']}
 
 
 def owner_lock(path, inherited_fd=None):
@@ -2172,7 +2190,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native hook_callback at once (the PreToolUse hook registered at initialize): denies root searches and enforces delete guard, stores compact canonical v2 permission records with typed request_ref (preserving outer-frame source_path) and compares duplicate request IDs via view='decision' SHA-256 without raw reads.,
+    #   comment=Answers every native hook_callback at once (both PreToolUse hooks registered at initialize): denies root searches and enforces delete guard, hands a retired-conductor-guard callback to NativeSession.retired_conductor_hook, stores compact canonical v2 permission records with typed request_ref (preserving outer-frame source_path) and compares duplicate request IDs via view='decision' SHA-256 without raw reads.,
     # ]
     def hook_callback(self, event, text, cursor, *, source_path=()):
         request = event.get('request', {})
@@ -2202,6 +2220,8 @@ class NativeSession:
                          {'request_id': rid, 'duplicate': True})
             return
         tool_use_id = request.get('tool_use_id') or hook_input.get('tool_use_id')
+        if request.get('callback_id') == RETIRED_CONDUCTOR_HOOK:
+            return self.retired_conductor_hook(request, hook_input, rid, cursor, req_raw, req_ref, tool_use_id)
         refusal = cwd = deleting = None
         judged = (request.get('callback_id') == ROOT_SEARCH_HOOK
                   and hook_input.get('hook_event_name') == 'PreToolUse')
@@ -2222,10 +2242,7 @@ class NativeSession:
             self.root_search_hooked[tool_use_id] = behavior
             if len(self.root_search_hooked) > 1024:
                 self.root_search_hooked.pop(next(iter(self.root_search_hooked)))
-        answer = ({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                          'permissionDecisionReason': denial}} if denial else {})
-        response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
-                        json.dumps(rid) + ',"response":' + json.dumps(answer) + '}}')
+        response_raw = hook_response(rid, denial)
         records = {**({'root_search': refusal.record()} if refusal else {}),
                    **({'delete_guard': deleting.record} if deleting else {})}
         body = {'request_id': rid, 'request_cursor': cursor, 'decision_generation': self.generation,
@@ -2244,6 +2261,34 @@ class NativeSession:
             self.root_search_witness(cursor, answered=behavior, tool=hook_input.get('tool_name'),
                                      tool_use_id=tool_use_id, condition='cwd_missing' if (
                                          not isinstance(hook_input.get('cwd'), str) and not others_running) else None)
+        self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    # @beacon[
+    #   id=opc@NativeSession.retired_conductor_hook,
+    #   slice_labels=opc-claude-seats,opc-addressing,
+    #   kind=ast,
+    #   comment=Answers one retired-conductor-guard PreToolUse callback: a Conductor or its fork with a bound program is answered by index-only Room.holds through conductor_fence.workflowy_refusal, so a mutating Workflowy call is denied with the canonical refusal before Workflowy runs while read-only verbs, every other role and a guard failure pass untouched.,
+    # ]
+    def retired_conductor_hook(self, request, hook_input, rid, cursor, req_raw, req_ref, tool_use_id):
+        """Deny a retired Conductor's mutating Workflowy call; every other call is no opinion."""
+        denial = None
+        try:
+            from conductor_fence import workflowy_refusal
+            denial = workflowy_refusal(self.record, 'cc-' + self.sid, hook_input.get('tool_name'),
+                                       hook_input.get('tool_input'))
+        except Exception as error:  # a guard failure never becomes a refusal or a broken hook answer
+            self.event('retired_conductor_guard_error', {'request_id': rid, 'failure': type(error).__name__})
+        response_raw = hook_response(rid, denial)
+        body = {'request_id': rid, 'request_cursor': cursor, 'decision_generation': self.generation,
+                'request_raw': req_raw, 'kind': 'hook_callback', 'callback_id': request.get('callback_id'),
+                'tool_name': hook_input.get('tool_name'), 'tool_use_id': tool_use_id,
+                'hook_cwd': hook_input.get('cwd'), 'cwd_known': isinstance(hook_input.get('cwd'), str),
+                'behavior': 'deny' if denial else 'no_opinion', 'response_raw': response_raw,
+                **({'retired_conductor_guard': {'reason': denial}} if denial else {})}
+        self.store.permission(self.sid, self.generation, rid, body, view='decision', request_ref=req_ref)
+        self.event('retired_conductor_guard', {'request_id': rid, 'tool_name': hook_input.get('tool_name'),
+                   'tool_use_id': tool_use_id, 'request_cursor': cursor, 'denied': bool(denial),
+                   **({'reason': denial} if denial else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
 
     # @beacon[

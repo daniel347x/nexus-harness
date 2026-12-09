@@ -25,6 +25,187 @@ def room_over(store, *, meta=None):
     return Room.over(store, meta=meta or Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
 
 
+def _f2_member(sid="ses_impl", *, row="IMPL.primary", kind="seat", at=T0 - 30,
+               socket=S, accepted=True, phase="done", **changes):
+    """Local F2 fixture: producer factories remain unchanged."""
+    card = make_card1(sid, phase=phase, program=P, socket=socket)
+    facts = {"card1": card, "metadata": {"kind": kind, "program": P, "row": row},
+             "qualifying_assignments": [{"input": "msg_launch", "at": at, "kind": "launch", "socket": socket}]
+             if accepted else []}
+    return {"id": sid, "backend": "opencode", "program": P, "socket": socket, "kind": kind,
+            "created": at - 1, "recency": at + 1, "role": row, "facts": facts, **changes}
+
+
+def test_f2_program_work_facts_and_clock_passes_are_real_read_only_room_projections(monkeypatch):
+    from engine.alloc import Allocator
+    import oc_seat_posture
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    rows = [_f2_member(phase="running"), _f2_member("ses_clock", row="ANALYST.wallclock", at=T0 - 20),
+            _f2_member("ses_old_tower", row="ANALYST.wallclock", at=T0 - 10,
+                       title="⚡ QUICK · THE TOWER · old flight"),
+            _f2_member("ses_tower", row="ANALYST.tower", at=T0 - 5, phase="running")]
+    store = make_meta_store(sessions=rows, programs=[{"handle": P, "kind": "quick"}])
+    Allocator(store).set_policy(P, source="seed", updated_by="fixture")
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    answer = room_over(store).program(P, index_only=True)
+    assert_envelope(answer)
+    facts, passes = answer["data"]["work_facts"], answer["data"]["clock_passes"]
+    assert facts["coverage"] == "complete" and facts["active_qualifying"] is True
+    assert [u["id"] for u in facts["qualifying_units"]] == ["ses_impl:msg_launch"]
+    assert facts["latest_at"] == T0 - 30
+    assert [r["session"] for r in passes["passes"]] == ["ses_clock"]
+    assert passes["latest"]["session"] == "ses_clock" and passes["running"] is None
+    assert passes["excluded_towers"] == ["ses_old_tower", "ses_tower"]
+    assert answer["data"]["allocator"]["state"] == "active"
+    assert not any(s.lstrip().upper().startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "BEGIN"))
+                   for s in statements)
+
+
+@pytest.mark.parametrize("kind", [
+    "helper", "seat_fork", "conductor", "conductor_fork", "manager", "manager_fork", "standing",
+    "warm", "boom", "finder", "desk", "proxy", "claim-writer", "engine-daily", "desk_report", "probe",
+])
+def test_f2_qualifying_optimizer_work_excludes_support_kinds(kind):
+    from engine.meta import rules
+    assert rules.qualifying_optimizer_work(_f2_member(kind=kind), {S: {"socket": S}}, P) == []
+
+
+@pytest.mark.parametrize("row", [
+    "ANALYST.wallclock", "ANALYST.tower", "PREPASS", "SURVEY", "CONSOLIDATOR", "READER.planner",
+    "RECON_FALLBACK", "PROMPT_AUTHOR", "AUDIT_IMPL.findings", "AUDIT_OTHER.adjudicator",
+    "MGR_TOOL.desk_report", "FORKLIFT", "CONDUCTOR", "HELPER.quick",
+])
+def test_f2_qualifying_optimizer_work_excludes_support_rows(row):
+    from engine.meta import rules
+    assert rules.qualifying_optimizer_work(_f2_member(row=row), {S: {"socket": S}}, P) == []
+
+
+def test_f2_qualifying_work_requires_matching_stamp_acceptance_and_no_reading_origin():
+    import copy
+    from engine.meta import rules
+    row = _f2_member()
+    for key, value in (("program", None), ("program", "[ap:OTHER1]"), ("fork_source", "manager"),
+                       ("forklift", True), ("parent_seat", "ses_parent"), ("support", True)):
+        changed = copy.deepcopy(row)
+        changed["facts"]["metadata"][key] = value
+        assert rules.qualifying_optimizer_work(changed, {S: {"socket": S}}, P) == []
+    assert rules.qualifying_optimizer_work(_f2_member(accepted=False), {S: {"socket": S}}, P) == []
+    assert rules.qualifying_optimizer_work(_f2_member(parent="ses_parent"), {S: {"socket": S}}, P) == []
+    assert rules.qualifying_optimizer_work(_f2_member(place="FORKLIFT"), {S: {"socket": S}}, P) == []
+    assert rules.qualifying_optimizer_work(row, {S: {"socket": S, "title": "SUPPORT · read only"}}, P) == []
+    failed = copy.deepcopy(row)
+    failed["facts"]["card1"].update(generation=0, faults=[{"code": "launch_failed", "detail": {}}])
+    assert rules.qualifying_optimizer_work(failed, {S: {"socket": S}}, P) == []
+
+
+@pytest.mark.parametrize("row", ["RESEARCH.implementation", "PROSE.report", "unknown"])
+def test_f2_bound_implementer_research_prose_and_unknown_seats_qualify(row):
+    from engine.meta import rules
+    assert rules.qualifying_optimizer_work(_f2_member(row=row), {S: {"socket": S}}, P)
+    assert not rules.qualifying_optimizer_work(_f2_member(row=row), {}, P)
+    assert rules.qualifying_optimizer_work(_f2_member(row=row, socket=P), {}, P)
+
+
+def test_f2_non_manager_implementer_fork_is_not_blanket_excluded():
+    from engine.meta import rules
+    member = _f2_member(kind="fork")
+    member["facts"]["metadata"]["fork_source"] = "worker"
+    assert rules.qualifying_optimizer_work(member, {S: {"socket": S}}, P)
+
+
+def test_f2_clock_projection_excludes_each_tower_identity_without_state():
+    from engine.meta import rules
+    rows = [_f2_member("ses_real", row="ANALYST.wallclock"),
+            _f2_member("ses_new", row="ANALYST.tower"),
+            _f2_member("ses_legacy", row="ANALYST.wallclock", title="⚡ QUICK · THE TOWER · old"),
+            _f2_member("ses_marked", row="ANALYST.wallclock"),
+            _f2_member("ses_history", row="ANALYST.wallclock")]
+    rows[3]["facts"]["metadata"]["optimizer_mode"] = "tower"
+    projected = rules.clock_passes(rows, tower_history=["ses_history"], coverage="complete")
+    assert [p["session"] for p in projected["passes"]] == ["ses_real"]
+    assert projected["excluded_towers"] == ["ses_history", "ses_legacy", "ses_marked", "ses_new"]
+
+
+def test_f2_legacy_tower_is_excluded_under_the_actual_program_seat_title_wrapper():
+    from engine.meta import rules
+    from oc_seat import program_socket_title
+    socket = "[ap:TOWER1]"
+    name = f"{socket} ⚡ QUICK · THE TOWER · WALL-CLOCK OPTIMIZER · 12:00 UTC · quick-sol61-xhigh"
+    tail = program_socket_title(socket, None, agent="quick-sol61-xhigh", quick=True, source=(name, "", ""))
+    wrapped = f"{P}-001 ▸ ⚡ quick worker · {tail}"
+    projected = rules.clock_passes([_f2_member("ses_wrapped", row="ANALYST.wallclock", title=wrapped)],
+                                   coverage="complete")
+    assert projected["passes"] == [] and projected["excluded_towers"] == ["ses_wrapped"]
+
+
+def test_f2_work_coverage_is_partial_or_unknown_not_complete_when_a_feed_is_unreadable():
+    store = make_meta_store(sessions=[_f2_member()], programs=[{"handle": P, "kind": "quick"}],
+                            silent_feeds=["antigravity"])
+    assert room_over(store).program(P, index_only=True)["data"]["work_facts"]["coverage"] == "partial"
+    with store.write("meta") as tx:
+        for backend in ("claude", "opencode", "antigravity"):
+            index.set_silent(tx, backend, "fixture unreadable", now=T0)
+    assert room_over(store).program(P, index_only=True)["data"]["work_facts"]["coverage"] == "unknown"
+
+
+def test_f2_accepted_assignments_survive_refresh_restart_and_short_episode(monkeypatch):
+    from test_engine_meta import build, card, W1
+    meta, feeds, clock = build(registry=[])
+    assert meta.step(T0)["errors"] == []
+    feeds["claude"].put(card(W1, socket=S, created=T0 + 1, busy=True,
+                              labels={"kind": "seat", "program": P, "row": "IMPL.primary"}))
+    feeds["claude"].take_input(W1, "msg_one", {"v": 1, "kind": "launch"}, busy=False, recency=T0 + 2)
+    clock["now"] = T0 + 3
+    assert meta.step(clock["now"])["errors"] == []
+    accepted = index.session(meta.store, W1)
+    assert accepted["assignment"] == "msg_one" and accepted["assignment_at"] == T0 + 3
+    assert accepted["facts"]["qualifying_assignments"] == [
+        {"input": "msg_one", "at": T0 + 3, "kind": "resume", "socket": S}]
+    # A completed episode between two sweeps remains a durable input fact, even after native refresh.
+    feeds["claude"].put({**feeds["claude"].cards[W1], "recency": T0 + 4, "busy": False})
+    clock["now"] = T0 + 5
+    assert meta.step(clock["now"])["errors"] == []
+    assert index.session(meta.store, W1)["facts"]["qualifying_assignments"] == accepted["facts"]["qualifying_assignments"]
+    restarted = Meta(meta.store, feeds=feeds, clock=lambda: T0 + 6)
+    facts = restarted.program(P, index_only=True).work_facts
+    assert [u["id"] for u in facts["qualifying_units"]] == [f"{W1}:msg_one"]
+    assert facts["active_qualifying"] is False
+
+
+def test_f2_assignment_history_is_deduplicated_and_capped_at_newest_32():
+    from test_engine_meta import build, card, W1
+    meta, feeds, clock = build(registry=[])
+    meta.step(T0)
+    feeds["claude"].put(card(W1, socket=S, created=T0 + 1, busy=True,
+                              labels={"kind": "seat", "program": P, "row": "IMPL.primary"}))
+    for i in range(35):
+        feeds["claude"].take_input(W1, f"msg_{i:02d}", {"v": 1, "kind": "follow-up"},
+                                  busy=True, recency=T0 + i + 2)
+        clock["now"] = T0 + i + 3
+        meta.step(clock["now"])
+    history = index.session(meta.store, W1)["facts"]["qualifying_assignments"]
+    assert len(history) == 32
+    assert [e["input"] for e in history] == [f"msg_{i:02d}" for i in range(3, 35)]
+
+
+def test_f2_program_detail_and_listing_share_lifecycle_and_pause_without_writes():
+    """Conductor -041 steer: F2-A consumes these facts without a private Meta acquisition path."""
+    store = conductor_store()
+    room = room_over(store)
+    view = room.meta.program(P, index_only=True)
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    detail = room.program(P, index_only=True)["data"]
+    listed = next(row for row in room.programs()["items"] if row["program"] == P)
+    for row in (detail, listed):
+        assert row["lifecycle"] == (dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {})
+        assert row["pause"] == (dict(view.pause) if isinstance(view.pause, dict) else {})
+        assert row["paused"] == bool((view.pause or {}).get("in_force"))
+    assert not any(s.lstrip().upper().startswith(("CREATE", "ALTER", "INSERT", "UPDATE", "DELETE", "BEGIN"))
+                   for s in statements)
+
+
 def conductor_store(*, phase="done", gone=True, forgotten=False, silent=()):
     card = make_card1(N, phase=phase, owner_gone=gone, forgotten=forgotten,
                       lifetime_class="conductor", program=P, role="conductor")
@@ -697,7 +878,7 @@ def test_w1_f1_room_programs_filters_execution_bundle_and_keyset_pages():
     assert rows == sorted(rows, key=lambda r: (r["status"] != "running", r["program"]))
     for row in rows:
         assert set(row) == {"program", "name", "kind", "status", "paused", "holder", "turn_live", "quiet_since",
-                            "active_sessions", "open_legs", "counts"}
+                            "active_sessions", "open_legs", "counts", "lifecycle", "pause"}
         assert row["counts"]["active_sessions"] == len(row["active_sessions"])
         assert "turn_live" in row["holder"]
     assert all(r["status"] == "running" for r in room.programs(running=True)["items"])

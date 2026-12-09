@@ -483,7 +483,7 @@ def check_args(args) -> None:
 #   id=oc_pause@run,
 #   slice_labels=opc-basic,opc-history,opc-program-core,
 #   kind=ast,
-#   comment=Route pause and unpause through the existing seal lock while status asks Program Core fresh without writing; return the program-level pause reading and typed reply without confusing pause with native session completion.,
+#   comment=Route pause and unpause through the existing seal lock while status asks Program Core fresh without writing; refuse a Conductor that no longer holds the program before the lock; return the program-level pause reading and typed reply without confusing pause with native session completion.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """One pause, unpause or status; the contract's reply and exit code. With --json exactly one JSON object reaches
@@ -497,6 +497,9 @@ async def run(args: argparse.Namespace) -> int:
             reply.data.update(core=args.core, program=f"[ap:{args.core}]")
             if args.status:
                 return await show_status(args, reply)
+            if not args.dry_run:
+                from conductor_fence import require_conductor_hold
+                require_conductor_hold(f"[ap:{args.core}]")   # a retired Conductor pauses or unpauses nothing
             async with oc_seal.program_lock(args.core, oc_seal.LOCK_SECONDS):
                 return await act(args, reply)
         except Refusal as refusal:

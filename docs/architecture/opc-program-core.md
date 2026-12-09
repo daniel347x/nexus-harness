@@ -48,6 +48,11 @@ flowchart TD
     OBS --> FEEDS
     AGY --> FEEDS
     FEEDS --> NATIVE["Native phase and ownership / resumability"]
+    FEEDS --> ACCEPT["Accepted assigning input only<br/>assignment_at + newest 32 qualifying_assignments"]
+    ACCEPT --> WORK["rules.qualifying_optimizer_work<br/>stable sid:input units; support and Tower excluded"]
+    OC --> CLOCK["rules.clock_passes<br/>ANALYST.wallclock only; Tower birth/title/history excluded"]
+    CC --> CLOCK
+    AGY --> CLOCK
     NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set"]
     ASSESS --> LIFE["session_card.lifecycle_state over card/1 (rules.session_state delegates):<br/>starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
     LIFE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
@@ -60,7 +65,10 @@ flowchart TD
     ASSESS --> VIEW
     VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
     VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health"]
-    ROOM --> CLIROOM["oc.sh room: thirteen compact read-only questions<br/>entity pages 20, changes 100, explicit larger limits and cursors"]
+    WORK --> VIEW
+    CLOCK --> VIEW
+    ALLOC["alloc_program_policy + alloc_look_state<br/>Allocator sole writer"] --> ROOM
+    ROOM --> CLIROOM["oc.sh room: compact questions plus explicit allocator writes<br/>program.work_facts / clock_passes / allocator"]
 ```
 
 `vocab` names relationships; it does not allocate a native execution. A session's
@@ -119,7 +127,17 @@ holder authority is unknown, and it never falls back to Workflowy registry YAML.
 (`ensure()` and host RPC never run). `session_kinds.catalog()` is one immutable catalog
 over the single cache; `rules.worked_at` calls it once (0 stats with no members, 1
 otherwise). `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness that W1-F2
-consumers will use.
+consumers use; `host.witness` delegates to it too.
+`meta.index` step 7 adds `assignment_at`. Only an input the feed read and
+`rules.assigns` accepts appends immutable `{input, at, kind, socket}` evidence,
+deduplicated by input and capped at the newest 32. Registration alone is not work.
+`Meta._program_view` hoists one catalog for both pause and optimizer predicates;
+optimizer work is narrower than `worked_at`, retaining accepted implementation
+assignments and qualifying non-Manager implementer forks but excluding support.
+Room projects the sorted units and explicit complete/partial/unknown coverage.
+`rules.clock_passes` is the sole clock/Tower identity projection; a later Tower
+never becomes the last clock pass. [Optimizer clock](opc-optimizer-clock.md)
+owns cadence and typed local state, not identity or work facts.
 `Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
 preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
 member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`

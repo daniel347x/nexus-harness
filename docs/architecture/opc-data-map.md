@@ -38,7 +38,7 @@ flowchart LR
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
         HISTDB[("history/archive.sqlite3: sessions, bodies, facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
-        META[("engine.sqlite3 meta_sessions<br/>(rebuildable index, all three runtimes)")]
+        META[("engine.sqlite3 meta_sessions<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
     end
 
     subgraph PRG["Programs"]
@@ -47,6 +47,9 @@ flowchart LR
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(card copy + local-only stop, typed_wait, milestone)")]
         SEALS[("Library program-seals.jsonl + seal-queue.json")]
         ND[("nexus-data Git programs/ (readable copy)")]
+        ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
+        ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
+        OPT[("optimizer/programs/CORE.json: wallclock-state/2<br/>cadence only; per-program flock and pass-session CAS")]
     end
 
     subgraph REC["Sockets and records (anchor points)"]
@@ -97,6 +100,10 @@ flowchart LR
     UDB --> USE
     UDB --> LED
     KEEP --> META
+    CLI -->|"Allocator.set_policy / record_look"| ALLOC
+    ALLOC -.-> ROOM
+    META -.->|"accepted work; Tower-filtered clock passes"| ROOM
+    ROOM -.-> OPT
     KEEP --> MPROG
     KEEP --> KINDS
     KEEP --> INBOX
@@ -234,6 +241,8 @@ flowchart LR
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection | `Meta.step` |
+| Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
+| Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |

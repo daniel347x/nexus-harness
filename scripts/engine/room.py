@@ -115,6 +115,8 @@ def _program_data(view):
               "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
     return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
             "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
+            "lifecycle": dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {},
+            "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
             "turn_live": view.turn_live, "quiet_since": view.quiet_since,
             "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
             "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
@@ -125,7 +127,7 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Thirteen read-only questions over canonical Meta facts, declaration-driven standing SQL and the sole conversation reader. Session filters use live lifecycle projections, health uses pure queue readings to separate holder loss from late duties, and Store.reader never writes or migrates.,
+#   comment=Read-only questions over Meta facts, SQLite allocator policy and declaration-driven authority. Preserve live lifecycle filters, pure queue health and the sole conversation reader; program details add accepted work and clock passes. Unread allocator coverage is explicit and Store.reader never migrates.,
 # ]
 class Room:
     """One answer shape for existing facts, with no writer, migration or resident machinery."""
@@ -297,7 +299,12 @@ class Room:
         view = self.meta.program(p, fresh=fresh, index_only=index_only, sessions=sessions)
         reading = rules.acting_conductor(view)
         data = _program_data(view)
+        allocator = self.allocator(p)
+        data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
+                    work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records)
         items, more, next_cursor, session_stale = None, False, None, []
+        if data["allocator"] is None:
+            session_stale.append("allocator: " + (allocator.get("error") or {}).get("message", "unknown coverage"))
         if sessions:
             if fresh or include_history or (
                     not index_only and coverage_state(view.coverage.get("index")) == "not_indexed"):
@@ -337,6 +344,60 @@ class Room:
         return self._answer(data=data, items=items, coverage=view.coverage, more=more, cursor=next_cursor,
                             stale=[*session_stale, *([reading.why] if unknown else [])],
                             error=("unknown_coverage", reading.why) if unknown else None)
+
+    # @beacon[
+    #   id=engine-room@allocator,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Read effective allocator policy as policy plus global and program look closures plus Neon validation, retaining exact provenance and versions. Missing tables, unreadable rows or validation failure return unknown coverage with no migration or YAML read.,
+    # ]
+    def allocator(self, program: str | None) -> dict:
+        """Read policy and look closures only from admitted storage; programless work uses the global look."""
+        from .alloc import CoverageError, canonical_program, present, read_look, read_policy
+        try:
+            p = canonical_program(program) if program else None
+        except ValueError as error:
+            return self._answer(coverage={}, error=("invalid_argument", str(error)))
+        try:
+            if not present(self.store):
+                raise CoverageError("allocator tables are not present")
+            policy = read_policy(self.store, p) if p else None
+            global_look, program_look = read_look(self.store, p)
+            from oc_posture import METER_FAMILIES
+            from oc_seat_posture import neon_validation_closed
+            neon = neon_validation_closed()
+            where = {}
+            for family in (policy or {}).get("closed_families", []):
+                where.setdefault(family, []).append("policy")
+            look_closed, looks = set(), [r for r in (global_look, program_look) if r is not None]
+            for look in looks:
+                for account in set(look["hard_accounts"]) | set(look["closed_routes"]):
+                    meter = str(account).split(":", 1)[0]
+                    family = METER_FAMILIES.get(meter)
+                    if family is None:
+                        raise CoverageError(f"unknown allocator meter account: {account}")
+                    look_closed.add(family)
+                    label = f"look:{look['scope']}"
+                    if label not in where.setdefault(family, []):
+                        where[family].append(label)
+            if neon:
+                where.setdefault("neon", []).append("neon_validation")
+            data = {"program": p, "state": (policy or {}).get("state", "active"),
+                    "closed_families": sorted(where), "closed_sources": {k: where[k] for k in sorted(where)},
+                    "policy_closed": (policy or {}).get("closed_families", []), "look_closed": sorted(look_closed),
+                    "neon_validation_closed": neon, "role_seats": (policy or {}).get("role_seats", {}),
+                    "extra_seats": (policy or {}).get("extra_seats", []), "lines_cap": (policy or {}).get("lines_cap"),
+                    "line_summary": (policy or {}).get("line_summary"),
+                    "look_at": max((r["look_at"] for r in looks), default=None),
+                    "look_versions": {r["scope"]: r["version"] for r in looks},
+                    **{k: (policy or {}).get(k) for k in ("source", "updated_by", "updated_at")},
+                    "policy_version": (policy or {}).get("version")}
+            return self._answer(data=data, coverage={"allocator": "ok"})
+        except Exception as error:  # A failed validation is unknown authority, never an empty closure.
+            answer = self._answer(data=None, coverage={"allocator": "unknown"},
+                                  stale=[f"allocator: {error}"], error=("unknown_coverage", str(error)))
+            answer["ok"] = False
+            return answer
 
     # @beacon[
     #   id=engine-room@Room.programs,

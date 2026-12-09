@@ -113,6 +113,7 @@ import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 import oc_kimi_seats  # noqa: E402 — Kimi Code open-seat admission, separate from Claude quota
 import conductor_handoff_facts  # noqa: E402 — the optional typed hand-over facts appendix (U1 P4, §6.10)
 import gpt62_launch_guard  # noqa: E402 — Dan's resolved-model ruling for new Conductors
+from conductor_fence import require_conductor_hold  # noqa: E402 — the one retired-Conductor CLI fence
 from oc_card import resume_card
 import oc_receipt
 from oc_seal_status import sealed_now
@@ -835,7 +836,9 @@ async def run(args: argparse.Namespace) -> int:
     A --handoff-facts-file appends one factual Handoff facts block after the fixed
     ignition in the same first message; omitted, the ignition's bytes are unchanged.
     A seeded launch accepts only oc.sh quick's quick or job seed, before any write; this command creates no birth card
-    or star. Resume and self-resume retain their existing admission."""
+    or star. Resume and self-resume retain their existing admission. A Conductor caller must still hold the program
+    before the reserve (so a self-resume checks the old seat before its successor binds), and every bound launch seeds
+    the program's allocator policy row once through the alloc module's sole writer."""
     want_json = bool(getattr(args, "json", False))
     rec: dict = {"agent": CONDUCTOR_AGENT}
     try:
@@ -871,10 +874,34 @@ async def run(args: argparse.Namespace) -> int:
 
 
 # @beacon[
+#   id=oc-launch@seed_allocator_policy,
+#   slice_labels=opc-allocator,opc-engine,
+#   kind=ast,
+#   comment=Create a launched program's initial alloc_program_policy row once through the alloc module's sole writer: state active, no closed family, source seed and the caller's own session (or operator) as updated_by. An existing policy is never overwritten, and an unreadable engine is one warning, never a failed or half-written launch.,
+# ]
+def seed_allocator_policy(program: str) -> None:
+    """Seed `alloc_program_policy` once per program; an existing policy always wins, and a failure never unsets the bind."""
+    try:
+        from engine.alloc import Allocator, read_policy
+        from engine.store import Store
+        store = Store.open()
+        try:
+            if read_policy(store, program) is not None:
+                return
+            Allocator(store).set_policy(program, state="active", closed_families=[], source="seed",
+                                        updated_by=launched_by() or "operator")
+        finally:
+            store.close()
+    except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the policy row is bookkeeping
+        print(f"⚠️ {program}: the allocator policy row was not seeded "
+              f"({' '.join(str(error).split())[:160]}); the launch stands", file=sys.stderr)
+
+
+# @beacon[
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode create a fresh session then verify title model and agent before exact-message ignition and registry binding. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
+#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode create a fresh session then verify title model and agent before exact-message ignition and registry binding. A Conductor caller must still hold the program before the reserve or the successor bind, and a bound launch seeds the program's allocator policy row once. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -882,6 +909,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     core = ap_core(program)
     if not core:
         raise SystemExit(f"program handle must carry an AP-ID like [ap:XXXXXX] (got '{program}')")
+    if not getattr(args, "dry_run", False):
+        require_conductor_hold(f"[ap:{core.upper()}]")   # before the reserve, the row write or a successor bind
     rec["root"] = f"[ap:{core.upper()}]"
     if args.self_resume:
         args.resume = True  # a self-resume is always a resume
@@ -1597,6 +1626,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         rec["bound"] = True
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
+        seed_allocator_policy(f'[ap:{core.upper()}]')   # once per program; an existing policy is never overwritten
         from oc_allocator_queue import event
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not bool(qp),
                     resume=args.resume and not args.self_resume)

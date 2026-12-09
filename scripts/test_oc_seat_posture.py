@@ -239,6 +239,34 @@ def test_cached_ladders_are_the_fallback_when_the_page_read_fails(tmp_path, monk
     assert ladders == LADDERS and "cached copy" in source
 
 
+def test_closure_reads_real_room_policy_and_ignores_malformed_legacy(tmp_path, monkeypatch):
+    from engine.alloc import Allocator
+    from engine.room import Room
+    from engine.store import Store
+    store = Store.memory()
+    writer = Allocator(store)
+    writer.set_policy("[ap:PROG01]", source="seed", updated_by="fixture", closed_families=["go"],
+                      role_seats={"worker": "sol61-xhigh"}, lines_cap=2)
+    path = store.backup(tmp_path / "allocator.db")
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: cls(Store.reader(path))))
+    monkeypatch.setattr(sp, "neon_validation_closed", lambda: None)
+    # A legacy look may be malformed and cannot affect this SQLite-only reader.
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    (tmp_path / "state.json").write_text("not JSON")
+    answer = sp.closed_families("[ap:PROG01]")
+    assert answer.families == frozenset({"go"}) and answer.where == {"go": ["policy"]}
+    assert answer.seats == {"worker": "sol61-xhigh"} and answer.lines_cap == 2
+    assert answer.warning is None
+
+
+def test_closure_unreadable_engine_refuses_instead_of_empty_fallback(monkeypatch):
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", classmethod(
+        lambda cls: (_ for _ in ()).throw(OSError("fixture unreadable"))))
+    with pytest.raises(RuntimeError, match="allocator authority unreadable"):
+        sp.closed_families("[ap:PROG01]")
+
+
 STANDING = {"allocator_agent": {"preferred": ["opus55-max", "fable52-max"],
                                 "acceptable": "kimi31-max", "last_resort": ["sol62-high"]}}
 

@@ -1580,19 +1580,126 @@ def program_work(session: dict, program: str, *,
 #   id=engine-meta@worked_at,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Newest authored leg dispatch or qualifying member birth for pause termination; never keeper observation clocks. Hoist the immutable session-kind catalog once for nonempty members and perform no catalog stat for empty members.,
+#   comment=Newest authored leg dispatch or qualifying member birth for pause termination, separate from optimizer accepted-work facts. Reuse the enclosing program view's catalog or hoist one for nonempty standalone calls; no stat for empty members.,
 # ]
-def worked_at(legs, members, program: str) -> float | None:
+def worked_at(legs, members, program: str, *, catalog=None) -> float | None:
     """The newest record time of this program's real work (§5.2): its legs' ``dispatched_at`` (each socket node's
     created time) and the ``created`` time of each member ``program_work`` counts; never a leg's ``started_at`` or
     ``landed_at``, which the keeper's pass stamps when it first reads a marker. Hoist one catalog read
     for all members, and none when empty. None when there is no qualifying time."""
     times = [leg.get("dispatched_at") for leg in legs or ()]
     member_rows = tuple(members or ())
-    catalog = session_kinds.catalog() if member_rows else None
+    catalog = session_kinds.catalog() if member_rows and catalog is None else catalog
     times += [m.get("created") for m in member_rows if program_work(m, program, catalog=catalog)]
     found = [float(t) for t in times if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0]
     return max(found) if found else None
+
+
+_OPTIMIZER_EXCLUDED_KINDS = frozenset((
+    "helper", "seat_fork", "conductor", "conductor_fork", "manager", "manager_fork", "standing",
+    "warm", "boom", "finder", "desk", "proxy", "claim-writer", "engine-daily", "desk_report", "probe"))
+_OPTIMIZER_EXCLUDED_ROWS = frozenset((
+    "ANALYST", "PREPASS", "SURVEY", "CONSOLIDATOR", "READER", "RECON_FALLBACK", "PROMPT_AUTHOR",
+    "MGR_TOOL", "FORKLIFT", "CONDUCTOR", "HELPER", "MEASURE_HELPER", "MANAGER"))
+
+
+def _optimizer_time(value):
+    return (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) else None)
+
+
+# @beacon[
+#   id=engine-meta@qualifying_optimizer_work,
+#   slice_labels=opc-optimizer-clock,opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Project only accepted program-stamped implementation assignments as stable sid:input work units. Exclude parent, support, Manager-origin, reading and Tower work; retain qualifying non-Manager implementer forks and bound research or prose. Reuse the caller's single session-kind catalog.,
+# ]
+def qualifying_optimizer_work(session, legs_by_socket, program, *, catalog=None):
+    """Accepted implementation work, separate from pause's broader worked_at predicate."""
+    facts = session.get("facts") or {}
+    md = metadata(facts)
+    p = program_handle(program)
+    if not p or program_handle(md.get("program")) != p:
+        return []
+    kind = md.get("kind") or session.get("kind")
+    if (kind in _OPTIMIZER_EXCLUDED_KINDS or session.get("parent") or md.get("parent_seat") or md.get("parent")
+            or md.get("fork_source") == "manager" or md.get("forklift")
+            or session.get("place") in READING_PLACES):
+        return []
+    if not (has_trait(kind, "is_work", catalog=catalog)
+            or (kind == "fork" and md.get("fork_source") != "manager")):
+        return []
+    row, _ = role_reading(md.get("row") or facts.get("row"), session.get("role"),
+                          agent=md.get("agent") or facts.get("agent"))
+    family = row.split(".", 1)[0].upper()
+    if family in _OPTIMIZER_EXCLUDED_ROWS or family.startswith("AUDIT"):
+        return []
+    socket = program_handle(session.get("socket"))
+    leg = legs_by_socket.get(socket) or {}
+    support = (md.get("support") is True or leg.get("support") is True
+               or str(leg.get("line") or "").upper() == "SUPPORT"
+               or bool(re.search(r"\bSUPPORT\b", str(leg.get("title") or ""), re.I)))
+    if support:
+        return []
+    bound = bool(leg) or socket == p
+    if not (role_group(row) == "doing" or bound and (
+            role_block(row) == "implementers" or row == "unknown" and kind == "seat")):
+        return []
+    card = facts.get("card1") or {}
+    if any(isinstance(f, dict) and f.get("code") == "launch_failed"
+           and (card.get("generation") == 0 and (f.get("detail") or {}).get("has_run_dir") is not True)
+           for f in card.get("faults") or ()):
+        return []
+    sid = session.get("id")
+    units = {}
+    for e in facts.get("qualifying_assignments") or ():
+        if not isinstance(e, dict) or not e.get("input") or not isinstance(e.get("kind"), str):
+            continue
+        at = _optimizer_time(e.get("at"))
+        if at is not None and sid:
+            units.setdefault(e["input"], {"id": f"{sid}:{e['input']}", "session": sid, "input": e["input"],
+                                         "kind": e["kind"], "at": at, "socket": e.get("socket")})
+    return sorted(units.values(), key=lambda u: (u["at"], u["id"]))
+
+
+# @beacon[
+#   id=engine-meta@clock_passes,
+#   slice_labels=opc-optimizer-clock,opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=The single clock-pass projection. Exclude Tower birth rows, optimizer_mode stamps, retained Tower IDs and pre-cutover Tower titles before selecting real ANALYST.wallclock passes, latest and running; preserve explicit coverage.,
+# ]
+def clock_passes(members, *, tower_history=(), coverage=None):
+    """Return clock identities and timing without letting a Tower become the last clock pass."""
+    towers = {v.get("session") if isinstance(v, dict) else v for v in tower_history}
+    excluded, passes = [], []
+    for m in members:
+        facts = m.get("facts") or {}
+        md = metadata(facts)
+        row, _ = role_reading(md.get("row") or facts.get("row"), m.get("role"),
+                              agent=md.get("agent") or facts.get("agent"))
+        sid = m.get("id")
+        title = str(m.get("title") or "")
+        # oc_seat wraps a program socket's title in its native display title and drops the leading QUICK
+        # segment from its hint. Decode that exact launcher wrapper, not an arbitrary title substring.
+        wrapped_tower = re.search(
+            r"▸ ⚡ quick worker · \[ap:[A-Za-z0-9]+\] · QUICK · THE TOWER ·", title) is not None
+        if (row == "ANALYST.tower" or md.get("optimizer_mode") == "tower" or sid in towers
+                or title.startswith("⚡ QUICK · THE TOWER ·") or wrapped_tower):
+            if sid:
+                excluded.append(sid)
+            continue
+        if row != "ANALYST.wallclock":
+            continue
+        ph = m.get("phase") or "unknown"
+        passes.append({"session": sid, "mode": "clock", "started_at": _optimizer_time(m.get("created")),
+                       "ended_at": _optimizer_time(m.get("ended_at") or m.get("closed_at") or (
+                           m.get("phase_at") or m.get("recency") if ph in ("done", "attention", "gone") else None)),
+                       "phase": ph, "state": m.get("state"), "socket": m.get("socket")})
+    passes.sort(key=lambda p: (p["started_at"] if p["started_at"] is not None else float("-inf"), p["session"]))
+    running = next((p for p in reversed(passes) if p["phase"] in session_card.LIVE_PHASES
+                    and p["state"] in ("starting", "open")), None)
+    return {"passes": passes, "latest": passes[-1] if passes else None, "running": running,
+            "excluded_towers": sorted(set(excluded)), "coverage": coverage or "unknown"}
 
 
 def pause_dropped(before: dict | None, now: dict | None, held: dict | None = None) -> dict | None:

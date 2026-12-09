@@ -72,6 +72,7 @@ import time
 from anchor_ids import own_ap
 import oc_stamp
 import session_card
+import session_kinds
 from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
@@ -702,7 +703,7 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan ownership cards lifecycle and events only for changed sessions. The shared lifecycle derivation uses each row's card and preserves state_at when unchanged; unknown cards retain prior provenance. OpenCode observation and host feed cards keep their existing phase owner and watch claims. First-sight history is a baseline, not new work; legacy event subjects retain their bare socket cores.,
+    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -722,8 +723,11 @@ class Meta:
             old = before.get(sid)
             _own(row, owners.owner(sid), holds.get(sid), watched)
             row["updated_at"] = now
-            for keep in ("phase", "phase_at", "line", "leg", "assignment"):
+            for keep in ("phase", "phase_at", "line", "leg", "assignment", "assignment_at"):
                 row.setdefault(keep, (old or {}).get(keep))
+            accepted = ((old or {}).get("facts") or {}).get("qualifying_assignments")
+            if accepted is not None:
+                row["facts"] = {**(row.get("facts") or {}), "qualifying_assignments": accepted}
             if row.get("line") is None:      # §4: the line its start stamped first (a follow-up's replaces it below)
                 row["line"] = vocab.line_of(row.get("facts"))
             backend = _backend(row)
@@ -792,6 +796,21 @@ class Meta:
                         row["line"] = line   # §4: a follow-up that resumed it onto another line (the newest wins)
                     if item.get("read") and rules.assigns(item.get("stamp")):
                         row["assignment"] = item.get("id")   # E7O4O0 §3.2: the episode its socket's Result is owed for
+                        item_at = item.get("at")
+                        if not isinstance(item_at, (int, float)) or isinstance(item_at, bool) or not math.isfinite(item_at):
+                            item_at = now   # This feed exposes acceptance here, not a source receipt clock.
+                        row["assignment_at"] = float(item_at)
+                        facts = dict(row.get("facts") or {})
+                        history = {e["input"]: e for e in facts.get("qualifying_assignments") or ()
+                                   if isinstance(e, dict) and e.get("input")}
+                        if item.get("id"):
+                            history.setdefault(item["id"], {"input": item["id"], "at": float(item_at),
+                                                           "kind": why, "socket": row.get("socket")})
+                        facts["qualifying_assignments"] = sorted(
+                            history.values(), key=lambda e: (e["at"], e["input"]))[-32:]
+                        row["facts"] = facts
+                        if item.get("id") in history:
+                            row["assignment_at"] = history[item["id"]]["at"]
                 if backend == "opencode" and taken:
                     row["last_input"], row["last_input_at"] = taken[-1].get("id"), now
                 took = bool(taken) or not complete
@@ -2238,6 +2257,12 @@ class Meta:
                            _canonical_phase(row, evidence), row.get("parent"), row.get("kind"),
                            row.get("recency"), row.get("title"), owner, watched, assessment)
 
+    # @beacon[
+    #   id=engine-meta@_program_view,
+    #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
+    #   kind=ast,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage.,
+    # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False) -> ProgramView:
         """Project one program, excluding retired Conductors from execution and quiet-time facts."""
@@ -2337,6 +2362,21 @@ class Meta:
             if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0]
         quiet_since = max(quiet_times) if turn_live is False and quiet_times else None
         busy = turn_live is True
+        catalog = session_kinds.catalog() if members else None
+        readable = [coverage_state(coverage.get(b)) == "ok" and not is_incomplete(coverage.get(b)) for b in BACKENDS]
+        work_coverage = "complete" if all(readable) else "partial" if any(readable) else "unknown"
+        legs_by_socket = {index.socket_handle(leg["socket"]): leg for leg in legs}
+        units = [u for m in members for u in rules.qualifying_optimizer_work(
+            m, legs_by_socket, handle, catalog=catalog)]
+        units.sort(key=lambda u: (u["at"], u["id"]))
+        qualifying_sessions = {u["session"] for u in units}
+        work_facts = {"qualifying_units": units, "latest_at": max((u["at"] for u in units), default=None),
+                      "active_qualifying": any(turns.get(sid) is True for sid in qualifying_sessions),
+                      "coverage": work_coverage}
+        clock_members = [{**m, "phase": _canonical_phase(m, coverage), "state": _lifecycle_read(m, coverage)}
+                         for m in members]
+        clock_passes = rules.clock_passes(clock_members, tower_history=snap.get("tower_history") or (),
+                                         coverage=work_coverage)
         # its pause (U03, [ap:2UPBBM] §5.2): Dan's record as the step last read it, decided by rules.pause_now alone over
         # three record times read here, never the pass's clock: a seal (the seal index line's time, a reopen line's
         # included), a resume (the 📇 card's stamp, whatever its Result) and real work (rules.worked_at: a socket
@@ -2344,7 +2384,7 @@ class Meta:
         ends = {"sealed_at": float(seal_line["sealed_at"]) / 1000
                 if isinstance(seal_line, dict) and isinstance(seal_line.get("sealed_at"), (int, float)) else None,
                 "resumed_at": records.get("resumed_at", (records.get("card") or {}).get("resumed_at")),
-                "worked_at": rules.worked_at(legs, members, handle)}
+                "worked_at": rules.worked_at(legs, members, handle, catalog=catalog)}
         pause = rules.pause_now(records.get("pause"), **ends)
         facts = {"open_work": bool(running) or (turn_live is True),
                  "card": records.get("card"), "quick_state": row.get("status")}
@@ -2389,7 +2429,7 @@ class Meta:
                            int(row.get("version") or 0), finished, lifecycle,
                            rules.program_activity(status, conductor, reading.status, busy=busy), pause=pause,
                             session_views=session_views, turn_live=turn_live, quiet_since=quiet_since,
-                            active_sessions=active_sessions)
+                             active_sessions=active_sessions, work_facts=work_facts, clock_passes=clock_passes)
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 

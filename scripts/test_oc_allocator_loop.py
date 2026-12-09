@@ -14,6 +14,9 @@ import pytest
 import oc_allocator
 import oc_allocator_loop as loop
 
+from engine.alloc import Allocator
+from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
 
 FIXTURE = Path(__file__).parent / "fixtures" / "allocator" / "loop" / "look.json"
 
@@ -35,12 +38,24 @@ def fixture():
     return json.loads(FIXTURE.read_text())
 
 
+def observing(f, program, *, seat_role="implementer", **extra):
+    """This look observes a live session for `program`: a saved state alone never reads as running."""
+    sessions = f.setdefault("running", {}).setdefault("sessions", [])
+    if not any(isinstance(row, dict) and row.get("program") == program for row in sessions):
+        sessions.append({"sid": f"ses_observed{len(sessions)}", "program": program,
+                         "seat_role": seat_role, **extra})
+    return f["running"]
+
+
 def seeded(f, *, running=False):
+    """A saved program state; a running one is observed by this look, never only declared by its state."""
     state = loop.initial_state()
     state["programs"]["[ap:EXAMPLE]"] = {
         "state": "running" if running else "queued", "lines": 1 if running else 0,
         "seats": {}, "audit_level": "standard", "since": f["now"] - 86400}
     state["pools"] = {w["account"]: {"unfilled_looks": 1} for w in f["windows"]}
+    if running:
+        observing(f, "[ap:EXAMPLE]")
     return state
 
 
@@ -545,8 +560,10 @@ def test_queued_credit_does_not_bank_before_start(real_pace_fixture, tmp_path, m
     saved = state["programs"]["[ap:EXAMPLE]"]
     assert set(saved["credit_units"].values()) == {0}
     assert set(saved["credit_hours"].values()) == {0}
-    # Observe the first running look without attributing any time in the queue.
+    # Observe the first running look without attributing any time in the queue: a live session,
+    # because the saved state alone never reads as running.
     saved.update(state="running", lines=1)
+    observing(f, "[ap:EXAMPLE]")
     f["now"] += 900
     record, _, _ = run_fixture(f, tmp_path, state=state)
     assert record["problem"]["programs"][0]["rule"]["lines"] == 1
@@ -1501,6 +1518,8 @@ def sweep_forced_fixture(f, constraint):
         "since": f["now"] - 60, "running_accounts": facts["running_accounts"],
         "last_steer_at": f["now"] - 60}
     state["pools"] = {w["account"]: {"ahead_hours_last": 1000} for w in f["windows"]}
+    if state["programs"][p["key"]]["state"] == "running":
+        observing(f, p["key"])
     return p, state
 
 
@@ -2811,6 +2830,8 @@ def ruling5_fixture(fixture, *, queued=False):
         "seats": {} if queued else {"implementers": [{**chosen, "lines": 1}]},
         "role_seats": {}, "logins": {"chatgpt": "personal"}, "audit_level": "standard",
         "since": fixture["now"] - 86400}
+    if not queued:
+        observing(fixture, actual["key"])
     return state
 
 
@@ -3583,7 +3604,11 @@ def test_start_dry_run_first_refusal_and_never_resend(fixture, tmp_path, monkeyp
     assert saved["programs"]["[ap:EXAMPLE]"]["started_root"] == "[ap:EXAMPLE]"
     run_fixture(fixture, tmp_path, state=saved)
     assert len([args for args in calls if args[0] == "launch"]) == 2
-    assert calls[-1][0] == "steer"  # Its first run line belongs to the next look.
+    # A started launch with no observed session is a plan: nothing is steered for it yet.
+    assert [args for args in calls if args[0] == "steer"] == []
+    observing(fixture, "[ap:EXAMPLE]")
+    run_fixture(fixture, tmp_path, state=saved)
+    assert calls[-1][0] == "steer"  # Its first run line belongs to the first look that sees it run.
 
 
 def test_dry_run_and_frozen_start_only_preview(fixture, tmp_path, monkeypatch):
@@ -3655,6 +3680,12 @@ def test_allocator_undo_sends_with_its_own_identity(fixture, tmp_path, monkeypat
     assert calls[0][0] == ["steer", "[ap:EXAMPLE]", "--allocator", "--writes", "--file", "-", "--record"]
     assert loop.parse_steer(calls[0][1])["verb"] == "run"
     assert loop.parse_steer(calls[0][1])["lines"] == 2
+    # Dan's undo is a policy update too: the store follows the steer it sent.
+    from engine.alloc import read_policy
+    with Allocator.open() as writer:
+        policy = read_policy(writer.store, "[ap:EXAMPLE]")
+    assert (policy["lines_cap"], policy["source"]) == (2, "allocator_loop")
+    assert policy["line_summary"] == calls[0][1]
 
 
 def test_not_sent_undo_keeps_serving_allocation(fixture, tmp_path, monkeypatch, capsys):
@@ -4589,3 +4620,268 @@ def test_audit_only_change_shares_the_six_hour_seat_stand(fixture):
     result = loop.keep_stable(row, p, fixture["programs"]["language"]["defaults"], fixture["now"])
     assert result["audit_level"] == p["current"]["audit_level"]
     assert loop.change_for(result, p, fixture["now"]) is None
+
+
+# ---------------------------------------------------------------------------------------------------
+# F2-B: observed execution comes from Room, an unobserved launch is a plan, and Program Core's pause
+# is honored. The look's closures and every delivered policy change reach alloc_* through the Allocator.
+# ---------------------------------------------------------------------------------------------------
+
+def test_a_saved_state_alone_never_reads_as_running(fixture):
+    state = seeded(fixture)                                     # queued, nothing launched, nothing observed
+    state["programs"]["[ap:EXAMPLE]"]["state"] = "running"      # a state file claiming work
+    loop.observe(fixture["programs"], {"sessions": []}, state)
+    assert state["programs"]["[ap:EXAMPLE]"]["state"] == "planned_running"
+
+
+def test_an_observed_program_reads_running_and_an_unobserved_launch_reads_planned(fixture):
+    program = "[ap:EXAMPLE]"
+    state = seeded(fixture)
+    state["programs"][program].update(lines=1, start_attempted=True)
+    loop.observe(fixture["programs"], {"sessions": []}, state)
+    assert state["programs"][program]["state"] == "planned_running"
+    loop.observe(fixture["programs"], observing(fixture, program), state)
+    assert state["programs"][program]["state"] == "running"
+
+
+def test_a_planned_program_is_never_started_again_and_sends_no_steer(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+    state = seeded(fixture)
+    state["programs"]["[ap:EXAMPLE]"].update(state="running", lines=2, start_attempted=True,
+                                             started_root="[ap:EXAMPLE]")
+    state.update(mode="acting", acting_on=["*"])
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
+                        {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
+    record, saved, _ = run_fixture(fixture, tmp_path, state=state)
+    row = record["allocation"]["programs"][0]
+    assert row["state"] == "planned_running" and row["lines"] == 0
+    assert "never started twice" in row["why"]
+    assert calls == []
+    assert saved["programs"]["[ap:EXAMPLE]"]["state"] == "planned_running"
+
+
+@pytest.mark.parametrize("core,state_expected", [
+    ({"paused": True, "status": "paused"}, "paused"),
+    ({"unknown": True, "status": "UNKNOWN"}, "waiting"),
+])
+def test_program_core_pause_and_unknown_state_stop_starts_and_steers(fixture, tmp_path, monkeypatch,
+                                                                    core, state_expected):
+    free_preferred(fixture)
+    state = seeded(fixture)                                     # queued with a start command
+    state.update(mode="acting", acting_on=["*"])
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
+                        {"exit_code": 0, "stdout": "", "stderr": "", "error": None})
+    running = {"sessions": [], "core_programs": {"[ap:EXAMPLE]": core}}
+    record, saved, _ = loop.perform_look(fixture["windows"], fixture["programs"], fixture["prices"],
+                                         running, state, tmp_path, fixture["now"])
+    row = record["allocation"]["programs"][0]
+    assert row["state"] == state_expected and row["lines"] == 0
+    assert not [args for args in calls if args[0] in ("launch", "quick", "steer")]
+    flag = "core_paused" if state_expected == "paused" else "core_unknown"
+    assert saved["programs"]["[ap:EXAMPLE]"][flag] is True
+
+
+def test_a_pause_lifting_does_not_make_the_allocator_resume_by_itself(fixture):
+    program = "[ap:EXAMPLE]"
+    state = seeded(fixture)
+    paused = {"sessions": [], "core_programs": {program: {"paused": True, "status": "paused"}}}
+    loop.observe(fixture["programs"], paused, state)
+    assert state["programs"][program]["core_paused"] is True
+    loop.observe(fixture["programs"], {"sessions": [], "core_programs": {program: {"paused": False,
+                                                                                    "status": "done"}}}, state)
+    assert "core_paused" not in state["programs"][program]
+    assert state["programs"][program]["state"] == "queued"
+
+
+def test_one_look_records_global_and_per_program_closures(fixture):
+    from engine.alloc import Allocator, read_look
+    store = Allocator.memory().store
+    writer = Allocator(store)
+    pr, _ = problem(fixture, seeded(fixture, running=True))
+    pr["programs"][0]["rule"] = {
+        "hard": ["zai:main"], "watch": ["claude:work"],
+        "closed_routes": {"zai:main": {"reason": "hard_cap", "until": None,
+                                       "binding_windows": [], "why": "fixture closes the route"}}}
+    rows = loop.record_look(pr, fixture["now"], hard_accounts=["chatgpt:personal"],
+                            watch_accounts=["zai:main"], allocator=writer)
+    global_look, program_look = read_look(store, "[ap:EXAMPLE]")
+    assert set(rows) == {"*", "[ap:EXAMPLE]"}
+    assert global_look["hard_accounts"] == ["chatgpt:personal"]
+    assert global_look["watch_accounts"] == ["zai:main"]
+    assert global_look["closed_routes"] == {}
+    assert global_look["look_at"] == fixture["now"]
+    assert program_look["hard_accounts"] == ["zai:main"]
+    assert program_look["watch_accounts"] == ["claude:work"]
+    assert program_look["closed_routes"]["zai:main"]["reason"] == "hard_cap"
+
+
+def test_a_look_records_its_closures_before_any_action(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+    order = []
+    monkeypatch.setattr(loop, "record_look", lambda *args, **kwargs: order.append("closures") or {})
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: order.append(args[0]) or
+                        {"exit_code": 0, "stdout": "LAUNCHED [ap:NEWROOT]", "stderr": "", "error": None})
+    state = seeded(fixture)
+    state.update(mode="acting", acting_on=["*"])
+    run_fixture(fixture, tmp_path, state=state)
+    assert order[0] == "closures" and "launch" in order
+
+
+def test_a_refused_closure_write_refuses_the_look_before_any_action(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+
+    def refuse(*args, **kwargs):
+        raise ValueError("the allocator policy store refused this look's closures")
+
+    monkeypatch.setattr(loop, "record_look", refuse)
+    calls = []
+    monkeypatch.setattr(loop, "_launch", lambda args, text=None: calls.append(args) or
+                        {"exit_code": 0, "stdout": "LAUNCHED [ap:NEWROOT]", "stderr": "", "error": None})
+    state = seeded(fixture)
+    state.update(mode="acting", acting_on=["*"])
+    with pytest.raises(ValueError, match="refused this look's closures"):
+        run_fixture(fixture, tmp_path, state=state)
+    assert calls == []
+
+
+STEER_MID = "22222222-2222-4222-8222-222222222222"
+
+
+def test_a_delivered_steer_writes_its_policy_and_a_not_sent_one_does_not(fixture, tmp_path, monkeypatch):
+    free_preferred(fixture)
+
+    def scenario(delivered):
+        fixture["windows"][0]["used"] = 99
+        fixture["programs"]["programs"][0]["hard"] = True
+        state = seeded(fixture, running=True)
+        state.update(mode="acting", acting_on=["[ap:EXAMPLE]"])
+        state["programs"]["[ap:EXAMPLE]"].update(
+            lines=2, seats={"implementers": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh", "lines": 2}]},
+            logins={"chatgpt": "personal"})
+        body = ("STEER → [ap:EXAMPLE]-001 · Seat allocator   [Claude Code]\n"
+                "  sid: cc-11111111-1111-4111-8111-111111111111  status: its own turn is closed\n"
+                + "-" * 40 + "\nthe allocator's message\n" + "-" * 40 + "\n"
+                + (f"✅ delivered: Claude received message {STEER_MID} (mid-turn)\n" if delivered else
+                   "NOT SENT: starting. Re-run with --queue.\n"))
+        monkeypatch.setattr(loop, "_launch", lambda args, text=None: (
+            {"exit_code": 0, "stdout": body, "stderr": "", "error": None} if args[0] == "steer" else
+            {"exit_code": 0, "stdout": "", "stderr": "", "error": None}))
+        seen = []
+        monkeypatch.setattr(loop, "write_policy", lambda handle, change, **kwargs:
+                            seen.append((handle, change, kwargs)) or None)
+        # Each scenario keeps its own journal: a sent steer is never resent from the same look record.
+        record, _, _ = run_fixture(fixture, tmp_path / ("delivered" if delivered else "not_sent"), state=state)
+        return [a for a in record["actions"] if a["kind"] == "steer"], seen
+
+    steers, seen = scenario(True)
+    assert steers and steers[0]["receipt"]["delivery_state"] == "delivered"
+    assert len(seen) == 1 and seen[0][0] == "[ap:EXAMPLE]"
+    assert seen[0][1]["line_summary"] == steers[0]["text"]
+    assert seen[0][2] == {"now": fixture["now"], "allocator": None}
+    steers, seen = scenario(False)
+    assert steers and steers[0]["receipt"]["delivery_state"] == "not sent"
+    assert seen == []
+
+
+def test_pause_and_run_policies_keep_dans_state_and_clear_the_allocators_own():
+    from engine.alloc import Allocator
+    store = Allocator.memory().store
+    writer = Allocator(store)
+    paused = loop.write_policy("[ap:EXAMPLE]", {"verb": "pause", "line_summary": "🎛️ ALLOCATOR · pause · mine"},
+                               now=100.0, allocator=writer)
+    assert (paused["state"], paused["line_summary"], paused["lines_cap"]) == (
+        "paused", "🎛️ ALLOCATOR · pause · mine", None)
+    assert (paused["source"], paused["updated_by"], paused["updated_at"], paused["version"]) == (
+        "allocator_loop", "allocator_loop", 100.0, 1)
+    own = loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "lines": 2}, allocator=writer)
+    assert (own["state"], own["lines_cap"]) == ("active", 2)              # its own pause is cleared
+    writer.set_policy("[ap:EXAMPLE]", state="paused", source="dan", updated_by="Dan")
+    kept = loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "lines": 3}, allocator=writer)
+    assert (kept["state"], kept["lines_cap"]) == ("paused", 3)            # Dan's pause stands
+    writer.set_policy("[ap:EXAMPLE]", state="stopped", source="manager", updated_by="Manager")
+    assert loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "lines": 4}, allocator=writer)["state"] == "stopped"
+    writer.set_policy("[ap:EXAMPLE]", state="paused", source="allocator_seat", updated_by="allocator_seat")
+    assert loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "lines": 5}, allocator=writer)["state"] == "active"
+
+
+def test_a_steers_seats_map_becomes_role_seats_and_a_queue_entry_writes_nothing():
+    from engine.alloc import Allocator
+    writer = Allocator.memory()
+    row = loop.write_policy("[ap:EXAMPLE]", {"verb": "run", "seats": {
+        "implementers": [{"agent": "sol61-high", "lines": 2}],
+        "line A, line B": [{"agent": "kimi31-max"}]}}, allocator=writer)
+    assert row["role_seats"] == {"implementers": "sol61-high", "line a": "kimi31-max", "line b": "kimi31-max"}
+    assert loop.write_policy("queue:abc", {"verb": "run", "lines": 2}, allocator=writer) is None
+
+
+def test_room_execution_admits_starting_and_recovering_and_excludes_ended():
+    from engine.meta import Meta
+    from engine.room import Room
+    program = "[ap:W1F2B1]"
+    rows = [make_card1(sid, phase=phase, program=program, role="implementer")
+            for sid, phase in (("ses_start", "starting"), ("ses_run", "running"),
+                               ("ses_rec", "recovering"), ("ses_done", "done"))]
+    store = make_meta_store(sessions=rows, programs=[{"handle": program, "kind": "quick"}])
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    envelope = loop.room_execution(room=room, attribution={"sessions": [], "notes": [], "status": "ok"})
+    assert envelope["source"] == "room" and envelope["status"] == "ok"
+    assert sorted(row["sid"] for row in envelope["sessions"]) == ["ses_rec", "ses_run", "ses_start"]
+    assert {row["phase"] for row in envelope["sessions"]} == {"starting", "running", "recovering"}
+    assert envelope["core_programs"][program]["paused"] is False
+    assert envelope["asOf"] == int(T0 * 1000)
+
+
+def test_room_execution_joins_seat_attribution_without_letting_it_decide_liveness():
+    from engine.meta import Meta
+    from engine.room import Room
+    program = "[ap:W1F2B1]"
+    store = make_meta_store(sessions=[make_card1("ses_run", phase="running", program=program, role="implementer")],
+                            programs=[{"handle": program, "kind": "quick"}])
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    envelope = loop.room_execution(room=room, attribution={"status": "ok", "notes": [], "sessions": [
+        {"sid": "ses_run", "role": "quick worker", "seat_role": "implementer", "agent": "quick-sol61-high",
+         "model": "openai/gpt-6.1-sol#high", "pool": "chatgpt:personal"},
+        {"sid": "ses_gone", "role": "quick worker", "pool": "chatgpt:personal"}]})
+    assert [row["sid"] for row in envelope["sessions"]] == ["ses_run"]
+    assert envelope["sessions"][0]["seat_role"] == "implementer"
+    assert envelope["sessions"][0]["agent"] == "quick-sol61-high"
+    assert envelope["sessions"][0]["pool"] == "chatgpt:personal"
+
+
+def test_room_execution_refuses_an_index_the_keeper_never_built():
+    from engine.meta import Meta
+    from engine.room import Room
+    store = Allocator.memory().store
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    with pytest.raises(ValueError, match="index is absent"):
+        loop.room_execution(room=room)
+
+
+def test_a_silent_backend_is_named_rather_than_read_as_no_work():
+    from engine.meta import Meta
+    from engine.room import Room
+    program = "[ap:W1F2B1]"
+    store = make_meta_store(sessions=[make_card1("ses_run", phase="running", program=program)],
+                            programs=[{"handle": program, "kind": "quick"}], silent_feeds=("claude",))
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    envelope = loop.room_execution(room=room, attribution={"sessions": [], "notes": [], "status": "ok"})
+    assert envelope["status"] == "partial"
+    assert any(note.startswith("claude live sessions are silent") for note in envelope["notes"])
+
+
+def test_read_live_refuses_when_the_engine_cannot_observe(fixture, monkeypatch):
+    monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(fixture[str(path)]))
+    args = types.SimpleNamespace(now=fixture["now"], statements=None, programs="programs", prices="prices",
+                                 usage=None, windows="windows", running=None)
+    with pytest.raises(ValueError, match="engine cannot answer"):
+        loop.read_live(args, {})
+
+
+def test_a_labelled_running_fixture_bypasses_the_engine(fixture, monkeypatch):
+    monkeypatch.setattr(loop, "read_json", lambda path: copy.deepcopy(fixture[str(path)]))
+    args = types.SimpleNamespace(now=fixture["now"], statements=None, programs="programs", prices="prices",
+                                 usage=None, windows="windows", running="running")
+    _, _, _, running, counts, now = loop.read_live(args, {})
+    assert running == fixture["running"] and counts == {} and now == fixture["now"]

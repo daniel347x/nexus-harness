@@ -136,6 +136,7 @@ ROWS: dict[str, str] = {
     "ANALYST": "Analyst",
     "ANALYST.test_analyst": "test analyst",
     "ANALYST.wallclock": "wall-clock optimizer",
+    "ANALYST.tower": "Tower architecture clearance",
     "ANALYST.test_runner": "test runner and evidence collector",
     "READER": "Readers and planners",
     "READER.navigator": "navigator",
@@ -292,6 +293,12 @@ def check_row(code):
     return text, f"unknown row {text!r}"
 
 
+# @beacon[
+#   id=oc-stamp@row_options,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=List the one ROWS vocabulary, including separate ANALYST.wallclock clock work and ANALYST.tower architecture clearance; callers choose existing reader and verbosity projections without inventing row codes.,
+# ]
 def row_options(*, reader_only: bool = False, verbose: bool = False, include_all: bool = False,
                 cap_flag: str = "--all") -> str:
     """ROWS for people, grouped by family.

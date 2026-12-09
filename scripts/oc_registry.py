@@ -978,6 +978,11 @@ def format_read_result(interface, rows, *, number=None, show_all=False):
 
 async def run(args):
     from oc_common import WorkflowyHTTP
+    mutating = args.command in ("activate", "compact", "close", "register") or (
+        args.command == "state" and getattr(args, "apply", False))
+    if mutating:
+        from conductor_fence import require_conductor_hold
+        require_conductor_hold(args.program)   # a retired Conductor changes no program's registry
     async with WorkflowyHTTP() as wf:
         if args.command == "read":
             _, note = await wf.read_note(args.program)

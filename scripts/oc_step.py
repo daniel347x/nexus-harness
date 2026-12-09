@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Carry one Conductor-authored return page, then observe its explicitly named work."""
+"""Carry an authored return through the fenced bookkeeping owner, then observe its explicitly named work."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +30,7 @@ def exit_code(receipt):
 
 
 async def run(args, *, runtime=None):
+    """Delegate mutations to execute_step, whose program hold fence runs before its journal or effects."""
     if args.pack:
         return await asyncio.to_thread(pack_finished, dry_run=args.dry_run,
                                        directory=getattr(runtime, "journal_directory", None))
@@ -94,7 +95,7 @@ def render(receipt):
 #   id=oc-step@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute the authored step or replay its stored final receipt, with a read-only plan on dry run; --pack instead runs the daily bookkeeping cut and verified Library pack without opening Workflowy. Preserve native wait outcomes coverage and exact re-arms without deciding the next job.,
+#   comment=Execute through the bookkeeping owner's Conductor hold fence, or replay its stored final receipt; a retired writer's exit 5 propagates unchanged. Dry runs remain read-only and --pack remains the existing programless daily cut. Preserve native wait outcomes and exact re-arms without deciding the next job.,
 # ]
 def main(argv=None):
     """Adapt authored steps and the daily store pass to the shared engine."""

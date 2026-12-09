@@ -43,10 +43,84 @@ from engine.store import Store, StoreError, WriteRefused
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
-OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb"}   # engine/<package>/ → the module its code writes as
+OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "alloc": "alloc"}   # package → writing module
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
+
+
+def _f2_retired_closure_readers(scripts):
+    retired = {"CLOSED_FIELD", "_last_read_path", "_remember", "_last_read", "_line_name",
+               "line_closed", "look_closed", "_recorded_blocks", "recorded_blocks"}
+    found = []
+    for path in python_files(scripts):
+        if path.name.startswith("test_") or "fixtures" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (path.name == "oc_seat_posture.py" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name in retired):
+                found.append(f"{path.name}:{node.lineno} retired closure reader {node.name}")
+            if isinstance(node, ast.ImportFrom) and node.module == "oc_seat_posture":
+                for alias in node.names:
+                    if alias.name in retired:
+                        found.append(f"{path.name}:{node.lineno} imports retired closure reader {alias.name}")
+            if isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name) and node.func.id == "closed_families"
+                    or isinstance(node.func, ast.Attribute) and node.func.attr == "closed_families"):
+                for key in node.keywords:
+                    if key.arg in ("recorded", "last_known"):
+                        found.append(f"{path.name}:{node.lineno} uses retired closure fallback {key.arg}")
+    return found
+
+
+def test_alloc_package_registration_and_zero_json_selection():
+    from engine.store import MODULES
+    assert "alloc" in MODULES and OWNERS["alloc"] == "alloc"
+    for path in python_files(ENGINE / "alloc"):
+        assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
+
+
+def test_f2_retired_closure_readers_are_deleted_and_planted_import_bites(tmp_path):
+    sample = tmp_path / "scripts"
+    sample.mkdir()
+    (sample / "oc_seat_posture.py").write_text("def line_closed(block):\n    return set()\n")
+    (sample / "oc_caller.py").write_text("from oc_seat_posture import recorded_blocks\n"
+                                       "closed_families(program, last_known=True)\n")
+    assert len(_f2_retired_closure_readers(sample)) == 3
+    assert _f2_retired_closure_readers(SCRIPTS) == []
+
+
+def test_f2_admission_does_not_read_workflowy_closures_or_legacy_look():
+    path = ENGINE / "switchboard" / "admission.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    assert not any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "_recorded"
+                   for n in ast.walk(tree))
+    assert "state.json" not in path.read_text(encoding="utf-8")
+    assert not engine_imports_beyond(ENGINE, "switchboard")
+
+
+def _f2_optimizer_dispatch_hooks(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name == "oc_optimizer" for a in node.names):
+            found.append(node.lineno)
+        if isinstance(node, ast.ImportFrom) and node.module == "oc_optimizer":
+            found.append(node.lineno)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and (
+                isinstance(node.func.value, ast.Name) and node.func.value.id == "oc_optimizer"):
+            found.append(node.lineno)
+    return found
+
+
+def test_f2_launchers_and_runtime_adapters_have_zero_optimizer_dispatch_hook(tmp_path):
+    paths = [SCRIPTS / "oc_seat.py", SCRIPTS / "oc_launch.py",
+             SCRIPTS / "claude_headless" / "host.py", SCRIPTS / "claude_headless" / "antigravity.py"]
+    assert all(not _f2_optimizer_dispatch_hooks(p) for p in paths)
+    planted = tmp_path / "planted.py"
+    planted.write_text("import oc_optimizer\noc_optimizer.cmd_start(program)\n")
+    assert _f2_optimizer_dispatch_hooks(planted) == [1, 2]
 
 
 def python_files(root: Path):
