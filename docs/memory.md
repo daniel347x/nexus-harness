@@ -180,7 +180,15 @@ notice needs 9,952). The inbox agent keeps its 8,000-character `INBOX_CAP` and
 unchanged message construction. Over the Desk allowance a ruling is cut at a named
 line that says so and where it reads whole, never silently.
 
-Every run's first message carries Dan's recent conversation with the Manager as
+Every run's first message names the Desk page beside the permission page
+(`workflowy.desk_page` in `config/memory.json`, [ap:DGIFE2]): Dan's standing
+instructions for now. The Desk reads both before it decides anything and applies
+the Desk page to every item; where it differs from the permission page or
+`desk.md`, the Desk page wins. The instructions change by editing that page
+(Dan, or the Manager on his word), never this doctrine or the code; the next run
+reads the change.
+
+Every run's first message also carries Dan's recent conversation with the Manager as
 text: his words and the Manager's replies, never tool calls; other messages
 show only who sent them. It also carries the Manager's recent turns naming each
 program in the batch. A copy is saved as `conversation.md` in the run folder.

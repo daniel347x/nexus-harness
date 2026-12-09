@@ -275,12 +275,20 @@ def batch_programs(batch):
             if not target_of(item).get("role")]
 
 
+# @beacon[
+#   id=opc-memory@desk_first_message,
+#   slice_labels=opc-memory,opc-desk-delivery,
+#   kind=ast,
+#   comment=Composes every Desk run's first message: identity and run commands; the permission page and the Desk page (workflowy.desk_page: Dan's standing instructions that every run reads before it decides anything; their content lives only on that page); each accepted item with its program's bar and Grill Me mode; the horizon path; then the conversation feed.,
+# ]
 def first_message(batch, run, label, path, cfg, modes, session, feed=None):
     lines = [f"You are the Desk (session {session}), working one batch.",
              f"Run: {run} · label: {label} · folder: {path}",
              f"Your own id for helper --parent-seat: {session}",
              f"Working pages for helper sockets: {cfg.get('workflowy', {}).get('working_parent')}",
              f"Permission page: {cfg.get('workflowy', {}).get('permission_page')}",
+             f"Desk page: {cfg.get('workflowy', {}).get('desk_page')} · Dan's standing instructions; read it before"
+             " you decide anything",
              f"Batch: {batch.get('batch')} · source: {batch.get('source', 'hand')}",
              "Open cards first: oc.sh desk cards --open --json",
              f"Rule: oc.sh desk rule --run {run} --file drafts/1.yaml",

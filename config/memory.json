@@ -6,7 +6,7 @@
   "manager_sessions_root": "adee3c89-5cf4-4c77-8887-a7c08b28f5cf",
   "stream_roots": {"residue": "[ap:3J7T4A]", "field-notes": "[ap:YQFR9H]", "board": "[ap:QHUADA]", "sub-session-page": "1a58a7e3"},
   "l6_docks": [],
-  "workflowy": {"permission_page": "[ap:9CZAZP]", "working_parent": "[ap:U3KYEY]"},
+  "workflowy": {"permission_page": "[ap:9CZAZP]", "desk_page": "[ap:DGIFE2]", "working_parent": "[ap:U3KYEY]"},
   "desk_reports": {"dock": "[ap:S1GYXQ]", "writer": "quick-opus55-xhigh", "for": ["to-dan"]},
   "half_life_days": {"1": 21, "2": 21, "3": 30, "5": 14},
   "time_floor": 0.35,
