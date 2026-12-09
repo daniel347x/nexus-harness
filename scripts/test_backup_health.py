@@ -59,9 +59,28 @@ def _make_multi_tier_env(tmp_path: Path):
     coh = daemon / "cartographer_jobs" / ".coherence" / "main"
     coh.mkdir(parents=True)
     nodes_file = daemon / "nodes.json"
-    nodes_file.write_text(json.dumps({"nodes": [{"id": i} for i in range(1200)]}), encoding="utf-8")
+    # A real NEXUS v1 envelope: snapshot_schema_version 1 with the list under nodes_export.nodes.
+    nodes_file.write_text(
+        json.dumps(
+            {
+                "snapshot_schema_version": 1,
+                "snapshot_timestamp": "2026-12-09T10:00:00Z",
+                "epoch_number": 12,
+                "epoch_id": "e" * 32,
+                "publication_kind": "full_refresh",
+                "nodes_export": {"nodes": [{"id": i} for i in range(1200)]},
+            }
+        ),
+        encoding="utf-8",
+    )
     (coh / "manifest.json").write_text(
-        json.dumps({"updated_at": "2026-12-09T10:00:00Z", "base_snapshot_path": str(nodes_file)}),
+        json.dumps(
+            {
+                "schema_version": 1,
+                "updated_at": "2026-12-09T10:00:00Z",
+                "base_snapshot_path": str(nodes_file),
+            }
+        ),
         encoding="utf-8",
     )
     cfg = {

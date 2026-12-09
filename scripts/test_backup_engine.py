@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -33,7 +35,7 @@ from backup.engine import (
     scan_unaccounted,
 )
 from backup.health import UnitState, latch_domain_alarms
-from backup.vault import EXIT_ALARM, init_vaults, list_snapshots
+from backup.vault import EXIT_ALARM, SnapshotError, init_vaults, list_snapshots, restore_side
 
 
 class _FakeSystemd:
@@ -679,3 +681,354 @@ def test_run_tier_always_library_delegates_only_after_tier_lock_released(tmp_pat
     assert seen["current_run"]["state"] == "finished"
     assert seen["current_run"]["tier"] == "15m"
     assert entry["library"] == {"set": "probe-library", "outcome": "ok", "reason": None, "error": None}
+
+
+# ---------------------------------------------------------------- WO1: missing_required is never a good copy ([ap:T5RPDX])
+
+def _health_doc(local_root: Path) -> dict:
+    return json.loads((local_root / "receipts" / "health.json").read_text(encoding="utf-8"))
+
+
+def test_critical_tree_missing_required_is_failed_alarmed_partial_and_never_a_good_copy(tmp_path):
+    """WO1 #1/#3/#5: a critical tree with a missing required source is non-clean, alarmed, still partially packed."""
+    cat, _cfg, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+
+    code0, e0 = run_tier(cat, "15m", _ports(t0))
+    assert code0 == 0 and e0["outcome"] == "ok"
+    clean = e0["snapshots"][0]
+
+    (home / ".claude" / "settings.json").unlink()
+    code1, e1 = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15)))
+    assert code1 == EXIT_ALARM, e1
+    assert e1["outcome"] == "alarm"
+    assert any(a["kind"] == "missing_required" and a["group"] == "A" and a["domain"] == "ladder" for a in e1["alarms"])
+    alarmed = e1["snapshots"][0]
+
+    receipt = json.loads((local_root / "snapshots" / alarmed / "receipt.json").read_text(encoding="utf-8"))
+    a = receipt["groups"]["A"]
+    assert a["status"] == "failed"  # never a clean/good copy, matching the missing-source SQLite behaviour
+    assert a["missing_required"] == [".claude/settings.json"]
+    assert a["error"] == "missing required source(s): .claude/settings.json"
+
+    # The partial, alarmed snapshot is still published with everything readable...
+    with tarfile.open(local_root / "snapshots" / alarmed / "A.tar.gz", "r:gz") as tar:
+        names = set(tar.getnames())
+    assert ".config/opencode/f00.txt" in names and ".claude/settings.local.json" in names
+    # ...and the sibling Assets of the units captured normally.
+    assert receipt["groups"]["B"]["status"] == "ok" and receipt["groups"]["B"]["packed"]
+    engine_receipt = json.loads(
+        (local_root / "snapshots" / f"{alarmed}-engine" / "receipt.json").read_text(encoding="utf-8")
+    )
+    assert engine_receipt["groups"]["N"]["status"] == "ok" and engine_receipt["groups"]["N"]["packed"]
+
+    # Health: the incomplete group never becomes a group good copy or a tier's last-good.
+    h = _health_doc(local_root)
+    assert h["tiers"]["15m"]["last_good_snapshot"] != alarmed  # never refreshed from the incomplete capture
+    assert h["groups"]["A"]["snapshot"] == clean
+    assert "ladder" in health.load_alarms(local_root, cat)
+
+    # Acknowledging the alarm cannot promote the incomplete snapshot.
+    health.ack_alarms(cat, local_root, systemd_port=sd, now=t0 + timedelta(minutes=16))
+    verdict = health.evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=17), decisions_dir=dec_dir)
+    assert verdict.tiers["15m"]["last_good_snapshot"] != alarmed
+    assert verdict.groups["A"]["snapshot"] == clean
+
+    # Restore and Library refuse it and use the earlier clean packed copy.
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_side(cat, "A", alarmed, tmp_path / "side-incomplete")
+    restored = restore_side(cat, "A", clean, tmp_path / "side-clean")
+    assert restored["files"] > 0
+    assert engine._library_sources(list_snapshots(local_root))["A"][0]["name"] == clean
+
+    # Verification: naming it explicitly reports the missing-required failure, never a green checksum pass.
+    vcode_bad, vbad = run_verify(cat, _ports(t0 + timedelta(minutes=20)), snapshot=alarmed)
+    assert vcode_bad == 1, vbad
+    assert vbad["checks"]["A"]["status"] == "failed"
+    assert "not a clean copy" in vbad["checks"]["A"]["error"]
+    # A whole-vault verify selects the earlier clean copy and stays green.
+    vcode_ok, vok = run_verify(cat, _ports(t0 + timedelta(minutes=25)))
+    assert vcode_ok == 0, vok
+    assert vok["checks"]["A"]["status"] == "ok" and vok["checks"]["A"]["snapshot"] == clean
+
+
+def test_later_clean_capture_advances_last_good_while_unrelated_domain_thins(tmp_path):
+    """WO1 #4/#7: a later clean capture advances last-good; the alarm stays scoped to its own domain."""
+    cat, _cfg, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+    for i in (0, 1, 2):
+        assert run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15 * i)))[0] == 0
+
+    (home / ".claude" / "settings.json").unlink()
+    code, e = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=45)))
+    assert code == EXIT_ALARM
+    assert e["thinning"]["paused_domains"] == ["ladder"]  # only the alarmed domain is paused
+    removed_engine = [n for n in e["thinning"]["removed"] if n.endswith("-engine")]
+    assert removed_engine  # the sibling engine domain keeps thinning normally
+    assert len(removed_engine) == len(e["thinning"]["removed"])  # no ladder snapshot destroyed
+
+    (home / ".claude" / "settings.json").write_text('{"ok": true}\n', encoding="utf-8")
+    code2, e2 = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=60)))
+    assert code2 == 0, e2
+    assert e2["outcome"] == "ok" and e2["alarms"] == []
+    newest = e2["snapshots"][0]
+    verdict = health.evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=61), decisions_dir=dec_dir)
+    assert verdict.tiers["15m"]["last_good_snapshot"] in (newest, f"{newest}-engine")
+    assert verdict.groups["A"]["snapshot"] == newest
+    health.ack_alarms(cat, local_root, systemd_port=sd, now=t0 + timedelta(minutes=62))
+    assert health.load_alarms(local_root, cat) == {}
+
+
+def test_legacy_ok_receipt_with_missing_required_is_never_selected_anywhere(tmp_path):
+    """WO1 #2/#6: an already-written `status: ok` + `missing_required` receipt is refused, even after ack."""
+    cat, _cfg, home, local_root, _state, dec_dir = _make_engine_fixture(tmp_path, with_library=True)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    sd = _FakeSystemd()
+    code0, e0 = run_tier(cat, "15m", _ports(t0))
+    assert code0 == 0
+    clean = e0["snapshots"][0]
+    clean_engine = f"{clean}-engine"
+    clean_path = local_root / "snapshots" / clean
+    clean_receipt = json.loads((clean_path / "receipt.json").read_text(encoding="utf-8"))
+    clean_a = clean_receipt["groups"]["A"]
+
+    # A later snapshot with the contradictory legacy shape: status "ok" but a missing required source.
+    legacy = "20261209T1030Z-15m"
+    legacy_path = local_root / "snapshots" / legacy
+    legacy_path.mkdir()
+    shutil.copy2(clean_path / "A.tar.gz", legacy_path / "A.tar.gz")
+    legacy_a = dict(clean_a, status="ok", missing_required=[".claude/settings.json"])
+    legacy_a.pop("error", None)
+    (legacy_path / "receipt.json").write_text(
+        json.dumps(
+            {
+                "tool": "oc-backup",
+                "version": 2,
+                "snapshot": legacy,
+                "tier": "15m",
+                "started_at": "2026-12-09T10:30:00Z",
+                "finished_at": "2026-12-09T10:30:20Z",
+                "groups": {"A": legacy_a},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # An own-folder (engine) legacy receipt with the same contradictory shape.
+    legacy_engine = "20261209T1030Z-15m-engine"
+    legacy_engine_path = local_root / "snapshots" / legacy_engine
+    legacy_engine_path.mkdir()
+    shutil.copy2(local_root / "snapshots" / clean_engine / "N.sqlite3.gz", legacy_engine_path / "N.sqlite3.gz")
+    clean_n = json.loads((local_root / "snapshots" / clean_engine / "receipt.json").read_text(encoding="utf-8"))["groups"]["N"]
+    (legacy_engine_path / "receipt.json").write_text(
+        json.dumps(
+            {
+                "tool": "oc-backup",
+                "version": 2,
+                "snapshot": legacy_engine,
+                "tier": "15m",
+                "started_at": "2026-12-09T10:30:00Z",
+                "finished_at": "2026-12-09T10:30:20Z",
+                "groups": {"N": dict(clean_n, status="ok", missing_required=[".local/share/opencode/opencode.db"])},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Restore: the legacy receipt is refused as a good copy; the earlier clean copy restores.
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_side(cat, "A", legacy, tmp_path / "side-legacy")
+    assert restore_side(cat, "A", clean, tmp_path / "side-clean")["files"] > 0
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_side(cat, "N", legacy_engine, tmp_path / "side-legacy-n")
+    assert restore_side(cat, "N", clean_engine, tmp_path / "side-clean-n")["quick_check"] == "ok"
+
+    # Library sources and unchanged reuse.
+    assert engine._library_sources(list_snapshots(local_root))["A"][0]["name"] == clean
+    asset_a = cat.groups["A"]
+    witness = engine.tree_witness(cat, asset_a)
+    assert engine._unchanged_copy(
+        cat, asset_a, {"groups": {"A": dict(legacy_a, held_in=clean)}}, local_root / "snapshots"
+    ) is None
+    unchanged = engine._unchanged_copy(
+        cat,
+        asset_a,
+        {"groups": {"A": {"status": "ok", "held_in": clean, "witness": witness}}},
+        local_root / "snapshots",
+    )
+    assert unchanged is not None and unchanged["status"] == "ok" and unchanged["mode"] == "unchanged"
+
+    # Verification plan: the newest clean copy for an ordinary verify, an explicit failure when named.
+    snaps = list_snapshots(local_root)
+    picks, absent = engine._verify_plan_local(cat, snaps, None)
+    assert absent == []
+    assert {g for g, _s, _r, why in picks if g == "A"} == {"A"}
+    assert [s["name"] for g, s, _r, _why in picks if g == "A"] == [clean]
+    named, _absent = engine._verify_plan_local(cat, snaps, legacy)
+    why_a = [why for g, _s, _r, why in named if g == "A"][0]
+    assert why_a and "not a clean copy" in why_a
+
+    # Health + retention floors, before and AFTER an alarm acknowledgement.
+    verdict = health.evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=45), decisions_dir=dec_dir)
+    assert verdict.tiers["15m"]["last_good_snapshot"] != legacy
+    assert verdict.groups["A"]["snapshot"] == clean
+    assert verdict.groups["N"]["snapshot"] == clean_engine
+    latch_domain_alarms(
+        local_root,
+        cat,
+        [{"domain": "ladder", "group": "A", "kind": "missing_required", "source": ".claude/settings.json"}],
+        legacy,
+        t0 + timedelta(minutes=31),
+    )
+    health.ack_alarms(cat, local_root, systemd_port=sd, now=t0 + timedelta(minutes=32))
+    after_ack = health.evaluate_health(cat, local_root, sd, t0 + timedelta(minutes=46), decisions_dir=dec_dir)
+    assert after_ack.tiers["15m"]["last_good_snapshot"] != legacy
+    assert after_ack.groups["A"]["snapshot"] == clean
+
+    plan = plan_thinning(list_snapshots(local_root), cat)
+    assert clean in plan["keep"] and any("newest" in why or "floor" in why for why in plan["keep"][clean])
+    assert clean_engine in plan["keep"]
+    assert not any("newest" in why or "floor" in why for why in plan["keep"].get(legacy_engine, []))
+    assert legacy_engine in {r["name"] for r in plan["remove"]}
+
+    # The Library keeps building from the earlier clean copies and never from the legacy receipts.
+    lib_code, lib_entry = run_library(cat, _ports(t0 + timedelta(minutes=40)), weekly=True)
+    assert lib_code == 0, lib_entry
+    assert lib_entry["outcome"] == "ok"
+    daily_items = next(items for items in lib_entry["items"].values() if "A" in items)
+    assert daily_items["A"]["from"] == clean
+    assert daily_items["N"]["from"] == clean_engine
+
+
+def test_missing_sqlite_source_stays_failed_and_recovery_stays_gated(tmp_path):
+    """WO1 #5: a missing SQLite source remains status failed; restore/health never call it good."""
+    cat, _cfg, home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    (home / ".local" / "state" / "opencode-companion" / "engine" / "engine.sqlite3").unlink()
+
+    code, entry = run_tier(cat, "15m", _ports(t0))
+    assert code == EXIT_ALARM, entry
+    snap = next(s for s in entry["snapshots"] if s.endswith("-engine"))
+    receipt = json.loads((local_root / "snapshots" / snap / "receipt.json").read_text(encoding="utf-8"))
+    n = receipt["groups"]["N"]
+    assert n["status"] == "failed"
+    assert n["missing_required"] == [".local/state/opencode-companion/engine/engine.sqlite3"]
+    assert "is missing" in n["error"]
+    assert "engine" in health.load_alarms(local_root, cat)  # the scoped alarm still names its own domain
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_side(cat, "N", snap, tmp_path / "side-n")
+
+
+# ---------------------------------------------------------------- [ap:3JZWO0] #2: sidecar-free measure + one-shot baseline reset
+
+def _seed_conversation_dbs(home: Path, count: int = 8) -> Path:
+    conv = home / ".config" / "opencode" / "conv"
+    conv.mkdir(parents=True)
+    for i in range(count):
+        _create_sqlite(conv / f"c{i}.db", [(1, f"v{i}")])
+        (conv / f"c{i}.db-wal").write_bytes(b"w" * 4096)
+        (conv / f"c{i}.db-shm").write_bytes(b"s" * 32768)
+    return conv
+
+
+def test_tree_measure_by_source_excludes_sqlite_sidecars(tmp_path):
+    """A tree source counts its .db files and never the -wal/-shm sidecars dropped from the pack."""
+    cat, _cfg, home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    _seed_conversation_dbs(home, 8)
+
+    code, entry = run_tier(cat, "15m", _ports(t0))
+    assert code == 0, entry
+    snap = entry["snapshots"][0]
+    receipt = json.loads((local_root / "snapshots" / snap / "receipt.json").read_text(encoding="utf-8"))
+    measured = receipt["groups"]["A"]["measure_by_source"]
+    # 12 f00..f11 payload files + 8 real .db files; the 16 sidecars are not counted.
+    expected_files = 12 + 8
+    expected_bytes = sum(p.stat().st_size for p in (home / ".config" / "opencode").glob("f*.txt")) + sum(
+        (home / ".config" / "opencode" / "conv" / f"c{i}.db").stat().st_size for i in range(8)
+    )
+    assert measured[".config/opencode"]["files"] == expected_files
+    assert measured[".config/opencode"]["bytes"] == expected_bytes
+    with tarfile.open(local_root / "snapshots" / snap / "A.tar.gz", "r:gz") as tar:
+        packed = set(tar.getnames())
+    assert not any(name.endswith(("-wal", "-shm")) for name in packed)
+
+
+def test_sidecar_loss_never_alarms_but_real_db_loss_still_does(tmp_path):
+    """Deleting every -wal/-shm between runs is silent; deleting real .db files still trips the ladder alarm."""
+    cat, _cfg, home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    conv = _seed_conversation_dbs(home, 8)
+    assert run_tier(cat, "15m", _ports(t0))[0] == 0
+
+    for path in [*conv.glob("*.db-wal"), *conv.glob("*.db-shm")]:
+        path.unlink()
+    code_sidecars, entry_sidecars = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15)))
+    assert code_sidecars == 0, entry_sidecars
+    assert entry_sidecars["alarms"] == []
+
+    for i in range(8):
+        (conv / f"c{i}.db").unlink()
+    code_dbs, entry_dbs = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=30)))
+    assert code_dbs == EXIT_ALARM, entry_dbs
+    assert any(a["domain"] == "ladder" and a.get("source") == ".config/opencode" for a in entry_dbs["alarms"])
+
+
+def test_fingerprint_change_from_pre_fix_sidecar_baseline_emits_one_baseline_reset(tmp_path):
+    """A pre-fix receipt (old fingerprint, sidecar-inflated measure_by_source) gets ONE reset, ZERO alarms."""
+    cat, _cfg, home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    _seed_conversation_dbs(home, 8)
+    asset = cat.groups["A"]
+    legacy_fp = hashlib.sha256(
+        json.dumps(
+            {
+                "kind": asset.kind,
+                "root": str(asset.resolved_root),
+                "sources": sorted(asset.effective_sources),
+                "exclude": sorted(asset.effective_excludes),
+                "required": sorted(asset.required),
+                "delta": bool(asset.delta),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    assert legacy_fp != catalog.catalog_fingerprint(asset)  # the measure-rule bump really changes the digest
+
+    pre_fix = local_root / "snapshots" / "20261209T0945Z-15m"
+    pre_fix.mkdir()
+    (pre_fix / "receipt.json").write_text(
+        json.dumps(
+            {
+                "tool": "oc-backup",
+                "version": 2,
+                "snapshot": "20261209T0945Z-15m",
+                "tier": "15m",
+                "started_at": "2026-12-09T09:45:00Z",
+                "finished_at": "2026-12-09T09:45:20Z",
+                "groups": {
+                    "A": {
+                        "status": "ok",
+                        "catalog_fingerprint": legacy_fp,
+                        "measure": {"files": 20, "bytes": 600_000},
+                        "measure_by_source": {".config/opencode": {"files": 1466, "bytes": 900_000_000}},
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    code0, e0 = run_tier(cat, "15m", _ports(t0))
+    assert code0 == 0, e0
+    assert e0["alarms"] == []
+    resets = [n for n in e0["notices"] if n["code"] == "baseline_reset" and n["group"] == "A"]
+    assert len(resets) == 1
+
+    code1, e1 = run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15)))
+    assert code1 == 0, e1
+    assert e1["alarms"] == []
+    assert [n for n in e1["notices"] if n["code"] == "baseline_reset" and n["group"] == "A"] == []
