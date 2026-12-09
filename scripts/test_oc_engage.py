@@ -82,7 +82,8 @@ def window(*sessions, status=None, ok=True):
             "gone" if rec.get("archived") else "busy" if rec.get("primary_turn_open") else
             "bg-wait" if rec.get("background_tasks") else "idle")
     return SimpleNamespace(sessions=[s for s in sessions if not s["id"].startswith("cc-")], claude=claude,
-                           status={**canonical, **dict(status or {})}, room=None, notes=[],
+                           status={**canonical, **dict(status or {})},
+                           room={"ok": ok, "tokens": {**canonical, **dict(status or {})}}, notes=[],
                            source_status={"opencode": "ok" if ok else "unavailable", "claude": "ok" if ok else "unavailable"})
 
 

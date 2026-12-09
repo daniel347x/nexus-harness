@@ -117,12 +117,13 @@ def isolated_allocator_authority(tmp_path, monkeypatch):
     live engine store or a Workflowy closure record. The Neon validation closure itself stays real."""
     from engine.alloc import Allocator
     from engine.room import Room
-    from engine.store import Store
 
-    store = Store.memory()
-    Allocator(store)
+    store = Allocator.memory().store
     path = store.backup(tmp_path / "allocator.db")
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: cls(Store.reader(path))))
+    open_room = Room.open
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: open_room(path)))
+    yield
+    store.close()
 
 
 class GateHostDouble:

@@ -826,9 +826,33 @@ def f2_non_live_settlement(repo):
                    or (isinstance(n, ast.Attribute) and n.attr in {"live", "turn_live"})
                    for n in ast.walk(node))
 
+    def settlement_test(node):
+        def mentions(value):
+            return any((isinstance(n, ast.Name) and "settled" in n.id)
+                       or (isinstance(n, ast.Attribute) and "settled" in n.attr)
+                       or (isinstance(n, ast.Constant) and n.value == "settled")
+                       for n in ast.walk(value))
+        negative = any(
+            isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not) and mentions(n.operand)
+            or isinstance(n, ast.Compare) and mentions(n.left)
+            and any(isinstance(c, ast.Constant) and c.value is False for c in n.comparators)
+            for n in ast.walk(node))
+        return mentions(node) and not negative
+
     def says_settled(nodes):
-        return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value == "settled"
-                   for node in nodes for n in ast.walk(node))
+        """Find an unguarded settlement emission, without erasing a nested strict-settlement check."""
+        for node in nodes:
+            if isinstance(node, (ast.If, ast.IfExp)) and settlement_test(node.test):
+                # A positive strict verdict may authorize its true branch, never its false branch.
+                branch = node.orelse if isinstance(node.orelse, list) else [node.orelse]
+                if says_settled(branch):
+                    return True
+                continue
+            if isinstance(node, ast.Constant) and node.value == "settled":
+                return True
+            if says_settled(list(ast.iter_child_nodes(node))):
+                return True
+        return False
 
     found = []
     for path in _f2_production_python(repo):
@@ -837,7 +861,13 @@ def f2_non_live_settlement(repo):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if not isinstance(node, (ast.If, ast.IfExp)) or not names_live(node.test):
                 continue
-            negated = isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
+            negated = any(
+                isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not) and names_live(n.operand)
+                or isinstance(n, ast.Compare) and names_live(n.left)
+                and any(isinstance(c, ast.Constant) and c.value is False for c in n.comparators)
+                for n in ast.walk(node.test))
+            if negated and settlement_test(node.test):
+                continue
             branch = (node.body if negated else node.orelse)
             branch = branch if isinstance(branch, list) else [branch]
             if says_settled(branch):
@@ -853,6 +883,15 @@ def test_f2_join_repo_wide_non_live_never_formats_as_settled(tmp_path):
     assert f2_non_live_settlement(tmp_path) == ["scripts/planted.py:2 treats non-live as settled"]
     path.write_text('def state(live, settled):\n    return "settled" if settled else "done"\n', encoding="utf-8")
     assert f2_non_live_settlement(tmp_path) == []
+    path.write_text('def state(live, settled):\n    if live:\n        return "live"\n'
+                    '    elif not live and settled:\n        return "settled"\n', encoding="utf-8")
+    assert f2_non_live_settlement(tmp_path) == []
+    path.write_text('def state(live, settled):\n    if live:\n        return "live"\n'
+                    '    elif settled:\n        return "done"\n    else:\n        return "settled"\n', encoding="utf-8")
+    assert f2_non_live_settlement(tmp_path)
+    path.write_text('def state(live, settled):\n    if not live and not settled:\n'
+                    '        return "settled"\n', encoding="utf-8")
+    assert f2_non_live_settlement(tmp_path)
     assert f2_non_live_settlement(REPO) == []
 
 

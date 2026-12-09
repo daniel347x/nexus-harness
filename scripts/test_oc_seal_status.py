@@ -219,7 +219,9 @@ def test_joined_unsealed_unreadable_room_preserves_the_failed_listing_envelope(t
     from contextlib import asynccontextmanager
     import oc_seal
     from engine.room import Room
-    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    def unavailable(cls):
+        raise OSError("The fixture Room store is unreadable.")
+    monkeypatch.setattr(Room, "open", classmethod(unavailable))
     wf = Cache({})
 
     @asynccontextmanager
@@ -231,7 +233,7 @@ def test_joined_unsealed_unreadable_room_preserves_the_failed_listing_envelope(t
     assert asyncio.run(oc_seal.run_unsealed(oc_seal.parser().parse_args(["--unsealed", "--json"]), out)) == 1
     answer = json.loads(out.getvalue())
     assert answer["ok"] is False and answer["programs"] is None and answer["warnings"]
-    assert wf.calls == [] and not (tmp_path / "missing").exists()
+    assert wf.calls == [] and not list(tmp_path.iterdir())
 
 
 # --------------------------------------------------- U03: Dan's pause in the scan, its words and pause_hold (§5.4, §5.5)
@@ -259,7 +261,7 @@ def ended_by_unpause():
 
 
 def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True):
-    """Supply canonical Room lifecycle/pause keys from an isolated Meta fixture until the F2-B Join."""
+    """Supply the real Room projection over the isolated Meta fixture, with a non-owning store lifetime."""
     import oc_meta
     from engine.room import Room
     from types import SimpleNamespace
@@ -270,9 +272,9 @@ def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True):
         meta.feeds['records'].cards[P] = card
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
     def program(handle, **kwargs):
-        view = oc_meta.open_meta().program(handle, **kwargs)
-        return {"data": {"lifecycle": dict(view.lifecycle or {}), "pause": dict(view.pause or {})}}
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(program=program)))
+        return Room.over(meta.store, meta=oc_meta.open_meta()).program(handle, **kwargs)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        program=program, store=SimpleNamespace(close=lambda: None))))
     return meta
 
 

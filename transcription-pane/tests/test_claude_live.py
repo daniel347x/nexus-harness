@@ -156,6 +156,10 @@ class DrainClock:
     def time(self):
         return self.now
 
+    def thread_time(self):
+        """Inert replay waits advance wall time, not CPU work."""
+        return 0.0
+
 
 def charge_replay_time(host, clock, seconds):
     """Charge fake elapsed time per replay continuation, like a busy durable feed."""

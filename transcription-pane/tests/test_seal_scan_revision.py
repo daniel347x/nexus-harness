@@ -216,7 +216,9 @@ def test_local_stores_reread_every_scan(rig):
     assert rig.wf.calls == []
     assert (row['status'], row['accepts'], row['reopened'], row['session_stars'], row['owed']) == (
         status.HALTED, False, True, 7, ['A remaining result'])
-    assert rig.local_reads == {'cards': [rig.cores, rig.cores], 'latest': 2, 'stars': [rig.cores, rig.cores]}
+    # Room projects each program's canonical lifecycle; the presentation scan also reads the ledger once.
+    assert rig.local_reads == {'cards': [rig.cores, rig.cores], 'latest': 2 * (len(rig.cores) + 1),
+                               'stars': [rig.cores, rig.cores]}
     rig.sealed[core] = {'state': 'sealed', 'outcome': 'completed', 'sealed_at': 3}
     rig.latest[core] = rig.sealed[core]
     third = rig.listing(second['changed_since'])

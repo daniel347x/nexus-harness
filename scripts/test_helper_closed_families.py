@@ -544,9 +544,9 @@ def test_an_unreadable_room_authority_refuses_the_worker_start(start, worker, mo
     assert start["created"] == [] and start["claude"] == []
 
 
-def test_a_worker_without_a_program_reads_no_closure(start, worker):
+def test_a_worker_without_a_program_reads_the_global_closure(start, worker):
     worker("quick-ds41go-flash", program=None, row="IMPL.primary")
-    assert launched(start) == "quick-ds41go-flash" and start["reads"] == []
+    assert launched(start) == "quick-ds41go-flash" and start["reads"] == [None]
 
 
 def test_the_suite_switch_skips_the_worker_closure_read(start, worker, monkeypatch, capsys):

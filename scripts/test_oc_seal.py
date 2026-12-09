@@ -1029,9 +1029,10 @@ def paused(env, **kw):
 
 def core_over(env, monkeypatch, **facts):
     """The real Program Core (Meta) over this env's facts, its records reading the fake daemon's root as it is NOW, so a
-    note changed after discovery is what the next answer reads; handed to the seal through oc_meta.open_meta."""
+    note changed after discovery is what the next answer reads; the seal consumes the real Room projection."""
     import oc_meta
     from engine.meta import rules
+    from engine.room import Room
     from test_engine_meta import meta_indexed
     meta = meta_indexed(roots={f'[ap:{CORE}]': {'name': 'Test program', 'note': env.wf.nodes[env.root]['note'],
                                                 'registry': []}}, **facts)
@@ -1041,6 +1042,9 @@ def core_over(env, monkeypatch, **facts):
         return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
     meta.feeds['records'].root = root
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+        store=SimpleNamespace(close=lambda: None))))
     return meta
 
 

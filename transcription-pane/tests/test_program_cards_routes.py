@@ -563,7 +563,7 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual((self.card_entry(after, 'DONE01')['group'], self.card_entry(after, 'DONE01')['reason']),
                          (self.card_entry(before, 'DONE01')['group'], self.card_entry(before, 'DONE01')['reason']))
 
-    def test_u03_cards_ask_the_pause_reader_for_every_program_the_answer_can_show(self):
+    def test_u03_cards_use_room_pauses_without_a_second_private_reader(self):
         self.seed('LOCA01', starred=False)
         self.seed('STAR01')
         self.evidence.publish('opencode', [{'program': 'UNIV01', 'live': False,
@@ -580,11 +580,14 @@ class CardsRoutes(unittest.TestCase):
             asked.append(set(cores))
             return {}
         self.httpd.pause_reader = read
+        pause = self.paused()
+        self.room_programs.update({core: {'turn_live': False, 'quiet_since': None,
+                                          'pause': dict(pause), 'lifecycle': None}
+                                  for core in ('LOCA01', 'STAR01', 'UNIV01', 'SCAN01')})
         code, data = self.request()
         self.assertEqual(code, 200, data)
-        self.assertTrue(asked, 'the cards answer never asked Program Core for pauses')
-        self.assertLessEqual({'LOCA01', 'STAR01', 'UNIV01', 'SCAN01'}, set().union(*asked))
-        self.assertEqual(data['pauses'], {})
+        self.assertEqual(asked, [], 'the canonical Room input must not trigger a second pause reader')
+        self.assertEqual(set(data['pauses']), {'LOCA01', 'STAR01', 'UNIV01', 'SCAN01'})
 
     def test_u03_clear_forgettable_never_clears_a_paused_program(self):
         self.seed('PAUS01')

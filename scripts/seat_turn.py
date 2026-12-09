@@ -53,10 +53,10 @@ import threading
 import time
 from typing import Iterator
 
-from session_card import LIVE_PHASES
+from session_card import LIVE_PHASES, PHASES
 
-PHASES = ("starting", "running", "waiting", "recovering", "done", "attention", "gone", "unknown")
-BLOCKING_PHASES = frozenset({"starting", "running", "waiting", "recovering", "unknown"})
+# Both vocabularies derive from the same card owner; unknown still blocks completion.
+BLOCKING_PHASES = LIVE_PHASES | {"unknown"}
 
 PHASE_ICONS = {
     "starting": "🛫",
