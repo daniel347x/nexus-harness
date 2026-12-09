@@ -602,3 +602,107 @@ def test_an_inconclusive_opencode_verdict_is_the_one_check_item_with_the_verdict
     binary_sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
     assert binary_sha12 != item['sha12']
     assert value['runtimes']['opencode']['verdict'] == 'inconclusive'
+
+
+# ------------------------------------------------ host-register review packets and review --apply
+
+def test_review_omits_already_known_verdict_items_and_includes_host_register_unknowns(monkeypatch, tmp_path):
+    pin_artifact(monkeypatch, tmp_path, 'claude', verdict={
+        'state': 'items', 'version': '2.1.337', 'at': '2026-12-08T00:00:00Z', 'mode': 'static',
+        'items': [
+            {'surface': 'env', 'name': 'CLAUDE_CODE_SESSION_ID', 'change': 'new', 'check': 'session_lists'},
+            {'surface': 'env', 'name': 'CLAUDE_FUTURE_UNREVIEWED', 'change': 'new', 'check': 'session_lists'},
+        ]})
+    health = host_health(unknown=[
+        {'key': 'claude/readback_key/autoCompactEnabled', 'runtime': 'claude', 'surface': 'readback_key',
+         'name': 'autoCompactEnabled', 'effect': 'recorded', 'versions': ['2.1.337'], 'count': 1},
+        {'key': 'claude/readback_key/futureSettingKey', 'runtime': 'claude', 'surface': 'readback_key',
+         'name': 'futureSettingKey', 'effect': 'recorded', 'versions': ['2.1.337'], 'count': 2},
+    ])
+    lines = []
+    assert oc_native.review('claude', host_health=health, out=lines.append) == 0
+    (packet,) = oc_native._state_root().glob('review-claude-*.txt')
+    text = packet.read_text(encoding='utf-8')
+    assert 'unclassified: 2' in text
+    assert 'CLAUDE_CODE_SESSION_ID' not in text
+    assert 'autoCompactEnabled\n' not in text
+    assert '- claude/env/CLAUDE_FUTURE_UNREVIEWED' in text
+    assert '- claude/readback_key/futureSettingKey · change new · check host:recorded · versions 2.1.337 · count 2' in text
+    assert '[surface.claude.readback_key]' in text
+
+
+def test_start_review_writes_one_batch_packet_and_launches_a_non_claude_inline_seat(monkeypatch, tmp_path):
+    sample_reading = {
+        'schema': 1, 'at': 10.0, 'inventory': '1aaa6826463e', 'unread': [], 'runtimes': {},
+        'items': [
+            {'key': 'unknown:claude/readback_key/futureA', 'kind': 'unknown', 'runtime': 'claude',
+             'surface': 'readback_key', 'name': 'futureA', 'effect': 'recorded', 'source': 'host',
+             'versions': ['2.1.337'], 'count': 1, 'say': 'unknown futureA'},
+            {'key': 'unknown:claude/env/SHELL', 'kind': 'unknown', 'runtime': 'claude',
+             'surface': 'env', 'name': 'SHELL', 'effect': 'review', 'source': 'verdict',
+             'versions': ['2.1.337'], 'count': 1, 'say': 'unknown SHELL'},
+            {'key': 'unknown:claude/system_subtype/status', 'kind': 'unknown', 'runtime': 'claude',
+             'surface': 'system_subtype', 'name': 'status', 'effect': 'refuses_collection', 'source': 'host',
+             'versions': ['2.1.337'], 'count': 1,
+             'say': "claude/system_subtype/status (refuses_collection): reviewed; takes effect at the host's next warm restart."},
+            {'key': 'service:opencode', 'kind': 'service', 'say': 'unaccounted'},
+        ],
+    }
+    keys_file = tmp_path / 'batch.json'
+    keys_file.write_text(json.dumps({'keys': ['unknown:claude/readback_key/futureA']}), encoding='utf-8')
+    launched = []
+
+    def fake_start(**kwargs):
+        launched.append(kwargs)
+        kwargs['first_message']('ses_review001')
+        return 'ses_review001'
+
+    result = oc_native.start_review(
+        keys_file=keys_file, batch='deadbeef', state_root=tmp_path / 'ns',
+        reader=lambda: sample_reading, is_busy=lambda sid: False, start_quick=fake_start, out=lambda _: None)
+    assert result['state'] == 'started' and result['session'] == 'ses_review001'
+    assert result['keys'] == ['unknown:claude/readback_key/futureA']
+    assert result['agent'] == oc_native.DEFAULT_REVIEW_AGENT
+    assert not keys_file.exists()
+    assert len(launched) == 1
+    call = launched[0]
+    assert call['agent'] == 'quick-sol61-high' and call['socket'] is None and call['socket_result'] is False
+    assert call['row'] == 'MGR_TOOL' and call['kind'] == 'seat' and call['lookup_conductor'] is False
+    prompt = call['first_message']('ses_review001')
+    assert 'ses_review001' in prompt and 'futureA' in prompt and 'SHELL' not in prompt
+    assert 'do not touch Workflowy' in prompt and "for Dan's own good" in prompt
+    packet = Path(result['packet'])
+    assert packet.is_file() and 'claude/readback_key/futureA' in packet.read_text(encoding='utf-8')
+    # While the previous review seat is still running, a second call starts nothing.
+    busy = oc_native.start_review(
+        state_root=tmp_path / 'ns', reader=lambda: sample_reading,
+        is_busy=lambda sid: sid == 'ses_review001', start_quick=fake_start, out=lambda _: None)
+    assert busy['state'] == 'busy' and busy['session'] == 'ses_review001' and len(launched) == 1
+
+
+def test_start_review_dry_run_and_clean_and_cli_validation(monkeypatch, tmp_path):
+    sample_reading = {
+        'schema': 1, 'at': 10.0, 'inventory': '1aaa6826463e', 'unread': [], 'runtimes': {},
+        'items': [{'key': 'unknown:claude/readback_key/futureA', 'kind': 'unknown', 'runtime': 'claude',
+                   'surface': 'readback_key', 'name': 'futureA', 'effect': 'recorded', 'source': 'host',
+                   'versions': ['2.1.337'], 'count': 1, 'say': 'unknown futureA'}],
+    }
+    dry = oc_native.start_review(
+        state_root=tmp_path / 'ns', dry_run=True, reader=lambda: sample_reading,
+        start_quick=lambda **kw: pytest.fail('dry run must start nothing'), out=lambda _: None)
+    assert dry['state'] == 'dry_run' and dry['keys'] == ['unknown:claude/readback_key/futureA']
+    assert not (tmp_path / 'ns').exists()
+    clean = oc_native.start_review(
+        keys=['unknown:claude/readback_key/absent'], state_root=tmp_path / 'ns', reader=lambda: sample_reading,
+        is_busy=lambda sid: False, start_quick=lambda **kw: pytest.fail('clean must start nothing'), out=lambda _: None)
+    assert clean['state'] == 'clean' and clean['keys'] == []
+    assert oc_native.main(['review', '--apply', 'claude']) == 2
+    assert oc_native.main(['review', '--dry-run', 'claude']) == 2
+    refused_claude = oc_native.start_review(
+        agent='quick-haiku55-high', state_root=tmp_path / 'ns', reader=lambda: sample_reading,
+        is_busy=lambda sid: False, out=lambda _: None)
+    assert refused_claude['state'] == 'error' and 'claude' in refused_claude['reason']
+    refused_neon = oc_native.start_review(
+        agent='quick-neon-xhigh', state_root=tmp_path / 'ns', reader=lambda: sample_reading,
+        is_busy=lambda sid: False, out=lambda _: None)
+    assert refused_neon['state'] == 'error' and 'antigravity' in refused_neon['reason']

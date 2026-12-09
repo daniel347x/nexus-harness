@@ -30,7 +30,7 @@ flowchart TB
             TS["repair_tailscale: pause, reread, repair a down service or missing Serve entry, verify; journal every action"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
-            Native["start_native_checks(): one detached oc-native-check-‹runtime›-‹sha12› unit per unchecked runtime"]
+            Native["start_native_checks() + start_native_reviews(): detached static check per unchecked runtime; one detached oc.sh native review --apply per new unknown batch"]
             JTell["_tell_jobs(): advance() per job -> _within_cap(MANAGER_CAP=1500) -> send() -> _settle()"]
             JRead --> TS --> JJudge --> Tab --> Native --> JTell
         end
@@ -144,7 +144,7 @@ The row reads `oc_native.reading()` once a look (`answer()`, within `REAL_ANSWER
 
 **Retell and recovery.** `_settle()` records every open key an alarm handed over in `keys_told` (`{"keys": [...], "at": <epoch>}`); a key the alarm did not hand over tells at once, and the same items tell once more every 24 hours. A refused send stays owed and leaves `keys_told` untouched. When the last item closes the row is `ok` and one recovery goes out.
 
-**Its one act.** For each `check` item whose `state` is `unchecked`, `check()` calls `start_native_checks()`: the runtime's wrapper (`stable_entry("scripts/claude_version.sh" | "scripts/agy_version.sh")`) runs as a detached transient user unit `oc-native-check-‹runtime›-‹sha12›`, with `timeout 600` in front and `check` as its verb (never `agy` itself, never a model). A start that succeeds is recorded for that `sha12` at both `memory["jobs"]["native-surface"]["check_started"]` and the top-level `memory["native-surface"]["check_started"]` in `engine-check.json` (`oc_native.py` reads the latter without importing `oc_engine`); a start that raises records nothing, is said in the row's reason, and is retried at the next look. `running`, `failed_to_run` and an `unchecked` item whose `sha12` is already recorded all start nothing.
+**Its acts.** For each `check` item whose `state` is `unchecked`, `check()` calls `start_native_checks()`: the runtime's wrapper (`stable_entry("scripts/claude_version.sh" | "scripts/agy_version.sh")`) runs as a detached transient user unit `oc-native-check-‹runtime›-‹sha12›`, with `timeout 600` in front and `check` as its verb (never `agy` itself, never a model). A start that succeeds is recorded for that `sha12` at both `memory["jobs"]["native-surface"]["check_started"]` and the top-level `memory["native-surface"]["check_started"]` in `engine-check.json` (`oc_native.py` reads the latter without importing `oc_engine`); a start that raises records nothing, is said in the row's reason, and is retried at the next look. `running`, `failed_to_run` and an `unchecked` item whose `sha12` is already recorded all start nothing. Once no static check is pending and no review batch is in grace, `start_native_reviews()` starts at most one detached `oc-native-review-‹batch›-‹ts›` unit (`oc.sh native review --apply --batch ‹batch› --keys-file …`) per set of newly seen unclassified `unknown` keys, records them in `memory["jobs"]["native-surface"]["review_started"]` so they never loop, and holds alarms/retells quiet for 15 minutes when every open (or newly arrived) item is non-blocking (`recorded`, `dropped`, `review`); blocking items or anything still open after 15 minutes alarm normally.
 
 ### `claude-host` leak verdict (`answer()` + `_job_verdict()`)
 

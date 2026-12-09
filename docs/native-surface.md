@@ -45,15 +45,23 @@ entry, and its absence is an unknown that nothing refuses.
 ## How to review an item
 
 To review an item is to commit an entry to `config/native_surface.toml` on `main`, with its reason. The entry may say
-`ignored`. There is no separate acknowledgement record, and no model edits the inventory.
+`ignored`. There is no separate acknowledgement record, and no runtime process edits the inventory directly; new
+unclassified unknowns are reviewed in a clean commit on `main` (never editing tests — `scripts/test_native_surface.py`
+checks invariants and consumed/set floors, not frozen ignored lists).
 
 - `oc.sh native status [--json]` — every open item, each judged from its own source at every look: a service holding a
   name its declaration does not account for (`service`), an inventory that does not load (`inventory`), and, from
   their legs, unknown names, consumed names a binary lost, a full register and binaries without a conclusive verdict.
 - `oc.sh native probe [--json]` — what the calling shell holds that nothing accounts for, by name only. It is how a
   new marker with no known prefix is found.
-- `oc.sh native review RUNTIME` — writes one evidence packet beside the verdict and prints the fixed prompt below
-  with the packet's path. The Manager on duty runs it as a quick job when the tell names unclassified items.
+- `oc.sh native review RUNTIME` — writes one evidence packet covering both the static verdict and open host-register
+  unknowns (omitting already-known names) and prints the fixed prompt below with the packet's path.
+- `oc.sh native review --apply [--key KEY ...] [--keys-file PATH] [--dry-run]` — starts one inline OpenCode review seat
+  (`quick-sol61-high`, non-Claude/non-Neon, zero Workflowy ceremony) to classify open unknowns from code and packet,
+  commit and push only `config/native_surface.toml`, and post one short line to the Manager's inbox batch.
+  `oc.sh engine check` runs this automatically once per newly seen batch of unclassified unknowns and holds alarms
+  quiet for 15 minutes on non-blocking unknowns (`recorded`, `dropped`, `review`); anything still open after 15 minutes
+  or blocking right now raises the normal `🧬 RUNTIME COMPATIBILITY` alarm without looping.
 
 Nothing is blocked while an item is open: names are dropped, sessions are collected, and the item stays in the App
 and is told again once a day.

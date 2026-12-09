@@ -17,6 +17,7 @@ sender) refuses to be used."""
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
@@ -2394,3 +2395,146 @@ def test_a_new_key_retell_lists_the_new_key_first(world):
     assert new["say"] in message
     assert "Review: oc.sh native status · docs/native-surface.md" in message
     assert native_state()["keys_told"]["keys"] == sorted(keys + [new["key"]])
+
+
+def test_non_blocking_unknown_starts_one_review_stays_quiet_for_grace_and_clears_silently(world, monkeypatch):
+    """A new non-blocking unknown spawns one detached review batch, stays silent during the 15-minute grace window,
+    never loops, and clears silently with zero alarms or recoveries when committed within grace."""
+    monkeypatch.setattr(oc_engine, "stable_entry",
+                        lambda path, origin=None: f"/primary/opencode-companion/{path}")
+    item = native_item("unknown:claude/readback_key/attribution", effect="recorded", source="host")
+    first = native_look(world, T, [item])
+    assert first["jobs"][NATIVE] == "watching" and first["jobs_told"] == [] and world.sent == []
+    assert len(SPAWNS) == 1
+    argv, kwargs = SPAWNS[0]
+    assert argv[:5] == ["bash", "/primary/opencode-companion/scripts/oc.sh", "native", "review", "--apply"]
+    assert kwargs["unit_name"].startswith("oc-native-review-")
+    keys_file = Path(argv[argv.index("--keys-file") + 1])
+    assert keys_file.parent == oc_engine.memory_path().parent
+    assert json.loads(keys_file.read_text(encoding="utf-8"))["keys"] == ["unknown:claude/readback_key/attribution"]
+    # Minutes 1..14 stay quiet and never spawn a second review.
+    for minute in (1, 5, 14):
+        step = native_look(world, T + minute * M, [item])
+        assert step["jobs"][NATIVE] == "watching" and step["jobs_told"] == []
+    assert len(SPAWNS) == 1 and world.sent == []
+    # When the review commits & pushes before 15 minutes, the row turns ok with zero alarm or recovery.
+    cleared = native_look(world, T + 14 * M + 30, [])
+    assert cleared["jobs"][NATIVE] == "ok" and cleared["jobs_told"] == [] and world.sent == []
+    assert native_state()["review_started"] == {}
+
+
+def test_non_blocking_unknown_alarms_once_after_grace_and_never_loops_review(world):
+    """If an automated review leaves a non-blocking unknown open past 15 minutes, the row alarms once and never
+    re-spawns another review for that key."""
+    item = native_item("unknown:claude/readback_key/ambiguous", effect="recorded", source="host")
+    assert native_look(world, T, [item])["jobs"][NATIVE] == "watching"
+    assert len(SPAWNS) == 1 and world.sent == []
+    expired = native_look(world, T + 15 * M, [item])
+    assert expired["jobs"][NATIVE] == "failing" and expired["jobs_told"] == [(NATIVE, "alarm")]
+    assert len(world.sent) == 1 and len(SPAWNS) == 1
+    # Staying open past 15m and even past 24h never spawns a second review for the same key.
+    assert native_look(world, T + 30 * M, [item])["jobs_told"] == [] and len(SPAWNS) == 1
+    assert native_look(world, T + 15 * M + DAY, [item])["jobs_told"] == [(NATIVE, "alarm")] and len(SPAWNS) == 1
+
+
+def test_standing_outage_seeds_prior_keys_and_reviews_only_newly_arrived_unknowns(world):
+    """Upgrading over pre-review memory with an already-told key (SHELL) never spuriously reviews it; a newly arrived
+    non-blocking unknown reviews only itself and suppresses retell during the 15-minute grace window."""
+    shell = native_item("unknown:claude/env/SHELL", effect="review", source="verdict")
+    # Simulate pre-review engine-check.json memory (keys_told present, no review_started key).
+    prior_mem = {
+        "jobs": {
+            NATIVE: {
+                "outage": {"kind": "unreviewed", "since": T - 120 * M, "opened_at": T - 120 * M,
+                           "told": {"at": T - 120 * M, "outcome": "delivered"},
+                           "reason": "1 unreviewed item(s)", "facts": {"open": [shell["key"]], "total": 1}},
+                "keys_told": {"keys": [shell["key"]], "at": T - 120 * M},
+                "trouble_since": T - 120 * M,
+            }
+        }
+    }
+    oc_engine.remember(prior_mem)
+    # First look after upgrade: SHELL is seeded as prior — zero spawns, zero retell.
+    idle = native_look(world, T, [shell])
+    assert idle["jobs"][NATIVE] == "failing" and idle["jobs_told"] == [] and SPAWNS == []
+    assert native_state()["review_started"][shell["key"]]["batch"] == "prior"
+    # New non-blocking readback_key arrives alongside SHELL: spawns review ONLY for the new key, stays quiet for 15m.
+    rb = native_item("unknown:claude/readback_key/attribution", effect="recorded", source="host")
+    arrived = native_look(world, T + M, [shell, rb])
+    assert arrived["jobs"][NATIVE] == "failing" and arrived["jobs_told"] == [] and len(SPAWNS) == 1
+    keys_file = Path(SPAWNS[0][0][SPAWNS[0][0].index("--keys-file") + 1])
+    assert json.loads(keys_file.read_text(encoding="utf-8"))["keys"] == [rb["key"]]
+    # Clears silently back to just SHELL without firing a retell.
+    after_commit = native_look(world, T + 5 * M, [shell])
+    assert after_commit["jobs"][NATIVE] == "failing" and after_commit["jobs_told"] == [] and len(SPAWNS) == 1
+    assert set(native_state()["review_started"]) == {shell["key"]}
+
+
+def test_blocking_unknown_alarms_immediately_and_reviewed_waiting_never_spawns(world):
+    """A blocking unknown still starts a review once but alarms immediately at T=0; an already-reviewed item waiting on
+    a restart starts no review."""
+    blocking = native_item("unknown:claude/system_subtype/new_blocker", effect="refuses_collection", source="host")
+    result = native_look(world, T, [blocking])
+    assert result["jobs"][NATIVE] == "failing" and result["jobs_told"] == [(NATIVE, "alarm")]
+    assert len(SPAWNS) == 1
+    waiting = native_item(
+        "unknown:claude/system_subtype/status", effect="refuses_collection", source="host",
+        say="claude/system_subtype/status (refuses_collection): reviewed; takes effect at the host's next warm restart.")
+    second = native_look(world, T + M, [blocking, waiting])
+    assert second["jobs_told"] == [(NATIVE, "alarm")] and len(SPAWNS) == 1
+
+
+def test_review_spawn_failure_records_nothing_and_alarms_immediately(world, monkeypatch):
+    """If spawning the review transient unit raises, nothing is recorded in review_started, the temp keys file is
+    removed, and the alarm fires immediately instead of being suppressed."""
+    import oc_usage_wake
+    item = native_item("unknown:claude/readback_key/attribution", effect="recorded", source="host")
+    monkeypatch.setattr(oc_usage_wake, "spawn_detached",
+                        lambda *a, **kw: (_ for _ in ()).throw(OSError("user bus down")))
+    result = native_look(world, T, [item])
+    assert result["jobs"][NATIVE] == "failing" and result["jobs_told"] == [(NATIVE, "alarm")]
+    assert native_state()["review_started"] == {}
+    assert "could not start review batch" in native_state()["reason"]
+    assert list(oc_engine.memory_path().parent.glob("native-review-*.json")) == []
+
+
+def test_pending_static_check_and_in_flight_review_defer_new_batches(world):
+    """Unchecked/running static checks defer review launch until checks finish; a second non-blocking unknown arriving
+    during an in-flight review waits quietly instead of spawning an overlapping seat."""
+    chk = native_item("check:claude", kind="check", state="running", sha12=NATIVE_SHA)
+    item_a = native_item("unknown:claude/readback_key/alpha", effect="recorded", source="host")
+    item_b = native_item("unknown:claude/readback_key/beta", effect="recorded", source="host")
+    # Static check running -> review deferred.
+    native_look(world, T, [chk, item_a])
+    assert SPAWNS == []
+    # Check clears -> review starts for item_a; stays quiet (standing outage already told for chk).
+    native_look(world, T + M, [item_a])
+    assert len(SPAWNS) == 1
+    # item_b arrives while item_a's review is in grace -> no second overlapping spawn yet and no retell.
+    res = native_look(world, T + 3 * M, [item_a, item_b])
+    assert len(SPAWNS) == 1 and res["jobs_told"] == []
+    # item_a clears -> now review_in_flight is False, so item_b starts its own review quietly.
+    res2 = native_look(world, T + 4 * M, [item_b])
+    assert len(SPAWNS) == 2 and res2["jobs_told"] == []
+
+
+def test_review_dry_run_halt_and_np8_environment_isolation(world, monkeypatch):
+    """Dry-run and tripwire halt never start a review, and no environment variable value enters review_started or the
+    batch keys file (NP8)."""
+    sentinel = "native-review-sentinel-7a1b3c"
+    monkeypatch.setenv("OC_NATIVE_REVIEW_SENTINEL", sentinel)
+    item = native_item("unknown:claude/readback_key/attribution", effect="recorded", source="host")
+    world.jobs = {NATIVE: {"answer": native_reading([item], at=T)}}
+    beat(T - 30)
+    dry = oc_engine.check(T, world={"unit": world.unit}, patience=QUICK, dry_run=True)
+    assert dry["jobs"][NATIVE] == "failing" and SPAWNS == []
+    world.halt.write_text(json.dumps({"state": "halted", "incident": "TW-REV",
+                                      "since": "2027-01-15T07:00:00Z"}), encoding="utf-8")
+    halted = watch(world, T + M)
+    assert halted["jobs"][NATIVE] == "halted" and SPAWNS == []
+    world.halt.unlink()
+    native_look(world, T + 2 * M, [item])
+    assert len(SPAWNS) == 1
+    keys_file = Path(SPAWNS[0][0][SPAWNS[0][0].index("--keys-file") + 1])
+    assert sentinel not in keys_file.read_text(encoding="utf-8")
+    assert sentinel not in json.dumps(native_state())

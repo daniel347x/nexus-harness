@@ -3,6 +3,7 @@
 file can be refused. Run: bash scripts/run_tests.sh scripts/test_native_surface.py
 """
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -39,67 +40,96 @@ def test_known_is_an_exact_entry_and_case_sensitive():
 def test_names_are_a_frozenset_per_surface_and_status():
     session = native_surface.names('claude', 'env', 'session')
     assert isinstance(session, frozenset) and 'AI_AGENT' in session and 'GIT_EDITOR' in session
-    assert native_surface.names('claude', 'env') == session
-    assert native_surface.names('claude', 'env', 'ignored') == frozenset()
+    assert session <= native_surface.names('claude', 'env')
+    # Status slices partition a surface cleanly without overlap.
+    all_tools = native_surface.names('claude', 'tool')
+    parts = [native_surface.names('claude', 'tool', status) for status in native_surface.STATUSES]
+    assert frozenset().union(*parts) == all_tools
+    assert sum(len(part) for part in parts) == len(all_tools)
+    assert native_surface.names('claude', 'tool', 'consumed') and native_surface.names('claude', 'tool', 'ignored')
     assert native_surface.names('no-runtime', 'env') == frozenset()
     assert native_surface.names('claude', 'no-surface', 'session') == frozenset()
 
 
-PROFILE_KEYS = {
-    "autoCompactEnabled", "autoMemoryEnabled", "idleCompaction", "fastMode", "attribution",
-    "includeGitInstructions", "bashOutputMaxChars", "env", "cleanupPeriodDays",
+# Required consumed/set floors: a lost consumed or set name fails here; a reviewed addition never needs a test edit.
+REQUIRED_FRAME_TYPES = {
+    'assistant', 'auth_status', 'command_lifecycle', 'control_cancel_request', 'control_request',
+    'control_response', 'rate_limit_event', 'result', 'stream_event', 'system', 'tool_progress',
+    'tool_use_summary', 'user',
 }
-PROFILE_ENV = {
-    "API_FORCE_IDLE_TIMEOUT", "API_TIMEOUT_MS", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS",
-    "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS",
-    "CLAUDE_CODE_FORK_SUBAGENT", "CLAUDE_CODE_GLOB_NO_IGNORE", "CLAUDE_CODE_GLOB_TIMEOUT_SECONDS",
-    "CLAUDE_CODE_MAX_CONTEXT_TOKENS", "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH",
-    "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CODE_MCP_ALLOWLIST_ENV",
-    "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "CLAUDE_CODE_MCP_STARTUP_WAIT_MS",
-    "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
-    "CLAUDE_CODE_RETRY_WATCHDOG", "CLAUDE_CODE_SDK_READS_SESSION_STATE",
-    "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS", "CLAUDE_CODE_SHELL", "CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS",
-    "CLAUDE_CODE_WEBFETCH_DEADLINE_MS", "CLAUDE_CONFIG_DIR", "CLAUDE_ENABLE_BYTE_WATCHDOG",
-    "CLAUDE_ENABLE_STREAM_WATCHDOG", "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "DISABLE_AUTOUPDATER",
-    "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT", "DISABLE_CRON", "DISABLE_ERROR_REPORTING",
-    "DISABLE_TELEMETRY", "ENABLE_TOOL_SEARCH", "MAX_MCP_OUTPUT_TOKENS", "MCP_CONNECT_TIMEOUT_MS",
-    "MCP_TIMEOUT", "MCP_TOOL_TIMEOUT",
+REQUIRED_SYSTEM_SUBTYPES = {
+    'api_retry', 'background_tasks_changed', 'compact_boundary', 'init', 'local_command_output',
+    'permission_denied', 'session_state_changed', 'status', 'task_notification', 'task_progress',
+    'task_started', 'task_updated', 'thinking_tokens', 'turn_duration', 'vcs_state_changed',
 }
-FRAME_TYPES = {
-    "assistant", "auth_status", "command_lifecycle", "control_cancel_request", "control_request",
-    "control_response", "rate_limit_event", "result", "stream_event", "system", "tool_progress",
-    "tool_use_summary", "user",
+REQUIRED_HOOK_EVENTS = {'PostInvocation', 'PostToolUse', 'PreInvocation', 'PreToolUse', 'SessionStart', 'Stop'}
+REQUIRED_SESSION_UPDATES = {'usage_update', 'config_option_update', 'tool_call', 'tool_call_update',
+                            'agent_message_chunk'}
+REQUIRED_READBACK_KEYS = {'autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode', 'hooks', 'env'}
+REQUIRED_CONTROL_METHODS = {'apply_effort', 'apply_flag_settings', 'get_settings', 'interrupt', 'mcp_reconnect',
+                            'mcp_status', 'set_model', 'stop_task'}
+REQUIRED_CLAUDE_FLAGS = {
+    '--append-system-prompt-file', '--effort', '--include-partial-messages', '--input-format', '--mcp-config',
+    '--model', '--output-format', '--permission-mode', '--permission-prompt-tool', '--permission-prompts',
+    '--replay-user-messages', '--resume', '--session-id', '--setting-sources', '--settings',
+    '--strict-mcp-config', '--system-prompt-file', '--thinking-display', '--tools', '--verbose',
 }
-SYSTEM_SUBTYPES = {
-    "api_retry", "background_tasks_changed", "compact_boundary", "init", "local_command_output",
-    "permission_denied", "session_state_changed", "status", "task_notification", "task_progress",
-    "task_started", "task_updated", "thinking_tokens", "turn_duration", "vcs_state_changed",
-}
-HOOK_EVENTS = {"PostInvocation", "PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"}
-SESSION_UPDATES_CONSUMED = {"usage_update", "config_option_update", "tool_call", "tool_call_update",
-                            "agent_message_chunk"}
-SESSION_UPDATES_IGNORED = {"agent_thought_chunk", "plan", "available_commands_update",
-                           "current_mode_update", "user_message_chunk", "session_info_update"}
+REQUIRED_HIDDEN_FLAGS = {'--thinking-display', '--system-prompt-file', '--append-system-prompt-file'}
+REQUIRED_ANTIGRAVITY_FLAGS = {'--process-per-session', '--dangerously-skip-permissions', '--log-file', '--json'}
+REQUIRED_ACP_METHODS = {'initialize', 'session/new', 'session/load', 'session/fork', 'session/prompt',
+                        'session/set_config_option', 'session/request_permission', 'session/update'}
+REQUIRED_STEP_TYPES = {'PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT', 'GENERIC', 'SYSTEM_MESSAGE'}
+REQUIRED_STEP_STATUSES = {'DONE', 'RUNNING', 'ERROR', 'INVALID', 'CANCELED'}
 
 
-def test_the_v2a_surfaces_are_the_literals_their_module_views_replace():
-    """Each view equals the hand list it replaced, and that list is deleted (NP4, P5 §4.4)."""
-    from claude_headless import antigravity, host, launch
+def test_module_views_come_from_the_inventory_and_keep_the_real_guard_matchers():
+    """Each module constant is derived from config/native_surface.toml (one definition, never two), and the
+    guards' actual matchers stay intact regardless of reviewed additions."""
+    from claude_headless import agy_context, antigravity, controls, host, launch
+    from claude_headless.catalog import rules
 
-    assert native_surface.names('claude', 'profile_key') == PROFILE_KEYS
-    assert native_surface.names('claude', 'profile_env') == PROFILE_ENV
-    assert native_surface.names('claude', 'frame_type') == FRAME_TYPES
-    assert native_surface.names('claude', 'system_subtype') == SYSTEM_SUBTYPES
-    assert set(native_surface.names('antigravity', 'hook_event')) == HOOK_EVENTS
-    assert native_surface.names('antigravity', 'session_update', 'consumed') == SESSION_UPDATES_CONSUMED
-    assert native_surface.names('antigravity', 'session_update', 'ignored') == SESSION_UPDATES_IGNORED
-    # The module constants are those views: one definition, never two.
-    assert set(host.KNOWN_TYPES) == FRAME_TYPES
-    assert set(host.SYSTEM_SUBTYPES) == SYSTEM_SUBTYPES
-    assert set(antigravity.HOOK_EVENTS) == HOOK_EVENTS
-    assert launch.ENVELOPE_REVIEWED_PROFILE_KEYS == PROFILE_KEYS
-    assert launch.ENVELOPE_REVIEWED_PROFILE_ENV == PROFILE_ENV
+    assert set(host.KNOWN_TYPES) == native_surface.names('claude', 'frame_type')
+    assert set(host.SYSTEM_SUBTYPES) == native_surface.names('claude', 'system_subtype')
+    assert set(antigravity.HOOK_EVENTS) == native_surface.names('antigravity', 'hook_event')
+    assert launch.ENVELOPE_REVIEWED_PROFILE_KEYS == native_surface.names('claude', 'profile_key')
+    assert launch.ENVELOPE_REVIEWED_PROFILE_ENV == native_surface.names('claude', 'profile_env')
+    assert set(controls.CONTROL_METHODS) == native_surface.names('claude', 'control')
+    assert set(agy_context.KNOWN_STEP_TYPES) == native_surface.names('antigravity', 'step_type')
+    assert set(agy_context.KNOWN_STEP_STATUSES) == native_surface.names('antigravity', 'step_status')
+    assert set(agy_context.GENERIC_ENDS) == native_surface.names('antigravity', 'step_status') - {'DONE', 'RUNNING'}
+    assert set(antigravity.KNOWN_ACP_METHODS) == native_surface.names('antigravity', 'acp_method')
+    assert antigravity.CONSUMED_TOOLS == native_surface.names('antigravity', 'tool', 'consumed')
+    assert rules.FALSE_REQUIRED_READBACK_KEYS == ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled',
+                                                  'fastMode')
+    assert host.INITIALIZE_HOOKS['PreToolUse'][0]['matcher'] == 'Bash|Grep|Glob'
+
+
+def test_every_required_consumed_and_set_name_is_declared():
+    """A lost consumed/set name fails here; adding reviewed entries (ignored, session, set or consumed) never does."""
+    from claude_headless import host
+
+    profile = json.loads((REPO / 'config' / 'claude-headless-settings.json').read_text(encoding='utf-8'))
+    assert set(profile) | {'cleanupPeriodDays'} <= native_surface.names('claude', 'profile_key', 'set')
+    assert set(profile['env']) | {'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SHELL'} <= (
+        native_surface.names('claude', 'profile_env', 'set'))
+    assert REQUIRED_FRAME_TYPES <= native_surface.names('claude', 'frame_type', 'consumed')
+    assert REQUIRED_SYSTEM_SUBTYPES | set(host.TASK_SUBTYPES) <= native_surface.names('claude', 'system_subtype',
+                                                                                      'consumed')
+    assert REQUIRED_HOOK_EVENTS <= native_surface.names('antigravity', 'hook_event', 'consumed')
+    assert REQUIRED_SESSION_UPDATES <= native_surface.names('antigravity', 'session_update', 'consumed')
+    assert {'Bash', 'Grep', 'Glob'} <= native_surface.names('claude', 'tool', 'consumed')
+    assert {'run_command', 'manage_task', 'schedule', 'call_mcp_tool'} <= native_surface.names('antigravity', 'tool',
+                                                                                               'consumed')
+    assert REQUIRED_READBACK_KEYS <= native_surface.names('claude', 'readback_key', 'consumed')
+    assert REQUIRED_CONTROL_METHODS <= native_surface.names('claude', 'control', 'consumed')
+    assert REQUIRED_CLAUDE_FLAGS <= native_surface.names('claude', 'cli_flag', 'consumed')
+    hidden = {flag for flag in native_surface.names('claude', 'cli_flag')
+              if (native_surface.entry('claude', 'cli_flag', flag) or {}).get('hidden')}
+    assert REQUIRED_HIDDEN_FLAGS <= hidden
+    assert REQUIRED_ANTIGRAVITY_FLAGS <= native_surface.names('antigravity', 'cli_flag', 'consumed')
+    assert REQUIRED_ACP_METHODS <= native_surface.names('antigravity', 'acp_method', 'consumed')
+    assert REQUIRED_STEP_TYPES <= native_surface.names('antigravity', 'step_type', 'consumed')
+    assert REQUIRED_STEP_STATUSES <= native_surface.names('antigravity', 'step_status', 'consumed')
 
 
 def test_entry_returns_the_declared_fields_or_none():
@@ -114,63 +144,28 @@ def test_entry_returns_the_declared_fields_or_none():
     assert native_surface.entry('claude', 'tool', 'Bash') == {'status': 'consumed'}
 
 
-CLAUDE_TOOLS_CONSUMED = {
-    'Bash', 'Grep', 'Glob',
-    'mcp__workflowy__anchor', 'mcp__workflowy__beacon', 'mcp__workflowy__glimpse',
-    'mcp__workflowy__lightning_rod', 'mcp__workflowy__node', 'mcp__workflowy__slice_group',
-    'mcp__workflowy__system', 'mcp__workflowy__tag',
-}
-CLAUDE_TOOLS_IGNORED = {
-    'Read', 'Edit', 'Write', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage',
-    'Task', 'mcp__context__context_status',
-}
-ANTIGRAVITY_TOOLS_IGNORED = {
-    'read_file', 'write_file', 'edit_file', 'search_web', 'invoke_subagent', 'define_subagent',
-    'manage_subagents', 'send_message', 'update_steps', 'ask_question', 'run_workflow', 'swarm',
-    'list_resources', 'read_resource'}
-READBACK_KEYS = {'autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled', 'fastMode', 'hooks', 'env'}
-CONTROL_METHODS = {'apply_effort', 'apply_flag_settings', 'get_settings', 'interrupt', 'mcp_reconnect',
-                   'mcp_status', 'set_model', 'stop_task'}
-CLI_FLAGS = {
-    '--append-system-prompt-file', '--effort', '--include-partial-messages', '--input-format', '--mcp-config',
-    '--model', '--output-format', '--permission-mode', '--permission-prompt-tool', '--permission-prompts',
-    '--replay-user-messages', '--resume', '--session-id', '--setting-sources', '--settings',
-    '--strict-mcp-config', '--system-prompt-file', '--thinking-display', '--tools', '--verbose'}
-HIDDEN_FLAGS = {'--thinking-display', '--system-prompt-file', '--append-system-prompt-file'}
-ACP_METHODS = {'initialize', 'session/new', 'session/load', 'session/fork', 'session/prompt',
-               'session/set_config_option', 'session/request_permission', 'session/update'}
-STEP_TYPES = {'PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT', 'GENERIC', 'SYSTEM_MESSAGE'}
-STEP_STATUSES = {'DONE', 'RUNNING', 'ERROR', 'INVALID', 'CANCELED'}
-
-
-def test_the_v4_surfaces_are_the_literals_their_module_views_replace():
-    from claude_headless import agy_context, antigravity, controls, host
-    from claude_headless.catalog import rules
-
-    assert native_surface.names('claude', 'tool', 'consumed') == CLAUDE_TOOLS_CONSUMED
-    assert native_surface.names('claude', 'tool', 'ignored') == CLAUDE_TOOLS_IGNORED
-    assert native_surface.names('antigravity', 'tool', 'consumed') == {'run_command', 'manage_task', 'schedule',
-                                                                     'call_mcp_tool'}
-    assert native_surface.names('antigravity', 'tool', 'ignored') == ANTIGRAVITY_TOOLS_IGNORED
-    assert native_surface.names('claude', 'readback_key') == READBACK_KEYS
-    assert native_surface.names('claude', 'control') == CONTROL_METHODS
-    assert native_surface.names('claude', 'cli_flag') == CLI_FLAGS
-    assert {flag for flag in CLI_FLAGS if native_surface.entry('claude', 'cli_flag', flag).get('hidden')} == HIDDEN_FLAGS
-    assert native_surface.names('antigravity', 'cli_flag') == {'--process-per-session',
-                                                               '--dangerously-skip-permissions', '--log-file', '--json'}
-    assert native_surface.names('antigravity', 'acp_method') == ACP_METHODS
-    assert native_surface.names('antigravity', 'step_type') == STEP_TYPES
-    assert native_surface.names('antigravity', 'step_status') == STEP_STATUSES
-    # The module constants are those views: one definition, never two.
-    assert set(controls.CONTROL_METHODS) == CONTROL_METHODS
-    assert set(agy_context.KNOWN_STEP_TYPES) == STEP_TYPES
-    assert set(agy_context.KNOWN_STEP_STATUSES) == STEP_STATUSES
-    assert set(agy_context.GENERIC_ENDS) == STEP_STATUSES - {'DONE', 'RUNNING'}
-    assert set(antigravity.KNOWN_ACP_METHODS) == ACP_METHODS
-    assert antigravity.CONSUMED_TOOLS == {'run_command', 'manage_task', 'schedule', 'call_mcp_tool'}
-    assert rules.FALSE_REQUIRED_READBACK_KEYS == ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled',
-                                                  'fastMode')
-    assert host.INITIALIZE_HOOKS['PreToolUse'][0]['matcher'] == 'Bash|Grep|Glob'
+def test_reviewed_additions_to_any_surface_load_cleanly_without_breaking_consumed_names(tmp_path):
+    """Adding new reviewed entries to a copy of the real inventory keeps every required consumed name intact."""
+    text = (REPO / 'config' / 'native_surface.toml').read_text(encoding='utf-8')
+    augmented = (
+        text
+        .replace('[surface.claude.readback_key]\n',
+                 '[surface.claude.readback_key]\n'
+                 'fixtureNewReadback = { status = "ignored", why = "fixture addition" }\n', 1)
+        .replace('[surface.claude.tool]\n',
+                 '[surface.claude.tool]\n'
+                 'FixtureNewTool = { status = "ignored", why = "fixture addition" }\n', 1)
+        .replace('[surface.antigravity.session_update]\n',
+                 '[surface.antigravity.session_update]\n'
+                 'fixture_new_update = { status = "ignored", why = "fixture addition" }\n', 1)
+    )
+    document = load(tmp_path, augmented)
+    assert document['surfaces']['claude']['readback_key']['fixtureNewReadback']['status'] == 'ignored'
+    assert document['surfaces']['claude']['tool']['FixtureNewTool']['status'] == 'ignored'
+    assert document['surfaces']['antigravity']['session_update']['fixture_new_update']['status'] == 'ignored'
+    consumed_readback = {k for k, v in document['surfaces']['claude']['readback_key'].items()
+                         if v.get('status') == 'consumed'}
+    assert REQUIRED_READBACK_KEYS <= consumed_readback
 
 
 def test_env_runtime_answers_by_the_most_specific_prefix_then_a_session_name():
