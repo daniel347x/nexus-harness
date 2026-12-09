@@ -131,7 +131,7 @@ class InertHost:
 
 
 class DrainClock:
-    """Deterministic monotonic clock: drain-budget tests never sleep in real time."""
+    """Deterministic elapsed time for drain budgets; follower CPU telemetry keeps its real clock."""
     def __init__(self, now=1000.0):
         self.now = now
 
@@ -140,6 +140,9 @@ class DrainClock:
 
     def time(self):
         return self.now
+
+    def thread_time(self):
+        return time.thread_time()
 
 
 def charge_replay_time(host, clock, seconds):
