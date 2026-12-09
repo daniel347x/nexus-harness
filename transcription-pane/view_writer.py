@@ -10,6 +10,7 @@ import json
 import re
 
 import item_keys
+import pane_room
 from claude_reader import ReaderError
 from item_stars import locate_item
 from oc_binding import row_binding
@@ -51,6 +52,14 @@ def _seconds(value):
         return datetime.datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
     except (ValueError, TypeError, OverflowError):
         return 0
+
+
+def _backend_of(sid: str) -> str:
+    if sid.startswith('cc-'):
+        return 'claude'
+    if sid.startswith('agy-'):
+        return 'antigravity'
+    return 'opencode'
 
 
 def _aliases(node):
@@ -135,6 +144,30 @@ class WriterSources:
         return self._sessions
 
     def seats(self, node):
+        if AP.fullmatch(node['handle']):
+            room = pane_room.open_room()
+            try:
+                items, ans = pane_room.drain_socket(room, node['handle']) if room is not None else ([], None)
+            finally:
+                pane_room.close_room(room)
+            if pane_room.drain_ok(ans):
+                if not items:
+                    return []
+                rows = {}
+                for item in items:
+                    sid = item['id']
+                    row = {
+                        'id': sid,
+                        'backend': item.get('backend') or _backend_of(sid),
+                        'created': _seconds(item.get('created')),
+                        'title': item.get('title') or sid,
+                    }
+                    if (item.get('end_reason') in ('trimmed', 'forgotten', 'archived')
+                            or (item.get('state') in ('closed', 'ended')
+                                and self.history_copy(row) is not None)):
+                        row['archived'] = True
+                    rows[sid] = row
+                return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
         from oc_seat import socket_rows
         sessions = self.sessions()
         # AP form is canonical in the seat records. Also ask any UUID spelling
@@ -147,8 +180,8 @@ class WriterSources:
         rows = {}
         for handle in handles:
             for created, sid, status, _, title in socket_rows(handle, sessions, False, {}):
-                rows[sid] = {'id': sid, 'backend': 'claude' if sid.startswith('cc-') else 'opencode',
-                              'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
+                rows[sid] = {'id': sid, 'backend': _backend_of(sid),
+                             'created': created / 1000, 'title': title}  # socket_rows' documented milliseconds
                 if status == 'trimmed into 📦 History':
                     rows[sid]['archived'] = True
         return sorted(rows.values(), key=lambda r: r['created'], reverse=True)
@@ -176,6 +209,44 @@ class WriterSources:
                 **({'archived': True} if record.get('archived') else {})}
 
     def candidate(self, backend, sid):
+        room = pane_room.open_room()
+        try:
+            res = room.session(sid, index_only=True) if room is not None else None
+        finally:
+            pane_room.close_room(room)
+        if (isinstance(res, dict) and res.get('ok')
+                and (res.get('coverage') or {}).get('store') != 'silent'
+                and isinstance(res.get('data'), dict)
+                and isinstance(res['data'].get('id'), str)):
+            data = res['data']
+            resolved_backend = data.get('backend') or backend or _backend_of(sid)
+            title = data.get('title') or ''
+            created = _seconds(data.get('created'))
+            cand = {'backend': resolved_backend, 'id': sid, 'title': title or sid, 'created': created}
+            if resolved_backend == 'opencode' and (not title or not created):
+                record = next((s for s in self.sessions() if s.get('id') == sid), {})
+                if record:
+                    if not title:
+                        cand['title'] = record.get('title') or sid
+                    if not created:
+                        cand['created'] = _seconds((record.get('time') or {}).get('created'))
+            elif resolved_backend == 'claude' and self.claude and (not title or not created):
+                try:
+                    record = self.host_record(sid)
+                except (OSError, RuntimeError, ValueError, ReaderError):
+                    record = {}
+                if record:
+                    if not title:
+                        cand['title'] = (record.get('labels') or {}).get('title') or record.get('label') or sid
+                    if not created:
+                        cand['created'] = _seconds(record.get('first_launched_at') or record.get('created_at'))
+                    if record.get('archived'):
+                        cand['archived'] = True
+            if (data.get('end_reason') in ('trimmed', 'forgotten', 'archived')
+                    or (data.get('state') in ('closed', 'ended')
+                        and self.history_copy(cand) is not None)):
+                cand['archived'] = True
+            return cand
         if backend == 'opencode':
             record = next((s for s in self.sessions() if s.get('id') == sid), {})
             candidate = {'backend': backend, 'id': sid, 'title': record.get('title') or sid,
@@ -183,6 +254,13 @@ class WriterSources:
             if not record and (copy := self.history_copy(candidate)):
                 candidate.update(title=copy.get('title') or sid, created=copy.get('createdAt') or copy.get('created') or 0, archived=True)
             return candidate
+        if backend == 'antigravity':
+            cand = {'backend': 'antigravity', 'id': sid, 'title': sid, 'created': 0}
+            if copy := self.history_copy(cand):
+                cand.update(title=copy.get('title') or sid,
+                            created=_seconds(copy.get('createdAt') or copy.get('created')),
+                            archived=True)
+            return cand
         record = self.host_record(sid)
         candidate = self._claude_candidate(sid, record)
         if not record and (copy := self.history_copy(candidate)):
@@ -197,8 +275,11 @@ class WriterSources:
             if self.archive:
                 try:
                     page = self.archive.sessions(keys=[key])
-                    self._copies[key] = next((r for r in page.get('claude', []) + page.get('opencode', [])
-                                              if (r.get('archived') or {}).get('key') == key), None)
+                    self._copies[key] = next(
+                        (r for r in page.get('claude', []) + page.get('opencode', []) + page.get('antigravity', [])
+                         if (r.get('archived') or {}).get('key') == key),
+                        None,
+                    )
                 except (OSError, RuntimeError, ValueError, ReaderError):
                     self.warnings.append('History copy unavailable for ' + candidate['id'])
         return self._copies[key]
@@ -212,6 +293,20 @@ class WriterSources:
         def same(title):
             m = MANAGER.search(title or '')
             return m and (int(m[1]), m[2]) == wanted
+
+        room = pane_room.open_room()
+        try:
+            items, m_ans = pane_room.drain_sessions(room, page_size=200) if room is not None else ([], None)
+        finally:
+            pane_room.close_room(room)
+        if pane_room.drain_ok(m_ans):
+            for item in items:
+                if (item.get('role') == 'Manager' or item.get('kind') == 'manager') and same(item.get('title')):
+                    sid = item['id']
+                    matches.append(self.candidate(item.get('backend') or _backend_of(sid), sid))
+            if matches:
+                matches.sort(key=lambda r: r['created'], reverse=True)
+                return list({c['id']: c for c in matches}.values())
 
         for s in self.sessions():
             if same(s.get('title')) and is_manager_session(s):
@@ -236,17 +331,71 @@ class WriterSources:
     def writing(self, candidate, node):
         if candidate['backend'] != 'opencode' or candidate.get('archived'):
             return []  # host associations are not assumed; History only stores tool previews
-        index = self.index(candidate)
-        messages = [dict(m.data, sessionID=candidate['id']) for m in index.messages]
-        writes = writing_call(messages, node, ((index.session.get('time') or {}).get('created') or 0) / 1000)
-        # Use the conversation reader's own byte counts and timestamps, never a second size rule.
-        facts = {c['star']['key']: c for r in index.rows for c in r.get('calls', []) if c.get('star')}
-        for write in writes:
-            call = facts.get(write['key'], {})
-            write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
-            if call.get('time') is not None:
-                write['writtenAt'] = call['time']
-        return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
+        from opencode_programs import Unavailable
+
+        def _native_writing():
+            index = self.index(candidate)
+            messages = [dict(m.data, sessionID=candidate['id']) for m in index.messages]
+            writes = writing_call(messages, node, ((index.session.get('time') or {}).get('created') or 0) / 1000)
+            # Use the conversation reader's own byte counts and timestamps, never a second size rule.
+            facts = {c['star']['key']: c for r in index.rows for c in r.get('calls', []) if c.get('star')}
+            for write in writes:
+                call = facts.get(write['key'], {})
+                write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
+                if call.get('time') is not None:
+                    write['writtenAt'] = call['time']
+            return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
+
+        room = pane_room.open_room()
+        try:
+            if room is None:
+                return _native_writing()
+            items, ans = pane_room.drain_turns(
+                room, candidate['id'], page_size=200, body=True, include_tool_bodies=True,
+            )
+        finally:
+            pane_room.close_room(room)
+
+        err = ans.get('error') if isinstance(ans, dict) and isinstance(ans.get('error'), dict) else None
+        if err and err.get('code') == 'copy_unavailable':
+            msg = err.get('message') or 'copy unavailable'
+            self.warnings.append(f'copy_unavailable: {msg}')
+            raise RuntimeError(f'copy_unavailable: {msg}')
+        if pane_room.drain_ok(ans):
+            messages = [
+                {
+                    'id': it['message_id'],
+                    'sessionID': candidate['id'],
+                    'type': it['role'],
+                    'time': {'created': int(round((it.get('ts') or 0) * 1000))},
+                    'content': list(it.get('tools') or ()),
+                }
+                for it in items
+            ]
+            writes = writing_call(messages, node, candidate.get('created') or 0)
+            try:
+                idx = self.index(candidate)
+            except (OSError, Unavailable, ReaderError, ValueError, RuntimeError):
+                idx = None
+            if idx is not None:
+                facts = {c['star']['key']: c for r in idx.rows for c in r.get('calls', []) if c.get('star')}
+                for write in writes:
+                    call = facts.get(write['key'], {})
+                    write.update(time=call.get('time'), inputBytes=call.get('inputBytes'), outputBytes=call.get('outputBytes'))
+                    if call.get('time') is not None:
+                        write['writtenAt'] = call['time']
+            return sorted(writes, key=lambda w: w['writtenAt'], reverse=True)
+        code = (err.get('code') if err else None) or (
+            'unknown_coverage' if isinstance(ans, dict) and ans.get('ok') else 'room_error'
+        )
+        msg = (err.get('message') if err else None) or 'Room turns unavailable'
+        self.warnings.append(f'{code}: {msg}')
+        if code in ('not_found', 'unknown_coverage'):
+            try:
+                return _native_writing()
+            except (OSError, Unavailable, ReaderError, ValueError, RuntimeError):
+                raise RuntimeError(f'{code}: {msg}') from None
+        raise RuntimeError(f'{code}: {msg}')
 
     def turn(self, candidate, write):
         sid, backend, title = candidate['id'], candidate['backend'], candidate['title']
@@ -273,6 +422,15 @@ class WriterSources:
                     return {'session': {'kind': 'viewer', 'title': title, 'descriptor': descriptor},
                             'seq': located['seq'], 'key': write['key'], 'call': write['call'],
                             'kind': 'tool', 'readOnly': True}, 'writing-call'
+        elif backend == 'antigravity':
+            refs = self.claude.live_address(sid[4:], backend='antigravity') if self.claude else None
+            if not refs:
+                raise ValueError('Antigravity conversation is not available live')
+            descriptor = {'backend': 'antigravity', 'identity': 'host:' + sid, 'source': 'host',
+                          'executionId': sid, 'uuid': sid[4:], 'sessionRef': refs[0], 'scopeRef': refs[1],
+                          'scopeLabel': 'main'}
+            page = self.claude.events(sessionRef=refs[0], scopeRef=refs[1])
+            rows, epoch = page.get('events') or [], page.get('fileEpoch')
         else:
             record = next((r for r in self.claude._inventory_call('list', execution_ids=[sid], summary=True)
                            if r.get('execution_id') == sid), None) if self.claude else None
@@ -302,9 +460,9 @@ def _root(client, node):
 
 # @beacon[
 #   id=opc-pane@resolve_writer,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=Read-only View writer lookup: nearest recorded socket then program Conductors then a structural Manager Dock. List up to about 50 conversation and writing-call matches with existing reader facts; ambiguous results wait for a candidate selection. A selection returns the existing read-only showTurn input at its proved OpenCode call or newest row; recorded trimmed sessions use History. No stores or new conversation bridge.,
+#   comment=Read-only View writer lookup over Room ownership (nearest recorded socket then program tenures/Conductors then structural Manager Dock) and complete Room.turns drains with optional native enrichment, explicit copy_unavailable and non-copy error disclosure, and read-only Antigravity live turn descriptors. Ambiguous results wait for a candidate selection; recorded trimmed sessions use History.,
 # ]
 def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=None):
     """List recorded owners and cheap writing evidence; open only one candidate or an explicit selection."""
@@ -326,11 +484,57 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
         for node in nodes:
             if not re.search(r'(?:^|\s)#prog-root(?:\s|$)', node['name']):
                 continue
-            from oc_common import registry_rows
-            for row in registry_rows(_root(client, node).get('note') or ''):
-                binding = row_binding(row)
-                if binding and binding[0] != 'invalid':
-                    candidates.append(sources.candidate(*binding))
+            room = pane_room.open_room()
+            tenure_rows, conductor_sids = [], []
+            try:
+                if room is not None:
+                    tenures, t_ans = pane_room.drain_tenures(room, node['handle'])
+                    if pane_room.drain_ok(t_ans):
+                        for t in tenures:
+                            sid = t.get('session')
+                            if (isinstance(sid, str)
+                                    and sid.startswith(('cc-', 'ses_', 'agy-'))
+                                    and sid not in ('cc-', 'ses_', 'agy-')):
+                                tenure_rows.append((sid, t.get('since')))
+                    if not tenure_rows:
+                        prog_data, p_items, p_ans = pane_room.drain_program_sessions(
+                            room, node['handle'], index_only=True,
+                        )
+                        if pane_room.drain_ok(p_ans):
+                            seen = set()
+                            for it in p_items:
+                                if isinstance(it, dict) and (it.get('kind') == 'conductor' or it.get('role') == 'conductor'):
+                                    sid = it.get('id')
+                                    if (isinstance(sid, str)
+                                            and sid.startswith(('cc-', 'ses_', 'agy-'))
+                                            and sid not in ('cc-', 'ses_', 'agy-')
+                                            and sid not in seen):
+                                        seen.add(sid)
+                                        conductor_sids.append(sid)
+                            holder = prog_data.get('holder') if isinstance(prog_data, dict) else None
+                            holder_sid = holder.get('session') if isinstance(holder, dict) else None
+                            if (isinstance(holder_sid, str)
+                                    and holder_sid.startswith(('cc-', 'ses_', 'agy-'))
+                                    and holder_sid not in ('cc-', 'ses_', 'agy-')
+                                    and holder_sid not in seen):
+                                seen.add(holder_sid)
+                                conductor_sids.append(holder_sid)
+            finally:
+                pane_room.close_room(room)
+            for sid, since in tenure_rows:
+                cand = dict(sources.candidate(_backend_of(sid), sid))
+                if not cand.get('created') and since:
+                    cand['created'] = _seconds(since)
+                candidates.append(cand)
+            if not candidates:
+                for sid in conductor_sids:
+                    candidates.append(sources.candidate(_backend_of(sid), sid))
+            if not candidates:
+                from oc_common import registry_rows
+                for row in registry_rows(_root(client, node).get('note') or ''):
+                    binding = row_binding(row)
+                    if binding and binding[0] != 'invalid':
+                        candidates.append(sources.candidate(*binding))
             if candidates:
                 candidates.sort(key=lambda r: r['created'], reverse=True)
                 answer.update(via='program', owner=node)
@@ -361,10 +565,15 @@ def resolve_writer(handle, client, sources=None, candidate_id=None, call_key=Non
     # only the sole candidate or an explicitly selected conversation needs its history.
     writes = {}
     for candidate in candidates:
-        candidate['callsNote'] = ('History stores tool previews only; writing calls are not attributed.'
-                                  if candidate.get('archived') else
-                                  'Claude writing calls are not attributed; open the conversation.'
-                                  if candidate['backend'] == 'claude' else 'Writing calls have not been read for this candidate.')
+        candidate['callsNote'] = (
+            'History stores tool previews only; writing calls are not attributed.'
+            if candidate.get('archived') else
+            'Claude writing calls are not attributed; open the conversation.'
+            if candidate['backend'] == 'claude' else
+            'Antigravity writing calls are not attributed; open the conversation.'
+            if candidate['backend'] == 'antigravity' else
+            'Writing calls have not been read for this candidate.'
+        )
         if answer['via'] == 'socket' or len(candidates) == 1 or candidate['id'] == candidate_id:
             try:
                 calls = sources.writing(candidate, target)
