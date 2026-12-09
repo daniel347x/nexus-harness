@@ -128,13 +128,13 @@ def _unit_census():
 
 
 def _seat_census(store, *, manager_transitions=None):
-    """Read real Meta rows; Step 4 witnesses bind a Manager's current input to the canonical unpinned launcher.
+    """Read non-archived Meta rows, including unstamped Managers and Manager forks, under one Step 4 witness rule.
 
     The optional mapping is keyed by exact session ID, with ``last_input`` and ``launcher`` in each value.
     It records the runbook's confirmed switch to unpinned oc.sh, not an exemption for the calling Manager.
     A missing or stale witness leaves an open/resumable Manager in the blocking cohort.
     """
-    from ..meta import index
+    from ..meta import index, rules
     from published_source import stable_entry
     exists = store.read("SELECT 1 FROM engine_schema WHERE name='meta.index'")
     rows = index.sessions(store) if exists else []
@@ -142,16 +142,21 @@ def _seat_census(store, *, manager_transitions=None):
     transitions = manager_transitions or {}
     launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     for row in rows:
+        if bool(row.get("archived")) or row.get("state") in ("ended", "gone", "archived"):
+            continue
         facts = row.get("facts") or {}
         labels = row.get("labels") or facts.get("metadata") or facts.get("labels") or {}
         if isinstance(labels, str):
             labels = json.loads(labels)
         kind = labels.get("memory_role") or labels.get("kind") or row.get("kind")
-        if row.get("state") in ("ended", "gone", "archived"):
-            continue
+        manager = (kind in ("manager", "manager_fork")
+                   or row.get("place") in ("FORK", "FORKLIFT")
+                   or (kind == "fork" and (facts.get("fork_source") == "manager"
+                                          or labels.get("fork_source") == "manager"))
+                   or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts))))
         if kind in ("desk", "proxy"):
             result["active_seats"].append(row.get("id"))
-        elif kind == "manager":
+        elif manager:
             witness = transitions.get(row["id"])
             transitioned = (isinstance(witness, dict) and row.get("last_input") is not None
                             and witness.get("last_input") == row["last_input"] and witness.get("launcher") == launcher)
@@ -740,7 +745,7 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import with real Meta census and input-bound canonical-launcher witnesses for Step 4 Manager transitions. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Primary Manager S10 sends remain direct with Seats present; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
+#   comment=Offline Desk import with real Meta census excluding archived rows and requiring input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Primary Manager S10 sends remain direct with Seats present; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:
