@@ -61,8 +61,13 @@ stays `unknown`/`None`. Its single-rule companions are:
   A1 Fix 1: an unspawned Claude `launch_failed` (`generation == 0`, `has_run_dir` not
   `True`) reads `ended/launch_failed`, and an absent unoccupied Neon `done`/`attention`
   card with `native_id is None` reads `ended/no_native_id`.
-- `session_card.collection_bound(card, code)` is the canonical close bound;
-  `stalled_bound` remains a documented alias until `W1-G` retires `collector.py`.
+- `session_card.collection_bound(card, code)` is the sole canonical close bound.
+  W1-G removes the transitional alias alongside the host collector retirement at its join.
+- `session_card.may_close(card, mode="handover")` preserves current observation,
+  process readiness, active turns, pending inputs, retries, work and schedule coverage,
+  schedules, advisories, never-started jobs and holds. It bypasses only scheduled
+  recovery, background waits and the settlement/grace clock. Database/RPC `force`
+  remains distinct from the historical card mode `forced`.
 
 Unknown is never idle: a missing or malformed card, a non-current writer
 (`writer.stalled`/`writer.behind`), or `silent`/`not_offered`/`not_indexed` backend
