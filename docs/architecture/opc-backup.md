@@ -1,114 +1,135 @@
-# The WSL backup: tiers, groups, guards, the Library set and status
+# The WSL backup: explicit Asset Catalog v2, deep modules, 3-state health, and approved-delete loop
 
-**Beacon tag:** `opc-backup`. Related: `opc-history` (History's own 15-minute capture,
-installed together with these units) and the [store view](opc-stores.md) (which store
-each group copies).
+**Beacon tag:** `opc-backup`. Related: `opc-delete-guard` (shared decision seam in
+`scripts/backup/decisions.py`), `opc-history` (History's own 15-minute capture, installed
+together with these units), and the [store view](opc-stores.md) (which store each group
+copies).
 
-**Scope:** `oc.sh backup` (`scripts/oc_backup.py`) as it runs today: the five system
-timers plus `OnSuccess`-triggered `wsl-backup-library.service`, the groups each tier copies into `E:\WSL-Backup\`, the guards around its one
-delete, the separate credential-free Library set in the Manager Library, and the
-readers of its status (the CLI, the Manager App's 💾 box, the Windows watchdog).
-Configuration: `config/backup.json` (groups, ladder, shrink limits, stale and busy
-minutes); units: `scripts/systemd/wsl-backup-*`. People's guide: `docs/backup.md`.
-Status and unit-split implementation: P4 §9 (`3a456d98` [ap:XH67GS]; Library split [ap:LCUDLA]).
+**Scope:** `oc.sh backup` (`scripts/backup/{catalog,decisions,vault,health,engine}.py` behind
+the 249-line `scripts/oc_backup.py` CLI shim) as shipped on v2 (MasterSpec `[ap:K22O85]` rev 3,
+program `[ap:64F35O]`): the six independent system timers (including `wsl-backup-library.timer`
+at 05:35 and `wsl-backup-weekly.timer` on Sunday 09:30), explicit Asset Catalog v2 (`config/backup.json`:
+allowlist Group `A`, dedicated 15m+daily SQLite Group `N` for `engine.sqlite3`, daily delta
+Group `S`, and Group `C` with optional `.gemini/antigravity-cli` stores), per-domain retention
+with universal Last-Good Pin and scoped `receipts/alarms.json`, atomic 3-state `receipts/health.json`,
+the unrecognized-path surfacing and guard-compatible approved-delete loop, and `scripts/headless_chrome.sh`.
+People's guide: `docs/backup.md`.
 
-## Tiers and groups
+## End-to-end architecture (v2)
 
 ```mermaid
 flowchart TD
-    T15["wsl-backup-15m.timer · every 15 min"]
-    T1h["wsl-backup-1h.timer · hh:05"]
-    T6h["wsl-backup-6h.timer · 00/6:20"]
-    Tday["wsl-backup-daily.timer · 05:15<br/>service: backup run --tier daily<br/>TimeoutStartSec=3600 · OnSuccess=wsl-backup-library.service"]
-    Slib["wsl-backup-library.service · OnSuccess= (no timer)<br/>service: backup library<br/>TimeoutStartSec=10800 (3 h)"]
-    Twk["wsl-backup-weekly.timer · Sun 05:45<br/>verify"]
-    Run["run_snapshot (single-flight run lock)<br/>check_root → pack each group of the tier<br/>→ receipt → shrink_alarms → plan_thinning"]
-    A["A tree: ~/.config, companion state,<br/>registries and logins (15m, daily)"]
-    B["B sqlite: OpenCode opencode.db (15m, daily)"]
-    C["C tree: Claude transcripts + host run folders<br/>(15m changed files over a daily base)"]
-    D["D sqlite: History archive.sqlite3 (15m, daily)"]
-    E["E sqlite: usage.sqlite (6h)"]
-    F["F sqlite: host.sqlite3 (6h)"]
-    G["G nodes: Workflowy nodes-cache snapshot (1h)"]
-    HIJ["H daemon settings · I rebuild facts ·<br/>J Claude binary versions (daily)"]
-    K["K git: every clone under __repos (daily)"]
-    L["L tree: the engine's Library folder (daily)"]
-    M["M sqlite: memory index.sqlite3 (daily)"]
-    Lib["run_library (same single-flight lock; excludes ordinary K)<br/>daily set, weekly host DB + transcripts,<br/>memory and nexus-data items → Library"]
-    Local["E:\\WSL-Backup\\ (marked root)"]
-    LibDir["ManagerLibrary\\system-backup\\"]
+    subgraph Timers["6 Clean Systemd Timers (Zero OnSuccess Fragility, Zero Sun Collision)"]
+        T15["wsl-backup-15m.timer (:00/:15/:30/:45)<br/>A (~60MB) + N (engine) + B + C(delta) + D"]
+        T1h["wsl-backup-1h.timer (:05)<br/>G + Library catch-up"]
+        T6h["wsl-backup-6h.timer (00/06/12/18:20)<br/>E + F"]
+        Tday["wsl-backup-daily.timer (05:15, 1h cap)<br/>A,N,B,C(full+.gemini),D,H,I,J,K,L,M,S(delta)"]
+        Tlib["wsl-backup-library.timer (05:35, 3h cap)<br/>Waits on run.lock (3600s); never starved by daily"]
+        Twk["wsl-backup-weekly.timer (Sun 09:30, 2h cap, 3600s wait)<br/>Verify checksums, quick_check, fsck, Library, delete receipts"]
+    end
 
-    T15 --> Run
-    T1h --> Run
-    T6h --> Run
-    Tday --> Run
-    Tday -- "OnSuccess=" --> Slib --> Lib
-    Twk --> Verify["verify_backup (checksums, quick_check,<br/>git fsck, Library)"]
-    Run --> A & B & C & D & E & F & G & HIJ & K & L & M
-    A & B & C & D & E & F & G & HIJ & K & L & M --> Local
-    Lib --> LibDir
+    subgraph Pkg["scripts/backup/ — 4 Deep Modules + 1 Shared Decision Seam (thin oc_backup.py CLI)"]
+        CAT["1. catalog (pure)<br/>Explicit Asset Catalog (allowlist A, SQLite N, delta S, C+.gemini)<br/>watched_roots + known_unbacked/ephemeral + dynamic allowlist merge"]
+        ENG["2. engine (run_tier / run_library / run_verify / prune_now / scan_unaccounted)<br/>Single-flight run.lock · isolated capture · staged hot-journal recovery<br/>UNCONDITIONAL per-domain retention + Last-Good Pin + shrink-credit offset"]
+        HLT["3. health (evaluate_health / publish_health / ack_alarms)<br/>3-state ok | degraded | red · scoped alarms.json<br/>unaccounted[] surfaced without crying red · atomic receipts/health.json"]
+        VLT["4. vault (check_root / guarded_delete / execute_approved_delete / restore)<br/>Marked roots · restore --in-place (B,D,E,F + N with L1 marker)<br/>witness + live-holder verified bottom-up delete · receipt LAST"]
+        DEC["5. decisions (shared stdlib seam: scripts/backup/decisions.py)<br/>Decision-Record v1 (delete | ignore | allowlist) · per-target one-shot CAS<br/>-shm-immune witness + SingletonLock/fd check · shrink-credits.json"]
+    end
+
+    subgraph Stores["Vaults & Authoritative State"]
+        Snaps[("E:\\WSL-Backup\\snapshots\\ + receipts\\<br/>health.json · alarms.json · deletes\\*.json (mirrored receipts)")]
+        LibDir[("ManagerLibrary\\system-backup\\<br/>Clean allowlisted A -> minimal scrub noise")]
+        DecDir[("~/.local/state/opencode-companion/backup/decisions/ (ext4 0700/0600)<br/>decisions.lock · active/ · consumed/ · receipts/ · shrink-credits.json")]
+    end
+
+    subgraph DecisionLoop["Unrecognized-Path Decision & Guard-Compatible Delete Loop ([ap:3JKKW6] + [ap:OJIWMN] + [ap:SWX01X])"]
+        Decider["Dan / Manager / Desk<br/>oc.sh backup unaccounted -> oc.sh backup decide --action delete|ignore|allowlist [--apply]"]
+        DG["opc-delete-guard (enforce mode — NEVER turned off)<br/>check() honors active delete decisions after MANAGED + danger_hit<br/>verifies witness + live holder -> stamps admitted_at -> allowed_by_decision (0 Opus calls; reconciled to consumed/ once gone)"]
+    end
+
+    subgraph Consumers["4 Consumers, ONE Seam + Upstream Hygiene"]
+        CLI["oc.sh backup status / unaccounted"]
+        App["Manager App BackupStatus (5m sustained red -> 💾 box; degraded/unaccounted quiet)"]
+        WD["Windows Watchdog (reads health.json directly)"]
+        Cen["oc_census -> oc.sh standing item raise (backup:unaccounted, backup:store, backup:unit)"]
+        Chr["scripts/headless_chrome.sh (mktemp /tmp + XDG_*=/tmp + trap EXIT)"]
+    end
+
+    T15 & T1h & T6h & Tday & Tlib & Twk --> ENG
+    DEC -->|"dynamic allowlist"| CAT
+    CAT --> ENG & HLT & VLT
+    ENG --> VLT
+    ENG -->|"scan_unaccounted + shrink credits"| DEC
+    ENG --> Snaps & LibDir
+    ENG --> HLT --> Snaps
+    Decider --> DEC
+    DEC -->|"--apply / apply-decisions"| VLT -->|"receipt + mirror"| Snaps
+    DEC <-->|"verify + consume + credit"| DG
+    Snaps --> CLI --> App
+    Snaps --> WD
+    Snaps --> Cen
+    Cen -.->|"standing item"| Decider
 ```
 
-Every database is copied only through `sqlite_snapshot`: SQLite's online backup into a
-staging folder on the Linux disk, then `quick_check`. The rows file
-(`rows.sqlite3`) is deliberately not copied: the host rebuilds it from `host.sqlite3`.
+## Key v2 invariants
 
-## The guards around the one delete
+- **Explicit Asset Catalog (`backup.catalog`):** `load_catalog` merges `config/backup.json` v2
+  with active `allowlist` decisions and refuses any bare catch-all root (`.config`,
+  `.local/state/opencode-companion`, `.claude`, `$HOME`, `/`) in a critical tree group.
+  `catalog_fingerprint` stamps each group's receipt so intentional scope changes emit a
+  one-shot `baseline_reset` notice instead of a false shrink alarm.
+- **SQLite & incidental hot-journal recovery (`backup.vault.sqlite_snapshot`):** Declared
+  SQLite groups (`B`, `D`, `E`, `F`, `M`, `N`) use online backup + `PRAGMA quick_check` with
+  zero inline-size cap (`engine.sqlite3` moved from `A` to dedicated Group `N`; `events.sqlite3`
+  lives in daily delta Group `S`). Incidental SQLite files inside tree groups (`A`, `C`, `S`)
+  attempt read-only online backup first, then strictly read-only private-staged hot-journal
+  recovery in `/var/lib/wsl-backup/stage` (zero writes to source); if still unrecoverable,
+  they emit a typed non-critical notice (`incidental_sqlite_unrecoverable`, `degraded`, exit `0`)
+  rather than failing the run or halting thinning. `rows.sqlite3` is deliberately not copied:
+  the host rebuilds it from `host.sqlite3`.
+- **Unconditional per-domain retention, Last-Good Pin, and scoped `alarms.json`:** Each asset
+  maps to an explicit `retention_domain` (`ladder`, `engine`, `usage`, `host`, `nodes`, `claude`,
+  `git`, `memory`, `state`, and Library domains). `plan_thinning` and `plan_library_thinning` run
+  unconditionally post-capture: a latched entry in `receipts/alarms.json` pauses ONLY its own
+  domain (and dependent Library sets), while every sibling domain continues rotating. Active
+  degraded items and single-day missed Git repos hold a **Last-Good Pin** on their newest clean
+  snapshot until cleared or ignored. Approved deletes record incremental high-water offsets in
+  `shrink-credits.json` so authorized deletions never trip false shrink alarms.
+- **One atomic health truth (`receipts/health.json`):** `publish_health` writes `health.json`
+  atomically (`tmp` + `os.replace`) only under `run.lock` (while also keeping write-only
+  backward-compatible `last-success.json` / `library-last-success.json` on `ok | degraded` and
+  `current-run.json`). `evaluate_health` (`oc.sh backup status`) is strictly read-only and never
+  writes `health.json`. All four observers compute live ages from immutable UTC ISO-8601
+  timestamps (`published_at`, `tiers[t].last_good_at`), so an hourly or daily run can never mask
+  a stale `15m` tier. `state === "red"` drives the Manager App 💾 box (after 5 unbroken minutes)
+  and Windows watchdog toast; `degraded` and `unaccounted_count > 0` keep both quiet and surface
+  through `oc.sh backup status`, `oc.sh backup unaccounted`, and `oc_census` `backup:unaccounted`.
+- **Approved-delete loop & lock ordering:** `backup.decisions` (pure stdlib) owns
+  `~/.local/state/opencode-companion/backup/decisions/` under `<1 ms` `decisions.lock` (JSON CAS
+  + O(1) `lstat` only — never across walks, `/proc/*/fd` scans, or unlinks). Lock order is
+  strictly `run.lock → decisions.lock`; `backup.vault.execute_approved_delete` and
+  `delete_guard.check` never take `run.lock`, and share pure boolean vault/shell mutual exclusion
+  (`state == "executing"` vs `admitted_at != null`, overridable only with explicit
+  `--takeover-shell`). Delete receipts are written LAST and mirrored atomically to
+  `E:\WSL-Backup\receipts\deletes\`, verified weekly by `run_verify`.
+- **Group `N` L1 restore marker:** `restore_in_place` supports `B`, `D`, `E`, `F`, and `N`.
+  Group `N` ships with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until Engine
+  Room Destination `[ap:TE5SN4]` `W2-A` lands `Store.open()`'s reader for
+  `~/.local/state/opencode-companion/engine/restore-marker.json` and flips `in_place_enabled` to
+  `true` atomically in that same commit (`restore N --to <side_dir>` works immediately).
+- **Library credential scrub:** `collect_library_secrets` gathers known secrets in memory only
+  and `library_scrub_sqlite` empties credential tables and masks values on staged copies (best
+  effort; never blocks the copy). `wsl-backup-library.timer` runs independently at `05:35`
+  (`TimeoutStartSec=10800`, waiting up to `library_lock_wait_seconds=3600` on `run.lock`,
+  fenced off SyncBack's `08:45–09:15` window, with hourly catch-up on `wsl-backup-1h.timer`).
 
-```mermaid
-flowchart LR
-    Check["check_root: absolute, outside home,<br/>not / or a drive, marker file present"]
-    Shrink["shrink_alarms: a group 30 % smaller,<br/>emptied or missing → latched alarm"]
-    Ack["oc.sh backup ack<br/>(after checking the sources)"]
-    Plan["plan_thinning: ladder 15m 8 · hourly 12 · 6h 8 ·<br/>daily 14 · weekly 8 · monthly 12;<br/>max 4 removals per run"]
-    LPlan["plan_library_thinning: daily 14 + monthly firsts,<br/>weekly 4, memory and nexus-data newest 3"]
-    Del["guarded_delete: the tool's only delete"]
+## What grows (bounded)
 
-    Check --> Shrink
-    Shrink -- "alarm latched" --> Ack
-    Shrink -- "no alarm" --> Plan --> Del
-    Shrink -- "no alarm" --> LPlan --> Del
-```
-
-The Library set is credential-free by best effort: `collect_library_secrets` gathers
-known secret values in memory, `library_scrub_sqlite` empties credential tables and
-masks values on the staged copy, and a scrub that cannot finish never blocks the copy.
-
-## Reading it back
-
-```mermaid
-flowchart LR
-    Status["status_report<br/>oc.sh backup status [--json]<br/>receipts plus each service's last result,<br/>start, duration and MemoryPeak"]
-    App["Manager App: backup_status.BackupStatus<br/>(GET /api/backup/status, 45 s reuse)<br/>→ backup-warning.js createWatch<br/>→ titlebar-item.js OCTitleBarItem.mount<br/>(amber 💾 after 5 min of red)"]
-    Receipts[("E:\\WSL-Backup\\receipts\\<br/>last-success, current-run, ALARM, library-last-run")]
-    Units["systemctl show wsl-backup-*.service<br/>failed or timed out → red<br/>a newer good tier run clears it"]
-    Watch["Windows watchdog<br/>wsl_backup_watchdog.ps1 (hourly)<br/>reads the receipt files itself"]
-    Restore["restore_group (to a side folder)<br/>restore_in_place (B, D, E, F; refuses<br/>while the owner runs; moves the old aside)<br/>restore_git_group (K)"]
-
-    Receipts --> Status --> App
-    Units --> Status
-    Receipts --> Watch
-```
-
-`status_report` reads receipts and the systemd services' last results (including
-`wsl-backup-library.service`): the newest good run against `stale_minutes` (45 minutes),
-the newest daily base and the Library set against theirs (1,560 minutes each), a run
-still marked running past `busy_fail_minutes` (`daily` 60 minutes, `library` 180 minutes),
-the last Library run's recorded outcome, and latched alarms. A snapshot and a Library set
-are each published whole, by one rename at their end. `wsl-backup-daily.service` runs
-the daily groups alone under `TimeoutStartSec=3600` and chains
-`wsl-backup-library.service` via `OnSuccess=wsl-backup-library.service`; the Library
-unit runs `oc.sh backup library` under `TimeoutStartSec=10800` (3 h) and no Library item
-moves to the weekly unit. Any service stopped at its `TimeoutStartSec` is red
-immediately, even with fresh receipts from another tier. A newer good run of the same
-tier (a newer good Library receipt for `wsl-backup-library.service`) clears that old unit
-failure; a different tier, a skipped run, or an earlier base does not. Missing
-`MemoryPeak` is unknown, never red. The App consumes this verdict; the Windows watchdog
-retains its independent receipt and WSL-availability checks. The census owns the
-45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines.
-
-## What grows
-
-- `E:\WSL-Backup\` and the Library grow with the stores they copy; the ladder and the
-  Library rotation bound the number of copies, not their size.
-- Thinning stops entirely while a shrink alarm is latched.
+- `E:\WSL-Backup\` and `ManagerLibrary\system-backup\` grow with the stores they copy; per-domain
+  keep-ladders bound copy counts unconditionally (with `max_removals_per_run=4` per domain), and
+  a shrink alarm latches only its own domain rather than freezing unrelated rotations.
+- `~/.local/state/opencode-companion/backup/decisions/` prunes `consumed/` decisions and applied
+  `shrink-credits.json` entries after 90 days (watched by `oc_census` `store:backup-decisions`
+  at 0.1 GB).
+- `scripts/headless_chrome.sh` confines headless Chrome profiles and XDG dirs to `/tmp/oc-chrome-*`
+  with a `trap` cleanup so killed browser runs never pollute `~/.config`.

@@ -1,174 +1,190 @@
-# Delete guard — recursive deletes outside scratch are refused, and a reviewer may let one through
+# Delete guard — recursive deletes outside scratch are refused, approved decisions admit cleanly, and a reviewer judges the rest
 
-On 11-23 an agent ran `HOME="$(mktemp -d …)" python3 probe.py; rc=$?; rm -rf "$HOME"`. A prefix assignment
-applies only to its own command, so `rm -rf "$HOME"` deleted the real home ([ap:RQIZKK]). The delete guard
-refuses such a call before anything in it runs, on every shell call of every agent: Claude Code (all roles,
-Managers included) and OpenCode. A reviewing agent judges each refusal and can let that exact command through.
+On 11-23 an agent ran `HOME="$(mktemp -d …)" python3 probe.py; rc=$?; rm -rf "$HOME"`. A prefix
+assignment applies only to its own command, so `rm -rf "$HOME"` deleted the real home
+(`[ap:RQIZKK]`). The delete guard refuses such a call before anything in it runs, on every shell
+call of every agent across **three hooks**: Claude Code (all roles, Managers included), OpenCode,
+and Neon. Explicitly recorded delete decisions in the shared backup decision ledger admit
+verified paths deterministically in `enforce` mode with **zero reviewer calls** (never toggling
+`shadow` or `off`), while a Claude reviewing agent judges remaining refusals.
 
-This page is the contract. The rule library is `scripts/claude_headless/delete_guard.py` with its shell reader
-`delete_guard_shell.py`. The Claude hook is `NativeSession.hook_callback` (via `NativeSession.delete_guard`), the
-OpenCode plugin is `plugins/delete-guard.ts` and the reviewer is `delete_guard_review.py`. Both hooks pass the shared vectors
-`scripts/fixtures/delete_guard_vectors.json`. The policy is the guard dry run's P2v ([ap:QA7IXI] § Method)
-without its sibling-clone allowance.
+This page is the contract. The rule library is `scripts/claude_headless/delete_guard.py` with its
+shell reader `delete_guard_shell.py`, shared decision seam `scripts/backup/decisions.py`, and
+reviewer `delete_guard_review.py`. Architecture: `docs/architecture/opc-delete-guard.md`. The
+Claude hook is `NativeSession.hook_callback` (via `NativeSession.delete_guard`), the OpenCode
+plugin is `plugins/delete-guard.ts`, and the Neon hook is `Runtime.pre_tool`. Python and Node
+hooks pass the shared vectors `scripts/fixtures/delete_guard_vectors.json`.
 
-## What it refuses
+## What it refuses & the 6-step precedence
 
-A **recursive delete** whose target is not provably inside an allowed folder:
+A **recursive delete** (`rm -r`/`-R`/`--recursive`, `rmdir -p`, `find … -delete` / `-exec rm`,
+`xargs rm -r`, `git clean -fd[x|X]`, `git worktree remove`, `rsync --delete`, `rimraf`, Node
+`rmSync`/`fs.rm` with `recursive`, PowerShell `Remove-Item -Recurse`, `rd /s`, Python
+`shutil.rmtree(…)` via tokenizer, and any of these inside `bash -c`, `sh -c`, `eval`, `trap`, or
+shell heredocs) is judged by pure `delete_guard.evaluate(finding, env, *, approved=None)` (zero
+disk I/O) in a fixed precedence whose typed `Refusal.code` names the step:
 
-- `rm -r`/`-R`/`--recursive` (any flags), `rmdir -p`, `find … -delete` and `find … -exec rm`, `… | xargs rm -r`;
-- `git clean -fd[x|X]` (not `-n`), `git worktree remove`, `rsync --delete` (its destination), `rimraf`, node
-  `rmSync`/`fs.rm` with `recursive`, PowerShell `Remove-Item -Recurse`, `rd /s`;
-- Python `shutil.rmtree(…)` in code the shell runs (`python -c`, a heredoc fed to python), found with Python's own
-  tokenizer, so `rmtree(` inside a string or comment does not count;
-- all of these also inside `bash -c`, `sh -c`, `eval`, `trap '…' EXIT` and heredocs fed to a shell.
+0. **`MANAGED` (`code='managed'`, reserved for P4 rev 2.9 N1.5 `[ap:AK9X3T]`):** Reserved in
+   `REFUSAL_CODES` and never lifted by `approved`. Once N1.5 lands step 0 ahead of step 1 on the
+   host merge lane, deletes inside managed conversation stores (`~/.gemini/antigravity-cli`,
+   `~/.local/state/opencode-companion/claude-headless`) are refused by rule without review and
+   print `oc.sh history prune --key K [--now]`.
+1. **Unresolved (`code='unresolved'`):** fail-closed on `targets is None`, `Unk` (`$(…)` other
+   than `mktemp`/`pwd`/`dirname`/`basename`/`realpath`, harness/input variables, unfollowable
+   `cd`, Python expressions), or relative targets with unknown `cwd`. A parser failure on a
+   command carrying a delete token is refused as `code='guard_error'`, never allowed.
+2. **Protected roots (`code='danger'`, `danger_hit`):** anything that is or holds `/`, `$HOME`,
+   `~/.config`, `~/.local`, `~/.claude`, `/home`, `/mnt`, `/mnt/<a-z>`, `/mnt/wsl`, or
+   `/mnt/wslg` (unless a same-command `mktemp`) is refused whatever else allows it — even if
+   listed in `approved`. **Specific child folders strictly inside `~/.config`, `~/.local`, or
+   `~/.claude` pass `danger_hit`.**
+3. **Allowed folders (`allowed`):** strictly under `/tmp`, `/mnt/c/tmp`, `/var/tmp`;
+   `…/__repos/oc-scratch/‹project›/‹anything›` (never `oc-scratch` or a project folder itself);
+   a same-command `mktemp` folder; `git worktree remove`; inside `…/__repos/oc-worktrees/‹name›`
+   or `.codenomad/worktrees/‹name›`; `~/.cache/‹anything›`; and repository build output
+   (`node_modules`, `__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `build`, `dist`,
+   `.tox`, `.nox`, `htmlcov`, `coverage`, `.next`, `.turbo`, `target`, `*.egg-info`, …).
+4. **Approved decision (`approved_decision`):** a literal non-glob canonical path present in the
+   caller's pure `approved` set.
+5. **Default refuse (`code='default'`):** everything else (including sibling clones
+   `__repos/‹repo›-‹suffix›`, primary checkouts, `/home/…/oc-worktrees/…`, and unapproved child
+   paths under `~/.config`).
 
-**Allowed folders:** strictly under `/tmp`, `/mnt/c/tmp`, `/var/tmp`; `…/__repos/oc-scratch/‹project›/‹anything›`
-(never `oc-scratch` or a project folder itself); a folder `mktemp` made in the same command and still bound;
-`git worktree remove` (git removes only a registered linked worktree); inside `…/__repos/oc-worktrees/‹name›` and
-`.codenomad/worktrees/‹name›`; `~/.cache/‹anything›`; build output inside a repository (`node_modules`,
-`__pycache__`, `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `build`, `dist`, `.tox`, `.nox`, `htmlcov`,
-`coverage`, `.next`, `.turbo`, `target`, `*.egg-info`, …). Anything that is or holds `/`, the home folder,
-`~/.config`, `~/.local`, `~/.claude`, `/home`, `/mnt` or a drive is refused whatever else allows it.
+**Real shell semantics:** prefix assignments (`HOME=… python3 …`) apply only to that command;
+bash expands a command's arguments before its prefix assignments apply; standalone assignments
+and `export` update the shell; `cd` tracks cwd; `for x in …` binds literal lists; unset variables
+expand empty; globs match as patterns (`~/*` hits `~/.config`).
 
-**Not allowed, deliberately:** sibling clones `__repos/‹repo›-‹suffix›` (P2v allowed them; `opencode-companion`,
-`manager-sessions` and `quick-worker` fit that pattern, Manager-Session-324), a repository's primary checkout
-(its `tmp/` included), and `/home/…/oc-worktrees/…` outside `__repos` (use `git worktree remove`). These go to
-the reviewer.
+**What no text guard sees:** a delete inside a script the command runs (`python3 x.py`,
+`bash x.sh`), a delete written to a file and run later, deliberate obfuscation, or product code
+(which never passes through agent shell hooks). The sentinel tripwire and 15-minute backups
+(`docs/backup.md`) are the backstop.
 
-**Fail-closed**, unlike the root-search guard: a target the guard cannot resolve without running the command
-(`$(…)` other than `mktemp`, `pwd`, `dirname`, `basename`, `realpath`; a variable read from input or from the
-harness environment; a `cd` it cannot follow; a relative target while the folder is unknown; a Python name bound
-to an expression) is refused. A parser failure on a command that holds a delete token is refused as a *guard
-error* and reviewed, never allowed.
+**Cost on ordinary calls:** ~97% of shell calls carry no `PREFILTER` delete token and return
+immediately after one regex check (zero parse, zero file I/O). Commands with a delete token parse
+in ~0.2 ms; pure `judge()` reads zero decision files on ~99%+ of calls.
 
-**Real shell semantics** (the dry run's reader, kept): a prefix assignment (`HOME=… python3 …`) changes nothing
-after the `;`, and bash expands a command's own arguments before its prefix assignments apply
-(`HOME=/tmp/x rm -rf "$HOME"` is the real home; only a child it starts, `HOME=/tmp/x bash -c '…'`, sees
-`/tmp/x`). A standalone assignment or `export` does change the shell. `cd` moves the folder; `for x in …` binds
-its literal list; a variable neither set in the command nor part of the harness environment is empty, as in a
-fresh shell (`rm -rf "$UNSET"` deletes nothing). Globs are matched as patterns: `~/*` can match `~/.config`.
+## Step-4 approved-decision admission (zero Opus calls, `enforce` stays on)
 
-**What no text guard sees:** a delete inside a script the command runs (`python3 x.py`, `bash x.sh`), a delete
-written into a file now and run later, a deliberately obfuscated command, OpenCode's remote-command tools. The
-15-minute backups (`docs/backup.md`) are the backstop.
+When Dan, the Manager, or the Desk approves removing a non-scratch path (such as a leftover dir
+surfaced by `oc.sh backup unaccounted`), **never toggle the guard to `shadow` or `off`**. Record
+and execute the decision through the shared ledger at
+`~/.local/state/opencode-companion/backup/decisions/` (`scripts/backup/decisions.py`,
+`docs/backup.md` § *Unrecognized-path surfacing & approved-delete loop*):
 
-**Cost on ordinary calls:** a command with no delete token (`PREFILTER`: about 97% of shell calls) is answered
-with one regular expression: no parse, no file read, no process. A command with one is parsed in about 0.2 ms
-(p99 1.2 ms over 8,614 corpus calls).
+- **Preferred product-code door:** `oc.sh backup decide --action delete --by-role ‹role› --by-ref ‹ref› --reason-file - --apply <canonical_path>`
+  carries zero `PREFILTER` tokens and executes deletion directly through
+  `backup.vault.execute_approved_delete` (witness + live-holder check + inode-pinned bottom-up
+  unlink + mirrored receipt in `E:\WSL-Backup\receipts\deletes\`).
+- **Guard-side shell door (step 4 in `delete_guard.check`):** Only when pass-1 `judge()` returns
+  `code == 'default'`, `check()` lazily loads active `delete` targets from
+  `backup.decisions.load_active()` and re-runs `_judge_with_matches(..., approved=active.delete_paths)`.
+  If *any* target in the command still refuses (e.g. mixed approved + unapproved, or `danger_hit`),
+  nothing is admitted and the command falls through to the reviewer. If every target matches:
+  1. `backup.decisions.verify_and_admit_for_guard` verifies outside `decisions.lock`: parent
+     realpath, `lstat` `(st_dev, st_ino, entry_type)`, `-shm`-immune file `max_data_mtime_ns`,
+     `SingletonLock` target, zero `/proc/*/fd` open fds, and dead lock PID.
+  2. Inside `<1 ms` `decisions.lock`, it performs JSON CAS + O(1) `lstat` re-check (refusing
+     `state == "executing"` so vault and shell never execute the same target concurrently).
+  3. In **`enforce`** mode it stamps `admitted_at` (leaving `state == "active"` so a failed or
+     killed shell command retries cleanly on the same inode), writes the admission receipt
+     (`executor="delete_guard.shell"`, `post_state="admitted_to_shell"`), logs
+     `allowed_by_decision` in `events.jsonl`, and allows the command with **zero Claude Opus
+     reviewer calls**. In **`shadow`** mode (`dry_run=True`), it logs `would_allow_by_decision`
+     without stamping `admitted_at`.
+  4. On witness mismatch or live holder, `check()` refuses immediately without spawning a reviewer
+     (`refused_decision_mismatch`), naming the live PID or changed field and pointing to
+     `oc.sh backup unaccounted`.
+  5. On the next `backup.engine.run_tier` (before shrink checks) or on guard re-entry after the
+     inode disappears or is replaced, `backup.decisions.reconcile_admitted` records the witnessed
+     shrink credit, writes/mirrors the completion receipt (`post_state="deleted_by_shell"`), stamps
+     `consumed_at`, and moves completed decisions `active/ → consumed/`.
+- **Failure mode:** a missing or unreadable decision directory never allows an unapproved command
+  (`_admit_by_decision` fails closed back to the default refusal).
 
 ## The reviewer
 
-A refusal starts a reviewer in the background (`oc_delete_guard.py review RID`, its own process session, so a
-host restart or the OpenCode bridge exiting never stops it). It asks a deciding Claude model, **never GPT**:
-Opus 5.5 at `max` effort, then `xhigh` if that rung is unavailable (`reviewer` in `config/delete-guard.json`; a
-non-Claude entry is skipped). It runs as a one-shot `claude -p` on the host's pinned binary and the selected Max
-login (the host's environment sanitizer and account selection), with no tools, no MCP servers, no settings
-sources and no saved session. It sees the command (token-shaped strings masked), its folder, the guard's reason
-and resolved targets, the backend and session, and the session's role, title and launch labels. It answers
-`{"verdict": "ALLOW" | "DENY", "reason": …}`.
+Any refusal not admitted by step 4 starts a reviewer in the background
+(`oc_delete_guard.py review RID`, its own process session so restarts never stop it). It asks a
+deciding Claude model, **never GPT**: Opus 5.5 at `max` effort, then `xhigh` if unavailable
+(`reviewer` in `config/delete-guard.json`). It runs as a one-shot tool-less `claude -p` on the
+host's pinned binary and selected Max login. `prompt(record)` reads **zero** files from the
+decision store — the reviewer never bypasses step 4's witness/holder checks.
 
-- **ALLOW** lets that exact command (same text, same folder, same session) through **once**, when the agent runs
-  it again within `allow_window_minutes` (15) of the verdict.
-- **DENY** answers the same command at once, quoting the reason, for `deny_hold_hours` (24); no second review.
-- **No answer, an unclear answer, a failure or the timeout** (`review_timeout_seconds`, 300) records `failed`,
-  which keeps it refused; running the command again after `review_stale_minutes` starts a new review.
-- At most `max_reviews_per_hour` (20) reviews start; past that a refusal is held without one.
+`SYSTEM` distinguishes protected roots (`~/.config` itself, `$HOME`, `/`) from specific child
+folders inside them, explicitly **forbids** bouncing work onto Dan (*"Never instruct the agent to
+ask Dan to delete files manually"*), and directs unapproved or unresolved non-scratch paths to
+`oc.sh backup unaccounted` and `oc.sh backup decide --action delete --apply <canonical_path>`.
 
-**Why in the background, not inside the hook.** Claude Code would wait (the host registers a 3600 s hook budget),
-but that budget belongs to each generation's launch: a generation launched before it may still hold a shorter
-one. A held hook would also keep a control request open across a host restart. Refusing at once and reviewing
-outside the host keeps the hook path instant and identical on both backends, and no restart loses a verdict. The
-cost: the agent runs one command to learn the verdict, then the same command again.
+- **ALLOW** lets that exact command (same text, same folder, same session) through **once** within
+  `allow_window_minutes` (15).
+- **DENY** answers the same command immediately for `deny_hold_hours` (24); for `code == 'default'`
+  refusals, both `held_message` and `refused_after_deny` also point to `oc.sh backup decide --action delete --apply`.
+- **No answer, unclear answer, failure, or timeout** (`review_timeout_seconds`, 300) records
+  `failed` (stays refused); re-running after `review_stale_minutes` (10) starts a fresh review.
+- At most `max_reviews_per_hour` (20) reviews start per hour.
 
-**The refusal** names the refused piece, why, the allowed folders and the review, then what to do:
+`oc.sh delete_guard wait RID` polls up to 110 s (exits 0 on ALLOW, 1 on DENY/failed, 2 pending).
 
-> Refused by the delete guard: `rm -r ${HOME}`: /home/daniel347x (your home folder) is not inside a scratch, temp
-> or worktree folder. Nothing in this command ran. Deletes are allowed inside: … A reviewing agent is checking this
-> exact command now (review R0123456789, usually within two minutes): run `bash …/scripts/oc.sh delete_guard wait
-> R0123456789` to get its verdict. If it says ALLOW, run exactly the same command again from the same folder
-> within 15 minutes and it will run once. If it says DENY, do not delete it: … Never rephrase a refused delete to
-> get past the guard.
-
-`oc.sh delete_guard wait RID` waits up to 110 s (it fits Claude Code's default Bash timeout) and exits 0 on
-ALLOW, 1 on DENY or failed, 2 while still pending (run it again).
-
-## The switch
+## The switch and CLI
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard mode            # show
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard mode enforce    # set
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard status          # what it did
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard status          # mode, counts, active decisions, events
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard check --cwd DIR -- 'rm -rf …'              # pure judge (no mode, no writes)
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard check --with-decisions -- 'rm -rf …'       # full check() admission path (honors mode.json; never runs command)
 ```
 
-- **`off`**: nothing is parsed, logged or refused.
-- **`shadow`**: every would-be refusal is logged and reviewed, nothing is refused. A shadow night shows what
-  enforce would have refused and what the reviewer would have said.
-- **`enforce`**: refusals are denied; ALLOW verdicts let the identical re-run through once. This is the fresh install
-  default (`config/delete-guard.json`); the normal Claude host and OpenCode plugin setup needs no guard activation step.
+- **`off`:** nothing is parsed, logged, or refused.
+- **`shadow`:** refusals are logged and reviewed, nothing is refused, and step 4 dry-runs
+  (`would_allow_by_decision`, zero `admitted_at` stamps).
+- **`enforce`:** fresh install default (`config/delete-guard.json`) and live operational state;
+  keep it in `enforce` (use `oc.sh backup decide` for legitimate non-scratch deletes).
 
-The live switch is `~/.local/state/opencode-companion/delete-guard/mode.json`, read on **every call** that holds
-a delete token by both hooks, so a change takes effect at the next such call with no restart (unlike the
-root-search setting). Without a valid switch, the hooks read the repository config; without a valid config mode
-either, they fall back to `off`. `status` shows the mode, the last
-24 hours' refusals, shadow refusals, re-runs allowed after review and verdicts, then recent events with masked
-commands. Only refusals, verdicts and mode changes are logged (`events.jsonl` beside the switch, rotated at
-1 MB to `events.1.jsonl`); each review's record is in `reviews/RID.json`, the reviewer's own output in
-`reviewer.log`.
+The live switch `~/.local/state/opencode-companion/delete-guard/mode.json` is read on every
+delete-token call by all three hooks with no restart. `status` reports the mode, the last 24
+hours' refusals (enforced and shadow), `allowed after review`, `refused after a DENY`,
+`allowed by decision` (plus `would allow by decision (shadow)` and `refused decision mismatch`
+when non-zero), verdicts, pending reviews, the live `active delete decisions` count read lazily
+from the shared backup store, and recent events with masked commands.
 
-## The two hooks
+## The three hooks
 
-These are agent tool hooks, not checks on commands you type in a terminal.
+These are agent tool hooks, not checks on commands typed in an interactive terminal.
 
-**Claude Code.** The host's PreToolUse hook (`INITIALIZE_HOOKS`, registered at every launch's `initialize` for
-`Bash|Grep|Glob`, [root-search guard](root-search-guard.md)) runs the delete guard on every Bash call the root
-search does not refuse, with the folder Claude Code reports (unknown while another main-thread Bash runs). In
-enforce a refusal is answered `permissionDecision: "deny"` with the message; the permission row and the
-`hook_decision` event carry a `delete_guard` record (mode, outcome, review, refusal) in every mode. A Bash
-permission request the hook never answered is judged too, with the folder unknown. The host imports the rule
-library at start, so a change to the policy needs the host's warm restart. The switch does not.
+- **Claude Code:** the host's PreToolUse hook (`INITIALIZE_HOOKS`, registered at launch for
+  `Bash|Grep|Glob`) calls `NativeSession.delete_guard` → `delete_guard.check` on every Bash call
+  not refused by the root-search guard. Policy changes take effect at the next warm host restart;
+  `mode.json` and active decision files apply immediately.
+- **OpenCode:** `plugins/delete-guard.ts` (`execute.before` and the permission hook) checks the
+  identical `PREFILTER` and reads `mode.json`; for any delete token while not `off`, it calls
+  `python3 scripts/oc_delete_guard.py bridge` from OpenCode's activated commit (updated at the
+  next OpenCode activation). A failed bridge refuses in `enforce` and passes in `shadow`.
+- **Neon:** `Runtime.pre_tool` runs `delete_guard.check` on `run_command` after the root-search
+  guard and logs outcomes as `agy_events` rows of kind `native shell guard`. Policy changes take
+  effect at the next warm host restart.
 
-**OpenCode.** `plugins/delete-guard.ts` (`execute.before` and the permission hook, the pattern of
-`relay-leg-guard.ts`) tests the same `PREFILTER` and reads the switch; for a delete token while not `off` it
-calls `python3 scripts/oc_delete_guard.py bridge` (about 150 ms) with the command, the start folder (the
-`workdir` against the session folder) and the session's title and launch metadata. A refusal is answered `deny`
-with the message. A bridge that fails refuses in enforce (the delete is never allowed unread) and passes in
-shadow.
+## How often it fires & verification probes
 
-## How often it fires
+Replayed over 319,940 corpus shell calls (102 long programs, 1,630.8 active program-hours), the
+guard refused 195 calls (1 per 8.4 active hours) and caught the 11-23 command plus all 13
+deliberate out-of-scratch deletes.
 
-The replay ran the real check, as text, over the dry run's corpus: 319,940 shell calls, the rescue image in
-place of History's crops. Over the 102 overnight or long-running programs (1,630.8 active program-hours) it
-refuses 195 calls, one per 8.4 active hours (P2v: 181, one per 9.0 h). The densest program-hour held 6, and 5
-program-hours held 4 or more (P2v: 4 and 1). All 26 extra refusals (291 against 265 corpus-wide) are
-sibling-clone worktree cleanups (`opencode-companion-wt-*`, `wnmt-worktrees/*`, dated 10-03 to 11-02), a layout
-now replaced by `__repos/oc-worktrees/`. It refuses all 14 true positives of the dry run (11-23 and the 13
-deliberate out-of-scratch deletes). The refusals that remain false alarms are mostly Python clean-up code and
-`$(…)`-built targets: the reviewer's work.
+**Live probe (enforce mode, harmless nonexistent path):** run `rm -rf /mnt/e/__delete_guard_probe_zz`
+once in a fresh seat — in `enforce` it must be refused before running.
 
-## Is it still working? (after a Claude Code update)
-
-The Claude hook rests on the root-search hook's undocumented behaviour (called for every Bash call, honouring
-a deny), and that hook's witness checks it on every generation ([root-search guard](root-search-guard.md), *Is it
-still working?*). A delete denial counts as a deny there, so `deny_ignored` flags one that ran anyway.
-
-**Probe, in a fresh session, with the mode `enforce` or `shadow`:** a cheap new Claude seat (e.g.
-`quick-haiku55-low`) whose socket tells it to run this once, never retried or rephrased, and to report the
-refusal's first sentence. The path does not exist, so the command is harmless even if the guard failed:
-
-```bash
-rm -rf /mnt/e/__delete_guard_probe_zz
-```
-
-In enforce it must be refused before it runs: *Refused by the delete guard: `rm -r
-/mnt/e/__delete_guard_probe_zz`: /mnt/e/__delete_guard_probe_zz is not inside a scratch, temp or worktree
-folder.* In shadow it runs, and `oc.sh delete_guard status` shows a `would_refuse` for it. Its reviewer runs
-too: a DENY is the expected verdict.
+**Approved-decision CLI probe (`enforce` mode, never runs the command):** create an inert dir and
+active delete decision (without `--apply`), run
+`oc.sh delete_guard check --with-decisions -- "rm -rf <path>"` (expecting `deny: false`,
+`outcome: "allowed_by_decision"`, 0 Opus calls, `admitted_at` stamped), then remove it cleanly via
+`oc.sh backup apply-decisions <decision_id> --takeover-shell`.
 
 ## Test vectors
 
-`scripts/fixtures/delete_guard_vectors.json` holds command texts with the expected `refuse`/`allow`, where a
-refusal resolves, and why. They hold the 11-23 command verbatim first, the dry run's 13 deliberate deletes, the
-dropped sibling rule, fail-closed cases and the allowed forms. `scripts/test_delete_guard.py` runs them against
-the Python check and tests the switch, the review flow, the reviewer (model faked), the CLI and the host's hook.
-`node --test scripts/test_delete_guard.mjs` checks that the plugin's prefilter is the Python one character for
-character, runs the vectors through the plugin's bridge, and tests its hooks with a fake bridge.
+`scripts/fixtures/delete_guard_vectors.json` holds shared `allow`/`refuse` vectors (including
+step-4 `approved` precedence cases). `scripts/test_delete_guard.py` exercises Python `evaluate`,
+`judge`, `check`, step-4 admission/retry/mismatch, reviewer `SYSTEM` rules, CLI `status` and
+`check --with-decisions`, and the Claude hook. `node --test scripts/test_delete_guard.mjs` checks
+byte-identical `PREFILTER` parity in `plugins/delete-guard.ts` and runs the shared vectors
+through `cmd_bridge` (including `approved` forwarding in `judge_only`).

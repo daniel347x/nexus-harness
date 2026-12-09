@@ -1731,8 +1731,8 @@ over is tried again at the next look. It never restarts, stops or thaws the keep
 `--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
 table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
 then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E],
-`wsl-backup-library.service` included: the daily backup unit's success starts it and `wsl-backup-daily.timer` is its
-switch) from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
+`wsl-backup-library.service` included: its own `wsl-backup-library.timer` at 05:35 is its switch, never the daily backup
+unit's success) from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
 for its period and an hour more, a systemd unit in `JOBS` is not installed (`LoadState=not-found`, lasting five minutes),
 a service stays down, or the exporter's bookmark stands still while the journal grows,
 and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
