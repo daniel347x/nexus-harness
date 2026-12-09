@@ -6531,7 +6531,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop (admitting stored reads including events and tool_step while stopping); an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
+    #   comment=Dispatch core and native operations on the existing loop, including exact engine close and zero-slot seed RPCs. Advertise those actuators and durability health while preserving stored-read routing and native admission fences; awaiting native work is not read isolation.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
@@ -6572,7 +6572,8 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
-                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'hold', 'release', 'settle_for_restart',
+                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
+                         'close_session', 'seed_readback', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',

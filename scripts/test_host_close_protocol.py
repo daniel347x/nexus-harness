@@ -102,6 +102,8 @@ def test_claude_protocol_is_nonblocking_and_idempotent(tmp_path, engine_wire):
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path)
             await send(session, 'hello')
+            health = await host.dispatch({'method': 'health'})
+            assert {'close_session', 'seed_readback'}.issubset(health['implemented'])
             params = request(session.record)
             first = await asyncio.wait_for(host.dispatch({'method': 'close_session', 'params': params}), 5)
             assert first['status'] == 'admitted' and first['absence_proved'] is False

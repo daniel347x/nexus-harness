@@ -1906,6 +1906,12 @@ class Syncer:
             loop.call_soon_threadsafe(self._wake, durable, info)
             self.wakes_back += 1
 
+    # @beacon[
+    #   id=opc@Syncer._tick,
+    #   slice_labels=opc-host-store,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Recover dead workers within the rolling budget and report lag without stopping a slow worker; keep routine channel watch maintenance separate from direct session release.,
+    # ]
     def _tick(self):
         """Maintain watches and recover dead workers; slow durability stays in the running mode."""
         if self.state not in ('running', 'unhealthy'):
@@ -2159,7 +2165,7 @@ class Syncer:
         self.inotify = None
 
     def health(self):
-        """``health``'s ``sync`` (R2.2)."""
+        """Detailed sync counters plus the frozen durability health projection, without changing worker state."""
         with self.lock:
             watched, dirty, owed = len(self.entries), len(self.dirty), len(self.owed)
             gaps = [entry.reader.offset - self.durable_files.get(entry.key, 0) for entry in self.entries.values()]
@@ -2327,7 +2333,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._cycle,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=One cycle on the Syncer's thread, the tail and the log: a waiting reader whose channel file its one-shot watch (or the 50 ms sweep) found changed is woken when its read-coalescing window ends (queued after the cycle's barrier wake, so a release's writes and a Send's resume never wait behind the cycle's reads: clarification 123(1)), at once when the new bytes hold a turn's result, and at the front of the loop's ready queue, its task resumed first, when they hold a control frame (clarifications 110(5) and 132(2)(a): one read, and its fixed cost, for the frames of a window; a callback request never held behind anything, every other wake in its order); owed channel files (adopted of unknown durability, retired unsynced) are synced in the background; then, for a barrier the last sync did not cover, or at least every 25 ms while commits are pending, the log round: target = commit_seq read BEFORE the dirty host-appended set and a launch's new files and directories (clarification 134(2)(ii)) are taken, those files and the channel files a waiting barrier needs synced in turn (clarification 105; a scratch host's adaptive wave runs a burst's round of four or more at once: 129), then one log sync for every commit through target and any commit made outside the funnels; then one wake of the loop, carrying the cycle's times for the barrier split. A test's hold, set under the Syncer's lock, is re-checked under it here, so a held Syncer begins no cycle (clarification 136).,
+    #   comment=Run one channel-tail and WAL cycle with the existing coalescing and front-queue control wakes, raw-before-log durability and acknowledgement fences. Hold watched entries busy through every worker use and notify their retirement condition in finally, including on worker failure.,
     # ]
     def _cycle(self, woke=None):
         with self.lock:

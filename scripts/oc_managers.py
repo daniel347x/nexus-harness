@@ -1120,6 +1120,9 @@ def reaping_health(standing: dict | None, *, health: dict | None = None, room_he
         warnings.append("⚠ host durability unhealthy")
     if not available or durability.get("status") == "unknown":
         warnings.append("⚠ close evidence unavailable")
+    telemetry_known = resident_n is not None and past_n is not None and type(queue.get("items_open")) is int
+    if not telemetry_known:
+        warnings.append("⚠ lifecycle telemetry unavailable")
     line = (f"Reaping: resident {resident_n if resident_n is not None else 'unknown'}"
             f" · past grace {past_n if past_n is not None else 'unknown'}"
             f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}")
@@ -1127,7 +1130,7 @@ def reaping_health(standing: dict | None, *, health: dict | None = None, room_he
     return {"resident": resident, "past_grace": past, **queue,
             "close_stuck": stuck, "release_stuck": releases, "host_durability_unhealthy": unhealthy,
             "closes_in_flight": dict(counts) if available else None,
-            "available": bool(known), "ok": known and not warnings, "degraded": bool(warnings),
+            "available": bool(known), "ok": known and telemetry_known and not warnings, "degraded": bool(warnings),
             "line": line + (" · " + " · ".join(warnings) if warnings else "")}
 
 

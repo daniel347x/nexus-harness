@@ -72,3 +72,10 @@ def test_unreadable_or_malformed_room_evidence_never_becomes_clean(evidence):
     got = oc_managers.reaping_health({}, health={}, room_health=evidence)
     assert got["ok"] is False and got["degraded"] is True
     assert got["available"] is False
+
+
+def test_missing_lifecycle_telemetry_is_not_a_green_overall_reaping_answer():
+    got = oc_managers.reaping_health({}, health={}, room_health=room_health())
+    assert got["close_stuck"] == got["release_stuck"] == 0
+    assert got["resident"] is None and got["ok"] is False
+    assert got["degraded"] is True and "lifecycle telemetry unavailable" in got["line"]

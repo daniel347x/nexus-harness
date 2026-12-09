@@ -2301,5 +2301,3 @@ def test_an_admission_committed_before_its_sync_hook_fails_keeps_its_input(tmp_p
             assert released['released'] == [mid]
             assert mid not in [frame.get('uuid') for frame in seen(session)]
     asyncio.run(scenario())
-
-
