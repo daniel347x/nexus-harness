@@ -516,6 +516,75 @@
    "cwd": "/tmp",
    "expect": "allow",
    "why": "E:\\… is /mnt/e/…: inside oc-scratch/‹project›/"
+  },
+  {
+   "id": "approved-child-of-config",
+   "command": "rm -rf /home/daniel347x/.config/google-chrome-for-testing-headless/scoped_dirzYRfAB",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "approved": [
+    "@HOME@/.config/google-chrome-for-testing-headless/scoped_dirzYRfAB"
+   ],
+   "why": "§5.9 step 4: an approved literal canonical child inside ~/.config passes; danger_hit protects only ~/.config itself"
+  },
+  {
+   "id": "approved-child-relative-cwd",
+   "command": "cd /home/daniel347x/.config/google-chrome-for-testing-headless && rm -rf scoped_dirCUmMHH",
+   "cwd": "/tmp",
+   "expect": "allow",
+   "approved": [
+    "@HOME@/.config/google-chrome-for-testing-headless/scoped_dirCUmMHH"
+   ],
+   "why": "step 4 compares the resolved canonical path, so a target reached through a followed cd matches too"
+  },
+  {
+   "id": "approved-does-not-lift-danger-root",
+   "command": "rm -rf /home/daniel347x/.config",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "approved": [
+    "@HOME@/.config"
+   ],
+   "paths": [
+    "@HOME@/.config"
+   ],
+   "why": "§5.9 step 2 runs strictly before step 4: ~/.config itself is refused (code=danger) even when listed in approved"
+  },
+  {
+   "id": "approved-does-not-lift-home",
+   "command": "rm -rf /home/daniel347x",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "approved": [
+    "@HOME@"
+   ],
+   "paths": [
+    "@HOME@"
+   ],
+   "why": "the home folder and the filesystem root stay refused when approved: danger precedes approval"
+  },
+  {
+   "id": "approved-glob-never-matches",
+   "command": "rm -rf /home/daniel347x/.config/google-chrome-for-testing-headless/scoped_dir*",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "approved": [
+    "@HOME@/.config/google-chrome-for-testing-headless/scoped_dirzYRfAB"
+   ],
+   "why": "step 4 admits a literal path only: a glob is refused even when an approved path shares its prefix"
+  },
+  {
+   "id": "approved-mixed-with-unapproved",
+   "command": "rm -rf /home/daniel347x/.config/chromium /home/daniel347x/.config/other-tool",
+   "cwd": "/tmp",
+   "expect": "refuse",
+   "approved": [
+    "@HOME@/.config/chromium"
+   ],
+   "paths": [
+    "@HOME@/.config/other-tool"
+   ],
+   "why": "step 4 admits only when every target is approved: one unapproved sibling keeps the whole command refused"
   }
  ]
 }

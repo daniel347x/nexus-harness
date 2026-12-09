@@ -12,7 +12,9 @@ import Plugin, { BRIDGE_FAILED, PREFILTER, processJSON, readMode, setupDeleteGua
 const SCRIPTS = dirname(fileURLToPath(import.meta.url))
 const VECTORS = JSON.parse(readFileSync(join(SCRIPTS, "fixtures/delete_guard_vectors.json"), "utf8"))
 const ENV = VECTORS.environment
-const expand = (value) => typeof value === "string" ? value.replaceAll("@REPOS@", ENV.repos_root).replaceAll("@HOME@", ENV.home) : value
+const expand = (value) => Array.isArray(value)
+  ? value.map(expand)
+  : typeof value === "string" ? value.replaceAll("@REPOS@", ENV.repos_root).replaceAll("@HOME@", ENV.home) : value
 
 test("one plain optional plugin export with the promise-API setup entry point", () => {
   assert.equal(Plugin.id, "opencode-companion.delete-guard")
@@ -38,6 +40,7 @@ test("the shared vectors through the plugin's bridge (the Python check, judge on
   for (const vector of VECTORS.vectors) {
     const answer = await processJSON("python3", [script, "bridge"], {
       command: expand(vector.command), cwd: expand(vector.cwd), judge_only: true,
+      ...(vector.approved ? { approved: expand(vector.approved) } : {}),
       environment: { home: ENV.home, repos: ENV.repos_root } }, 30_000)
     assert.equal(answer.refuse ? "refuse" : "allow", vector.expect, `${vector.id}: ${vector.why}`)
   }
