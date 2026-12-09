@@ -48,8 +48,8 @@ a clean stop removes it; found with another boot id, ``meta.store_epoch`` rises 
 1,000,000 past the newest and one incident tells Dan, before anything else attaches. After such a crash an event may
 name a channel byte that never reached the disk, one no acknowledgement depended on (R2.6 as amended by clarification
 105); its readers answer ``short-read``. A clean stop syncs every channel file read past its durable length, so none
-is left after one. A sync error, or a cycle stalled for 5 s with work waiting, falls back to inline for the rest of
-the run (R2.8).
+is left after one. A cycle over 5 s reports lag without changing modes; worker death gets bounded recovery,
+then explicit unhealthy durability errors. Watch retirement never depends on that recovery.
 
 Clarifications 141 and 143, the acknowledgement fence: under group sync a committed row is not acceptance, on any
 route. :func:`unsynced_acceptance` is the one rule naming the answers that report an admission (a Send's or steer's
@@ -118,6 +118,8 @@ TAIL_QUIET_SECONDS = 2.0        # ... the core skips its tail this long after it
 LOG_BOUND_FRAMES = 262_144      # past this (about 1 GiB at 4 KiB pages) a recent slowness no longer holds the tail
 CHECKPOINT_SECONDS = 5.0
 STALL_SECONDS = 5.0
+MAX_WORKER_RESTARTS = 3
+WORKER_RESTART_WINDOW_S = 60.0
 SEQ_FLOOR_GAP = 1_000_000
 TICK_SECONDS = .25              # the loop's own pass: the stall watch and retiring readers no session holds
 FLUSH_SECONDS = .25             # R2.13: a held record is written at most this long after its first held change
@@ -362,7 +364,7 @@ def _position(frames, page, salt):
 # synced): BOUNDARY in the state root, one record written twice in place (a torn read never matches its copy), rewritten
 # with no sync only after a sync completed (so it never runs ahead of the disk), never moving back: the log position
 # through which every commit is on disk with its host-appended files (a log round's position is sampled before it takes
-# its dirty set), or ``inline`` (every visible commit synced: after a fall back's last sync, or a clean stop's), and the
+# its dirty set), or ``inline`` at a clean stop (every visible commit synced), and the
 # digest of this run's ``meta.sync_run``, so a file left by another run is never trusted. An inline start removes one.
 BOUNDARY = 'sync-boundary'
 BOUNDARY_MAGIC, BOUNDARY_VERSION, BOUNDARY_GROUP, BOUNDARY_INLINE = b'R2SB', 1, 0, 1
@@ -583,7 +585,7 @@ def _machine_crash(host, run, epoch):
 #   id=opc@syncer.attach,
 #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Attach before reconstruction: read this start's sync mode, reconcile an unclean prior run and machine-crash epoch, and remove stale boundaries inline. Group mode creates its boundary, journals sync_run durably, installs NORMAL WAL hooks and the record filter, and registers Syncer lifecycle and health; boundary creation failure leaves this start inline.,
+#   comment=Attach before reconstruction and reconcile prior durability epochs. Group mode requires its Reader boundary and NORMAL WAL hooks; startup failure is explicit, never a silent mode change.,
 # ]
 def attach(host):
     """Answer the Syncer in group mode, else None (and the host is exactly today's)."""
@@ -611,10 +613,7 @@ def attach(host):
         try:
             boundary = _boundary_open(store.root)  # clarification 143: before sync_run names this run
         except OSError as error:
-            # Without its boundary a Reader could not tell what is synced: this start runs inline instead.
-            print(f'claude host group sync: no sync boundary file ({type(error).__name__}: {error}); this start is '
-                  'inline', file=sys.stderr, flush=True)
-            mode = 'inline'
+            raise OSError(f'host_durability_unhealthy: no sync boundary file: {error}') from error
     if mode != 'group':
         if text is not None:
             with store.batch():
@@ -625,7 +624,7 @@ def attach(host):
         store.db.execute('INSERT OR REPLACE INTO meta VALUES (?,?)', (RUN_KEY, run))
     syncer = Syncer(host, stored, epoch, crashed, trusted=text is None, boundary=(boundary, run))
     host.serve_parts.append(syncer)
-    host.health_parts.append(lambda: {'sync': syncer.health()})
+    host.health_parts.append(lambda: {'sync': syncer.health(), 'syncer': syncer.durability_health()})
     return syncer
 
 
@@ -832,7 +831,7 @@ class _Records:
         cost of one record write, and (clarification 129) only while the step's own writes so far and its commit stay
         within the budget, checked record by record as the batch writes them (:meth:`__call__`), so a step that runs
         slower than its estimate still ends at its budget; at least one record. ``due_left`` then says the next step
-        comes at once. ``everything`` (a clean stop, a fall back) writes all of them. One deferred batch, on the
+        comes at once. ``everything`` at a clean stop writes all of them. One deferred batch, on the
         loop's thread. A record whose session is gone or replaced is dropped: its own writes stand."""
         self.due_left = False
         if not self.held or self.store.depth:
@@ -1128,11 +1127,11 @@ class _Taken:
 #   id=opc@Syncer,
 #   slice_labels=opc-host-store,
 #   kind=ast,
-#   comment=Own group durability for one host: channel-tail wakeups and raw obligations, WAL sync rounds, acknowledgement barriers, Reader boundaries, checkpoints and fallback to inline. SQLite commit visibility alone is not proof that an external effect may be acknowledged.,
+#   comment=Own group durability with bounded worker recovery and explicit unhealthy barriers; slow cycles stay running and channel watches retire independently. SQLite visibility never substitutes for durable acceptance.,
 # ]
 class Syncer:
     """Group sync for one host: the log's thread (also the channel files' tail), the checkpoints, the barrier, the
-    record filter and the fall back."""
+    record filter and explicit durability health."""
 
     def __init__(self, host, stored, epoch, crashed, trusted=True, boundary=None):
         self.host, self.store = host, host.store
@@ -1142,14 +1141,16 @@ class Syncer:
         self.boundary_run = _run_digest(run) if run is not None else bytes(32)
         self.boundary, self.boundary_inline = (None, 0), False
         self.boundary_seq = self.boundary_errors = 0
-        self.settled = None     # R2 leg 11: a fall back's settle, a future on the loop the barriers after it await
-        # R2 leg 13 (WorkOrder [ap:NXP6NK] §2): every raw obligation the fall back left is synced, then the log (by the
-        # settle, or after a failed one by a barrier's own inline sync); until then each barrier after it covers them.
-        self.settle_complete = False
         self.trusted = trusted              # the committed checkpoints are on disk (the last run inline or clean)
         self.root, self.next, self.epoch, self.crashed = Path(host.root), stored, epoch, crashed
         self.mode, self.state, self.reason = 'group', 'starting', None
         self.lock = threading.Lock()        # entries and their flags, dirty files, durable_seq, durable lengths
+        self.watch_condition = threading.Condition(self.lock)
+        self.worker_restarts = self.slow_cycles = 0
+        self.restart_times = deque()
+        self.syncer_lag = self.durability_degraded = self.host_durability_unhealthy = False
+        self.last_error = None
+        self._worker_error = None
         self.raw_lock = threading.Lock()    # one host-appended round at a time: the Syncer's, or an inline sync
         self.entries, self.by_wd, self.owed, self.dirty, self.gone = {}, {}, [], set(), set()
         # [ap:BQKQDF] 82: each synced file's length at its last completed sync (the log's: its synced frames), for
@@ -1176,7 +1177,6 @@ class Syncer:
         self.hold = threading.Event()       # tests only: a held Syncer completes no cycle and no channel sync
         self.in_cycle = False               # a cycle is running on the Syncer's thread
         self.checkpoint_lock = threading.Lock()  # held across each checkpoint (a crash imitation freezes them)
-        self.cover_ok = True                # after a fall back: a FULL commit has covered every earlier one
         self.cycles = self.log_syncs = self.raw_syncs = self.file_syncs = self.inline_count = 0
         self.checkpoints = self.checkpoint_frames = self.log_restarts = self.overflows = self.sweeps = 0
         self.wakes_by_watch = self.wakes_by_sweep = self.rederived = 0
@@ -1247,11 +1247,10 @@ class Syncer:
         self.pragmas = (db.execute('PRAGMA synchronous').fetchone()[0], db.execute('PRAGMA wal_autocheckpoint').fetchone()[0])
         self.records = _Records(self.store, host)
         if self.pragmas != (1, 0):
+            observed = self.pragmas
             self._restore_pragmas()
-            self.mode, self.state, self.reason = 'inline', 'fallen_back', f'pragma readback {self.pragmas}'
-            self._publish(inline=True)      # clarification 143: every commit of this run is synced as it is made
-            self.settle_complete = True     # nothing was ever left unsynced: no group commit was made
-            return
+            self._unhealthy(f'pragma readback {observed}')
+            raise OSError(self.last_error)
         self.store.sync_hook, self.store.raw_hook = self._sync_hook, self._raw_hook
         self.store.group_files = self  # part 1 R5: the files Neon retains go through private_dir/private_file
         self.store.record_filter = self.records
@@ -1605,9 +1604,8 @@ class Syncer:
         129: the flush step's time check sets aside what its commit costs)."""
         if self.records.flush_began is not None:
             self.records.committed_at = time.monotonic()
-        if self.state == 'fallen_back':
-            self.cover_ok = True            # SQLite synced this commit itself (FULL), and with it every earlier one
-            return
+        if self.state == 'unhealthy':
+            raise OSError(self.last_error)
         if not deferred or self.state != 'running':
             self._inline(_site())
         if self.state == 'running':
@@ -1688,7 +1686,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._publish,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=Clarification 143, after a sync completed and never before: the boundary file a Reader waits on, rewritten in place with no sync (one record twice, so a torn read never matches): the log position through which every commit is on disk with its host-appended files, never moving back, or inline (a fall back's last sync, a clean stop: every visible commit synced; once inline, always). It follows the Syncer's own state and decides nothing; a write error is counted, never raised.,
+    #   comment=Publish the Reader boundary only after completed raw and WAL syncs; it never retreats, and only a clean stop marks it inline. A failed publication is counted without certifying unsynced acceptance.,
     # ]
     def _publish(self, generation=None, length=None, inline=False):
         """Clarification 143: publish the synced boundary for the Reader, called only once a sync has completed (a log
@@ -1731,7 +1729,7 @@ class Syncer:
     #   id=opc@syncer.Syncer._owned,
     #   slice_labels=opc-claude-restart,opc-basic,
     #   kind=ast,
-    #   comment=R2 leg 13 (WorkOrder [ap:NXP6NK] §1), the one owner of the raw obligations a covering sync takes (a log round, an inline sync, the fall back's settle), entered with raw_lock held: the dirty host-appended files and a launch's new files are taken from the shared sets, and unless the caller marks them synced they are given back on the way out, whatever ends the block (an error result, an escaping exception), before raw_lock is released. So every covering operation, which takes raw_lock first, finds each obligation synced or in the shared sets: under raw_lock an empty set is a completion witness.,
+    #   comment=Own raw and launch file obligations under raw_lock until sync succeeds; any escaping failure returns them before releasing ownership so a restarted worker cannot skip an unsynced file.,
     # ]
     @contextmanager
     def _owned(self):
@@ -1750,57 +1748,18 @@ class Syncer:
             if not taken.synced:
                 self._give_back(taken.files, taken.created)
 
-    def _settle(self):
-        """Clarification 143, after a fall back, on a thread of its own (a round stalled on the device may still hold
-        ``raw_lock``, and the loop never waits on it): once any round in flight has ended (its files synced, or given
-        back under ``raw_lock`` if it failed: :meth:`_owned`), every host-appended file and launch file left unsynced,
-        then the log; only then is the boundary marked inline, every later commit being synced as it is made (FULL, and
-        the store's own appends), and the barriers after the fall back go on. A failed attempt gives its files back,
-        marks nothing and ends the barriers waiting on it with that error (an unexpected one as an OSError: none is left
-        waiting on a settle that died); a Reader waits on, never early; inputs are withheld. It is no verdict for later
-        barriers: each covers the owned work itself (R2 leg 13, WorkOrder [ap:NXP6NK] §2)."""
-        try:
-            with self.raw_lock:
-                with self._owned() as taken:
-                    for path in (*taken.files, *taken.created):
-                        _fsync_path(path)
-                    os.fsync(self.log_fd)
-                    taken.synced = True
-        except Exception as error:
-            self._settled(error if isinstance(error, OSError) else
-                          OSError(f"the fall back's settle failed: {type(error).__name__}: {error}"))
-            return
-        self.settle_complete = True
-        self._publish(inline=True)
-        self._settled(None)
-
-    def _settled(self, error):
-        """The fall back's settle ended (``error`` None: every raw obligation it took is on disk, then the log): the
-        barriers waiting on it go on, or answer that error (their input withheld, their Send an error). The error is the
-        future's result, never its exception (R2 leg 13): one attempt's outcome, which no later barrier takes for its
-        own. Any thread."""
-        future, loop = self.settled, self.loop
-        if future is None or loop is None or loop.is_closed():
-            return
-
-        def done():
-            if not future.done():
-                future.set_result(error)
-        loop.call_soon_threadsafe(done)
-
     # @beacon[
     #   id=opc@Syncer._inline,
     #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=Synchronously cover a commit outside a deferred barrier: own and sync dirty raw and new files, required channels, then WAL; publish the durable boundary and release covered waiters. Waits for raw_lock and fsync on the calling thread; counted by site in health's inline_syncs (no Neon site since part 1 R5).,
+    #   comment=Synchronously cover non-deferred or stopped-state work: sync owned raw files and channels before WAL and publish only completed durability. An OSError marks durability unhealthy without changing modes.,
     # ]
     def _inline(self, site, needs=()):
         """Today's durability for a commit no barrier covers: its host-appended files and a launch's new files and
         directories (clarification 134(2)(ii)), and the channel files a barrier outside a run needs, then the log, on
         this thread. Counted by site with its wall time (clarification 132(2)(c): which launch-phase commits sync
         inline, and what they cost a step). Its log position is then the boundary a Reader may answer through
-        (clarification 143; inline once this run fell back or stopped). After a fall back it covers whatever the fall
-        back left, a failed settle's given-back work included, so its success completes the settle's work (R2 leg 13)."""
+        (clarification 143; inline at a clean stop only). Failure never changes the durability mode."""
         began = time.monotonic()
         try:
             with self.raw_lock:             # waits for a log round already syncing files this commit may need
@@ -1813,17 +1772,15 @@ class Syncer:
             log = self._log_state()
             os.fsync(self.log_fd)
         except OSError as error:
-            self._fall_back(f'inline sync failed: {type(error).__name__}: {error}')
-            raise
+            self._unhealthy(f'inline sync failed: {type(error).__name__}: {error}')
+            raise OSError(self.last_error) from error
         with self.lock:
             self.durable_seq = max(self.durable_seq, target)
             self.durable_files.update((self._key(path), size) for path, size in lengths.items() if size is not None)
             if log is not None:
                 self._wal(*log)
         # Clarification 143: on the loop's thread no commit came between taking the files and reading the log's state.
-        self._publish(*(log or (None, None)), inline=self.state in ('fallen_back', 'stopped'))
-        if self.state == 'fallen_back':
-            self.settle_complete = True     # R2 leg 13: everything the fall back left is synced, then the log
+        self._publish(*(log or (None, None)), inline=self.state == 'stopped')
         self.created_syncs += made
         self.inline_count += 1
         entry = self.inline_sites.setdefault(site, [0, 0, 0.0, 0.0])
@@ -1841,7 +1798,7 @@ class Syncer:
     #   id=opc@syncer.Syncer.durable,
     #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
     #   kind=ast,
-    #   comment=Wait for the deciding commit and required channel bytes to be durable before a CLI write, launch or accepted reply. The release may perform the exact write or reply on the loop thread, rechecking its storage guard. Fallback fails existing waiters and later barriers cover all remaining raw obligations before WAL; no timer substitutes for durability.,
+    #   comment=Fence effects and acceptance on the deciding commit and required channel bytes. Bounded worker recovery retains waiters; unhealthy durability fails them explicitly and never releases a Reader early.,
     # ]
     async def durable(self, seq=None, session=None, intent=None, write=None, reply=None):
         """Wait until every commit through ``seq`` (default: the store's ``commit_seq`` now; for an ``intent`` decided
@@ -1852,13 +1809,13 @@ class Syncer:
         (clarification 105). ``write``, the writer's stdin write, is made by :meth:`_release` the moment both hold, on
         the loop's thread, before the waiter resumes: the answer is then ``'written'``, ``'withheld'`` (the write's own
         storage guard held the input back: Audit 3 F3) or the write's own exception (returned, never raised, so a
-        broken pipe stays the writer's stdin_uncertain, never a fall back's withheld).
+        broken pipe stays the writer's stdin_uncertain).
         ``reply``, a Send's or steer's answer to its caller (clarification 125(b): the connection's one-shot, which
         never raises and keeps its own error for the connection), is made by the release the same way, so the caller
         is answered in that callback rather than after the Send's task resumes. Met at the call (or outside a run, or
-        failed by a fall back) neither is made: the answer is None (or the OSError) and the caller writes, as
-        before. After a fall back a call awaits a settle in progress (its failure is the call's error) and, while the
-        settle's work is not complete, covers it by an inline sync of its own (R2 leg 13)."""
+        unhealthy) neither is made: an unhealthy barrier raises OSError, never accepting unsynced work."""
+        if self.state == 'unhealthy':
+            raise OSError(self.last_error)
         target = self.store.commit_seq if seq is None else seq
         kept = self.intents.pop(intent, None) if intent is not None else None
         if kept is None:
@@ -1872,23 +1829,6 @@ class Syncer:
         if target <= self.durable_seq and not needs:
             if write is not None:
                 self.met_at_call += 1
-            return None
-        if self.state == 'fallen_back':
-            if not self.cover_ok:
-                raise OSError('group sync fell back before these commits were synced')
-            settling = self.settled
-            if settling is not None and not settling.done():
-                # R2 legs 11 and 13 (WorkOrder [ap:KE8UDC] §2, [ap:NXP6NK] §2): a settle in progress syncs every raw
-                # obligation the fall back left (pending, taken by a round in flight, given back by a failed one) before
-                # the log. Its outcome is this barrier's (shielded: a cancelled waiter never cancels it), its failure the
-                # current storage error (the input withheld); a settle already over is no barrier's answer.
-                error = await asyncio.shield(settling)
-                if error is not None:
-                    raise error
-            if needs or self.created or self.dirty or not self.settle_complete:
-                # A launch's files (134(2)(ii)), anything still owed, or a failed settle's work: this barrier's own
-                # inline sync covers them, then the log (its own error while storage still fails, never an old one).
-                self._inline('barrier after a fall back', needs)
             return None
         if self.state != 'running':
             self._inline('barrier outside a run', needs)
@@ -1967,18 +1907,17 @@ class Syncer:
             self.wakes_back += 1
 
     def _tick(self):
-        """Keep both backends' live channel readers; retire only files no owner reads any more.
-
-        Every 250 ms also checks the existing stall watch. A retired read past
-        what is known durable is owed its sync first, in the background.
-        """
-        if self.state != 'running':
+        """Maintain watches and recover dead workers; slow durability stays in the running mode."""
+        if self.state not in ('running', 'unhealthy'):
             return
         now = time.monotonic()
-        if not self.thread.is_alive():
-            return self._fall_back('the Syncer thread ended')
-        if (self.waiters or self.store.commit_seq > self.durable_seq) and now - self.last_cycle > STALL_SECONDS:
-            return self._fall_back(f'no completed cycle for {STALL_SECONDS:g} s with work waiting')
+        if self.state == 'running' and not self.thread.is_alive():
+            self._recover_worker(now)
+        if (self.state == 'running' and (self.waiters or self.store.commit_seq > self.durable_seq)
+                and now - self.last_cycle > STALL_SECONDS):
+            if not self.syncer_lag:
+                self.slow_cycles += 1
+            self.syncer_lag = self.durability_degraded = True
         live = set()
         native = getattr(getattr(self.host, 'antigravity', None), 'sessions', {})
         for session in (*self.host.sessions.values(), *native.values()):
@@ -1997,6 +1936,47 @@ class Syncer:
                     self._retire(entry)
                     del self.entries[key]
         self.tick_handle = self.loop.call_later(TICK_SECONDS, self._tick)
+
+    # @beacon[
+    #   id=opc@Syncer.release_session_watches,
+    #   slice_labels=opc-host-store,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Retire exact generation channel watches under the Syncer condition, independently of its tick or health. Queue unread durability tails and wait only for busy worker ownership within the caller's budget.,
+    # ]
+    def release_session_watches(self, session_id, generation, *, reader_ids=(), timeout_s=0.5):
+        """Bounded descriptor retirement, never a durability acknowledgement."""
+        sid = session_id.removeprefix('cc-').removeprefix('agy-')
+        ids, retired = set(reader_ids), 0
+        until = time.monotonic() + timeout_s
+
+        def matches(key, entry):
+            # Channel layout is <sid>/gNNNNNN/{stdout,stderr}.bin for both backends.
+            path = Path(entry.path)
+            identity = (path.parent.parent.name, path.parent.name)
+            exact = identity == (sid, f'g{generation:06d}')
+            return exact or (key in ids and identity[1] == f'g{generation:06d}')
+
+        with self.watch_condition:
+            while True:
+                remaining = []
+                for key, entry in list(self.entries.items()):
+                    if not matches(key, entry):
+                        continue
+                    if not entry.dead:
+                        entry.dead = True
+                        if entry.reader.offset > self.durable_files.get(entry.key, 0):
+                            self.owed.append((entry.key, entry.path))
+                    if entry.busy:
+                        remaining.append(entry)
+                    else:
+                        self._retire(entry)
+                        del self.entries[key]
+                        retired += 1
+                if not remaining or time.monotonic() >= until:
+                    break
+                self.watch_condition.wait(max(0.0, until - time.monotonic()))
+        self._kick()
+        return {'retired': retired, 'remaining': len(remaining), 'busy': bool(remaining)}
 
     def _flush_tick(self):
         """R2.13's flush, every 50 ms on the loop's thread: records held for 200 ms are written (at most 250 ms), about
@@ -2028,64 +2008,55 @@ class Syncer:
             entry.fd = None
 
     # @beacon[
-    #   id=opc@syncer.Syncer._fall_back,
-    #   slice_labels=opc-claude-restart,opc-basic,opc-host-store,
+    #   id=opc@Syncer._unhealthy,
+    #   slice_labels=opc-host-store,
     #   kind=ast,
-    #   comment=On sync failure or stalled work, make the rest of the run inline: fail pending barriers, restore FULL durability and channel reading, flush held Claude records and record one incident. A separate settle syncs remaining raw files before WAL and publishes the inline boundary; subsequent barriers await or complete that coverage without acknowledging early.,
+    #   comment=Fail pending and new durability barriers explicitly without publishing unsynced acceptance or changing modes. Watch retirement stays available even when durability cannot recover.,
     # ]
-    def _fall_back(self, reason):
-        if self.state in ('fallen_back', 'stopped'):
+    def _unhealthy(self, reason):
+        if self.state == 'stopped':
             return
-        self.mode, self.state, self.reason = 'inline', 'fallen_back', reason
-        self.cover_ok = False
+        self.state = 'unhealthy'
+        self.reason = str(reason)
+        self.last_error = 'host_durability_unhealthy: ' + self.reason
+        self.host_durability_unhealthy = self.durability_degraded = True
         self.stopping = True
-        self._restore_switch()
-        self._stop_pool()
         self._kick()
         self.hold.clear()
-        _active.pop(str(self.root), None)
-        self.store.raw_hook = None          # sync_hook stays: it only notes that a FULL commit covered the earlier ones
-        self.store.group_files = None
-        self.store.record_filter = None
-        for handle in (self.flush_handle,):
-            if handle is not None:
-                handle.cancel()
         waiters, self.waiters = self.waiters, []
-        for waiter in waiters:              # none of their writes is made: each writer withholds its input
+        for waiter in waiters:
             if not waiter[1].done():
-                waiter[1].set_exception(OSError('group sync fell back to inline: ' + reason))
-        self._restore_pragmas()
-        with self.lock:
-            entries = list(self.entries.values())
-        for entry in entries:
-            entry.reader.at_end = None      # inline again: Reader.retained syncs every read, tail_tick wakes
-            entry.reader.wake.set()
-        if self.loop is not None and self.loop.is_running() and self.host.channel_tail_task is None:
-            self.host.channel_tail_task = self.loop.create_task(channels.tail_tick(self.host))
-        if self.loop is not None and self.loop.is_running():
-            self.loop.call_soon(self.records.flush, self.host.sessions, True)  # outside any open batch
+                waiter[1].set_exception(OSError(self.last_error))
+
+    def _on_cycle_error(self, reason):
+        """Worker failure witness on the loop; the tick restarts only after that thread has exited."""
+        if self.state == 'running':
+            self._worker_error = self.last_error = str(reason)
+            self.durability_degraded = True
+
+    def _recover_worker(self, now):
+        """At most three fresh workers per rolling minute; no overlapping log owner."""
+        while self.restart_times and now - self.restart_times[0] >= WORKER_RESTART_WINDOW_S:
+            self.restart_times.popleft()
+        reason = self._worker_error or 'the Syncer thread ended'
+        if len(self.restart_times) >= MAX_WORKER_RESTARTS:
+            self._unhealthy(reason + '; worker restart budget exhausted')
+            return
+        self.restart_times.append(now)
+        self.worker_restarts += 1
         try:
-            self.host.supervisor.incident(None, 'group_sync_fell_back', 'escalate', attention=True, sid='',
-                key=f'group-sync-fallback-{os.getpid()}-{int(time.time())}', detail={
-                    'reason': reason, 'barrier_waiters_failed': len(waiters),
-                    'effects': 'inline sync for the rest of this run: waiting inputs withheld, waiting Sends answered '
-                               'an error; nothing was acknowledged before its sync'})
+            self.thread = threading.Thread(target=self._run, name='claude-syncer', daemon=True)
+            self.thread.start()
         except Exception as error:
-            print(f'claude host group sync: fall back incident unrecorded ({type(error).__name__})', file=sys.stderr,
-                  flush=True)
-        # Clarification 143: the files left unsynced, then the log, off the loop's thread; then the boundary is inline,
-        # and (R2 leg 11) the barriers after the fall back go on, once that settle is done.
-        if self.loop is not None and not self.loop.is_closed():
-            self.settled = self.loop.create_future()
-        threading.Thread(target=self._settle, name='claude-syncer-settle', daemon=True).start()
+            self._unhealthy(f'worker restart failed: {type(error).__name__}: {error}')
 
     def _stop_pool(self):
-        """The wave's pool ends (a stop, a fall back): a wave already running finishes, and none starts after."""
+        """Stop the wave pool; any wave already running finishes."""
         if self.pool is not None:
             self.pool.shutdown(wait=False)
 
     def _restore_switch(self):
-        """The interpreter's switch interval as it was before group sync ran (a stop, a fall back)."""
+        """Restore the interpreter's switch interval at stop."""
         if self.switch_was is not None:
             sys.setswitchinterval(self.switch_was)
             self.switch_was = None
@@ -2135,7 +2106,6 @@ class Syncer:
         it. Never raises."""
         if self.state == 'stopped':
             return
-        fallen = self.state == 'fallen_back'
         self.store.record_filter = None
         try:
             self.records.flush(self.host.sessions, everything=True)  # R2.13: the flush at exit
@@ -2162,9 +2132,8 @@ class Syncer:
             synced = self._sync_paths(owed.items())
             self.stop_syncs += synced
             self._core_sync('clean stop: channel files read past durable', synced)
-            if not fallen:
-                self._inline('clean stop')
-            with self.store.batch():        # its own commit: inline (or FULL after a fall back), so durable
+            self._inline('clean stop')
+            with self.store.batch():        # its own stopped-state synchronous commit
                 self.store.db.execute('DELETE FROM meta WHERE key=?', (RUN_KEY,))
             # Clarification 143: no run, no boundary (a Reader answers at once without sync_run). Its descriptor stays
             # open, as the log's two do, so a late publication never writes into a reused one.
@@ -2200,6 +2169,7 @@ class Syncer:
         except OSError:
             log_file = None
         return {'mode': self.mode, 'next': self.next, 'state': self.state, 'reason': self.reason, 'epoch': self.epoch,
+                **self.durability_health(),
                 'machine_crash_at_start': self.crashed, 'cycles': self.cycles, 'log_syncs': self.log_syncs,
                 'raw_syncs': self.raw_syncs, 'host_file_syncs': self.file_syncs, 'sweeps': self.sweeps,
                 'barrier_ms': self.barrier_ms.view(), 'raw_lag_ms': self.raw_lag_ms.view(),
@@ -2272,6 +2242,17 @@ class Syncer:
                 'thread_cpu_s': round(self.cpu, 3), 'switch_interval_s': sys.getswitchinterval(),
                 'thread': 'claude-syncer', 'durable': self._durable()}
 
+    def durability_health(self):
+        """The frozen health.syncer block; the worker itself remains running during transient lag."""
+        waiting = bool(self.waiters or self.store.commit_seq > self.durable_seq)
+        return {'mode': 'group', 'state': 'unhealthy' if self.host_durability_unhealthy else
+                'degraded' if self.durability_degraded else 'running',
+                'lag_s': max(0.0, time.monotonic() - self.last_cycle) if waiting else 0.0,
+                'slow_cycles': self.slow_cycles, 'syncer_lag': self.syncer_lag,
+                'durability_degraded': self.durability_degraded,
+                'host_durability_unhealthy': self.host_durability_unhealthy,
+                'worker_restarts': self.worker_restarts, 'last_error': self.last_error}
+
     def _key(self, path):
         try:
             return str(Path(path).relative_to(self.store.root))
@@ -2307,7 +2288,7 @@ class Syncer:
         return self._shm()[:3]
 
     def _run(self):
-        """Cycles until stopped or fallen back; a failure falls back on the loop's thread."""
+        """Run one worker incarnation; report a typed cycle failure for bounded recovery."""
         try:
             while not self.stopping:
                 now = time.monotonic()
@@ -2337,7 +2318,8 @@ class Syncer:
         except BaseException as error:
             if not self.stopping:
                 try:
-                    self.loop.call_soon_threadsafe(self._fall_back, f'Syncer cycle failed: {type(error).__name__}: {error}')
+                    self.loop.call_soon_threadsafe(self._on_cycle_error,
+                        f'Syncer cycle failed: {type(error).__name__}: {error}')
                 except RuntimeError:
                     pass
 
@@ -2359,6 +2341,10 @@ class Syncer:
             self._round(woke)
         finally:
             self.in_cycle = False
+            with self.watch_condition:
+                for entry in self.entries.values():
+                    entry.busy = False
+                self.watch_condition.notify_all()
 
     def _cheap(self, began):
         """A cheap syscall's wall time on the Syncer's thread (clarification 123(1)): it takes microseconds itself, so
@@ -2418,8 +2404,6 @@ class Syncer:
                         rearm.append(entry)
         finally:
             with self.lock:
-                for entry in due:
-                    entry.busy = False
                 for entry in (*first, *woken, *later):
                     entry.want, entry.due = False, None
                     self.windowed.discard(entry)
@@ -2455,7 +2439,12 @@ class Syncer:
         if woken:
             self.loop.call_soon_threadsafe(self._woken, woken, now)
         if owed:
-            self.first_syncs += self._sync_paths(owed)
+            try:
+                self.first_syncs += self._sync_paths(owed)
+            except BaseException:
+                with self.lock:
+                    self.owed[:0] = owed
+                raise
         frames, _, page, change, salt = self._shm()
         pending = self.store.commit_seq > self.durable_seq or (change is not None and change != self.synced_change)
         waiters = list(self.waiters)
@@ -2471,6 +2460,9 @@ class Syncer:
             synced = True
         self.cycles += 1
         self.last_cycle = time.monotonic()
+        if self.last_cycle - now <= STALL_SECONDS:
+            self.syncer_lag = self.durability_degraded = False
+            self._worker_error = self.last_error = None
         self.ring[cycle % RING] = (cycle, now, self.last_cycle)
         self.cpu += time.thread_time() - started_cpu
         if synced and self.waiters:
