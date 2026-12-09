@@ -179,12 +179,18 @@ def test_file_changed_during_parse_is_not_cached_under_new_identity(source, monk
 
     def replaced_during_read(stream, *args, **kwargs):
         value = load(stream, *args, **kwargs)
+        before = path.stat()
         path.write_text(json.dumps({"nodes": snapshot_rows("OTHER")}), encoding="utf-8")
+        # A tiny fixture can be rewritten within one filesystem timestamp tick.
+        # Make the concurrent version's changed-file witness deterministic.
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
         return value
 
     with monkeypatch.context() as patch:
         patch.setattr(records.json, "load", replaced_during_read)
         birth(meta, feeds, "THREE", owner="OLDER")
+    assert json.loads(path.read_text())["nodes"] == snapshot_rows("OTHER")
+    assert meta._snapshot_cache == {}
     birth(meta, feeds, "FOUR", owner="OTHER")
     birth(meta, feeds, "FIVE", owner="OTHER")
     assert source.parses == [path, path, path]
