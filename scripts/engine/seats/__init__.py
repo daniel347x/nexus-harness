@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from ..door import Door
-from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, Store,
+from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, OnceCancelled, RetentionStep, Store,
                      step_retention_delete)
 from . import address, clock, duties, handover, health as _health, policy, queue, recover, tenures
 from .address import Delivery, Resolved, ResolveStatus, Unheld
@@ -28,7 +28,7 @@ from .roles import ELECT_FALLBACK, Roles, load
 from .tenures import Hold, HandoverConflict, Tenure
 
 __all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved",
-           "ResolveStatus", "Unheld", "Refused", "Roles", "load"]
+           "ResolveStatus", "Unheld", "Refused", "Roles", "load", "OnceCancelled"]
 KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries and findings leave the store after this
 
 
@@ -36,7 +36,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices; housekeeping prunes ended work. Watch dispositions use the existing holder refusal and the classed ingress (oc_steer's program relay, the classifying Manager alert).,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices. Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress.,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -67,9 +67,11 @@ class Seats:
                                inbox_health=inbox_health, fallback_program=fallback_program)
 
     def deliver(self, address_: str, text: str, *, label, key: str | None = None, when: str = "now",
-                sender: str | None = None, kind: str | None = None) -> Delivery:
-        """Send ``text`` to the holder of the role ``address_`` names, once per ``key``, never to a retired holder."""
-        return address.deliver(self, address_, text, label=label, key=key, when=when, sender=sender, kind=kind)
+                sender: str | None = None, kind: str | None = None, guard=None) -> Delivery:
+        """Send ``text`` to the holder of the role ``address_`` names, once per ``key``, never to a retired holder.
+        ``guard`` is the caller's read-only predicate (``None``: unchanged), forwarded to every Door send."""
+        return address.deliver(self, address_, text, label=label, key=key, when=when, sender=sender, kind=kind,
+                               guard=guard)
 
     def hand_over(self, role: str, *, to: str | None = None, page: str | None = None, title: str | None = None,
                   agent: str | None = None, carry: str | None = None, expect: int | None = None,
@@ -150,11 +152,12 @@ class Seats:
                 if any(d.kind in ("nudge", "batch") for d in decl.duties)]
 
     def prune_queue(self, role: str, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
-        """Prune one role's bounded queue document inside ``queue.edit`` (one piece of a keeper pass)."""
+        """Prune one role's bounded queue document inside ``queue.edit`` (one piece of a keeper pass); the store goes
+        with it, so a batch the Desk may still take is never aged out."""
         now = time.time() if now is None else now
         old = now - keep_days * 86400
         with queue.edit(self.store, role) as doc:
-            pruned = queue.prune(doc, old)
+            pruned = queue.prune(doc, old, store=self.store)
         return f"housekeeping: {pruned} closed {role} queue row(s) older than {keep_days:g} days pruned" if pruned else ""
 
     def prune_policy(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
@@ -205,7 +208,7 @@ class Seats:
     #   id=engine-seats@housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
+    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit, each prune given this store so a batch the Desk may still take is retained), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
     # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old
@@ -216,7 +219,7 @@ class Seats:
         pruned = 0
         for name in self.queue_roles():
             with queue.edit(self.store, name) as doc:
-                pruned += queue.prune(doc, old)
+                pruned += queue.prune(doc, old, store=self.store)
         pruned += policy.prune(self.store, old)
         self.prune_offers(now)
         for step_fn in (self.prune_deliveries_step, self.prune_recoveries_step):

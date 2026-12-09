@@ -13,7 +13,7 @@ import oc_claude
 import oc_client
 import oc_steer
 from engine.door import SEND_BUSY, ClaudeAdapter, Door, Native, OpenCodeAdapter, Receipt
-from engine.store import FILE_NAME, Store
+from engine.store import FILE_NAME, OnceCancelled, Store
 
 CLAUDE, OPENCODE = "cc-11111111-2222-3333-4444-555555555555", "ses_fakeopencode0001"
 
@@ -160,6 +160,54 @@ def test_after_an_unknown_outcome_a_refusal_keeps_the_intent_and_its_id():
     receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator")
     assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
     assert claude.sends == ["claude-msg-1"] * 3 and list(claude.admitted) == ["claude-msg-1"]
+
+
+# ------------------------------------------------------------- the caller's read-only guard (D-1 §6.2)
+
+def test_a_guard_that_refuses_the_first_intent_cancels_it_with_zero_rows_and_no_send():
+    store = Store.memory()
+    door, claude, _ = door_with(store)
+    seen = []
+
+    def guard(snap):   # a real read-only snapshot: the table is there and readable under the writer lock
+        seen.append([tuple(row) for row in snap.read(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='engine_once'")])
+        return False
+
+    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
+        door.send(CLAUDE, "hello", key="k", label="Seat allocator", guard=guard)
+    assert seen == [[(1,)]] and claude.sends == []
+    assert store.read("SELECT * FROM engine_once") == [] and door.receipt("k") is None
+
+
+def test_a_resend_the_session_holds_no_trace_of_is_not_sent_when_the_guards_read_refuses():
+    store = Store.memory()
+    door, claude, _ = door_with(store)
+    claude.script = ["crash"]          # the intent is written, the send never happened
+    with pytest.raises(Crash):
+        door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    refused = door.send(CLAUDE, "hello", key="k", label="Seat allocator", guard=lambda snap: False)
+    assert (refused.state, refused.message_id, refused.session) == ("pending", "claude-msg-1", CLAUDE)
+    assert refused.detail == ("caller guard refused resend on existing intent; intent kept for query-only "
+                              "Door.receipt reconciliation")
+    assert claude.sends == ["claude-msg-1"]   # nothing resent …
+    assert [p.intent["message_id"] for p in store.intents_pending()] == ["claude-msg-1"]   # … and nothing released
+    allowed = door.send(CLAUDE, "hello", key="k", label="Seat allocator", guard=lambda snap: True)
+    assert (allowed.state, allowed.message_id) == ("delivered", "claude-msg-1")   # the kept intent, its own id
+    assert claude.sends == ["claude-msg-1", "claude-msg-1"]   # the one recorded id, never a new one
+    assert list(claude.admitted) == ["claude-msg-1"]
+
+
+def test_a_retry_the_session_shows_the_message_for_settles_without_asking_the_guard():
+    door, claude, _ = door_with()
+    claude.script = ["crash-after"]    # admitted, then the process died before the outcome was recorded
+    with pytest.raises(Crash):
+        door.send(CLAUDE, "hello", key="k", label="Seat allocator")
+    asked = []
+    receipt = door.send(CLAUDE, "hello", key="k", label="Seat allocator",
+                        guard=lambda snap: asked.append(snap) or False)
+    assert (receipt.state, receipt.message_id) == ("delivered", "claude-msg-1")
+    assert asked == [] and claude.sends == ["claude-msg-1"]   # the exact id's own evidence settles it: no new send
 
 
 def test_receipt_refreshes_an_admitted_message_and_knows_nothing_of_an_unused_key():

@@ -1715,3 +1715,79 @@ def test_u06_reply_target_preserves_socket_prefix_and_precedence():
         now=T0,
     )
     assert "→ socket:[ap:SOCK01]" in rendered
+
+
+# ------------------------------------------- the queue's Desk retention barrier (D-1 §6.3)
+
+def desk_runs(store):
+    """The Desk's run table as D-1 §6.4 defines it, columns the barrier reads (the desk package owns the real schema)."""
+    with store.write("desk") as tx:
+        tx.execute("CREATE TABLE desk_runs (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, "
+                   "offer_accepted_at_ms INTEGER)")
+
+
+def offer_batch(store, bid, desk, *, at=T0):
+    """One old batch carrying a Desk record, as batch.offer_to_desk / claim_offer / accept_offer leave it."""
+    with queue.edit(store, "inbox") as doc:
+        doc["batches"][bid] = {"state": "desk", "created_at": at, "desk": desk}
+
+
+def prune_now(store, *, now=T0 + 8 * 86400, keep_days=7):
+    """The keeper's own shape: prune the role's document inside the queue.edit whose transaction holds it."""
+    with queue.edit(store, "inbox") as doc:
+        return queue.prune(doc, now - keep_days * 86400, store=store)
+
+
+@pytest.mark.parametrize("desk, run, kept", [
+    ({"state": batch.OFFERING, "token": "t0k3n"}, None, True),        # the offer runs: never age it out
+    ({"state": batch.CLAIMED}, None, True),                           # no run id: nothing proves the Desk took it
+    ({"state": batch.ACCEPTED}, None, True),
+    ({"state": batch.CLAIMED, "run": "DK-1"}, ("starting", None), True),   # the run has not stamped the offer
+    ({"state": batch.ACCEPTED, "run": "DK-1"}, ("running", None), True),
+    ({"state": batch.CLAIMED, "run": "DK-1"}, ("running", 1_000), False),  # offer accepted: the Desk owns it
+    ({"state": batch.ACCEPTED, "run": "DK-1"}, ("finished", None), False),  # terminal run: nothing waits on it
+    ({"state": batch.CLAIMED, "run": "DK-404"}, None, False),          # a run the table never had: nothing to keep
+    ({"state": "released", "exit": 1}, None, False),                   # not an offer in flight: the age rule it had
+])
+def test_queue_prune_retains_only_a_batch_the_desk_may_still_take(desk, run, kept):
+    s, _ = wired()
+    desk_runs(s.store)
+    if run:
+        with s.store.write("desk") as tx:
+            tx.execute("INSERT INTO desk_runs(run_id, state, offer_accepted_at_ms) VALUES (?,?,?)", ("DK-1", *run))
+    offer_batch(s.store, "B0001", desk)
+    assert prune_now(s.store) == (0 if kept else 1)
+    assert ("B0001" in queue.read(s.store, "inbox")["batches"]) is kept
+
+
+def test_queue_prune_prunes_by_age_alone_without_a_store_or_without_the_desk_runs_table():
+    s, _ = wired()
+    offer_batch(s.store, "B0001", {"state": batch.OFFERING, "token": "t0k3n"})
+    assert prune_now(s.store) == 1                                   # no desk_runs table: the barrier is off
+    assert queue.read(s.store, "inbox")["batches"] == {}
+    doc = {"batches": {"B0002": {"state": "desk", "created_at": T0, "desk": {"state": batch.OFFERING}}}}
+    assert queue.prune(doc, T0 + 1) == 1 and doc["batches"] == {}    # a pure unit caller keeps its old rule
+
+
+def test_both_seats_prune_paths_hand_the_queue_their_store_and_keep_an_active_offer(capsys):
+    s, _ = wired()
+    desk_runs(s.store)
+    offer_batch(s.store, "B0001", {"state": batch.OFFERING, "token": "t0k3n"})
+    old = T0 + 8 * 86400
+    assert s.prune_queue("inbox", old) == ""                         # Seats.prune_queue: nothing pruned
+    assert "B0001" in queue.read(s.store, "inbox")["batches"]
+    assert s.housekeeping(old) == ""                                 # Seats.housekeeping: nothing pruned either
+    assert "B0001" in queue.read(s.store, "inbox")["batches"]
+    err = capsys.readouterr().err
+    assert err.count("queue.prune: batch B0001 retained") == 2 and "still in flight" in err
+
+
+def test_the_inbox_agents_prune_hands_the_queue_the_store_transaction_holds(capsys):
+    import oc_inbox_agent
+    s, _ = wired()
+    desk_runs(s.store)
+    offer_batch(s.store, "B0001", {"state": batch.OFFERING, "token": "t0k3n"})
+    with queue.edit(s.store, "inbox") as doc:                        # exactly oc_inbox_agent.transaction()'s shape
+        oc_inbox_agent.prune(doc, T0 + 8 * 86400, store=s.store)
+    assert "B0001" in queue.read(s.store, "inbox")["batches"]
+    assert "queue.prune: batch B0001 retained" in capsys.readouterr().err
