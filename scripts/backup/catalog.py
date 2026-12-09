@@ -117,6 +117,7 @@ class Catalog:
     stale_minutes: dict[str, float]
     busy_fail_minutes: dict[str, float]
     daily_lock_wait_seconds: int
+    six_hour_lock_wait_seconds: int
     library_lock_wait_seconds: int
     verify_lock_wait_seconds: int
     gzip_workers: int
@@ -526,6 +527,7 @@ def load_catalog(
         stale_minutes={str(k): float(v) for k, v in (cfg.get("stale_minutes") or {}).items()},
         busy_fail_minutes={str(k): float(v) for k, v in (cfg.get("busy_fail_minutes") or {}).items()},
         daily_lock_wait_seconds=int(cfg.get("daily_lock_wait_seconds", 900)),
+        six_hour_lock_wait_seconds=int(cfg.get("six_hour_lock_wait_seconds", 3600)),
         library_lock_wait_seconds=int(cfg.get("library_lock_wait_seconds", 3600)),
         verify_lock_wait_seconds=int(cfg.get("verify_lock_wait_seconds", 3600)),
         gzip_workers=int(cfg.get("gzip_workers", 8)),

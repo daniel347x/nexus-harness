@@ -213,6 +213,7 @@
     "verify": 90
   },
   "daily_lock_wait_seconds": 900,
+  "six_hour_lock_wait_seconds": 3600,
   "library_lock_wait_seconds": 3600,
   "verify_lock_wait_seconds": 3600,
   "groups": {

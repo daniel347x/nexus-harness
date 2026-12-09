@@ -8,7 +8,8 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# Waits for a running 15-minute snapshot (up to 15 minutes); the 15-minute runs it displaces are recorded as expected skips.
+# Waits up to six_hour_lock_wait_seconds (3600 s, inside TimeoutStartSec=5400) for a running morning daily, library,
+# or 15-minute backup; the 15-minute runs it displaces are recorded as expected skips.
 ExecStart=/bin/bash "@OC_SH@" backup run --tier 6h
 TimeoutStartSec=5400
 Nice=10
