@@ -599,6 +599,7 @@ class ClaudeList:
         # card_rev and _cards_dirty are follower-only and published with each immutable _ListSnapshot.
         self.card_wanted = {}
         self.cards, self.card_cursor = {}, {}
+        self._card_recovery = set()  # watched Room overlays still awaiting a conclusive native read
         self.card_rev, self._cards_dirty = 0, set()
         # The lookup lane: one lock over its table (read by list/card answers, drained by the follower) and its reads
         # in flight per id; at most LOOKUPS_IN_FLIGHT reads at once across the App.
@@ -1617,11 +1618,12 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._sync_cards,
     #   slice_labels=opc-programs,opc-host-callers,opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=Maintain watched card/1 sessions through native changes and exact reads; replace recovered Room overlays on this lap even at unchanged host versions or with a lookup in flight, retain room_only when native facts are absent, and still overlay every current Room-unknown lifecycle.,
+    #   comment=Maintain watched card/1 sessions through native changes and exact reads; retry recovered Room overlays across transient read failures or disabled Neon reads at unchanged native versions, settle confirmed native absence without hot polling, and overlay every current Room-unknown lifecycle.,
     # ]
     def _sync_cards(self, wanted_cards, lap_feed):
-        """Recover watched Room overlays immediately, advance native cards, and enforce current unknown readings."""
-        recovering = set()
+        """Retry watched recovery until native facts or confirmed absence arrive; preserve current Room unknown."""
+        recovering = self._card_recovery
+        recovering.intersection_update(wanted_cards)
         for sid in list(self.cards):
             if sid not in wanted_cards:
                 self.cards.pop(sid, None)
@@ -1717,6 +1719,7 @@ class ClaudeList:
                         continue
                     returned_ids.add(cid)
                     self._store_card(cid, card, force=store_reset)
+                    recovering.discard(cid)
                 if store_reset:
                     for sid in store_ids:
                         if sid not in returned_ids and sid in self.cards:
@@ -1736,6 +1739,7 @@ class ClaudeList:
                         card = seat_turn.card(sid, fresh_if_stale=False)
                         if client.last_error is not None and client.last_error is self._host_error:
                             raise client.last_error
+                        recovering.discard(sid)
                         if 'not_found' in (card.get('unknown') or ()):
                             continue
                         self._store_card(sid, card, force=True)
@@ -1747,10 +1751,10 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes plus a bounded backend coverage read every warm lap; invalidates every held row on unread feeds and refreshes coverage transitions without session events, applies current Room lifecycle, and retains reset refills and degraded native enrichment.,
+    #   comment=Single list and card-map writer following paged Room changes plus bounded backend coverage; invalidates held rows and Room inventory together on unread feeds, reconciles held unknown lifecycle on every readable lap even after failed reconciliation, and retains reset refills and degraded native enrichment.,
     # ]
     def follow(self):
-        """Follow Room changes and backend coverage, refreshing held lifecycle without requiring session events."""
+        """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
         with self.follow_lock:
             started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
             self._host_error = None
@@ -1845,11 +1849,13 @@ class ClaudeList:
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                     current = coverage.get(backend, 'unknown')
                                     unread = current not in ('ok', 'stale')
-                                    if unread or current != self.room_coverage.get(backend):
+                                    if (unread or current != self.room_coverage.get(backend)
+                                            or held.get('_room_state') == 'unknown'):
                                         changed_sessions.add(sid)
                                     if unread:
                                         item = {**self._room_items.get(sid, {}), 'id': sid,
                                                 'state': 'unknown', 'phase': 'unknown'}
+                                        self._apply_room_place(sid, item)
                                         self._hold([self._merge_room_host(item, held)], touched)
                                 for prog in sorted(changed_programs):
                                     try:
