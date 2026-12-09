@@ -327,46 +327,57 @@ Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
 
 ## The Workflowy snapshot reads: the hourly kinds-and-carriers cycle and the births pass
 
-Two keeper paths parse the Workflowy MCP daemon's whole nodes-export snapshot (about
-275 MiB of JSON and 84,000 nodes at 12-08; P3 E3.2 measured 3.2 to 5.5 s to parse and
-1.4 to 1.5 s to walk at 261.5 MiB). The daemon writes a new snapshot file at bootstrap,
-after a Cartographer drain, after coherent writes and on `system.cache.refresh` (every 6 to
-26 minutes on the morning of 12-08); the companion only reads it. No reader checks
-whether the file changed since its last parse.
+At source `d3f1e2d3`, each default-reading Meta instance owns one parsed-snapshot
+cache shared by its birth and hourly paths. The companion only reads the daemon's
+manifest-selected nodes-export file; it checks the current selection and file witness
+on every default read, reusing unchanged nodes instead of parsing again. This describes
+published source, not activation or the code loaded by a resident keeper. A first or
+changed snapshot still requires a whole parse (about 275 MiB and 84,000 nodes at 12-08).
 
 ```mermaid
 flowchart TD
   DAEMON["Workflowy MCP daemon: coalesced async nodes-export refresh"] --> SNAP["runtime nodes_export_cache/*_nodes_export_snapshot.json<br/>named by the newest cartographer_jobs/.coherence/*/manifest.json"]
   PASS["Keeper.run_pass (nominal 5 s)"] --> STEP["Meta.step part B: journal feed"]
-  STEP -->|"any journal line with births"| BIRTH["records.read_snapshot: whole parse, every such pass"]
-  BIRTH --> BROWS["records.birth_rows(journal items, nodes): program hints from ancestors"]
+  STEP -->|"births, default reader"| READ["records.read_snapshot(_cache=Meta._snapshot_cache)<br/>one entry per Meta; current path/device/inode/size/mtime/ctime witness"]
+  SNAP -.->|"current selected path and file metadata"| READ
+  READ -->|"unchanged witness: reuse cached nodes"| NODES["(path, nodes) returned to caller"]
+  READ -->|"miss: release prior entry"| PARSE["_read_export: one JSON parse<br/>retain only if the post-read witness still matches"]
+  PARSE --> NODES
+  NODES -->|"births"| BROWS["records.birth_rows(journal items, nodes): program hints from ancestors"]
   PASS --> HK["Keeper._housekeeping: one retention step or hourly piece per pass, round-robin"]
   HK -->|"meta:kinds, ready about hourly"| KS["Meta.housekeeping_kinds_step"]
-  KS -->|"cycle start only"| READ["records.read_snapshot: whole parse"]
-  READ --> CMAP["records.carrier_map: compact ap -> carriers map kept in Meta._kinds_cycle"]
-  READ --> BF["records.backfill_kinds(snapshot=nodes, write_limit=500): first 500 rows"]
+  KS -->|"cycle start, default reader"| READ
+  NODES -->|"hourly cycle"| CMAP["records.carrier_map: compact ap -> carriers map kept in Meta._kinds_cycle"]
+  NODES -->|"hourly cycle"| BF["records.backfill_kinds(snapshot=nodes, write_limit=500): first 500 rows"]
   KS -->|"later passes"| PUT["records.put_kinds_step: 500 planned rows a pass"]
   KS -->|"then"| REC["records.reconcile_carriers_step: 500 ap-ordered rows a pass"]
   REC -->|"exhausted"| DONE["cycle cleared; next_at = now + 3600 s"]
-  SNAP -.->|"path from the manifest; no mtime, size or hash check"| BIRTH
-  SNAP -.->|"same"| READ
 ```
 
-- **Hourly cycle** (`meta:kinds`, P3 E3.2): the parse and the classification walk run
-  inside the one keeper pass that starts the cycle; the writes that follow are stepped
-  500 rows a pass. Only the compact carrier map and the undrained rows survive the
-  first pass; the parsed nodes are dropped.
-- **Births pass** (`Meta.step`): whenever a journal batch carries any record birth, the
-  pass parses the whole snapshot again to give `birth_rows` its ancestors. This path is
-  not hourly: it can run on any 5-second pass while agents create records, and how often
-  it runs is not measured.
-- **Other parsers of the same file, outside the keeper:** `oc.sh meta backfill-kinds` and
+- **Default cache:** `_snapshot_identity` checks the absolute selected path, device,
+  inode, size and nanosecond mtime and ctime. A hit reuses the parsed nodes; a miss
+  releases the prior entry before parsing. A changed or unreadable post-read witness
+  leaves the successful observation usable but uncached. No content hash or source
+  write is added; an unreadable current snapshot retains the callers' existing fallback
+  and error behavior rather than serving old cached nodes.
+- **Hourly cycle** (`meta:kinds`, P3 E3.2): the starting pass observes the snapshot
+  through that cache and walks it for classification and the compact carrier map.
+  Writes remain stepped at 500 rows a pass. The cycle retains its compact map and
+  undrained rows, while the default cache retains the latest full parsed nodes;
+  completing the cycle drops the map, not the cache.
+- **Births pass** (`Meta.step`): any journal batch carrying births obtains nodes through
+  the same cache for `birth_rows`' ancestor hints. It can run on any keeper pass,
+  without another JSON parse while the selected file witness is unchanged.
+- **Uncached readers:** direct `read_snapshot()` or `read_snapshot(path)` calls still
+  parse afresh. An injected `self.snapshot` callable bypasses the default cache and
+  is invoked without arguments on each birth pass or hourly-cycle start.
+  Other parsers outside the keeper include `oc.sh meta backfill-kinds` and
   `oc.sh meta kindless` (through `read_snapshot`), `oc_backup.pack_nodes_group` (hourly
   backup group G), `oc_archive.measure_cache` (nightly size check and `oc_map_refresh`).
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,_build_housekeeping_slots,_housekeeping,_PieceSlot.run`;
-`scripts/engine/meta/__init__.py:Meta.step,housekeeping_kinds_step`;
-`scripts/engine/meta/records.py:_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
+`scripts/engine/meta/__init__.py:Meta.__init__,step,housekeeping_kinds_step`;
+`scripts/engine/meta/records.py:_snapshot_identity,_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
 `scripts/oc_backup.py:_nodes_snapshot,pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
 
 ## Record kind birth is not Result landing
