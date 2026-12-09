@@ -49,7 +49,7 @@ from typing import Callable
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import EXIT_HANDED_OVER, EXIT_RUNNING  # noqa: E402
 
-MANAGER_AGENTS = ("manager", "manager-gpt")   # = oc_running.MANAGER_AGENTS: the agents a Manager conversation runs as
+from engine.meta.rules import is_manager_agent
 CLAIM_TTL_S = 14 * 86400                      # a target file untouched this long, with no live waiter, is removed
 _CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -292,7 +292,7 @@ def _agy_state(eid: str) -> dict:
 #   id=oc-doorbell@identify_caller,
 #   slice_labels=opc-claude-seats,opc-manager,
 #   kind=ast,
-#   comment=Identify a Manager waiter by its nearest runtime and typed native Manager role or OpenCode Manager identity; Antigravity uses its exact execution and launch time, worker forks remain ordinary callers, and an unread host is qualified rather than guessed.,
+#   comment=Identify a Manager waiter through its native role or shared registered Manager-kind and agent predicate; retain parent and quick exclusions exact Neon execution and launch time and qualified unavailable-host evidence. Worker forks remain ordinary callers.,
 # ]
 def identify_caller(label: str, env: dict | None = None, *, runtime: str | None = None,
                     claude_state: Callable[[str], dict] = _claude_state,
@@ -345,7 +345,8 @@ def identify_caller(label: str, env: dict | None = None, *, runtime: str | None 
             return None, (f"(note: doorbell registry skipped: could not read this session ({str(e)[:160]}); "
                           "waiting as an ordinary doorbell)")
         md = (s or {}).get("metadata") or {}
-        if (s or {}).get("agent") not in MANAGER_AGENTS or s.get("parentID") or md.get("quick") or md.get("kind"):
+        if (not is_manager_agent((s or {}).get("agent"), md.get("kind")) or s.get("parentID") or md.get("quick")
+                or (md.get("kind") and not is_manager_agent(None, md.get("kind")))):
             return None, None
         created = ((s.get("time") or {}).get("created"))
         if not isinstance(created, (int, float)):

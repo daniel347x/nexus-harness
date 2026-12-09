@@ -18,8 +18,9 @@ retains its dated pre-build baseline.
 
 ```mermaid
 flowchart TD
-    START["Existing launch owners: oc_launch and oc_seat"] --> VOCAB["engine.meta.vocab.Start and backend spellings"]
-    VOCAB --> LC["lifetime_class stamped at birth: conductor, standing, base, job; manager by its own launcher"]
+    START["Existing launch owners: CLI, Manager App, memory, reports and probes"] --> VOCAB["engine.meta.vocab.Start and backend spellings"]
+    SK["session_kinds.toml: one kind registry with stat-keyed reload"] --> VOCAB
+    VOCAB --> LC["Registered lifetime_class and accounting_owner stamped at birth"]
     VOCAB --> OC["OpenCode ses_: metadata and parentID"]
     VOCAB --> CC["Claude cc-: immutable labels and record relationships"]
     VOCAB --> AGY["Neon agy-: labels and program / socket / parent"]
@@ -64,11 +65,24 @@ flowchart TD
 `kind` (`quick|full`), the journal operation `kind` (`create|edit|…`) and an AP's
 `record_kind` are five different namespaces.
 
-`vocab.lifetime_class` derives the class from typed launch facts only, and every
-start built through `vocab` stamps it beside the other launch facts (OpenCode
-metadata, Claude and Neon labels). `vocab.class_of` reads it back. Meta projects
-the canonical card's class: Rule C also infers `job` from legacy typed `kind=seat`,
-while genuinely unclassified launch facts read `unknown` and store NULL.
+`vocab.lifetime_class` resolves the registered kind and rejects a conflicting
+explicit class. `config/session_kinds.toml` alone owns kind → class, default
+accounting owner, optional row reference and traits; `session_card` owns the five
+classes, `oc_stamp.ROWS` owns row codes, and `standing_roles.toml` owns per-role
+rows. `session_kinds` reloads on resolved path, nanosecond mtime and size changes.
+Every backend stamps the birth class and owner; programs take precedence, then
+standing roles, inherited helper/seat-fork owners, and kind defaults. Historical
+attribution is read from its stamp, never recomputed from today's catalog.
+
+`manager_fork` remains a job and `conductor_fork` has Conductor lifetime without
+becoming the current Conductor. Shared predicates consume registry traits while
+retaining historical `"fork"` compatibility. `vocab.class_of` reads the birth
+stamp; unknown stays unknown, and the frozen OpenCode Manager fallback handles
+legacy/unmanaged rows. Rule C is likewise frozen. Phase A1 changes callers only:
+strict launch boundaries and the live synthetic-row witness remain Phase A2.
+Meta projects the canonical card's class: Rule C also infers `job` from legacy
+typed `kind=seat`, while genuinely unclassified launch facts read `unknown` and
+store NULL.
 
 Ownership does not use a session title. `RunningOwners` records conflicting
 registry, metadata and parent evidence rather than silently repairing it.
@@ -101,7 +115,7 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 |---|---|---|---|---|
 | Native session ID and backend | Existing runtime launch owner | `row_binding`, backend adapters, `seat_turn` | Typed identity and ID grammar | Which runtime owns the execution, not that its output landed |
 | Program, socket, parent and Conductor launch relationships | `vocab.opencode`, `claude`, `antigravity`; native metadata or host records | `RunningOwners`, `session_socket`, Meta feeds | Typed fields | Attribution and assigned destination; unstamped sockets remain unknown |
-| Lifetime class | `vocab.lifetime_class` at start; `claude_manager_headless.launch_labels` for a Manager | `vocab.class_of`, `SessionView.lifetime_class`, `Meta.claims` | Typed launch fact | How long the session is meant to live; unstamped reads `unknown` |
+| Lifetime class and accounting owner | `session_kinds` registry resolved by `vocab` at every managed start | `vocab.class_of`, `metadata_of`, `SessionView.lifetime_class`, `Meta.claims`; usage readers consume birth attribution | Typed birth facts | Intended lifetime and accounting attribution; unstamped class reads `unknown` |
 | Numbered Conductor binding | `oc_launch.bind_row`; `program_interface.sessions` in the root | `oc_registry.read_registry`, `conductor_now` | YAML fields; backend-specific binding validation | Which session holds a tenure; `closed` is not native death |
 | Archived Conductor rows | `oc_registry.move_closed_rows`; chained archive parts | Shared full registry reader | YAML rows and revision-keyed history | Historical identity; copy/readback precedes root removal |
 | Canonical ConductorState | Root `program_interface.state`, else exact direct-child title | `oc_registry.state_record`, bookkeeping and legacy readers | Typed pointer; title fallback; parsed YAML | Which authored state page to read |
@@ -313,46 +327,57 @@ Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
 
 ## The Workflowy snapshot reads: the hourly kinds-and-carriers cycle and the births pass
 
-Two keeper paths parse the Workflowy MCP daemon's whole nodes-export snapshot (about
-275 MiB of JSON and 84,000 nodes at 12-08; P3 E3.2 measured 3.2 to 5.5 s to parse and
-1.4 to 1.5 s to walk at 261.5 MiB). The daemon writes a new snapshot file at bootstrap,
-after a Cartographer drain, after coherent writes and on `system.cache.refresh` (every 6 to
-26 minutes on the morning of 12-08); the companion only reads it. No reader checks
-whether the file changed since its last parse.
+At source `d3f1e2d3`, each default-reading Meta instance owns one parsed-snapshot
+cache shared by its birth and hourly paths. The companion only reads the daemon's
+manifest-selected nodes-export file; it checks the current selection and file witness
+on every default read, reusing unchanged nodes instead of parsing again. This describes
+published source, not activation or the code loaded by a resident keeper. A first or
+changed snapshot still requires a whole parse (about 275 MiB and 84,000 nodes at 12-08).
 
 ```mermaid
 flowchart TD
   DAEMON["Workflowy MCP daemon: coalesced async nodes-export refresh"] --> SNAP["runtime nodes_export_cache/*_nodes_export_snapshot.json<br/>named by the newest cartographer_jobs/.coherence/*/manifest.json"]
   PASS["Keeper.run_pass (nominal 5 s)"] --> STEP["Meta.step part B: journal feed"]
-  STEP -->|"any journal line with births"| BIRTH["records.read_snapshot: whole parse, every such pass"]
-  BIRTH --> BROWS["records.birth_rows(journal items, nodes): program hints from ancestors"]
+  STEP -->|"births, default reader"| READ["records.read_snapshot(_cache=Meta._snapshot_cache)<br/>one entry per Meta; current path/device/inode/size/mtime/ctime witness"]
+  SNAP -.->|"current selected path and file metadata"| READ
+  READ -->|"unchanged witness: reuse cached nodes"| NODES["(path, nodes) returned to caller"]
+  READ -->|"miss: release prior entry"| PARSE["_read_export: one JSON parse<br/>retain only if the post-read witness still matches"]
+  PARSE --> NODES
+  NODES -->|"births"| BROWS["records.birth_rows(journal items, nodes): program hints from ancestors"]
   PASS --> HK["Keeper._housekeeping: one retention step or hourly piece per pass, round-robin"]
   HK -->|"meta:kinds, ready about hourly"| KS["Meta.housekeeping_kinds_step"]
-  KS -->|"cycle start only"| READ["records.read_snapshot: whole parse"]
-  READ --> CMAP["records.carrier_map: compact ap -> carriers map kept in Meta._kinds_cycle"]
-  READ --> BF["records.backfill_kinds(snapshot=nodes, write_limit=500): first 500 rows"]
+  KS -->|"cycle start, default reader"| READ
+  NODES -->|"hourly cycle"| CMAP["records.carrier_map: compact ap -> carriers map kept in Meta._kinds_cycle"]
+  NODES -->|"hourly cycle"| BF["records.backfill_kinds(snapshot=nodes, write_limit=500): first 500 rows"]
   KS -->|"later passes"| PUT["records.put_kinds_step: 500 planned rows a pass"]
   KS -->|"then"| REC["records.reconcile_carriers_step: 500 ap-ordered rows a pass"]
   REC -->|"exhausted"| DONE["cycle cleared; next_at = now + 3600 s"]
-  SNAP -.->|"path from the manifest; no mtime, size or hash check"| BIRTH
-  SNAP -.->|"same"| READ
 ```
 
-- **Hourly cycle** (`meta:kinds`, P3 E3.2): the parse and the classification walk run
-  inside the one keeper pass that starts the cycle; the writes that follow are stepped
-  500 rows a pass. Only the compact carrier map and the undrained rows survive the
-  first pass; the parsed nodes are dropped.
-- **Births pass** (`Meta.step`): whenever a journal batch carries any record birth, the
-  pass parses the whole snapshot again to give `birth_rows` its ancestors. This path is
-  not hourly: it can run on any 5-second pass while agents create records, and how often
-  it runs is not measured.
-- **Other parsers of the same file, outside the keeper:** `oc.sh meta backfill-kinds` and
+- **Default cache:** `_snapshot_identity` checks the absolute selected path, device,
+  inode, size and nanosecond mtime and ctime. A hit reuses the parsed nodes; a miss
+  releases the prior entry before parsing. A changed or unreadable post-read witness
+  leaves the successful observation usable but uncached. No content hash or source
+  write is added; an unreadable current snapshot retains the callers' existing fallback
+  and error behavior rather than serving old cached nodes.
+- **Hourly cycle** (`meta:kinds`, P3 E3.2): the starting pass observes the snapshot
+  through that cache and walks it for classification and the compact carrier map.
+  Writes remain stepped at 500 rows a pass. The cycle retains its compact map and
+  undrained rows, while the default cache retains the latest full parsed nodes;
+  completing the cycle drops the map, not the cache.
+- **Births pass** (`Meta.step`): any journal batch carrying births obtains nodes through
+  the same cache for `birth_rows`' ancestor hints. It can run on any keeper pass,
+  without another JSON parse while the selected file witness is unchanged.
+- **Uncached readers:** direct `read_snapshot()` or `read_snapshot(path)` calls still
+  parse afresh. An injected `self.snapshot` callable bypasses the default cache and
+  is invoked without arguments on each birth pass or hourly-cycle start.
+  Other parsers outside the keeper include `oc.sh meta backfill-kinds` and
   `oc.sh meta kindless` (through `read_snapshot`), `oc_backup.pack_nodes_group` (hourly
   backup group G), `oc_archive.measure_cache` (nightly size check and `oc_map_refresh`).
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,_build_housekeeping_slots,_housekeeping,_PieceSlot.run`;
-`scripts/engine/meta/__init__.py:Meta.step,housekeeping_kinds_step`;
-`scripts/engine/meta/records.py:_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
+`scripts/engine/meta/__init__.py:Meta.__init__,step,housekeeping_kinds_step`;
+`scripts/engine/meta/records.py:_snapshot_identity,_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
 `scripts/oc_backup.py:_nodes_snapshot,pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
 
 ## Record kind birth is not Result landing

@@ -515,3 +515,68 @@ def test_cli_wake_refuses_malformed_or_combined_forms(argv, capsys):
     with pytest.raises(SystemExit) as caught:
         oc_usage.main(argv)
     assert caught.value.code == 2
+
+
+def test_read_provider_wake_false_and_subscriptions_renew_never_never_wake_or_double_call(tmp_path, monkeypatch, spawns):
+    """T4: api.read_provider(wake=False) skips after_read; oc_subscriptions.read_all(renew='never') never wakes
+    on grok or opendesign; renew='auto' calls after_read once (never twice), and force=True never wakes."""
+    import oc_subscriptions as subs
+    import oc_usage_opendesign as design
+
+    # 1. api.read_provider(..., wake=False) skips after_read even when force=False.
+    no_wake = api.read_provider("grok", credential_get=Credentials(NOW - 60), now=NOW, cache_dir=tmp_path,
+                                fetch=lambda *a: pytest.fail("expired token is never sent"),
+                                force=False, wake=False)
+    assert no_wake["status"] == "auth_needed" and "wake" not in no_wake and spawns.calls == []
+
+    # 2. Spy on oc_usage_wake.after_read across oc_subscriptions.read_all for grok and opendesign.
+    after_calls: list[str] = []
+    real_after = wake.after_read
+
+    def spy_after(provider, reading, **kw):
+        after_calls.append(provider)
+        return real_after(provider, reading, **kw)
+
+    monkeypatch.setattr(wake, "after_read", spy_after)
+    monkeypatch.setattr(subs.Context, "integrations", lambda self: [])
+
+    stale_od = {
+        "schemaVersion": 1, "id": "opendesign:main", "provider": "opendesign",
+        "account": {"label": "main", "identity": "od_id", "active": True, "binding": "vela", "plan": "Max", "origin": "file"},
+        "ok": False, "status": "stale", "source": "fixture", "observed_at": NOW - 600, "age_seconds": 600,
+        "stale": True, "error": "temporary 503", "retry_at": None, "windows": [], "balances": [],
+        "banked_resets": None, "models": None, "capabilities": {}, "provider_data": {}, "notes": [],
+    }
+    monkeypatch.setitem(api.PROVIDERS["opendesign"], "read", lambda **kw: copy.deepcopy(stale_od))
+    monkeypatch.setattr(oc_usage.oc_usage_grok, "grok_usage", lambda **kw: stale_grok())
+
+    reg_path = tmp_path / "subscriptions.json"
+    reg_path.write_text(json.dumps({
+        "schemaVersion": 1,
+        "accounts": [
+            {"provider": "grok", "label": "main", "credentials": [{"kind": "opencode", "integration": "xai", "id": "cred_active"}]},
+            {"provider": "opendesign", "label": "main", "credentials": [{"kind": "vela"}]},
+        ],
+    }))
+    monkeypatch.setenv(subs.REGISTRY_ENV, str(reg_path))
+
+    # renew='never' must trigger ZERO after_read calls on both grok and opendesign (even though opendesign goes through api.read_provider).
+    subs.read_all(provider="grok", renew="never")
+    subs.read_all(provider="opendesign", renew="never")
+    assert after_calls == [] and spawns.calls == []
+
+    # force=True must trigger ZERO after_read calls even when renew='auto'.
+    subs.read_all(provider="grok", force=True, renew="auto")
+    subs.read_all(provider="opendesign", force=True, renew="auto")
+    assert after_calls == [] and spawns.calls == []
+
+    # renew='auto', force=False must call after_read ONCE per provider (never duplicated on opendesign!).
+    subs.read_all(provider="opendesign", renew="auto")
+    assert after_calls == ["opendesign"]
+    assert len(spawns.calls) == 1
+
+    after_calls.clear()
+    subs.read_all(provider="grok", renew="auto")
+    assert after_calls == ["grok"]
+    assert len(spawns.calls) == 2
+

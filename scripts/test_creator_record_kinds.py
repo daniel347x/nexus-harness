@@ -126,9 +126,15 @@ def test_quick_and_full_births_preserve_order_and_name_kinds(monkeypatch, full):
         ["dock.create", "point.assign_id", "point.capture"] + (["point.capture"] if full else []))
     assert [p["record_kind"] for _, _, p in daemon.calls] == (
         ["program", "program", "spec" if full else "socket"] + (["brief"] if full else []))
-    assert events[0][0:2] == ("card", 2)
+    assert events == []  # The canonical identity has not been written yet.
     assert daemon.calls[2][2]["content"] == "The original job.\n"
     assert all(p["ap_id"] == "auto" for _, v, p in daemon.calls if v != "dock.create")
+    asyncio.run(oc_quick.write_root("[ap:BORN01]", "```yaml\nprogram_interface: {schema_version: 1}\n```",
+                                   purpose=args.purpose, owed=args.owed, by=args.card_by, full=full))
+    assert daemon.calls[-1][0:2] == ("node", "edit")
+    assert events == [("card", len(daemon.calls),
+                       {"purpose": args.purpose, "owed": args.owed, "by": args.card_by,
+                        "kind": "full" if full else "quick"})]
 
 
 @pytest.mark.parametrize("kind", ["log", "socket", "report", "human", "note"])

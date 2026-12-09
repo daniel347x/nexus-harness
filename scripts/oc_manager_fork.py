@@ -10,6 +10,8 @@ and its one-call receipt, the native fork and its launch PATCH.
 """
 from __future__ import annotations
 
+from session_kinds import has_trait
+
 import asyncio
 from contextlib import contextmanager
 import json
@@ -282,7 +284,7 @@ def settle_start(sid, call, mid, metadata, claims, save, **extra):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode Manager self-fork after authority calling-shell and context proofs; apply Dan's GPT-6.2 ruling to the inherited model before allocation and retain in-lock cap/claims plus Kimi admission across fork and send, through the transaction pieces a Conductor's door shares (one_call, allocate, send_first, settle_start). Preserve native model/location stamps result AP uncertain-input receipts and nonblocking held-back reads; no Claude-host dependency. Its metadata comes from engine.meta.vocab (every relationship key: fork_session merges the Manager's).,
+#   comment=OpenCode Manager self-fork stamps manager_fork with registry job class and Manager accounting owner; retain authority shell context model and Kimi admission in-lock cap claims transaction receipts packet and exact result behavior without a Claude-host dependency.,
 # ]
 def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False,
           row=None, allow_gpt62=False):
@@ -319,7 +321,7 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
     from engine.meta import vocab
     # Every launch-stamp and relationship key (vocab: None where unknown): fork_session merges the Manager's metadata.
     metadata = vocab.opencode(
-        vocab.Start("fork", oc_seat.manager_fork_stamp(forklift=forklift, row=row), quick=True, forked_from=me,
+        vocab.Start("manager_fork", oc_seat.manager_fork_stamp(forklift=forklift, row=row), quick=True, forked_from=me,
                     fork_source="manager", fork_point="call", fork_entry=entry, fork_call=call,
                     fork_mode="background" if background else "foreground", forklift=True if forklift else None,
                     manager_session=number),
@@ -386,7 +388,7 @@ def _wake_input_id(me: str, entry: str) -> str | None:
 #   id=oc-manager-fork@start_conductor,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=An OpenCode Conductor's genuine current-turn self-fork: preserve registry, shellID proof, room and model admission. Adopted delivered returns transfer through the Switchboard verb and wait for their serial action's turn; the existing native transaction launches attempt 1 with the common packet and submits its launch receipts through that verb. Return the engine action to suppress a second caller-owned completion wait. With no transfer, retain the ordinary manual fork unchanged.,
+#   comment=Stamp OpenCode manual forks through vocab as conductor_fork with Conductor class and program owner while retaining registry shell room and model proofs; adopted returns keep their serial engine action common packet and existing native transaction receipts.,
 # ]
 def start_conductor(*, returns, note, variant=None, allow_high_context=False, environ=None, seat=None):
     """Fork the calling OpenCode Conductor where it stands (oc_seat fork --self). The caller (OPENCODE_SESSION_ID) must
@@ -414,7 +416,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
         raise refuse(f"the calling OpenCode session {me or '(no OPENCODE_SESSION_ID)'} could not be read")
     md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
     # The label first: a Conductor fork keeps its base's agent `conductor`.
-    if md.get("kind") == "fork" or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
+    if md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork") or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
         why = f"{me} is a fork, and a fork never forks: write the in_flight rows and the next_step; the base runs them"
     elif oc_running.is_manager_session(session):
         why = (f"{me} is a Manager session; a Manager forks itself with `oc.sh seat quick --fork-self --title "
@@ -461,16 +463,14 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
     target = md.get("context_target")
     if not isinstance(target, (int, float)) or isinstance(target, bool):   # R6: the base's Conductor target
         target = profile_target(context_profile(model.get("id") or ""), window, role="conductor")
-    metadata = {"kind": "fork", "fork_source": "conductor", "forked_from": me, "conductor_sid": me, "conductor_id": me,
-                "conductor_n": n, "program": program, "program_core": core, "returns": " ".join(returns),
-                "fork_point": "call", "fork_entry": entry, "fork_call": call,
-                "fork_mode": "background" if background else "foreground", "variant": model.get("variant") or "",
-                "model_ref": model_ref_str(model), "context_target": target, "fork_launch_pending": True,
-                # The base's own Conductor keys, copied by the native fork, would mislead here: cleared explicitly.
-                "launched_by": None, "quick_program": None, "manager_session": None}
-    # Every launch-stamp key explicitly (fork_session merges the Conductor's copied metadata and its CONDUCTOR stamp).
-    metadata = {**oc_seat.launch_stamp_for(launcher="oc_seat.fork_self_conductor", program=program,
-                                           default="CONDUCTOR.fork"), **metadata}
+    from engine.meta import vocab
+    metadata = vocab.opencode(
+        vocab.Start("conductor_fork", oc_seat.launch_stamp_for(
+            launcher="oc_seat.fork_self_conductor", program=program, default="CONDUCTOR.fork"),
+            program=program, conductor=(me, n), fork_source="conductor", forked_from=me, fork_point="call",
+            fork_entry=entry, fork_call=call, fork_mode="background" if background else "foreground"),
+        conductor_id=me, program_core=core, returns=" ".join(returns), variant=model.get("variant") or "",
+        model_ref=model_ref_str(model), context_target=target, fork_launch_pending=True)
     title = f"{program}-{n:03d} ▸ 🍴 Conductor fork · {', '.join(returns) if returns else 'note'}"
     adopted = oc_seat._manual_transfer(
         program, me, call=call,
@@ -568,7 +568,7 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
 #   id=oc-manager-fork@start_conductor_return,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=An OpenCode Conductor's return-triggered fork (U3 P2, spec [ap:1AJIEE] §6.3-§6.4), reached through oc_seat.start_return_conductor_fork from the engine's armed action: admits only its program's live registry-bound Conductor with a completed turn and an unchanged boundary, then the Manager door's native transaction with the action key as the call (start lock, one action one fork with adoption on replay and an input conflict on a different candidate, allocate before the settled history, the boundary/metadata readback with the source-input race retained never replayed, --variant by set_model, first send of the stored packet through the common prompt, launch PATCH) with the return identity metadata (fork_point return, fork_action/fork_attempt/fork_creation_key/fork_return_ids; no fabricated fork_call or fork_entry). A base whose turn is open raises conductor_fork_return.Pending (the action stays pending, no attempt spent); a settled base whose history moved past the arm raises its BoundaryMoved, and the engine re-arms the same attempt on the current boundary (W10).,
+#   comment=Stamp OpenCode return forks as conductor_fork with registry Conductor class and program owner; preserve the armed action identity native transaction adoption and conflict rules exact settled-history boundary variant and first-input receipts. Open turns stay Pending and moved boundaries re-arm through the existing engine owner.,
 # ]
 def start_conductor_return(*, record, seat=None):
     """Fork an OpenCode Conductor at a worker's return, on the engine's proved return action (oc_seat fork
@@ -602,7 +602,7 @@ def start_conductor_return(*, record, seat=None):
     if not isinstance(session, dict):
         raise refuse(f"the action's base {me} could not be read")
     md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-    if md.get("kind") == "fork" or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
+    if md.get("kind") == "fork" or has_trait(md.get("kind"), "is_fork") or md.get("forked_from") or (session.get("fork") or {}).get("sessionID"):
         raise refuse(f"{me} is a fork, and a fork never forks")
     if not (md.get("kind") == "conductor" or (session.get("agent") == "conductor" and not md.get("kind"))):
         raise refuse(f"{me} is a {md.get('kind') or session.get('agent') or 'unlabelled'} session, not a Conductor")
@@ -652,17 +652,16 @@ def start_conductor_return(*, record, seat=None):
     if not isinstance(target, (int, float)) or isinstance(target, bool):   # R6: the base's Conductor target
         target = profile_target(context_profile(model.get("id") or ""),
                                  window if isinstance(window, int) and window > 0 else 1_000_000, role="conductor")
-    metadata = {"kind": "fork", "fork_source": "conductor", "forked_from": me, "conductor_sid": me, "conductor_id": me,
-                "conductor_n": n, "program": program, "program_core": core,
-                "fork_point": "return", "fork_action": record["action"], "fork_attempt": record["attempt"],
-                "fork_creation_key": record["candidate"], "fork_return_ids": json.dumps(record["returns"]),
-                "fork_mode": "background", "variant": model.get("variant") or "",
-                "model_ref": model_ref_str(model), "context_target": target, "fork_launch_pending": True,
-                # The base's own Conductor keys, copied by the native fork, would mislead here: cleared explicitly.
-                "launched_by": None, "quick_program": None, "manager_session": None}
-    # Every launch-stamp key explicitly (fork_session merges the Conductor's copied metadata and its CONDUCTOR stamp).
-    metadata = {**oc_seat.launch_stamp_for(launcher="oc_seat.fork_return_conductor", program=program,
-                                           default="CONDUCTOR.fork"), **metadata}
+    from engine.meta import vocab
+    metadata = vocab.opencode(
+        vocab.Start("conductor_fork", oc_seat.launch_stamp_for(
+            launcher="oc_seat.fork_return_conductor", program=program, default="CONDUCTOR.fork"),
+            program=program, conductor=(me, n), fork_source="conductor", forked_from=me,
+            fork_point="return", fork_mode="background"),
+        conductor_id=me, program_core=core, fork_action=record["action"], fork_attempt=record["attempt"],
+        fork_creation_key=record["candidate"], fork_return_ids=json.dumps(record["returns"]),
+        variant=model.get("variant") or "", model_ref=model_ref_str(model),
+        context_target=target, fork_launch_pending=True)
     title = conductor_fork_return.fork_title(program=program, n=n, record=record)
     akey = f"return:{record['action']}:{record['attempt']}"
     import oc_kimi_seats

@@ -219,11 +219,14 @@ def hold(hold_class, ref, *, admitted_at, admitted_by, expiry=None, released=Non
 #   id=opc@session_card.lifetime_class,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Rule C reads an explicit lifetime class first then typed launch facts; Desk runs are jobs like seats helpers and forks. Titles never classify a session.,
+#   comment=Frozen legacy Rule C reads an explicit birth class first then historical typed launch facts; new kinds are stamped by session_kinds and never added here. Titles never classify a session.,
 # ]
 def lifetime_class(labels, role=None):
-    """Rule C: ``labels.lifetime_class`` when it is one of the five; else derived from typed launch facts only, never
-    a title. Desk runs are jobs; an unreadable class is ``unknown`` with the longest grace (P2 rev 2.4)."""
+    """Frozen legacy Rule C: explicit class first, then historical typed facts, never titles.
+
+    New kinds resolve at launch through session_kinds; never extend this fallback.
+    An unreadable class stays ``unknown`` with the longest grace (P2 rev 2.4).
+    """
     labels = labels if isinstance(labels, dict) else {}
     if labels.get('lifetime_class') in LIFETIME_CLASSES:
         return labels['lifetime_class']

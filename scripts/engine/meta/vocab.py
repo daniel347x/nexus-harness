@@ -24,7 +24,7 @@ spelling (Meta's Claude adapter, ``rules.session_of``, reads through it), and ``
 session's start stamped, on either backend. ``socket_line(title, note=None)`` reads a socket note's typed
 ``dispatch.line`` field (never title wording) as a start's default when it is given no ``--line``.
 
-Pure: the standard library, ``oc_stamp`` (the handle form) and Meta's rules. No I/O.
+Launch class and accounting attribution come from the reloadable ``session_kinds`` catalog.
 """
 from __future__ import annotations
 
@@ -32,6 +32,9 @@ from dataclasses import dataclass, field
 import re
 
 import oc_stamp
+import session_kinds
+from session_card import LIFETIME_CLASSES
+from session_kinds import SessionKind, UnknownSessionKind, accounting_owner, get_kind, list_kinds
 
 # Each fact a Start states → (its OpenCode metadata key, its Claude label key, its Claude record field); None: that
 # backend has no such spelling. Two facts are spelled apart: a Conductor's own number is the Claude label `registry_n`,
@@ -63,17 +66,12 @@ SPELLINGS: dict[str, tuple[str | None, str | None, str | None]] = {
     "launched_by": ("launched_by", "launched_by", None),
     "quick_program": ("quick_program", "quick_program", None),
     "lifetime_class": ("lifetime_class", "lifetime_class", None),
+    "accounting_owner": ("accounting_owner", "accounting_owner", None),
 }
-# The lifetime class a start stamps ([ap:E7O4O0] §3.1): what holds its process once its episode is closed. job: a quick
-# worker, helper, dispatched worker or fork (nothing); conductor: a program's Conductor (its own waits and watches);
-# manager: a Manager conversation (Dan); standing: a standing role's holder (its tenure); base: a parked warm base (its
-# claims). A session with no stamp reads ``unknown`` (``class_of``): held, never given the shortest grace.
-LIFETIME_CLASSES = ("job", "conductor", "manager", "standing", "base")
-# a Conductor started as a fork of itself (its own launchers): a conductor, not a job
-CONDUCTOR_LAUNCHERS = ("oc_seat.fork_self_conductor", "oc_seat.fork_return_conductor")
 # The other names a fact goes by, which OpenCode metadata may still carry from a fork's base and four readers still read
 # (`conductor`, the oldest spelling of the Conductor's id): an OpenCode start clears them.
-ALSO_CLEARED = {"conductor": ("conductor_id", "conductor", "owning_conductor")}
+ALSO_CLEARED = {"conductor": ("conductor_id", "conductor", "owning_conductor"),
+                "lifetime_class": ("lifetime_class",), "accounting_owner": ("accounting_owner",)}
 LINE_MAX = 200     # characters of a line kept (a label or a send stamp's value holds at most 2000)
 
 
@@ -81,14 +79,14 @@ LINE_MAX = 200     # characters of a line kept (a label or a send stamp's value 
 #   id=engine-meta@Start,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=Carry the launcher's typed kind, launch stamp, program, socket, parent, Conductor identity and number, Manager Session, seat role, freshness and fork relationships into each backend's vocabulary. Line comes from explicit --line or typed dispatch.line, never socket-title text. This records launch attribution, not native liveness or result completion.,
+#   comment=Carry a registered kind and birth accounting owner beside launch and relationship facts into every backend; the registry validates class and supplies the owner default. Line comes from explicit --line or dispatch.line never titles; this is birth attribution not liveness or completion.,
 # ]
 @dataclass(frozen=True)
 class Start:
     """Where a new session stands (every fact but its kind optional). ``stamp`` is its launch stamp, the seven keys of
     ``oc_stamp.launch_stamp`` (row, launcher, leg …); ``conductor`` is ``(session id or None, number)``: its program's
     Conductor, or for a Conductor its own registry number with no id."""
-    kind: str                              # warm · seat · helper · fork · conductor
+    kind: str                              # a registered session kind
     stamp: dict = field(default_factory=dict)
     program: str | None = None             # [ap:CORE]
     socket: str | None = None              # the socket whose note is its job
@@ -114,6 +112,7 @@ class Start:
     launched_by: str | None = None         # the session that launched a Conductor
     quick_program: bool | None = None      # a Conductor whose program was launched quick
     lifetime_class: str | None = None      # job · conductor · manager · standing · base; None: derived (lifetime_class)
+    accounting_owner: str | None = None    # explicit owner, else resolved by session_kinds
 
 
 def _handle(value):
@@ -158,25 +157,15 @@ def socket_line(title=None, *, note: str | None = None) -> str | None:
 #   id=engine-meta@lifetime_class,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=The lifetime class a start stamps (E7O4O0 §3.1), from typed launch facts only: the Start's own class when given, else conductor (kind conductor, a standing_role of conductor, or a Conductor's self-fork launcher), standing (any other standing_role), base (a parked warm base), job (seat, helper, fork); else None (unstamped: reads unknown). A manager is stamped by its own launcher, never derived here.,
+#   comment=Resolve a start's birth class from the sole session-kind registry and reject a conflicting explicit class; legacy read fallbacks stay frozen in session_card and are never extended for new kinds.,
 # ]
-def lifetime_class(start: Start, own: dict | None = None) -> str | None:
-    """A start's lifetime class (§3.1 of [ap:E7O4O0]): ``start.lifetime_class`` when it names one of
-    ``LIFETIME_CLASSES``, else derived from typed facts only (its kind, a ``standing_role`` given among ``own``, its
-    launcher); None when nothing says (a reader then reads ``unknown``)."""
-    if start.lifetime_class in LIFETIME_CLASSES:
-        return start.lifetime_class
-    standing = (own or {}).get("standing_role")
-    launcher = (start.stamp or {}).get("launcher")
-    if start.kind == "conductor" or standing == "conductor" or launcher in CONDUCTOR_LAUNCHERS:
-        return "conductor"
-    if standing:
-        return "standing"
-    if start.kind == "warm":
-        return "base"
-    if start.kind in ("seat", "helper", "fork"):
-        return "job"
-    return None
+def lifetime_class(start: Start, own: dict | None = None) -> str:
+    """The registered birth class; an explicit override must agree with the registry."""
+    sk = session_kinds.get_kind(start.kind)
+    if start.lifetime_class is not None and start.lifetime_class != sk.lifetime_class:
+        raise ValueError(f"session kind {start.kind!r} requires lifetime_class {sk.lifetime_class!r}, "
+                         f"not {start.lifetime_class!r}")
+    return sk.lifetime_class
 
 
 def class_of(source) -> str:
@@ -200,14 +189,19 @@ def _facts(start: Start, own: dict | None = None) -> dict:
             "fork_call": start.fork_call, "fork_mode": start.fork_mode, "forklift": start.forklift,
             "before": start.before, "seat_base": start.seat_base, "warm_sid": start.warm_sid,
             "manager_session": start.manager_session, "launched_by": start.launched_by,
-            "quick_program": start.quick_program, "lifetime_class": lifetime_class(start, own)}
+             "quick_program": start.quick_program, "lifetime_class": lifetime_class(start, own),
+             "accounting_owner": (start.accounting_owner.strip()
+                                  if isinstance(start.accounting_owner, str) and start.accounting_owner.strip()
+                                  else accounting_owner(start.kind, program=start.program,
+                                                        standing_role=(own or {}).get("standing_role"),
+                                                        parent_owner=(own or {}).get("parent_owner")))}
 
 
 # @beacon[
 #   id=engine-meta@opencode,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A Start in OpenCode's spelling: one flat metadata dict with the whole launch stamp, EVERY relationship key (None where unknown; the Conductor's other spellings conductor_id, conductor and owning_conductor cleared) and the session's own settings as given. A fork's metadata is merged over its base's (oc_pack.fork_session), so no key of the base's can survive: no start keeps a list of keys to null.,
+#   comment=Write OpenCode metadata with validated registry class and birth owner plus every relationship key; clear stale parent class owner and alternate Conductor spellings before a fork merge. Session settings retain their existing spelling.,
 # ]
 def opencode(start: Start, **own) -> dict:
     """The metadata of a session started on OpenCode: its launch stamp (every key), every relationship key (None where
@@ -217,7 +211,8 @@ def opencode(start: Start, **own) -> dict:
         metadata.update(dict.fromkeys(names))
     for fact, value in _facts(start, own).items():
         metadata[SPELLINGS[fact][0]] = value
-    metadata.update(own)
+    metadata.update({key: value for key, value in own.items()
+                     if key not in ("lifetime_class", "accounting_owner", "parent_owner")})
     return metadata
 
 
@@ -225,7 +220,7 @@ def opencode(start: Start, **own) -> dict:
 #   id=engine-meta@claude,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A Start in the Claude host's spelling → (labels, record): the launch labels are the known relationship keys (conductor_id for the Conductor's id; a Conductor's own number as registry_n beside program_core), the launch stamp's known keys and the session's own settings, never a None (a record's labels are its own and immutable; 32 slots); the record is oc_claude.start's program, socket, parent and owning_conductor.,
+#   comment=Write immutable Claude labels including registry-validated birth class and accounting owner plus launch and relationship facts; return program socket parent and owning_conductor as record fields. Neon reuses this vocabulary with its native three-field record ABI.,
 # ]
 def claude(start: Start, **own) -> tuple[dict, dict]:
     """(the launch labels, the record fields) of a session started on the Claude host: labels only for what is known,
@@ -242,7 +237,8 @@ def claude(start: Start, **own) -> tuple[dict, dict]:
         canonical = oc_stamp.ap_handle(facts["program"] or "")
         labels["program_core"] = canonical[4:-1] if canonical else ""
     labels.update(oc_stamp.claude_labels(start.stamp))          # the launch stamp in label form: its known keys
-    labels.update({key: value for key, value in own.items() if value is not None})
+    labels.update({key: value for key, value in own.items()
+                   if value is not None and key not in ("lifetime_class", "accounting_owner", "parent_owner")})
     record = {SPELLINGS[fact][2]: facts[fact] for fact in SPELLINGS if SPELLINGS[fact][2]}
     return labels, record
 
@@ -261,7 +257,7 @@ def antigravity(start: Start, **own) -> tuple[dict, dict]:
 #   id=engine-meta@metadata_of,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A Claude or Antigravity host record's relationships in the OpenCode spelling (the read half of the two spellings; rules.session_of and rules.agy_session read through it): program from the record or its program_core label, socket, kind (else a conductor, helper or base role), standing_role, quick, quick_program, parent seat, the Conductor's id (conductor_id label, else owning_conductor) and number, Manager Session, seat role, fork source (forked_from and fork_source) and the stamped line.,
+#   comment=Project Claude or Neon launch labels into OpenCode relationship spelling including the recorded birth class and accounting owner; keep legacy role fallbacks and never re-attribute historical sessions from the current registry.,
 # ]
 def metadata_of(record: dict) -> dict:
     """The relationship keys of one Claude host record (or a Catalog card in the record's names), spelled as OpenCode
@@ -279,6 +275,7 @@ def metadata_of(record: dict) -> dict:
         "quick": labels.get("quick"),
         "quick_program": labels.get("quick_program"),
         "lifetime_class": labels.get("lifetime_class"),
+        "accounting_owner": labels.get("accounting_owner"),
         "parent_seat": record.get("parent") or labels.get("parent_seat"),
         "conductor_sid": labels.get("conductor_id") or record.get("owning_conductor"),
         "conductor_n": n, "manager_session": labels.get("manager_session"),

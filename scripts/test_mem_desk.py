@@ -309,7 +309,7 @@ def test_run_starts_real_seat_shape_modes_own_id_and_status(tmp_path, cfg, capsy
     assert run["format"] == "desk-run/1" and run["state"] == "running" and run["desk"] == "Desk-001"
     assert run["session"] == run["desk_session"] == "cc-fake"
     assert launches[0][0] == "desk" and launches[0][1] == directory
-    assert launches[0][3]["extra_labels"] == {"run": run["run"], "desk": run["desk"], "lifetime_class": "job"}
+    assert launches[0][3]["extra_labels"] == {"run": run["run"], "desk": run["desk"]}
     assert "Your own id for helper --parent-seat: cc-fake" in launches[0][2]
     assert "Bar: 1,2 · Grill Me: auto" in launches[0][2]
     assert "[ap:U3KYEY]" in launches[0][2]
@@ -1104,6 +1104,16 @@ def test_run_first_message_carries_the_conversation_and_saves_what_the_desk_saw(
                            start_seat=start, caller_details=caller(), conversation=feed) == 0
     assert "Tell me before the next restart." in capsys.readouterr().out
     assert sorted(p.name for p in (Path(cfg["state_dir"]) / "desk/runs").iterdir()) == state   # a dry run writes nothing
+
+
+def test_every_run_names_the_desk_page_right_after_the_permission_page(cfg):
+    """Dan's standing instructions for the Desk live on one Workflowy page; every run's first message names it."""
+    desk_page = json.loads((oc_desk.REPO / "config/memory.json").read_text())["workflowy"]["desk_page"]
+    assert desk_page.startswith("[ap:")
+    cfg["workflowy"]["desk_page"] = desk_page
+    lines = oc_desk.first_message({"batch": "B1", "items": []}, "DK-1", "Desk-001", "DK-1", cfg, {},
+                                  "cc-fake").splitlines()
+    assert lines[lines.index("Permission page: [ap:9CZAZP]") + 1].startswith(f"Desk page: {desk_page} ")
 
 
 def test_conversation_command_is_read_only_and_takes_its_budgets(tmp_path, cfg, capsys):

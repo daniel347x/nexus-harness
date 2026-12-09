@@ -237,7 +237,7 @@ def test_full_seed_records_only_the_callers_session_and_mapped_kind(who, kind):
 
 @pytest.fixture
 def full_launch(tmp_path, monkeypatch):
-    """Use real root/card/job/Brief ordering and root composition; fake only I/O and admission boundaries."""
+    """Use real root/job/Brief/note/card ordering and root composition; fake only I/O and admission boundaries."""
     from types import SimpleNamespace
     import oc_allocator_queue
     import oc_managers
@@ -331,8 +331,8 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     f = full_launch
     assert f.run(*(["--brief-file", str(f.brief)] if with_brief else []),
                  "--queue-note", "Dan wants it soon.") == 0
-    assert f.events == ["caller", "root", "ap", "card", "job"] + (
-        ["brief"] if with_brief else []) + ["queue", "root note", "conductor"]
+    assert f.events == ["caller", "root", "ap", "job"] + (
+        ["brief"] if with_brief else []) + ["queue", "root note", "card", "conductor"]
     assert f.captures[0] == {"parent_handle": "root-uuid", "name": "📋 Job · full test", "content": f.job.read_text(),
                              "ap_id": "auto", "tags": ["prog-spec--expand"], "record_kind": "spec"}
     if with_brief:
@@ -353,6 +353,184 @@ def test_full_launch_writes_records_in_order_and_starts_only_the_init_conductor(
     assert "Board row: the Manager adds it (a full program)" in out
     assert out.rstrip().splitlines()[-1].startswith("🛎️")
     assert "=" * 40 not in out and "authority:" not in out and len(out.encode("utf-8")) < 800
+
+
+@pytest.fixture
+def birth_launch(tmp_path, monkeypatch):
+    """Exercise the real launch and card writers with an in-memory Workflowy transport and private card files."""
+    from types import SimpleNamespace
+    import oc_card
+    import oc_managers
+    import oc_receipt
+    import oc_seat_posture
+    import program_cards
+
+    root_id = "01234567-89ab-cdef-0123-456789abcdef"
+    root, children, events, warnings = {}, [], [], []
+    failure = None
+    cards = program_cards.ProgramCards(tmp_path / "cards", tmp_path / "locks", warn=warnings.append)
+    monkeypatch.setattr(oc_card, "ProgramCards", lambda: cards)
+
+    class Workflowy:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def call(self, family, verb, params):
+            if (family, verb) == ("anchor", "dock.create"):
+                root.update(id=root_id, name=params["name"], note="")
+                events.append("root")
+                answer = {"detail": {"root_node_ids": [root_id]}}
+            elif (family, verb) == ("anchor", "point.assign_id"):
+                root["name"] = "[ap:ROOT01] " + root["name"]
+                events.append("ap")
+                answer = {"ap_id": "[ap:ROOT01]"}
+            elif (family, verb) == ("node", "edit"):
+                assert params["node_handle"] == "[ap:ROOT01]"
+                events.append("root write")
+                if failure == "root":
+                    return json.dumps({"success": False, "error": {"code": "injected", "message": "root refused"}})
+                root["note"] = params["note"]
+                await asyncio.sleep(0)
+                events.append("root acknowledged")
+                answer = {"success": True}
+            elif (family, verb) == ("node", "scry"):
+                events.append("card read")
+                answer = {"root": dict(root), "children": [dict(row) for row in children],
+                          "export_root_children_status": "complete"}
+            elif (family, verb) == ("anchor", "point.capture"):
+                kind = params["record_kind"]
+                assert params["ap_id"] == "auto"
+                events.append(kind)
+                if kind == "card" and failure in ("card", "unknown card"):
+                    code = "upstream_outcome_unknown" if failure == "unknown card" else "injected"
+                    return json.dumps({"success": False, "error": {"code": code, "message": "card refused"}})
+                core = {"card": "CARD01", "brief": "BRIEF1"}.get(kind, "JOB001")
+                ident = {"card": "11111111", "brief": "22222222"}.get(kind, "33333333") + root_id[8:]
+                children.append({"id": ident, "name": f"[ap:{core}] {params['name']}",
+                                 "note": params["content"], "parent_id": root_id})
+                answer = {"success": True, "ap_id": f"[ap:{core}]", "detail": {"root_node_ids": [ident]}}
+            elif (family, verb) == ("node", "move"):
+                assert params["parent_handle"] == root_id and params["position"] == "top"
+                row = next(row for row in children if row["id"] == params["node_handle"])
+                children.remove(row)
+                children.insert(0, row)
+                events.append("card first")
+                answer = {"success": True}
+            elif (family, verb) == ("node", "export"):
+                answer = {"nodes": [dict(row) for row in children if row["id"] == params["node_handle"]]}
+            else:
+                raise AssertionError((family, verb, params))
+            return json.dumps(answer)
+
+    async def check(*args):
+        return {"parent": {"uuid": "parent-uuid"}, "maps": [], "skyview": None}
+
+    def worker(**kwargs):
+        events.append("worker")
+        return "ses_worker"
+
+    def conductor(*args, **kwargs):
+        events.append("conductor")
+        receipt = oc_receipt.format_receipt(oc_receipt.build_receipt(
+            "ok", session="ses_conductor", agent="conductor", root="[ap:ROOT01]", row=1,
+            allocation="created", ignited=True, bound=True))
+        return SimpleNamespace(returncode=0, stdout=receipt + "\n", stderr="")
+
+    monkeypatch.setattr(oc_quick, "Workflowy", Workflowy)
+    monkeypatch.setattr(oc_quick, "check", check)
+    monkeypatch.setattr(oc_quick, "check_runtimes", lambda *a, **k: None)
+    monkeypatch.setattr(oc_quick, "load_config", lambda: {"manager_session": "379"})
+    monkeypatch.setattr(oc_quick, "resolve_sid", lambda *a: "ses_manager")
+    monkeypatch.setattr(oc_quick, "oc_messages", lambda *a: LaunchOrder.MSGS)
+    monkeypatch.setattr(oc_seat, "session_of", lambda *a: {"model": {"providerID": "openai", "id": "gpt-6.1-sol"}})
+    monkeypatch.setattr(oc_seat, "refuse_claude_fork", lambda *a: None)
+    monkeypatch.setattr(oc_seat, "start_quick", worker)
+    monkeypatch.setattr(oc_seat, "start_quick_fork", worker)
+    monkeypatch.setattr(oc_managers, "caller_identity", lambda: {"conversation": "ses_manager", "kind": "manager"})
+    monkeypatch.setattr(oc_seat_posture, "posture_lines", lambda *a, **k: [])
+    monkeypatch.setattr(oc_quick.subprocess, "run", conductor)
+    job = tmp_path / "job.md"
+    job.write_text("## Task\nKeep the launch records in order.\n")
+    brief = tmp_path / "brief.md"
+    brief.write_text("Show me the shape first.")
+
+    def run(shape, *, fail=None, dry=False):
+        nonlocal failure
+        failure = fail
+        flags = ["--full"] if shape.startswith("full") else ["--route", shape]
+        if shape == "full brief":
+            flags += ["--brief-file", str(brief)]
+        if shape == "fork":
+            flags += ["--fork-from", "ses_manager"]
+        argv = ["--parent", "[ap:PARENT]", "--title", "Birth order", "--job", str(job),
+                "--authority", AUTH, "--purpose", "Why Dan wants it.", "--row", "IMPL.primary", "--no-map",
+                "--json", *flags, *(["--dry-run"] if dry else [])]
+        return oc_quick.main(argv)
+
+    return SimpleNamespace(run=run, root=root, children=children, events=events, warnings=warnings, cards=cards)
+
+
+@pytest.mark.parametrize("shape", ["fresh", "fork", "scouted", "full", "full brief"])
+def test_birth_card_reads_the_acknowledged_canonical_root_and_stays_first(birth_launch, capsys, shape):
+    f = birth_launch
+    assert f.run(shape) == 0
+    assert f.events.index("root acknowledged") < f.events.index("card read") < f.events.index("card")
+    assert f.events.index("card first") < f.events.index("conductor")
+    assert f.children[0]["name"].startswith("[ap:CARD01] 📇 Card")
+    assert len(f.children) == (3 if shape == "full brief" else 2)
+    interface, rows = oc_common.registry_from_note(f.root["note"])
+    assert interface["schema_version"] == 1 and rows[0]["state"] == "registered"
+    assert interface["seed"]["kind"] == ("job" if shape.startswith("full") else "quick")
+    assert (interface["seed"]["state"] == "ready") == shape.startswith("full")
+    assert rows[0]["briefs"] == (["[ap:BRIEF1]"] if shape == "full brief" else [])
+    assert f.cards.load("[ap:ROOT01]")["kind"] == ("full" if shape.startswith("full") else "quick")
+    assert f.warnings == []
+    out = capsys.readouterr().out
+    assert "missing program_interface block" not in out
+    receipt = json.loads(out.strip().splitlines()[-1])
+    assert receipt["outcome"] == "ok" and receipt["session"] == "ses_conductor"
+    assert receipt["bound"] is True and receipt["ignited"] is True
+
+
+@pytest.mark.parametrize("shape", ["fresh", "fork", "scouted", "full", "full brief"])
+def test_birth_order_dry_run_writes_nothing(birth_launch, capsys, shape):
+    assert birth_launch.run(shape, dry=True) == 0
+    assert birth_launch.events == [] and birth_launch.children == []
+    out = capsys.readouterr().out
+    assert "DRY RUN" in out and "program_interface:" in out and "📇 Card" in out
+    assert json.loads(out.strip().splitlines()[-1])["outcome"] == "dry_run"
+
+
+@pytest.mark.parametrize("shape", ["fresh", "full brief"])
+def test_root_write_failure_never_publishes_the_birth_card(birth_launch, capsys, shape):
+    assert birth_launch.run(shape, fail="root") != 0
+    assert "root write" in birth_launch.events
+    assert "root acknowledged" not in birth_launch.events and "card read" not in birth_launch.events
+    assert "card" not in birth_launch.events and "conductor" not in birth_launch.events
+    assert birth_launch.cards.load("[ap:ROOT01]") is None
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["outcome"] == "failed" and receipt["bound"] is None
+
+
+@pytest.mark.parametrize("shape", ["fresh", "full brief"])
+@pytest.mark.parametrize("failure", ["card", "unknown card"])
+def test_birth_card_failure_keeps_root_job_and_conductor_and_existing_recovery(birth_launch, capsys, shape, failure):
+    f = birth_launch
+    assert f.run(shape, fail=failure) == 0
+    assert oc_common.registry_from_note(f.root["note"])[0]["schema_version"] == 1
+    assert all(not row["name"].startswith("[ap:CARD01]") for row in f.children)
+    assert any(row["name"].startswith("[ap:JOB001]") for row in f.children)
+    assert f.events[-1] == "conductor"
+    out = capsys.readouterr().out
+    if failure == "card":
+        assert "card write failed" in out and "Repair: oc.sh card" in out and "[ap:ROOT01]" in out
+    else:
+        assert "Read back the card before retrying its write." in out and "Repair:" not in out
+    assert "missing program_interface block" not in out and f.warnings == []
+    assert json.loads(out.strip().splitlines()[-1])["outcome"] == "ok"
 
 
 def test_full_dry_run_prints_job_brief_card_stub_and_existing_ignition_without_writes(full_launch, capsys):
@@ -580,7 +758,7 @@ class LaunchOrder(unittest.TestCase):
             events.append("home")
             return "[ap:ROOT01]", "root-uuid", "[ap:JOB001]"
 
-        async def write_root(root, text):
+        async def write_root(root, text, **kwargs):
             events.append("root_note")
             notes.append(text)
             return False
@@ -1342,9 +1520,10 @@ def test_every_quick_route_leaves_new_programs_unstarred(
         events.append('job')
         return {'ap_id': '[ap:JOB001]'}
 
-    async def write(*args):
+    async def write(*args, **kwargs):
         check_star()
         events.append('root_note')
+        await card(None, args[0], purpose=kwargs['purpose'], kind='quick')
 
     async def card(wf, root, **kwargs):
         check_star()
@@ -1383,7 +1562,7 @@ def test_every_quick_route_leaves_new_programs_unstarred(
         assert '★ would star' not in out
         assert events == [] and not pins.path.exists() and not pins.path.parent.exists()
     else:
-        assert events == ['root', 'ap', 'card', 'job'] + ([] if route == 'scouted' else ['worker']) + ['root_note', 'conductor']
+        assert events == ['root', 'ap', 'job'] + ([] if route == 'scouted' else ['worker']) + ['root_note', 'card', 'conductor']
         assert '★ starred' not in out and 'was not starred' not in out
         assert pins.all() == {} and not pins.path.exists()
 
@@ -1434,8 +1613,13 @@ def test_write_root_never_reads_or_edits_the_board(monkeypatch):
             calls.append((family, verb, params))
             return '{"success": true}'
     monkeypatch.setattr(oc_quick, 'Workflowy', WF)
-    asyncio.run(oc_quick.write_root('[ap:ROOT01]', 'root note'))
-    assert calls == [('node', 'edit', {'node_handle': '[ap:ROOT01]', 'note': 'root note', 'return_diff': False})]
+    async def card(wf, root, **kwargs):
+        calls.append(('card', root, kwargs))
+    monkeypatch.setattr(oc_quick, 'write_birth', card)
+    asyncio.run(oc_quick.write_root('[ap:ROOT01]', 'root note', purpose='Why Dan wants it.'))
+    assert calls == [('node', 'edit', {'node_handle': '[ap:ROOT01]', 'note': 'root note', 'return_diff': False}),
+                     ('card', '[ap:ROOT01]', {'purpose': 'Why Dan wants it.', 'owed': None,
+                                             'by': 'launcher', 'kind': 'quick'})]
 
 
 def test_the_launch_output_keeps_todays_bytes_and_moves_the_inbox_agents_watch_line_last():

@@ -12,6 +12,7 @@ import uuid
 
 import pytest
 
+import history_trim as t
 import oc_history as h
 from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
@@ -323,7 +324,7 @@ def test_neon_original_holds_three_parts_from_export_original_and_reads_back(tmp
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        written = h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         assert len(written) == 1 and written[0]['key'] == key
         path = Path(written[0]['path'])
         assert path.name == f'antigravity-{neon.eid}.tar.gz'
@@ -368,7 +369,7 @@ def test_neon_original_without_native_session_id_still_writes_and_reads_back(tmp
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        written = h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         parsed = h.read_original(Path(written[0]['path']))
         assert parsed['native_files'] == []
         assert parsed['record']['native_session_id'] is None
@@ -389,19 +390,19 @@ def test_neon_original_restarts_on_cut_change_and_refuses_without_export_origina
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
         neon.export_cut_bumps = 1
-        written = h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         parsed = h.read_original(Path(written[0]['path']))
         assert any(r['record_key'] == 'cb-bump' for r in parsed['records'])
 
         # Persistent cut churn fails safely with OriginalChanged
         neon.export_cut_bumps = 10
-        with pytest.raises(h.OriginalChanged, match='changed'):
-            h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        with pytest.raises(t.OriginalChanged, match='changed'):
+            t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
 
         # Missing export_original capability keeps live copy
         neon.antigravity_operations = [op for op in neon.antigravity_operations if op != 'export_original']
-        with pytest.raises(h.OriginalChanged, match='live copy kept'):
-            h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        with pytest.raises(t.OriginalChanged, match='live copy kept'):
+            t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
     finally:
         con.close()
         neon.close()
@@ -435,7 +436,7 @@ def test_neon_eligibility_sealed_program(tmp_path, mode, expected_eligible, expe
             pins.mark('program:ABC123', 'keep')
         elif mode == 'star':
             pins.set('program:ABC123')
-        plan = h.trim_plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
+        plan = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
         key = 'antigravity:' + neon.eid
         row = trim_rows(plan)[key]
         assert bool(row.get('eligible')) is expected_eligible
@@ -459,12 +460,12 @@ def test_neon_eligibility_freestanding_follows_same_rules_as_claude(tmp_path):
     try:
         key = 'antigravity:' + neon.eid
         # Eligible when closed-with-proof, idle > 7 days, forget_neon + export_original advertised
-        plan = h.trim_plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
+        plan = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
         assert key in plan['eligible']
 
         # Session star holds freestanding Neon under R4
         pins.set('session:' + key)
-        plan_star = h.trim_plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
+        plan_star = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins)
         assert key not in plan_star['eligible'] and trim_rows(plan_star)[key]['rule'] == 'R4'
     finally:
         con.close()
@@ -477,7 +478,7 @@ def test_neon_prune_writes_original_forgets_observes_pending_then_complete(tmp_p
     try:
         key = 'antigravity:' + neon.eid
         # First prune writes original, calls forget, observes pending tombstone -> not marked pruned yet
-        first = h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins,
+        first = t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins,
                         print_report=False)
         assert not first['failures'] and not first['skipped']
         assert len(first['originals']) == 1 and first['originals'][0]['key'] == key
@@ -488,7 +489,7 @@ def test_neon_prune_writes_original_forgets_observes_pending_then_complete(tmp_p
 
         # Clear pending on host tombstone -> next prune observes completion and marks pruned_at
         neon.forgotten_map[neon.eid]['pending'] = False
-        second = h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins,
+        second = t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins,
                          print_report=False)
         assert not second['failures'] and not second['pending']
         assert second['deleted'] == [key]
@@ -513,9 +514,9 @@ def test_neon_restore_round_trip_files_and_paged_reinstate(tmp_path, capsys):
         assert h._restore_key(key) == key
 
         # Run prune to write original + forget + complete tombstone
-        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
         neon.forgotten_map[neon.eid]['pending'] = False
-        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
         assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
 
         # Simulate host file deletion of run folder and native conversation files
@@ -544,14 +545,14 @@ def test_neon_restore_round_trip_files_and_paged_reinstate(tmp_path, capsys):
 
         # Pending tombstone refuses before writing any file
         neon.forgotten_map[neon.eid]['pending'] = True
-        pending_res = h.restore(con, settings, key, sources=sources, host=neon)
+        pending_res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert pending_res['conversations'][0]['outcome'] == 'forget-pending'
         assert not neon.exec_root.exists()
 
         # Clear pending and restore!
         neon.forgotten_map[neon.eid]['pending'] = False
         neon.reinstate_resumable = True
-        res = h.restore(con, settings, key, sources=sources, host=neon)
+        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         item = res['conversations'][0]
         assert item['outcome'] == 'restored'
         assert 'resumable' in item['detail']
@@ -581,13 +582,13 @@ def test_neon_restore_round_trip_files_and_paged_reinstate(tmp_path, capsys):
 
         # Re-run is idempotent (already-restored, no extra reinstate calls)
         before_calls = len(neon.reinstate_calls)
-        again = h.restore(con, settings, key, sources=sources, host=neon)
+        again = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert again['conversations'][0]['outcome'] == 'already-restored'
         assert len(neon.reinstate_calls) == before_calls
 
         # Conflict on existing differing file writes nothing
         (neon.workspace / 'note.txt').write_text('differing bytes', encoding='utf-8')
-        conflict = h.restore(con, settings, key, sources=sources, host=neon)
+        conflict = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert conflict['conversations'][0]['outcome'] == 'conflict'
     finally:
         con.close()
@@ -600,10 +601,10 @@ def test_neon_restore_waits_for_host_restart_without_forget_neon(tmp_path):
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         neon.forgotten_map[neon.eid] = {'at': MS, 'decider': {'kind': 'history', 'ref': 'trim', 'attested': False}, 'pending': False}
         neon.implemented = ['forget', 'reinstate']  # pre-N1: no forget_neon
-        res = h.restore(con, settings, key, sources=sources, host=neon)
+        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert res['conversations'][0]['outcome'] == 'waiting-for-host-restart'
         assert neon.reinstate_calls == []
     finally:
@@ -626,9 +627,9 @@ def test_neon_restore_refuses_commit_on_mid_restore_restart_totals_mismatch(tmp_
     con, settings, sources, pins, wf = archive_neon(tmp_path, neon, sealed=True)
     try:
         key = 'antigravity:' + neon.eid
-        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
         neon.forgotten_map[neon.eid]['pending'] = False
-        h.prune(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
+        t.run(con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf, pins=pins, print_report=False)
         assert con.execute('SELECT pruned_at FROM sessions WHERE key=?', (key,)).fetchone()['pruned_at'] is not None
 
         orig_path = h.original_path(settings, dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone()))
@@ -639,7 +640,7 @@ def test_neon_restore_refuses_commit_on_mid_restore_restart_totals_mismatch(tmp_
         shutil.rmtree(neon.exec_root)
         neon.restart_before_page = restart_at
 
-        res = h.restore(con, settings, key, sources=sources, host=neon)
+        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         item = res['conversations'][0]
         assert item['outcome'] == 'failed', item
         assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
@@ -654,7 +655,7 @@ def test_neon_restore_refuses_commit_on_mid_restore_restart_totals_mismatch(tmp_
         neon.reinstated_events.clear()
         neon.forgotten_map[neon.eid].pop('reinstating', None)
         neon._reinstate_part_pages = {'records': 0, 'events': 0}
-        retry = h.restore(con, settings, key, sources=sources, host=neon)
+        retry = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         assert retry['conversations'][0]['outcome'] == 'restored', retry
         assert retry['history_cleared'] == [key]
         assert neon.reinstated_commit['execution_id'] == neon.eid
@@ -738,7 +739,7 @@ def test_neon_restore_refuses_commit_against_real_host_restart_between_pages(tmp
     }
     try:
         item = {}
-        verified = h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
+        verified = t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
         assert verified == []
         assert item['outcome'] == 'failed', item
         assert 'running totals mismatch' in item['detail'] and 'commit not sent' in item['detail']
@@ -748,12 +749,12 @@ def test_neon_restore_refuses_commit_against_real_host_restart_between_pages(tmp
         # Retry 1 meets the half-restored events page: host queues deleter and refuses; after deleter finishes, retry 2 succeeds.
         async def recover_via_retries():
             with pytest.raises(ValueError, match='stopped before its commit'):
-                h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), {})
+                t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), {})
             await state_holder['host'].forget_task
             assert restored_rows(state_holder['store']) == ([], [])
 
             final_item = {}
-            ok = h._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), final_item)
+            ok = t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), final_item)
             assert ok == ['antigravity:' + EID]
             assert final_item['outcome'] == 'restored', final_item
             got_records, got_events = restored_rows(state_holder['store'])
@@ -777,10 +778,10 @@ def test_neon_restore_refuses_commit_when_page_reply_lacks_valid_restored_totals
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         neon.forgotten_map[neon.eid] = {'at': MS, 'decider': {'kind': 'history', 'ref': 'trim', 'attested': False}, 'pending': False}
         neon.page_reply_override = bad_reply
-        res = h.restore(con, settings, key, sources=sources, host=neon)
+        res = t.restore(key, con=con, settings=settings, sources=sources, host=neon)
         item = res['conversations'][0]
         assert item['outcome'] == 'failed', item
         assert 'commit not sent' in item['detail']
@@ -825,14 +826,14 @@ def test_neon_unsealed_program_eligibility_and_state_name_hold(tmp_path):
         root_unreferenced = ('```yaml\nprogram_interface:\n  id: "[ap:ABC123]"\n  kind: quick\n```\n'
                              '```yaml\nquick_state:\n  status: active\n```\n')
         wf_clean = lambda: FakeWF({'ABC123': ('[ap:ABC123] PROGRAM: Open', root_unreferenced), 'SOCK01': ('[ap:SOCK01] sock', '## Result\ndone')})
-        plan = h.trim_plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf_clean, pins=pins)
+        plan = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf_clean, pins=pins)
         assert key in plan['eligible']
 
         # Naming the Neon execution by short agy-<8hex> in the root note holds it under R2
         short_id = neon.eid[:12]
         wf_named = lambda: FakeWF({'ABC123': ('[ap:ABC123] PROGRAM: Open', root_unreferenced + f'\nActive: {short_id}\n'),
                                    'SOCK01': ('[ap:SOCK01] sock', '## Result\ndone')})
-        plan_named = h.trim_plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf_named, pins=pins)
+        plan_named = t.plan(MS, con=con, settings=settings, sources=sources, host=neon, workflowy_factory=wf_named, pins=pins)
         assert key not in plan_named['eligible'] and trim_rows(plan_named)[key]['rule'] == 'R2'
     finally:
         con.close()
@@ -845,7 +846,7 @@ def test_read_original_rejects_damaged_neon_original(tmp_path):
     try:
         key = 'antigravity:' + neon.eid
         row = dict(con.execute('SELECT * FROM sessions WHERE key=?', (key,)).fetchone())
-        written = h.write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
+        written = t._write_originals(con, settings, row, [key], sources=sources, host=neon, state_root=str(neon.state_root))
         orig_path = Path(written[0]['path'])
 
         def repack(dest, mutator):

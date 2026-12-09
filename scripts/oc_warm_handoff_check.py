@@ -175,7 +175,7 @@ def wait_for(what: str, test, timeout: float, step: float = 0.5):
 #   id=oc-warm-handoff-check@main,
 #   slice_labels=opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Live proof on a throwaway OpenCode service (own homes, port and password; the live service is never touched): a fake model starts one background shell, the restart runs replace_service and report_handoff, and the check passes only if the shell survives and its completion notice wakes the idle owner (with --fallback, only if the shell ends). Also checks the new server carries no planted runtime-prefix or session name, keeps the built values and takes the registered one. Prints PASS or FAIL.,
+#   comment=Run the isolated warm-handoff proof with a registry-stamped probe and the named-source environment builder; retain private homes port password fake model shell-survival completion-notice and fallback checks. Verify planted runtime and session values are absent while built and registered values survive; never touch the live service.,
 # ]
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
@@ -251,10 +251,11 @@ def main() -> int:
         log(f'throwaway service: {started.stdout.strip() or started.stderr.strip()[:300]} (home {root})')
         os.environ['OPENCODE_PASSWORD'] = json.loads((cfg / 'service.json').read_text())['password']
         from oc_client import oc_create_session, oc_get, oc_info, oc_prompt
+        from engine.meta import vocab
         old_pid = int(oc_info()['pid'])
         log(f'OpenCode {oc_info().get("version")} pid {old_pid}')
         code, session = oc_create_session(title='handoff probe', model={'providerID': 'fake', 'id': 'm1'},
-                                          directory=str(work))
+                                          directory=str(work), metadata=vocab.opencode(vocab.Start("probe")))
         if code != 200:
             raise RuntimeError(f'session create: HTTP {code} {session}')
         sid = session['id']

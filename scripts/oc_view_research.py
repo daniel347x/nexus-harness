@@ -1512,8 +1512,8 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
 
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
-               attachment=None, target=None, socket_result=True):
-    """One non-Neon boom start; saved launch dictionaries cannot bypass the shared role policy."""
+               attachment=None, target=None, socket_result=True, kind="boom"):
+    """One registered boom or finder start; saved launch dictionaries cannot bypass the shared role policy."""
     from background_seat_policy import check_launch
     try:
         check_launch(agent=launch["agent"], model=launch.get("model"), launcher=launcher, row=default_row)
@@ -1526,7 +1526,7 @@ def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.
         extra.update(model=launch["model"], variant=launch["variant"])
     return _quiet_call(log_path, seat.start_quick, allocated=allocated, agent=launch["agent"], socket=socket,
                        program=None, parent_seat=None, lookup_conductor=False, map_handles=[], title=title, launcher=launcher,
-                       default_row=default_row, **extra)
+                       default_row=default_row, kind=kind, **extra)
 
 
 def _existing_inputs(run: dict) -> dict:

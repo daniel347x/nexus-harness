@@ -2183,7 +2183,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@wake_command,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh usage --wake P[:LABEL]: wake one meter now (a declared wake in the foreground through oc_usage_wake.wake_now, Claude's native --refresh, ChatGPT's Codex refresh, or none), then print the ordinary forced reading of that meter with one wake line first (text) or an added wake key (--json); the exit status is the reading's.,
+#   comment=oc.sh usage --wake P[:LABEL]: wake one meter now (a declared wake in the foreground through oc_usage_wake.wake_now including Neon's explicit-only host quota_read, Claude's native --refresh, ChatGPT's Codex refresh, or none), then print the ordinary forced reading of that meter (skipping a redundant Neon hourly refresh after wake) with one wake line first (text) or an added wake key (--json); the exit status is the reading's.,
 # ]
 def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     import io
@@ -2219,7 +2219,8 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         follow = (["--account", f"{provider}:{label}"] if label else ["--provider", provider]) + ["--refresh-only"]
     buffer = io.StringIO()
     with redirect_stdout(buffer):
-        code = main(follow + (["--json"] if args.json else []) + (["--verbose"] if args.verbose else []))
+        code = main(follow + (["--json"] if args.json else []) + (["--verbose"] if args.verbose else []),
+                    _skip_neon_refresh=(provider == "neon"))
     text = buffer.getvalue()
     if args.json:
         try:
@@ -2238,9 +2239,9 @@ def _wake_command(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Compose native and normalized subscription views: default text prints a compact one-line-per-account table (--verbose for full blocks, notes and disabled ledgers); bare --json prints only the normalized subscriptions envelope without duplicate top-level provider copies, while focused --provider/--account --json keeps legacy keys for the Manager App; Neon uses its one global hourly quota owner.,
+#   comment=Compose native and normalized subscription views: default text prints a compact one-line-per-account table (--verbose for full blocks, notes and disabled ledgers); bare --json prints only the normalized subscriptions envelope without duplicate top-level provider copies, while focused --provider/--account --json keeps legacy keys for the Manager App; Neon uses its one global hourly quota owner (skipped on follow-up reads immediately after --wake neon).,
 # ]
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, _skip_neon_refresh: bool = False) -> int:
     """Read native and registered subscriptions; Neon shares one hourly owner and never switches login."""
     import oc_subscriptions as subs
 
@@ -2269,9 +2270,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     ap.add_argument("--wake", metavar="P[:LABEL]",
                     help="wake one meter now, then read it again: its declared wake in the foreground (Grok: one tiny "
-                         "call through OpenCode, which renews its own OAuth; ledger: one call load), Claude's native "
+                         "call through OpenCode, which renews its own OAuth; ledger: one call load; Neon: one governed "
+                         "host quota_read for the active login with a 4-minute floor), Claude's native "
                          "renewal (--refresh) or ChatGPT's Codex refresh; a meter with no wake is simply read again. "
-                         "Stale meters wake by themselves on an ordinary read; this is the explicit form")
+                         "Stale meters with auto-wake heal on ordinary reads; Neon is explicit-only")
     args = ap.parse_args(argv)
     if args.wake is not None:
         return _wake_command(args, ap)
@@ -2300,7 +2302,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             account_provider, account_label = args.provider or "claude", args.account
 
-    if (args.provider == "neon" or account_provider == "neon" or
+    if not _skip_neon_refresh and (args.provider == "neon" or account_provider == "neon" or
             args.provider is None and account_provider is None):
         oc_usage_neon.refresh_native_quota()
     registry = subs._current_registry()

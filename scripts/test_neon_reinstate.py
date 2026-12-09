@@ -1,3 +1,4 @@
+import history_trim as t
 """P4 rev 2.8 §6.1 N1.3 (the events cleanup [ap:AK9X3T]): the host's side of a Neon restore, in pages.
 
 Store fixtures only: no live host, no ``agy`` process, no real Antigravity store (``Path.home()`` points at a temporary
@@ -368,7 +369,7 @@ def test_a_host_start_meets_the_mark_and_removes_the_half_restore(tmp_path):
 
 @pytest.mark.parametrize('empty_original', [False, True])
 def test_history_restore_caller_drives_the_paged_verb(tmp_path, empty_original):
-    """History's own caller (``oc_history._restore_antigravity``, on main) against the real host verb: it puts the run
+    """History's own caller (``t.NeonTrim._restore_antigravity``, on main) against the real host verb: it puts the run
     folder back, sends the original's rows in pages and the commit, and reads the lifted card. The fixture original
     holds no native file, so nothing under ``~/.gemini`` is written; resumability is not measured here."""
     import oc_history
@@ -414,7 +415,7 @@ def test_history_restore_caller_drives_the_paged_verb(tmp_path, empty_original):
                             'mtimes': {member: time.time()}, 'record': exported,
                             'records': [{'kind': 'execution', 'record_key': '', 'body': exported}, *records],
                             'events': events, 'run_folder': True, 'native_files': []}
-            oc_history._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
+            t.NeonTrim._restore_antigravity(the_original, SimpleNamespace(antigravity_root=native), Door(), item)
             assert item['outcome'] == 'restored', item
             assert item['host'] == {'reinstated': True, 'from': 'tombstone', 'run_dir': record['run_dir'],
                                     'native_session_id': CONV}

@@ -16,7 +16,7 @@ like live programs; all older ones collapse into ONE table node (seal date, sess
 sealed when the Library's seal index says so (oc_seal_ledger.read(): a reopened one is not); "Sealed when" is its
 index line's sealed_at (last session activity, marked ≈, when the line carries none).
 
---prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
+--prune is a front end on history_trim.plan/run, not the snapshot's seal-age rule. It reports and trims
 both backends, archive first, by History's one rule (docs/session-history.md § Trimming): a still-sealed program
 whole after trim_sealed_days (or --older-than); in a program not sealed, an ended session idle trim_program_idle_days
 before the program's own newest activity that the program no longer names or needs (a program ★ does not hold it);
@@ -124,7 +124,7 @@ SUBAGENT_SUFFIX_RE = re.compile(r"\s*\(@[\w.\-]+ subagent\)\s*$")
 RECENT_UNATTRIBUTED_S = 24 * 3600
 MAX_UNATTRIBUTED_LISTED = 10
 KIND_EMOJI = {"conductor": "🎼", "worker": "🔧", "seat": "🪑", "helper": "🔩", "warm": "🔥", "session": "💬"}
-SEAT_KINDS = ("seat", "helper", "warm")   # metadata.kind values oc_seat / oc_ask / oc_pack stamp
+from session_kinds import has_trait
 PERSIST_TAG = "oc-persist"   # on a program root: never pruned (Dan, Manager-Session-056)
 PERSIST_RE = re.compile(rf"(?:^|\s)#{PERSIST_TAG}(?=\s|$)")
 
@@ -316,7 +316,7 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 #   id=oc_sessions@programs_from_meta,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=The snapshot's programs, all Meta's (spec VXED27 §5 M2 and C7): the list from meta.overview() (the programs the OpenCode list's sessions belong to, or those named by --program), each one's members, tenures and Conductor now from program(p), every session's state from one meta.sessions() batch (never a session() call per session); each member read by id from the OpenCode list (cost, title, links) and laid out by its own links (lay_out, display only); the root read only for its name, #oc-persist and Conductor Report pointers. → (programs, unattributed, states, Meta's coverage).,
+#   comment=Build snapshot programs from existing Meta overview program and batch-session reads then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; preserve root display reads layout coverage and the return shape.,
 # ]
 async def programs_from_meta(sessions: list[dict], only_programs: list[str] | None = None, *, meta=None,
                              ) -> tuple[list[Program], list[dict], dict[str, str], dict]:
@@ -379,7 +379,9 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
         node = placed.get(s["id"])
         md = s.get("metadata") or {}
         kind = node.kind if node else md.get("kind")
-        if kind in SEAT_KINDS or kind == "fork" or md.get("fork") or md.get("seat_base") or md.get("warm_sid"):
+        if (has_trait(kind, "is_seat") or has_trait(kind, "is_fork") or kind == "warm"
+                or (kind == "fork" and md.get("fork_source") != "conductor")
+                or md.get("fork") or md.get("seat_base") or md.get("warm_sid")):
             s.update(_account_session(s))
     unattributed = [s for s in sessions if s["id"] not in placed]
     progs = [p for p in programs.values() if p.nodes() or p.handle in wants]
@@ -416,7 +418,7 @@ def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[
 #   id=oc_sessions@lay_out,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's members (Meta's) laid out by each session's own links and typed metadata, display only: the registry's tenures as conductors (else a top-level conductor-typed member carrying conductor_n at a number no tenure holds), subagent workers along the parentID chain, top-level seats naming the program in metadata under the conductor their conductor_n / conductor_sid names (a helper its Conductor leads directly too), a seat's helpers and subagents by parentID or parent_seat; a member no link places stays under the program, conductor unknown, never dropped.,
+#   comment=Lay out typed program members and tenures without mistaking registered forks or non-Conductor kinds for inherited Conductor agents; preserve parent links seat helpers unmatched members and display-only ownership semantics.,
 # ]
 def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict] | None = None) -> None:
     """Fill ``p.conductors`` and ``p.orphans`` from Meta's members (the OpenCode list's session dicts) and tenures
@@ -434,7 +436,8 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
         md = s.get("metadata") or {}
         if s["id"] in nodes or s.get("parentID") or _md_core(md.get("program")) != p.core:
             continue
-        if md.get("fork_source") == "conductor" or md.get("kind") in ("seat", "helper", "warm", "fork"):
+        if (md.get("fork_source") == "conductor" or has_trait(md.get("kind"), "is_fork")
+                or (md.get("kind") and not has_trait(md.get("kind"), "is_conductor"))):
             continue
         if md.get("kind") != "conductor" and s.get("agent") != "conductor":
             continue
@@ -1339,13 +1342,13 @@ def _delete(sids: list[str]) -> tuple[int, int]:
 #   id=oc_sessions@run_prune,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=--prune front end on oc_history.prune's ONE plan/executor for both OpenCode and Claude: archive-first R1-R7, last-moment descendant checks, optional --older-than override and shared dry-run report/JSON. No snapshot seal-age eligibility or unattributed deletion; --keep-unattributed is a no-op.,
+#   comment=The sessions --prune door calls history_trim.run for the shared three-runtime R1-R7 policy, verified originals, adapter forget and completion observation. The optional age override and shared report remain; no snapshot seal-age rule or unattributed deletion is added.,
 # ]
 def run_prune(older_than_s: float | None = None, dry_run: bool = False, **kwargs) -> tuple[int, int]:
     """The shared history executor; kwargs are its test-injection and program-scope seam."""
-    from oc_history import prune
-    result = prune(older_than_days=None if older_than_s is None else older_than_s / 86400,
-                   dry_run=dry_run, **kwargs)
+    from history_trim import run
+    result = run(older_than_days=None if older_than_s is None else older_than_s / 86400,
+                 dry_run=dry_run, **kwargs)
     return len(result['deleted']), len(result['failures'])
 
 

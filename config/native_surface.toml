@@ -110,6 +110,109 @@ API_TIMEOUT_MS = { status = "session" }
 API_FORCE_IDLE_TIMEOUT = { status = "session" }
 BASH_DEFAULT_TIMEOUT_MS = { status = "session" }
 BASH_MAX_TIMEOUT_MS = { status = "session" }
+# Claude Code 2.1.337 (binary sha256 e102f5752019…): 98 of the 99 names its native-surface review classed, each one a
+# name the runtime sets for one of its sessions (review [ap:FG2T2V]); SHELL, which it classed the same way, is left
+# open. Eleven carry no CLAUDE prefix, BUN_OPTIONS and ten plain OS names, and as session names they are dropped like
+# the rest: a service's manager environment and every child go without them unless a service's own declaration or start
+# supplies the name.
+BUN_OPTIONS = { status = "session" }
+CLAUDE_CHROME_TAB_GROUP_KEY = { status = "session" }
+CLAUDE_CODE_ATTACHMENTS_IN_USER_DATA = { status = "session" }
+CLAUDE_CODE_AWAIT_FIRST_MESSAGE = { status = "session" }
+CLAUDE_CODE_BRIDGE_OWNER_ACCOUNT_UUID = { status = "session" }
+CLAUDE_CODE_BRIDGE_OWNER_ORG_UUID = { status = "session" }
+CLAUDE_CODE_BRIDGE_SESSION_ID = { status = "session" }
+CLAUDE_CODE_BRIDGE_SOURCE_DIR = { status = "session" }
+CLAUDE_CODE_CCR_EARLY_HYDRATE_PREFETCH = { status = "session" }
+CLAUDE_CODE_CCR_EARLY_PLUGINS_SYNC = { status = "session" }
+CLAUDE_CODE_CCR_EARLY_REMOTE_CONNECT = { status = "session" }
+CLAUDE_CODE_CCR_EARLY_SKILLS_SYNC = { status = "session" }
+CLAUDE_CODE_CCR_EARLY_SYNC_AFTER_SETTINGS_REFUSAL = { status = "session" }
+CLAUDE_CODE_CCR_FOLD_FIRST_TURN_RESCAN = { status = "session" }
+CLAUDE_CODE_CCR_ONE_PLUGIN_LOAD_PER_RELOAD = { status = "session" }
+CLAUDE_CODE_CCR_OWN_CONNECTION_POOL = { status = "session" }
+CLAUDE_CODE_CCR_REQUESTS_BY_FETCH = { status = "session" }
+CLAUDE_CODE_CCR_SKIP_FRESH_MIGRATIONS = { status = "session" }
+CLAUDE_CODE_CCR_SKIP_HYDRATE_ON_CURRENT_TIP = { status = "session" }
+CLAUDE_CODE_CCR_SLOW_SKILLS_WATCH = { status = "session" }
+CLAUDE_CODE_CCR_WORKER_SOCKET = { status = "session" }
+CLAUDE_CODE_CHROME_LATE_MCP_SERVER = { status = "session" }
+CLAUDE_CODE_CHROME_SIDE_PANEL = { status = "session" }
+CLAUDE_CODE_DISABLE_DEFERRED_TOOL_RESUME = { status = "session" }
+CLAUDE_CODE_DISABLE_RESUME_LOAD_GOODBYE_SKIP = { status = "session" }
+CLAUDE_CODE_DISABLE_TRANSCRIPT_READ_AHEAD = { status = "session" }
+CLAUDE_CODE_FEATURE_FLAGS_KICK_FROM_INIT = { status = "session" }
+CLAUDE_CODE_FEATURE_FLAGS_KICK_ON_WARM_CACHE = { status = "session" }
+CLAUDE_CODE_FIRST_CALL_THINKING_TITLES = { status = "session" }
+CLAUDE_CODE_FIZZY_GROVE = { status = "session" }
+CLAUDE_CODE_GROWTHBOOK_KICK_FROM_INIT = { status = "session" }
+CLAUDE_CODE_GROWTHBOOK_KICK_ON_WARM_CACHE = { status = "session" }
+CLAUDE_CODE_HOST_ALLOW_RESETS_DENIAL_STREAK = { status = "session" }
+CLAUDE_CODE_INCREMENTAL_REQUEST_BODY = { status = "session" }
+CLAUDE_CODE_INVOKED_SKILLS = { status = "session" }
+CLAUDE_CODE_JIT_POLICY_AFTER_STARTUP = { status = "session" }
+CLAUDE_CODE_KEEP_LAUNCH_SIGN_IN = { status = "session" }
+CLAUDE_CODE_MAIN_REPLY_HOLD_MS = { status = "session" }
+CLAUDE_CODE_MANAGED_CONFIG_PREFETCH = { status = "session" }
+CLAUDE_CODE_MCP_ALWAYS_LOAD_JOIN_BEFORE_INPUT = { status = "session" }
+CLAUDE_CODE_MCP_NO_REDIAL_AFTER_POLICY_REFUSAL = { status = "session" }
+CLAUDE_CODE_MCP_REGISTRY_FETCH_AT_STARTUP = { status = "session" }
+CLAUDE_CODE_MCP_SKIP_UNCHANGED_RELIST = { status = "session" }
+CLAUDE_CODE_MODEL_NOBODY_CHOSE = { status = "session" }
+CLAUDE_CODE_OVERLOADED_RETRY_MAX_WAIT_MS = { status = "session" }
+CLAUDE_CODE_OWNER_TYPING_WAKE_AT = { status = "session" }
+CLAUDE_CODE_PLAIN_DELTA_DIRECT_WRITE = { status = "session" }
+CLAUDE_CODE_PLAIN_DELTA_FAST_PATH = { status = "session" }
+CLAUDE_CODE_PLAIN_DELTA_TAKE_AT_SOURCE = { status = "session" }
+CLAUDE_CODE_PLUGIN_REMOTE_MCP_REACHABLE_HOSTS_HINT = { status = "session" }
+CLAUDE_CODE_PROJECTS_FEATURE_FLAGS = { status = "session" }
+CLAUDE_CODE_RELAUNCH_SANDBOX_HOLD = { status = "session" }
+CLAUDE_CODE_REMOTE_STALL_CHECK_INTERVAL_MS = { status = "session" }
+CLAUDE_CODE_RESUME_FILES_KEPT = { status = "session" }
+CLAUDE_CODE_RESUME_INTERRUPTED_TURN = { status = "session" }
+CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS = { status = "session" }
+CLAUDE_CODE_RESUME_PROMPT = { status = "session" }
+CLAUDE_CODE_RESUME_REASON = { status = "session" }
+CLAUDE_CODE_RESUME_SESSIONSTART_HOOKS_WAIT_MS = { status = "session" }
+CLAUDE_CODE_RESUME_SHOWS_CUT_OFF_CALLS = { status = "session" }
+CLAUDE_CODE_SESSION_ACCESS_TOKEN = { status = "session" }
+CLAUDE_CODE_SESSION_BEGAN_AS_COPY = { status = "session" }
+CLAUDE_CODE_SESSION_CREATED_AT_MS = { status = "session" }
+CLAUDE_CODE_SESSION_ORIGIN = { status = "session" }
+CLAUDE_CODE_SKIP_MCP_DEBUG_LOG_FILES = { status = "session" }
+CLAUDE_CODE_SLEEP_COMPACT = { status = "session" }
+CLAUDE_CODE_SLEEP_COMPACT_AFTER_MS = { status = "session" }
+CLAUDE_CODE_SPEND_PROJECT = { status = "session" }
+CLAUDE_CODE_SPEND_TAGS = { status = "session" }
+CLAUDE_CODE_STOP_HOLD_SECONDS = { status = "session" }
+CLAUDE_CODE_STREAM_TIMER_SLACK_MS = { status = "session" }
+CLAUDE_CODE_SYNC_PLUGINS_DOWNLOAD_CONCURRENCY = { status = "session" }
+CLAUDE_CODE_THINKING_RESUMPTION = { status = "session" }
+CLAUDE_CODE_TMPDIR = { status = "session" }
+CLAUDE_CODE_TRANSCRIPT_SLIM_TOOL_RESULTS = { status = "session" }
+CLAUDE_CODE_TRANSCRIPT_TAIL_LOAD = { status = "session" }
+CLAUDE_CODE_UNWATCHED_REPLY_HOLD_MS = { status = "session" }
+CLAUDE_CODE_UPLOADS_KEPT_IN = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION_ALLOWED_CHECK_MODELS = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION_ANY_CHECK_MODEL = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION_DIRECT_API = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION_ROUTINE_SERVER_CHECK_PROVIDERS = { status = "session" }
+CLAUDE_CODE_USER_DELEGATED_SESSION_SERVER_CHECK_PROVIDERS = { status = "session" }
+CLAUDE_CODE_WITTY_DEWDROP = { status = "session" }
+CLAUDE_CODE_WORKER_EPOCH = { status = "session" }
+CLAUDE_PROJECT_UUID = { status = "session" }
+CLAUDE_RELAUNCH_SESSION_ADD_DIRS = { status = "session" }
+GIT_CONFIG_PARAMETERS = { status = "session" }
+GIT_CONFIG_SYSTEM = { status = "session" }
+NO_PROXY = { status = "session" }
+SHLVL = { status = "session" }
+TEMP = { status = "session" }
+TMP = { status = "session" }
+TMPDIR = { status = "session" }
+TMPPREFIX = { status = "session" }
+TMUX = { status = "session" }
+TRACEPARENT = { status = "session" }
 
 [surface.antigravity.env]
 ANTIGRAVITY_AGENT = { status = "session" }
@@ -242,9 +345,11 @@ plan = { status = "ignored", why = "the plan list is retained in the raw frame; 
 available_commands_update = { status = "ignored", why = "a command catalog notice; no branch reads it" }
 current_mode_update = { status = "ignored", why = "a mode notice; choices are verified from config_option_update instead" }
 user_message_chunk = { status = "ignored", why = "a replayed echo of the user's own input seen during session/load; nothing is delivered from it" }
+session_info_update = { status = "ignored", version = "1.5.27", why = "a session-info notice retained in the raw frame; no branch reads it" }
 
-# The tool names a guard or a reader matches, and every other tool `system/init` lists (V4). Claude's consumed three
-# are the root-search guard's; the rest are named by a role policy and executed natively.
+# The tool names a guard or a reader matches, and every other tool `system/init` lists (V4). Bash, Grep and Glob
+# feed the root-search guard; the Workflowy family feeds the host's permission/invocation reader. The remaining tools
+# execute natively and have no name-specific harness reader.
 [surface.claude.tool]
 Bash = { status = "consumed" }
 Grep = { status = "consumed" }
@@ -257,6 +362,16 @@ WebSearch = { status = "ignored", why = "named by role policy and executed nativ
 TaskStop = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
 Agent = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
 SendMessage = { status = "ignored", why = "named by role policy and executed natively; the harness reads no name-specific field" }
+Task = { status = "ignored", version = "2.1.337", why = "listed by system/init and executed natively; the harness reads no Task-specific field" }
+mcp__context__context_status = { status = "ignored", version = "2.1.337", why = "a bound MCP tool named by role policy and executed natively; the harness reads no tool-name-specific field" }
+mcp__workflowy__anchor = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__beacon = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__glimpse = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__lightning_rod = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__node = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__slice_group = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__system = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
+mcp__workflowy__tag = { status = "consumed", version = "2.1.337", consumer = "claude_headless/workflowy.py::workflowy_tool" }
 
 [surface.antigravity.tool]
 run_command = { status = "consumed" }
@@ -286,6 +401,10 @@ autoMemoryEnabled = { status = "consumed" }
 fastMode = { status = "consumed" }
 hooks = { status = "consumed" }
 env = { status = "consumed" }
+attribution = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; the harness does not inspect the returned commit or PR attribution settings" }
+bashOutputMaxChars = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; native Bash output sizing has no key-specific harness reader" }
+cleanupPeriodDays = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; transcript retention is set in the launch profile, not checked from readback" }
+includeGitInstructions = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; native Git instruction inclusion has no key-specific harness reader" }
 
 # The control requests the host sends (controls.CONTROL_METHODS).
 [surface.claude.control]

@@ -341,8 +341,8 @@ def prune_step(store, now: float, *, days: float = 30, after: tuple[float, int] 
                examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
     """One bounded indexed retention step over ``meta_sessions`` (P3 E3.2): examines at most ``examine_limit`` entries
     in ``(COALESCE(recency, created, 0), rowid)`` order below ``now - days * 86400`` and deletes at most
-    ``delete_limit`` rows whose ``busy = 0`` and program is absent or not ``running``/``halted``, evaluated inside
-    the same ``BEGIN IMMEDIATE`` transaction."""
+    ``delete_limit`` rows whose ``busy`` is ``0`` or ``NULL`` (not busy) and program is absent or not
+    ``running``/``halted``, evaluated inside the same ``BEGIN IMMEDIATE`` transaction."""
     if not present(store):
         return RetentionStep(0, 0, None, True)
     ensure(store)
@@ -352,7 +352,7 @@ def prune_step(store, now: float, *, days: float = 30, after: tuple[float, int] 
         return step_retention_delete(
             tx, table="meta_sessions", age_expr="COALESCE(recency, created, 0)", cutoff=old, after=after,
             columns="busy, program",
-            predicate=lambda row: row["busy"] == 0 and (row["program"] is None or row["program"] not in live),
+            predicate=lambda row: not row["busy"] and (row["program"] is None or row["program"] not in live),
             delete_limit=delete_limit, examine_limit=examine_limit,
         )
 
@@ -361,7 +361,7 @@ def prune_step(store, now: float, *, days: float = 30, after: tuple[float, int] 
 #   id=engine-meta@index_prune,
 #   slice_labels=opc-program-core,opc-engine,opc-stores,
 #   kind=ast,
-#   comment=Delete old quiet session index rows in bounded 500-of-2000 indexed (COALESCE(recency, created, 0), rowid) steps (prune_step) with busy=0 and the non-running/non-halted program filter evaluated inside each deleting transaction; paused programs have no separate exemption. Prunes rebuildable index rows and never closes or reaps runtime sessions.,
+#   comment=Delete old quiet session index rows in bounded 500-of-2000 indexed (COALESCE(recency, created, 0), rowid) steps (prune_step) with not-busy (busy 0 or NULL) and the non-running/non-halted program filter evaluated inside each deleting transaction; paused programs have no separate exemption. Prunes rebuildable index rows and never closes or reaps runtime sessions.,
 # ]
 def prune(store, now: float, *, days: float = 30, delete_limit: int = RETENTION_DELETE_LIMIT,
           examine_limit: int = RETENTION_EXAMINE_LIMIT) -> int:

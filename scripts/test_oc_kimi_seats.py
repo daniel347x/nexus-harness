@@ -361,7 +361,7 @@ def quick_cli(tmp_path, monkeypatch):
     async def home(*_):
         events.append("home")
         return PROG, "fixture-root", "[ap:JOB001]"
-    async def write(root, note):
+    async def write(root, note, **kwargs):
         events.append("root")
         notes.append(note)
     def worker(**_):

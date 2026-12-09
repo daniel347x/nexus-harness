@@ -227,6 +227,29 @@ def test_a_program_conductor_asked_through_its_root_names_no_relay(claude, capsy
     assert f"--file {claude.question} --when-idle 300" in out   # a --file question keeps its own file
 
 
+def test_long_when_idle_deferral_preserves_requested_wait_and_states_actual_wait(claude, capsys, monkeypatch):
+    """A caller who asked for --when-idle 1800 --max 3000 is not misled into thinking --when-idle is capped at 300 s."""
+    monkeypatch.setattr(oc_ask, "resolve", lambda h: ("cc-1", "the current Conductor of [ap:PROG1]", None, "[ap:PROG1]"))
+    claude.asker.update(kind="manager", label="Manager-Session-381")
+    claude.record = {**MID_TURN, "role": "conductor", "program": "[ap:PROG1]"}
+    now = [1000.0]
+    monkeypatch.setattr(oc_ask.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(oc_ask.time, "sleep", lambda _s: now.__setitem__(0, now[0] + 1801.0))
+    orig_send = oc_ask.send_claude
+    monkeypatch.setattr(oc_ask, "send_claude",
+                        lambda *a, **k: orig_send(*a, **{**k, "clock": lambda: now[0],
+                                                         "sleep": lambda _s: now.__setitem__(0, now[0] + 1801.0)}))
+    code, out = run(capsys, "[ap:PROG1]", "--max", 3000, "--when-idle", 1800, "--file", claude.question)
+    lines = out.splitlines()
+    assert code == 0 and not claude.sent
+    assert lines[0] == "⏳ question deferred: cc-1 is in the middle of a turn. Nothing sent."
+    assert lines[1].startswith("   wait for its turn to end (up to 1800 s, then the answer, 3000 s in all), ready to run: ")
+    argv = shlex.split(lines[1].split("ready to run: ", 1)[1])[3:]
+    assert argv[argv.index("--max") + 1] == "3000" and argv[argv.index("--when-idle") + 1] == "1800"
+    assert "already waited 1800 s of --when-idle; there is no 300 s cap" in out
+    assert 'steer "[ap:PROG1]" --asks --file F' in out
+
+
 def test_background_tasks_are_askable_and_the_only_if_idle_send_goes_only_to_a_host_that_has_it(claude, capsys):
     """Its own turn closed while a background wait runs (a Conductor in its wait): asked now, through claude_send."""
     claude.record = {**IDLE, "native_session_state": "running", "primary_turn_open": False,

@@ -91,7 +91,7 @@ def _repo(cfg) -> Repo:
 #   id=memory-claims@read_topics,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reads every committed Markdown topic file under memory/claims at HEAD via repo.ls_files plus one git show subprocess per topic file; called by cmd_claim_add (inside writer.lock), _change_claim (outside lock), cmd_claims_list (even with --topic), cmd_claims_horizon and _start_run.,
+#   comment=Reads every committed Markdown topic file under memory/claims at HEAD via repo.ls_files plus one git show subprocess per topic file; called outside locks by cmd_claim_add, _change_claim, cmd_claims_list and _start_run, and inside writer.lock by gitwriter claim and horizon appliers.,
 # ]
 def read_topics(repo: Repo) -> dict[str, dict]:
     """Read the exact §2.4 records at HEAD; uncommitted files are not inventory."""
@@ -244,7 +244,7 @@ def _message(subject: str, reason: str, by: str) -> str:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer or a terminal: verifies quotations against the index before submit, then persists a durable claim request through MemoryWriter whose pure applier reads HEAD topics, allocates CLM-YYYYMMDD-NNN ids, and commits exact topic files.,
+#   comment=Writes verified level-4 claims for the claim writer or a terminal: reads HEAD topics via read_topics and verifies quotations against the index, then submits a durable claim request through MemoryWriter whose pure applier re-reads HEAD topics under writer.lock, allocates CLM-YYYYMMDD-NNN ids, and commits exact topic files.,
 # ]
 def cmd_claim_add(args, cfg) -> int:
     """Verify quotations against the index, then commit through a durable claim request."""

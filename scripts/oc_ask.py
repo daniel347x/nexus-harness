@@ -1610,8 +1610,14 @@ def retry_max(a: argparse.Namespace) -> float:
     return max(a.max, RETRY_MAX)
 
 
+def retry_when_idle(a: argparse.Namespace) -> float:
+    """The retry line's --when-idle: keep the asker's own when longer than WHEN_IDLE_RETRY, capped at retry_max(a),
+    so a caller who waited e.g. --when-idle 1800 is never misled into thinking --when-idle is capped at 300."""
+    return min(max(float(a.when_idle or 0.0), float(WHEN_IDLE_RETRY)), retry_max(a))
+
+
 def retry_command(a: argparse.Namespace, question: str | None) -> str:
-    """The asker's own command again with --when-idle WHEN_IDLE_RETRY and --max retry_max(a), complete and ready to
+    """The asker's own command again with --when-idle retry_when_idle(a) and --max retry_max(a), complete and ready to
     run: its target and flags as parsed, the question from its --file, or (given on stdin) saved under SPILL_DIR first
     and read back by --file."""
     path = a.file
@@ -1627,16 +1633,17 @@ def retry_command(a: argparse.Namespace, question: str | None) -> str:
     parts = ([a.target, "--max", f"{retry_max(a):g}"] + (["--no-record"] if a.no_record else [])
              + (["--check-answer"] if a.check_answer else []) + (["--check-model", a.check_model] if a.check_model else [])
              + (["--force-context"] if a.force_context else []) + (["--file", path] if path else [])
-             + ["--when-idle", str(WHEN_IDLE_RETRY)])
+             + ["--when-idle", f"{retry_when_idle(a):g}"])
     return f"{OC_ASK} {shlex.join(parts)}" + ("" if path else " <<'EOF' … EOF (the same question, on stdin)")
 
 
 def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, program: str | None,
                  conductor: bool) -> Refused:
     """The busy refusal (contract [ap:547BDB] §4): `‹id› is in the middle of a turn` (or not taking messages now, and
-    why), then its three ways forward: the same command with --when-idle 300 added and its --max raised to at least
-    540 (the wait happens within --max), ready to run, with the real bound stated; asking its Conductor to relay (the
-    chained ask; its Conductor decides whether to pause it); reading its history."""
+    why), then its three ways forward: the same command with --when-idle at least 300 (preserving a longer --when-idle
+    already passed) and its --max raised to at least 540 (the wait happens within --max), ready to run, with the real
+    bound stated; asking its Conductor to relay (the chained ask; its Conductor decides whether to pause it); reading
+    its history."""
     sid = busy.sid
     head = f"{sid} is in the middle of a turn" if busy.turn else f"{sid} is not taking messages now ({busy.why})"
     relay = ("   it is its program's Conductor, so no one relays for it: wait (above) or read its history (below)"
@@ -1645,12 +1652,20 @@ def busy_refusal(a: argparse.Namespace, busy: Busy, question: str | None, *, pro
              f"\"{program or '[ap:PROG]'}\" --max {RETRY_MAX} --when-idle {WHEN_IDLE_RETRY}, naming {sid} and the "
              "question")
     bg = oc_doorbell.background_how(oc_doorbell.nearest_runtime(os.environ))
-    return (BusyRefused if busy.turn else Refused)(head, after=[
-        f"   wait for its turn to end (up to {WHEN_IDLE_RETRY} s, then the answer, {retry_max(a):g} s in all), ready to "
+    wait_s = retry_when_idle(a)
+    waited_s = min(float(a.when_idle or 0.0), float(a.max))
+    after = [
+        f"   wait for its turn to end (up to {wait_s:g} s, then the answer, {retry_max(a):g} s in all), ready to "
         f"run: {retry_command(a, question)}",
         relay,
         f"   or read its history instead: {OC_SH} peek --sid {sid} --index",
-        f"   (run --when-idle {bg} so your turn stays steerable while waiting)"])
+        f"   (run --when-idle {bg} so your turn stays steerable while waiting)",
+    ]
+    if waited_s > 0:
+        steer_tip = (f" — to reach a busy Conductor mid-turn, steer it instead: {OC_SH} steer "
+                     f"\"{program or '[ap:PROG]'}\" --asks --file F") if conductor else ""
+        after.append(f"   (this attempt already waited {waited_s:g} s of --when-idle; there is no 300 s cap{steer_tip})")
+    return (BusyRefused if busy.turn else Refused)(head, after=after)
 
 
 def _compact_who(sid: str, title: str, fallback: str, *, include_sid: bool) -> str:

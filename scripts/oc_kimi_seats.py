@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import time
+from session_kinds import has_trait
 
 PROVIDER = "kimi-code-plan-global"
 LIMIT_EXIT = 10
@@ -52,10 +53,17 @@ def concurrency_limit() -> int:
         return 4
 
 
+# @beacon[
+#   id=oc-kimi-seats@conductor,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=Classify Kimi Conductor holders without promoting registered or legacy forks through an inherited agent; preserve the existing worker exclusions and unlabelled title fallback. No admission policy or cap changes.,
+# ]
 def conductor(session: dict) -> bool:
+    """Existing holder classification, excluding registered and legacy forks before inherited-agent fallback."""
     from oc_running import CONDUCTOR_RE, metadata
     md = metadata(session)
-    if md.get("kind") in ("seat", "worker", "helper", "warm", "fork"):
+    if md.get("kind") in ("seat", "worker", "helper", "warm", "fork") or has_trait(md.get("kind"), "is_fork"):
         return False  # a fork can inherit the native Conductor agent, not its role
     return (md.get("kind") == "conductor" or
             (not session.get("parentID") and

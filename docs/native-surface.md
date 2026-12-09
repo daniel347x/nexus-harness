@@ -45,7 +45,8 @@ entry, and its absence is an unknown that nothing refuses.
 ## How to review an item
 
 To review an item is to commit an entry to `config/native_surface.toml` on `main`, with its reason. The entry may say
-`ignored`. There is no separate acknowledgement record, and no model edits the inventory.
+`ignored`. There is no separate acknowledgement record, and no model edits the inventory. Reviewed additions require no
+test edits (`scripts/test_native_surface.py` checks invariants and consumed/set floors, not frozen lists).
 
 - `oc.sh native status [--json]` — every open item, each judged from its own source at every look: a service holding a
   name its declaration does not account for (`service`), an inventory that does not load (`inventory`), and, from
@@ -66,6 +67,14 @@ on disk is staged under a scratch `HOME`; the real launcher is untouched), `agy_
 one file, never a session, a model or a refusal — and a run is bound to one resolved path: the file is hashed first,
 only that path is read, and it is stat'ed again at the end, so bytes that changed during the run write nothing for
 the old hash.
+
+No separate native-surface timer exists: the Claude host records unknown items as sessions meet them,
+`claude_version.sh update` checks Claude candidates (or the newly installed binary), and `oc-upgrade-watch.timer`
+(Sundays) runs read-only `oc_upgrade.sh --check` on newer OpenCode releases. Every minute `oc-engine-check.timer`
+reads `oc_native.reading()`, launches one detached `oc-native-check-‹runtime›-‹sha12›` static check per unchecked
+Claude Code or Antigravity binary hash (catching Antigravity self-updates automatically), tells the primary Manager at
+once on any new open item, and retells once every 24 hours until resolved (the Manager App also polls
+`GET /api/native/status` every 60 s).
 
 The verdict is `~/.local/state/opencode-companion/native-surface/check-‹runtime›-‹sha12›.json`: `schema`, `runtime`,
 `version`, `binary` (path and SHA-256), `at`, `companion_commit`, `inventory` revision, `mode`, `checks`, `items`,

@@ -253,7 +253,11 @@ token refresh; never rotate a token OpenCode owns), `ttl`, `cooldown`, and `scop
 shares one renewal (the ledger's call load). `scripts/oc_usage_wake.py` does the rest: every ordinary read hands its
 reading to the hook, one claimed detached worker runs it (in its own systemd unit under the sampler), the reading
 says "meter wake in flight; retry about HH:MM", a failed wake leaves it STALE with its reason, and the normalized
-`capabilities.renew` reads `background`. `oc.sh usage --wake ‹provider›[:‹label›]` runs it by hand. Test it with a
+`capabilities.renew` reads `background`. `oc.sh usage --wake ‹provider›[:‹label›]` runs it by hand. A meter that
+must stay on a conservative background cadence can declare an **explicit-only** wake whose `due(reading, now)` always
+returns `None` (so passive 5-minute sampling never auto-wakes it and `capabilities.renew` stays `none`), while
+`oc.sh usage --wake ‹provider›[:‹label›]` still runs its governed `run(target)` on demand (Neon: one host `quota_read`
+for the active login behind a 4-minute anti-storm floor, immediately synced to `usage.sqlite`). Test it with a
 fake spawn and a fake OpenCode client, as `scripts/test_oc_usage_wake.py` does. A saved API key that does not lapse
 (Kimi, z.ai, Ollama Cloud, OpenRouter) needs no wake.
 
@@ -290,11 +294,13 @@ Add the row to 💱 THE RATE CARD [ap:I7KY90] from the research's proposed row, 
 ## 7 · A second account at a provider we already use
 
 - **Neon on the official native CLI.** Use the existing registry with
-  `oc.sh subscriptions enroll neon:LABEL` (optional public `--identity`, never a credential).
-  Dan signs in himself using `agy acp --login`, then
-  `oc.sh subscriptions use neon:LABEL --mode record` records his declaration without changing
-  authentication. Ordinary usage, posture and the App show that account's persisted last
-  observation with its time and operator-declared attribution. The native usage command has
+  `oc.sh subscriptions enroll neon:LABEL --identity person@example.invalid` (public metadata, never a credential).
+  After draining active Neon seats, Dan signs in himself using `agy acp --login`, then the Manager opens the start
+  gate with `oc.sh neon_switch gate open --account neon:LABEL` (which runs the governed first `quota_read` and
+  surfaces any `VALIDATION_REQUIRED` link) **before** checking `oc.sh usage --provider neon`. Ordinary usage,
+  posture and the App show that account's persisted last observation with its time and `native_verified` attribution;
+  for an on-demand governed refresh of the active login, use `oc.sh usage --wake neon[:LABEL]` (explicit-only,
+  4-minute floor, immediately persisted to `usage.sqlite`). The native usage command has
   no supported non-active selector: the one global hourly read uses only the current login;
   other observations persist. Unknown accounts are not free capacity, and the separate pooled
   token estimate is not copied into them. Full source, fallback and timing details:

@@ -18,6 +18,7 @@ os.environ['OPENCODE_BASE'] = 'http://127.0.0.1:1'
 os.environ['OPENCODE_PASSWORD'] = 'restore-test-only'
 
 import pytest
+import history_trim as t
 import oc_history as h
 from test_oc_history import (isolated_settings, archive_env, trim_env, archive_and_export,
     fake_oc_delete, jsonl, record, CC, OC, UUID, SID, MS, oc_info, oc_error)
@@ -48,7 +49,7 @@ def original_file(tmp_path, backend='opencode', *, mutate=None):
         mutate(manifest, files)
     manifest['files'] = [{'name': n, 'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()} for n, d in files.items()]
     path = tmp_path / (key.replace(':', '-') + '.tar.gz')
-    h._publish_original(path, [('manifest.json', json.dumps(manifest).encode(), 1)] + [(n, d, 1) for n, d in files.items()])
+    t._publish_original(path, [('manifest.json', json.dumps(manifest).encode(), 1)] + [(n, d, 1) for n, d in files.items()])
     return path
 
 
@@ -156,19 +157,19 @@ def test_read_original_accepts_prune_written_and_restore_finds_path(trim_env, mo
     before = path.read_bytes()
     assert h.read_original(path)['manifest']['key'] == key
     monkeypatch.setattr(h.oc_client, 'oc_request', lambda *args, **kwargs: (503, 'path-rule test only'))
-    result = h.restore(e.con, settings, key, sources=e.sources, host=e.host)
+    result = t.restore(key, con=e.con, settings=settings, sources=e.sources, host=e.host)
     assert result['conversations'][0]['original'] == str(path)
     assert path.read_bytes() == before
 
 
 def test_mark_restored_advances_clock_and_republishes_only_selected_keys(trim_env, monkeypatch):
     e = trim_env
-    h._mark_pruned(e.con, [OC, CC])
+    t._mark_pruned(e.con, [OC, CC])
     h.export_archive(e.con)
     before = {r['key']: dict(r) for r in e.con.execute('SELECT * FROM sessions')}
     clock = max(r['pruned_at'] for r in before.values())
     monkeypatch.setattr(h, 'now_ms', lambda: 1)
-    assert h._mark_restored(e.con, [OC, 'absent']) == [OC]
+    assert t._mark_restored(e.con, [OC, 'absent']) == [OC]
     after = {r['key']: dict(r) for r in e.con.execute('SELECT * FROM sessions')}
     assert after[CC] == before[CC]
     assert after[OC] == {**before[OC], 'pruned_at': None, 'restored_at': clock + 1, 'archived_at': clock + 1}
@@ -178,15 +179,15 @@ def test_mark_restored_advances_clock_and_republishes_only_selected_keys(trim_en
     assert lines[0]['through'] >= clock + 1
     assert next(r for r in lines if r.get('key') == OC)['pruned_at'] is None
     changes = e.con.total_changes
-    assert h._mark_restored(e.con, [OC]) == [] and e.con.total_changes == changes
+    assert t._mark_restored(e.con, [OC]) == [] and e.con.total_changes == changes
     assert not h.export_archive(e.con)['exported']
 
 
 @pytest.mark.parametrize('key', [OC, CC])
 def test_hand_restored_fact_survives_backup_rebuild_and_only_holds_automatic(trim_env, key):
     e = trim_env
-    h._mark_pruned(e.con, [key])
-    assert h._mark_restored(e.con, [key]) == [key]
+    t._mark_pruned(e.con, [key])
+    assert t._mark_restored(e.con, [key]) == [key]
     restored = e.con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0]
     assert key not in e.plan(automatic=True)['eligible']
     assert key in e.plan()['eligible']
@@ -195,21 +196,21 @@ def test_hand_restored_fact_survives_backup_rebuild_and_only_holds_automatic(tri
     rebuilt = h.rebuild(settings.export_dir, e.tmp / 'restored-rebuilt.sqlite3')
     with h.open_archive(rebuilt['path']) as con:
         assert con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0] == restored
-    h._mark_pruned(e.con, [key])  # Explicit pruning does not erase the durable fact.
+    t._mark_pruned(e.con, [key])  # Explicit pruning does not erase the durable fact.
     assert e.con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0] == restored
 
 
 def test_automatic_executor_rechecks_hand_restored_fact(trim_env, monkeypatch):
     e = trim_env
     calls = fake_oc_delete(e, monkeypatch)
-    write_plan = h.write_trim_plan
+    write_plan = t._write_plan
 
     def restore_after_plan(plan, settings):
         path = write_plan(plan, settings)
-        h._mark_restored(e.con, [OC])
+        t._mark_restored(e.con, [OC])
         return path
 
-    monkeypatch.setattr(h, 'write_trim_plan', restore_after_plan)
+    monkeypatch.setattr(t, '_write_plan', restore_after_plan)
     result = e.run(automatic=True)
     assert calls == [] and OC not in result['deleted']
     assert any('restored by hand' in r['reason'] for r in result['skipped'])
@@ -240,7 +241,7 @@ def test_restored_child_keeps_deleting_parent_automatic_only(trim_env, backend):
         e.sources._transcripts = None
         parent, key = CC, CC + '/agent-child'
     archive_and_export(e)
-    h._mark_restored(e.con, [key])
+    t._mark_restored(e.con, [key])
     assert {key, parent}.isdisjoint(e.plan(automatic=True)['eligible'])
     assert {key, parent} <= set(e.plan()['eligible'])
 
@@ -249,7 +250,7 @@ def test_sweep_keeps_hand_restored_both_backends(trim_env, monkeypatch):
     from dataclasses import replace
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
-    h._mark_restored(e.con, [CC, OC])
+    t._mark_restored(e.con, [CC, OC])
     calls = fake_oc_delete(e, monkeypatch)
     result = h.sweep(e.con, replace(h.oc_history_settings.load(), trim_enabled=True),
                      sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: e.wf,
@@ -369,7 +370,7 @@ def fake_import(e, monkeypatch, *, conflict_race=False, info_changes=None, messa
         info['slug'] = 'imported-slug'
         if info_changes:
             info_changes(info)
-        messages = copy.deepcopy([m for m in body['messages'] if h._original_message_settled(m)])
+        messages = copy.deepcopy([m for m in body['messages'] if t.OpenCodeTrim._original_message_settled(m)])
         if message_changes:
             message_changes(messages)
         e.sources.infos.append(info)
@@ -383,7 +384,7 @@ def fake_import(e, monkeypatch, *, conflict_race=False, info_changes=None, messa
 def test_restore_opencode_parent_first_for_child_and_parent_keys(trimmed, monkeypatch, key):
     e = trimmed
     calls = fake_import(e, monkeypatch)
-    result = h.restore(e.con, e.settings, key, sources=e.sources, host=e.host)
+    result = t.restore(key, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert [b['info']['id'] for b in calls] == [SID, CHILD]
     assert [r['key'] for r in result['conversations']] == [OC, CHILD_KEY]
     assert all(r['outcome'] == 'restored' for r in result['conversations'])
@@ -397,10 +398,10 @@ def test_restore_opencode_parent_first_for_child_and_parent_keys(trimmed, monkey
 def test_restore_opencode_409_verifies_then_rerun_is_noop(trimmed, monkeypatch):
     e = trimmed
     calls = fake_import(e, monkeypatch, conflict_race=True)
-    first = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    first = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert first['history_cleared'] == [OC, CHILD_KEY]
     before = restore_snapshot(e)
-    again = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    again = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert len(calls) == 2 and all(r['outcome'] == 'already-restored' for r in again['conversations'])
     assert again['history_cleared'] == [] and again['exports']['exported'] == []
     assert restore_snapshot(e) == before
@@ -431,7 +432,7 @@ def test_restore_opencode_existing_conflict_does_not_import_or_clear(trimmed, mo
     e.sources.infos = [info]
     e.sources.messages[SID] = messages
     before = restore_snapshot(e)
-    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    result = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert [r['outcome'] for r in result['conversations']] == ['conflict']
     assert result['history_cleared'] == [] and restore_snapshot(e) == before
 
@@ -447,9 +448,9 @@ def test_restore_opencode_unsettled_and_live_only_fields_are_disclosed(trimmed, 
     manifest['files'] = [{'name': n, 'bytes': len(d), 'sha256': hashlib.sha256(d).hexdigest()}
                          for n, d in files.items() if n != 'manifest.json']
     files['manifest.json'] = json.dumps(manifest).encode()
-    h._publish_original(path, [(n, d, 1) for n, d in files.items()])
+    t._publish_original(path, [(n, d, 1) for n, d in files.items()])
     fake_import(e, monkeypatch, message_changes=lambda rows: rows[0].update(imported_extra='extra'))
-    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    result = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     item = result['conversations'][0]
     assert item['outcome'] == 'restored' and item['not_imported'] == ['unsettled']
     assert any(d['path'] == '$.messages[0].imported_extra' and d['kind'] == 'live-only' for d in item['differences'])
@@ -458,7 +459,7 @@ def test_restore_opencode_unsettled_and_live_only_fields_are_disclosed(trimmed, 
 def test_restore_opencode_http_failure_stops_tree(trimmed, monkeypatch):
     e = trimmed
     calls = fake_import(e, monkeypatch, status=422)
-    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+    result = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert len(calls) == 1 and [r['outcome'] for r in result['conversations']] == ['failed']
     assert result['conversations'][0]['import_error'] == {'status': 422, 'body': {'message': 'synthetic import refusal'}}
     assert result['history_cleared'] == []
@@ -480,11 +481,11 @@ def test_restore_opencode_kill_points_complete_on_rerun(trimmed, monkeypatch, po
             raise RestoreInterrupted()
         monkeypatch.setattr(h.oc_client, 'oc_import_session', interrupted)
     elif point == 'all-imports':
-        real = h._mark_restored
+        real = t._mark_restored
 
         def interrupted(*args):
             raise RestoreInterrupted()
-        monkeypatch.setattr(h, '_mark_restored', interrupted)
+        monkeypatch.setattr(t, '_mark_restored', interrupted)
     else:
         real = h.export_archive
 
@@ -492,17 +493,18 @@ def test_restore_opencode_kill_points_complete_on_rerun(trimmed, monkeypatch, po
             raise RestoreInterrupted()
         monkeypatch.setattr(h, 'export_archive', interrupted)
     with pytest.raises(RestoreInterrupted):
-        h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+        t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     if point == 'first-import':
         monkeypatch.setattr(h.oc_client, 'oc_import_session', real)
     else:
-        monkeypatch.setattr(h, '_mark_restored' if point == 'all-imports' else 'export_archive', real)
-    result = h.restore(e.con, e.settings, OC, sources=e.sources, host=e.host)
+        monkeypatch.setattr(t if point == 'all-imports' else h,
+                            '_mark_restored' if point == 'all-imports' else 'export_archive', real)
+    result = t.restore(OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)
     assert all(r['outcome'] == 'restored' for r in result['conversations'])
     assert all(r['pruned_at'] is None for r in e.con.execute("SELECT pruned_at FROM sessions WHERE backend='opencode'"))
     assert h.export_archive(e.con)['exported'] == []
-    assert all(r['outcome'] == 'already-restored' for r in h.restore(
-        e.con, e.settings, OC, sources=e.sources, host=e.host)['conversations'])
+    assert all(r['outcome'] == 'already-restored' for r in t.restore(
+        OC, con=e.con, settings=e.settings, sources=e.sources, host=e.host)['conversations'])
 
 
 def test_oc_import_session_wire_shape(monkeypatch):
@@ -557,7 +559,7 @@ def test_restore_claude_bytes_modes_mtimes_rebased_paths_and_subagent_key(claude
     path = Path(e.settings.originals_dir) / '2026-10' / (CC.replace(':', '-') + '.tar.gz')
     original = h.read_original(path)
     original_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-    result = h.restore(e.con, e.settings, CC + '/agent-child', sources=e.sources, host=e.restore_host)
+    result = t.restore(CC + '/agent-child', con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['key'] == CC and result['conversations'][0]['outcome'] == 'restored'
     assert set(result['history_cleared']) == {CC, CC + '/agent-child'}
     for name, data in original['members'].items():
@@ -591,7 +593,7 @@ def test_restore_claude_without_its_run_folder_brings_back_transcript_subagents_
     row = e.con.execute('SELECT * FROM sessions WHERE key=?', (CC,)).fetchone()
     read = C._history_copy('cc-' + UUID, CC, row, e.settings, [], original=True, _history=e.con)
     assert read['copy'] == 'full original' and read['messages']
-    result = h.restore(e.con, e.settings, CC + '/agent-child', sources=e.sources, host=e.restore_host)
+    result = t.restore(CC + '/agent-child', con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     item = result['conversations'][0]
     assert result['key'] == CC and item['outcome'] == 'restored' and item['run_folder'] is False
     assert 'cannot resume or fork' in item['detail'] and 'claude --resume ' + UUID in item['detail']
@@ -606,7 +608,7 @@ def test_restore_claude_without_its_run_folder_brings_back_transcript_subagents_
     assert state['state'] == 'exited' and state['owner'] == 'gone'
     assert state['run_dir'] == str(e.native_host.root / UUID / 'g000001') and not (e.native_host.root / UUID).exists()
     assert state['native_transcript_path_expected'] == str(e.path)
-    again = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]
+    again = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]
     assert again['outcome'] == 'already-restored' and again['run_folder'] is False
 
 
@@ -616,8 +618,8 @@ def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatc
     fake_import(e, monkeypatch)
     key = OC if backend == 'opencode' else CC
     keys = {OC, CHILD_KEY} if backend == 'opencode' else {CC, CC + '/agent-child'}
-    assert all(r['outcome'] == 'restored' for r in h.restore(
-        e.con, e.settings, key, sources=e.sources, host=e.restore_host)['conversations'])
+    assert all(r['outcome'] == 'restored' for r in t.restore(
+        key, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'])
     e.sources._transcripts = None
     result = h.archive(e.con, h.Selection(sessions=keys), sources=e.sources, telemetry=e.telemetry)
     assert set(result['written']) == keys
@@ -628,7 +630,7 @@ def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatc
         assert row['restored_at'] is not None
     h.export_archive(e.con, e.settings)
     before, changes, host_changes = restore_snapshot(e), e.con.total_changes, e.native_host.store.db.total_changes
-    again = h.restore(e.con, e.settings, key, sources=e.sources, host=e.restore_host)
+    again = t.restore(key, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert all(r['outcome'] == 'already-restored' for r in again['conversations'])
     assert not again['exports']['exported'] and not again['history_cleared']
     assert restore_snapshot(e) == before and e.con.total_changes == changes
@@ -641,7 +643,7 @@ def test_restore_claude_conflict_plans_every_file_before_writing(request, fixtur
     e.path.parent.mkdir(parents=True, exist_ok=True)
     e.path.write_bytes(b'other conversation')
     before = restore_snapshot(e)
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['conversations'][0]['outcome'] == 'conflict'
     assert restore_snapshot(e) == before and e.native_host.store.get('sessions', UUID) is None
     assert not (e.native_host.root / UUID).exists()
@@ -653,7 +655,7 @@ def test_restore_claude_grown_transcript_is_not_overwritten(claude_restore):
     data = original['members'][f'projects/{e.path.parent.name}/{UUID}.jsonl'] + b'new turn\n'
     e.path.write_bytes(data)
     before = (e.path.stat().st_ino, e.path.stat().st_mtime_ns, e.path.stat().st_mode)
-    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
     assert e.path.read_bytes() == data and (e.path.stat().st_ino, e.path.stat().st_mtime_ns, e.path.stat().st_mode) == before
 
 
@@ -663,13 +665,13 @@ def test_restore_claude_forget_pending_and_unreachable_host_write_nothing(claude
     rec['forget_pending'] = True
     e.native_host.store.put('sessions', UUID, rec)
     before = restore_snapshot(e)
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['conversations'][0]['outcome'] == 'forget-pending' and restore_snapshot(e) == before
 
     def unreachable(*args, **kwargs):
         raise OSError('scratch host unreachable')
     monkeypatch.setattr(e.restore_host, 'call', unreachable)
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['conversations'][0]['outcome'] == 'failed' and restore_snapshot(e) == before
 
 
@@ -677,7 +679,7 @@ def test_a_restore_waits_out_a_host_restart_for_its_own_reads_and_reinstate(clau
     """A restore is an explicit control (§10.3): its host reads and `reinstate` opt into the connect wait, so a warm
     gap delays the restore instead of failing it, and no reply is ever turned into a second write."""
     e = claude_restore
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['conversations'][0]['outcome'] == 'restored'
     waits = e.restore_host.waits
     assert ('health', True) in waits and ('reinstate', True) in waits
@@ -694,13 +696,13 @@ def test_restore_claude_old_host_files_then_same_command_finishes(claude_restore
             answer['implemented'].remove('reinstate')
         return answer
     monkeypatch.setattr(e.restore_host, 'call', old)
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     item = result['conversations'][0]
     assert item['outcome'] == 'waiting-for-host-restart' and item['files_written']
     assert all(text in item['detail'] for text in ('claude --resume', '/synthetic', "Manager's guarded restart", 'same command again'))
     assert not result['history_cleared'] and e.native_host.store.get('sessions', UUID) is None
     monkeypatch.setattr(e.restore_host, 'call', real)
-    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
 
 
 def test_restore_claude_history_waits_for_non_archived_state(claude_restore, monkeypatch):
@@ -716,11 +718,11 @@ def test_restore_claude_history_waits_for_non_archived_state(claude_restore, mon
             answer['archived'] = {'by': 'test'}
         return answer
     monkeypatch.setattr(e.restore_host, 'call', pending)
-    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    result = t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     assert result['conversations'][0]['outcome'] == 'failed' and not result['history_cleared']
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is not None
     monkeypatch.setattr(e.restore_host, 'call', real)
-    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
 
 
 @pytest.mark.parametrize('fixture', ['claude_restore', 'folderless_restore'])
@@ -728,12 +730,12 @@ def test_restore_claude_history_waits_for_non_archived_state(claude_restore, mon
 def test_restore_claude_kill_points_complete_on_rerun(request, monkeypatch, point, fixture):
     e = request.getfixturevalue(fixture)
     if point == 'first-file':
-        real = h._restore_link_file
+        real = t._restore_link_file
 
         def interrupted(*args):
             real(*args)
             raise RestoreInterrupted()
-        monkeypatch.setattr(h, '_restore_link_file', interrupted)
+        monkeypatch.setattr(t, '_restore_link_file', interrupted)
     elif point == 'mark-restored':
         real = h.export_archive
 
@@ -751,15 +753,15 @@ def test_restore_claude_kill_points_complete_on_rerun(request, monkeypatch, poin
             return real(method, **params)
         monkeypatch.setattr(e.restore_host, 'call', interrupted)
     with pytest.raises(RestoreInterrupted):
-        h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+        t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)
     if point == 'first-file':
-        monkeypatch.setattr(h, '_restore_link_file', real)
+        monkeypatch.setattr(t, '_restore_link_file', real)
     elif point == 'mark-restored':
         monkeypatch.setattr(h, 'export_archive', real)
     else:
         monkeypatch.setattr(e.restore_host, 'call', real)
-    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
-    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'already-restored'
+    assert t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert t.restore(CC, con=e.con, settings=e.settings, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'already-restored'
 
 
 def test_restore_two_terminals_link_race_and_sqlite_reconcile(trimmed, monkeypatch):
@@ -798,7 +800,7 @@ def test_restore_two_terminals_link_race_and_sqlite_reconcile(trimmed, monkeypat
     def terminal():
         con = h.open_archive(e.settings.archive_path)
         try:
-            return h.restore(con, e.settings, CC, sources=e.sources, host=Host())
+            return t.restore(CC, con=con, settings=e.settings, sources=e.sources, host=Host())
         finally:
             con.close()
     with ThreadPoolExecutor(max_workers=2) as pool:

@@ -2584,8 +2584,9 @@ An exited Claude process is not live, even when an unfinished input receipt stil
 ## Quick-run model selection
 
 For a full program, use `oc.sh quick --full --parent "[ap:SESS]" --title-file T --job FILE --row CODE
---authority-file A --purpose-file P [--brief-file B]`. It creates the root, card, job and optional shape Brief,
-then starts only the Conductor, through INIT; the Conductor writes the StageConfiguration from the job.
+--authority-file A --purpose-file P [--brief-file B]`. It creates the root, job and optional shape Brief,
+acknowledges the canonical root note, then writes the card and places it first among the children before starting
+only the Conductor, through INIT; the Conductor writes the StageConfiguration from the job.
 The Brief holds Dan's shape words for the Conductor alone. Full launches take the same Conductor, map and queue
 flags, but no `--route`, fork or worker flags; `--brief-file` is full-only. `--dry-run` shows the records and
 ignition without writes. `launch --seeded` only finishes a root `quick` created (`seed.kind: quick | job`);
@@ -2603,10 +2604,14 @@ different handles refuse), Purpose/Owed card limits, and Claude host / quota / s
 (`quick-opus55-*`, `quick-fable51-*`, `quick-fable52-*`) or Claude Conductors (`--model anthropic/claude-…`). Writes
 then run in order: (1) local Anchor Dock root `⚡ QUICK PROGRAM · ‹title›` under `--parent` with the five program-root
 tags (`prog-root`, `sift-programs--expand`, `sift-sessions--suppress`, `curated--suppress`, `meta-meta--suppress`),
-unstarred, then its Purpose card before the job; (2) job `⚡ QUICK · ‹title›` (`prog-result`, verbatim job file);
+unstarred; (2) job `⚡ QUICK · ‹title›` (`prog-result`, verbatim job file);
 (3) on `fork`/`fresh`, the worker starts immediately before the Conductor (`scouted` starts no worker here); (4) root
-note (`program_interface`, `policy`, `quick_state`); (5) `oc_launch.py --seeded` adopts row 001 and binds the Conductor
+note (`program_interface`, `policy`, `quick_state`), then its Purpose card after the root write is acknowledged
+(the ordinary card writer keeps its identity validator and places the card first among the children);
+(5) `oc_launch.py --seeded` adopts row 001 and binds the Conductor
 (if ignition is not confirmed, re-running the same launch binds or starts once and never creates a second Conductor).
+A failed card write leaves the root and job intact, prints its ordinary `oc.sh card` repair command (or asks for
+read-back when the write outcome is unknown), and does not block the Conductor launch.
 `--session` sets the Manager session stamp for workers' labels (default `scripts/.oc_config.json`), `--json` emits one
 compact Contract C JSON receipt as the last line of stdout, and `--continuations` / `--board` are accepted for older
 callers and ignored (quick programs have no worker-start cap and no Board rows).

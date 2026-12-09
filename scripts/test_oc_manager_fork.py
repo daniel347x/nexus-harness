@@ -482,11 +482,11 @@ def expected_metadata(**over):
     meta |= {"stamp_v": 1, "row": "FORKLIFT.seed_launch" if forklift else None, "row_by": "default" if forklift else None,
             "leg": 1, "socket": None, "launcher": "oc_seat.forklift" if forklift else "oc_seat.fork_self",
             "program": None,
-            "kind": "fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
+            "kind": "manager_fork", "quick": True, "forked_from": ME, "fork_source": "manager", "fork_point": "call",
             "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "manager_session": "227",
             "composer": "manager", "fork_launch_pending": True,
             "model_ref": "openrouter/deepseek-v4.1-flash-1017#high", "variant": "high",
-            "context_target": 0.65, "lifetime_class": "job"}     # a quick fork worker's class (E7O4O0 §3.1)
+            "context_target": 0.65, "lifetime_class": "job", "accounting_owner": "manager"}
     meta.update(over)
     return meta
 
@@ -1145,15 +1145,19 @@ def fork_self(state, *returns, note=None, **kw):
 def conductor_metadata(**over):
     """§9.4 on OpenCode (R5, R6, R9): the same keys as the Claude fork's labels plus conductor_sid, the Manager door's
     native start keys, every launch-stamp key, and the base's misleading keys cleared over its copied metadata."""
-    meta = {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
+    from engine.meta import vocab
+    meta = dict.fromkeys([oc for oc, _label, _field in vocab.SPELLINGS.values()] +
+                         list(vocab.ALSO_CLEARED["conductor"]))
+    meta |= {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
             "launcher": "oc_seat.fork_self_conductor", "program": PROG,
-            "kind": "fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
+            "kind": "conductor_fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
             "conductor_n": 7, "program_core": "PROGRM", "returns": f"{RET} {RET2}", "fork_point": "call",
             "fork_entry": ENTRY, "fork_call": CALL, "fork_mode": "background", "variant": "high",
             "model_ref": "openrouter/deepseek-v4.1-flash-1017#high",
             "context_target": oc_common.profile_target(oc_common.context_profile("deepseek-v4.1-flash-1017"),
                                                        1_000_000, role="conductor"),
-            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None}
+            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None,
+            "lifetime_class": "conductor", "accounting_owner": PROG}
     meta.update(over)
     return meta
 
@@ -1587,16 +1591,20 @@ def test_conductor_return_action_native_transaction(conducting, monkeypatch, tmp
 
     result = oc_seat.start_return_conductor_fork("rf_t01")
     assert result["execution_id"] == NEW and result["adopted"] is False and result["backend"] == "opencode"
-    meta = {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
+    from engine.meta import vocab
+    meta = dict.fromkeys([oc for oc, _label, _field in vocab.SPELLINGS.values()] +
+                         list(vocab.ALSO_CLEARED["conductor"]))
+    meta |= {"stamp_v": 1, "row": "CONDUCTOR.fork", "row_by": "default", "leg": 1, "socket": None,
             "launcher": "oc_seat.fork_return_conductor", "program": PROG,
-            "kind": "fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
+            "kind": "conductor_fork", "fork_source": "conductor", "forked_from": ME, "conductor_sid": ME, "conductor_id": ME,
             "conductor_n": 7, "program_core": "PROGRM", "fork_point": "return", "fork_action": "rf_t01",
             "fork_attempt": 1, "fork_creation_key": "cand-t01",
             "fork_return_ids": json.dumps(["ep-22dd-1", "ep-22dd-2"]), "fork_mode": "background",
             "variant": "max", "model_ref": "openrouter/deepseek-v4.1-flash-1017#max",
             "context_target": oc_common.profile_target(oc_common.context_profile("deepseek-v4.1-flash-1017"),
                                                        1_000_000, role="conductor"),
-            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None}
+            "fork_launch_pending": True, "launched_by": None, "quick_program": None, "manager_session": None,
+            "lifetime_class": "conductor", "accounting_owner": PROG}
     assert st["forks"] == [{"source": ME, "title": f"{PROG}-007 ▸ 🍴 Conductor fork · return ×2 (attempt 1)",
                             "metadata": meta, "before": None}]          # the whole settled history
     assert readbacks == [f"/api/session/{NEW}"]                          # the copied boundary/metadata, read back
@@ -1615,7 +1623,7 @@ def test_conductor_return_action_native_transaction(conducting, monkeypatch, tmp
     assert (f"🍴 CONDUCTOR FORK {NEW} · fork of {ME} (Conductor -007 of {PROG}) · "
             f"openrouter/deepseek-v4.1-flash-1017#max · return action rf_t01 (attempt 1, 2 return(s))\n") in out
     assert "first message msg_first_input · boundary msg_settled" in out
-    assert oc_backend.conductor_fork(meta) and "fork_call" not in meta and "fork_entry" not in meta
+    assert oc_backend.conductor_fork(meta) and meta["fork_call"] is None and meta["fork_entry"] is None
 
     # a lost native fork reply keeps the action's claim starting and is never replayed
     arm(tmp_path, monkeypatch, action="rf_t02", candidate="cand-t02", variant=None,

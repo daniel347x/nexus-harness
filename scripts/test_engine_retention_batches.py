@@ -342,9 +342,9 @@ def test_kept_rows_unchanged():
             ("s:sealed_prog", old40, old40, 0, "[ap:SEA001]"),
             ("s:paused_prog", old40, old40, 0, "[ap:PAU001]"),
             ("s:unindexed_prog", old40, old40, 0, "[ap:ABSENT]"),
+            ("s:busy_null", old40, old40, None, None),       # NULL busy is not busy -> deleted
             # Kept
             ("s:busy", old40, old40, 1, None),
-            ("s:busy_null", old40, old40, None, None),
             ("s:running_prog", old40, old40, 0, "[ap:RUN001]"),
             ("s:halted_prog", old40, old40, 0, "[ap:HLT001]"),
             ("s:fresh_recency", old40, fresh, 0, None),      # old created, fresh recency -> kept!
@@ -382,7 +382,7 @@ def test_kept_rows_unchanged():
         tx.execute("DELETE FROM engine_events WHERE at < ?", (T0 - JOURNAL_DAYS * DAY,))
     with s_ref.store.write("meta") as tx:
         tx.execute(
-            "DELETE FROM meta_sessions WHERE COALESCE(recency, created, 0) < ? AND busy=0 AND "
+            "DELETE FROM meta_sessions WHERE COALESCE(recency, created, 0) < ? AND COALESCE(busy, 0)=0 AND "
             "(program IS NULL OR program NOT IN (SELECT handle FROM meta_programs WHERE status IN ('running','halted')))",
             (old30,),
         )
@@ -410,10 +410,68 @@ def test_kept_rows_unchanged():
     # Explicit sanity check on key surviving rows
     got = snapshot(s_new.store)
     assert got["engine_once"] == ["o:eq", "o:fresh", "o:pend_null", "o:pend_ts"]
-    assert got["meta_sessions"] == ["s:busy", "s:busy_null", "s:eq_cutoff", "s:fresh_created",
+    assert got["meta_sessions"] == ["s:busy", "s:eq_cutoff", "s:fresh_created",
                                     "s:fresh_recency", "s:halted_prog", "s:running_prog"]
     assert got["seats_deliveries"] == ["d:eq", "d:fresh", "d:sending"]
     assert got["seats_recoveries"] == [3, 4]
+
+
+def test_null_busy_rows_cannot_evade_retention():
+    """Decision [ap:LHDD5Z] Fix 2: busy IS NULL session rows cannot become immortal in meta_sessions.
+
+    Covers:
+    - exact leaked phantom-row shape (created=None, recency=None, busy=None, program=None -> COALESCE age 0 < cutoff)
+      deleted by both meta_index.prune_step and meta_index.prune;
+    - old busy IS NULL row belonging to a running or halted program still kept;
+    - fresh/boundary busy IS NULL rows (>= cutoff) and old busy=1 row still kept.
+    """
+    old40 = T0 - 40 * DAY
+    old30 = T0 - 30 * DAY
+    fresh = T0 - DAY
+    phantom_id = "cc-11111111-1111-4111-8111-111111111111"
+
+    def seed(store: Store) -> None:
+        _seed_programs(store, [
+            ("[ap:RUN001]", "running"),
+            ("[ap:HLT001]", "halted"),
+        ])
+        _seed_sessions(store, [
+            # Eligible (deleted): leaked phantom-row shape and old null-busy orphan
+            (phantom_id, None, None, None, None),
+            ("s:old_null_busy", old40, old40, None, None),
+            # Kept: live-program null-busy, fresh/boundary null-busy, and old busy=1
+            ("s:null_busy_running", old40, old40, None, "[ap:RUN001]"),
+            ("s:null_busy_halted", old40, old40, None, "[ap:HLT001]"),
+            ("s:null_busy_fresh", fresh, fresh, None, None),
+            ("s:null_busy_eq_cutoff", old30, old30, None, None),
+            ("s:old_busy_one", old40, old40, 1, None),
+        ])
+
+    expected_kept = [
+        "s:null_busy_eq_cutoff",
+        "s:null_busy_fresh",
+        "s:null_busy_halted",
+        "s:null_busy_running",
+        "s:old_busy_one",
+    ]
+
+    # 1. Stepped API: meta_index.prune_step
+    s_step, _ = wired()
+    seed(s_step.store)
+    step = meta_index.prune_step(s_step.store, T0)
+    assert step.examined == 5 and step.deleted == 2 and step.exhausted is True and step.cursor is None
+    kept_step = sorted(r["id"] for r in s_step.store.read("SELECT id FROM meta_sessions"))
+    assert kept_step == expected_kept
+    assert phantom_id not in kept_step
+
+    # 2. Whole-drain API: meta_index.prune
+    s_all, _ = wired()
+    seed(s_all.store)
+    deleted = meta_index.prune(s_all.store, T0)
+    assert deleted == 2
+    kept_all = sorted(r["id"] for r in s_all.store.read("SELECT id FROM meta_sessions"))
+    assert kept_all == expected_kept
+    assert phantom_id not in kept_all
 
 
 def test_hourly_pieces_run_one_a_pass(monkeypatch):

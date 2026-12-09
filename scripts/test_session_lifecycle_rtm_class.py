@@ -36,9 +36,10 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
         records.extend((record, native_record))
 
     standing, provenance = vocab.antigravity(
-        vocab.Start("seat", quick=True), standing_role="watch", result_required="false")
-    assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("seat", "watch", "false")
+        vocab.Start("standing", quick=True), standing_role="watch", result_required="false")
+    assert (standing["kind"], standing["standing_role"], standing["result_required"]) == ("standing", "watch", "false")
     assert standing["lifetime_class"] == "standing"
+    assert standing["accounting_owner"] == "standing:watch"
     records.append(provenance)
 
     # Actual Conductor builders, with caller/config reads supplied in memory.
@@ -69,7 +70,8 @@ def test_creator_facts_stamp_a_lifetime_class(monkeypatch):
     # launch request carries it as a label, never as a request field.
     assert labels["lifetime_class"] == params["labels"]["lifetime_class"] == "manager"
     assert vocab.class_of({"labels": params["labels"]}) == "manager" and "lifetime_class" not in params
-    assert manager.launch_labels({"drifted": []}) == {"lifetime_class": "manager"}   # no Manager Session: still stamped
+    assert manager.launch_labels({"drifted": []}) == {
+        "kind": "manager", "lifetime_class": "manager", "accounting_owner": "manager"}  # no Manager Session: still stamped
     assert all("lifetime_class" not in record for record in records)        # a label, never a host record field
     # Flipped on purpose by P2 H2.4 (N3): the single global threshold and cadence are gone from Host.__init__;
     # class graces live solely in session_card.GRACE (15 min job/base, 3 h conductor/manager/standing/unknown).

@@ -32,6 +32,7 @@ CALIBRATION_FILE = "neon-manual-calibration.json"
 MANUAL_STALE_AFTER = 15 * 60
 MAX_FUTURE_SKEW = 300  # seconds; covers posture's preamble before neon_usage(now=now)
 NATIVE_INTERVAL = 3600
+MIN_WAKE_INTERVAL = 240  # 4 minutes: anti-storm floor for explicit --wake (center of 3-5 min approval)
 NATIVE_STATE = api.STATE_DIR / "neon-native-quota.json"
 NOTES = [
     "Estimate, not Google's quota meter: Ultra $200 provisional API-value allowances are $330 per 5 hours "
@@ -390,11 +391,12 @@ def _coerce_read_error(error: Exception) -> Exception:
 #   id=oc-usage-neon@refresh_native_quota,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Reserve the hourly quota slot durably, release the state lock before calling host verb antigravity quota_read (never running agy itself), attribute readings as native_verified only when login_account() matches before and after (discarding unknown or changed logins), record neon_gate_closed as skipped, and decode typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) into per-account validation_required with local-only validation_url.,
+#   comment=Reserve the hourly quota slot durably (or enforce MIN_WAKE_INTERVAL when force=True for explicit --wake), release the state lock before calling host verb antigravity quota_read (never running agy itself), attribute readings as native_verified only when login_account() matches before and after (discarding unknown or changed logins), restore prior next_read_at/last_attempt_at on neon_gate_closed skips when still matching this reservation (real spawns/failures/validations still consume the hour), push next_read_at a full hour past observed_at on forced ok wakes, and decode typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) into per-account validation_required with local-only validation_url.,
 # ]
 def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None,
-                         login_account=None, host=None):
-    """Reserve every hourly attempt durably; attribute by login_account before and after; never run agy itself."""
+                         login_account=None, host=None, force: bool = False,
+                         min_wake_interval: float = MIN_WAKE_INTERVAL):
+    """Reserve every hourly attempt durably (or explicit wake within anti-storm floor); never run agy itself."""
     target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
     clock = time.time() if now is None else now
     read_login = login_account or _login_account
@@ -402,7 +404,16 @@ def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None,
         state = native_state(cache_dir)
         if state.get("error") == "The saved native quota state is unreadable":
             return state
-        if state.get("next_read_at", 0) > clock:
+        if force:
+            last_attempt = state.get("last_attempt_at")
+            if (isinstance(last_attempt, (int, float))
+                    and min_wake_interval > 0
+                    and last_attempt + min_wake_interval > clock):
+                throttled = copy.deepcopy(state)
+                throttled["wake_throttled"] = True
+                throttled["wake_retry_at"] = last_attempt + min_wake_interval
+                return throttled
+        elif state.get("next_read_at", 0) > clock:
             # A corrected decoder can recover the already-read verified projection without another invocation.
             resp_acct = state.get("response_account") if isinstance(state.get("response_account"), dict) else None
             if (state.get("response_observed_at", 0) > state.get("last_success_at", 0)
@@ -415,7 +426,11 @@ def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None,
                 except (KeyError, TypeError, ValueError, api.ProviderError):
                     pass
             return state
-        state.update(last_attempt_at=clock, next_read_at=clock + NATIVE_INTERVAL, error=None)
+        prev_next_read_at = state.get("next_read_at", 0)
+        has_prev_last_attempt = "last_attempt_at" in state
+        prev_last_attempt_at = state.get("last_attempt_at")
+        reserved_next_read_at = clock + NATIVE_INTERVAL
+        state.update(last_attempt_at=clock, next_read_at=reserved_next_read_at, error=None)
         api._save(target, state)  # A crash or pause after this reservation still consumes the hour.
 
     # Release the state lock before invoking the host verb so drain/open never deadlock on a paused read.
@@ -473,8 +488,18 @@ def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None,
             ident, label, observed = payload
             state.update(response=raw_projected, response_observed_at=observed_at,
                          response_account={"identity": ident, "label": label})
+            if force:
+                state["next_read_at"] = max(state.get("next_read_at", 0), observed_at + NATIVE_INTERVAL)
             _record_verified_reading(state, ident, label, observed, observed_at)
         elif kind == "skipped":
+            if payload == "neon_gate_closed":
+                if state.get("next_read_at") == reserved_next_read_at:
+                    state["next_read_at"] = prev_next_read_at
+                if state.get("last_attempt_at") == clock:
+                    if has_prev_last_attempt:
+                        state["last_attempt_at"] = prev_last_attempt_at
+                    else:
+                        state.pop("last_attempt_at", None)
             state.update(last_read_status="skipped", last_skipped_at=observed_at, last_skip_reason=payload)
             if state.get("last_success_at", 0) <= clock:
                 state["error"] = None
@@ -1442,9 +1467,118 @@ def neon_usage(**kwargs):
     return api.read_provider("neon", **kwargs)
 
 
+def wake_due(reading, now):
+    """Explicit-only wake: passive 5-minute sampler and ordinary usage calls stay strictly hourly."""
+    return None
+
+
+def _persist_wake_reading(label: str, identity: str, *, now=None, cache_dir=api._CACHE_DEFAULT,
+                          login_account=None, db=None) -> int:
+    """Best-effort persist a freshly woken Neon reading into usage.sqlite (CLI path only, never inside host)."""
+    if (db is None and not os.environ.get("OC_USAGE_DB")
+            and (cache_dir is not api._CACHE_DEFAULT or NATIVE_STATE != api.STATE_DIR / "neon-native-quota.json")):
+        return 0
+    try:
+        import oc_subscriptions as subs
+        import usage_db_quota as quota
+        target_db = quota.default_db() if db is None else db
+        reading = _read_neon(account=label, identity=identity, now=now,
+                             cache_dir=cache_dir, login_account=login_account)
+        if not reading.get("ok"):
+            return 0
+        acct = subs.Account("neon", label, f"neon:{label}", True, None,
+                            ({"kind": "local", "id": identity},), {}, "discovered")
+        normalized = subs.conform(reading, acct)
+        sampled_at = time.time() if now is None else now
+        return quota.import_reading(target_db, normalized, source="oc.sh usage --wake neon",
+                                    sampled_at=sampled_at)
+    except Exception:  # noqa: BLE001 — SQLite busy or unavailable must never fail a wake
+        return 0
+
+
+# @beacon[
+#   id=oc-usage-neon@wake_run,
+#   slice_labels=opc-neon-usage,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Explicit-only governed Neon wake behind oc.sh usage --wake neon[:label]: validate target against active antigravity.login_account() (refusing signed-out accounts, host, unattributed or unknown login without spawning agy), invoke refresh_native_quota(force=True) through host quota_read under the 4-minute anti-storm floor, map every outcome honestly, and best-effort persist fresh ok observations immediately into usage.sqlite.,
+# ]
+def wake_run(target, *, now=None, cache_dir=api._CACHE_DEFAULT, host=None,
+             login_account=None, run=None, min_wake_interval: float = MIN_WAKE_INTERVAL,
+             persist_db: bool = True, db=None) -> dict:
+    """Run one explicit governed quota_read for the active signed-in Neon login."""
+    read_login = login_account or _login_account
+    active_id, active_label, active_ref = _login_account_parts(read_login())
+    raw_label = target.get("label") if isinstance(target, dict) else None
+    requested = raw_label.strip().removeprefix("neon:") if isinstance(raw_label, str) else ""
+    if requested not in ("", "main", "active"):
+        if requested == "host":
+            hint = f"wake {active_ref} or omit the label" if active_id else "wake the active signed-in Neon account"
+            return {"ok": False, "detail": f"neon:host is a pooled token estimate, not a native login; {hint}"}
+        if requested == "unattributed":
+            hint = f"wake {active_ref} or omit the label" if active_id else "wake the active signed-in Neon account"
+            return {"ok": False, "detail": f"neon:unattributed is a legacy unattributed entry; {hint}"}
+        if active_id is None:
+            return {"ok": False, "detail": f"cannot wake neon:{requested}; active signed-in Neon login is unknown"}
+        if requested != active_label:
+            return {"ok": False, "detail": f"neon:{requested} is signed out; only the active signed-in account ({active_ref}) can be read"}
+    elif active_id is None:
+        return {"ok": False, "detail": "active signed-in Neon login is unknown; sign in before waking the meter"}
+
+    state = refresh_native_quota(
+        now=now, cache_dir=cache_dir, run=run, login_account=read_login, host=host,
+        force=True, min_wake_interval=min_wake_interval,
+    )
+    if state.get("wake_throttled"):
+        mins = max(1, int(round(min_wake_interval / 60)))
+        acct_entry = (state.get("accounts") or {}).get(active_id)
+        has_fresh_ok = (
+            state.get("last_read_status") == "ok"
+            and isinstance(acct_entry, dict)
+            and bool(acct_entry.get("windows"))
+            and not isinstance(acct_entry.get("validation_required"), dict)
+        )
+        if has_fresh_ok:
+            return {"ok": True, "detail": f"reading is already fresh (<{mins}m old)"}
+        clock = time.time() if now is None else now
+        retry_at = state.get("wake_retry_at")
+        wait_s = max(1, int(math.ceil(retry_at - clock))) if isinstance(retry_at, (int, float)) else int(min_wake_interval)
+        reason = state.get("error") or state.get("last_read_status") or "recent attempt"
+        return {"ok": False, "detail": f"wake throttled (<{mins}m anti-storm floor; retry in {wait_s}s): {reason}"}
+
+    if state.get("error") == "The saved native quota state is unreadable":
+        return {"ok": False, "detail": state["error"]}
+
+    status = state.get("last_read_status")
+    if status == "ok":
+        acct_id = state.get("last_observed_account") or active_id
+        acct_entry = (state.get("accounts") or {}).get(acct_id) or {}
+        acct_label = acct_entry.get("label") or active_label
+        if persist_db and acct_id and acct_label:
+            _persist_wake_reading(acct_label, acct_id, now=now, cache_dir=cache_dir,
+                                  login_account=read_login, db=db)
+        return {"ok": True, "detail": f"fresh native quota reading recorded for neon:{acct_label}"}
+    if status == "skipped":
+        reason = state.get("last_skip_reason") or "skipped"
+        if reason == "neon_gate_closed":
+            return {"ok": False, "detail": "Neon start gate is closed; open the gate before waking the meter"}
+        return {"ok": False, "detail": f"native quota read skipped ({reason})"}
+    if status == "validation_required":
+        return {"ok": False,
+                "detail": f"Google requires account verification for {active_ref} (VALIDATION_REQUIRED); see oc.sh usage --provider neon"}
+    return {"ok": False, "detail": state.get("error") or f"native quota read {status or 'failed'}"}
+
+
 api.register_provider({
     "id": "neon",
     "read": _read_neon, "render": render_neon, "source": SOURCE,
+    "wake": {
+        "what": "one governed host quota_read for the active Neon login",
+        "due": wake_due,
+        "run": wake_run,
+        "ttl": 60,
+        "cooldown": 60,
+        "scope": "provider",
+    },
     "capabilities": {
         "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
