@@ -1,6 +1,6 @@
 # Program Core, session ownership and record kinds
 
-**Beacon tags:** `opc-program-core`, `opc-record-kinds`.
+**Beacon tags:** `opc-program-core`, `opc-record-kinds`, `opc-room-api`.
 **Scope:** the current links from a native session to its program, assigned socket,
 authored work state and local database projections, and the lifecycle facts Program
 Core records about a session (its lifetime class, its claims, its close and its
@@ -10,6 +10,9 @@ forgetting). Native execution and reaping remain separate: see
 Grounded against companion main `63467c22` (U05's Program Core half included; the
 creator rollout as refreshed against `b8c3e2ad`) and NEXUS main `f7d292f3`.
 These are source facts, not an attestation of the code loaded by resident services.
+W1-A adds the lifecycle projection and read-only Room facade below on `erd/w1-a`;
+integration and activation remain separate. The promoted [data inventory](opc-data-map.md)
+retains its dated pre-build baseline.
 
 ## The independent facts
 
@@ -43,7 +46,8 @@ flowchart TD
     OBS --> FEEDS
     AGY --> FEEDS
     FEEDS --> NATIVE["Native phase and ownership / resumability"]
-    NATIVE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
+    NATIVE --> LIFE["rules.session_state over card/1: starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
+    LIFE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
     LC --> CLAIMS["Meta.claims: tenure, base, watch; admitted False"]
     SESSION --> CLAIMS
     SESSION --> VIEW["Meta views with source coverage"]
@@ -51,6 +55,8 @@ flowchart TD
     NOW --> VIEW
     NATIVE --> VIEW
     VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
+    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown"]
+    ROOM --> CLIROOM["oc.sh room: ten compact questions<br/>entity pages 20, changes 100, explicit larger limits and cursors"]
 ```
 
 `vocab` names relationships; it does not allocate a native execution. A session's
@@ -60,13 +66,34 @@ flowchart TD
 
 `vocab.lifetime_class` derives the class from typed launch facts only, and every
 start built through `vocab` stamps it beside the other launch facts (OpenCode
-metadata, Claude and Neon labels). `vocab.class_of` reads it back; an unstamped
-session reads `unknown`, and Meta reads an unstamped Manager as `manager` by its place.
+metadata, Claude and Neon labels). `vocab.class_of` reads it back. Meta projects
+the canonical card's class: Rule C also infers `job` from legacy typed `kind=seat`,
+while genuinely unclassified launch facts read `unknown` and store NULL.
 
 Ownership does not use a session title. `RunningOwners` records conflicting
 registry, metadata and parent evidence rather than silently repairing it.
 `conductor_now` tests the newest bound registry row only; its authored row state
 does not decide liveness, and an unreadable backend means `UNKNOWN`.
+`Meta.step` alone stores schema 6 lifecycle state, class and provenance. Its bounded
+one-time backfill derives quiet older rows from their stored cards. `Meta.holder_live`
+is index-only: starting, open and closed are resumable; ended is not; unread is unknown.
+Room keeps legacy `Reading` separate from canonical card phase and lifecycle, and
+opens file stores with `Store.reader()` only. It reads Meta facts through Meta and
+its index functions, standing tenures and event tails through read-only SQL.
+`Room.turns` delegates to `oc_claude_view.conversation`; it adds no second copy reader.
+`Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
+preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
+member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`
+state without another live lookup. Concrete state filters exclude unknown cards
+and silent backends, scanning onward to fill each page.
+Index-only program reads include the local seal ledger, so seals and reopens are
+immediately visible without Workflowy, runtime or History I/O. `room me --fresh`
+reads the caller's source; strictly indexed `sessions`, `tenures` and `changes`
+reject `--fresh` with `invalid_argument` and exit 2. Turns always read their source copy.
+The five entity lists default to 20 with cursor paging; event changes default to 100
+and report retention resets. Explicit larger limits have no ceiling; message bodies
+require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
+K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
 
 ## What each signal proves
 

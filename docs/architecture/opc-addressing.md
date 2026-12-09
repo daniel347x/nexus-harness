@@ -1,7 +1,7 @@
 # Addressing, 3-backend holder liveness, and launcher paths
 
 **Status:** Current architecture (promoted from `docs/architecture/opc-addressing-after.md` on final Unit U06 behavioral leg `U06-L3`; contract `UnitSpec · U06 addresses, never instances · rev 4 · LOCKED`, `[ap:C7MJ6Y]`, cleared by Takeoff Tower `[ap:Q6SMR7]` and Landing Tower `[ap:5LCTIQ]`).
-**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`).
+**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`, `opc-room-api`).
 **Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
 
 ---
@@ -9,6 +9,14 @@
 ## 1. Unified engine address resolution
 
 Every stored or sent target is an **address** (`manager`, `role:<r>`, `program:[ap:P]`, `socket:[ap:S]`, or `session:<id>` with fallback), resolved in **one** engine module (`engine.seats.address.resolve`, backed by `Seats` + `Meta`). Instance IDs and old pages are accepted at the door only as records that resolve visibly to their current holder or Conductor. `Switchboard._resolve`, `oc_steer`, `oc_ask`, `batch`, and `oc_desk` all consume this one resolver.
+
+W1-A's branch adds defaulted `Resolved.holder_state`, `holder_phase`,
+`holder_state_at`, `holder_state_source` and `end_reason`. `LIVE` continues to mean
+a deliverable or resumable holder, not a running process: a closed Conductor remains
+`LIVE` and displays `closed (resumable)`. An ended newest bound tenure yields
+`NOT_LIVE`, no target session and its own ended provenance, never an older holder.
+Missing lifecycle or silent source evidence is `UNKNOWN`, not idle or live.
+Fresh socket absence is answer-only `ended` with `fresh_socket_gone`, never closed.
 
 ```mermaid
 flowchart TD
@@ -26,6 +34,7 @@ flowchart TD
         DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch"]
         SB["Switchboard._resolve + _wake + _deferred_wakes (index_only=True, SQLite only — zero hot-loop I/O)<br/>thin delegate to address.resolve; wake inserts keep immutable evidence.wake (text+prepared) across deferred->intended;<br/>ResolveStatus.UNKNOWN writes sb_actions state='deferred' (zero Door intent); step()._deferred_wakes drains<br/>state IN ('deferred','intended') with evidence.wake and zero engine_once row, using CAS wake_claim PID+ticks witness<br/>(return_actions._witness/claimant_alive) so live overlapping drains yield, dead crashes recover, and uncertain Door rows stay query-only"]
         DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
+        ROOM["Room.resolve / holder / program (W1-A branch)<br/>oc.sh room: read-only facade over existing owners<br/>uniform coverage, as_of and stale reasons; UNKNOWN exits 5"]
     end
 
     subgraph ONE["ONE Engine Address Resolver (engine/seats/address.py)"]
@@ -49,6 +58,7 @@ flowchart TD
     ASK --> RES
     SB --> RES
     DOCK -.->|"future consumer"| RES
+    ROOM --> RES
 
     RES -->|"manager ingress"| POL --> DOOR
     RES -->|"role / program / socket / live session"| DOOR
@@ -72,7 +82,7 @@ flowchart TD
     subgraph META["Program Core / Meta (Sole 3-Backend Authority)"]
         M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>default fresh=False preserves cold readers (incl. actions._sessions_on);<br/>fresh=True overlays native reads on indexed rows (CLI); index_only=True is strict SQLite-only (keeper)"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(2-backend rules.current_conductor DELETED)"]
-        M_ST["Meta._state / _agy_state + seat_turn.turn_end<br/>3-backend phase & liveness (honest stored-card freshness)"]
+        M_ST["card/1 session_card.phase -> rules.session_state<br/>Meta.step alone persists lifecycle and class; Meta.holder_live is index-only<br/>closed is resumable, ended is not, silent or missing card is UNKNOWN"]
         M_CALL["Meta.calling_session + oc_switchboard._caller<br/>reads CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID"]
     end
 
@@ -103,6 +113,21 @@ flowchart TD
     VN --> ENG
     M_ACT --> SIB
 ```
+
+`Room.open` uses `Store.reader()` without migration or a write transaction.
+Index-only program resolution also reads the local seal ledger, never Workflowy,
+runtime IPC or History, so a sealed program has no live holder and a local reopen
+is visible immediately. `oc.sh room --fresh` refreshes source-backed questions;
+the strictly indexed `sessions`, `tenures` and `changes` verbs reject it with
+`invalid_argument` and exit 2 rather than silently serving stale rows.
+`Room.program`, `sessions`, `tenures`, `socket` and `turns` default to 20 rows and
+accept larger explicit limits with cursors. `Room.changes` follows event IDs with
+default 100 and a retention `reset` flag. Turns use only the existing three-runtime
+`oc_claude_view.conversation` router; unreadable copies produce `copy_unavailable`,
+not an empty transcript, and full bodies require `--body`.
+The existing `oc.sh` auto-dispatch discovers `oc_room.py`; no launcher change is needed.
+These branch changes are not activation evidence and do not migrate existing CLI or App
+callers; K1's `operator_force_closed` card latch reads `ended` / `force_closed`, never a resumable holder until explicit operator reopen clears it.
 
 ---
 

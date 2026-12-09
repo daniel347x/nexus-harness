@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+import base64
 
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep,
                      step_retention_delete)
@@ -55,19 +56,32 @@ SCHEMA = (
      "CREATE INDEX meta_sessions_version ON meta_sessions(version)"),
     # 5 · P3 E3.2: expression index on age for bounded retention steps
     ("CREATE INDEX IF NOT EXISTS meta_sessions_age ON meta_sessions(COALESCE(recency, created, 0))",),
+    # 6 · W1-A: durable lifecycle, separate from a turn's phase and reading.
+    ("ALTER TABLE meta_sessions ADD COLUMN state TEXT",
+     "ALTER TABLE meta_sessions ADD COLUMN lifetime_class TEXT",
+     "ALTER TABLE meta_sessions ADD COLUMN state_at REAL",
+     "ALTER TABLE meta_sessions ADD COLUMN state_source TEXT",
+     "ALTER TABLE meta_sessions ADD COLUMN closed_at REAL",
+     "ALTER TABLE meta_sessions ADD COLUMN ended_at REAL",
+     "ALTER TABLE meta_sessions ADD COLUMN end_reason TEXT",
+     "ALTER TABLE meta_sessions ADD COLUMN decider TEXT",
+     "CREATE INDEX IF NOT EXISTS meta_sessions_state ON meta_sessions(state, backend)",
+     "UPDATE meta_sessions SET socket = '[ap:' || UPPER(socket) || ']' "
+     "WHERE socket IS NOT NULL AND socket != '' AND socket NOT LIKE '[ap:%]'"),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
-                   "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version")
+                   "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
+                   "state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
                    "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
                "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted", "execution_id",
                "message_uuid", "attributed", "note_revision")
-_JSON = {"facts", "problems", "promoted", "registry", "records"}
+_JSON = {"facts", "problems", "promoted", "registry", "records", "state_source", "decider"}
 
 
 def ensure(store) -> None:
@@ -124,8 +138,25 @@ def session(store, sid: str) -> dict | None:
     return _row(rows[0]) if rows else None
 
 
+def socket_handle(value) -> str | None:
+    """Canonical bracketed socket, accepting legacy bare cores at the query and write boundaries."""
+    if value is None or not str(value).strip():
+        return None
+    core = str(value).strip()
+    if core.lower().startswith("[ap:") and core.endswith("]"):
+        core = core[4:-1]
+    return f"[ap:{core.upper()}]"
+
+
+def session_cursor(row) -> str:
+    """Opaque keyset continuation in recency and ID order."""
+    return base64.urlsafe_b64encode(json.dumps([row.get("recency") or row.get("created") or 0, row["id"]])
+                                    .encode()).decode().rstrip("=")
+
+
 def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=None, phase=None,
-             parents=None) -> list[dict]:
+             parents=None, state=None, lifetime_class=None, kind=None, backend=None, limit=None,
+             cursor=None) -> list[dict]:
     where, args = [], []
     if phase is not None:
         where.append("phase=?")
@@ -147,14 +178,33 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
         args.append(program)
     if socket is not None:
         where.append("socket=?")
-        args.append(socket)
+        args.append(socket_handle(socket))
+    for column, value in (("state", state), ("lifetime_class", lifetime_class), ("kind", kind), ("backend", backend)):
+        if value is not None:
+            where.append(f"{column}=?")
+            args.append(value)
     if tracked is not None:
         where.append("tracked=?")
         args.append(1 if tracked else 0)
     if busy is not None:
         where.append("busy=?")
         args.append(1 if busy else 0)
-    sql = "SELECT * FROM meta_sessions" + (f" WHERE {' AND '.join(where)}" if where else "") + " ORDER BY created DESC, id"
+    if cursor is not None:
+        try:
+            age, sid = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            if not isinstance(age, (float, int)) or not isinstance(sid, str):
+                raise ValueError
+        except (ValueError, TypeError, UnicodeError):
+            raise ValueError("invalid session cursor") from None
+        where.append("(COALESCE(recency, created, 0), id) < (?, ?)")
+        args.extend((age, sid))
+    sql = ("SELECT * FROM meta_sessions" + (f" WHERE {' AND '.join(where)}" if where else "")
+           + " ORDER BY COALESCE(recency, created, 0) DESC, id DESC")
+    if limit is not None:
+        if int(limit) < 1:
+            raise ValueError("limit must be positive")
+        sql += " LIMIT ?"
+        args.append(int(limit))
     return [_row(r) for r in _read(store, sql, args)]
 
 
@@ -175,7 +225,7 @@ def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
         return 0
     row = tx.execute("SELECT cursor FROM meta_cursors WHERE feed=?", (VERSION,)).fetchone()
     head = int((row["cursor"] if row else None) or 0)
-    rows = [{**r, "version": head + n} for n, r in enumerate(rows, 1)]
+    rows = [{**r, "socket": socket_handle(r.get("socket")), "version": head + n} for n, r in enumerate(rows, 1)]
     tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok') ON CONFLICT(feed) DO UPDATE SET "
                "cursor=excluded.cursor", (VERSION, str(head + len(rows))))
     tx.execute("INSERT OR IGNORE INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok')",
