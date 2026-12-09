@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -72,6 +73,79 @@ def open_meta(*, write: bool = False):
     except Exception:  # noqa: BLE001 — holders unreadable here: sessions read without their standing tenure
         seats = None
     return Meta(store, seats)
+
+
+# @beacon[
+#   id=oc-meta@open_room,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Open the canonical read-only Room over supplied or owned Meta evidence. Preserve the transient source fallback and bind an optional stdlib Workflowy client only for owned readers; restore the records runner and close only the owned store.,
+# ]
+@contextmanager
+def open_room(*, meta=None, workflowy=None):
+    """Yield real Room over Meta, retaining caller ownership and the cold stdlib host path."""
+    from engine.room import Room
+    owned = meta is None
+    m = open_meta() if owned else meta
+    rec, previous = None, None
+    try:
+        if workflowy is not None and owned:
+            rec = m.feeds.get("records")
+            if rec is not None and hasattr(rec, "_run"):
+                previous = rec._run
+
+                async def _run_with_client(work):
+                    async with workflowy() as wf:
+                        return await work(wf)
+
+                rec._run = lambda work: asyncio.run(_run_with_client(work))
+            else:
+                rec = None
+        yield Room.over(m.store, meta=m, seats=m.seats, clock=m.clock)
+    finally:
+        if rec is not None:
+            rec._run = previous
+        if owned:
+            m.store.close()
+
+
+def _room_holder_verdict(answer, program):
+    """Normalize one holder answer; proved absence precedes its absent lifecycle, never unknown coverage."""
+    from engine.meta.rules import ConductorUnknown
+    err = answer.get("error") or {}
+    if err.get("code") == "invalid_argument":
+        raise ValueError(err.get("message") or "invalid program handle")
+    if err.get("code") == "not_found":
+        return None
+    if err.get("code") == "unknown_coverage":
+        raise ConductorUnknown(f"{program}: {err.get('message') or 'unknown coverage'}")
+    data = answer.get("data") or {}
+    status = data.get("status")
+    if status in ("no_row", "sealed", "not_live", "not_found"):
+        return None
+    if status == "live" and data.get("session") and data.get("state") in ("starting", "open", "closed"):
+        return str(data["session"]), int(data.get("number") or 0)
+    raise ConductorUnknown(f"{program}: {data.get('reason') or data.get('why') or 'holder lifecycle unknown'}")
+
+
+# @beacon[
+#   id=oc-meta@room_holder,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Resolve the newest current Conductor across all three backends through fresh Room holder evidence. Return a known deliverable or closed resumable holder, None for proved absence, and the existing ConductorUnknown for unread lifecycle or store evidence; never substitute an older holder.,
+# ]
+def room_holder(program: str, *, meta=None, workflowy=None) -> tuple[str, int] | None:
+    """The fresh synchronous holder seam for CLI actions and off-thread stdlib host readers."""
+    import sqlite3
+    from engine.meta.rules import ConductorUnknown, program_handle
+    from engine.store import StoreError
+    handle = program_handle(program) or str(program or "").strip()
+    try:
+        with open_room(meta=meta, workflowy=workflowy) as room:
+            answer = room.holder(f"program:{handle}", fresh=True, index_only=False)
+    except (StoreError, sqlite3.Error, OSError) as error:
+        raise ConductorUnknown(f"{program}: {error}") from error
+    return _room_holder_verdict(answer, program)
 
 
 # @beacon[
@@ -715,25 +789,38 @@ def _seal_compare(meta, handle) -> dict:
                                                                                   "workflowy", "linked", "history")}}
 
 
+# @beacon[
+#   id=oc-meta@compare,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Compare existing read-only controls with their current acquisition owners. The conductor control inlines the prior fresh Meta and lightweight Workflowy read beside fresh Room holder resolution, retaining tuple, None and UNKNOWN normalization without either retired shim.,
+# ]
 def compare(meta, reader: str, handle: str) -> dict:
-    """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only.
-
-    ``conductor``: the one current-Conductor rule (``rules.conductor_now``, R9) over C1's own sources
-    (``current_conductor``: the registry, the OpenCode server's sessions, the Claude host's records; the re-export the
-    Claude host and ``oc_ask``/``oc_seat`` call) beside the Conductor a caller may act on now (``rules.acting_conductor``
-    over ``program(p, fresh=True)``: what the steer asks); UNKNOWN on either side reads ``UNKNOWN``."""
+    """Compare existing readers; conductor keeps the old fresh Meta control beside the new Room holder."""
     if reader == "conductor":
-        import oc_common
+        from engine.meta import NoSuchProgram
         from engine.meta.rules import ConductorStatus, ConductorUnknown, acting_conductor
+        m = open_meta()
         try:
-            old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
-            old = tuple(old) if old else None
+            rec = m.feeds.get("records")
+            if rec is not None and hasattr(rec, "_run"):
+                async def _run_with_client(work):
+                    async with _light_workflowy() as wf:
+                        return await work(wf)
+                rec._run = lambda work: asyncio.run(_run_with_client(work))
+            reading = acting_conductor(m.program(handle, fresh=True))
+            old = ((str(reading.tenure["session"]), int(reading.tenure.get("number") or 0)) if reading.tenure else
+                   ("UNKNOWN" if reading.status == ConductorStatus.UNKNOWN else None))
+        except NoSuchProgram:
+            old = None
         except ConductorUnknown:
             old = "UNKNOWN"
-        reading = acting_conductor(meta.program(handle, fresh=True))
-        found, why = reading
-        new = ((found["session"], found["number"]) if found else
-               ("UNKNOWN" if reading.status == ConductorStatus.UNKNOWN else None))
+        finally:
+            m.store.close()
+        try:
+            new = room_holder(handle, meta=meta)
+        except ConductorUnknown:
+            new = "UNKNOWN"
     elif reader == "newest":
         # the newest-bound rule (before M1a, oc_launch's self-resume predecessor and oc_engage.conductor_of, both gone): the
         # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now

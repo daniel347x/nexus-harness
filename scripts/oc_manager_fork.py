@@ -384,14 +384,14 @@ def _wake_input_id(me: str, entry: str) -> str | None:
 
 # @beacon[
 #   id=oc-manager-fork@start_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=An OpenCode Conductor's genuine current-turn self-fork: preserve registry, shellID proof, room and model admission. Adopted delivered returns transfer through the Switchboard verb and wait for their serial action's turn; the existing native transaction launches attempt 1 with the common packet and submits its launch receipts through that verb. Return the engine action to suppress a second caller-owned completion wait. With no transfer, retain the ordinary manual fork unchanged.,
+#   comment=Require fresh Room holder currency before an OpenCode manual Conductor fork. Preserve native identity, shell, room and model proofs, adopted serial actions, common packets and transaction receipts.,
 # ]
 def start_conductor(*, returns, note, variant=None, allow_high_context=False, environ=None, seat=None):
     """Fork the calling OpenCode Conductor where it stands (oc_seat fork --self). The caller (OPENCODE_SESSION_ID) must
     be a top-level session labelled `kind: conductor` (legacy: agent conductor, no kind), not a fork, carrying program
-    and conductor_n, and the live Conductor its program's registry binds (oc_seat.current_conductor). The fork keeps
+    and conductor_n, and the current Conductor Room resolves (oc_meta.room_holder). The fork keeps
     its base's agent, model, level (--variant changes only the level), location and cache; its metadata is §9.4's
     (fork_source conductor, conductor_sid/conductor_id/forked_from the base, R9's returns string, launcher
     oc_seat.fork_self_conductor, row CONDUCTOR.fork) over the copied Conductor keys, with launched_by, quick_program and
@@ -433,7 +433,8 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
         raise refuse(f"{me}'s metadata carries no program and conductor_n")
     program = f"[ap:{core}]"
     try:
-        bound = asyncio.run(oc_seat.current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:
@@ -566,15 +567,15 @@ def start_conductor(*, returns, note, variant=None, allow_high_context=False, en
 
 # @beacon[
 #   id=oc-manager-fork@start_conductor_return,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=An OpenCode Conductor's return-triggered fork (U3 P2, spec [ap:1AJIEE] §6.3-§6.4), reached through oc_seat.start_return_conductor_fork from the engine's armed action: admits only its program's live registry-bound Conductor with a completed turn and an unchanged boundary, then the Manager door's native transaction with the action key as the call (start lock, one action one fork with adoption on replay and an input conflict on a different candidate, allocate before the settled history, the boundary/metadata readback with the source-input race retained never replayed, --variant by set_model, first send of the stored packet through the common prompt, launch PATCH) with the return identity metadata (fork_point return, fork_action/fork_attempt/fork_creation_key/fork_return_ids; no fabricated fork_call or fork_entry). A base whose turn is open raises conductor_fork_return.Pending (the action stays pending, no attempt spent); a settled base whose history moved past the arm raises its BoundaryMoved, and the engine re-arms the same attempt on the current boundary (W10).,
+#   comment=Require fresh Room holder currency before an OpenCode return Conductor fork. Preserve the armed action, native adoption and conflict rules, exact settled-history boundary, variants and input receipts; open turns remain Pending and moved boundaries re-arm through the engine owner.,
 # ]
 def start_conductor_return(*, record, seat=None):
     """Fork an OpenCode Conductor at a worker's return, on the engine's proved return action (oc_seat fork
     --return-action; spec [ap:1AJIEE] §6.3). The base (`record["base"]["id"]`) must be a top-level OpenCode session
     labelled `kind: conductor`, not a fork, carrying the arm's program and conductor_n, and the live Conductor its
-    program's registry binds; its turn must be completed (not busy, no pending inbox input) and its last message
+    program's fresh Room holder names; its turn must be completed (not busy, no pending inbox input) and its last message
     must still be the arm's completed-history boundary. The fork keeps its base's agent, model, level (the action's
     stored variant changes only the level), agent and location; its metadata is the return identity
     (fork_source conductor, fork_point return, fork_action/fork_attempt/fork_creation_key and the JSON-encoded
@@ -611,7 +612,8 @@ def start_conductor_return(*, record, seat=None):
         raise refuse(f"{me}'s metadata does not carry the arm's program and conductor_n")
     program = record["program"]
     try:
-        bound = asyncio.run(oc_seat.current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:

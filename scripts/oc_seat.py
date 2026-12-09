@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
@@ -251,11 +251,19 @@ def manager_session() -> str:
     return str(load_config().get("manager_session") or "?")
 
 
+# @beacon[
+#   id=oc-seat@conductor_of,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Read the fresh canonical Room Conductor holder across all three backends, preserving the optional tuple and the existing lookup-failure note.,
+# ]
 def conductor_of(program: str | None) -> tuple[str, int] | None:
+    """Read the current Room holder with the seat lookup's existing optional-result behavior."""
+    import oc_meta
     if not program:
         return None
     try:
-        return asyncio.run(current_conductor(program))
+        return oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001
         print(f"   (note: conductor lookup for {program} failed: {str(e)[:120]})")
         return None
@@ -4397,16 +4405,16 @@ class EngineConductorFork(ConductorFork):
 
 # @beacon[
 #   id=oc-seat@start_conductor_fork,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=`oc_seat fork --self`'s start (contract [ap:CCKOJZ] §9.2-§9.6, [ap:1AJIEE] §6.3): supports Claude Code, native Antigravity (Neon) and OpenCode Conductors. Refuses in plain words (Nothing started) on missing env, older host (exit 8), non-Conductor/fork caller, unbound registry row, or past room; prints start and beside lines. On any backend whose current wake input delivered returns of an adopted program, the validated call transfers them into the engine's serial handling action (_manual_transfer, _wait_manual_turn) and launches attempt 1 at its turn with the common page prompt; with nothing delivered or no adoption, today's fork unchanged.,
+#   comment=Start a Conductor self-fork across Claude, Neon and OpenCode with fresh Room holder currency before effects. Preserve native binding, room and call proofs, plain refusals, and the existing serial handling action for adopted wake returns.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
     """Fork the calling Conductor where it stands, printed as soon as the host has registered the fork. The Conductor
     is found from this process's environment (CC_CONTEXT_EXECUTION_ID / AGY_CONTEXT_EXECUTION_ID with its private
     binding proving the call comes from inside it, or OPENCODE_SESSION_ID); it must be its program's live bound
-    Conductor (oc_common.current_conductor). Its program and number come from its own labels (program_core,
+    Conductor (oc_meta.room_holder). Its program and number come from its own labels (program_core,
     registry_n), the first message's variant from the root's policy.profile. No socket, no job text, no Workflowy
     write. On any backend whose current wake delivered returns of an adopted program (spec [ap:1AJIEE] §6.3), the same
     validated call transfers them into the engine's serial handling action and launches its attempt 1 when that
@@ -4457,7 +4465,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise conductor_fork_refusal(f"the registry of {program} could not be read "
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
@@ -4750,13 +4759,13 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 
 # @beacon[
 #   id=oc-seat@_start_conductor_fork_agy,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Native Conductor self-fork proves binding and registry identity, resolves explicit versus inherited levels, checks capability and room, and transfers adopted wake episodes to the existing engine action. Otherwise fork with result_required=false, verify choices and deliver the shared prompt.,
+#   comment=Prove native Neon binding and fresh Room holder currency before a self-fork. Preserve explicit versus inherited levels, capability and room checks, adopted wake actions, result_required=false and the shared prompt.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
-    """Native Conductor self-fork; a supplied variant is explicit, the base effort is only inherited."""
+    """Native Conductor self-fork with fresh Room currency; a supplied variant is explicit."""
     me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     binding = env.get("AGY_CONTEXT_BINDING")
     if not me or not binding:
@@ -4787,7 +4796,8 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise conductor_fork_refusal(f"the registry of {program} could not be read "
                                      f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
@@ -4924,8 +4934,14 @@ def _return_forks_of(host, core: str) -> list[dict]:
     return [r for r in (members or {}).values() if oc_backend.conductor_fork(r.get("labels"))]
 
 
+# @beacon[
+#   id=oc-seat@_start_return_conductor_fork_claude,
+#   slice_labels=opc-room-api,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the Claude return arm against its native base and fresh Room holder before adoption or launch. Retain generation and return proofs, receipts, pending turns and the stored common packet.,
+# ]
 def _start_return_conductor_fork_claude(record: dict) -> dict:
-    """The Claude door: the idle base's snapshot, the distinct return proof, the identity labels, the stored packet
+    """The Claude door: fresh Room currency, the idle base's snapshot, return proof, labels and stored packet
     as the first message, and the door's retained receipts. See start_return_conductor_fork."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
@@ -4962,7 +4978,8 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
         raise refuse(f"the arm's base generation {record['base']['generation']} is stale: {me} is at generation "
                      f"{base.get('generation')}")
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:
@@ -5054,9 +5071,15 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
         return {"execution_id": eid}
 
 
+# @beacon[
+#   id=oc-seat@_start_return_conductor_fork_agy,
+#   slice_labels=opc-room-api,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the Neon return arm against its native base and fresh Room holder before adoption or launch. Preserve native generation proofs, conflict and receipt handling, pending busy turns, inherited levels and the common page prompt.,
+# ]
 def _start_return_conductor_fork_agy(record: dict) -> dict:
     """The Antigravity return door (idle base, ``oc_agy.fork(..., fork_self_binding=None)``): validates the arm
-    against the host record and registry, checks adoption/conflict and retained receipts, leaves a busy base pending
+    against the host record and fresh Room holder, checks adoption/conflict and retained receipts, leaves a busy base pending
     (never spending an attempt), resolves explicit versus inherited levels, and delivers the common page prompt."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
@@ -5095,7 +5118,8 @@ def _start_return_conductor_fork_agy(record: dict) -> dict:
         raise refuse(f"the arm's base generation {record['base']['generation']} is stale: {me} is at generation "
                      f"{base.get('generation')}")
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:

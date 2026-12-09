@@ -1111,12 +1111,8 @@ def conducting(native, monkeypatch):
                               "metadata": dict(CONDUCTOR_MD)})
     native.update(bound=(ME, 7), registry=[], roots=[], quick=False, doors=[])
 
-    async def current_conductor(program, **kw):
-        native["registry"].append(program)
-        if isinstance(native["bound"], Exception):
-            raise native["bound"]
-        return native["bound"]
-    monkeypatch.setattr(oc_seat, "current_conductor", current_conductor)
+    from test_oc_seat_conductor_fork import _wire_holder_evidence
+    _wire_holder_evidence(monkeypatch, native, PROG)
 
     def root_is_quick(program):
         native["roots"].append(program)
