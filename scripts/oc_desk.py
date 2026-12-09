@@ -2495,7 +2495,7 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
 
 
 def cmd_import_legacy(args, cfg, *, caller_details=None):
-    """Additive offline importer; existing live command handlers retain their original owners."""
+    """Additive offline importer, optionally carrying Step 4 Manager transition witnesses keyed by session ID."""
     from dataclasses import asdict
     from engine.desk.migrate import import_from_path
     refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
@@ -2503,6 +2503,11 @@ def cmd_import_legacy(args, cfg, *, caller_details=None):
         print("REFUSED: " + refused, file=sys.stderr)
         return 1
     # The engine owns connection acquisition; the importer retains its precondition and schema timing.
+    if getattr(args, "manager_transitions_file", None):
+        transitions = read_json(args.manager_transitions_file)
+        if not isinstance(transitions, dict):
+            raise ValueError("Manager transitions must be a JSON mapping keyed by session ID")
+        cfg = {**cfg, "desk_manager_transitions": transitions}
     result = import_from_path(cfg, flip=args.flip, dry_run=args.dry_run)
     emit(asdict(result), args)
     return 0
@@ -2580,6 +2585,8 @@ def build_parser():
     importer = commands.add_parser("import-legacy")
     importer.add_argument("--flip", action="store_true")
     importer.add_argument("--dry-run", action="store_true")
+    importer.add_argument("--manager-transitions-file", metavar="F",
+                          help="Step 4 JSON mapping: session ID to last_input and confirmed canonical launcher")
     commands.add_parser("sweep")
     for command in ("close", "confirm", "overrule", "wipe"):
         fate = commands.add_parser(command)
@@ -2595,7 +2602,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches unchanged live Desk handlers plus additive offline import-legacy and protocol-gated sweep. Keeps existing exits and maps CutoverNotLive to 75 and CutoverBlocked to 1; no repair scan or nexus-data lock precedes a command's own work.,
+#   comment=Dispatches unchanged live Desk handlers plus offline import-legacy with optional input-bound Step 4 Manager transition witnesses and protocol-gated sweep. Dry-run import reports writer exclusions without self-blocking. Keeps existing exits and maps CutoverNotLive to 75 and CutoverBlocked to 1; no repair scan or nexus-data lock precedes a command's own work.,
 # ]
 def main(argv=None):
     from engine.desk import CutoverNotLive, CutoverBlocked

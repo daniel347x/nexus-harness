@@ -1,11 +1,12 @@
 """Offline, additive Desk import. Only D-4 may execute the flip against real stores."""
 from __future__ import annotations
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, redirect_stderr
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ class ImportSummary:
     phase: str = "pre_cutover"
     already_live: bool = False
     dry_run: bool = False
+    preflight: dict | None = None
 
 
 def _counters(store):
@@ -67,12 +69,20 @@ def _delivery(rec):
     return value if isinstance(value, dict) else {"claim": {"malformed": True}}
 
 
-def _requests(state):
+def _requests(state, *, errors=None):
+    """Read active requests; a dry-run diagnostic sink keeps unreadable rows visible without treating them as valid."""
     rows = []
     for path in sorted((state / "requests/active").glob("*.json")):
         try:
             rec = _read_json(path)
+            if not isinstance(rec, dict) or (rec.get("kind") in DESK_KINDS and not isinstance(rec.get("id"), str)):
+                raise ValueError("Request must be a mapping with a Desk request ID")
         except (ValueError, OSError) as exc:
+            if errors is not None:
+                diagnostic = f"Unreadable active request {path}: {exc}"
+                if diagnostic not in errors:
+                    errors.append(diagnostic)
+                continue
             raise CutoverBlocked(f"Unreadable active request {path}: {exc}") from exc
         if rec.get("kind") in DESK_KINDS:
             rows.append((path, rec))
@@ -117,12 +127,20 @@ def _unit_census():
     return result
 
 
-def _seat_census(store):
-    """Read the existing Meta index through its owner; never construct a writer or refresh during preflight."""
+def _seat_census(store, *, manager_transitions=None):
+    """Read real Meta rows; Step 4 witnesses bind a Manager's current input to the canonical unpinned launcher.
+
+    The optional mapping is keyed by exact session ID, with ``last_input`` and ``launcher`` in each value.
+    It records the runbook's confirmed switch to unpinned oc.sh, not an exemption for the calling Manager.
+    A missing or stale witness leaves an open/resumable Manager in the blocking cohort.
+    """
     from ..meta import index
+    from published_source import stable_entry
     exists = store.read("SELECT 1 FROM engine_schema WHERE name='meta.index'")
     rows = index.sessions(store) if exists else []
-    desks, managers = [], []
+    result = {"active_seats": [], "manager_seats": [], "transitioned_managers": []}
+    transitions = manager_transitions or {}
+    launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     for row in rows:
         facts = row.get("facts") or {}
         labels = row.get("labels") or facts.get("metadata") or facts.get("labels") or {}
@@ -132,27 +150,37 @@ def _seat_census(store):
         if row.get("state") in ("ended", "gone", "archived"):
             continue
         if kind in ("desk", "proxy"):
-            desks.append(row.get("id"))
+            result["active_seats"].append(row.get("id"))
         elif kind == "manager":
-            managers.append(row.get("id"))
-    return desks, managers
+            witness = transitions.get(row["id"])
+            transitioned = (isinstance(witness, dict) and row.get("last_input") is not None
+                            and witness.get("last_input") == row["last_input"] and witness.get("launcher") == launcher)
+            result["transitioned_managers" if transitioned else "manager_seats"].append(row["id"])
+    return result
 
 
-def _preflight(store, state, checks):
+def _preflight(store, state, checks, *, dry_run=False, manager_transitions=None):
+    """Report every exclusion on a read-only rehearsal; enforce the same census before staging or flipping."""
     checks = checks or {}
-    pending = [rec["id"] for _, rec in _requests(state) if rec.get("state") == "pending"]
-    if pending:
+    malformed = []
+    pending = [rec["id"] for _, rec in _requests(state, errors=malformed if dry_run else None)
+               if rec.get("state") == "pending"]
+    if pending and not dry_run:
         raise CutoverBlocked("Pending Desk S10 requests: " + ", ".join(pending))
     defaults = {}
     if "active_seats" not in checks or "manager_seats" not in checks:
-        defaults["active_seats"], defaults["manager_seats"] = _seat_census(store)
+        defaults = _seat_census(store, manager_transitions=manager_transitions)
+    report = {"pending_requests": pending, "malformed_requests": malformed,
+              "transitioned_managers": defaults.get("transitioned_managers", [])}
     for key, reader in (("active_seats", lambda: defaults["active_seats"]),
                         ("units", _unit_census), ("pids", _proc_census),
                         ("manager_seats", lambda: defaults["manager_seats"])):
         value = checks[key] if key in checks else reader()
         value = value() if callable(value) else value
-        if value:
+        report[key] = value
+        if value and not dry_run:
             raise CutoverBlocked(f"Cutover exclusion {key}: {value}")
+    return report
 
 
 @contextmanager
@@ -179,7 +207,7 @@ def _git(repo, *args, input_bytes=None):
     return done.stdout
 
 
-def _generation(repo, state):
+def _generation(repo, state, *, request_errors=None):
     """One pinned tree walk, one batch blob read and one history pass; no per-ruling git show."""
     head = _git(repo, "rev-parse", "HEAD").decode().strip()
     listing = _git(repo, "ls-tree", "-r", "-z", head)
@@ -225,17 +253,25 @@ def _generation(repo, state):
     return {"head": head, "root": root, "tree": tree, "archived": archived, "archive_commit": archive_commit,
             "paths": selected, "blobs": bodies,
             "commits": commits, "runs": runs, "counters": _read_json(state / "counters.json", {}),
-            "requests": _requests(state)}
+            "requests": _requests(state, errors=request_errors)}
 
 
 def _target(rec):
     d, p = _delivery(rec), _mapping(rec.get("payload"))
     argv = d.get("argv")
     target = p.get("to") or d.get("target_address")
+    if argv is not None and (not isinstance(argv, list) or not all(isinstance(a, str) for a in argv)):
+        return None
     if isinstance(argv, list):
-        if "--manager" in argv:
-            i = argv.index("--manager")
-            target = "role:" + (argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else "primary")
+        managers = [a for a in argv if a == "--manager" or a.startswith("--manager=")]
+        if managers:
+            if len(managers) != 1:
+                return None
+            option = managers[0]
+            i = argv.index(option)
+            value = (option.split("=", 1)[1] if "=" in option else
+                     argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else "current")
+            target = "role:" + value
         elif argv and isinstance(argv[0], str) and not argv[0].startswith("-"):
             target = argv[0]
         elif "--sid" in argv:
@@ -246,21 +282,35 @@ def _target(rec):
 
 
 def is_old_standing_role(rec, *, seats=None) -> bool:
-    """Old role transport was not bound by S10's hook. Ambiguous syntax is standing, never proved unsent."""
+    """Primary Manager sends use the direct hook even with Seats; other roles and ambiguous syntax do not."""
     d, p = _delivery(rec), _mapping(rec.get("payload"))
     if "_standing_role" in rec:
         return rec["_standing_role"]
     argv = d.get("argv")
-    if argv is not None and not isinstance(argv, list):
+    if argv is not None and (not isinstance(argv, list) or not all(isinstance(a, str) for a in argv)):
         return True
-    if (str(p.get("to") or "").startswith("role:")
-            or any(isinstance(a, str) and a.startswith("role:") for a in (argv or []))):
-        return True
-    if isinstance(argv, list) and "--manager" in argv and _target(rec) == "role:allocator":
+    roles = [str(p.get("to") or ""), str(d.get("target_address") or ""), *(argv or [])]
+    if any(a.startswith("role:") and a != "role:primary" for a in roles):
         return True
     target = _target(rec)
     if not target:
         return True
+    if target == "role:primary":
+        # This exemption must precede Seats.resolve: primary resolves to kind='role' too,
+        # but its transport is run_manager, not the old unbound standing-role sender.
+        if not isinstance(argv, list):
+            return True
+        import oc_steer
+        try:
+            with redirect_stderr(io.StringIO()):
+                args = oc_steer.build_parser().parse_args(
+                    argv if any(a == "--file" or a.startswith("--file=") for a in argv)
+                    else [*argv, "--file", "unused"])
+        except SystemExit:
+            return True
+        return (args.sid is not None or args.manager not in (None, "primary")
+                or args.program not in (None, "role:primary")
+                or bool(args.manager and args.program))
     if seats is not None:
         try:
             return seats.resolve(target).kind == "role"
@@ -690,26 +740,35 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import behind run, writer, ingest and request locks, with read-only census and exact cutover exclusions. Staging never moves files or changes the pre-cutover protocol; final Phase 2 rebuilds every staged table and sequence witness from one pinned Git and frozen local generation while preserving store_id. One archive commit precedes the durable phase4_moving marker and resumable per-request moves, then the exact protocol flips live. Imported S10 routes and native receipt states determine retry eligibility; post-live reruns are read-only and legacy ambiguity is never automatically resent.,
+#   comment=Offline Desk import with real Meta census and input-bound canonical-launcher witnesses for Step 4 Manager transitions. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Primary Manager S10 sends remain direct with Seats present; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:
-    """Build the additive data or execute D-4's five-phase machine. No operational caller runs this in D-1."""
+    """Build D-4's import; cfg.desk_manager_transitions carries the optional Step 4 witness mapping.
+
+    Dry runs report census without enforcing writer exclusion or taking locks. A witness value names the
+    exact Meta last_input and the canonical unpinned launcher confirmed for that session by the operator.
+    """
     from oc_export_git import Repo
     at, state = _now(now_ms), Path(cfg["state_dir"])
+    manager_transitions = cfg.get("desk_manager_transitions")
+    if manager_transitions is not None and not isinstance(manager_transitions, dict):
+        raise ValueError("Manager transitions must be a mapping keyed by session ID")
     counters = _counters(store)
     live = counters.get("cutover_state", {})
     if (live.get("value"), live.get("text_value")) == (PROTOCOL_VERSION, "live"):
         return ImportSummary(already_live=True, phase="live", dry_run=dry_run)
     repo = Repo(Path(cfg["nexus_data"]))
+    preflight = None
     # A failing census does not even create lock scaffolding, a schema or source files.
     if check_preconditions:
-        _preflight(store, state, preflight_checks)
+        preflight = _preflight(store, state, preflight_checks, dry_run=dry_run,
+                               manager_transitions=manager_transitions)
     with ExitStack() as stack:
         if not dry_run and (flip or check_preconditions):
             stack.enter_context(_locks(repo, state))
             if check_preconditions:
-                _preflight(store, state, preflight_checks)
+                _preflight(store, state, preflight_checks, manager_transitions=manager_transitions)
         counters = _counters(store)
         live = counters.get("cutover_state", {})
         if (live.get("value"), live.get("text_value")) == (PROTOCOL_VERSION, "live"):
@@ -718,7 +777,8 @@ def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=
         run_id = counters.get("cutover_run_id", {}).get("text_value")
         gen, good, errors = None, [], []
         if phase != "phase4_moving":
-            gen = _generation(repo, state)
+            gen = _generation(repo, state, request_errors=(preflight or {}).get("malformed_requests", [])
+                              if dry_run else None)
             if gen["archived"] and counters.get("import_rulings_tree", {}).get("text_value"):
                 if counters["import_rulings_tree"]["text_value"] != gen["tree"]:
                     raise CutoverBlocked("Already archived ruling tree does not match the previous import")
@@ -726,11 +786,11 @@ def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=
                     raise CutoverBlocked("Already archived modes do not match the previous import")
             good, errors = _prepare(gen)
             total = len(good) + len(errors)
-            if any(rec.get("state") == "pending" for _, rec in gen["requests"]):
+            if not dry_run and any(rec.get("state") == "pending" for _, rec in gen["requests"]):
                 raise CutoverBlocked("Pending Desk S10 request in frozen generation")
             if dry_run:
                 return ImportSummary(imported_rulings=len(good), import_errors=len(errors), total_md=total,
-                                     pinned_head=gen["head"], dry_run=True)
+                                     pinned_head=gen["head"], dry_run=True, preflight=preflight)
             _resolve_old_routes(store, gen)
             desk, run_id = Desk(store), str(uuid.uuid4())
             if flip:

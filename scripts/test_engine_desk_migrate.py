@@ -13,6 +13,7 @@ import pytest
 
 from engine.desk import Desk, CutoverBlocked, import_legacy, is_old_standing_role
 from engine.store import Store
+from engine.seats import Seats
 from memory import formats
 from test_engine_desk import ruling_payload, NOW, RUN, SESSION
 
@@ -79,6 +80,191 @@ def snapshot_files(root):
 def snapshot_db(desk):
     tables = [r[0] for r in desk.store.read("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'desk_%'")]
     return {t: [tuple(r) for r in desk.store.read("SELECT * FROM " + t + " ORDER BY rowid")] for t in tables}
+
+
+def meta_seat(store, *, kind="manager", state="open", sid=SESSION, last_input="input-step-4"):
+    """Populate the real Meta schema through its owner; never replace the seat census."""
+    from engine.meta import index
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [{"id": sid, "backend": "claude", "kind": kind, "state": state,
+                                 "created": NOW / 1000 - 3600, "last_input": last_input,
+                                 "facts": {"labels": {"kind": kind, "memory_role": kind}}}])
+    return index.session(store, sid)
+
+
+def manager_witness(row):
+    from published_source import stable_entry
+    return {row["id"]: {"last_input": row["last_input"],
+                        "launcher": str(stable_entry("scripts/oc.sh", origin=migrate.__file__))}}
+
+
+@pytest.mark.parametrize("kind,state,key", [
+    ("desk", "open", "active_seats"), ("proxy", "open", "active_seats"),
+    ("manager", "open", "manager_seats"), ("manager", "closed", "manager_seats"),
+])
+def test_cutover_real_untransitioned_seats_still_block_flip_without_mutation(
+        legacy, monkeypatch, kind, state, key):
+    desk, cfg, _, path = legacy
+    meta_seat(desk.store, kind=kind, state=state)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", SESSION)  # The calling Manager gets no blanket exemption.
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    before_db, before_files = snapshot_db(desk), snapshot_files(Path(cfg["state_dir"]))
+    head = git(Path(cfg["nexus_data"]), "rev-parse", "HEAD")
+    with pytest.raises(CutoverBlocked, match=key):
+        import_legacy(desk.store, cfg, flip=True, now_ms=NOW)
+    assert snapshot_db(desk) == before_db and snapshot_files(Path(cfg["state_dir"])) == before_files
+    assert git(Path(cfg["nexus_data"]), "rev-parse", "HEAD") == head and path.exists()
+
+
+def test_cutover_dry_run_reports_live_manager_pending_and_malformed_without_locks_or_writes(legacy, monkeypatch):
+    desk, cfg, p, path = legacy
+    meta_seat(desk.store)
+    monkeypatch.setenv("OPENCODE_SESSION_ID", SESSION)
+    monkeypatch.setattr(migrate, "_unit_census", lambda: ["oc-export.service"])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [{"pid": 42, "script": "oc_desk.py"}])
+    monkeypatch.setattr(migrate, "_locks", lambda *args: pytest.fail("Dry run acquired cutover locks."))
+    write(Path(cfg["state_dir"]) / "requests/active/001-request-1.json", request(p, outer="pending"))
+    (Path(cfg["state_dir"]) / "requests/active/002-malformed.json").write_text("{broken", encoding="utf-8")
+    path.with_name("DR-20261202-002.md").write_text("Malformed ruling.\n", encoding="utf-8")
+    repo = Path(cfg["nexus_data"])
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add malformed dry-run fixture")
+    before_db, before_files, head = snapshot_db(desk), snapshot_files(Path(cfg["state_dir"])), git(repo, "rev-parse", "HEAD")
+    with Store.reader(desk.store.path) as reader:
+        result = import_legacy(reader, cfg, dry_run=True, now_ms=NOW)
+    assert result.dry_run and (result.imported_rulings, result.import_errors, result.total_md) == (1, 1, 2)
+    assert result.preflight["manager_seats"] == [SESSION]
+    assert result.preflight["pending_requests"] == ["request-1"]
+    assert len(result.preflight["malformed_requests"]) == 1
+    assert "002-malformed.json" in result.preflight["malformed_requests"][0]
+    assert result.preflight["units"] == ["oc-export.service"]
+    assert result.preflight["pids"] == [{"pid": 42, "script": "oc_desk.py"}]
+    assert snapshot_db(desk) == before_db and snapshot_files(Path(cfg["state_dir"])) == before_files
+    assert git(repo, "rev-parse", "HEAD") == head and path.exists()
+
+
+@pytest.mark.parametrize("calling_manager", [False, True])
+def test_cutover_real_transitioned_manager_allows_dry_run_and_flip(legacy, monkeypatch, calling_manager):
+    desk, cfg, _, path = legacy
+    row = meta_seat(desk.store)
+    if calling_manager:
+        monkeypatch.setenv("OPENCODE_SESSION_ID", row["id"])
+    cfg = {**cfg, "desk_manager_transitions": manager_witness(row)}
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    before_db = snapshot_db(desk)
+    dry = import_legacy(desk.store, cfg, dry_run=True, now_ms=NOW)
+    assert dry.preflight["manager_seats"] == [] and dry.preflight["transitioned_managers"] == [row["id"]]
+    assert snapshot_db(desk) == before_db
+    result = import_legacy(desk.store, cfg, flip=True, now_ms=NOW)
+    assert result.phase == "live" and desk.cutover_status() == (1, "live") and not path.exists()
+
+
+@pytest.mark.parametrize("defect", ["missing", "other_session", "stale_input", "pinned_launcher", "malformed"])
+def test_cutover_manager_witness_does_not_hide_an_untransitioned_or_resumable_manager(legacy, monkeypatch, defect):
+    desk, cfg, _, _ = legacy
+    row = meta_seat(desk.store, state="closed")
+    witness = manager_witness(row)
+    if defect == "missing":
+        witness = {}
+    elif defect == "other_session":
+        witness = {"cc-other-manager": witness[row["id"]]}
+    elif defect == "stale_input":
+        witness[row["id"]]["last_input"] = "prior-input"
+    elif defect == "pinned_launcher":
+        witness[row["id"]]["launcher"] = "/var/lib/opencode-companion/runtime/commits/old/scripts/oc.sh"
+    else:
+        witness[row["id"]] = "Not a transition witness."
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    with pytest.raises(CutoverBlocked, match="manager_seats"):
+        import_legacy(desk.store, {**cfg, "desk_manager_transitions": witness}, flip=True, now_ms=NOW)
+
+
+def test_cutover_transitioned_primary_does_not_exempt_other_managers_or_desk_seats(legacy, monkeypatch):
+    desk, cfg, _, _ = legacy
+    row = meta_seat(desk.store)
+    meta_seat(desk.store, sid="cc-standby-manager", state="closed")
+    meta_seat(desk.store, sid="cc-live-proxy", kind="proxy")
+    cfg = {**cfg, "desk_manager_transitions": manager_witness(row)}
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    dry = import_legacy(desk.store, cfg, dry_run=True, now_ms=NOW)
+    assert dry.preflight["manager_seats"] == ["cc-standby-manager"]
+    assert dry.preflight["active_seats"] == ["cc-live-proxy"]
+    with pytest.raises(CutoverBlocked, match="active_seats"):
+        import_legacy(desk.store, cfg, flip=True, now_ms=NOW)
+
+
+def test_cutover_cli_carries_real_manager_transition_witness_to_importer(legacy, monkeypatch, tmp_path):
+    import oc_desk
+    desk, cfg, _, _ = legacy
+    row = meta_seat(desk.store)
+    witness_file = tmp_path / "manager-transitions.json"
+    write(witness_file, manager_witness(row))
+    opened = Store.open
+    monkeypatch.setattr(Store, "open", lambda: opened(desk.store.path))
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    args = oc_desk.build_parser().parse_args(
+        ["import-legacy", "--flip", "--manager-transitions-file", str(witness_file), "--json"])
+    assert oc_desk.cmd_import_legacy(args, cfg, caller_details=lambda: {"category": "manager"}) == 0
+    assert desk.cutover_status() == (1, "live")
+
+
+@pytest.mark.parametrize("argv,to,expected", [
+    (["--manager", "primary"], None, False),
+    (["--desk", "001", "--manager", "primary", "--asks"], None, False),
+    (["--manager=primary", "--asks"], None, False),
+    (["role:primary", "--asks"], None, False),
+    (["--asks"], "role:primary", False),
+    (["--manager", "allocator"], None, True),
+    (["role:allocator"], None, True),
+    (["role:inbox"], None, True),
+    (["--manager", "primary"], "role:allocator", True),
+    (["--manager", "primary", "role:allocator"], None, True),
+    (["--manager", "primary", "--sid", SESSION], None, True),
+    (["--manager"], None, True),
+    (["--manager", "primary", "--manager", "primary"], None, True),
+    (["--manager", 123], None, True),
+    (["--manager", "primary", "--unknown-option"], None, True),
+    (["--unknown-option"], "role:primary", True),
+    ("--manager primary", None, True),
+    (None, "role:primary", True),
+])
+def test_primary_route_exemption_matches_with_and_without_real_seats(argv, to, expected):
+    rec = request({"id": "DR-20261202-001", "outcome": "to-manager"})
+    rec["delivery"]["argv"] = argv
+    if to is not None:
+        rec["payload"]["to"] = to
+    with Store.memory() as store:
+        seats = Seats(store)
+        assert is_old_standing_role(rec) is expected
+        assert is_old_standing_role(rec, seats=seats) is expected
+
+
+@pytest.mark.parametrize("manager,outer,receipt,state,expected_legacy,error", [
+    ("primary", "delivering", None, "pending", 0, None),
+    ("primary", "delivered", {"state": "failed", "output": "No native send."}, "failed", 0, None),
+    ("allocator", "delivering", None, "uncertain", 1, "legacy_s10_unbound_standing_role_delivering"),
+])
+def test_primary_route_full_import_uses_real_seats_before_s10_classification(
+        legacy, manager, outer, receipt, state, expected_legacy, error):
+    desk, cfg, p, path = legacy
+    if manager == "primary":
+        p["outcome"] = "to-manager"
+        path.write_text(formats.render_ruling(p), encoding="utf-8")
+        git(Path(cfg["nexus_data"]), "add", ".")
+        git(Path(cfg["nexus_data"]), "commit", "-m", "Seed primary Manager pass-up")
+    rec = request(p, outer=outer, receipt=receipt)
+    rec["delivery"]["argv"] = ["--manager", manager, "--asks"]
+    write(Path(cfg["state_dir"]) / "requests/active/001-request-1.json", rec)
+    import_legacy(desk.store, cfg, check_preconditions=False, now_ms=NOW)
+    row = desk.store.read("SELECT * FROM desk_deliveries")[0]
+    assert (row["state"], row["legacy_imported"], row["last_error"]) == (state, expected_legacy, error)
+    assert row["dispatched_message_id"] is None
 
 
 def test_read_only_dry_run_and_nonflip_staging_move_no_requests_or_git(legacy):

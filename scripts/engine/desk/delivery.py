@@ -1,11 +1,15 @@
 """Attempt-fenced Desk delivery and query-only recovery, built without activating a live Desk caller."""
 from __future__ import annotations
 
+import asyncio
+from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 
 from ..door import Door, Receipt
@@ -28,6 +32,24 @@ class DeliveryOutcome:
 
 def is_standing_role_target(target: str) -> bool:
     return str(target).startswith("role:")
+
+
+def _is_definite_pre_send_refusal(rc: int, output: str) -> bool:
+    """Only an explicit unsent refusal permits clearing an already bound native identity."""
+    return bool(rc and re.search(
+        r"NOT SENT:|nothing of this message reached|nothing was sent|nothing was delivered|nothing sent|REFUSED:",
+        output or "", re.I))
+
+
+def _send_state(rc: int, output: str) -> str:
+    """Classify the steer owner's receipt without depending on the retiring legacy Desk caller."""
+    if re.search(r"NOT confirmed|unknown Send outcome|receipt .* has state (?:consumption_)?unknown", output, re.I):
+        return "uncertain"
+    if rc:
+        return "failed"
+    if re.search(r"log(?:ged)? only", output, re.I):
+        return "logged"
+    return "queued" if re.search(r"\b(queued|pending)\b", output, re.I) else "delivered"
 
 
 def process_alive(pid, start_ticks) -> bool:
@@ -89,10 +111,10 @@ def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=Fa
 #   id=engine-desk@DeliverySeam,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Claims native Desk obligations with immutable first-claim age and the shared three-kind validity predicate. Direct steer binds exact identity and hash through an attempt-fenced pre-write callback; standing roles enter Seats.deliver with the real read-only Act guard. Recovery uses bound native or Door receipts query-only, permits only the contracted young no-intent or proved predecessor handover retry, and stops exhausted retries with one standing alert. Never auto-sends imported legacy rows.,
+#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback; Manager pass-ups and notices always ask the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
 # ]
 class DeliverySeam:
-    """Own delivery effects, not ruling authority. Desk's transaction and sequence allocator remain canonical."""
+    """Own delivery effects and steer receipts, not ruling authority or the retiring legacy CLI helpers."""
 
     def __init__(self, desk: Desk, *, seats: Seats | None = None, steer_fn=None, look_fn=None,
                  standing_fn=None, extra_guard=None):
@@ -207,29 +229,45 @@ class DeliverySeam:
             run = dict(snap.read("SELECT * FROM desk_runs WHERE run_id=?", (row["run_id"],))[0])
             ruling = snap.read("SELECT outcome FROM desk_rulings WHERE ruling_id=?", (row["ruling_id"],))
         label = row["voice_label"] or run["desk_label"] or "Desk"
-        rules = bool(ruling and ruling[0][0] != "returned")
+        rules = row["kind"] == "ruling_to_program" and bool(
+            ruling and ruling[0][0] in ("settled", "going-ahead", "decided"))
         who = {"kind": "desk", "label": label, "reply": None, "conversation": run["desk_session"]}
-        nnn = label.removeprefix("Desk-")
+        number = re.fullmatch(r"Desk-([0-9]+)", label)
+        nnn = number.group(1) if number else None
         under = oc_steer.DESK_PERMISSION if rules else None
         voice = oc_steer.voice(who, rules, nnn, under)
         return {"sender": voice["sender"], "under": voice["under"], "reply": voice["reply"],
                 "via": voice.get("via"), "rules": rules, "nnn": nnn, "who": who}, voice["kind"]
 
     def _direct(self, row, at):
-        import oc_desk
         import oc_steer
         label, _ = self._voice(row)
         # A short-lived input file is only the existing steer's text input, not a second delivery store.
         with tempfile.TemporaryDirectory(prefix="desk-send-") as folder:
             path = Path(folder) / "message.txt"
             path.write_text(row["message_text"], encoding="utf-8")
-            argv = [row["target_address"], "--desk", label["nnn"], "--queue", "--file", str(path)]
+            argv = (["--manager", "primary"] if row["kind"] in ("ruling_to_manager", "card_notice")
+                    and row["target_address"] == "role:primary" else [row["target_address"]])
+            if label["nnn"] is not None:
+                argv += ["--desk", label["nnn"]]
+            argv += ["--queue", "--file", str(path)]
             argv += ["--rules", "--under", oc_steer.DESK_PERMISSION] if label["rules"] else ["--asks"]
             if row["fallback_program"]:
                 argv += ["--fallback-program", row["fallback_program"]]
             try:
-                rc, output = (self.steer_fn or oc_desk.steer)(
-                    argv, on_dispatch=self._on_dispatch(row, at))
+                on_dispatch = self._on_dispatch(row, at)
+                if self.steer_fn is not None:
+                    rc, output = self.steer_fn(argv, on_dispatch=on_dispatch)
+                else:
+                    buf = io.StringIO()
+                    with redirect_stdout(buf), redirect_stderr(buf):
+                        try:
+                            ns = oc_steer.build_parser().parse_args(argv)
+                            ns.on_dispatch = on_dispatch
+                            rc = asyncio.run(oc_steer.run(ns))
+                        except SystemExit as exc:
+                            rc = exc.code if isinstance(exc.code, int) else 1
+                    output = buf.getvalue()
             except DeliveryFenced:
                 raise
             except Exception as exc:
@@ -237,10 +275,10 @@ class DeliverySeam:
                 if current["dispatched_message_id"] is not None:
                     return self.reconcile(row["delivery_key"], now_ms=at)
                 return self._settle(row["delivery_key"], "failed", at, attempt=row["attempt_seq"], detail=str(exc))
-        state = oc_desk.send_state(rc, output)
+        state = _send_state(rc, output)
         current = self._row(row["delivery_key"])
         if state == "failed" and current["dispatched_message_id"] is not None:
-            if not oc_desk._is_definite_pre_send_refusal(rc, output):
+            if not _is_definite_pre_send_refusal(rc, output):
                 state = "uncertain"
         return self._settle(row["delivery_key"], state, at, attempt=row["attempt_seq"], detail=output,
                             native=state, clear_binding=state == "failed")
