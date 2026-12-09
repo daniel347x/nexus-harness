@@ -41,6 +41,18 @@ def _sandbox_cfg(tmp_path: Path) -> tuple[Path, dict, Path, Path]:
 
 # ---------------------------------------------------------------- package & real config/backup.json v2
 
+def test_six_hour_lock_wait_seconds_loads_and_defaults(tmp_path):
+    """W1: six_hour_lock_wait_seconds comes from config/backup.json and defaults to 3600 when absent."""
+    cfg_path, raw, _home, dec_dir = _sandbox_cfg(tmp_path)
+    raw["six_hour_lock_wait_seconds"] = 1234
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 1234
+
+    raw.pop("six_hour_lock_wait_seconds")
+    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 3600
+
+
 def test_backup_package_exports_catalog_and_decisions():
     assert backup.catalog is bc
     assert backup.decisions is bd
@@ -54,6 +66,7 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     assert cat.schema_version == 2
     assert "inline_sqlite_max_bytes" not in cat.raw
     assert cat.daily_lock_wait_seconds == 900
+    assert cat.six_hour_lock_wait_seconds == 3600
     assert cat.library_lock_wait_seconds == 3600
     assert cat.verify_lock_wait_seconds == 3600
     assert cat.universal_excludes == ("*.lock", "*.pid", "*.tmp", "*.part")

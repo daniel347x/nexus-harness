@@ -1,12 +1,16 @@
 """Real-ext4, real-SQLite & real-Git end-to-end tests for scripts/backup/engine.py (MasterSpec [ap:K22O85])."""
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -458,3 +462,220 @@ def test_scan_unaccounted_persistence_active_holder_and_verify_delete_receipts(t
     vcode_bad, ventry_bad = run_verify(cat, _ports(t0 + timedelta(minutes=15)))
     assert vcode_bad == 1
     assert ventry_bad["checks"]["delete_receipts"]["status"] == "failed"
+
+
+# ---------------------------------------------------------------- W1: 6h real lock wait ([ap:QUGRSG])
+
+
+def test_six_hour_lock_wait_seconds_selected_for_6h_and_waits_out_daily_overlap(tmp_path, monkeypatch):
+    """W1: 6h waits six_hour_lock_wait_seconds (not daily's 900 s), and succeeds when a holder leaves after daily's wait."""
+    cat, _cfg, _home, _local, _state, _dec = _make_engine_fixture(tmp_path)
+    cat = dataclasses.replace(
+        cat,
+        daily_lock_wait_seconds=0.1,
+        six_hour_lock_wait_seconds=1.0,
+        groups={**cat.groups, "A": dataclasses.replace(cat.groups["A"], tiers=("15m", "daily", "6h"))},
+    )
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    waits: list[tuple[str, float]] = []
+    real_run_lock = vault.run_lock
+
+    @contextlib.contextmanager
+    def spy_lock(cat_, wait_seconds, tier):
+        waits.append((tier, wait_seconds))
+        with real_run_lock(cat_, wait_seconds, tier) as lock:
+            yield lock
+
+    monkeypatch.setattr(engine, "run_lock", spy_lock)
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with real_run_lock(cat, 0, "15m"):
+            held.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert held.wait(10)
+    threading.Timer(0.4, release.set).start()
+    began = time.monotonic()
+    code, entry = run_tier(cat, "6h", _ports(t0))
+    elapsed = time.monotonic() - began
+    release.set()  # in case the run finished before the timer fired
+    thread.join(10)
+
+    assert code == 0, entry
+    assert waits == [("6h", 1.0)]  # six_hour_lock_wait_seconds, never daily_lock_wait_seconds (0.1)
+    assert entry["outcome"] in ("ok", "degraded"), entry
+    assert entry["outcome"] != "skipped"
+    assert elapsed >= 0.3  # waited past daily's 0.1 s instead of busy-skipping
+    assert "-6h" in entry["snapshot"]
+
+
+# ---------------------------------------------------------------- W2: Library catch-up under tier="library" ([ap:QUGRSG])
+
+
+def test_library_catch_up_releases_tier_lock_and_runs_as_library(tmp_path, monkeypatch):
+    """W2: 1h --library-catch-up closes/releases its tier lock, then builds under run.lock tier=library with live current-run."""
+    cat, _cfg, _home, local_root, state_dir, _dec = _make_engine_fixture(tmp_path, with_library=True)
+    cat = dataclasses.replace(
+        cat,
+        groups={**cat.groups, "A": dataclasses.replace(cat.groups["A"], tiers=("15m", "daily", "1h"))},
+    )
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)  # 07:00 local: past 05:15, outside SyncBack's 08:45-09:15 window
+    assert engine.library_due(cat, t0) is True
+
+    def current_run() -> dict:
+        return json.loads((local_root / "receipts" / "current-run.json").read_text(encoding="utf-8"))
+
+    acquisitions: list[tuple[str, float, dict | None]] = []
+    locked_seen: dict[str, dict] = {}
+    real_run_lock = vault.run_lock
+
+    @contextlib.contextmanager
+    def spy_lock(cat_, wait_seconds, tier):
+        try:
+            before: dict | None = current_run()
+        except FileNotFoundError:
+            before = None
+        acquisitions.append((tier, wait_seconds, before))
+        with real_run_lock(cat_, wait_seconds, tier) as lock:
+            yield lock
+
+    def fake_library_locked(cat_, root_, started_, entry_, weekly_, dry_run_, ports_):
+        locked_seen["lock"] = json.loads((state_dir / "run.lock").read_text(encoding="utf-8"))
+        locked_seen["current"] = current_run()
+        entry_.update(outcome="ok", finished_at=engine.iso(ports_.clock.utc_now()))
+        return 0, entry_
+
+    published: list[tuple[str | None, str | None, str | None]] = []
+    real_publish = health.publish_health
+
+    def spy_publish(verdict, root_, **kwargs):
+        doc = json.loads((Path(root_) / "receipts" / "current-run.json").read_text(encoding="utf-8"))
+        published.append((verdict.published_by_tier, doc.get("state"), doc.get("tier")))
+        return real_publish(verdict, root_, **kwargs)
+
+    monkeypatch.setattr(engine, "run_lock", spy_lock)
+    monkeypatch.setattr(engine, "_library_locked", fake_library_locked)
+    monkeypatch.setattr(engine, "publish_health", spy_publish)
+
+    code, entry = run_tier(cat, "1h", _ports(t0), library="catch-up")
+    assert code == 0, entry
+
+    # (a) run.lock's holder names the Library build, never the 1h tier.
+    assert locked_seen["lock"]["tier"] == "library"
+    assert locked_seen["lock"]["pid"] == os.getpid()
+    # (b) current-run.json reports the live Library build, never "finished" underneath it.
+    assert locked_seen["current"]["state"] == "running"
+    assert locked_seen["current"]["tier"] == "library"
+
+    # W2 postcondition 1: the 1h lock was released, and its current-run.json closed, BEFORE Library work began.
+    assert [(tier, doc and doc.get("state"), doc and doc.get("tier")) for tier, _wait, doc in acquisitions] == [
+        ("1h", None, None),
+        ("library", "finished", "1h"),
+    ]
+    assert acquisitions[1][1] == 0  # catch-up waits 0 s: it never blocks behind a Library run
+
+    # (c) a concurrent 15m busy check at +45 min sees an expected skip and exit 0 (not the 40-min default failure).
+    holder = dict(locked_seen["lock"], started_at=engine.iso(t0))
+    skip_code, skip_entry = engine._busy_skip(
+        cat,
+        {"busy": True, "holder": holder},
+        {"snapshot": "20261209T1245Z-15m", "tier": "15m", "started_at": engine.iso(t0 + timedelta(minutes=45))},
+        local_root,
+        "probe 15m",
+        t0 + timedelta(minutes=45),
+    )
+    assert (skip_code, skip_entry["outcome"], skip_entry["expected"]) == (0, "skipped", True)
+    assert skip_entry["holder"]["tier"] == "library"
+
+    # (d) the post-Library health publish happens only after current-run.json is closed to "finished".
+    assert ("library", "finished", "library") in published
+    assert not [p for p in published if p[0] == "library" and p[1] != "finished"]
+
+    # The tier entry keeps the Library summary and the catch-up ran through run_library.
+    assert entry["library"]["outcome"] == "ok"
+    assert acquisitions[0][0] == "1h" and acquisitions[1][0] == "library"
+
+
+def test_library_catch_up_fast_path_when_not_due_writes_nothing(tmp_path, monkeypatch):
+    """W2: catch_up=True with library_due False takes no run.lock and touches no current-run.json."""
+    cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path, with_library=True)
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    receipts = local_root / "receipts"
+    receipts.mkdir(parents=True, exist_ok=True)
+    (receipts / "current-run.json").write_text(json.dumps({"state": "sentinel", "tier": "sentinel"}), encoding="utf-8")
+    before = (receipts / "current-run.json").read_bytes()
+
+    calls: list[str] = []
+
+    @contextlib.contextmanager
+    def spy_lock(cat_, wait_seconds, tier):
+        calls.append(tier)
+        yield {"busy": False}
+
+    monkeypatch.setattr(engine, "run_lock", spy_lock)
+    monkeypatch.setattr(engine, "library_due", lambda cat_, now: False)
+
+    assert run_library(cat, _ports(t0), catch_up=True) == (0, None)
+    assert calls == []
+    assert (receipts / "current-run.json").read_bytes() == before
+    assert not (receipts / "library-last-run.json").exists()
+
+
+def test_library_catch_up_clean_skip_when_library_already_holds_lock(tmp_path, monkeypatch):
+    """W2: catch-up waits 0 s and clean-skips (exit 0) when run.lock is already held as tier="library"."""
+    cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path, with_library=True)
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    assert engine.library_due(cat, t0) is True
+    receipts = local_root / "receipts"
+    receipts.mkdir(parents=True, exist_ok=True)
+    (receipts / "current-run.json").write_text(json.dumps({"state": "sentinel", "tier": "sentinel"}), encoding="utf-8")
+    before = (receipts / "current-run.json").read_bytes()
+    built: list[str] = []
+
+    def fake_library_locked(*_args, **_kwargs):
+        built.append("called")
+        return 0, {}
+
+    calls: list[tuple[str, float]] = []
+
+    @contextlib.contextmanager
+    def busy_lock(cat_, wait_seconds, tier):
+        calls.append((tier, wait_seconds))
+        yield {"busy": True, "holder": {"pid": 4242, "tier": "library", "started_at": engine.iso(t0)}}
+
+    monkeypatch.setattr(engine, "run_lock", busy_lock)
+    monkeypatch.setattr(engine, "_library_locked", fake_library_locked)
+
+    code, entry = run_library(cat, _ports(t0), catch_up=True)
+    assert (code, entry["outcome"], entry["expected"]) == (0, "skipped", True)
+    assert calls == [("library", 0)]
+    assert built == []
+    assert (receipts / "current-run.json").read_bytes() == before
+
+
+def test_run_tier_always_library_delegates_only_after_tier_lock_released(tmp_path, monkeypatch):
+    """W2: library="always" delegates to run_library after the tier's lock is released and its current-run.json closed."""
+    cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    seen: dict[str, object] = {}
+
+    def fake_run_library(cat_, ports_, *, weekly=None, dry_run=False, catch_up=False):
+        with vault.run_lock(cat_, 0, "probe") as probe:
+            seen["tier_lock_free"] = not probe["busy"]
+        seen["catch_up"] = catch_up
+        seen["current_run"] = json.loads((cat_.local_root / "receipts" / "current-run.json").read_text(encoding="utf-8"))
+        return 0, {"set": "probe-library", "outcome": "ok"}
+
+    monkeypatch.setattr(engine, "run_library", fake_run_library)
+    code, entry = run_tier(cat, "15m", _ports(t0), library="always")
+    assert code == 0, entry
+    assert seen["tier_lock_free"] is True
+    assert seen["catch_up"] is False
+    assert seen["current_run"]["state"] == "finished"
+    assert seen["current_run"]["tier"] == "15m"
+    assert entry["library"] == {"set": "probe-library", "outcome": "ok", "reason": None, "error": None}

@@ -2553,7 +2553,7 @@ def _merge_notices(
 #   id=backup@run_tier,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes one backup tier (15m|1h|6h|daily) under run.lock: migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted, publishes health.json atomically, and optionally runs Library catch-up.,
+#   comment=Executes one backup tier (15m|1h|6h|daily) under run.lock (6h waits six_hour_lock_wait_seconds): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted and publishes health.json atomically; only after that lock is released and current-run.json is finished does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
 # ]
 def run_tier(
     cat: Catalog,
@@ -2577,7 +2577,13 @@ def run_tier(
         return EXIT_FAILED, entry
 
     root = zones_["snapshots"].root
-    wait_s = cat.daily_lock_wait_seconds if tier in ("daily", "6h", "1h") else 0
+    if tier == "6h":
+        wait_s = cat.six_hour_lock_wait_seconds
+    elif tier in ("daily", "1h"):
+        wait_s = cat.daily_lock_wait_seconds
+    else:
+        wait_s = 0
+    code = EXIT_FAILED
     with run_lock(cat, wait_s, tier) as lock:
         if lock["busy"]:
             return _busy_skip(cat, lock, entry, root, f"wsl-backup {tier} {name}", ports.clock.utc_now())
@@ -2609,18 +2615,6 @@ def run_tier(
                     publish_health(verdict, root)
                 print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
                 code = EXIT_FAILED
-            if library:
-                lib_code, lib_entry = _library_guarded(
-                    cat, root, ports, catch_up=(library == "catch-up")
-                )
-                if lib_entry is not None:
-                    entry["library"] = {k: lib_entry.get(k) for k in ("set", "outcome", "reason", "error")}
-                    verdict = evaluate_health(
-                        cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier="library"
-                    )
-                    publish_health(verdict, root)
-                code = code or lib_code
-            return code, entry
         finally:
             with contextlib.suppress(OSError):
                 write_current_run(
@@ -2633,6 +2627,15 @@ def run_tier(
                         "pid": os.getpid(),
                     },
                 )
+    # The tier lock is released and the tier's current-run.json is closed (its health.json was published under
+    # that lock) BEFORE any Library work. Library work runs only through run_library, under its own
+    # tier="library" lock, so run.lock's holder and current-run.json always name the Library build.
+    if library:
+        lib_code, lib_entry = run_library(cat, ports, catch_up=(library == "catch-up"))
+        if lib_entry is not None:
+            entry["library"] = {k: lib_entry.get(k) for k in ("set", "outcome", "reason", "error")}
+        code = code or lib_code
+    return code, entry
 
 
 def _run_tier_locked(
@@ -4136,7 +4139,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Standalone Library job under run.lock (library_lock_wait_seconds=3600): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, and republishes health.json atomically.,
+#   comment=Library job under run.lock, always labelled tier="library" (standalone: waits library_lock_wait_seconds=3600; catch-up from 1h: fast-path skip when not due, waits 0 and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, keeps current-run.json running/library while building, and republishes health.json atomically.,
 # ]
 def run_library(
     cat: Catalog,
@@ -4144,8 +4147,11 @@ def run_library(
     *,
     weekly: bool | None = None,
     dry_run: bool = False,
-) -> tuple[int, dict[str, Any]]:
+    catch_up: bool = False,
+) -> tuple[int, dict[str, Any] | None]:
     ports = ports or default_ports()
+    if catch_up and not library_due(cat, ports.clock.local_now()):
+        return 0, None
     try:
         zones_ = zones(cat)
     except GuardError as error:
@@ -4153,14 +4159,19 @@ def run_library(
         return EXIT_FAILED, {"outcome": "failed", "error": str(error)}
     root = zones_["snapshots"].root
     started = ports.clock.utc_now().astimezone(timezone.utc)
-    with run_lock(cat, cat.library_lock_wait_seconds, "library") as lock:
+    wait_s = 0 if catch_up else cat.library_lock_wait_seconds
+    with run_lock(cat, wait_s, "library") as lock:
         if lock["busy"]:
             entry = {"job": "library", "set": f"{started.strftime(STAMP)}-library", "started_at": iso(started)}
             return _busy_skip(cat, lock, entry, root, f"wsl-backup library {entry['set']}", ports.clock.utc_now(), "library-")
+        if catch_up and not library_due(cat, ports.clock.local_now()):
+            # Another Library run completed while we waited for the lock: nothing to build, no state written.
+            return 0, None
         write_current_run(root, {"state": "running", "tier": "library", "started_at": iso(started), "pid": os.getpid()})
         try:
-            code, res = _library_guarded(cat, root, ports, weekly=weekly, dry_run=dry_run)
-            assert res is not None
+            code, res = _library_guarded(cat, root, ports, weekly=weekly, dry_run=dry_run, catch_up=catch_up)
+            if res is None:
+                return 0, None
             write_current_run(
                 root,
                 {
