@@ -890,3 +890,91 @@ def test_90_day_pruning_and_list_delete_receipts_ordering(tmp_path):
     assert "sc-20260101T000000Z-11111111" not in remaining_ids  # old applied pruned
     assert "sc-20260101T000000Z-22222222" in remaining_ids      # old unapplied preserved!
     assert "sc-20261207T000000Z-33333333" in remaining_ids      # fresh applied preserved!
+
+
+# ---------------------------------------------------------------- WO1: multi-pass cumulative shrink credits
+
+def test_cumulative_pass2_credit_is_kept_and_preview_never_double_counts(tmp_path):
+    """Pass 1 partial credit + Pass 2 higher cumulative credit = the witness exactly once, even in commit=False preview."""
+    _cat, home, dec_dir = _make_env(tmp_path)
+    target = str(home / ".config" / "opencode-companion" / "two-pass-tree")
+    decision_id = "bd-20261209T101500Z-abcdef12"
+    stamp = bd.utc_iso()
+
+    def credit(cid: str, files: int, data: int) -> bd.ShrinkCredit:
+        return bd.ShrinkCredit(cid, decision_id, "A", ".config/opencode-companion", target, files, data, stamp, None)
+
+    bd.record_shrink_credit(credit("sc-20261209T101501Z-11111111", 2, 200), dec_dir)  # Pass 1 partial
+    bd.record_shrink_credit(credit("sc-20261209T101502Z-22222222", 5, 500), dec_dir)  # Pass 2 cumulative
+    # A non-increasing repeat (lower than the recorded max) and an exact duplicate id must never be stored again.
+    bd.record_shrink_credit(credit("sc-20261209T101503Z-33333333", 3, 300), dec_dir)
+    bd.record_shrink_credit(credit("sc-20261209T101502Z-22222222", 9, 900), dec_dir)
+    rows = json.loads((dec_dir / "shrink-credits.json").read_text(encoding="utf-8"))["credits"]
+    assert [row["credit_id"] for row in rows] == ["sc-20261209T101501Z-11111111", "sc-20261209T101502Z-22222222"]
+
+    # The preview pass (commit=False) runs with hw_map unmutated; local high-water must still yield 5 once.
+    preview1 = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-preview-1", dec_dir, cat=_cat, commit=False)
+    preview2 = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-preview-2", dec_dir, cat=_cat, commit=False)
+    for preview in (preview1, preview2):
+        assert (preview.removed_files, preview.removed_bytes) == (5, 500)
+        assert len(preview.credit_ids) == 2  # both contributing rows named, never the dropped repeats
+
+    committed = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-real", dec_dir, cat=_cat, commit=True)
+    assert (committed.removed_files, committed.removed_bytes) == (5, 500)
+    after = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-after", dec_dir, cat=_cat, commit=True)
+    assert (after.removed_files, after.removed_bytes) == (0, 0)
+    data = json.loads((dec_dir / "shrink-credits.json").read_text(encoding="utf-8"))
+    hw = data["high_water"][bd._hw_key(decision_id, target, "A", ".config/opencode-companion")]
+    assert (hw["cumulative_credited_files"], hw["cumulative_credited_bytes"]) == (5, 500)
+    assert {row["credit_id"]: row["applied_in_snapshot"] for row in data["credits"]} == {
+        "sc-20261209T101501Z-11111111": "snap-real",
+        "sc-20261209T101502Z-22222222": "snap-real",
+    }
+
+
+def test_pass_two_remainder_applies_only_when_pass_one_credit_was_already_applied(tmp_path):
+    """An applied Pass 1 credit stays in history; Pass 2's higher cumulative credit contributes only the remainder."""
+    _cat, _home, dec_dir = _make_env(tmp_path)
+    target = "/home/x/.config/opencode-companion/three-pass-tree"
+    decision_id = "bd-20261209T102000Z-abcdef34"
+    stamp = bd.utc_iso()
+
+    def credit(cid: str, files: int, data: int) -> bd.ShrinkCredit:
+        return bd.ShrinkCredit(cid, decision_id, "A", ".config/opencode-companion", target, files, data, stamp, None)
+
+    bd.record_shrink_credit(credit("sc-20261209T102001Z-aaaa0001", 2, 200), dec_dir)
+    first = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-one", dec_dir, cat=_cat, commit=True)
+    assert (first.removed_files, first.removed_bytes) == (2, 200)
+
+    bd.record_shrink_credit(credit("sc-20261209T102002Z-bbbb0002", 5, 500), dec_dir)
+    preview = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-two-preview", dec_dir, cat=_cat, commit=False)
+    assert (preview.removed_files, preview.removed_bytes) == (3, 300)
+    second = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-two", dec_dir, cat=_cat, commit=True)
+    assert (second.removed_files, second.removed_bytes) == (3, 300)
+    third = bd.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-three", dec_dir, cat=_cat)
+    assert (third.removed_files, third.removed_bytes) == (0, 0)
+
+
+def test_vault_partial_fields_are_optional_and_never_change_the_decision_sha256(tmp_path):
+    """A resumed record carrying caught vault progress still verifies its original checksum and claims cleanly."""
+    cat, home, dec_dir = _make_env(tmp_path)
+    target = home / ".config" / "opencode-companion" / "sha-stable"
+    target.mkdir(parents=True)
+    (target / "x.txt").write_text("x", encoding="utf-8")
+    rec = bd.create_decision(
+        bd.DecisionRequest("delete", [str(target)], "dan", "[ap:1]", "sha stability"), cat, dec_dir
+    )
+    active_file = dec_dir / "active" / f"{rec.decision_id}.json"
+    raw = json.loads(active_file.read_text(encoding="utf-8"))
+    assert "vault_partial" not in raw["targets"][0]  # omitted at zero: existing records stay compatible
+    raw["targets"][0]["vault_partial"] = {"files": 7, "dirs": 2, "bytes": 700, "error": "PermissionError: nope"}
+    active_file.write_text(json.dumps(raw), encoding="utf-8")
+
+    live = bd.DecisionRecord.from_dict(json.loads(active_file.read_text(encoding="utf-8")))
+    assert bd._verify_decision_sha256(live) is True
+    assert (live.targets[0].vault_partial_files, live.targets[0].vault_partial_dirs, live.targets[0].vault_partial_bytes) == (7, 2, 700)
+    claimed = bd.claim_for_vault(rec.decision_id, dec_dir)
+    assert claimed.claimed_paths == (str(target),)
+    # claim_for_vault round-trips the partial progress unchanged into the executing record.
+    executing = json.loads(active_file.read_text(encoding="utf-8"))
+    assert executing["targets"][0]["vault_partial"]["files"] == 7
