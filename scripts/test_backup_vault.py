@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -386,3 +387,79 @@ def test_syncback_window_typed_guard():
     inside = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc).astimezone().replace(hour=9, minute=0)
     with pytest.raises(SyncBackWindowError):
         refuse_in_syncback_window(inside)
+
+
+# ---------------------------------------------------------------- WO1: missing_required is never a good copy ([ap:T5RPDX])
+
+def test_restore_gates_win_and_legacy_ok_missing_required_is_refused(tmp_path):
+    """WO1 #2/#5: owner/W2-A gates unchanged, and the defensive clean-copy rule refuses a legacy `ok` + missing receipt."""
+
+    class _FakeSystemd:
+        def __init__(self, active: bool) -> None:
+            self.active = active
+
+        def unit_states(self, units):
+            return {u: UnitState(name=u, active_state="active" if self.active else "inactive") for u in units}
+
+    class _FakeClock:
+        def __init__(self, dt: datetime) -> None:
+            self._dt = dt
+
+        def utc_now(self) -> datetime:
+            return self._dt
+
+        def local_now(self) -> datetime:
+            return self._dt.astimezone()
+
+    cfg_path, home, local_root, _state, dec_dir = _make_config(tmp_path, in_place_n=False)
+    engine_db = home / ".local" / "state" / "opencode-companion" / "engine" / "engine.sqlite3"
+    _create_sqlite(engine_db, [(1, "snapshot-truth")], wal=True)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    t0 = datetime(2026, 12, 9, 10, 15, tzinfo=timezone.utc)
+    ports = engine.BackupPorts(_FakeSystemd(False), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FakeClock(t0))
+    code, entry = engine.run_tier(cat, "15m", ports)
+    assert code == 0, entry
+    n_snap = next(s for s in entry["snapshots"] if s.endswith("-engine"))
+
+    # A later, hand-written legacy receipt: status "ok" while it names a missing required source.
+    legacy = "20261209T1030Z-15m-engine"
+    legacy_path = local_root / "snapshots" / legacy
+    legacy_path.mkdir()
+    original = json.loads((local_root / "snapshots" / n_snap / "receipt.json").read_text(encoding="utf-8"))
+    n_entry = dict(original["groups"]["N"], status="ok", missing_required=[".local/share/opencode/opencode.db"])
+    n_entry.pop("error", None)
+    shutil.copy2(local_root / "snapshots" / n_snap / "N.sqlite3.gz", legacy_path / "N.sqlite3.gz")
+    (legacy_path / "receipt.json").write_text(
+        json.dumps(
+            {
+                "tool": "oc-backup",
+                "version": 2,
+                "snapshot": legacy,
+                "tier": "15m",
+                "started_at": "2026-12-09T10:30:00Z",
+                "finished_at": "2026-12-09T10:30:20Z",
+                "groups": {"N": n_entry},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # The W2-A gate still answers first, for a legacy-shaped snapshot exactly as for a clean one.
+    with pytest.raises(GuardError, match="w2a_reader_not_landed"):
+        restore_in_place(cat, "N", legacy, systemd_port=_FakeSystemd(False))
+
+    # The owner gate still answers next when in-place restore is enabled.
+    cfg_enabled, _home2, _local2, _state2, _dec2 = _make_config(tmp_path, in_place_n=True)
+    cat_on = catalog.load_catalog(cfg_enabled, dec_dir)
+    with pytest.raises(GuardError, match="owner_running"):
+        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(True))
+
+    # With both gates satisfied, the defensive clean-copy rule refuses the legacy receipt.
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(False))
+
+    # Side-folder restore applies the same rule, and the earlier clean copy still restores.
+    with pytest.raises(SnapshotError, match="no good copy"):
+        restore_side(cat, "N", legacy, tmp_path / "side-legacy")
+    assert restore_side(cat, "N", n_snap, tmp_path / "side-clean")["quick_check"] == "ok"

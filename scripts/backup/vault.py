@@ -40,7 +40,7 @@ from typing import Any, Iterator, Protocol
 
 from . import catalog as _catalog
 from . import decisions as _decisions
-from .catalog import Asset, Catalog
+from .catalog import Asset, Catalog, is_clean_group_receipt
 from .decisions import (
     DeleteReceipt,
     DeleteReceiptTarget,
@@ -1394,7 +1394,7 @@ def restore_git_group(
 #   id=backup@restore_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Side-folder restore for any v1 or v2 group (trees, delta trees C/S with base+manifest, SQLite B/D/E/F/M/N with quick_check, nodes G, Git K with optional --repo/--second-disk); verifies checksums and refuses existing or inside-vault destinations.,
+#   comment=Side-folder restore for any v1 or v2 group (trees, delta trees C/S with base+manifest, SQLite B/D/E/F/M/N with quick_check, nodes G, Git K with optional --repo/--second-disk); selects only a clean receipt (status ok, no missing_required, holder included), verifies checksums and refuses existing or inside-vault destinations.,
 # ]
 def restore_group(
     cat: Catalog,
@@ -1426,7 +1426,7 @@ def restore_group(
         raise GuardError(f"no readable snapshot {snapshot}")
     result = (receipt.get("groups") or {}).get(group)
     asset = cat.groups.get(group)
-    if not isinstance(result, dict) or result.get("status") != "ok" or asset is None:
+    if not is_clean_group_receipt(result) or asset is None:
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
     if result.get("mode") == "unchanged" and result.get("copy_in"):
         return restore_group(cat, group, result["copy_in"], to)
@@ -1450,7 +1450,10 @@ def restore_group(
         holder = result.get("held_in") or snapshot
         holder_path = root / "snapshots" / holder
         held = read_json(holder_path / "receipt.json")
-        packed = ((held or {}).get("groups") or {}).get(group, {}).get("packed")
+        held_group = ((held or {}).get("groups") or {}).get(group)
+        if not is_clean_group_receipt(held_group):
+            raise SnapshotError(f"{holder} holds no good copy of group {group}")
+        packed = held_group.get("packed")
         _verify_packed(holder_path, packed)
         rel_src = asset.sources[0] if asset.sources else str(asset.raw.get("source") or f"{group}.sqlite3")
         target = dest / rel_src
@@ -1621,7 +1624,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, moves old database and -wal/-shm/-journal aside under unique dated names, hard-links verified staged copy in, and atomically writes Group N's L1 restore-marker.json (0600).,
+#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), moves old database and -wal/-shm/-journal aside under unique dated names, hard-links verified staged copy in, and atomically writes Group N's L1 restore-marker.json (0600).,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1663,10 +1666,12 @@ def restore_in_place(
     stage = zones(cat)["stage"]
     receipt = read_json(root / "snapshots" / snapshot / "receipt.json") if SNAPSHOT_RE.fullmatch(snapshot) else None
     result = ((receipt or {}).get("groups") or {}).get(group)
-    if not isinstance(result, dict) or result.get("status") != "ok":
+    if not is_clean_group_receipt(result):
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
     holder = result.get("held_in") or snapshot
     held = (((read_json(root / "snapshots" / holder / "receipt.json") or {}).get("groups") or {}).get(group)) or {}
+    if not is_clean_group_receipt(held):
+        raise SnapshotError(f"{holder} holds no good copy of group {group} (its copy lives there)")
     restored_dt = now or utc_now()
     stamp = restored_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     aside = {s: target.with_name(f"{target.name}.before-restore-{stamp}{s}") for s in ("", *SQLITE_SIDECARS)}
