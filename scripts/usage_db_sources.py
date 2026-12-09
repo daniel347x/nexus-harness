@@ -12,7 +12,7 @@ import sqlite3
 import time
 
 from oc_claude_usage import read_host
-from engine.meta.rules import session_of
+from engine.meta.rules import is_manager_agent, session_of
 from oc_running import program_handle
 # Canonical declared role-label lookup (rules.label_role, no title parsing); the ledger's reading this file writes
 # (role) is the word Meta's derived role reading starts from (rules.role_reading, ruling [ap:72T3YU] item 3).
@@ -152,8 +152,119 @@ def model_parts(model):
     return provider or None, name or None, level or None
 
 
-# The standing agents run as quick workers; their launch row gives each a seat of its own.
-STANDING_ROWS = {"MGR_TOOL.allocator": "allocator", "MGR_TOOL.inbox": "inbox agent"}
+# Birth-stamped non-program accounting owners and registry-backed display helpers.
+_AP_OWNER = re.compile(r"^\[?ap:([A-Za-z0-9]+)\]?$", re.I)
+_GENERIC_OWNERS = frozenset({"program", "manager", "standing"})
+_COMPAT_LANE_TITLES = {
+    "managers": "Manager conversations",
+    "forks": "Forks and forklifts",
+    "boom": "Boom seats",
+    "unattributed": "Unattributed",
+}
+
+
+def _program_owner_handle(value) -> str | None:
+    """Return canonical '[ap:CORE]' if value is an AP program owner handle, else None."""
+    if not isinstance(value, str):
+        return None
+    match = _AP_OWNER.fullmatch(value.strip())
+    return f"[ap:{match[1].upper()}]" if match else None
+
+
+def birth_lane_owner(value) -> str | None:
+    """Return a normalized birth-stamped non-program accounting_owner, or None if absent, program, or generic."""
+    if not isinstance(value, str):
+        return None
+    owner = value.strip()
+    if not owner or owner in _GENERIC_OWNERS or _AP_OWNER.fullmatch(owner):
+        return None
+    if owner.startswith("standing:"):
+        role_name = owner.split(":", 1)[1].strip()
+        return f"standing:{role_name}" if role_name else None
+    return owner
+
+
+def normalize_lane_key(owner: str) -> str:
+    """Map a birth-stamped accounting_owner (or 'lane:<owner>' root) to its short lane key."""
+    text = str(owner or "").strip()
+    if text.startswith("lane:"):
+        text = text.removeprefix("lane:").strip()
+    if text.startswith("standing:"):
+        return text.split(":", 1)[1].strip()
+    return text
+
+
+def standing_roles() -> dict:
+    """Held standing role declarations from config/standing_roles.toml (OC_STANDING_ROLES aware)."""
+    try:
+        from engine.seats import roles as standing_decl
+        loaded = standing_decl.load()
+        return {name: decl for name, decl in loaded.roles.items() if decl.how == "held"}
+    except Exception:  # noqa: BLE001 — unreadable declarations file in an isolated unit test
+        return {}
+
+
+def standing_seat_role(role_name: str) -> str:
+    """Ledger seat_role label for a held standing role (preserves 'inbox agent' and 'allocator')."""
+    name = role_name.strip()
+    return "inbox agent" if name == "inbox" else name
+
+
+def standing_row_roles() -> dict[str, str]:
+    """Map each held standing role's oc_stamp row code to its ledger seat_role."""
+    roles = standing_roles()
+    if not roles:
+        return {"MGR_TOOL.allocator": "allocator", "MGR_TOOL.inbox": "inbox agent"}
+    return {decl.row: standing_seat_role(name) for name, decl in roles.items() if decl.row}
+
+
+def standing_row_lanes() -> dict[str, str]:
+    """Map uppercase standing oc_stamp row code to its lane key (e.g. 'MGR_TOOL.INBOX' -> 'inbox')."""
+    roles = standing_roles()
+    if not roles:
+        return {"MGR_TOOL.ALLOCATOR": "allocator", "MGR_TOOL.INBOX": "inbox"}
+    return {decl.row.upper(): name for name, decl in roles.items() if decl.row}
+
+
+def unique_default_row_lanes() -> dict[str, str]:
+    """Pre-cutover fallback: map uppercase default_row -> accounting_owner from config/session_kinds.toml
+    only when exactly one non-program accounting owner declares that row (shared rows like MGR_TOOL are excluded)."""
+    by_row: dict[str, set[str]] = defaultdict(set)
+    try:
+        import session_kinds
+        for sk in session_kinds.list_kinds():
+            owner = birth_lane_owner(sk.accounting_owner)
+            if sk.default_row and owner:
+                by_row[sk.default_row.upper()].add(owner)
+    except Exception:  # noqa: BLE001
+        return {}
+    return {row: next(iter(owners)) for row, owners in by_row.items() if len(owners) == 1}
+
+
+def lane_display_name(owner: str) -> str:
+    """Display title for a lane key or birth-stamped accounting_owner.
+
+    Consults config/standing_roles.toml for held standing roles, keeps well-known compatibility
+    labels, and formats any registered or historical birth-stamped owner cleanly without a closed allowlist.
+    """
+    raw = str(owner or "").strip()
+    key = normalize_lane_key(raw)
+    if not key:
+        return _COMPAT_LANE_TITLES["unattributed"]
+    if key in _COMPAT_LANE_TITLES:
+        return _COMPAT_LANE_TITLES[key]
+    roles = standing_roles()
+    if key in roles and getattr(roles[key], "title", None):
+        return f"{roles[key].title} agent"
+    if not roles and key in ("inbox", "allocator"):
+        return f"{key.capitalize()} agent"
+    if raw.removeprefix("lane:").startswith("standing:"):
+        words = [part.capitalize() for part in re.split(r"[_-]+", key) if part]
+        return f"{' '.join(words)} agent" if words else "Standing agent"
+    words = [part.capitalize() for part in re.split(r"[_-]+", key) if part]
+    return " ".join(words) if words else key
+
+
 # Typed launch-stamp row codes → ledger seat role, when no explicit seat_role metadata is carried.
 ROW_SEAT_ROLES = {
     "ANALYST.wallclock": "wall-clock optimizer",
@@ -235,20 +346,29 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
     # A Conductor's fork of itself (oc_seat.sh fork --self) is the Conductor at work for one return: a slice of its
     # own beside "Conductor", ahead of the rules that would take it for a Conductor (an OpenCode fork keeps the
     # conductor agent) or a pre-pass fork (a Claude fork is kind fork).
-    if md.get("fork_source") == "conductor":
+    if md.get("fork_source") == "conductor" or md.get("kind") == "conductor_fork":
         return "Conductor fork", "Stored Conductor fork metadata"
     if conductor or md.get("kind") == "conductor" or (
-            session.get("agent") == "conductor" and md.get("kind") not in ("seat", "helper", "warm", "fork")):
+            session.get("agent") == "conductor"
+            and md.get("kind") not in ("seat", "helper", "warm", "fork", "seat_fork")):
         return "Conductor", "Shared view classification"
     if md.get("kind") == "helper":
         return "helper", "Stored helper metadata"
     if md.get("pre_pass") or md.get("kind") in ("base", "warm"):
         return "pre-pass / base", "Stored base metadata"
     # A Manager's fork or forklift has no seat role.
-    if md.get("forked_from") and md.get("quick"):
+    if (md.get("forked_from") and md.get("quick")) or md.get("kind") == "manager_fork":
         return "fork / forklift", "Stored quick fork metadata"
-    if row in STANDING_ROWS:
-        return STANDING_ROWS[row], "Launch row"
+    standing_rows = standing_row_roles()
+    if row in standing_rows:
+        return standing_rows[row], "Launch row"
+    standing_role = md.get("standing_role")
+    if not standing_role:
+        stamped_owner = birth_lane_owner(md.get("accounting_owner"))
+        if stamped_owner and stamped_owner.startswith("standing:"):
+            standing_role = stamped_owner.split(":", 1)[1]
+    if isinstance(standing_role, str) and standing_role.strip() and not md.get("agent_id"):
+        return standing_seat_role(standing_role), "Birth-stamped standing role"
     raw = str(md.get("seat_role") or "")
     existing = role_of_label(raw)
     if existing:
@@ -258,22 +378,25 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
         return EXTRA_SEAT_ROLES[own], "Stored seat role metadata"
     if row in ROW_SEAT_ROLES:
         return ROW_SEAT_ROLES[row], "Launch row"
-    if session.get("agent") in ("manager", "manager-gpt") and not md.get("quick"):
+    if is_manager_agent(session.get("agent"), md.get("kind")) and not md.get("quick"):
         return "Manager", "Stored Manager agent"
+    owner_lane = birth_lane_owner(md.get("accounting_owner"))
+    if owner_lane and owner_lane != "base" and not owner_lane.startswith("standing:") and not md.get("agent_id"):
+        return owner_lane, "Birth-stamped accounting owner"
     if md.get("quick"):
         return "quick worker", "Stored quick metadata"
     if forked_by:
         return "pre-pass / base", f"Forked by {forked_by} seat(s); no own role"
-    if forked or md.get("kind") == "fork" or md.get("seat_base"):
+    if forked or md.get("kind") in ("fork", "seat_fork") or md.get("seat_base"):
         return "pre-pass fork", "Fork of a pre-pass or seat base; its socket names no role"
     return "unknown", "No supported own role evidence"
 
 
 # @beacon[
 #   id=usage-db-sources@classify_sessions,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-data-map,
 #   kind=ast,
-#   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; retain native program parent socket and launch stamps without passing agy records through the Claude projector. Existing standing base fork and Manager-job evidence stays unchanged and unknowns retain their evidence.,
+#   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; honor birth-stamped accounting_owner (and helper/subagent parent-lane inheritance) for non-program lanes ('lane:<owner>') with display names from config/standing_roles.toml without re-attributing past rows on registry edits. Pre-cutover standing base fork and Manager-job rows stay unchanged.,
 # ]
 def classify_sessions(db, source, records, native_sessions=()):
     """Use one ownership and role classifier for existing sessions and normalized native telemetry."""
@@ -320,6 +443,62 @@ def classify_sessions(db, source, records, native_sessions=()):
                              "title": row["title"] or "", "agent": md.get("agent_type") or "native subagent",
                              "model": {"providerID": row["provider"], "id": row["model"]},
                              "backend": "claude", "metadata": md, "time": {}})
+    # Pre-merge stored metadata so birth-stamped fields survive partial live records and feed parent inheritance.
+    by_id = {}
+    for s in sessions:
+        sid = s["id"]
+        previous = db.execute("SELECT metadata FROM sessions WHERE id=?", (sid,)).fetchone()
+        prev_md = decoded(previous[0], {}) or {} if previous else {}
+        inc_md = s.get("metadata") or {}
+        md = {**prev_md, **inc_md}
+        for key in ("accounting_owner", "lifetime_class", "standing_role", "kind", "fork_source"):
+            if inc_md.get(key) not in (None, ""):
+                md[key] = inc_md[key]
+            elif prev_md.get(key) not in (None, "") and md.get(key) in (None, ""):
+                md[key] = prev_md[key]
+        s["metadata"] = md
+        by_id[sid] = s
+
+    def _parent_id(s_dict):
+        md = s_dict.get("metadata") or {}
+        parent = s_dict.get("parentID") or md.get("parent_seat") or md.get("conductor_sid")
+        if not parent and isinstance(s_dict.get("id"), str) and "/agent-" in s_dict["id"]:
+            parent = s_dict["id"].split("/agent-", 1)[0]
+        return parent
+
+    def _stored_session(sid):
+        row = db.execute("SELECT parent_session, program_root, metadata FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not row:
+            return None
+        return {"id": sid, "parentID": row["parent_session"], "program_root": row["program_root"],
+                "metadata": decoded(row["metadata"], {}) or {}}
+
+    def _effective_birth_lane(sid, seen=()):
+        if sid in seen or len(seen) >= 16:
+            return None, False
+        s_dict = by_id.get(sid) or _stored_session(sid)
+        if not s_dict:
+            return None, False
+        md = s_dict.get("metadata") or {}
+        own = birth_lane_owner(md.get("accounting_owner"))
+        if own:
+            return own, False
+        stored_root = s_dict.get("program_root")
+        if isinstance(stored_root, str) and stored_root.startswith("lane:"):
+            own = birth_lane_owner(stored_root.removeprefix("lane:"))
+            if own:
+                return own, False
+        is_child = (md.get("kind") in ("helper", "seat_fork")
+                    or bool(md.get("agent_id"))
+                    or (isinstance(sid, str) and "/agent-" in sid))
+        if is_child:
+            pid = _parent_id(s_dict)
+            if pid and pid != sid:
+                parent_lane, _ = _effective_birth_lane(pid, (*seen, sid))
+                if parent_lane:
+                    return parent_lane, True
+        return None, False
+
     view = ViewEntries(sessions)
     conductors = {s["id"]: e.numbers.get(s["id"]) for e in view.groups.values() for s in e.conductors}
     # A seat that non-quick seats fork is a pre-pass; a Manager's quick forks do not make it one.
@@ -328,17 +507,46 @@ def classify_sessions(db, source, records, native_sessions=()):
                         if parent and child not in quick)
     for s in sessions:
         sid = s["id"]
-        previous = db.execute("SELECT metadata FROM sessions WHERE id=?", (sid,)).fetchone()
-        md = {**(decoded(previous[0], {}) or {} if previous else {}), **(s.get("metadata") or {})}
-        s["metadata"] = md
+        md = s["metadata"]
         owner = view.owners.owner(sid)
         key = view.keys.get(sid, ("session", sid))
         entry = view.groups.get(key)
-        root = owner.identity if owner.kind == "program" else ":".join(str(x) for x in key)
-        name = view.owners.program_names.get(root) if owner.kind == "program" else None
-        name = name or (entry.label if entry else root)
+        stamped_prog = _program_owner_handle(md.get("accounting_owner"))
+        is_manager_conv = key[0] == "manager" or (md.get("kind") == "manager" and not md.get("quick"))
+        is_manager_fork = (md.get("kind") == "manager_fork"
+                           or md.get("fork_source") == "manager"
+                           or (bool(md.get("forked_from")) and bool(md.get("quick"))))
+        if owner.kind == "program":
+            root = owner.identity
+            prog_kind = "program"
+            name = view.owners.program_names.get(root) or (entry.label if entry else root)
+            attribution = owner.evidence + ("; " + owner.problem if owner.problem else "")
+        elif stamped_prog:
+            root = stamped_prog
+            prog_kind = "program"
+            name = view.owners.program_names.get(root) or root
+            attribution = "Birth-stamped accounting owner"
+        elif is_manager_conv or is_manager_fork:
+            root = ":".join(str(x) for x in key)
+            prog_kind = key[0]
+            name = entry.label if entry else root
+            attribution = owner.evidence + ("; " + owner.problem if owner.problem else "")
+        else:
+            owner_lane, inherited = _effective_birth_lane(sid)
+            if owner_lane:
+                if inherited:
+                    md["accounting_owner"] = owner_lane
+                root = f"lane:{owner_lane}"
+                prog_kind = "lane"
+                name = lane_display_name(owner_lane)
+                attribution = "Inherited parent accounting owner" if inherited else "Birth-stamped accounting owner"
+            else:
+                root = ":".join(str(x) for x in key)
+                prog_kind = key[0]
+                name = entry.label if entry else root
+                attribution = owner.evidence + ("; " + owner.problem if owner.problem else "")
         db.execute("INSERT INTO programs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,kind=excluded.kind,attribution=excluded.attribution",
-                   (root, name, key[0], owner.evidence + ("; " + owner.problem if owner.problem else "")))
+                   (root, name, prog_kind, attribution))
         provider, model, level = model_parts(s.get("model"))
         fork_parent, fork_point = forks.get(sid, (None, None))
         seat_role, role_evidence = role(s, sid in conductors, forked=bool(fork_parent),
@@ -350,7 +558,7 @@ def classify_sessions(db, source, records, native_sessions=()):
             "parent_session": s.get("parentID") or md.get("parent_seat") or md.get("conductor_sid"),
             "socket": md.get("socket"), "fork_parent": fork_parent or md.get("forked_from"),
             "fork_point": fork_point, "title": s.get("title"), "metadata": json.dumps(md),
-            "attribution": owner.evidence + ("; " + owner.problem if owner.problem else ""),
+            "attribution": attribution,
             "role_evidence": role_evidence, **_stamp_columns(stamps.get(sid))})
     result = {"sessions_classified": len(sessions), "groups": len(view.groups)}
     if stamps:

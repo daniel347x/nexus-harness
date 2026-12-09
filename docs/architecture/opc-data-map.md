@@ -135,9 +135,12 @@ flowchart LR
 
 The stored copies of a session's program barely disagree: on 2026-12-07 Meta matched the host cards and History on
 every shared session, and `usage.sqlite` differed on 5 (OpenCode sessions Meta assigns to one program that the
-ledger files as `unattributed:openai-tap`). The ledger's other values where Meta has none are accounting units
-(`job:`, `session:`, `manager:`, `unattributed:`), not programs; it classifies ownership with the same launch-stamp
-and parent-link ladder as Meta's `RunningOwners`. The failures sit in the readers: three answers to "the current Conductor", several readers that
+ledger files as `unattributed:openai-tap`). `usage.sqlite` stays outside `engine.sqlite3` (§3.7, F23), and its
+other values where Meta has none are accounting units (`lane:`, `job:`, `session:`, `manager:`, `unattributed:`), not
+programs; `usage_db_sources`, `oc_view_usage`, and `oc_posture` attribute non-program sessions from their birth-stamped
+`accounting_owner` (inheriting a parent's program or stamped lane for helpers/subagents) with display names from
+`config/session_kinds.toml` and `config/standing_roles.toml` while pre-cutover rows remain unchanged, and test-host
+Claude runs isolate their transcripts outside `~/.claude/projects/`. The failures sit in the readers: three answers to "the current Conductor", several readers that
 judge liveness from two backends, and a queued send bound to one instance.
 
 ```mermaid

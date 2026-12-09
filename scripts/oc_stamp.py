@@ -474,7 +474,7 @@ def t3_helper_row(parent_row) -> str | None:
 #   id=oc-stamp@launch_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch stamp a launcher writes into Claude launch labels or OpenCode session metadata: all seven LAUNCH_KEYS, None where unknown (an OpenCode fork must overwrite its base's), plus the warnings to print as one ⚠️ line. An unknown row or launcher, a reader-only row, a non-AP handle: kept as given, warned, never refused.,
+#   comment=The launch stamp a launcher writes into Claude launch labels or OpenCode session metadata: all seven LAUNCH_KEYS, None where unknown (an OpenCode fork must overwrite its base's), plus the warnings to print as one ⚠️ line. ROWS stays the sole row-code catalog and LAUNCHERS stays launcher identifiers; non-program lane attribution comes from config/session_kinds.toml and birth-stamped accounting_owner rather than per-kind ROWS codes. An unknown row or launcher, a reader-only row, a non-AP handle: kept as given, warned, never refused.,
 # ]
 def launch_stamp(*, launcher, row=None, row_by=None, program=None, socket=None, leg=1) -> tuple[dict, list[str]]:
     """Every LAUNCH_KEY, explicit None where unknown, and the warnings. `row_by` defaults to `default` when a row is
@@ -689,7 +689,7 @@ def warning_line(warnings, what: str = "stamp") -> str | None:
 #   id=oc-stamp@main,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc.sh stamp --rows`: prints ROWS concisely (one line per family, auto HELPER.<parent> and reader-only rows behind --all, full labels behind -v/--verbose), so the codes are read in one screen without opening this file.,
+#   comment=`oc.sh stamp --rows`: prints ROWS concisely (one line per family, auto HELPER.<parent> and reader-only rows behind --all, full labels behind -v/--verbose), so the row-code catalog is read in one screen without opening this file; non-program session lanes are owned by config/session_kinds.toml and birth-stamped accounting_owner, not per-kind ROWS entries.,
 # ]
 def main(argv=None) -> int:
     import argparse
