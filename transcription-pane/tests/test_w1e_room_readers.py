@@ -17,7 +17,10 @@ import pytest
 from test_w1e_guard7_and_cards import (
     BASE, PROGRAM, ROOT, SOCKET, T0, execution, room_app,
 )
-from engine.meta import index, rules
+from engine.meta import Meta, index, rules
+from engine.room import Room
+from fixtures.w1_fixtures import make_meta_store
+import pane_room
 import session_card
 from claude_reader import ClaudeReader
 from claude_glance import ClaudeGlance
@@ -255,6 +258,196 @@ def test_L06_unknown_room_lifecycle_stays_visible_but_never_becomes_live_or_idle
     assert evidence["live"] is False, "L06: native enrichment overrode Room's unknown lifecycle"
     card, _ = facade.claude_list.card_for(sid)
     assert isinstance(card, dict) and session_card.phase(card) == "unknown"
+
+
+@pytest.fixture
+def memory_room_app(room_app, monkeypatch):
+    """Keep the actual Store, Meta, Room and follower, with every Room read in memory."""
+    rig = room_app
+    rig.writer.close()
+    rig.writer = make_meta_store(now=T0)
+    records = SimpleNamespace(socket=lambda handle: None, program=lambda handle: None, seal=lambda handle: None)
+    room = Room.over(rig.writer, meta=Meta(rig.writer, feeds={"records": records}, clock=lambda: rig.now),
+                     clock=lambda: rig.now)
+    monkeypatch.setattr(pane_room, "open_room", lambda *a, **kw: room)
+    monkeypatch.setattr(pane_room, "close_room", lambda opened: None)
+    monkeypatch.setattr(pane_room, "store_identity", lambda *a, **kw: ("w1e-memory", 0, 1))
+    monkeypatch.setattr(rig, "room", lambda: room)
+    return rig
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_L07_follow_invalidates_every_held_backend_row_without_session_events_and_recovers(memory_room_app, backend):
+    rig = memory_room_app
+    rig.program()
+    other_backend = "antigravity" if backend == "claude" else "claude"
+    ids = [execution(backend, 300), execution(backend, 301)]
+    other = execution(other_backend, 302)
+    phases = dict(zip(ids, ("done", "running")))
+    for sid, phase in {**phases, other: "running"}.items():
+        rig.session(sid, phase=phase)
+    natives = {sid: (claude_record(sid) if sid.startswith("cc-") else neon_record(sid))
+               for sid in (*ids, other)}
+    facade, _ = rig.facade([row for sid, row in natives.items() if sid.startswith("cc-")],
+                           [row for sid, row in natives.items() if sid.startswith("agy-")])
+    follower = facade.claude_list
+    for sid in ids:
+        follower.watch_card(sid)
+    follower.follow()
+    _, initial = full(facade)
+    assert all(follower.snapshot.records.get(sid)["_room_state"] == "open" for sid in ids)
+    assert {sid: follower.snapshot.records.get(sid)["phase"] for sid in ids} == phases
+    cursor = follower.room_cursor
+    with rig.writer.write("meta") as tx:
+        index.set_silent(tx, backend, "Fixture source is silent without a session event", now=rig.now)
+    assert rig.room().changes(since=cursor)["items"] == []
+    assert all(rig.room().session(sid, index_only=True)["data"]["state"] == "unknown" for sid in ids)
+    for _ in range(2):
+        rig.clear_calls()
+        follower.follow()
+        assert follower.last_error is None and follower.room_cursor == cursor
+        assert rig.calls["changes"] and all(not answer["items"] for _, _, answer in rig.calls["changes"])
+        assert all(kw["limit"] == 1 for _, kw, _ in rig.calls["sessions"]), "L07: a warm lap did a full refill"
+        for sid in ids:
+            held = follower.snapshot.records.get(sid)
+            assert held["_room_state"] == "unknown" and held["phase"] == "unknown"
+            assert held["own_turn"] == "unknown" and held["busy"] is False
+            card, _ = follower.card_for(sid)
+            assert session_card.phase(card) == "unknown"
+        assert follower.snapshot.records.get(other)["phase"] == "running"
+    delta = facade.sessions(storeRef=facade.store_ref, since=initial["version"])
+    assert set(ids) <= {row["executionId"] for row in delta["sessions"]}
+    with rig.writer.write("meta") as tx:
+        index.set_cursor(tx, backend, "0", now=rig.now)
+    rig.clear_calls()
+    follower.follow()
+    assert follower.last_error is None
+    assert all(not answer["items"] for _, _, answer in rig.calls["changes"])
+    assert all(kw["limit"] == 1 for _, kw, _ in rig.calls["sessions"])
+    assert {sid: follower.snapshot.records.get(sid)["phase"] for sid in ids} == phases
+    assert all(follower.snapshot.records.get(sid)["_room_state"] == "open" for sid in ids)
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_L08_follow_overwrites_held_lifecycle_on_open_and_starting_without_refill(memory_room_app, monkeypatch, backend):
+    rig = memory_room_app
+    rig.program()
+    sid = execution(backend, 310)
+    rig.session(sid, phase="done")
+    native = claude_record(sid) if backend == "claude" else neon_record(sid)
+    facade, _ = rig.facade([native] if backend == "claude" else [],
+                           [native] if backend == "antigravity" else [])
+    follower = facade.claude_list
+    follower.follow()
+    assert follower.snapshot.records.get(sid)["phase"] == "done"
+    monkeypatch.setattr(follower, "_fill", lambda *a, **kw: pytest.fail("L08: a warm phase refresh did a full refill"))
+    for phase in ("running", "done", "starting", "running", "done"):
+        rig.now += 1
+        rig.session(sid, phase=phase)
+        rig.event(sid)
+        rig.clear_calls()
+        follower.follow()
+        assert follower.last_error is None
+        assert rig.calls["session"] and any(kw["limit"] == 1 for _, kw, _ in rig.calls["sessions"])
+        assert any(args == (sid,) and kw.get("index_only") is True for args, kw, _ in rig.calls["session"])
+        held = follower.snapshot.records.get(sid)
+        assert held["phase"] == phase and held["_room_state"] == ("starting" if phase == "starting" else "open")
+        assert held["busy"] is (phase in ("starting", "running"))
+        assert held["active_response"] is (phase == "running")
+        assert held["own_turn"] == ("unknown" if phase == "starting" else "running" if phase == "running" else "idle")
+        assert held["ready"] is (phase != "starting") and held["initialized"] is (phase != "starting")
+        assert held["state"] == ("starting" if phase == "starting" else "ready")
+        if backend == "claude" and phase != "starting":
+            assert held["primary_turn_open"] is (phase == "running")
+            assert held["native_session_state"] == ("busy" if phase == "running" else "idle")
+        assert follower.snapshot.rows.get(sid)["liveState"]["phase"] == phase
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+@pytest.mark.parametrize("stamp", ["RECON_FALLBACK", "IMPL.code", "MGR_TOOL.desk_report", "CONDUCTOR"])
+def test_L09_stamp_codebook_never_clobbers_a_freestanding_native_worker_role(room_app, backend, stamp):
+    rig = room_app
+    sid = execution(backend, 320)
+    # Real Neon Conductors may also carry host role worker. This regression repair preserves
+    # the host fact; Conductor-slot domain ownership remains outside W1-E.
+    rig.session(sid, program=None, kind=None, role=stamp)
+    native = claude_record(sid, program=None) if backend == "claude" else neon_record(sid, program=None)
+    native["labels"]["quick"] = True
+    facade, _ = rig.facade([native] if backend == "claude" else [],
+                           [native] if backend == "antigravity" else [])
+    facade.claude_list.follow()
+    rows, _ = full(facade)
+    held = facade.claude_list.snapshot.records.get(sid)
+    assert held["role"] == "worker"
+    assert facade._display_role(held) == "quick-worker"
+    assert facade._lineage(held) == {"kind": "worker", "quick": True, "title": sid}
+    visible = next(row for row in rows if row["executionId"] == sid)
+    assert visible["role"] == "worker" and visible["displayRole"] == "quick-worker"
+    assert visible["lineage"]["quick"] is True
+    rig.event(sid)
+    facade.claude_list.follow()
+    assert facade.claude_list.snapshot.records.get(sid)["role"] == "worker"
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+@pytest.mark.parametrize("stamp,kind,expected", [
+    ("RECON_FALLBACK", "seat", "worker"),
+    ("IMPL.code", "seat", "worker"),
+    ("MGR_TOOL.desk_report", "desk_report", "worker"),
+    ("CONDUCTOR", "conductor", "conductor"),
+])
+def test_L10_room_only_codebook_rows_map_to_host_display_vocabulary(room_app, backend, stamp, kind, expected):
+    rig = room_app
+    rig.program()
+    sid = execution(backend, 330)
+    rig.session(sid, role=stamp, kind=kind)
+    facade, _ = rig.facade()
+    facade.claude_list.follow()
+    held = facade.claude_list.snapshot.records.get(sid)
+    assert held["role"] == expected and facade._display_role(held) == expected
+    rows, _ = full(facade)
+    visible = next(row for row in rows if row["executionId"] == sid)
+    assert visible["role"] == expected and visible["displayRole"] != "unknown"
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+@pytest.mark.parametrize("fault", ["missing_backend", "unavailable_answer", "exception"])
+def test_L11_unknown_backend_coverage_publishes_unknown_without_failing_a_clean_drain(memory_room_app, monkeypatch, backend, fault):
+    rig = memory_room_app
+    rig.program()
+    sid = execution(backend, 340)
+    rig.session(sid, phase="running")
+    native = claude_record(sid) if backend == "claude" else neon_record(sid)
+    facade, _ = rig.facade([native] if backend == "claude" else [],
+                           [native] if backend == "antigravity" else [])
+    follower = facade.claude_list
+    follower.follow()
+    assert follower.snapshot.records.get(sid)["_room_state"] == "open"
+    real_sessions = Room.sessions
+
+    def unknown_coverage(room, **kwargs):
+        if kwargs.get("limit") == 1:
+            if fault == "exception":
+                raise OSError("Fixture backend coverage is unreadable")
+            if fault == "unavailable_answer":
+                return {"ok": False, "items": None, "coverage": {"store": "silent"}}
+            answer = real_sessions(room, **kwargs)
+            return {**answer, "coverage": {k: v for k, v in answer["coverage"].items() if k != backend}}
+        return real_sessions(room, **kwargs)
+
+    monkeypatch.setattr(Room, "sessions", unknown_coverage)
+    rig.clear_calls()
+    follower.follow()
+    assert follower.last_error is None
+    assert rig.calls["changes"] and all(not answer["items"] for _, _, answer in rig.calls["changes"])
+    held = follower.snapshot.records.get(sid)
+    assert held["_room_state"] == "unknown" and held["phase"] == "unknown"
+    assert follower.snapshot.rows.get(sid)["liveState"]["phase"] == "unknown"
+    monkeypatch.setattr(Room, "sessions", real_sessions)
+    follower.follow()
+    assert follower.last_error is None
+    assert follower.snapshot.records.get(sid)["_room_state"] == "open"
+    assert follower.snapshot.records.get(sid)["phase"] == "running"
 
 
 def test_O01_opencode_programs_use_room_membership_and_keep_native_browser_ids(room_app):

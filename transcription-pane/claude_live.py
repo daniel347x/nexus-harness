@@ -543,7 +543,7 @@ class _LapCardClient:
 #   id=opc-pane@ClaudeList,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=One pane-server list and card-map mirror shared by every tab; only its follower drains host changes, updates watched card/1 sessions through seat_turn.changes/card and builds rows closing membership over program and parent selectors. Immutable snapshots publish rows alongside the watched card map so warm list and server session-state answers make zero host polls; Manager fill publishes before the week and warm refills preserve the App instance.,
+#   comment=One pane-server list and card-map mirror shared by every tab; its follower drains Room changes, tracks backend coverage independently of events, and enriches watched card/1 sessions through native readers. Immutable snapshots publish Room-owned lifecycle and membership alongside the watched card map, with an initial no-store legacy host path.,
 # ]
 class ClaudeList:
     """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
@@ -569,6 +569,7 @@ class ClaudeList:
         self.host_store, self.host_version, self.process = None, None, None
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
+        self.room_coverage = {}
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
@@ -800,11 +801,11 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._room_to_record,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; maps starting open closed ended and unknown exhaustively, normalizes invalid states to unknown, and keeps closed resumable rows distinct from archived ended rows.,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
     # ]
     @staticmethod
     def _room_to_record(item: dict) -> dict:
-        """Synthesize display facts for all five Room lifecycle readings, without native I/O."""
+        """Synthesize host display roles and all five Room lifecycle readings, without native I/O."""
         sid = item['id']
         is_agy = is_agy_execution(sid)
         uid = sid[4:] if is_agy else sid[3:]
@@ -818,11 +819,16 @@ class ClaudeList:
         recency = (float(recency_raw) if isinstance(recency_raw, (int, float))
                    and not isinstance(recency_raw, bool) else None)
         title = item.get('title') or sid
+        # Room's role can be a stamp row (IMPL.code, RECON_FALLBACK, MGR_TOOL.desk_report),
+        # not a host role. Keep only host vocabulary here; kind supplies the display fallback.
+        role = str(item.get('role') or '').lower()
+        display_roles = ('manager', 'conductor', 'worker', 'helper', 'base')
+        if role not in display_roles:
+            role = item.get('kind') if item.get('kind') in display_roles else 'worker'
         out = {
             'execution_id': sid, 'generation': 0, 'backend': 'antigravity' if is_agy else 'claude',
             'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
-            'role': item.get('role') or ('Manager' if item.get('kind') == 'manager'
-                                        else item.get('kind') or 'worker'),
+            'role': 'Manager' if role == 'manager' else role,
             'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
             'title': title, 'label': title, 'cwd': None, 'first_launched_at': created,
             'last_activity_at': recency,
@@ -863,10 +869,10 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._merge_room_host,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Pure native display enrichment beneath Room ownership and non-live lifecycle; present null relationships clear stale host fallbacks, fork provenance survives kind replacement, and no follower maps or input records are mutated.,
+    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, and mutates no input records or follower maps.,
     # ]
     def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
-        """Room owns relationships and non-live readings; native records retain richer live display facts."""
+        """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
         base_room = self._room_to_record(room_item)
         sid = base_room['execution_id']
         is_agy, uid = is_agy_execution(sid), base_room['native_uuid']
@@ -904,8 +910,8 @@ class ClaudeList:
                 labels['socket'] = sock
             else:
                 labels.pop('socket', None)
-        if room_item.get('role') is not None:
-            out['role'] = room_item['role']
+        if not out.get('role'):
+            out['role'] = base_room['role']
         if room_item.get('kind') is not None:
             labels['kind'] = room_item['kind']
         if was_fork and labels.get('kind') != 'warm':
@@ -913,20 +919,14 @@ class ClaudeList:
         if room_item.get('title') and not labels.get('title'):
             labels['title'] = room_item['title']
         out['labels'] = labels
-        rstate = out['_room_state'] = base_room['_room_state']
+        out['_room_state'] = base_room['_room_state']
         lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
-        if rstate in ('unknown', 'ended', 'closed'):
-            out.update({key: base_room[key] for key in lifecycle})
-            for key in ('close_reason', 'archived'):
-                if key in base_room:
-                    out[key] = base_room[key]
-                else:
-                    out.pop(key, None)
-            out.pop('primary_turn_open', None)
-            out.pop('native_session_state', None)
-        else:
-            for key in lifecycle:
-                out.setdefault(key, base_room[key])
+        out.update({key: base_room[key] for key in lifecycle})
+        for key in ('close_reason', 'archived', 'primary_turn_open', 'native_session_state'):
+            if key in base_room:
+                out[key] = base_room[key]
+            else:
+                out.pop(key, None)
         return out
 
     # @beacon[
@@ -1036,10 +1036,10 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches locally through existing native selectors, then commits lifecycle and placement; an established Room loss retains the prior list, while an initial no-store start keeps the legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
-        """Validate the complete Room inventory before mutation; native reads only enrich its members."""
+        """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
         room = None
         try:
             room = pane_room.open_room()
@@ -1139,6 +1139,7 @@ class ClaudeList:
                 self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
                 self.room_store_id = store_id
                 self.room_cursor = int(probe['data']['head'])
+                self.room_coverage = dict(cc_ans.get('coverage') or {})
                 touched.update(previous)
                 return
         finally:
@@ -1719,10 +1720,10 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes with program and session reconciliation, reset refills on retention gap backward head or store replacement, and fail-closed store-loss handling; degrades host health and card enrichment without aborting Room publication while keeping initial no-store legacy following and periodic Room placement protection intact.,
+    #   comment=Single list and card-map writer following paged Room changes plus a bounded backend coverage read every warm lap; invalidates every held row on unread feeds and refreshes coverage transitions without session events, applies current Room lifecycle, and retains reset refills and degraded native enrichment.,
     # ]
     def follow(self):
-        """Follow paged Room changes with reset refills and degraded host enrichment; keep initial no-store legacy following."""
+        """Follow Room changes and backend coverage, refreshing held lifecycle without requiring session events."""
         with self.follow_lock:
             started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
             self._host_error = None
@@ -1803,6 +1804,26 @@ class ClaudeList:
                                     pending_cursor = next_int if next_int is not None else head
                                     break
                             if not refill:
+                                # Changes reports event-store coverage only. Feed silence has no per-session
+                                # event, so ask one bounded inventory page for current backend coverage too.
+                                try:
+                                    coverage_answer = room.sessions(limit=1)
+                                except pane_room.ROOM_READ_ERRORS:
+                                    coverage_answer = None
+                                coverage = (coverage_answer.get('coverage') or {}
+                                            if pane_room.drain_ok(coverage_answer) else {})
+                                if coverage.get('store') == 'silent':
+                                    coverage = {}  # a failed coverage read is unknown, not a failed event drain
+                                for sid, held in tuple(self.rows.items()):
+                                    backend = 'antigravity' if is_agy_execution(sid) else 'claude'
+                                    current = coverage.get(backend, 'unknown')
+                                    unread = current not in ('ok', 'stale')
+                                    if unread or current != self.room_coverage.get(backend):
+                                        changed_sessions.add(sid)
+                                    if unread:
+                                        item = {**self._room_items.get(sid, {}), 'id': sid,
+                                                'state': 'unknown', 'phase': 'unknown'}
+                                        self._hold([self._merge_room_host(item, held)], touched)
                                 for prog in sorted(changed_programs):
                                     try:
                                         p_data, p_items, p_ans = pane_room.drain_program_sessions(
@@ -1858,6 +1879,9 @@ class ClaudeList:
                                           and isinstance(res.get('data'), dict)
                                           and isinstance(res['data'].get('id'), str)):
                                         item = res['data']
+                                        backend = 'antigravity' if is_agy_execution(sid) else 'claude'
+                                        if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
+                                            item = {**item, 'state': 'unknown', 'phase': 'unknown'}
                                         self._apply_room_place(sid, item)
                                         merged = self._merge_room_host(item, self.rows.get(sid))
                                         self._hold([merged], touched)
@@ -1930,6 +1954,7 @@ class ClaudeList:
                     self._build(touched, members, complete=True)
                     if not refill and reconcile_ok:
                         self.room_cursor = pending_cursor
+                        self.room_coverage = dict(coverage)
                     self.last_error = None
                     if periodic:
                         self._prune_refs()
