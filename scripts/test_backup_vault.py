@@ -1,0 +1,388 @@
+"""Real-ext4 & real-SQLite tests for scripts/backup/vault.py (MasterSpec [ap:K22O85] §5.1, §5.7, §5.8)."""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from backup import catalog, decisions, engine, health, vault
+from backup.decisions import DecisionRequest, GuardError
+from backup.health import UnitState
+from backup.vault import (
+    LOCAL_ID,
+    STAGE_ID,
+    SnapshotError,
+    SyncBackWindowError,
+    check_root,
+    execute_approved_delete,
+    guarded_delete,
+    init_vaults,
+    refuse_in_syncback_window,
+    restore_in_place,
+    restore_side,
+    sqlite_snapshot,
+    zones,
+)
+
+
+def _make_config(tmp_path: Path, *, in_place_n: bool = False) -> tuple[Path, Path, Path, Path, Path]:
+    home = tmp_path / "home"
+    local_root = tmp_path / "vault"
+    state_dir = tmp_path / "state"
+    dec_dir = tmp_path / "decisions"
+    (home / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+    (home / ".config" / "opencode" / "app.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (home / ".local" / "state" / "opencode-companion" / "engine").mkdir(parents=True, exist_ok=True)
+    (home / ".local" / "share" / "opencode").mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "schema_version": 2,
+        "user": "tester",
+        "home": str(home),
+        "local_root": str(local_root),
+        "state_dir": str(state_dir),
+        "decisions_dir": str(dec_dir),
+        "universal_excludes": ["*.lock", "*.pid", "*.tmp", "*.part"],
+        "watched_roots": [".config", ".local/state/opencode-companion"],
+        "known_unbacked": {".config": ["procps"]},
+        "known_ephemeral": {".local/state/opencode-companion": ["backup"]},
+        "retention_domains": {
+            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2}, "max_removals_per_run": 4},
+            "engine": {"keep": {"15m": 4, "hourly": 4, "daily": 4, "weekly": 2}, "max_removals_per_run": 4},
+            "state": {"keep": {"daily": 4, "weekly": 2}, "max_removals_per_run": 4},
+        },
+        "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2},
+        "max_removals_per_run": 4,
+        "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
+        "stale_minutes": {"15m": 45, "daily": 1560, "verify": 11520},
+        "busy_fail_minutes": {"default": 40, "daily": 60},
+        "stage_reserve_bytes": 1024 * 1024,
+        "gzip_workers": 2,
+        "groups": {
+            "A": {
+                "title": "config allowlist",
+                "kind": "tree",
+                "criticality": "critical",
+                "retention_domain": "ladder",
+                "shrink_policy": "strict",
+                "sources": [".config/opencode"],
+                "required": [".config/opencode"],
+                "exclude": [],
+                "tiers": ["15m", "daily"],
+            },
+            "N": {
+                "title": "Engine Room DB",
+                "kind": "sqlite",
+                "source": ".local/state/opencode-companion/engine/engine.sqlite3",
+                "criticality": "critical",
+                "retention_domain": "engine",
+                "shrink_policy": "strict",
+                "folder": "engine",
+                "level": 1,
+                "required": True,
+                "tiers": ["15m", "daily"],
+                "restore": {
+                    "in_place_enabled": in_place_n,
+                    "units": ["oc-engine.service"],
+                    "restore_marker": ".local/state/opencode-companion/engine/restore-marker.json",
+                    "stop": "oc-engine.service",
+                    "start": "oc.sh engine start",
+                },
+            },
+        },
+    }
+    cfg_path = tmp_path / "backup.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    return cfg_path, home, local_root, state_dir, dec_dir
+
+
+def _create_sqlite(db_path: Path, rows: list[tuple[int, str]], *, wal: bool = False) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("PRAGMA journal_mode=WAL" if wal else "PRAGMA journal_mode=DELETE")
+        con.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, val TEXT)")
+        con.executemany("INSERT OR REPLACE INTO items VALUES (?, ?)", rows)
+        con.commit()
+    finally:
+        con.close()
+
+
+def _create_real_hot_journal_db(db_path: Path) -> None:
+    """Create a genuine SQLite database with a live hot rollback -journal (causing mode=ro readonly OperationalError)."""
+    src = db_path.with_name("seed.sqlite3")
+    _create_sqlite(src, [(1, "committed-v1"), (2, "committed-v2")], wal=False)
+    con = sqlite3.connect(str(src), isolation_level=None)
+    try:
+        con.execute("PRAGMA journal_mode=DELETE")
+        con.execute("PRAGMA synchronous=FULL")
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("UPDATE items SET val = 'uncommitted-dirty' WHERE id = 1")
+        # Flush dirty pages + rollback journal to disk while transaction is open (simulating SIGKILL!).
+        con.execute("PRAGMA cache_size=1")
+        for i in range(10, 60):
+            con.execute("INSERT INTO items VALUES (?, ?)", (i, "x" * 2000))
+        journal_src = Path(f"{src}-journal")
+        assert journal_src.exists() and journal_src.stat().st_size > 0
+        db_path.write_bytes(src.read_bytes())
+        Path(f"{db_path}-journal").write_bytes(journal_src.read_bytes())
+        con.execute("ROLLBACK")
+    finally:
+        con.close()
+        src.unlink(missing_ok=True)
+        Path(f"{src}-journal").unlink(missing_ok=True)
+
+
+def _sha256(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def test_check_root_and_guarded_delete_support_n_and_s_and_refuse_violations(tmp_path):
+    cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    info = init_vaults(cat)
+    assert Path(info["local_root"]) == local_root.resolve()
+    assert (local_root / "receipts" / "deletes").is_dir()
+
+    # Guard 1: wrong marker, missing marker, inside home, relative path all refused.
+    with pytest.raises(GuardError):
+        check_root("relative/path", LOCAL_ID, cat)
+    with pytest.raises(GuardError):
+        check_root(local_root, STAGE_ID, cat)
+    inside_home = home / "not-a-vault"
+    inside_home.mkdir()
+    with pytest.raises(GuardError):
+        check_root(inside_home, LOCAL_ID, cat)
+
+    z = zones(cat)
+    # Valid v2 Group N and Group S snapshot folders pass guarded_delete cleanly.
+    snap_n = z["snapshots"].container / "20261209T1015Z-15m-engine"
+    snap_n.mkdir()
+    (snap_n / "N.sqlite3.gz").write_bytes(b"gz")
+    (snap_n / "receipt.json").write_text("{}", encoding="utf-8")
+    assert guarded_delete(snap_n, z["snapshots"], cat) is True
+    assert not snap_n.exists()
+
+    snap_s = z["snapshots"].container / "20261209T0515Z-daily-state"
+    snap_s.mkdir()
+    (snap_s / "S.tar.gz").write_bytes(b"gz")
+    (snap_s / "S-manifest.json.gz").write_bytes(b"gz")
+    (snap_s / "receipt.json").write_text("{}", encoding="utf-8")
+    assert guarded_delete(snap_s, z["snapshots"], cat) is True
+
+    # Foreign file inside snapshot folder is refused and nothing deleted.
+    bad_snap = z["snapshots"].container / "20261209T1030Z-15m"
+    bad_snap.mkdir()
+    (bad_snap / "foreign.txt").write_text("nope", encoding="utf-8")
+    (bad_snap / "receipt.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(GuardError, match="foreign.txt"):
+        guarded_delete(bad_snap, z["snapshots"], cat)
+    assert (bad_snap / "receipt.json").exists()
+
+    # Symlink refused.
+    link = z["snapshots"].container / "20261209T1045Z-15m"
+    link.symlink_to(bad_snap)
+    with pytest.raises(GuardError, match="symlink"):
+        guarded_delete(link, z["snapshots"], cat)
+
+
+def test_sqlite_snapshot_recovers_real_incidental_hot_journal_with_zero_source_writes(tmp_path):
+    cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    z = zones(cat)
+
+    db_dir = home / ".config" / "opencode" / "hotdb"
+    db_dir.mkdir(parents=True)
+    db_path = db_dir / "Reporting and NEL"
+    _create_real_hot_journal_db(db_path)
+    journal_path = Path(f"{db_path}-journal")
+
+    # Confirm raw mode=ro genuinely fails with readonly OperationalError on this real hot journal.
+    with pytest.raises(sqlite3.OperationalError, match="(?i)readonly"):
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            con.execute("SELECT * FROM items").fetchall()
+        finally:
+            con.close()
+
+    # Snapshot before hashes and mtimes to prove ZERO writes to source!
+    db_sha_before = _sha256(db_path)
+    j_sha_before = _sha256(journal_path)
+    db_mtime_before = db_path.stat().st_mtime_ns
+    j_mtime_before = journal_path.stat().st_mtime_ns
+
+    # Without recover_incidental_hot_journal (declared SQLite group behavior): fails loudly.
+    with pytest.raises(SnapshotError):
+        sqlite_snapshot(db_path, "A", cat, z["stage"], recover_incidental_hot_journal=False)
+
+    # With recover_incidental_hot_journal=True: recovers privately in staging with ZERO source writes!
+    res = sqlite_snapshot(db_path, "A", cat, z["stage"], recover_incidental_hot_journal=True)
+    try:
+        assert res["recovered_hot_journal"] is True
+        assert res["quick_check"] == "ok"
+        with sqlite3.connect(f"file:{res['staged']}?mode=ro", uri=True) as con:
+            rows = con.execute("SELECT id, val FROM items ORDER BY id").fetchall()
+        assert rows == [(1, "committed-v1"), (2, "committed-v2")]
+    finally:
+        guarded_delete(res["staged"], z["stage"], cat)
+
+    # Prove source DB and hot journal were 100% untouched byte-for-byte and mtime-for-mtime.
+    assert _sha256(db_path) == db_sha_before
+    assert _sha256(journal_path) == j_sha_before
+    assert db_path.stat().st_mtime_ns == db_mtime_before
+    assert journal_path.stat().st_mtime_ns == j_mtime_before
+
+    # Unrecoverable corrupt DB + journal raises SnapshotError and leaves 0 leftovers in stage.
+    bad_db = db_dir / "corrupt.sqlite3"
+    bad_db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4096)
+    Path(f"{bad_db}-journal").write_bytes(b"\xde\xad\xbe\xef" * 1024)
+    with pytest.raises(SnapshotError):
+        sqlite_snapshot(bad_db, "A", cat, z["stage"], recover_incidental_hot_journal=True)
+    leftovers = [p.name for p in z["stage"].container.iterdir() if p.name != ".oc-backup-root.json"]
+    assert leftovers == []
+
+
+def test_execute_approved_delete_pinned_bottom_up_boolean_shell_exclusion_and_resume(tmp_path):
+    cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+
+    # Target inside strict Group A source (.config/opencode/stale-cache) -> earns ShrinkCredit!
+    target = home / ".config" / "opencode" / "stale-cache"
+    (target / "nested" / "deep").mkdir(parents=True)
+    (target / "a.txt").write_text("alpha", encoding="utf-8")
+    (target / "nested" / "deep" / "b.txt").write_text("bravo-data", encoding="utf-8")
+    (target / "nested" / "link.txt").symlink_to("deep/b.txt")
+
+    req = DecisionRequest(
+        action="delete",
+        paths=[str(target)],
+        by_role="dan",
+        by_ref="[ap:3JKKW6]",
+        reason="remove stale cache cleanly",
+    )
+    dec = decisions.create_decision(req, cat, dec_dir)
+
+    # 1. Pure boolean shell/vault mutual exclusion: admit to shell -> vault skips without takeover_shell!
+    admit = decisions.verify_and_admit_for_guard([str(target)], {"home": home, "catalog": cat}, dec_dir)
+    assert admit.ok and admit.outcome == "allowed_by_decision"
+
+    r_skip = execute_approved_delete(dec, cat, dec_dir, takeover_shell=False)
+    assert r_skip.targets[0].post_state == "admitted_to_shell_pending"
+    assert target.exists()  # untouched!
+
+    # 2. Explicit takeover_shell=True deletes bottom-up via dir_fd + O_NOFOLLOW, mirrors receipt, records credit!
+    r_ok = execute_approved_delete(dec, cat, dec_dir, takeover_shell=True)
+    assert r_ok.executor == "backup.vault"
+    assert r_ok.targets[0].post_state == "deleted"
+    assert r_ok.targets[0].count_source == "witness_on_resume"
+    assert r_ok.targets[0].removed_files == 3
+    assert len(r_ok.targets[0].shrink_credit_ids) == 1
+    assert not target.exists()
+    assert (dec_dir / "consumed" / f"{dec.decision_id}.json").is_file()
+    assert not (dec_dir / "active" / f"{dec.decision_id}.json").exists()
+    assert (local_root / "receipts" / "deletes" / f"{r_ok.receipt_id}.json").is_file()
+
+    # 3. Crashed executing resume (all files unlinked before crash -> witness_on_resume preserves shrink credit).
+    t2 = home / ".config" / "opencode" / "crashed-dir"
+    t2.mkdir()
+    (t2 / "x.txt").write_text("hello-crash", encoding="utf-8")
+    dec2 = decisions.create_decision(
+        DecisionRequest("delete", [str(t2)], "manager", "[ap:TEST]", "crash test"), cat, dec_dir
+    )
+    decisions.claim_for_vault(dec2.decision_id, dec_dir)
+    # Simulate crash after final unlink, before receipt write.
+    (t2 / "x.txt").unlink()
+    t2.rmdir()
+    r2 = execute_approved_delete(dec2, cat, dec_dir)
+    assert r2.targets[0].post_state == "deleted"
+    assert r2.targets[0].count_source == "witness_on_resume"
+    assert r2.targets[0].removed_files == 1
+    assert len(r2.targets[0].shrink_credit_ids) == 1
+
+
+def test_restore_group_n_in_place_gate_owner_running_and_l1_marker(tmp_path):
+    class _FakeSystemd:
+        def __init__(self, active: bool) -> None:
+            self.active = active
+
+        def unit_states(self, units):
+            return {
+                u: UnitState(name=u, active_state="active" if self.active else "inactive")
+                for u in units
+            }
+
+    class _FakeClock:
+        def __init__(self, dt: datetime) -> None:
+            self._dt = dt
+
+        def utc_now(self) -> datetime:
+            return self._dt
+
+        def local_now(self) -> datetime:
+            return self._dt.astimezone()
+
+    # Seed Group N DB & run 15m backup with default in_place_enabled=False.
+    cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path, in_place_n=False)
+    engine_db = home / ".local" / "state" / "opencode-companion" / "engine" / "engine.sqlite3"
+    _create_sqlite(engine_db, [(1, "snapshot-truth")], wal=True)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+
+    t0 = datetime(2026, 12, 9, 10, 15, tzinfo=timezone.utc)
+    ports = engine.BackupPorts(_FakeSystemd(False), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FakeClock(t0))
+    code, entry = engine.run_tier(cat, "15m", ports)
+    assert code == 0, entry
+    n_snap = next(s for s in entry["snapshots"] if s.endswith("-engine"))
+
+    # 1. Side-folder restore works IMMEDIATELY even when in_place_enabled=False!
+    side = tmp_path / "restore-n-side"
+    side_res = restore_side(cat, "N", n_snap, side)
+    assert side_res["quick_check"] == "ok"
+    assert Path(side_res["path"]).is_file()
+
+    # 2. In-place restore MUST refuse with w2a_reader_not_landed while in_place_enabled=False!
+    with pytest.raises(GuardError, match="w2a_reader_not_landed"):
+        restore_in_place(cat, "N", n_snap, systemd_port=_FakeSystemd(False))
+
+    # 3. Flip in_place_enabled=True (as W2-A commit will do atomically): refuses if oc-engine.service active!
+    cfg_enabled, _, _, _, _ = _make_config(tmp_path, in_place_n=True)
+    cat_on = catalog.load_catalog(cfg_enabled, dec_dir)
+    with pytest.raises(GuardError, match="owner_running"):
+        restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(True))
+
+    # 4. Mutate live DB, stop oc-engine.service, run restore_in_place -> moves old aside, restores DB, writes L1 marker!
+    _create_sqlite(engine_db, [(1, "corrupted-later")], wal=True)
+    res = restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(False), now=t0)
+    assert res["quick_check_in_place"] == "ok"
+    with sqlite3.connect(f"file:{engine_db}?mode=ro", uri=True) as con:
+        assert con.execute("SELECT id, val FROM items").fetchall() == [(1, "snapshot-truth")]
+
+    marker_path = Path(res["restore_marker"])
+    assert marker_path.is_file()
+    assert (marker_path.stat().st_mode & 0o777) == 0o600
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker["schema_version"] == 1
+    assert marker["group"] == "N"
+    assert marker["snapshot"] == n_snap
+    assert marker["engine_db"] == str(engine_db)
+    assert marker["consumed_at"] is None
+    assert "db" in marker["moved_aside"] and Path(marker["moved_aside"]["db"]).is_file()
+
+
+def test_syncback_window_typed_guard():
+    inside = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc).astimezone().replace(hour=9, minute=0)
+    with pytest.raises(SyncBackWindowError):
+        refuse_in_syncback_window(inside)

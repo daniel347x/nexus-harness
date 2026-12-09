@@ -1,5 +1,6 @@
 {
-  "about": "oc.sh backup (scripts/oc_backup.py): the WSL backup. Plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home, to the group's root, or to the Library folder its root_key names (a setting of config/session-history.json).",
+  "schema_version": 2,
+  "about": "oc.sh backup (scripts/backup/ + scripts/oc_backup.py): explicit Asset Catalog v2 for WSL backup. MasterSpec [ap:K22O85] §5.2; plan [ap:UT4IK9]; how to use it: docs/backup.md. Paths in groups are relative to home, to the group's root, or to the Library folder its root_key names (a setting of config/session-history.json).",
   "user": "daniel347x",
   "home": "/home/daniel347x",
   "local_root": "/mnt/e/WSL-Backup",
@@ -11,6 +12,78 @@
     "level": 6
   },
   "state_dir": "/var/lib/wsl-backup",
+  "decisions_dir": ".local/state/opencode-companion/backup/decisions",
+  "universal_excludes": [
+    "*.lock",
+    "*.pid",
+    "*.tmp",
+    "*.part"
+  ],
+  "watched_roots": [
+    ".config",
+    ".local/state/opencode-companion",
+    ".claude"
+  ],
+  "known_unbacked": {
+    ".config": [
+      "procps"
+    ]
+  },
+  "known_ephemeral": {
+    ".local/state/opencode-companion": [
+      "backup",
+      "delete-guard",
+      "history",
+      "doorbells",
+      "meter-wake",
+      "first-inputs",
+      "fork-packets",
+      "conductor-loads",
+      "telemetry",
+      "view-summaries",
+      "claude-code-known-good*",
+      "claude-usage",
+      "usage-horizon",
+      "census",
+      "allocator*",
+      "api-key-usage",
+      "base-warm",
+      "chatgpt-usage*.json",
+      "claude-account.json",
+      "desk-wakes",
+      "export",
+      "manager-forks",
+      "map-refresh",
+      "meter-check*",
+      "native-surface",
+      "neon-close",
+      "neon-statusline*",
+      "optimizer",
+      "pane",
+      "seat-refusals.jsonl",
+      "strands",
+      "transcription-pane",
+      "upgrade-watch",
+      "view-find",
+      "view-latency.jsonl",
+      "vitals",
+      "workflowy-size",
+      "*.lock",
+      "*.pid",
+      "*.log"
+    ],
+    ".claude": [
+      "backups",
+      "cache",
+      "file-history",
+      "session-env",
+      "sessions",
+      "shell-snapshots",
+      "telemetry",
+      ".last-cleanup",
+      ".last-update-result.json"
+    ]
+  },
   "ladder": {
     "15m": 8,
     "hourly": 12,
@@ -18,6 +91,103 @@
     "daily": 14,
     "weekly": 8,
     "monthly": 12
+  },
+  "retention_domains": {
+    "ladder": {
+      "keep": {
+        "15m": 8,
+        "hourly": 12,
+        "6h": 8,
+        "daily": 14,
+        "weekly": 8,
+        "monthly": 12
+      },
+      "max_removals_per_run": 4
+    },
+    "engine": {
+      "keep": {
+        "15m": 8,
+        "hourly": 12,
+        "daily": 14,
+        "weekly": 4
+      },
+      "max_removals_per_run": 4
+    },
+    "usage": {
+      "keep": {
+        "6h": 4,
+        "daily": 7
+      },
+      "max_removals_per_run": 4
+    },
+    "host": {
+      "keep": {
+        "6h": 4,
+        "daily": 7,
+        "weekly": 4
+      },
+      "max_removals_per_run": 4
+    },
+    "nodes": {
+      "keep": {
+        "1h": 24,
+        "daily": 14,
+        "weekly": 8
+      },
+      "max_removals_per_run": 4
+    },
+    "claude": {
+      "keep": {
+        "newest": 2
+      },
+      "max_removals_per_run": 4
+    },
+    "git": {
+      "keep": {
+        "newest": 1,
+        "daily": 14,
+        "weekly": 4
+      },
+      "max_removals_per_run": 4
+    },
+    "memory": {
+      "keep": {
+        "newest": 1
+      },
+      "max_removals_per_run": 4
+    },
+    "state": {
+      "keep": {
+        "daily": 14,
+        "weekly": 4
+      },
+      "max_removals_per_run": 4
+    },
+    "library-daily": {
+      "keep": {
+        "daily": 14,
+        "monthly_firsts": true
+      },
+      "max_removals_per_run": 4
+    },
+    "library-weekly": {
+      "keep": {
+        "weekly": 4
+      },
+      "max_removals_per_run": 4
+    },
+    "library-memory": {
+      "keep": {
+        "newest": 3
+      },
+      "max_removals_per_run": 4
+    },
+    "library-repository": {
+      "keep": {
+        "newest": 3
+      },
+      "max_removals_per_run": 4
+    }
   },
   "max_removals_per_run": 4,
   "shrink": {
@@ -43,18 +213,34 @@
     "verify": 90
   },
   "daily_lock_wait_seconds": 900,
-  "inline_sqlite_max_bytes": 268435456,
+  "library_lock_wait_seconds": 3600,
+  "verify_lock_wait_seconds": 3600,
   "groups": {
     "A": {
-      "title": "small and critical: registries, logins, account homes, dotfiles, timers, small state, proxy",
+      "title": "small and critical (explicit allowlist): registries, logins, account homes, dotfiles, timers, small state, proxy",
       "kind": "tree",
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "strict",
       "level": 6,
       "sources": [
-        ".config",
-        ".local/state/opencode-companion",
-        ".local/state/opencode-payload-proxy",
+        ".config/opencode",
+        ".config/opencode-companion",
+        ".config/workflowy-mcp",
+        ".config/systemd",
+        ".config/gh",
+        ".config/uv",
+        ".config/antigravity",
+        ".config/OC-SENTINEL-DO-NOT-DELETE",
         ".claude.json",
-        ".claude",
+        ".claude/.claude.json",
+        ".claude/.credentials.json",
+        ".claude/settings*",
+        ".claude/remote-settings*",
+        ".claude/policy-limits*",
+        ".claude/plugins",
+        ".claude/skills",
+        ".claude/OC-SENTINEL*",
         ".claude-third",
         ".claude-work",
         ".codex",
@@ -68,22 +254,49 @@
         ".gitconfig",
         ".tmux.conf",
         ".bash_history",
-        "AGENTS.md"
+        "AGENTS.md",
+        ".local/state/opencode-companion/OC-SENTINEL-DO-NOT-DELETE",
+        ".local/state/opencode-companion/billing-identity",
+        ".local/state/opencode-companion/claude-annual-enrollments",
+        ".local/state/opencode-companion/transcription-pane/chatgpt-switch.sqlite3",
+        ".local/state/opencode-companion/transcription-pane/opencode-managers.sqlite3",
+        ".local/state/opencode-companion/delete-guard/mode.json",
+        ".local/state/opencode-payload-proxy"
       ],
       "required": [
         ".config/opencode-companion",
         ".config/opencode-companion/subscriptions.json",
         ".config/opencode",
-        ".local/state/opencode-companion",
         ".claude.json",
-        ".claude"
+        ".claude/settings.json"
       ],
       "exclude": [
-        ".claude/projects",
-        ".local/state/opencode-companion/claude-headless",
-        ".local/state/opencode-companion/history/archive.sqlite3*",
-        ".local/state/opencode-companion/usage.sqlite*",
-        ".local/state/opencode-companion/claude-code-known-good"
+        ".claude-third/backups",
+        ".claude-third/cache",
+        ".claude-third/downloads",
+        ".claude-third/file-history",
+        ".claude-third/paste-cache",
+        ".claude-third/projects",
+        ".claude-third/session-env",
+        ".claude-third/sessions",
+        ".claude-third/shell-snapshots",
+        ".claude-third/telemetry",
+        ".claude-third/.last-cleanup",
+        ".claude-third/.last-update-result.json",
+        ".claude-work/backups",
+        ".claude-work/cache",
+        ".claude-work/downloads",
+        ".claude-work/file-history",
+        ".claude-work/paste-cache",
+        ".claude-work/projects",
+        ".claude-work/session-env",
+        ".claude-work/sessions",
+        ".claude-work/shell-snapshots",
+        ".claude-work/telemetry",
+        ".claude-work/.last-cleanup",
+        ".claude-work/.last-update-result.json",
+        ".local/state/opencode-payload-proxy/*.lock",
+        ".local/state/opencode-payload-proxy/*.pid"
       ],
       "parse_check": [
         ".claude.json",
@@ -121,10 +334,46 @@
         ]
       }
     },
+    "N": {
+      "title": "Engine Room database (engine.sqlite3)",
+      "kind": "sqlite",
+      "source": ".local/state/opencode-companion/engine/engine.sqlite3",
+      "criticality": "critical",
+      "retention_domain": "engine",
+      "shrink_policy": "strict",
+      "folder": "engine",
+      "level": 1,
+      "required": true,
+      "tiers": [
+        "15m",
+        "daily"
+      ],
+      "retention": {
+        "15m": 8,
+        "hourly": 12,
+        "daily": 14,
+        "weekly": 4
+      },
+      "library": {
+        "daily": true
+      },
+      "restore": {
+        "in_place_enabled": false,
+        "units": [
+          "oc-engine.service"
+        ],
+        "restore_marker": ".local/state/opencode-companion/engine/restore-marker.json",
+        "stop": "the Engine Room service (bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine stop)",
+        "start": "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh engine start"
+      }
+    },
     "B": {
       "title": "OpenCode database",
       "kind": "sqlite",
       "source": ".local/share/opencode/opencode.db",
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "strict",
       "level": 6,
       "required": true,
       "tiers": [
@@ -148,14 +397,20 @@
       }
     },
     "C": {
-      "title": "Claude transcripts and the host's run folders",
+      "title": "Claude transcripts, host run folders, and Antigravity CLI stores",
       "kind": "tree",
       "delta": true,
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "strict",
       "level": 1,
       "full_shards": 8,
       "sources": [
         ".claude/projects",
-        ".local/state/opencode-companion/claude-headless"
+        ".local/state/opencode-companion/claude-headless",
+        ".gemini/antigravity-cli/conversations",
+        ".gemini/antigravity-cli/brain",
+        ".gemini/antigravity-cli/annotations"
       ],
       "required": [
         ".claude/projects",
@@ -163,7 +418,13 @@
       ],
       "exclude": [
         ".local/state/opencode-companion/claude-headless/host.sqlite3*",
-        ".local/state/opencode-companion/claude-headless/rows.sqlite3*"
+        ".local/state/opencode-companion/claude-headless/rows.sqlite3*",
+        ".local/state/opencode-companion/claude-headless/antigravity-removing",
+        ".local/state/opencode-companion/claude-headless/antigravity-removing/*",
+        ".local/state/opencode-companion/claude-headless/antigravity-parked",
+        ".local/state/opencode-companion/claude-headless/antigravity-parked/*",
+        ".local/state/opencode-companion/claude-headless/antigravity-restoring",
+        ".local/state/opencode-companion/claude-headless/antigravity-restoring/*"
       ],
       "tiers": [
         "15m",
@@ -179,6 +440,9 @@
       "title": "History database",
       "kind": "sqlite",
       "source": ".local/state/opencode-companion/history/archive.sqlite3",
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "strict",
       "level": 1,
       "only_when_changed": true,
       "required": true,
@@ -205,6 +469,9 @@
       "title": "usage database (every model call, every meter reading)",
       "kind": "sqlite",
       "source": ".local/state/opencode-companion/usage.sqlite",
+      "criticality": "critical",
+      "retention_domain": "usage",
+      "shrink_policy": "strict",
       "tiers": [
         "6h"
       ],
@@ -232,6 +499,9 @@
       "title": "Claude host database (every host session, the views, receipts)",
       "kind": "sqlite",
       "source": ".local/state/opencode-companion/claude-headless/host.sqlite3",
+      "criticality": "critical",
+      "retention_domain": "host",
+      "shrink_policy": "strict",
       "tiers": [
         "6h"
       ],
@@ -256,6 +526,12 @@
       "title": "Workflowy nodes cache: the snapshot the daemon's coherence manifest names",
       "kind": "nodes",
       "root": "/mnt/c/Users/userx/AppData/Local/workflowy-mcp",
+      "criticality": "critical",
+      "retention_domain": "nodes",
+      "shrink_policy": "floor_only",
+      "shrink_floor": {
+        "min_nodes": 1000
+      },
       "tiers": [
         "1h"
       ],
@@ -272,6 +548,9 @@
       "title": "the Workflowy daemon's settings and pre-delete exports",
       "kind": "tree",
       "root": "/mnt/c/Users/userx/AppData/Local/workflowy-mcp",
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "off",
       "sources": [
         "archive_folder.json",
         "broker_token",
@@ -299,6 +578,9 @@
     "I": {
       "title": "rebuild facts: manifests, /etc pieces, repo-local files, worktree patches",
       "kind": "rebuild",
+      "criticality": "standard",
+      "retention_domain": "ladder",
+      "shrink_policy": "off",
       "tiers": [
         "daily"
       ],
@@ -386,6 +668,9 @@
     "J": {
       "title": "Claude Code binaries (copied when the version changes)",
       "kind": "tree",
+      "criticality": "standard",
+      "retention_domain": "claude",
+      "shrink_policy": "off",
       "sources": [
         ".local/share/claude/versions",
         ".local/state/opencode-companion/claude-code-known-good"
@@ -404,7 +689,12 @@
     "K": {
       "title": "local Git stores and working changes",
       "kind": "git",
-      "tiers": ["daily"],
+      "criticality": "critical",
+      "retention_domain": "git",
+      "shrink_policy": "strict",
+      "tiers": [
+        "daily"
+      ],
       "folder": "git",
       "level": 1,
       "retention": {
@@ -456,6 +746,12 @@
       "title": "the engine's Library folder: each program's diary and shape (exports of the engine's journal)",
       "kind": "tree",
       "root_key": "library_dir",
+      "criticality": "critical",
+      "retention_domain": "ladder",
+      "shrink_policy": "floor_only",
+      "shrink_floor": {
+        "min_files": 1
+      },
       "sources": [
         "engine"
       ],
@@ -468,12 +764,64 @@
       "title": "Manager memory search index (including paid embeddings)",
       "kind": "sqlite",
       "source": ".cache/opencode-companion/memory/index.sqlite3",
-      "tiers": ["daily"],
+      "criticality": "critical",
+      "retention_domain": "memory",
+      "shrink_policy": "strict",
+      "tiers": [
+        "daily"
+      ],
       "folder": "memory",
       "level": 1,
       "required": true,
-      "retention": {"newest": 1},
-      "library": {"daily": "memory", "newest": 3}
+      "retention": {
+        "newest": 1
+      },
+      "library": {
+        "daily": "memory",
+        "newest": 3
+      }
+    },
+    "S": {
+      "title": "durable non-15m companion operational state (daily delta)",
+      "kind": "tree",
+      "delta": true,
+      "criticality": "standard",
+      "retention_domain": "state",
+      "shrink_policy": "floor_only",
+      "shrink_floor": {
+        "min_files": 0
+      },
+      "tiers": [
+        "daily"
+      ],
+      "folder": "state",
+      "level": 1,
+      "retention": {
+        "daily": 14,
+        "weekly": 4
+      },
+      "sources": [
+        ".local/state/opencode-companion/conductor-bookkeeping",
+        ".local/state/opencode-companion/view-summaries/v2/questions",
+        ".local/state/opencode-companion/memory/desk",
+        ".local/state/opencode-companion/memory/claims",
+        ".local/state/opencode-companion/archive",
+        ".local/state/opencode-companion/dictation",
+        ".local/state/opencode-companion/read-aloud",
+        ".local/state/opencode-companion/asks",
+        ".local/state/opencode-companion/inbox-agent",
+        ".local/state/opencode-companion/delete-guard/reviews",
+        ".local/state/opencode-companion/relay",
+        ".local/state/opencode-companion/stream-native",
+        ".local/state/opencode-companion/memory-cap/events.sqlite3",
+        ".local/state/opencode-companion/openai-usage-*.jsonl"
+      ],
+      "required": [],
+      "exclude": [
+        "*.lock",
+        "*.pid",
+        "*.tmp"
+      ]
     }
   },
   "gzip_workers": 8,
