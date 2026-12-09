@@ -550,33 +550,39 @@ def read_seals(now: float) -> set[str]:
 #   id=oc-posture@read_view,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read the shared live session inventory and name members observed busy or bg-wait, with Claude processes still owned by the host. Exited processes with unfinished receipts, groups and aggregate counts never prove running; partial coverage preserves concrete observations.,
+#   comment=Read Room programs and running session pages for current execution and pause truth; starting recovering and owned waits count while resident done and recent spend do not. Keep unknown turn_live and partial coverage visible.,
 # ]
 def read_view() -> tuple[dict[str, dict], str | None]:
-    """Program metadata plus live busy-session witnesses from the shared runtime inventory.
-
-    Unknown, starting and recovering states are not an observed busy turn or own
-    shell. Claude also needs current host ownership: an exited process can retain
-    a running phase from an unfinished receipt. Groups and counts prove neither.
-    """
-    from oc_view_now import WINDOW, fill_kinds, program_rows, window_inventory, window_seconds
-    from oc_claude_view import host_record
-
+    """Project Room's execution bundle without interpreting process residency or spend as work."""
+    from engine.room import Room
+    from program_cards import surface_group
     try:
-        window = window_inventory((time.time() - window_seconds(WINDOW)) * 1000)
-        states = {}
-        rows = program_rows(window)
-        fill_kinds(rows)          # quick or full: the card's, else Meta's (the one authority), else unknown
-        for row in rows:
-            if row.kind == "program":
-                busy = [s["id"] for s in row.entry.members
-                        if window.status.get(s["id"]) in ("busy", "bg-wait")
-                        and (not s["id"].startswith("cc-") or (host_record(s["id"]) or {}).get("owner") == "host")]
-                states[row.handle] = {"group": row.group, "reason": row.reason or None,
-                                      "in_flight": len(row.busy), "busy_sessions": busy, "sealed": row.sealed,
-                                      "kind": row.program_kind,
-                                      "words": row.title}
-        return states, "; ".join(window.notes) or None
+        room, states, notes, cursor = Room.open(), {}, [], None
+        active = set()
+        while True:
+            page = room.sessions(running=True, limit=200, cursor=cursor)
+            if page.get("error"):
+                notes.append(page["error"]["message"])
+            active.update(s["id"] for s in page.get("items") or ())
+            if not page.get("has_more"):
+                break
+            cursor = page["next_cursor"]
+        cursor = None
+        while True:
+            page = room.programs(include_sealed=True, limit=200, cursor=cursor)
+            notes.extend(page.get("stale") or ())
+            if page.get("error"):
+                notes.append(page["error"]["message"])
+            for row in page.get("items") or ():
+                busy = [sid for sid in row.get("active_sessions") or () if sid in active]
+                states[row["program"]] = {"group": surface_group(row), "reason": row["status"],
+                    "in_flight": len(busy), "busy_sessions": busy, "turn_live": row.get("turn_live"),
+                    "quiet_since": row.get("quiet_since"), "paused": row.get("paused"),
+                    "sealed": row["status"] == "sealed", "kind": row.get("kind"), "words": row.get("name")}
+            if not page.get("has_more"):
+                break
+            cursor = page["next_cursor"]
+        return states, "; ".join(dict.fromkeys(notes)) or None
     except Exception as exc:  # an unreadable observation is unknown, never evidence of running
         return {}, f"live session inventory unreadable: {exc}"
 
@@ -897,15 +903,14 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=oc.sh posture, the allocator's one reading: for every subscription family and window, room used against its size, the reset, the line (the burn that lands the window on the 95% aim after its reserve), the 1 h and 6 h burn and the band (cold, on line, hot, wall), plus login proposals and released holds. Read-only on the usage ledger and meters. Neon evidence keeps its named or explicitly unattributed scope; unknown burn is never counted as zero or cold.,
+#   comment=Join quota burn bands and login proposals with Room execution truth; recent calls remain accounting evidence rather than running and paused programs never work by inference. Preserve the existing burn math and separate named or unattributed Neon evidence; unknown usage is never zero or cold.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
                   aim: float = AIM, buffer_a_day: float = BUFFER_POINTS_A_DAY,
                   next_wake_minutes: float = NEXT_WAKE_MINUTES, seals: set[str] | None = None,
                   db_path: Path | None = None, claude_logins=(), cards=None, pauses=None) -> dict:
-    """Join normalized Neon account evidence and measured calls with live busy witnesses, never unknown room.
-    Display metadata never proves running. ``pauses`` lists programs Program Core reads paused, never quiet drift."""
+    """Join measured quota and spend with Room execution truth; recent calls and paused state remain separate."""
     until = now  # every read stops at the moment: readings at or before it, calls before it
     pauses = {} if replay else (pauses or {})
     queue = queue or {"entries": [], "spikes": [], "warnings": []}
@@ -1015,7 +1020,9 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         handle, live = program["program"], view.get(program["program"])
         last = program["last_call"]
         active = last is not None and last >= now - LANDED_AFTER
-        program["running"] = active or bool(live and live.get("busy_sessions"))
+        program["recent_call"] = active
+        program["paused"] = handle in pauses or bool(live and (live.get("paused") or live.get("group") == "paused"))
+        program["running"] = False if program["paused"] else (live or {}).get("turn_live")
         program["view"] = live if live else ("not replayable" if replay else None)
         program["sealed"] = handle in seals or bool(live and live.get("sealed"))
         card = cards.get(handle) or {}
@@ -1024,7 +1031,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         program["kind"] = program_kind(card, held=(live or {}).get("kind"))
         result, resumed = card.get("result") or {}, card.get("resumed_at") or 0
         program["dormant"] = (result.get("state") == "done" and resumed <= (result.get("at") or 0)
-                              and not program["running"])
+                              and program["running"] is False)
         waiting_dan = result.get("state") == "halted" and resumed <= (result.get("at") or 0)
         program["governed"] = bool(program["running"] and not program.get("held") and
                                    not program.get("unlined") and not program["sealed"])
@@ -1270,7 +1277,8 @@ def render(report: dict, *, show_all: bool = False) -> str:
     shown_programs, omitted_programs = _select_programs(report["programs"], show_all=show_all)
     for program in shown_programs:
         live = program["view"] if isinstance(program["view"], dict) else None
-        state = "running" if program["running"] else "done, dormant" if program["dormant"] else "idle"
+        state = ("unknown" if program["running"] is None else
+                 "running" if program["running"] else "done, dormant" if program["dormant"] else "idle")
         if program["running"]:
             state += " (live busy session)" if live and live.get("busy_sessions") else " (recent call)"
         elif live and live.get("reason"):

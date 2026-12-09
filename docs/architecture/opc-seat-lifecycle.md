@@ -6,7 +6,7 @@
 
 ## Key
 
-- **Single deep lifecycle module (`scripts/seat_turn.py`):** One frozen `TurnEnd(phase, error, reasons, evidence, owner, resumable, delivery_attention)` verdict (`live` property derived from `LIVE_PHASES`), one typed handle resolver (`seat_turn.read_state`), one JSON projection (`seat-state/1` via `state_dict`), and one canonical Line 1 headline (`format_state_line`).
+- **Single orthogonal oracle (`scripts/session_card.py`):** `assess` keeps lifecycle, work, process presence, strict settlement and collection separate. `seat_turn.TurnEnd` and its headline consume that reading and the sole imported `LIVE_PHASES`; a non-live turn never implies settled. `ended_class` / `return_phase` give return consumers the same ended/live/unknown vocabulary.
 - **Primary CLI (`oc.sh seat state ‹id› [--json]`):** Non-blocking stored-card verdict across Claude, OpenCode, and Antigravity (exit `0` for known phases including `gone`, `5` for `unknown`, `1` for `HandleError`). `read_state` reaches `turn_end`, then `session_card.phase` and the predicates; no caller-side backend phase adapter remains. It observes existing execution and does not start or stop it; Neon reads stored evidence without reconciliation or writes. `oc.sh seat info` calls `seat_turn.read_state` once, prints its canonical lifecycle headline after any independent OpenCode proxy observations, and delegates secondary diagnostics with `turn=turn`.
 - **One wait loop:** `seat_turn.follow` yields the current card and new versions, holding through `changes`. The five wait owners retain their presentation and collection rules. Empty holds refresh read-path writer age and check Manager doorbells without inventing heartbeat versions. OpenCode terminal message evidence is read once for accounting and completion identity, not for phase.
 - **Claude collection failure:** a card that says `done` keeps that phase when its final receipt cannot be read. The wait reports an `unknown` collection outcome at its existing deadline, not a phase of its own (Conductor -003's ruling in `[ap:BP7FXY]`, implementation `6e0042e3`).
@@ -48,7 +48,7 @@ flowchart TD
         ST["seat_turn.turn_end: card/1, plus stored evidence"]
         FO["seat_turn.follow(session, deadline): one held version loop"]
         FEEDS["Host Reader held feeds:<br/>Claude changes(wait), Neon changes(hold_ms)"]
-        PURE["session_card.phase and predicates;<br/>rules.reading(card, watched=n) for Program Core's watch fact"]
+        PURE["session_card.assess + LIVE_PHASES;<br/>owned watches promote done to waiting;<br/>strict settlement stays separate from turn_live"]
         TE["TurnEnd (phase, live, owner, resumable, delivery_attention, error, reasons, evidence; .word DELETED)"]
         FMT["seat_turn.state_dict & format_state_line (seat-state/1 JSON + canonical Line 1)"]
         RS --> ST
@@ -87,7 +87,7 @@ flowchart TD
         AG_BG["agy_context.Transcript.background_settlement + task_completion -> Native.reconcile_background_tasks (populates record.tasks & wake_pending)"]
         AG_CARD["Stored Neon card publication: agy_reads.card_body (tasks, delivery, occupied and card1)"]
         AG_PHASE["Invariant 1 — Lifecycle: work_status → card_writer.neon_card → session_card.phase"]
-        AG_OCC["Invariant 2 — Writer Exclusion: oc_agy.socket_occupied (fail-closed owner_evidence & empty work)"]
+        AG_OCC["Invariant 2 — Writer Exclusion:<br/>oc_agy.socket_occupied delegates from_neon_body + session_card.socket_occupied"]
         AG_GATE["Invariant 3 — Send Admission: idle_blocker -> session_card.may_send; oc_steer.agy_gate<br/>NEON_BG_PROMPT_SUPPORTED = True: idle turn + consumed inputs + bg work can admit with an open RPC;<br/>wake/retry/currency gates still apply; no bg work + open episode -> episode_open;<br/>Native.writer pre_write_gate is synchronous, after durable(), with 0 awaits before stdin.write"]
         AG_STOP["Runtime.hook: Stop alone changes a running own turn to idle;<br/>fullyIdle=False keeps bg work; CF-32 bounds qualified consumed receipts"]
         AG_OMIT["Omitted Stop: planner/PostInvocation alone leaves own_turn=running;<br/>final reply without Stop can mark unknown, never idle; no secondary completion owner"]
@@ -139,7 +139,7 @@ flowchart TD
     FO -->|"OpenCode component"| OC_PHASE
 
     %% Standing, Preflight, Steer & Switchboard
-    C_STAND -->|"all 3 backends via TurnEnd.phase/owner/resumable"| ST
+    C_STAND -->|"Room.session lifecycle; holder_exists vs resumable_holder"| C_META
     C_PRE -->|"agy- busy = turn_end + socket_occupied"| ST
     C_PRE --> AG_OCC
     C_STEER --> AG_GATE
@@ -245,7 +245,7 @@ The topic covers entry points, lifecycle decisions, occupancy/send gates and evi
 
 ## Evidence qualifications
 
-- Lifecycle `done`, an attributed socket Result, writer release and OS resource reclamation are four separate facts. Native exit waits for output readers, releases the owner lock and stores ownership evidence; reconstruction rechecks the same process and lock without replaying uncertain input. Historical Q4 standing Neon records carry `labels.standing_role` and `labels.result_required='false'` without a `result_boundary`, so `oc_agy.collection` still refuses them; readers use receipts or `turn_reply` instead. New standing/background Neon launches, tenures and resume/load generations are now forbidden by `background_seat_policy`; ordinary program work and the human primary Manager are unchanged.
+- Lifecycle `done`, an attributed socket Result, strict settlement, writer release and OS resource reclamation are separate facts. Native exit waits for output readers, releases the owner lock and stores ownership evidence; reconstruction rechecks the same process and lock without replaying uncertain input. Historical Q4 standing Neon records carry `labels.standing_role` and `labels.result_required='false'` without a `result_boundary`, so `oc_agy.collection` still refuses them; readers use receipts or `turn_reply` instead. Existing `background_seat_policy` remains unchanged.
 - Native background parsing prefers typed fields but has explicit anchored English-text fallbacks for task starts and completions. Pending wake is derived from transcript step ordering and the Stop frontier. The phase decision is typed over retained facts; its entire evidence chain is not an independent deterministic runtime API.
 - Fresh Meta is not a universal parity promise with `seat state`: single fresh Neon session reads select its stored card twice, batch refresh selects once per id, and neither observes live transcript state. `_ended` translates recorded non-interruption errors to `failed`; Meta then applies its operational vocabulary. Multiple reads are not an atomic snapshot.
 - `read_landing` intentionally parses exact report headings outside code fences. That is authored artifact evidence, not accidental prose used as a native process signal. A collected PARTIAL can leave contract work owed.

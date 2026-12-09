@@ -376,38 +376,43 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 #   id=oc-running@collect_running,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=One 3-backend running observation shared by oc.sh view --running text, JSON, and --records (oc_view.py:1494-1501): reads OpenCode, Claude, and Antigravity/Neon (via agy_inventory(live_only=True)) independently so live Claude/Neon sessions survive an OpenCode outage (exit 2, partial JSON, explicit note), while OpenCode down with zero active Claude/Neon or all backends down returns an explicit UNKNOWN error.,
+#   comment=One 3-backend running observation shared by oc.sh view --running text, JSON, and --records: Room's running page is the sole live verdict (a resident or natively busy process never claims a turn), while OpenCode, Claude, and Antigravity/Neon reads supply the display inventory and per-source coverage independently, so live sessions survive a backend outage (exit 2, partial JSON, explicit note); an unreadable Room inventory returns an explicit UNKNOWN error, never a zero-running result.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """The 3-backend running observation both projections share; nothing prints here.
 
-    Reads OpenCode, Claude, and Antigravity/Neon independently. Returns
-    {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or
-    {'error': …} when OpenCode failed with zero observed live Claude/Neon sessions or all backends failed."""
+    Room's running page decides which sessions are live; the native readers supply the inventory rows, the notes and
+    per-backend coverage (an unreadable backend is said, never an empty list). Returns
+    {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or {'error': …} when Room cannot
+    answer."""
     from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
     from oc_claude_view import inventory as claude_inventory
     from oc_client import oc_running_shells
-    from oc_view_now import BUSY_STATES, agy_inventory, db_sessions
+    from oc_view_now import agy_inventory, db_sessions, room_inventory, _session_from_room
 
     notes: list[str] = []
     result = 0
-    active: dict = {}
+    room = room_inventory()
+    for note in room["notes"]:
+        if note not in notes:
+            notes.append(note)
+    if not room["ok"]:
+        return {"error": "running sessions UNKNOWN: Room's running inventory could not be read"
+                         + (f" ({'; '.join(room['notes'])})" if room["notes"] else "")}
+    active = {sid: {"type": token} for sid, token in room["tokens"].items()}
     opencode_ok = True
-    opencode_error = None
     try:
         oc_active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
         if not isinstance(oc_active, dict):
             raise ValueError("invalid active-session response")
-        active.update(oc_active)
     except Exception as error:  # noqa: BLE001 — keep reading Claude and Antigravity independently
         opencode_ok = False
-        opencode_error = f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"
-        notes.append(f"{opencode_error}; OpenCode running sessions UNKNOWN")
+        notes.append(f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}; OpenCode inventory UNKNOWN")
         result = 2
 
     if opencode_ok:
         try:
-            active = {**{sid: {"type": "bg-wait"} for sid in oc_running_shells()}, **active}
+            oc_running_shells()
         except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
             notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
             result = 2
@@ -417,19 +422,13 @@ async def collect_running(no_workflowy=False, verify_programs=False):
         if claude["note"]:
             notes.append(claude["note"])
         result = 2
-    active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
 
     agy = agy_inventory(live_only=True)
     if agy["status"] == "unavailable":
         if agy["note"]:
             notes.append(agy["note"])
         result = 2
-    agy_live = {sid: {"type": token} for sid, token in agy["status_map"].items() if token in BUSY_STATES}
-    active = {**active, **agy_live}
 
-    all_failed = (not opencode_ok) and (not claude["ok"]) and (agy["status"] == "unavailable")
-    if (not opencode_ok and not active) or all_failed:
-        return {"error": opencode_error or "; ".join(notes) or f"status UNKNOWN at {OPENCODE_BASE}"}
     if not active:
         return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
                 "proxy": None, "notes": notes, "empty": True, "exit": result}
@@ -446,6 +445,8 @@ async def collect_running(no_workflowy=False, verify_programs=False):
                 notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
                 result = 2
     sessions = oc_sessions_list + claude["sessions"] + agy["sessions"]
+    known = {s.get("id") for s in sessions if isinstance(s, dict)}
+    sessions += [_session_from_room(item) for sid, item in room["active"].items() if sid not in known]
     roots = {}
     if verify_programs and not no_workflowy and sessions:
         from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)

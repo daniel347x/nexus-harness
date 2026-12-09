@@ -33,7 +33,8 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins, seal ledger,<br/>evidence and Program Core pauses;<br/>rebuild changed cores, publish cards and seals together"]
+        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and Room.programs;<br/>canonical turn_live, quiet_since and pause;<br/>rebuild changed cores, publish cards and seals together"]
+        Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
@@ -44,6 +45,8 @@ flowchart LR
     Poll --> Cards --> PC
     Poll --> Progress --> PC
     Builder --> PC
+    Truth --> CR
+    Truth --> Builder
     Favorites --> MF
     Poll --> Act --> OR
     Seal --> PS
@@ -133,7 +136,7 @@ when the App is saturated; a lap of 30 s or more logs its wall and CPU time.
 
 ```mermaid
 flowchart LR
-    Read["OpenCodePrograms._read (background)<br/>GET /api/session pages of 500 until unchanged,<br/>GET /api/session/active, Meta places batch;<br/>full scan when the last is older than universe_idle_scan_minutes"]
+    Read["OpenCodePrograms._read (background)<br/>Room program and session inventory;<br/>native rows retain display evidence only"]
     Row["opencode_row: program, Conductor number,<br/>parent from typed launch metadata + Meta"]
     Universe["universe(): one membership rule:<br/>live or waiting · ★ or 📌 · unsealed activity<br/>inside idle_unsealed_days · the view's age window"]
     Scan["SealScan: every 30 min a niced child<br/>oc.sh seal --unsealed --json<br/>--root-cache PATH, last --changed-since MARK"]
@@ -141,9 +144,9 @@ flowchart LR
     WF["Workflowy root reads: moved versions, missing entries,<br/>or programs not indexed by Program Core;<br/>full at start, daily, or unreadable Program Core / root file"]
     Judge["Every program rejudged each scan:<br/>fresh cards, seal ledger, session stars and clock"]
     OCS["OpenCode service :4096"]
-    Meta["engine Program Core (Meta)"]
+    Meta["Room.programs / sessions(running=True)<br/>unknown stays unknown; resident done is not working"]
 
-    OCS --> Read
+    OCS -->|"display evidence"| Read
     Meta --> Read
     Read --> Row --> Universe
     Scan --> Roots
@@ -166,8 +169,8 @@ The pane keeps only MARK and the final status rows; the seal child owns the root
   their metadata per request. The one builder indexes evidence by core and reprojects
   only changed cores; its cost is shared by every page.
 - `/api/opencode/programs`: walks OpenCode sessions in pages of 500 until an unchanged
-  member, plus a periodic uncapped scan; `/api/opencode/activity` adds up to eight
-  per-session message reads per refresh.
+  member for display evidence and joins Room inventory, retaining live sessions outside
+  the selected age window. Native activity never overrides canonical work truth.
 - `SealScan`: every 30 minutes, one local version read and all local status inputs; Workflowy root reads only for
   moved versions, missing entries or unindexed programs. A full scan reads every unsealed root at start, daily,
   or when Program Core or the root file cannot be read.

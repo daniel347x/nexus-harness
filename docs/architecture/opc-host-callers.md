@@ -15,7 +15,7 @@ flowchart TD
     subgraph APP["Manager App process and connected browser pages"]
         BROWSER["Desktop and phone pages: one held /api/cards each;<br/>events pages only while card.turn is in progress or once on move"]
         CARDS_ROUTE["Handler._cards_route: held /api/cards (<instance>.<rev>);<br/>foreign token at once, 503 on PaneHTTPServer shutdown"]
-        LIST["ClaudeList follower thread: list mirror + watched card/1 map (600 s)"]
+        LIST["ClaudeList follower thread: list availability + watched card/1 map (600 s)<br/>Room/assess owns phase and turn_live; residency never proves work"]
         LANE["ClaudeList.lookup: exact-row lookup lane on seat_turn.card"]
         FACADE["ClaudeFacade: session state from ClaudeList card map (zero state polls);<br/>stored events/replay, exact receipts and commands on IPC"]
         TELEMETRY_MEMO["PaneTelemetry: immediate memo answer and pure live marking; no source read"]
@@ -36,6 +36,7 @@ flowchart TD
         FOLLOW["seat_turn.follow: one held version loop"]
         CARD["seat_turn.card and changes: stored cards and independent cursors"]
         ENGINE_READ["engine Store.reader: Meta cards and data_version"]
+        ROOM["Room program/session/holder/health envelopes<br/>one current lifecycle and execution authority"]
         SOCKET["oc_socket_wait.watch: note and holder reads every 90 s"]
         BOOM["oc_socket_wait.boom_wait: local receipt every 5 s"]
         HISTORY["oc_history capture / sweep / archive"]
@@ -94,6 +95,8 @@ flowchart TD
     FOLLOW --> CARD
     CARD -->|"Claude and Neon Reader held feeds"| IPC
     CARD -->|"OpenCode"| ENGINE_READ
+    ROOM --> LIST
+    ROOM --> SEATS
     CARD -.->|"stale or unindexed OpenCode only: one shared writer observation"| OC
     HISTORY --> IPC
     META --> IPC
@@ -164,7 +167,7 @@ browser page, archive child or keeper has its own budget and cursor.
 | Typed boom wait, `oc_socket_wait.boom_wait` | Local run receipt, with socket fallback if it disappears | Every 5 s | Observes publication, not session idleness |
 | Keeper Meta feed, `Meta.step` | Claude changes and inventory, OpenCode sessions and messages, Neon changes/select/inputs, NEXUS journal | Keeper targets a 5 s pass; backend pages and changed-session input reads multiply requests | Continues when no model turn is active; unavailable feeds remain unknown |
 | Fresh Meta views, `Meta.session` / `_busy_now` / `_fresh_program` | Stored cards or backend lifecycle reads, depending on question and backend | Single fresh Neon session selects its card twice; fresh batch selects once per id; fresh program selects all backends plus missing linked records | Caller driven; fresh does not uniformly mean live transcript observation |
-| Standing recovery and health | `oc_standing.read_session` through `seat_turn.turn_end`; `oc_seat_posture.pick_standing` | Held-role recovery once per minute after boot readiness; each explicit health display reads each holder; new standing Neon tenures and launch choices are forbidden independently of capability, posture and ladders; App standing view uses a 20 s visible clock with 15 s server reuse | Historical records remain readable; retained background Neon executions cannot create new resume/load generations |
+| Standing recovery and health | `oc_standing.read_session` through `Room.session`, with separate `holder_exists` and `resumable_holder`; App roles from `standing_roles`, `Room.holder` and `Room.health` | Held-role recovery once per minute after boot readiness; explicit health reads remain caller-driven; App standing view keeps its visible clock and server reuse | Unknown health is not stopped, and a closed resumable holder is not a working turn; retained standing-role launch policy is unchanged |
 | Outstanding inbox batch, `seats.batch` | Exact receipt plus Neon state until complete, then receipt plus turn reply; busy standing-role relays retry through the Door | Each eligible keeper pass per outstanding batch (up to 0.4 Neon requests/s per batch under fast passes); `_settle` retries busy standing-role relays every 30 s (`relay_retry_at`) | Continues while waiting for an answer or a busy standing-role relay even with no other active work |
 | Unresolved Door intent, `Keeper._settle` / `Door.settle` | Exact receipt; absent trace additionally asks lifecycle | Each pass after the 60 s settlement threshold, per unresolved message | Up to 0.4 Neon requests/s per unresolved intent, not per seat |
 | Door delivery, `AgyAdapter.send` | Receipt, live state admission, send or same-execution resume | Due wake, nudge, batch, alert or direct Antigravity inbox arrival (`oc_steer.run_inbox`); unsent busy duty, batch, standing-role relay (`seats.batch._settle`) and inbox-arrival (`seats.clock.retry_arrivals` via `clock.nudge`) retries wait 30 s | No request without something due; retained retry work (including queued `arrival_retry` items) can persist while holders rest |
@@ -291,10 +294,15 @@ stored-only and do not launch, wake, close or reap native execution.
 The W1 caller changes are recorded at `[ap:BP7FXY]`, on the stored-read foundation
 `3cd4f633`. They activate together only after `card1` is live in all three stores.
 
-`seat_turn.turn_end` dispatches by backend and returns a typed `TurnEnd`.
+`seat_turn.turn_end` reads the shared `session_card.assess` projection and returns a typed `TurnEnd`.
 It does not poll by itself. CLI waits, fresh Meta reads, return lanes and
 standing holders decide when to call it. Cached Meta state, batch fresh cards
 and a single fresh lifecycle read are different observation paths.
+
+Return lanes use `ended_class` / `return_phase`; gone is an ended turn, not unknown.
+Collection blockers, writer stalls and work hangs retain their typed diagnostics.
+The six CLI process-witness readers delegate to `proc_witness` / `witness_matches`,
+including zombie/dead-state rejection and boot identity rather than PID presence alone.
 
 The host owns native records and processes; a caller's `done` does not close
 them. Neon socket collection additionally requires complete required delivery

@@ -118,9 +118,9 @@ def f3_ledger(path):
     return conn
 
 
-def build(conn, queue_text=QUEUE, *, now=M1, replay=True, cards=None):
+def build(conn, queue_text=QUEUE, *, now=M1, replay=True, cards=None, view=None):
     return posture.build_posture(conn, now=now, replay=replay, queue=posture.parse_queue(queue_text),
-                                 queue_source="test", queue_error=None, view=None, view_error=None, cards=cards)
+                                 queue_source="test", queue_error=None, view=view, view_error=None, cards=cards)
 
 
 def family(report, name):
@@ -188,35 +188,24 @@ def test_historical_posture_never_reads_todays_neon_estimate(tmp_path, monkeypat
 
 
 def test_read_view_names_only_live_busy_observations_not_aggregate_counts(monkeypatch):
-    import subprocess
     from types import SimpleNamespace
-    import oc_view_now as boom
-    import oc_claude_view as claude
-
-    # Keep the old reader offline too, so this regression can demonstrate its failure.
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps({
-        "entries": [{"kind": "program", "handle": "[ap:STALE1]", "group": "running", "busyCount": 5},
-                    {"kind": "program", "handle": "[ap:LIVE01]", "group": "finished", "busyCount": 0}]})))
-    statuses = {"ses_busy": "busy", "cc-waiting": "bg-wait", "cc-unknown": "unknown",
-                "cc-starting": "starting", "cc-recovering": "recovering", "ses_idle": "idle",
-                "cc-gone": "busy", "cc-draining": "bg-wait"}
-    owners = {"cc-waiting": "host", "cc-gone": "gone", "cc-draining": "draining"}
-    monkeypatch.setattr(claude, "host_record", lambda sid: {"owner": owners.get(sid, "unknown")})
-    window = SimpleNamespace(status=statuses, notes=["Scratch observation coverage is partial"])
-    monkeypatch.setattr(boom, "window_inventory", lambda *a, **kw: window)
-    rows = []
-    for handle, members in (("[ap:STALE1]", ["cc-unknown", "cc-starting", "cc-recovering", "ses_idle",
-                                          "cc-gone", "cc-draining"]),
-                            ("[ap:LIVE01]", ["ses_busy", "cc-waiting", "cc-unknown"])):
-        rows.append(SimpleNamespace(kind="program", handle=handle, group="running", reason="Scratch row",
-                                    busy=members, sealed=None, card={"kind": "quick"}, program_kind=None,
-                                    title="Scratch program",
-                                    entry=SimpleNamespace(members=[{"id": sid} for sid in members])))
-    monkeypatch.setattr(boom, "program_rows", lambda observed: rows)
+    from engine.room import Room
+    def programs(**kwargs):
+        return {"items": [
+            {"program": "[ap:STALE1]", "status": "UNKNOWN", "turn_live": None, "active_sessions": [],
+             "kind": "quick"},
+            {"program": "[ap:LIVE01]", "status": "running", "turn_live": True,
+             "active_sessions": ["ses_busy", "cc-waiting", "cc-starting", "cc-recovering"], "kind": "quick"}],
+             "stale": ["The observation coverage is partial."]}
+    def sessions(**kwargs):
+        assert kwargs["running"] is True
+        return {"items": [{"id": sid} for sid in ["ses_busy", "cc-waiting", "cc-starting", "cc-recovering"]]}
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(programs=programs, sessions=sessions)))
     states, error = posture.read_view()
     assert states["[ap:STALE1]"]["busy_sessions"] == []
-    assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc-waiting"]
-    assert states["[ap:LIVE01]"]["kind"] == "quick"   # the card's recorded kind (oc_view_now.fill_kinds)
+    assert states["[ap:STALE1]"]["turn_live"] is None
+    assert states["[ap:LIVE01]"]["busy_sessions"] == ["ses_busy", "cc-waiting", "cc-starting", "cc-recovering"]
+    assert states["[ap:LIVE01]"]["kind"] == "quick"
     assert "partial" in error  # Partial coverage does not erase concrete observations from another source.
 
 
@@ -578,7 +567,8 @@ def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_f
     conn.commit()
     queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
                                                        '  - program: "[ap:6MU3WV]"')
-    drift = build(conn, queue, replay=False, cards={"[ap:NEWONE]": {"kind": "full"}})["drift"]
+    observed = {handle: {"turn_live": True} for handle in ("[ap:ZN65YR]", "[ap:NEWONE]")}
+    drift = build(conn, queue, replay=False, cards={"[ap:NEWONE]": {"kind": "full"}}, view=observed)["drift"]
     assert any("unified archiving [ap:ZN65YR] is held but running" in line for line in drift)
     assert any("[ap:NEWONE] is running but not on the status page" in line for line in drift)
     assert any("quiet one [ap:QUIET1]: no calls for 24 h and no hold" in line for line in drift)

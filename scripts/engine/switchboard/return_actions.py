@@ -70,39 +70,33 @@ def _row(store: Store, key_or_id, *, by_id: bool = False) -> dict | None:
 # --------------------------------------------------------------------------- the process witness
 
 def _proc_start(pid: int) -> int | None:
-    """A process's start time in clock ticks (``/proc/<pid>/stat`` field 22): the witness that a PID is the same
-    process, not a reused one. A process in state ``Z`` (zombie) or ``X`` (dead) has exited — its start ticks may
-    still be readable, but nothing alive answers there, so it reads as no such process. ``None``: no such process,
-    or an exited one."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
-            text = fh.read().decode("utf-8", "replace")
-        fields = text[text.rfind(")") + 2:].split()
-        if fields and fields[0] in ("Z", "X"):      # exited but not yet reaped: not a live claimant
-            return None
-        return int(fields[19])
-    except Exception:  # noqa: BLE001 — no /proc entry (or not Linux): the process is not running
-        return None
+    """A process's start tick from the shared witness (``proc_witness``), which reads ``/proc/<pid>/stat`` past the
+    comm and treats state ``Z`` (zombie) or ``X`` (dead) as no live process. ``None``: no such process or an exited
+    one."""
+    from proc_witness import proc_witness
+    seen = proc_witness(int(pid)) if isinstance(pid, int) else None
+    return seen["start_ticks"] if seen else None
 
 
 def _witness(pid: int | None) -> dict | None:
+    """The stored claim/spawn witness: pid, start tick and the boot id new records carry."""
     if not pid:
         return None
-    start = _proc_start(int(pid))
-    return {"pid": int(pid), "start": start} if start is not None else None
+    from proc_witness import proc_witness
+    seen = proc_witness(int(pid))
+    return {"pid": seen["pid"], "start": seen["start_ticks"], "boot_id": seen["boot_id"]} if seen else None
 
 
 def claimant_alive(claim: dict | None, *, alive=None) -> bool | None:
-    """→ True (alive), False (provably dead: no such process, or the PID now names another), None (no claim).
+    """→ True (alive), False (provably dead: no such process, a zombie, or the PID now names another), None (no claim).
     ``alive(claim)`` (tests) replaces the read."""
     if not claim:
         return None
     if alive is not None:
         return bool(alive(claim))
-    start = _proc_start(int(claim.get("pid") or 0))
-    if start is None:
-        return False
-    return start == int(claim.get("start") or -1)
+    from proc_witness import witness_matches
+    return witness_matches({"pid": claim.get("pid"), "start_ticks": claim.get("start"),
+                            "boot_id": claim.get("boot_id")}) is True
 
 
 # --------------------------------------------------------------------------- the pass's records

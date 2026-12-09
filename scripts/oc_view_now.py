@@ -191,6 +191,7 @@ class Window:
     history: dict = field(default_factory=dict)  # History's program units, once read (history_rows → program_reach)
     claude_asked: dict | None = None  # {programs, since_ms} window_inventory read; None: `claude` is every Claude session
     agy: list = field(default_factory=list)      # Antigravity/Neon sessions read (index-first, bounded changes/select)
+    room: dict = field(default_factory=dict)     # Room's running inventory (room_inventory): the one live verdict
 
     def __post_init__(self):
         if not self.source_status:
@@ -233,6 +234,98 @@ def _epoch_ms(value) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return 0
     return int(value * 1000) if value < 1e11 else int(value)
+
+
+# session_card.phase's vocabulary → the token the boom's rows and the App's status column already speak.
+PHASE_TOKENS = {"starting": "starting", "running": "busy", "recovering": "recovering", "waiting": "bg-wait",
+                "attention": "attention", "done": "idle", "gone": "gone", "unknown": "unknown"}
+ROOM_PAGE = 200     # Room pages running sessions and programs 200 at a time, as oc_posture.read_view reads them
+
+
+def phase_token(phase) -> str | None:
+    """The display token of one canonical work phase (``session_card.phase``); None while there is none."""
+    if phase in (None, ""):
+        return None
+    return PHASE_TOKENS.get(str(phase).lower(), "unknown")
+
+
+# @beacon[
+#   id=oc-view-now@room_inventory,
+#   slice_labels=opc-basic,opc-addressing,
+#   kind=ast,
+#   comment=The one Room-backed inventory every NOW consumer shares: Room.sessions(running=True) paged whole is the live set (each session's canonical phase as its display token), Room's complete session pages back to the window start give every shown row its own current token, and the answer's per-source coverage qualifies all of it. An absent index or an unreadable store is an explicit UNKNOWN (ok False), never an empty or idle answer.,
+# ]
+def room_inventory(cut_ms=None, *, room=None) -> dict:
+    """Room's canonical inventory for NOW, running, find and the inbox.
+
+    → {"ok": bool, "active": {sid: Room item}, "tokens": {sid: display token}, "coverage": {source: state},
+    "room": the opened Room, "notes": [...]}. ``active`` is exactly Room's ``sessions(running=True)`` page: a session is
+    live because the one oracle says so, never because a backend reported it busy. With ``cut_ms``, Room's complete
+    session pages back to that window start are read too (newest first, stopping at the first row older than the cut),
+    so every session the window shows gets Room's own current token — a session Room's running page omits is read from
+    its canonical phase, never inferred idle; one Room does not hold stays absent and reads UNKNOWN. ``ok`` is False
+    when the keeper's index is absent or the store cannot answer: callers then read every liveness question UNKNOWN —
+    never idle and never finished. A caller may pass its own ``Room`` (``Room.over``) so a test or a batch shares one
+    opened store."""
+    from engine.meta import index as meta_index
+    from engine.room import Room
+    out = {"ok": False, "active": {}, "tokens": {}, "coverage": {}, "room": None, "notes": []}
+    try:
+        opened = room if room is not None else Room.open()
+        out["room"] = opened
+        if not meta_index.present(opened.store):
+            out["notes"].append("the keeper's Meta step has not run: running sessions UNKNOWN")
+            return out
+        cursor, coverage = None, {}
+        while True:
+            page = opened.sessions(running=True, limit=ROOM_PAGE, cursor=cursor)
+            coverage = page.get("coverage") or coverage
+            if page.get("error"):
+                out["notes"].append(f"running sessions UNKNOWN: {(page['error'] or {}).get('message') or 'unread'}")
+                return out
+            for note in page.get("stale") or ():
+                if note not in out["notes"]:
+                    out["notes"].append(note)
+            for item in page.get("items") or ():
+                if isinstance(item, dict) and item.get("id"):
+                    out["active"][item["id"]] = item
+                    out["tokens"][item["id"]] = phase_token(item.get("phase")) or "unknown"
+            if not page.get("has_more"):
+                break
+            cursor = page["next_cursor"]
+        if cut_ms is not None:
+            cursor = None
+            while True:
+                page = opened.sessions(limit=ROOM_PAGE, cursor=cursor)
+                coverage = page.get("coverage") or coverage
+                if page.get("error"):
+                    out["notes"].append(f"session window UNKNOWN: {(page['error'] or {}).get('message') or 'unread'}")
+                    return out
+                items = [item for item in page.get("items") or () if isinstance(item, dict) and item.get("id")]
+                oldest = min(((item.get("recency") or item.get("created") or 0) for item in items), default=0)
+                for item in items:
+                    out["tokens"].setdefault(item["id"], phase_token(item.get("phase")) or "unknown")
+                if not page.get("has_more") or (oldest or 0) * 1000 < cut_ms:
+                    break
+                cursor = page["next_cursor"]
+        out["coverage"] = {name: (entry.get("state") if isinstance(entry, dict) else entry)
+                           for name, entry in (coverage or {}).items()}
+        out["ok"] = True
+        return out
+    except Exception as error:  # noqa: BLE001 — an unreadable running inventory is UNKNOWN, never an empty one
+        out["notes"].append(f"running sessions UNKNOWN: {brief(error, 180)}")
+        return out
+
+
+def _session_from_room(item: dict) -> dict:
+    """One Room running item in the inventory's session shape, for a live session the native readers did not list."""
+    md = {key: item.get(key) for key in ("program", "socket", "kind", "role") if item.get(key)}
+    if item.get("parent"):
+        md["parent_seat"] = item["parent"]
+    return {"id": item["id"], "title": item.get("title") or "", "agent": None, "model": None,
+            "metadata": md or None, "time": {"created": _epoch_ms(item.get("created")),
+                                             "updated": _epoch_ms(item.get("recency"))}}
+
 
 
 def _agy_session_from_card(card: dict) -> dict:
@@ -290,50 +383,51 @@ def _agy_session_from_index(row: dict) -> dict:
     return out
 
 
-def _agy_index_status(row: dict) -> str | None:
-    from engine.meta import _reading
-    facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
-    reasons = facts.get("reasons") if isinstance(facts.get("reasons"), list) else ()
-    if (row.get("archived") or facts.get("archived") or facts.get("forgotten")
-            or any(isinstance(r, str) and r.startswith("forgotten:") for r in reasons)
-            or row.get("phase") == "gone" or facts.get("phase") == "gone"):
-        return None
-    reading = _reading(row)
-    val = reading.value
-    if val == "busy":
-        return "starting" if facts.get("phase") == "starting" else "busy"
-    if val == "waiting":
-        return "bg-wait"
-    if val == "attention":
-        return "attention"
-    if val == "UNKNOWN":
-        return "unknown"
-    return None
-
-
-def _agy_card_status(card: dict) -> str | None:
+def _agy_status(value: dict, *, card: bool = False) -> str | None:
+    """One Antigravity/Neon evidence row's display token: starting · busy · bg-wait · attention · unknown, else None
+    (not live). ``value`` is Meta's index row as stored, or — with ``card`` — a host card, normalized by Meta's own
+    ``_antigravity_row`` (never a second normalizer). The single token projection both Neon inventories share: archived,
+    forgotten and gone tombstones never read live, and Meta's one reading decides the rest; a done card that owns
+    Switchboard watches (its turn_end is waiting) reads bg-wait."""
     from engine.meta import _antigravity_row, _reading
-    if card.get("archived") or card.get("forgotten") or card.get("phase") == "gone":
-        return None
-    norm = {**card, "id": card.get("id") or card.get("execution_id")}
-    row = _antigravity_row(norm)
-    val = _reading(row).value
-    if val == "busy":
-        return "starting" if norm.get("phase") == "starting" else "busy"
-    if val == "waiting":
+    if card:
+        norm = {**value, "id": value.get("id") or value.get("execution_id")}
+        if norm.get("archived") or norm.get("forgotten") or norm.get("phase") == "gone":
+            return None
+        row = _antigravity_row(norm)
+    else:
+        facts = value.get("facts") if isinstance(value.get("facts"), dict) else {}
+        if (value.get("archived") or facts.get("archived") or facts.get("forgotten")
+                or any(isinstance(reason, str) and reason.startswith("forgotten:") for reason in facts.get("reasons") or ())
+                or value.get("phase") == "gone" or facts.get("phase") == "gone"):
+            return None
+        row, norm = value, value
+    facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
+    reading = _reading(row).value
+    if reading == "busy":
+        return "starting" if facts.get("phase") == "starting" else "busy"
+    if reading == "waiting":
         return "bg-wait"
-    if val == "attention":
+    if reading == "attention":
         return "attention"
-    if val == "UNKNOWN":
+    if reading == "UNKNOWN":
         return "unknown"
-    if val == "idle" and norm.get("owner") == "owned" and norm.get("phase") == "done":
+    if card and reading == "idle" and norm.get("owner") == "owned" and norm.get("phase") == "done":
         try:
             import seat_turn
             if seat_turn.turn_end(norm["id"], record=norm).phase == "waiting":
                 return "bg-wait"
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — the card's own reading stands when the turn end cannot be read
             pass
     return None
+
+
+
+def _agy_card_status(card: dict) -> str | None:
+    """A host card's token through the one projection: the card-shaped entry three readers outside this range still
+    import (``oc_view``, ``oc_peek``, ``oc_view_run``); F2.Join replaces those imports with ``_agy_status(card,
+    card=True)`` and deletes this name."""
+    return _agy_status(card, card=True)
 
 
 def _agy_changes_call(conn, *, since: int, limit: int):
@@ -377,7 +471,7 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
                         sid = r.get("id")
                         if not isinstance(sid, str) or not sid.startswith("agy-"):
                             continue
-                        tok = _agy_index_status(r)
+                        tok = _agy_status(r)
                         s = _agy_session_from_index(r)
                         updated = (s.get("time") or {}).get("updated") or 0
                         rec_ms = max(updated, _epoch_ms(r.get("updated_at")))
@@ -399,7 +493,7 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
                                         sid = card.get("id") or card.get("execution_id")
                                         if not isinstance(sid, str) or not sid.startswith("agy-"):
                                             continue
-                                        tok = _agy_card_status(card)
+                                        tok = _agy_status(card, card=True)
                                         if live_only and tok not in BUSY_STATES:
                                             continue
                                         sessions_by_id[sid] = _agy_session_from_card(card)
@@ -454,7 +548,7 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
         sessions_by_id = {}
         status_map = {}
         for sid, card in cards_by_id.items():
-            tok = _agy_card_status(card)
+            tok = _agy_status(card, card=True)
             s = _agy_session_from_card(card)
             updated = (s.get("time") or {}).get("updated") or 0
             in_prog = bool(prog_cores and program_core((s.get("metadata") or {}).get("program")) in prog_cores)
@@ -473,12 +567,13 @@ def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool =
 
 
 def session_status(window: Window, sid: str) -> str | None:
-    """An observed state, idle only when that backend answered, otherwise unknown (None)."""
-    from engine.meta.rules import backend_of
-    source = backend_of(sid)
-    if window.source_status.get(source) != "ok":
+    """One session's current token from Room's own window data (room_inventory's paged read), or None (UNKNOWN) when
+    Room does not hold it. Room's running page alone is never a not-running proof — it omits unknown, closed and gone
+    sessions alike — so nothing here infers idle from absence, and no backend's busy list is read."""
+    room = getattr(window, "room", None) or {}
+    if not room.get("ok"):
         return None
-    return window.status.get(sid) or "idle"
+    return (room.get("tokens") or {}).get(sid)
 
 
 def display_status(window: Window) -> dict:
@@ -566,12 +661,13 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
 #   id=oc-view-now@window_inventory,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=The shared 3-backend NOW inventory across OpenCode (SQLite with API fallback), Claude (bounded selectors), and Antigravity/Neon (agy_inventory: Meta index first with bounded paged changes and indexed select fallback; never unfiltered records). Retains per-backend coverage (ok/not_offered/unavailable) and never queries OpenCode for cc- or agy- ids.,
+#   comment=The shared 3-backend NOW inventory across OpenCode (SQLite with API fallback), Claude (bounded selectors), and Antigravity/Neon (agy_inventory: Meta index first with bounded paged changes and indexed select fallback; never unfiltered records). Native reads supply display evidence only; Room's running page (room_inventory) is the inventory's one live verdict, its live sessions are listed even when a backend missed them, and per-backend coverage stays explicit. Never queries OpenCode for cc- or agy- ids.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
     """Every session updated since cut_ms across OpenCode, Claude, and Antigravity/Neon, plus anything busy now,
     plus (for named programs) the program's sessions of any age. Idle owners of running own shells are bg-wait;
-    each backend's inventory/status coverage is explicit (`ok` | `unavailable` | `not_offered`)."""
+    each backend's inventory/status coverage is explicit (`ok` | `unavailable` | `not_offered`). Room's running page
+    (window.room) carries the one live verdict and its display tokens."""
     from engine.meta.rules import backend_of
     from oc_claude_view import inventory as claude_inventory
     from oc_claude_view import program_core
@@ -613,14 +709,22 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
         if updated >= cut_ms or _busy(agy["status_map"].get(s["id"])):
             sessions.append(s)
     status = {**status, **claude["status"], **agy["status_map"]}
+    room = room_inventory(cut_ms)   # Room's live set and the window's own current tokens: the one liveness answer
     window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
                     {"opencode": "ok" if inventory_ok and status_ok and shells_ok else "unavailable",
                      "claude": "ok" if claude["ok"] else "unavailable",
                      "antigravity": agy["status"]},
                     claude_asked={"programs": {c for c in map(program_core, programs or ()) if c},
                                   "since_ms": cut_ms if days > 0 else time.time() * 1000},
-                    agy=agy["sessions"])
+                    agy=agy["sessions"], room=room)
+    for note in room["notes"]:
+        if note not in window.notes:
+            window.notes.append(note)
     sessions += program_sessions(programs, claude["sessions"], agy["sessions"], window=window)
+    known = {s.get("id") for s in sessions}
+    # A session Room holds live is listed even when the backend's own listing missed it: the inventory follows the
+    # one oracle, and its display evidence is filled from Room's own item.
+    sessions += [_session_from_room(item) for sid, item in room["active"].items() if sid not in known]
     known = {s.get("id") for s in sessions}
     for sid in [sid for sid in status if sid not in known and backend_of(sid) == "opencode"]:
         try:
@@ -729,58 +833,28 @@ def launchers(sessions) -> set:
     return found
 
 
-def _indexed_program_conductors(handles: list[str]) -> dict[str, dict]:
-    """Batched SQLite-only read of Meta's indexed acting_conductor and tenures for listed programs (zero Workflowy,
-    host, or History I/O). Unindexed programs or an unavailable store stay absent so callers degrade cleanly."""
+def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
+    """Room's canonical program answer for each listed program: ``turn_live``, ``quiet_since``,
+    ``active_sessions`` and the Conductor holder, exactly as ``Room.program`` projects them — the read that carries
+    them instead of a second derivation. One read each: the full listing costs seconds on Dan's estate and every NOW
+    invocation pays it once. An unreadable program stays absent, and its caller reads it UNKNOWN rather than idle."""
     if not handles:
         return {}
     try:
-        from engine.meta import index as meta_index
-        from engine.meta.rules import acting_conductor
-        import oc_meta
-        meta = oc_meta.open_meta()
-        if not meta_index.present(meta.store):
-            return {}
-        coverage = meta._listing(meta._coverage())
+        from engine.room import Room
+        opened = room if room is not None else Room.open()
         out: dict[str, dict] = {}
         for handle in dict.fromkeys(handles):
-            row = meta_index.program(meta.store, handle)
-            if row is None:
+            answer = opened.program(handle)
+            data = answer.get("data")
+            if not isinstance(data, dict):
                 continue
-            snap = {
-                "row": row,
-                "legs": [],
-                "tenures": meta_index.tenures(meta.store, handle),
-                "members": meta_index.sessions(meta.store, program=handle),
-            }
-            view = meta._program_view(handle, snap, coverage)
-            out[handle] = {"reading": acting_conductor(view), "tenures": view.tenures, "coverage": view.coverage}
+            out[handle] = {"turn_live": data.get("turn_live"), "quiet_since": data.get("quiet_since"),
+                           "active_sessions": tuple(data.get("active_sessions") or ()),
+                           "holder": data.get("holder") or {}, "status": data.get("status")}
         return out
-    except Exception:  # noqa: BLE001 — Meta unreadable or test without Meta index
+    except Exception:  # noqa: BLE001 — Room unreadable or a test without an index: the program reads UNKNOWN
         return {}
-
-
-def _superseded_socket_workers(members: list[dict]) -> set[str]:
-    """Members sitting on a socket where a strictly newer session (created > s.created) exists on that same socket."""
-    from engine.meta.rules import socket_core
-    by_socket: dict[str, list[tuple[float, str]]] = {}
-    for s in members:
-        if not isinstance(s, dict) or not s.get("id"):
-            continue
-        core = socket_core(metadata(s).get("socket"))
-        if not core:
-            continue
-        created = float(((s.get("time") or {}).get("created")) or 0)
-        by_socket.setdefault(core, []).append((created, s["id"]))
-    retired: set[str] = set()
-    for group_items in by_socket.values():
-        if len(group_items) < 2:
-            continue
-        newest_created = max(c for c, _ in group_items)
-        for created, sid in group_items:
-            if created < newest_created:
-                retired.add(sid)
-    return retired
 
 
 def job_kind(lead, launched=frozenset()) -> str:
@@ -793,12 +867,12 @@ def job_kind(lead, launched=frozenset()) -> str:
 #   id=oc-view-now@program_rows,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=3-backend Meta-backed NOW row classifier: reads Meta's indexed acting_conductor in one SQLite batch, filters busy sessions with positive BUSY_STATES and the executable non-retired-member predicate (retired Conductors and superseded socket workers never keep a gone Conductor green), applies per-program relevant coverage (agy- program on not_offered host stays UNKNOWN), and incorporates Neon recency into program_cards.group quiet_since.,
+#   comment=3-backend NOW row classifier on one canonical answer: each program's turn_live, quiet_since and active_sessions come from the ProgramView Room.program projects (one SQLite batch, retired Conductors excluded there), so its busy list is that view's live members and an unknown or partial answer never reads stuck; job rows use Room's running page alone. Native listings supply display evidence only, never a verdict.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
-    """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""
+    """Classify logical entries once; program liveness is Room's answer, never a backend's busy list."""
     from oc_pins import SessionPins
-    from engine.meta.rules import ConductorStatus, ViewEntries, backend_of, lifecycle
+    from engine.meta.rules import ViewEntries, backend_of, lifecycle
     from program_cards import ProgramCards, core_of, group, pauses
     import oc_seal_ledger
     now_ms = now_ms or time.time() * 1000
@@ -814,9 +888,8 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     inventory = ViewEntries(window.sessions)
     prog_handles = [e.key[1] for e in inventory.job_recent if e.key[0] == "program"]
     paused = pauses(prog_handles)   # Program Core's, one read
-    meta_conductors = _indexed_program_conductors(prog_handles)
-    status = {sid: state for sid, state in window.status.items()
-              if window.source_status.get(backend_of(sid)) == "ok"}
+    execution = _program_execution(prog_handles, room=(getattr(window, "room", None) or {}).get("room"))
+    room_active = set((getattr(window, "room", None) or {}).get("active") or ())   # Room's live session set
     by_id = {s["id"]: s for s in window.sessions if isinstance(s, dict) and s.get("id")}
     # A Conductor a job's lead launched is newer than that lead: the window back to the oldest lead holds them all.
     leads = [((e.leads or e.members)[0].get("time") or {}).get("created")
@@ -833,58 +906,39 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             life = lifecycle(seals.get(core), request=(card or {}).get("seal_request"))   # Program Core's reading
             sealed = life["sealed"]
             mark = (pins.get("program:" + core) or {}).get("mark")
-            meta_info = meta_conductors.get(handle)
-            reading = meta_info["reading"] if meta_info else None
-            p_tenures = meta_info["tenures"] if meta_info else ()
+            info = execution.get(handle)
+            holder = info["holder"] if info else {}
             members_by_id = {s["id"]: s for s in e.members if isinstance(s, dict) and s.get("id")}
-            if reading is not None:
-                current_sid = (reading.tenure["session"]
-                               if reading.status == ConductorStatus.LIVE and reading.tenure else None)
-                if reading.status == ConductorStatus.LIVE and reading.tenure:
-                    cid = reading.tenure["session"]
-                    number = int(reading.tenure.get("number") or 0)
-                    lead = members_by_id.get(cid) or by_id.get(cid) or {
-                        "id": cid, "backend": backend_of(cid), "time": {"updated": e.updated},
-                        "metadata": {"program": handle, "kind": "conductor", "conductor_n": number},
-                    }
-                else:
-                    newest_bound = max((t for t in p_tenures if t.get("session")),
-                                       key=lambda t: int(t.get("number") or 0), default=None)
-                    if newest_bound is not None:
-                        cid = newest_bound["session"]
-                        number = int(newest_bound.get("number") or 0)
-                        base = members_by_id.get(cid) or by_id.get(cid) or {"id": cid, "backend": backend_of(cid), "time": {}}
-                        lead = {**base, "_conductor_gone": reading.status == ConductorStatus.NOT_LIVE}
-                    else:
-                        lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
-                        number = e.numbers.get(lead["id"]) if lead else None
-                retired_conductors = {t["session"] for t in p_tenures
-                                      if t.get("session") and t["session"] != current_sid}
+            number = int(holder.get("number") or 0) or None
+            if holder.get("session"):
+                cid = holder["session"]
+                lead = members_by_id.get(cid) or by_id.get(cid) or {
+                    "id": cid, "backend": backend_of(cid), "time": {"updated": e.updated},
+                    "metadata": {"program": handle, "kind": "conductor", "conductor_n": number},
+                }
             else:
+                # No live holder: the newest bound session is the window's newest Conductor when the window holds it
+                # (a named program reads its members of any age). A not-live holder says its session is gone; a
+                # sealed, unheld or unknown one claims no death.
                 lead = e.conductors[-1] if e.conductors else (e.members[0] if e.members else None)
-                number = e.numbers.get(lead["id"]) if lead else None
-                retired_conductors = {c["id"] for c in e.conductors[:-1]}
-            retired_ids = retired_conductors | _superseded_socket_workers(e.members)
-            busy = [s for s in e.members if s["id"] not in retired_ids and _busy(status.get(s["id"]))]
-            has_agy = (any(backend_of(s.get("id")) == "antigravity" for s in e.members)
-                       or any(backend_of(t.get("session")) == "antigravity" for t in p_tenures))
-            relevant = {"opencode", "claude"}
-            if has_agy or window.source_status.get("antigravity") == "unavailable":
-                relevant.add("antigravity")
-            coverage_ok = all(window.source_status.get(b) == "ok" for b in relevant)
-            if (reading is not None and reading.status == ConductorStatus.UNKNOWN) or not coverage_ok:
-                live = None
-            elif busy:
-                live = True
+                if lead is not None and holder.get("status") == "not_live":
+                    lead = {**lead, "_conductor_gone": True}
+                if number is None and lead:
+                    number = e.numbers.get(lead["id"])
+            if info is not None:
+                active, live, quiet_since = set(info["active_sessions"]), info["turn_live"], info["quiet_since"]
+                if holder.get("status") == "unknown":
+                    live = None
             else:
-                live = False
-            non_retired_times = [((s.get("time") or {}).get("updated") or 0)
-                                 for s in e.members if s.get("id") not in retired_ids]
-            if lead and lead.get("id") not in retired_ids:
-                non_retired_times.append(((lead.get("time") or {}).get("updated") or 0))
-            row_updated = (max(non_retired_times) if non_retired_times
-                           else (((lead or {}).get("time") or {}).get("updated") or e.updated or 0))
-            verdict, reason = group(card, live=live, quiet_since=(row_updated / 1000) if row_updated else None,
+                # Room holds no program answer for it: its live members are still Room's, but its whole answer is
+                # unknown, so nothing is read not-live (and nothing reads stuck).
+                active, live, quiet_since = room_active, None, None
+            busy = [s for s in e.members if s["id"] in active]
+            times = [((s.get("time") or {}).get("updated") or 0) for s in e.members if s.get("id")]
+            if lead:
+                times.append((lead.get("time") or {}).get("updated") or 0)
+            row_updated = max(times) if times else (e.updated or 0)
+            verdict, reason = group(card, live=live, quiet_since=quiet_since,
                                     sealed=life, mark=mark, pause=paused.get(core))
             title = (card or {}).get("title") or _name(e.label)
             # Need you = stopped mid-way (halted, stuck, kept). A done program whose card still owes follow-ups
@@ -902,7 +956,7 @@ def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
             rows.append(Row(e.key, "program", handle, title, kind, reason, row_updated, busy, lead, number, e,
                             card, owed, sealed))
         else:
-            busy = [s for s in e.members if _busy(status.get(s["id"]))]
+            busy = [s for s in e.members if s["id"] in room_active]
             lead = (e.leads or e.members)[0] if (e.leads or e.members) else None
             label = e.label if e.key[0] != "session" else "Session · " + brief((lead or {}).get("title"), 110)
             job = e.key[0] == "job"
@@ -1487,11 +1541,12 @@ def mark_relays(rows: list[Row]):
 
 
 def _named_row(handle: str, cards) -> Row:
-    """A named program with no session in sight: its card alone, and Program Core's pause."""
+    """A named program with no session in sight: its card alone, and Program Core's pause. Nothing here proves it
+    idle, so its liveness stays unknown (``group`` never reads a program without evidence as stuck)."""
     from program_cards import core_of, group, pauses
     core = core_of(handle)
     card = cards.load(core)
-    verdict, reason = group(card, live=False, quiet_since=None, sealed=None, mark=None, pause=pauses([core]).get(core))
+    verdict, reason = group(card, live=None, quiet_since=None, sealed=None, mark=None, pause=pauses([core]).get(core))
     return Row(("program", handle), "program", handle, (card or {}).get("title") or "name unavailable",
                "paused" if verdict == "paused" else
                "needs_you" if verdict == "needs_you" and not reason.startswith("owed") else "finished",

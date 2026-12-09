@@ -266,18 +266,20 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
 
 
 def _process_alive(entry: dict | None) -> bool | None:
-    """Whether a recorded process still runs (its pid with the same start, claude_headless.host witness); None when
-    it cannot be told."""
+    """Whether a recorded process still runs, through the shared witness (pid, start tick and boot id);
+    None when it cannot be told. A record without a stored witness answers whether a live process exists."""
     if not entry or not entry.get("pid"):
         return False
     try:
-        from claude_headless.host import witness
-        seen = witness(entry["pid"])
+        from proc_witness import proc_witness, witness_matches
+        stored = entry.get("witness")
+        if stored is None:
+            return proc_witness(int(entry["pid"])) is not None
+        if isinstance(stored, dict):
+            return witness_matches(stored)
+        return False
     except Exception:  # noqa: BLE001
         return None
-    if entry.get("witness") is None:
-        return seen is not None
-    return seen == entry["witness"]
 
 
 def _claim_alive(claim: dict | None) -> bool | None:
@@ -954,18 +956,19 @@ CONDUCTOR_READ = 90.0       # seconds a watch's registration waits for Meta's fr
 
 
 def _conductor_now(program: str) -> str | None:
-    """A program's current Conductor session as Meta answers it now (spec VXED27 §19: ``oc_meta.program_now``, the one
-    safe opener, its sources read fresh), or None. Its callers are synchronous and may run inside an event loop (a
-    launch is async): ``run_bounded`` runs ``program_now`` in a loop of its own on another thread, so Meta's records
-    adapter (an event loop per Workflowy read) never meets the caller's loop and never reads the root as unreadable."""
-    import oc_meta
+    """Read Room's current program holder off the caller's event loop, retaining the existing watch-read budget."""
+    from engine.room import Room
     from oc_common import run_bounded
-    view = run_bounded(lambda: oc_meta.program_now(program), CONDUCTOR_READ)
-    return (view.conductor or {}).get("session")
+    async def read():
+        return await asyncio.to_thread(lambda: Room.open().program(program, fresh=True))
+    answer = run_bounded(read, CONDUCTOR_READ)
+    if answer.get("error"):
+        raise RuntimeError(answer["error"].get("message") or "Room holder authority is unknown")
+    return ((answer.get("data") or {}).get("holder") or {}).get("session")
 
 
 def describe_target(handle: str) -> dict:
-    """Resolve a program root to its current Conductor, or read a session's own program, socket and role."""
+    """Resolve a current program holder or a session's canonical program, socket and role through Room."""
     h = str(handle or "").strip().strip("`'\"")
     if not _is_session(h):
         program = _ap(h)
@@ -978,56 +981,32 @@ def describe_target(handle: str) -> dict:
                     "why": f"its Conductor could not be read now ({' '.join(str(exc).split())[:120]})"}
     try:
         from oc_stamp import ap_handle
-
-        if h.startswith("agy-"):
-            return _describe_agy(h)
-        if h.startswith("cc-"):
-            import oc_claude
-            host = oc_claude.connect(require_seats=False, wait=False)
-            eid = oc_claude.exact_id(h, host)
-            record = host.call("state", execution_id=eid, wait=False) or {}
-            labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
-            program = _ap(record.get("program") or labels.get("program_core"))
-            socket = record.get("socket")
-            return {"target": eid, "program": program, "socket": ap_handle(socket) or socket,
-                    "conductor": "conductor" in (record.get("role"), labels.get("kind")), "why": None}
-        from oc_client import oc_get
-        session = oc_get(f"/api/session/{h}", timeout=20) or {}
-        md = session.get("metadata") if isinstance(session.get("metadata"), dict) else {}
-        socket = md.get("socket")
-        return {"target": session.get("id") or h, "program": _ap(md.get("program")),
-                "socket": ap_handle(socket) or socket, "conductor": md.get("kind") == "conductor", "why": None}
+        from engine.room import Room
+        from oc_common import run_bounded
+        async def read():
+            return await asyncio.to_thread(lambda: Room.open().session(h, fresh=True))
+        answer = run_bounded(read, CONDUCTOR_READ)
+        if answer.get("error"):
+            raise RuntimeError(answer["error"].get("message") or "Room session authority is unknown")
+        current = answer.get("data") or {}
+        socket = current.get("socket")
+        conductor = ("conductor" in (current.get("role"), current.get("kind"), current.get("lifetime_class"))
+                     and "conductor_fork" not in (current.get("kind"), current.get("lifetime_class")))
+        return {"target": current.get("id") or h, "program": _ap(current.get("program")),
+                "socket": ap_handle(socket) or socket, "conductor": conductor, "why": None}
     except Exception as exc:  # noqa: BLE001 - watched as given: its stop still rings
         return {"target": h, "program": None, "conductor": False,
                 "why": f"its own record could not be read ({' '.join(str(exc).split())[:120]})"}
 
 
 def _describe_agy(handle: str) -> dict:
-    """An agy- seat's own program, socket and Conductor role (Neon Piece 1, [ap:IA22MR] §3.3; Neon Conductor contract),
-    read through Meta's Antigravity adapter: the host's stored card by its exact id (``select``, never ``state``).
-    A Neon Conductor keeps ``role: worker`` and carries ``labels.standing_role == 'conductor'`` (never keyed on
-    ``labels.kind``, whose values are ``seat``/``helper``; a Conductor fork with ``fork_source == 'conductor'`` is not
-    a Conductor). An id that is not exact, or that the host does not hold, is watched as given with why; the host's
-    failure is the caller's to name."""
+    """Keep the exact Neon-id adapter while delegating all identity and holder facts to Room."""
     import oc_agy
-    from engine.meta.feeds import HostAntigravity
-    from oc_stamp import ap_handle
     eid = oc_agy.exact_id(handle)
     if not eid:
         return {"target": handle, "program": None, "conductor": False,
                 "why": "not an exact agy- id: Meta knows a native session by its whole agy-‹uuid›"}
-    card = HostAntigravity().session(eid)
-    if card is None:
-        return {"target": eid, "program": None, "conductor": False, "why": "the host holds no such Antigravity record"}
-    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
-    socket = card.get("socket")
-    is_conductor = (
-        labels.get("fork_source") != "conductor"
-        and (card.get("role") == "conductor" or labels.get("standing_role") == "conductor")
-    )
-    return {"target": eid,
-            "program": _ap(card.get("program") or labels.get("program") or labels.get("program_core")),
-            "socket": ap_handle(socket) or socket, "conductor": is_conductor, "why": None}
+    return describe_target(eid)
 
 
 # @beacon[

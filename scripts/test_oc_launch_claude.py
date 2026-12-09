@@ -182,12 +182,21 @@ def env(tmp_path, monkeypatch):
 
 
 def env_meta(env, *, silent=()):
-    """The real Meta (in-memory adapters, test_engine_meta.meta_over) over this env's facts as they are at the call:
-    the fake root's note and registry, the fake host's records as Catalog cards, OpenCode's session list."""
+    """The real Meta over this environment, with constructor-valid card/1 Catalog evidence for LG-18."""
     from test_engine_meta import meta_over
+    from fixtures.w1_fixtures import make_card1
     cards = [{"id": eid, "labels": rec.get("labels") or {}, "role": rec.get("role"), "socket": rec.get("socket"),
               "archived": bool(rec.get("archived")), "created": rec.get("first_launched_at"), "state": rec.get("state"),
-              "busy": False} for eid, rec in env.host.records.items()]
+              "busy": False,
+              "card1": make_card1(eid, runtime="claude", labels=rec.get("labels"), role=rec.get("role"),
+                                  program=rec.get("program"), socket=rec.get("socket"),
+                                  owner_gone=rec.get("owner") == "gone", archived=bool(rec.get("archived")),
+                                  phase=("unknown" if rec.get("owner") == "unknown" else
+                                         "starting" if rec.get("state") in ("launching", "initializing") else
+                                         "recovering" if rec.get("pending_recovery") else
+                                         "running" if rec.get("primary_turn_open") else
+                                         "waiting" if rec.get("background_tasks") else "done"))}
+             for eid, rec in env.host.records.items()]
     root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note,
             "registry": oc_common.registry_rows(env.wf.note)}
     return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)

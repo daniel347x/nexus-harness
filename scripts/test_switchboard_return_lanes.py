@@ -1054,12 +1054,12 @@ def test_p22_return_snapshot_dispatches_three_backends_and_preserves_waiting_gon
     monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: agy_wait)
     snap_w = return_lanes._snapshot(None, {"target": agy_id, "socket": None, "return_arms": {}}, now=T0)
     assert (snap_w["native"]["phase"], snap_w["native"]["raw_phase"],
-            snap_w["native"]["delivery_attention"]) == ("waiting", "waiting", True)
+            snap_w["native"]["delivery_attention"]) == ("live", "waiting", True)
 
     agy_gone = TurnEnd("gone", None, ("absent",), {}, owner=None)
     monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: agy_gone)
     snap_g = return_lanes._snapshot(None, {"target": agy_id, "socket": None, "return_arms": {}}, now=T0)
-    assert (snap_g["native"]["phase"], snap_g["native"]["raw_phase"]) == ("gone", "gone")
+    assert (snap_g["native"]["phase"], snap_g["native"]["raw_phase"]) == ("ended", "gone")
 
     # Claude & OpenCode identity dispatch via rules.backend_of
     cc_id = "cc-11111111-2222-4333-8444-555555555555"
@@ -1075,6 +1075,17 @@ def test_p22_return_snapshot_dispatches_three_backends_and_preserves_waiting_gon
     monkeypatch.setattr(return_lanes, "TURN_END", lambda sid: oc_done)
     snap_oc = return_lanes._snapshot(None, {"target": "ses_oc_1", "socket": None, "return_arms": {}}, now=T0)
     assert snap_oc["identity"] == {"kind": "seat", "backend": "opencode", "idle": "m2", "last_user": "m1"}
+
+
+def test_unclean_end_reads_only_an_attention_end_and_never_the_dead_failed_phase():
+    """The lane-1 gate uses the canonical phases: an attention end is unclean, gone is a clean ended episode, and
+    ``failed`` is no phase at all (a failed turn is an attention end of the one card/1)."""
+    assert "attention" in return_lanes._unclean_end({"native": {"raw_phase": "attention", "error": {"text": "boom"}}})
+    assert return_lanes._unclean_end({"native": {"raw_phase": "gone"}}) is None
+    assert return_lanes._unclean_end({"native": {"raw_phase": "done"}}) is None
+    assert return_lanes._unclean_end({"native": {"raw_phase": "failed"}}) is None
+    assert return_lanes._unclean_end({"native": {"raw_phase": "attention"},
+                                      "identity": {"kind": "relay"}}) is None    # a relay's own route decides
 
 
 # ---------------------------------------------------------------- them: the authored scheduled clock starts

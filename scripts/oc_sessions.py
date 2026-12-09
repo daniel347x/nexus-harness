@@ -316,35 +316,35 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 #   id=oc_sessions@programs_from_meta,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Build snapshot programs from existing Meta overview program and batch-session reads then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; preserve root display reads layout coverage and the return shape.,
+#   comment=Build snapshot programs from Room's program inventory and one canonical batch-session read, then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; each program's members and tenures are Meta's program view and its state the one reading. Preserve root display reads layout coverage and the return shape.,
 # ]
 async def programs_from_meta(sessions: list[dict], only_programs: list[str] | None = None, *, meta=None,
                              ) -> tuple[list[Program], list[dict], dict[str, str], dict]:
-    """→ (programs with their session trees, unattributed sessions, {sid: Meta's reading}, Meta's coverage). Meta is
-    asked once, on a worker thread (its records reads run event loops of their own); each root is read once.
+    """→ (programs with their session trees, unattributed sessions, {sid: Meta's reading}, coverage). Room's program
+    inventory is asked once, on a worker thread (its records reads run event loops of their own); each root is read once.
 
     only_programs: limit the view to these programs (AP-IDs or bare cores); each one named is shown even with no
     sessions on the server, and the Unattributed group is dropped (--program, repeatable / comma-separated)."""
-    from engine.meta import unread
-    from engine.meta.rules import ConductorStatus, acting_conductor, program_handle
+    from engine.meta.rules import ConductorStatus, program_handle
+    from engine.room import Room
     wants = list(dict.fromkeys(h for h in (program_handle(x) for x in (only_programs or [])) if h))
     sessions = [dict(s) for s in sessions]   # cost corrections never mutate a caller's server snapshot
     by_id = {s["id"]: s for s in sessions}
-    coverage, views, states = await asyncio.to_thread(_ask_meta, meta, list(by_id), wants)
+    room = Room.over(meta.store, meta=meta) if meta is not None else Room.open()
+    coverage, views, states = await asyncio.to_thread(_ask_meta, room, list(by_id), wants)
     programs: dict[str, Program] = {}
-    for handle, (view, why) in views.items():
+    for handle, (info, why) in views.items():
         p = programs[handle] = Program(handle[4:-1])
-        if view is None:                          # unreadable (said), or no source has it (a --program name only)
+        if info is None:                          # unreadable (said), or no source has it (a --program name only)
             p.unread, p.no_conductor = (("claude", "opencode", "antigravity"), f"UNKNOWN: {why}") if why else ((), "no such program")
             if why:
                 p.conductor_status = ConductorStatus.UNKNOWN
             continue
-        reading = acting_conductor(view)
-        p.conductor = view.conductor
-        p.conductor_status = reading.status
-        p.no_conductor = "" if view.conductor else reading.why
-        p.unread = unread(view.coverage)
-        lay_out(p, [by_id[m] for m in view.members if m in by_id], view.tenures, by_id)
+        p.conductor = info["conductor"]
+        p.conductor_status = info["conductor_status"]
+        p.no_conductor = info["why"]
+        p.unread = info["unread"]
+        lay_out(p, [by_id[m] for m in info["members"] if m in by_id], info["tenures"], by_id)
 
     import oc_seal_ledger
     seals = oc_seal_ledger.read()   # sealed now: the index (reopened programs dropped), never the root pointer
@@ -388,30 +388,117 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
     return progs, ([] if wants else unattributed), states, coverage
 
 
-def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[str, str]]:
-    """Meta's answers the snapshot shows (off any event loop), each read from its index: the overview's programs that
-    the OpenCode list's sessions belong to (or ``wants``), each one's ``program(p)``, and one ``sessions()`` batch of
-    every session's state. → (the overview's coverage, {handle: (view, None) | (None, why unread) | (None, None) no
-    source has it}, {sid: reading})."""
-    import oc_meta
-    from engine.meta import NoSuchProgram
-    meta = meta or oc_meta.open_meta()
-    overview = meta.overview()
-    batch = meta.sessions(ids)
-    named = {v.program for v in batch.values() if v.program}
-    held = [c.handle for c in overview.programs]
-    # every program Meta holds that a session here belongs to; then any it knows only by its sessions (its first read
+def _reading_token(phase) -> str:
+    """The snapshot's display word for one canonical phase (the same table rules.reading projects: busy · waiting ·
+    idle · ended · attention · UNKNOWN). A label, never a second verdict."""
+    from engine.meta.rules import PHASE_READINGS
+    return PHASE_READINGS.get(str(phase or "unknown").lower(), ("UNKNOWN", None))[0]
+
+
+def _conductor_status(value):
+    """Room's typed holder status (``live`` · ``not_live`` · ``sealed`` · ``no_row`` · ``unknown``), never a guess."""
+    from engine.meta.rules import ConductorStatus
+    try:
+        return ConductorStatus(value)
+    except ValueError:
+        return ConductorStatus.UNKNOWN
+
+
+def _display_coverage(coverage, stale=()) -> dict:
+    """Room's normalized per-source states in the typed shape the snapshot's coverage note prints. Room's own ``stale``
+    line for a degraded source is carried verbatim as that entry's human ``why`` — a diagnostic sentence, never a
+    parsed state: the structured state stays exactly Room's."""
+    out = {name: {"state": state.get("state") if isinstance(state, dict) else state}
+           for name, state in (coverage or {}).items()}
+    for line in stale or ():
+        text = str(line)
+        name = text.split(":", 1)[0].strip()
+        entry = out.get(name)
+        if entry is not None and entry["state"] != "ok" and "why" not in entry:
+            entry["why"] = text.split(":", 1)[1].strip() if ":" in text else text
+    return out
+
+
+def _unread(coverage) -> tuple:
+    """The backends this answer lists only in part: Room's silent sources (a stale one is said in the coverage note)."""
+    def state(value):
+        return value.get("state") if isinstance(value, dict) else value
+    return tuple(backend for backend in ("claude", "opencode", "antigravity")
+                 if state((coverage or {}).get(backend)) == "silent")
+
+
+def _program_facts(room, handle: str) -> tuple[dict | None, str | None]:
+    """One program's canonical facts from Room: its Conductor holder and typed status, every member id, its tenures
+    and the backends this answer lists in part. Room does not hold it → (None, why) renders as UNKNOWN; no source
+    knowing it → (None, None) reads as no such program."""
+    answer = room.program(handle)
+    data = answer.get("data")
+    if data is None:
+        error = answer.get("error") or {}
+        return None, (error.get("message") or "unreadable") if error else None
+    holder = data.get("holder") or {}
+    members, cursor = [], None
+    while True:
+        page = room.sessions(program=handle, limit=200, cursor=cursor)
+        if page.get("error"):
+            raise RuntimeError((page["error"] or {}).get("message") or f"members of {handle} are unreadable")
+        members.extend(item["id"] for item in page.get("items") or () if isinstance(item, dict) and item.get("id"))
+        if not page.get("has_more"):
+            break
+        cursor = page["next_cursor"]
+    tenures, cursor = [], None
+    while True:
+        page = room.tenures(handle, limit=200, cursor=cursor)
+        if page.get("error"):
+            raise RuntimeError((page["error"] or {}).get("message") or f"tenures of {handle} are unreadable")
+        tenures.extend(row for row in page.get("items") or () if isinstance(row, dict))
+        if not page.get("has_more"):
+            break
+        cursor = page["next_cursor"]
+    live = holder.get("status") == "live" and holder.get("session")
+    return {"members": members, "tenures": tenures,
+            "conductor": {"session": holder.get("session"), "number": holder.get("number")} if live else None,
+            "conductor_status": _conductor_status(holder.get("status")),
+            "why": holder.get("why") or "", "unread": _unread(answer.get("coverage"))}, None
+
+
+def _ask_meta(room, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[str, str]]:
+    """Room's answers the snapshot shows (off any event loop), every fact asked of Room: its program inventory (the
+    programs this OpenCode list's sessions belong to, or ``wants``), each one's Conductor holder, typed status, member
+    ids and tenures, and each listed session's canonical reading. → (display coverage, {handle: (facts, None) |
+    (None, why unread) | (None, None) no source has it}, {sid: reading})."""
+    held: list[str] = []
+    coverage, stale, cursor = {}, [], None
+    while True:
+        page = room.programs(include_sealed=True, limit=200, cursor=cursor)
+        coverage = page.get("coverage") or coverage
+        for line in page.get("stale") or ():
+            if line not in stale:
+                stale.append(line)
+        if page.get("error"):
+            raise RuntimeError((page["error"] or {}).get("message") or "Room's program inventory is unreadable")
+        held.extend(row["program"] for row in page.get("items") or () if isinstance(row, dict) and row.get("program"))
+        if not page.get("has_more"):
+            break
+        cursor = page["next_cursor"]
+    states: dict[str, str] = {}
+    named: set[str] = set()
+    for sid in ids:
+        answer = room.session(sid, index_only=True)
+        data = answer.get("data") or {}
+        states[sid] = _reading_token(data.get("phase"))
+        if data.get("program"):
+            named.add(data["program"])
+    # every program Room holds that a session here belongs to; then any it knows only by its sessions (its first read
     # of the root still queued), so no member falls into Unattributed for want of a card
     handles = wants or [h for h in held if h in named] + sorted(named - set(held))
     views: dict[str, tuple] = {}
     for handle in handles:
         try:
-            views[handle] = (meta.program(handle), None)
-        except NoSuchProgram:
-            views[handle] = (None, None)
+            views[handle] = _program_facts(room, handle)
         except Exception as error:  # noqa: BLE001 — this program unread: said, never shown as none
             views[handle] = (None, f"{type(error).__name__}: {' '.join(str(error).split())[:120]}")
-    return overview.coverage, views, {sid: v.state.value for sid, v in batch.items()}
+    return _display_coverage(coverage, stale), views, states
 
 
 # @beacon[

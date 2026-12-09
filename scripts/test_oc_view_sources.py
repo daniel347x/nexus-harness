@@ -7,6 +7,7 @@ import subprocess
 from uuid import UUID
 
 import yaml
+import pytest
 
 import oc_view_sources as V
 import oc_view_story as S
@@ -669,3 +670,10 @@ def test_parse_render_prefers_structured_payload_before_markdown_heading():
     assert list(found) == ["[ap:PXM001]"]
     assert found["[ap:PXM001]"]["title"] == "Map"
     assert V.parse_render(json.dumps(structured), ["[ap:PXM001]", "[ap:ZZZZZ9]", "deadbeef"]) == found
+@pytest.mark.parametrize("phase", ["attention", "done"])
+def test_lg19_terminal_work_does_not_fall_through_to_live_busy(phase):
+    assert V._liveness({"id": "ses_attention1", "status": phase}) == "live idle"
+    answer = V.session_lines([{"id": "ses_attention1", "status": phase}], [])
+    assert answer["rows"][0]["fields"][0]["qualifiers"]["liveness"] == "live idle"
+    assert all("live busy" not in line for line in answer["lines"])
+

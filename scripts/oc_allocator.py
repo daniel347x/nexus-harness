@@ -1884,17 +1884,56 @@ def _load_json(path, what: str):
         raise InputError(f"{what} {path}: {exc}") from None
 
 
+# @beacon[
+#   id=oc-allocator@observed_running,
+#   slice_labels=opc-allocator,opc-room-api,
+#   kind=ast,
+#   comment=Read current execution from paged Room sessions and programs for allocator tail accounting; keep paused and retired program members out and preserve unknown observation notes without launching a boom.,
+# ]
+def observed_running():
+    """The allocator's running-input shape from Room, without a private phase or process classifier."""
+    from engine.room import Room
+    room, programs, sessions, notes = Room.open(), {}, [], []
+    for method, options, target in ((room.programs, {"include_sealed": True}, programs),
+                                    (room.sessions, {"running": True}, sessions)):
+        cursor = None
+        while True:
+            answer = method(limit=200, cursor=cursor, **options)
+            notes.extend(answer.get("stale") or ())
+            if answer.get("error"):
+                notes.append(answer["error"]["message"])
+            for row in answer.get("items") or ():
+                if isinstance(target, dict):
+                    target[row["program"]] = row
+                else:
+                    target.append(row)
+            if not answer.get("has_more"):
+                break
+            cursor = answer["next_cursor"]
+    projected = []
+    for row in sessions:
+        program = programs.get(row.get("program"))
+        if program and (program.get("paused") or row["id"] not in program.get("active_sessions", ())):
+            continue
+        identity = (row.get("assessment") or {}).get("identity") or {}
+        projected.append({**row, "sid": row["id"], "agent": identity.get("agent"),
+                          "owner_kind": "program" if row.get("program") else "session",
+                          "owner_id": row.get("program") or row["id"],
+                          "owner_title": (program or {}).get("name") or row.get("title")})
+    return {"status": "partial" if notes else "ok", "sessions": projected, "notes": list(dict.fromkeys(notes))}
+
+
 def read_inputs(*, usage=None, rates=None, running=None, since: str = DEFAULT_RATES_SINCE,
                 timeout: float = READ_TIMEOUT) -> dict:
-    """The three reads behind pools and check, side by side: each from its file when given, else its oc.sh command.
-    The meters and the rate table are required (InputError); the running sessions are optional (a note)."""
+    """Read meters and rates through their launcher, execution through Room, or explicit replay files."""
     from concurrent.futures import ThreadPoolExecutor
     jobs = {"usage": (usage, ["usage", "--json"]),
             "rates": (rates, ["usage_db", "rates", "--json", "--detail", "--since", since]),
             "running": (running, ["view", "--running", "--json"])}
     out, notes = {}, []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        futures = {name: pool.submit(_load_json, path, f"--{name}") if path else pool.submit(_launch, args, timeout)
+        futures = {name: pool.submit(_load_json, path, f"--{name}") if path else
+                   pool.submit(observed_running) if name == "running" else pool.submit(_launch, args, timeout)
                    for name, (path, args) in jobs.items()}
         for name, future in futures.items():
             try:

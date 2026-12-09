@@ -323,36 +323,32 @@ def _seal_state(note: str) -> str | None:
 #   id=opc-history@oc_seal_status.sealed_now,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Is the program sealed now? Program Core's lifecycle (engine.meta.rules.lifecycle, R8 e of R8L9XH) decides, over the seal index (oc_seal_ledger.read: a reopened core dropped) and, with no line, the note the root pointer names, read once here: its state sealed reads sealed (a seal to finish); a pointer whose note cannot be read is unknown. The seal's state, never the pointer's presence, so a reopened program can always resume. Used by resume refusals, seat warnings and oc.sh view.,
+#   comment=Read current seal lifecycle through Room.program fresh; preserve stopped and completed outcomes and unread pointer uncertainty without a second seal reader. Used by resume refusals seat warnings and the boom.,
 # ]
 async def sealed_now(core: str, root_note: str | None, read_note) -> tuple[str, str]:
-    """→ ('sealed' | 'open' | 'unknown', why). read_note(handle) → (name, note), e.g. Workflowy.read_note, called only
-    for a root pointer the seal index has no line for. The answer is Program Core's lifecycle, never a second rule."""
-    from engine.meta import rules
-    line = oc_seal_ledger.read().get(core)        # sealed now: a reopened core has no line here
-    pointer = rules.seal_pointer(root_note) if root_note else None
-    block = None
-    if pointer and not line:
-        try:
-            _, note = await read_note(pointer)
-        except Exception as error:  # noqa: BLE001
-            return 'unknown', f'the root points at seal {pointer}, which could not be read ({str(error)[:120]})'
-        block = _seal_block(note)
-    life = rules.lifecycle(line, pointer, pointer_seal=block)
-    if line:
-        return 'sealed', f"sealed {life['sealed']} in the seal index ({life['seal'] or 'no handle'})"
-    if not pointer:
-        return 'open', 'no index line and no root pointer'
-    why = f"the root points at seal {pointer}, which says state: {block.get('state')}"
-    return ('sealed' if life['sealed'] else 'open'), why
+    """Return Room's seal reading; legacy note arguments no longer create a second acquisition path."""
+    try:
+        view = await program_core(core, fresh=True)
+    except Exception as error:  # An unavailable Room answer never proves open.
+        return 'unknown', f'Room could not answer the seal lifecycle ({str(error)[:120]})'
+    life = view.lifecycle
+    if life.get('sealed'):
+        return 'sealed', f"sealed {life['sealed']} ({life.get('seal') or 'no handle'})"
+    problems = life.get('problems') or []
+    if problems:
+        return 'unknown', '; '.join(problems)
+    return 'open', 'Room reads the program unsealed'
 
 
 async def program_core(core: str, *, fresh: bool):
-    """Program Core's answer for one program (``meta.program(p, fresh=…)``, its ProgramView), asked on a thread as
-    ``oc_meta.program_now`` asks: Meta's records adapter runs each Workflowy read in a loop of its own. Raises as the
-    question does."""
-    import oc_meta
-    return await asyncio.to_thread(lambda: oc_meta.open_meta().program(f'[ap:{core}]', fresh=fresh))
+    """Read Room on a thread, retaining attribute access for the existing seal and pause presentation."""
+    from engine.room import Room
+    from types import SimpleNamespace
+    answer = await asyncio.to_thread(lambda: Room.open().program(f'[ap:{core}]', fresh=fresh))
+    data = answer.get('data')
+    if not isinstance(data, dict) or 'lifecycle' not in data or 'pause' not in data:
+        raise RuntimeError((answer.get('error') or {}).get('message') or 'Room program lifecycle is unavailable')
+    return SimpleNamespace(**data)
 
 
 # @beacon[

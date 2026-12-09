@@ -2743,7 +2743,7 @@ def _neon_live(card_or_answer, *, store_identity=None):
     c1 = _neon_card1(card_or_answer, store_identity=store_identity)
     if not isinstance(c1, dict):
         return False
-    return session_card.phase(c1) in ('starting', 'running', 'waiting', 'recovering')
+    return session_card.phase(c1) in session_card.LIVE_PHASES
 
 
 def _neon_ended(card_or_answer, *, store_identity=None):

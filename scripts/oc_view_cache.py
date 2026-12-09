@@ -924,23 +924,21 @@ def _last_use(value, path):
     return known if known is not None else _mtime(path)
 
 
-def _process_matches(pid, start):
-    """Positive Linux process identity, not a possibly recycled PID alone."""
-    if pid is None or start is None:
-        return False
-    try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
-        fields = stat[stat.rindex(")") + 2:].split()
-        return fields[0] != "Z" and fields[19] == str(start)
-    except (OSError, ValueError, TypeError, IndexError):
-        return False
+def _process_matches(pid, start, boot_id=None):
+    """Positive Linux process identity through the shared witness; a recycled pid, a zombie or a start tick from
+    another boot never matches. ``boot_id`` is the recorded boot of new receipts; a legacy record without it still
+    proves the start tick on this boot."""
+    from proc_witness import witness_matches
+    return witness_matches({"pid": pid, "start_ticks": start, "boot_id": boot_id}) is True
 
 
 def _active_receipt(receipt):
     receipt = receipt or {}
-    if receipt.get("state") not in TERMINAL and _process_matches(receipt.get("ownerPid"), receipt.get("ownerStart")):
+    if receipt.get("state") not in TERMINAL and _process_matches(
+            receipt.get("ownerPid"), receipt.get("ownerStart"), receipt.get("ownerBootId")):
         return True
-    return any(isinstance(waiter, dict) and _process_matches(waiter.get("pid"), waiter.get("start"))
+    return any(isinstance(waiter, dict) and _process_matches(waiter.get("pid"), waiter.get("start"),
+                                                            waiter.get("boot_id"))
                for waiter in receipt.get("waiters", []) or [])
 
 

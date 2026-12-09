@@ -1313,3 +1313,18 @@ return_actions.run({row['id']}, dispatch={{"route_return": held_body}})
             os.waitpid(child.pid, 0)                         # the test reaps only what it started
         except (ChildProcessError, OSError):
             pass
+
+
+def test_claim_witness_carries_the_boot_id_and_reads_through_the_shared_process_witness():
+    """New claims and spawns keep pid and start tick for stored compatibility and add the boot id; a claim from
+    another boot, another start tick or a dead pid is provably dead, never alive."""
+    from proc_witness import boot_id, proc_witness
+    mine = proc_witness(os.getpid())
+    assert mine is not None and boot_id() is not None
+    seen = return_actions._witness(os.getpid())
+    assert seen == {"pid": os.getpid(), "start": mine["start_ticks"], "boot_id": mine["boot_id"]}
+    assert return_actions.claimant_alive(seen) is True
+    assert return_actions.claimant_alive({**seen, "start": mine["start_ticks"] + 1}) is False
+    assert return_actions.claimant_alive({**seen, "boot_id": "another boot"}) is False
+    assert return_actions.claimant_alive({"pid": mine["pid"], "start": mine["start_ticks"]}) is True  # old record
+    assert return_actions.claimant_alive(None) is None

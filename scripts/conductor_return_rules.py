@@ -365,11 +365,21 @@ def _unavailable(source, reason):
     return {"available": False, "source": source, "reason": reason}
 
 
+def _native_ended(native: dict) -> bool:
+    """Whether the awaited episode's native phase is an ended one, by the return lanes' one vocabulary.
+
+    A current snapshot carries the class itself (``ended``); a stored snapshot from before the migration carries the
+    bare phase, so ``done``, ``attention`` and ``gone`` all read ended through ``seat_turn.ended_class`` — never
+    unknown, and never a separate ``failed`` phase."""
+    import seat_turn
+    return seat_turn.ended_class(native.get("raw_phase") or native.get("phase")) == "ended"
+
+
 # @beacon[
 #   id=conductor-return-rules@extract_outcome,
 #   slice_labels=opc-basic,opc-engine,
 #   kind=ast,
-#   comment=Read only the fixed evidence a rule asks for from the awaited episode; absence fences PARTIAL stale messages and ambiguous records report unavailable never a successful empty value.,
+#   comment=Read only the fixed evidence a rule asks for from the awaited episode; the ended class comes from seat_turn.ended_class over the raw or stored phase (gone is ended, never unknown), absence fences PARTIAL stale messages, and ambiguous records report unavailable never a successful empty value.,
 # ]
 def extract_outcome(snapshot: dict, selector: dict) -> dict:
     """Extract one source's fixed evidence; never invent a successful empty value."""
@@ -382,7 +392,7 @@ def extract_outcome(snapshot: dict, selector: dict) -> dict:
     if source in ("note_last_line", "native_last_line"):
         # A native phase must establish that the awaited episode ended before
         # either last-line source is used; PARTIAL and running are not ended.
-        if native.get("phase") != "ended":
+        if not _native_ended(native):
             return _unavailable(source, f"The awaited episode has not ended (native phase "
                                         f"{native.get('phase') or 'unobserved'}); its final line is not clean evidence.")
         if source == "note_last_line":

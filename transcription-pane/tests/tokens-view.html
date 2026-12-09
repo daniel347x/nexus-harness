@@ -10,7 +10,7 @@
 <script>
 // tokens.js and tokens-core.js are loaded as they are served. The transport is inert: every body is recorded and answered
 // from fixtures/tokens/answers.json, which test_pane_tokens.py proves to be pane_tokens' own answers for its synthetic
-// ledger (23 round trips in three hours; a full program with lines, a quick one, lanes). No server, ledger or provider.
+// ledger (23 round trips in three hours; a full program's program-wide and unplaced lines, a quick one, lanes). No server, ledger or provider.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});document.getElementById('results').textContent='running… '+checks.length+' checks so far at '+Math.round(performance.now())+' ms, the last: '+name.slice(0,120);return !!ok;};
   const errors=[];window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
@@ -73,18 +73,18 @@
     d.q('tr[data-key="'+FULL+'"]').click();await sleep(20);
     check('a click on a program row selects it and splits it by line, with its lines asked for',same(d.last().programs,[FULL])&&same(d.last().groupBy,['line'])&&d.last().lines===true&&!!d.q('.tk-chip[data-program="'+FULL+'"]'));
     const tags=cls=>d.all('.tk-table tr.'+cls+' .tk-rlabel').map(n=>n.textContent);
-    check('program-wide, several units and unplaced are their own rows, never folded ['+tags('tk-tag-whole')+'|'+tags('tk-tag-several')+'|'+tags('tk-tag-missing')+']',
-      same(tags('tk-tag-whole'),['program-wide'])&&same(tags('tk-tag-several'),['several units'])&&tags('tk-tag-missing').includes('unplaced')&&!d.q('.tk-table tr.tk-tag-other')&&/no unit named/.test(d.text('.tk-table')));
+    check('program-wide and unplaced are their own rows, never folded, and no several-units row is invented ['+tags('tk-tag-whole')+'|'+tags('tk-tag-several')+'|'+tags('tk-tag-missing')+']',
+      same(tags('tk-tag-whole'),['program-wide'])&&same(tags('tk-tag-several'),[])&&tags('tk-tag-missing').includes('unplaced')&&!d.q('.tk-table tr.tk-tag-other')&&/no line stamped/.test(d.text('.tk-table')));
     const lanes=d.q('canvas[data-chart="lanes"]'),hits=d.api.ui.hits.lanes;
-    check('the lines are drawn as swimlanes on the timeline\'s axis: five lanes, a bar per component',painted(lanes)&&hits.filter(h=>!h.bar).length===5&&hits.filter(h=>h.bar).length>=5&&lanes.clientWidth===tl.clientWidth);
+    check('the lines are drawn as swimlanes on the timeline\'s axis: two lanes (program-wide and unplaced), a bar per component',painted(lanes)&&hits.filter(h=>!h.bar).length===2&&hits.filter(h=>h.bar).length>=5&&lanes.clientWidth===tl.clientWidth);
     check('the coverage line says how much is placed, program-wide and unplaced ['+d.text('.tk-cover')+']',/% of this program’s worker tokens are in a line/.test(d.text('.tk-cover'))&&/program-wide \(Conductor, pre-pass base\)/.test(d.text('.tk-cover'))&&/unplaced:/.test(d.text('.tk-cover'))&&/rules l1/.test(d.text('.tk-cover')));
     const leg=hits.find(h=>h.bar&&h.bar.part.component==='Leg 1');point(lanes,'pointermove',leg.x+Math.min(4,leg.w/2),leg.y+4);
     check('hovering a component gives its start and end session, times, sessions, round trips and the window\'s share ['+d.text('.tk-tip').slice(0,60)+']',/Leg 1 · implementation/.test(d.text('.tk-tip'))&&/starts: /.test(d.text('.tk-tip'))&&/ends: /.test(d.text('.tk-tip'))&&/in this window: /.test(d.text('.tk-tip')));
     const unnamed=hits.find(h=>h.bar&&h.bar.member);point(lanes,'pointermove',unnamed.x+2,unnamed.y+4);
     check('unnamed work is drawn session by session',/unnamed work, drawn session by session/.test(d.text('.tk-tip')));
     point(lanes,'pointerleave',0,0);
-    d.all('.tk-table tr.tk-row').find(r=>r.querySelector('.tk-rlabel').textContent==='U21').click();await sleep(10);
-    check('a click on a line filters to it and splits by component',same(d.last().groupBy,['component'])&&d.last().filters.line.length===1&&/U21/.test(d.text('.tk-chip.tk-filter')));
+    d.all('.tk-table tr.tk-row').find(r=>r.querySelector('.tk-rlabel').textContent==='program-wide').click();await sleep(10);
+    check('a click on a line filters to it and splits by component',same(d.last().groupBy,['component'])&&d.last().filters.line.length===1&&/program-wide/.test(d.text('.tk-chip.tk-filter')));
     d.all('.tk-sel .tk-chip').find(b=>b.textContent==='clear').click();await sleep(10);
     check('clear returns to all programs, no filters, by program',d.last().programs==='all'&&!d.last().filters&&same(d.last().groupBy,['program']));
     // ---- measure, cache reads, mode
@@ -185,7 +185,7 @@
     const NP=A.pivotNames.pivot,heads=()=>d.all('.tk-pivot tr:first-child th').slice(1),codeOf=label=>heads()[NP.columns.findIndex(c=>c.label===label)];
     check('kind by program: a name over 16 characters is a short code, a name of 16 or less is whole, the columns in the answer\'s own order ['+heads().map(th=>th.textContent).join(' · ')+']',
       same(d.last().groupBy,['kind','program'])&&heads().length===NP.columns.length&&codeOf('The quick fixture').textContent==='TQF'&&codeOf('Manager conversations').textContent==='MC'&&
-      codeOf('The full fixture').textContent==='The full fixture'&&!codeOf('The full fixture').querySelector('abbr')&&codeOf('Boom seats').textContent==='Boom seats'&&codeOf('Unattributed').textContent==='Unattributed');
+      codeOf('The full fixture').textContent==='The full fixture'&&!codeOf('The full fixture').querySelector('abbr')&&!heads().some(th=>th.textContent==='Boom seats')&&codeOf('Unattributed').textContent==='Unattributed');
     check('hovering a column header gives the whole name, with its handle where it has one ['+codeOf('The quick fixture').title+']',codeOf('The quick fixture').title==='The quick fixture · [ap:QUICKA]'&&
       codeOf('Manager conversations').title==='Manager conversations'&&codeOf('The full fixture').title==='The full fixture · [ap:FULLAA]'&&getComputedStyle(codeOf('The quick fixture').querySelector('abbr')).cursor==='help');
     const key=d.q('.tk-key'),items=d.all('.tk-keyitem');

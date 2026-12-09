@@ -388,8 +388,7 @@ def _ms(value):
 
 
 def _liveness(session):
-    """live busy (its own turn is open) · live idle · live (state unknown) · trimmed. A Claude session's phase stands in
-    when the owner passed no status; waiting on background tasks is idle (askable)."""
+    """Display canonical work separately from process presence; attention and done are not busy turns."""
     if session.get("trimmed"):
         return "trimmed"
     if "status" in session:
@@ -403,7 +402,7 @@ def _liveness(session):
         return "live"
     if state in (None, "unknown", "UNKNOWN"):
         return "live"
-    return "live idle" if state in ("idle", "idle?", "bg-wait") else "live busy"
+    return "live idle" if state in ("idle", "idle?", "bg-wait", "attention", "done", "gone") else "live busy"
 
 
 def _usage_rows(path, ids):

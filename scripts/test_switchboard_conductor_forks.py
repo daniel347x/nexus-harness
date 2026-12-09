@@ -519,3 +519,19 @@ def base_input_race_half(env):
     run_child(env, row["id"])
     assert env.native.launched[-1]["candidate"] == ev["attempts"][0]["candidate"]
     assert env.native.launched[-1]["attempt"] == 1 and env.adapter.sent == []
+
+
+def test_fork_observation_reads_the_canonical_ended_class(monkeypatch):
+    """The fork lane's one observation maps seat_turn's canonical class: gone is an ended fork (never unknown), a live
+    phase is a running fork, and no separate failed phase is classified."""
+    F = forks()
+    lanes = F._lanes()
+    monkeypatch.setattr(F, "FORK_WAIT", None)
+    monkeypatch.setattr(F.subprocess, "run", lambda *a, **k: None)
+    turns = {}
+    monkeypatch.setattr(lanes, "TURN_END", lambda session: turns[session])
+    lane = F.ForkLane(type("Board", (), {"store": None})())
+    for phase, expected in (("gone", "ended"), ("done", "ended"), ("attention", "ended"),
+                            ("waiting", "running"), ("running", "running"), ("unknown", "unknown")):
+        turns["ses_fork"] = TurnEnd(phase, None, (), {})
+        assert lane._observe("ses_fork")["phase"] == expected

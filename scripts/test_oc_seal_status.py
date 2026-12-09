@@ -108,41 +108,35 @@ def test_seal_notes_ok_missing_lost_and_archived():
     assert rows['OKOK01']['state'] == 'ok' and rows['OKOK01']['note_archived'] is True
 
 
-def test_sealed_now_reads_the_state_not_the_pointer():
-    wf = Cache({'[ap:SEALED]': ('s', '```yaml\nprogram_seal:\n  state: sealed\n```', None, False),
-                '[ap:REOPEN]': ('s', '```yaml\nprogram_seal:\n  state: reopened\n```', None, False)})
-    run = lambda core, note: asyncio.run(st.sealed_now(core, note, wf.read_note))  # noqa: E731
-    assert run('AAA001', quick_root(seal='[ap:REOPEN]'))[0] == 'open'      # reopened: resume allowed
-    assert run('AAA001', quick_root(seal='[ap:SEALED]', escaped=True))[0] == 'sealed'
-    assert run('AAA001', quick_root(seal='[ap:MISSIN]'))[0] == 'unknown'
-    assert run('AAA001', quick_root())[0] == 'open'
-    oc_seal_ledger.append('AAA001', 1, '[ap:DOCK01]', 'oc_seal')                # Dock seal: index line, no pointer
-    assert run('AAA001', quick_root())[0] == 'sealed'
-    oc_seal_ledger.append('AAA001', 1, '[ap:DOCK01]', 'oc_seal', state='reopened')
-    assert run('AAA001', quick_root(seal='[ap:REOPEN]'))[0] == 'open'
+@pytest.mark.parametrize("outcome,problems,expected", [
+    ("completed", [], "sealed"), ("stopped", [], "sealed"), (None, [], "open"),
+    (None, ["The seal pointer could not be read."], "unknown"),
+])
+def test_sealed_now_reads_the_state_not_the_pointer(monkeypatch, outcome, problems, expected):
+    """LG-17: Room alone owns the current seal outcome; old supplied notes are not another authority."""
+    from engine.room import Room
+    from types import SimpleNamespace
+    calls = []
+    def program(handle, **kwargs):
+        calls.append((handle, kwargs))
+        return {"data": {"lifecycle": {"sealed": outcome, "seal": "[ap:SEALED]", "problems": problems},
+                         "pause": {"in_force": False}}}
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(program=program)))
+    async def no_second_reader(*args):
+        raise AssertionError("The caller must not reread a seal pointer.")
+    assert asyncio.run(st.sealed_now('AAA001', quick_root(seal='[ap:OLDOLD]'), no_second_reader))[0] == expected
+    assert calls == [("[ap:AAA001]", {"fresh": True})]
 
 
-def test_sealed_now_is_program_cores_lifecycle_over_the_index_and_the_pointers_note():
-    """R8 (e) of [ap:R8L9XH]: sealed_now decides through Program Core's lifecycle, never a rule of its own: an index
-    line says sealed with no read; with no line, the note the root pointer names (by AP-ID or by UUID) is read once,
-    and its state sealed reads sealed, its finalized outcome kept and the missing line a problem (a seal to finish)."""
-    from engine.meta import rules
-    uuid = '0f0e0d0c-0b0a-0908-0706-050403020100'
-    stopped = '```yaml\nprogram_seal:\n  state: sealed\n  finalized:\n    outcome: stopped\n```'
-    wf, reads = Cache({uuid: ('s', stopped, None, False)}), []
-
-    async def read_note(handle):
-        reads.append(handle)
-        return await wf.read_note(handle)
-    assert asyncio.run(st.sealed_now('BBB001', quick_root(seal=uuid), read_note))[0] == 'sealed' and reads == [uuid]
-    life = rules.lifecycle(None, uuid, pointer_seal={'state': 'sealed', 'finalized': {'outcome': 'stopped'}})
-    assert (life['sealed'], life['seal']) == ('stopped', uuid) and 'a seal to finish' in life['problems'][0]
-    assert rules.lifecycle(None, uuid, pointer_seal={'state': 'reopened'}) == {
-        'sealed': None, 'seal': None, 'sealed_at': None, 'seal_requested': None, 'problems': []}
-    oc_seal_ledger.append('BBB001', 1, '[ap:SEAL02]', 'oc_seal')               # an index line decides: no read
-    reads.clear()
-    assert asyncio.run(st.sealed_now('BBB001', quick_root(seal=uuid), read_note)) == (
-        'sealed', 'sealed completed in the seal index ([ap:SEAL02])') and reads == []
+def test_sealed_now_is_program_cores_lifecycle_over_the_index_and_the_pointers_note(monkeypatch):
+    """Unread Room lifecycle cannot be replaced with a legacy index or caller note."""
+    from engine.room import Room
+    from types import SimpleNamespace
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        program=lambda *a, **kw: {"data": None, "error": {"message": "The Room store is unreadable."}})))
+    oc_seal_ledger.append('BBB001', 1, '[ap:SEAL02]', 'oc_seal')
+    answer = asyncio.run(st.sealed_now("BBB001", quick_root(), None))
+    assert answer[0] == "unknown" and "unreadable" in answer[1]
 
 
 def test_the_scan_words_and_accepts_read_program_cores_one_reading():
@@ -206,16 +200,20 @@ def ended_by_unpause():
 
 
 def core_over(monkeypatch, *, note, claude=(), card=None, indexed=True):
-    """The real Program Core (Meta) over one root holding this note (test_engine_meta's in-memory adapters), handed to
-    the readers through oc_meta.open_meta, which the conftest fence refuses. ``card``: the 📇 card the root's records
-    read (a resume stamp among them)."""
+    """Supply canonical Room lifecycle/pause keys from an isolated Meta fixture until the F2-B Join."""
     import oc_meta
+    from engine.room import Room
+    from types import SimpleNamespace
     from test_engine_meta import P, meta_indexed, meta_over
     build = meta_indexed if indexed else meta_over
     meta = build(roots={P: {'name': f'{P} ⚡ QUICK PROGRAM · Demo', 'note': note, 'registry': []}}, claude=list(claude))
     if card is not None:
         meta.feeds['records'].cards[P] = card
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    def program(handle, **kwargs):
+        view = oc_meta.open_meta().program(handle, **kwargs)
+        return {"data": {"lifecycle": dict(view.lifecycle or {}), "pause": dict(view.pause or {})}}
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(program=program)))
     return meta
 
 
@@ -296,8 +294,8 @@ def test_u03_scan_holds_a_paused_root_as_status_unknown_when_program_core_cannot
 def test_u03_scan_of_a_root_without_a_block_never_asks_program_core(monkeypatch):
     """§5.4: only a root holding a pause block asks Program Core; every other row is read exactly as before, its paused
     field None, and the opener is never reached (patched to fail if it is)."""
-    import oc_meta
-    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    from engine.room import Room
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Room must not be asked')))
     wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
     row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': done_card()}, latest={}))[0]
     assert (row['status'], row['finished'], row['accepts'], row['paused']) == ('Finished', True, True, None)
@@ -305,8 +303,8 @@ def test_u03_scan_of_a_root_without_a_block_never_asks_program_core(monkeypatch)
 
 def test_u03_pause_hold_asks_nothing_without_a_block(monkeypatch):
     """§5.4: pause_hold's first answer: a root whose note holds no pause block is None and Program Core is not asked."""
-    import oc_meta
-    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
+    from engine.room import Room
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Room must not be asked')))
     for note in (quick_root('running'), FULL_ROOT, None, ''):
         assert asyncio.run(st.pause_hold('PROG01', note)) is None
 

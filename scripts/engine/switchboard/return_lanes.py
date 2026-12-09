@@ -160,11 +160,12 @@ def _names_target(rule: dict, label, arm: dict | None = None) -> bool:
 
 
 def _unclean_end(snapshot: dict) -> str | None:
-    """Why the awaited episode's end cannot carry a lane-1 outcome, or None: an attention or failed end (a crash, an
-    error result, an input that never completed) satisfies no rule, whatever its last line says; lane 2 names it."""
+    """Why the awaited episode's end cannot carry a lane-1 outcome, or None: an attention end (a crash, an error
+    result, an input that never completed) satisfies no rule, whatever its last line says; lane 2 names it. There is
+    no separate ``failed`` phase to read: a failed turn is an attention end of the one card/1."""
     native = (snapshot or {}).get("native") or {}
-    raw = native.get("raw_phase")
-    if raw not in ("attention", "failed") or ((snapshot or {}).get("identity") or {}).get("kind") == "relay":
+    raw = native.get("raw_phase") or native.get("phase")
+    if raw != "attention" or ((snapshot or {}).get("identity") or {}).get("kind") == "relay":
         return None
     error = native.get("error") if isinstance(native.get("error"), dict) else {}
     detail = " ".join(str(error.get("text") or "; ".join(native.get("reasons") or [])).split())[:160]
@@ -325,7 +326,7 @@ def return_outcome_available(ctx: checks.Ctx) -> checks.Check:
 #   id=engine-sb@return_rule_matches,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's ordered matching check (contract YTGG90 §6.11): for the returning target only the rules whose after names it (job:KEY, wait:KEY, rule:ID), the first authored match on the persisted snapshot with the ledger of the other matching ids; an attention or failed end, no match or an unavailable source names lane 2 with its reason — never an invented outcome.,
+#   comment=U2's ordered matching check (contract YTGG90 §6.11): for the returning target only the rules whose after names it (job:KEY, wait:KEY, rule:ID), the first authored match on the persisted snapshot with the ledger of the other matching ids; an attention end, no match or an unavailable source names lane 2 with its reason — never an invented outcome.,
 # ]
 def return_rule_matches(ctx: checks.Ctx) -> checks.Check:
     """The first authored match on the persisted snapshot among the rules naming this target, or the honest lane-2
@@ -1999,7 +2000,7 @@ def _finish_delivery(store: Store, w: dict, episode: dict, *, now=None, state="h
 #   id=engine-sb@return_snapshot,
 #   slice_labels=opc-engine,opc-seat-lifecycle,opc-host-callers,
 #   kind=ast,
-#   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while mapping stopped phases to ended; the native messages are the awaited episode's own final assistant reply on every backend (_final_messages). Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
+#   comment=Gather lifecycle, note and gate evidence in the detached return-routing child, not on every empty keeper pass. Read the shared turn adapter and preserve raw phase, ownership and delivery attention while projecting the canonical ended/live/unknown class from session_card.assess (_snapshot's return_phase) or seat_turn.ended_class; the native messages are the awaited episode's own final assistant reply on every backend (_final_messages). Retain the backend's input, generation or cursor witness for exact completion identity; a current native snapshot alone does not prove the awaited input completed.,
 # ]
 def _snapshot(sb, w: dict, *, now: float) -> dict:
     """The awaited episode's fixed evidence, gathered here in the child (contract §6.11): the native turn end of the
@@ -2015,8 +2016,11 @@ def _snapshot(sb, w: dict, *, now: float) -> dict:
     native = {"phase": "unobserved", "messages": [], "input_id": None}
     identity = None
     if turn is not None:
-        ended = {"done": "ended", "attention": "ended", "failed": "ended"}.get(turn.phase, turn.phase or "unknown")
         evidence = getattr(turn, "evidence", None) or {}
+        import seat_turn
+        assessment = evidence.get("assessment")
+        ended = ((seat_turn.return_phase(assessment) if isinstance(assessment, dict) else None)
+                 or seat_turn.ended_class(turn.phase) or "unknown")
         native = {"phase": ended, "raw_phase": turn.phase, "owner": getattr(turn, "owner", None),
                   "delivery_attention": bool(getattr(turn, "delivery_attention", False)),
                   "error": turn.error, "reasons": list(turn.reasons),
@@ -2213,7 +2217,9 @@ def _completion_witness(snapshot: dict):
     identity = snapshot.get("identity") or {}
     if identity.get("kind") == "relay":
         return identity if identity.get("series") and identity.get("outcome") and identity.get("ended") else None
-    if (snapshot.get("native") or {}).get("phase") != "ended":
+    native = snapshot.get("native") or {}
+    import seat_turn
+    if seat_turn.ended_class(native.get("raw_phase") or native.get("phase")) != "ended":
         return None
     if identity.get("backend") == "claude":
         return identity if identity.get("input") and identity.get("cursor") else None

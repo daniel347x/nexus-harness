@@ -74,7 +74,6 @@ DIMENSIONS = ('program', 'shape', 'line', 'kind', 'component', 'row', 'role', 's
               'family', 'account', 'phase', 'leg', 'backend', 'hour')
 LINE_DIMENSIONS = ('shape', 'line', 'component')     # need the stored labels
 MEASURES = ('tokens', 'tokens_nocache', 'trips', 'usd')
-LANES = ('managers', 'forks', 'inbox', 'allocator', 'boom', 'unattributed')
 START = 'coalesce(c.model_start, c.timestamp)'
 TOKENS = ('coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)+coalesce(c.output,0)'
           '+coalesce(c.reasoning,0)')
@@ -200,12 +199,17 @@ def plan(body):
 
 
 def _program_key(value):
+    """A program handle as the ledger keys it, or a lane:<key> in the producer's own spelling (normalize_lane_key).
+
+    Any lane spelling passes here; the read keeps only the lanes this ledger holds or a registered standing role names,
+    so a lane the ledger does not know is refused with 400 once the directory is read."""
     from oc_running import program_handle
-    if isinstance(value, str) and value.startswith('lane:') and value[5:] in LANES:
-        return value
+    if isinstance(value, str) and value.startswith('lane:'):
+        from usage_db_sources import normalize_lane_key
+        return 'lane:' + normalize_lane_key(value)
     handle = program_handle(value) if isinstance(value, str) else None
     if not handle or not handle.startswith('[ap:'):
-        raise TokensError(400, 'a program is a handle such as [ap:ABC123], or lane:' + '|'.join(LANES))
+        raise TokensError(400, 'a program is a handle such as [ap:ABC123], or a lane:<key> the ledger knows')
     return handle
 
 
@@ -228,7 +232,9 @@ class _Lib:
         import oc_view_usage
         import usage_db_lines
         import usage_db_quota
+        import usage_db_sources
         self.posture, self.usage, self.lines, self.quota = oc_posture, oc_view_usage, usage_db_lines, usage_db_quota
+        self.sources = usage_db_sources
         self.rows = dict(oc_stamp.ROWS)
 
 
@@ -284,7 +290,8 @@ class Directory:
         labels = ('l.program_shape, l.launched_quick, l.line, l.line_basis, l.serves, l.kind, l.component'
                   if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL, NULL, NULL')
         sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.kind, p.name, s.seat_role, s.title, '
-               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels} '
+               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels}, '
+               "json_extract(s.metadata, '$.accounting_owner') "
                'FROM sessions s LEFT JOIN programs p ON p.id = s.program_root '
                + ('LEFT JOIN session_rows_read r ON r.session_id = s.id ' if use_read_table
                   else 'LEFT JOIN session_rows r ON r.session_id = s.id ' if 'session_rows' in have else '')
@@ -295,7 +302,7 @@ class Directory:
         self.sessions, self.shapes, self.root_names, self.attached = {}, {}, {}, 0
         self._by_program = collections.defaultdict(list)
         for (sid, backend, root, stamp_program, pkind, pname, role, title, parent, launcher, first, last, model, code,
-             shape, quick, line, basis, serves, kind, component) in raw:
+             shape, quick, line, basis, serves, kind, component, owner) in raw:
             program = usage._program(root, stamp_program, pkind)
             via = None
             if not program and (fork := usage._fork_id(root)) in self.links:
@@ -303,7 +310,7 @@ class Directory:
                 self.attached += 1
             if not program:
                 program = 'lane:' + usage._lane({'program_root': root, 'row_code': code, 'stamp_launcher': launcher,
-                                                 'title': title})
+                                                 'title': title, 'accounting_owner': owner})
             if not self.lines_ok:
                 kind = lines.kind_of(code, role, title)[0]
             if root is not None and pname:
@@ -353,6 +360,7 @@ class Directory:
         self._life_all = False
         self._ghosts = None
         self.marks = self._marks(conn) if 'quota_readings' in have else {}
+        self.lanes = {e['program'] for e in self.sessions.values() if e['program'].startswith('lane:')}
 
     def entry(self, sid):
         return self.sessions.get(sid) or self.unknown
@@ -739,7 +747,7 @@ class Labels:
             name = key.replace('+grown', '')
             out['label'] = {'~none': 'not labelled', 'quick': 'quick programs', 'full': 'full programs',
                             'job': 'Manager jobs', 'manager': 'Manager conversations', 'session': 'one-session programs',
-                            'unattributed': 'unattributed', 'none': 'no program'}.get(name, name)
+                            'lane': 'lanes', 'unattributed': 'unattributed', 'none': 'no program'}.get(name, name)
             if key.endswith('+grown'):
                 out.update(label='full programs · ⇧ grown from quick', detail='launched quick, past both bounds')
         elif dim == 'line':
@@ -1508,7 +1516,7 @@ def _outside(entry):
 #   id=opc-pane@_gauges,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one single-pass grouped SQL read over totals_source by bucket, session and model computes both the program-by-role fold and the per-model split together, so every figure matches the Tokens view for the same window while halving query work. Gives roles, recent programs (within GAUGE_PROGRAM_DAYS), outside sessions (within GAUGE_SESSION_DAYS), models, standing lanes, known recent keys without window traffic, total and frontier without reading titles, rates or lifetime totals. Reads only; kept by build like any answer.,
+#   comment=The Running list's gauges (the answer asked with gauges true: a window and a bucket, nothing else): one single-pass grouped SQL read over totals_source by bucket, session and model computes both the program-by-role fold and the per-model split together, so every figure matches the Tokens view for the same window while halving query work. Gives roles, recent programs (within GAUGE_PROGRAM_DAYS), outside sessions (within GAUGE_SESSION_DAYS), models, the registered held roles' standing lanes (usage_db_sources.standing_roles), known recent keys without window traffic, total and frontier without reading titles, rates or lifetime totals. Reads only; kept by build like any answer.,
 # ]
 def _gauges(conn, lib, directory, plan_, window, frontier):
     """One answer for every gauge of the Running list, computed in one SQL pass; see the beacon above."""
@@ -1641,7 +1649,7 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
             'programs': programs, 'sessions': sessions,
             'models': [{'key': key, 'label': 'model unknown' if key == '~none' else key, 'tag': MISSING if key == '~none' else 'value',
                         'tokens': models[key]} for key in model_order],
-            'standing': {'lane:' + lane: lib.usage.lane_title(lane) for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
+            'standing': {'lane:' + name: lib.usage.lane_title(name) for name in sorted(lib.sources.standing_roles())},
             'known': known,
             'total': {'tokens': total_tokens, 'trips': total_trips, 'sessions': len(total_sessions)},
         },
@@ -1687,6 +1695,11 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
         f, t = plan_['from'], plan_['to']
     if plan_.get('gauges'):                              # the Running list's gauges: another, smaller answer
         return _gauges(conn, lib, directory, plan_, (f, t), (asof, source, built, newest))
+    if isinstance(plan_['programs'], list):              # a lane must be one this ledger holds or a registered standing role
+        known = directory.lanes | {'lane:' + name for name in lib.sources.standing_roles()}
+        unknown = [key for key in plan_['programs'] if key.startswith('lane:') and key not in known]
+        if unknown:
+            raise TokensError(400, 'no lane ' + ', '.join(unknown) + ' in this ledger')
     group = plan_['group']
     unavailable = [dim for dim in group + list(plan_['filters']) if dim in LINE_DIMENSIONS and not directory.lines_ok]
     off = _offset(t)

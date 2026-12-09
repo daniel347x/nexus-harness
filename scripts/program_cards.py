@@ -549,6 +549,33 @@ def pauses(cores, *, meta=None) -> dict:
 
 
 # @beacon[
+#   id=program-cards@surface_group,
+#   slice_labels=opc-basic,opc-pane,opc-programs,
+#   kind=ast,
+#   comment=One action-group projection for Room program status and card obligations; paused needs_you and unjudged stay distinct from forgettable while unknown work never becomes finished.,
+# ]
+def surface_group(status, *, card=None, owed=None, unjudged=False) -> str:
+    """Project a canonical status, preserving obligations and unknown judgment."""
+    if isinstance(status, dict):
+        if status.get("paused"):
+            return "paused"
+        status = status.get("status")
+    if status == "paused":
+        return "paused"
+    owed = (card or {}).get("owed") if owed is None else owed
+    if status in ("needs_you", "needs-you", "halted", "attention") or (
+            owed.get("items") if isinstance(owed, dict) else owed):
+        return "needs_you"
+    if unjudged or status in (None, "UNKNOWN", "unknown", "unjudged"):
+        return "unjudged"
+    if status == "running":
+        return "running"
+    if status in ("forgettable", "finished", "done", "sealed"):
+        return "forgettable"
+    return "unjudged"
+
+
+# @beacon[
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
@@ -830,6 +857,35 @@ class ProgramCards:
         self._cache = {}
         self._cache_lock = threading.Lock()
 
+    def _require_hold(self, core):
+        """Fence only a program's bound Conductor before any local or Workflowy write."""
+        import sqlite3
+        from engine.room import Room
+        from engine.meta import calling_session
+        from engine.store import StoreError
+        if not calling_session():
+            return  # Dan's CLI has no Conductor session to fence.
+        try:
+            room = Room.open()
+            caller = (room.me().get('data') or {})
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
+            # Eligibility requires a stamped Conductor, not merely a calling session id.
+            return
+        if not ({caller.get('role'), caller.get('lifetime_class')} & {'conductor', 'conductor_fork'}):
+            return
+        program = caller.get('program')
+        if not program:
+            return
+        try:
+            answer = room.holds(f'program:[ap:{core_of(core)}]', session=caller.get('session'), index_only=True)
+        except Exception as error:
+            self.warn(f'Cannot verify Conductor hold for {program}: {error}; refusing write.')
+            raise SystemExit(5) from error
+        data = answer.get('data') or {}
+        if answer.get('error') or not answer.get('ok') or data.get('ok') is not True:
+            self.warn(data.get('refusal') or f'Cannot verify Conductor hold for {program}; refusing write.')
+            raise SystemExit(5)
+
     def _path(self, core):
         return self.folder / f'{core_of(core)}.json'
 
@@ -917,7 +973,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the WSL program flock warn when the existing root reading has no usable identity block before publishing its card; new cards carry ap_id auto and record_kind card, while existing card updates stay unchanged. Preserve raw prior clocks, the resume stamp and its kind, the local-only typed sections (U04: stop, waits, milestones) and report creation metadata from existing children or local items, without changing note grammar. replace_parts retains ten newest reports and the existing done Progress fallback, and writes or withdraws the typed Seal part (seal_request). Unchanged progress heals only its projection; quick done transitions retain their queue remover. HTML report and seal-request inputs are validated before mutation and live Reports are reread or repaired.,
+    #   comment=Verify a bound Conductor's Room hold before lock or card writes; then preserve raw clocks resume provenance typed sections and report metadata under the existing program flock. Births retain ap_id auto and record_kind card while progress-only healing and quick-done queue removal stay unchanged.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None):
@@ -957,6 +1013,7 @@ class ProgramCards:
         if report_add is not None:
             _report_add(report_add)
         core = await _root_core(wf, root)
+        self._require_hold(core)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
             from oc_seal_status import parse_root
@@ -1058,7 +1115,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Heal one program from the existing daemon-cache snapshot and strict raw prior card under its WSL flock. Retain resume (resumed_at, resumed_how), the local-only typed sections (U04: stop, waits, milestones) and part precision; enrich report created_at from direct report children or known local items without altering note grammar or adding reads. Never replace newer card data with older data; return display_card without persisting derived Progress.,
+    #   comment=Verify a bound Conductor's Room hold before local healing; then retain resume typed sections and part precision under the program flock. Never replace newer card data with older data or persist derived Progress.,
     # ]
     async def sync(self, wf, root, *, source='sync'):
         """No Workflowy writes. source='fresh' for a single-card popup read.
@@ -1072,6 +1129,7 @@ class ProgramCards:
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
         core = await _root_core(wf, root)
+        self._require_hold(core)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
             previous = self.load(core, strict=True)
@@ -1089,7 +1147,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.resume,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Stamp an existing Library card at accepted resume/relaunch under its WSL flock and a strict fresh read; halted_only checks the current halted Result there. U04 (06TT8A §6.5): the stamp says how it came, resumed_how delivery for a delivered steer's halted_only stamp and accepted otherwise (oc_launch --resume, a resume or follow-up line), describing the stamp resumed_at holds (an older stamp never relabels a newer one); stop, waits and milestones untouched. Verified atomic publication retains text/provenance and never writes Workflowy or stars.,
+    #   comment=Verify a bound Conductor's Room hold before stamping accepted resume or delivery under the existing flock. Preserve newer resume provenance stop waits and milestones; never write Workflowy or stars.,
     # ]
     def resume(self, root, *, at=None, halted_only=False):
         """Local-only; strict read under the WSL lock, absent card a no-op, then verified save. It stamps exactly when it
@@ -1097,6 +1155,7 @@ class ProgramCards:
         accepted otherwise. The kind describes the stamp resumed_at holds: an older stamp never relabels a newer one,
         and a delivery at the same instant never undoes an accepted resume. Stop, waits and milestones are untouched."""
         core = core_of(root)
+        self._require_hold(core)
         with self._locked(core):
             card = self.load(core, strict=True)
             if card is None:
@@ -1115,7 +1174,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.stop,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=U04 (06TT8A §6.5): record one Conductor turn end's stop in the card record's local Stop section under the program's WSL flock and a strict fresh read; the engine watch's stop transition is its one caller, and no card record is a no-op. A first stop, or one after close ends the open episode, opens {since, stops 1, last_at, anchor int(at), identity}; a later stop counts (stops, last_at, identity) keeping since and anchor; a turn end decided twice (at <= last_at) writes nothing. Legacy keys must already carry the episode's anchor (read through rules.wait_anchor; mixed anchors are refused, nothing written); every typed wait in the identity is anchored to it as metadata, its id, decision and from never changed. Never touches Workflowy.,
+    #   comment=Verify a bound Conductor's Room hold before recording a turn-end stop under the existing flock. Preserve episode anchors typed wait identity and idempotent stop counting; the engine watch remains the caller and Workflowy is untouched.,
     # ]
     def stop(self, root, *, at, identity, since, by, close=None):
         """Local-only (§6.5): the record after the stop (the shared display view), or None when the program has no card
@@ -1127,6 +1186,7 @@ class ProgramCards:
         a time that is not epoch seconds, or a close that is not a positive ending."""
         from engine.meta import rules
         core = core_of(root)
+        self._require_hold(core)
         at, since = _epoch(at, "a stop's turn end"), _epoch(since, "a stop's since", optional=True)
         if at < 0:
             raise ValueError(f"a stop's turn end is a non-negative epoch second, not {at!r}")
@@ -1170,7 +1230,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.typed_wait,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=U04 (06TT8A §6.5, §6.10): upsert one decision's typed wait (source typed) in the card record's local waits under the program's WSL flock and a strict fresh read; the Docket's future verbs are its callers. Its id is the decision id exactly as issued, never a legacy key. On creation it records its episode anchor as metadata: from from_key (read through rules.wait_anchor, whatever the record's stop shows, so a conversion never waits for a stop), else the open episode's, else next. An upsert never moves the anchor (only stop re-anchors), never reopens an ended wait and never changes from once set; an exact restatement writes nothing. Never touches Workflowy.,
+    #   comment=Verify a bound Conductor's Room hold before upserting a typed decision wait under the program flock. Preserve exact decision ids immutable conversion provenance and episode anchors; exact restatements write nothing and Workflowy is untouched.,
     # ]
     def typed_wait(self, root, *, decision, ref, since, by, from_key=None, ended=None):
         """Local-only (§6.5): the record after the upsert (the shared display view). ``ref``: the decision's page;
@@ -1180,6 +1240,7 @@ class ProgramCards:
         ending outside the five reasons; reopening an ended wait; changing from once set."""
         from engine.meta import rules
         core = core_of(root)
+        self._require_hold(core)
         if not isinstance(decision, str) or not decision.strip() or decision.startswith('w:'):
             raise ValueError(f"a typed wait's decision is a decision id the Docket issued, never empty or a legacy "
                              f"wait key: {decision!r}")
@@ -1224,13 +1285,14 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.milestone,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=U04 (06TT8A §6.5, B31ZYM 2): append one piece of milestone evidence (source typed) to the card record's local milestones under the program's WSL flock and a strict fresh read; the Docket's future milestone verb is its caller. Refuses no card record, an empty name or by, a record that is not an [ap:CORE] handle and an at that is not epoch seconds. Its identity is (name, on, record, at, revision): the same five again, whoever says it, writes nothing, while a later at or another revision at the same (name, on, record) is new evidence kept beside the first. Never touches Workflowy.,
+    #   comment=Verify a bound Conductor's Room hold before appending typed milestone evidence under the existing flock. Keep the five-part evidence identity and idempotent restatement rule; Workflowy is untouched.,
     # ]
     def milestone(self, root, *, name, on, at, record, by, revision=None):
         """Local-only (§6.5): the record after the append (the shared display view). ValueError, with nothing written:
         no card record; an empty name or by; a record that is not an [ap:CORE] handle; an at that is not epoch seconds;
         an on that is not text or None; a revision that is not an integer or None."""
         core = core_of(root)
+        self._require_hold(core)
         for label, value in (('name', name), ('by', by)):
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f'a milestone needs its {label}, not {value!r}')

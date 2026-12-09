@@ -774,42 +774,61 @@ def wait_summary(record: dict, *, socket_collection: str, host=None) -> list[str
     return lines
 
 
+def _published_card(record: dict):
+    """The published card input as ``(body, version, card_version, card_pending, store_identity)``, or None for a
+    flat stored execution record.
+
+    A card envelope, card1/agy_version body or card_pending answer is published regardless of other flat fields.
+    A card_version-only body without an execution id is published too. A flat execution/state record can carry a
+    copied card_version column before publication; that column alone does not replace its execution input form."""
+    if not isinstance(record, dict):
+        return None
+    store = record.get("store") if isinstance(record.get("store"), dict) else {}
+    identity = store.get("identity")
+    if "card" in record:
+        body = record.get("card")
+        body = dict(body) if isinstance(body, dict) else {}
+        if isinstance(record.get("writer"), dict):
+            body = {**body, "writer": record["writer"]}       # the answer's read-path age, never a rebuild
+        return (body, record.get("version"), record.get("card_version"),
+                bool(record.get("card_pending")), identity)
+    if ("card1" in record or "agy_version" in record or "card_pending" in record
+            or ("card_version" in record and not record.get("execution_id"))):
+        return (record, record.get("version"), record.get("card_version"),
+                bool(record.get("card_pending")), identity)
+    return None
+
+
 # @beacon[
 #   id=oc-agy@socket_occupied,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Project socket writer exclusion separately from phase: gone releases only with matching checked frontend absence and unheld lock, while owned releases only with positively empty turn, inputs, tasks and wake facts; readers never probe processes themselves.,
+#   comment=Project the two authorized Neon input forms solely through session_card.socket_occupied: published envelopes and bodies preserve every from_neon_body currency check with no flat-field rescue; flat stored execution records use the existing pure writer once. Card envelopes and pending markers remain published even beside execution fields.,
 # ]
 def socket_occupied(record: dict) -> bool:
-    """Project socket occupancy, not lifecycle: attention can coexist with a live writer.
+    """Project socket occupancy, not lifecycle, through ``session_card.socket_occupied`` in its two input forms.
 
-    Gone needs the host's recorded process check and unheld existing owner lock.
-    Without that proof even settled gone records stay occupied. Owned records
-    retain the positive idle/empty work rule.
-    This performs no native observation, recovery or phase transition.
+    A published card input is read only through ``session_card.from_neon_body`` and its currency checks; nothing
+    rebuilds a stale, pending, malformed or missing-card1 published input from flat facts. A flat stored execution
+    record is converted once by the host's pure card writer, then judged by the same predicate. No occupancy rule is
+    duplicated here, and no process, native observation or recovery is performed.
     """
-    if record.get("owner") not in ("owned", "gone") or record.get("durability") != "verified":
+    import session_card
+    published = _published_card(record)
+    if published is not None:
+        body, version, card_version, pending, identity = published
+        try:
+            card = session_card.from_neon_body(
+                body, version=version, card_version=card_version, card_pending=pending,
+                store_identity=identity)
+        except (TypeError, ValueError):
+            return True                       # a malformed published input is unknown, never rebuilt
+        return session_card.socket_occupied(card)
+    from claude_headless.card_writer import neon_card
+    try:
+        return session_card.socket_occupied(neon_card(record if isinstance(record, dict) else {}, source={}))
+    except (TypeError, ValueError):
         return True
-    if record.get("owner") == "gone":
-        evidence = record.get("owner_evidence")
-        return not (
-            isinstance(evidence, dict) and bool(record.get("process_witness")) and
-            evidence.get("process_witness") == record["process_witness"] and
-            evidence.get("generation") == record.get("generation") and
-            bool(record.get("run_dir")) and evidence.get("run_dir") == record["run_dir"] and
-            evidence.get("process_checked") is True and evidence.get("process_absent") is True and
-            evidence.get("lock_held") is False
-        )
-    tasks = record.get("tasks") or {}
-    if not isinstance(tasks, dict):
-        return True
-    pending = record.get("pending_inputs", record.get("pending_message_uuids"))
-    return not (
-        record.get("own_turn") == "idle" and not record.get("active_response")
-        and isinstance(pending, list) and not pending and not record.get("pending_message_uuids")
-        and tasks.get("coverage") == "complete" and tasks.get("items") == []
-        and record.get("wake_pending") is False and record.get("fully_idle") is True
-    )
 
 
 def result_instructions(boundary: dict) -> str:

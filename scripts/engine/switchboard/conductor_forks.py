@@ -76,7 +76,7 @@ STATE_READER = None   # program → {handle, note}: the current baton (default: 
 LAUNCH = None         # action id → P2's door result (default: oc_seat.start_return_conductor_fork)
 LAUNCH_MANUAL = None  # (action id, captured manual proof, delivery) → the manual launch (default: the door's own
                       # call launches attempt 1 and records it, _manual_door_launch)
-FORK_WAIT = None      # (session, max_s) → {phase: ended|failed|running|unknown, final}
+FORK_WAIT = None      # (session, max_s) → {phase: ended|running|unknown, final}; a boundary may still name failed
 FORK_CALLS = None     # session → paid-call ids or None (default: the usage ledger's calls, read-only; none is a gap)
 FIND_PAGE = None      # (program, action, attempt) → a page handle that attempt already landed, or None (default: a
                       # Workflowy search of the program for this action's conductor_fork_return, each hit validated)
@@ -951,8 +951,9 @@ class ForkLane:
             turn = (lanes.TURN_END or seat_turn.turn_end)(str(session))   # the one public reader, U2's seam honoured
         except Exception as error:  # noqa: BLE001
             return {"phase": "unknown", "final": "", "why": f"{type(error).__name__}"}
-        phase = {"done": "ended", "attention": "ended", "failed": "failed", "running": "running",
-                 "waiting": "running"}.get(turn.phase, "unknown")
+        phase = seat_turn.ended_class(turn.phase) or "unknown"
+        if phase == "live":
+            phase = "running"                            # a live phase is still a running fork here
         return {"phase": phase, "final": "\n".join(lanes._final_messages(turn, str(session))[-1:])}   # its own reply
 
     def _calls(self, session):

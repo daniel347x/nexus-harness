@@ -104,8 +104,7 @@ def host_records(call, now=None, since=()):
 
 
 def window_records(call, records, now, since=()):
-    """`records` plus every session active since the oldest moment that can still name one of them (see
-    host_records), including registered and legacy busy forks, in one `inventory by window` question."""
+    """Extend the window using canonical card work, never the pre-admission seat_busy marker."""
     from oc_claude_view import asked_rows
     starts = [*since]
     for r in records:
@@ -113,13 +112,19 @@ def window_records(call, records, now, since=()):
             starts += [t.get("started_at") for t in (r.get("background_tasks") or {}).values()
                        if isinstance(t, dict) and t.get("status") not in TERMINAL]
         kind = (r.get("labels") or {}).get("kind")
-        if (kind == "fork" or has_trait(kind, "is_fork")) and oc_backend.seat_busy(r):
+        if (kind == "fork" or has_trait(kind, "is_fork")) and _work_live(r) is not False:
             starts.append(r.get("first_launched_at"))
     oldest = min((s for s in starts if isinstance(s, (int, float)) and not isinstance(s, bool)), default=now)
     rows = {r["execution_id"]: r for r in records if r.get("execution_id")}
     for r in asked_rows(call, "window", [max(oc_claude.UNSENT_GRACE, now - oldest + 60)]):
         rows.setdefault(r["execution_id"], r)
     return [rows[eid] for eid in sorted(rows)]
+
+def _work_live(record):
+    """A stored card's orthogonal work verdict, including unknown rather than a false idle."""
+    from session_card import assess, from_claude_row
+    body = {**record, "id": record.get("id") or record.get("execution_id")}
+    return assess(from_claude_row(body, store_identity=(record.get("store") or {}).get("identity")))["work"]["turn_live"]
 
 
 # @beacon[
@@ -169,11 +174,11 @@ def related_claude(call, records, bells, registry=(), now=None):
                               + [w.get("target") for w in registry or ()])
     waited = {c.get("target") for b in bells for c in b["targets"] if c.get("fork")}
     older = [r.get("first_launched_at") for r in records   # a busy fork's launch is in host_records' window already
-             if r.get("execution_id") in waited and not oc_backend.seat_busy(r)]
+              if r.get("execution_id") in waited and _work_live(r) is False]
     if older:
         records = window_records(call, records, now, older)
     programs = [r.get("program") or labels(r).get("program_core")
-                for r in records if conductor(r) and oc_backend.seat_busy(r)]
+                 for r in records if conductor(r) and _work_live(r) is not False]
     records = related_records(call, records, programs=programs)
     return related_records(call, records, ids=[labels(r).get("launched_by") for r in records if conductor(r)])
 
@@ -1028,7 +1033,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only Manager doorbell inventory across Claude OpenCode and Antigravity: reuse stored native role and parent selections, existing runtime task readers and lock-free waiter proof, retain independent backend UNKNOWNs, and show concise engine watches (count line for --session/--manager; active open watches plus rang/idle count line for bare/--all) and quiet-manager collapsing under --all without registering sending or re-arming anything.,
+#   comment=Read-only Manager doorbell inventory across all three runtimes: Room's running inventory alone proves work while native records retain role parent and task provenance. Keep pre-admission starts separate from work and preserve unknown coverage concise watch counts and lock-free waiter proof without registering sending or re-arming anything.,
 # ]
 def main(argv=None, *, environ=None):
     """List selected typed Managers and their existing task or waiter evidence on each runtime."""
@@ -1136,44 +1141,29 @@ def main(argv=None, *, environ=None):
         if host is not None and (getattr(host, "health", {}).get("seat_interface") or 0) < oc_backend.SEAT_INTERFACE:
             notes.append("Started-session provenance UNKNOWN: host does not expose the seat label interface; "
                          "showing fields it does expose.")
-        try:
-            active_oc = oc_get("/api/session/active", timeout=20) if opencode_ok else None
-            if opencode_ok and not isinstance(active_oc, dict):
-                raise ValueError("unexpected active-session response")
-        except Exception as e:  # noqa: BLE001 — liveness is a separate read from the inventory
-            active_oc = None
-            notes.append("OpenCode active-session liveness UNKNOWN: " + (plain(e) or type(e).__name__))
         sessions = sessions_from(records + agy_records, opencode)
         normalize_targets(coverage_bells, host, None, sessions)
         if call is not None:   # the sessions the listing names beyond its starting records, asked by key
             records = related_claude(call, records, coverage_bells, registry)
             sessions = sessions_from(records + agy_records, opencode)
-        active = {r["execution_id"] for r in records if oc_backend.seat_busy(r)}
-        active |= {r["execution_id"] for r in agy_records if r.get("occupied") or r.get("busy")}
-        unknown = ()
-        if active_oc is not None:
-            active |= set(active_oc)
-        elif opencode_ok:
-            unknown = ("opencode",)
-            notes.append("OpenCode active-session liveness UNKNOWN; only starts from the last 24 hours are listed.")
+        from oc_view_now import room_inventory
+        observed = room_inventory()
+        active = set(observed["active"])
+        notes.extend(observed["notes"])
+        unknown = tuple(b for b in ("claude", "opencode", "antigravity")
+                        if not observed["ok"] or observed["coverage"].get(b) != "ok")
         from oc_seat import launched_conductors, live_manager_forks
         live_forks = opencode_live_forks(opencode_selected, opencode)
         live_forks |= {r["execution_id"] for r in agy_records
                        if (r.get("labels") or {}).get("fork_source") == "manager"
                        and (r.get("parent") or (r.get("labels") or {}).get("forked_from")) in agy_managers
-                       and (r.get("occupied") or r.get("busy"))}
+                        and r["execution_id"] in active}
         if host is not None:
             for eid in claude_managers:
-                live_forks |= {r["execution_id"] for r in live_manager_forks(host, eid, records)}
+                live_forks |= {r["execution_id"] for r in live_manager_forks(host, eid, records)
+                               if r["execution_id"] in active}
         notes.extend(program_targets(coverage_bells, lambda fork: launched_conductors(fork, host=host),
                                      launched_by(sessions)))
-        candidates = started_sessions(sessions, managers, numbers, active, live_forks, args.all,
-                                      args.session is not None, unknown=unknown)
-        if active_oc is not None:
-            queued, inbox_notes = queued_starts([i["session"] for i in candidates], active,
-                                                lambda sid: oc_get(f"/api/session/{sid}/inbox", timeout=20))
-            active.update(queued)
-            notes.extend(inbox_notes)
         started = started_sessions(sessions, managers, numbers, active, live_forks, args.all,
                                    args.session is not None, unknown=unknown)
         if args.session and not managers:

@@ -11,7 +11,8 @@ activity first:
     session. A program whose live sessions were trimmed is found here.
   * the local 📇 card store (ProgramCards): title, quick or full, Purpose, Result, Owed.
   * the last seven days of live sessions (oc_view_now.window_inventory and program_rows): running and needs-you,
-    and the programs History has not archived yet.
+    and the programs History has not archived yet. A running row's group and busy count are Room's answer, never a
+    backend's own busy list.
   * Workflowy's program roots: every `#prog-root` under the Manager Sessions Dock, live and archived (one render
     with include_archives, kept six hours; --refresh renews it): the root title, 📦 archived or live, its Manager
     session. Quick or full is the card's alone (the one authority's answer at its last write), else UNKNOWN: a root
@@ -378,7 +379,9 @@ def merged_index(programs, results) -> list[dict]:
 
 
 def live_programs(days=LIVE_DAYS) -> tuple[dict, list]:
-    """core → the NOW classification of every program with a session in the last `days`, on both backends."""
+    """core → the NOW classification of every program with a session in the last `days`, on all three backends; its
+    group and busy count come from Room's canonical execution answer (oc_view_now.program_rows), never a backend's
+    own busy list."""
     from oc_view_now import program_kind, program_rows, window_inventory
     try:
         window = window_inventory(time.time() * 1000 - days * 86_400_000)
@@ -440,10 +443,11 @@ def _where(history, live, root, roots_known) -> str:
 #   id=oc-view-find@program_index,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The find index merges History (including trimmed programs), cards, the last week's session evidence and live or archived root titles. Kind is the card's recorded kind, else unknown (shown UNKNOWN; never a title's words, never a fresh Meta read per program); seals, stars and Program Core's pause (program_cards.pauses, one index read: a paused program's group is paused ⏸, Needs you ✋) refine the verdict. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
+#   comment=The find index merges History (including trimmed programs), cards, the last week's Room-backed session evidence and live or archived root titles. Kind is the card's recorded kind, else unknown (shown UNKNOWN; never a title's words, never a fresh Meta read per program); seals, stars and Program Core's pause (program_cards.pauses, one index read: a paused program's group is paused ⏸, Needs you ✋) refine the verdict. A program with no live row is judged with unknown liveness — never a fabricated not-live that would read stuck. Newest activity first, undated roots last, with --since limiting the window. NOW reuses the index for its trimmed rows.,
 # ]
 def program_index(history, cards, live, roots, *, seals=None, pins=None, since_ms=None, roots_known=None) -> list[dict]:
-    """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last)."""
+    """Merge the sources into index entries, newest activity first (undated Workflowy-only roots last). A program
+    without a live row from Room's answer is judged with unknown liveness, never a fabricated not-live."""
     from engine.meta.rules import lifecycle
     from program_cards import group, pauses
     from oc_view_now import program_kind
@@ -473,7 +477,9 @@ def program_index(history, cards, live, roots, *, seals=None, pins=None, since_m
             display, verdict = l["group"], ((l["group"], l.get("reason") or "") if l["group"] in ("needs_you", "paused")
                                             else None)
         else:
-            verdict = group(c, live=False, quiet_since=(last / 1000) if last else None, sealed=life, mark=mark,
+            # No live row names this program: its liveness is unknown here (Room's answer was not observed for it),
+            # so the card's rule is asked with live=None — never a fabricated "not live" that would read stuck.
+            verdict = group(c, live=None, quiet_since=(last / 1000) if last else None, sealed=life, mark=mark,
                             pause=paused.get(core))
             display = ("paused" if verdict[0] == "paused" else
                        "needs_you" if verdict[0] == "needs_you" and not verdict[1].startswith("owed") else "finished")
