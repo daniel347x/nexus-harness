@@ -874,7 +874,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. After a resume successor binds retire predecessor OpenCode shells excluding calling ancestry and admit a durable handover close for every backend; retirement failure never invalidates the bound successor receipt.,
+#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. After successor bind retire predecessor OpenCode shells excluding calling ancestry and admit handover close for every backend. Put best-effort retirement evidence in existing receipt tools entries so failure never invalidates the bound JSON successor receipt.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -1625,12 +1625,16 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     finally:
                         room.store.close()
                 retired = await asyncio.to_thread(retire_bound_predecessor)
-                rec["predecessor_retirement"] = retired
+                rec["tools"] = [*(rec.get("tools") or []), {
+                    "state": "admitted" if (retired.get("close") or {}).get("ok") else "pending",
+                    "operation": "predecessor_retirement", "session": predecessor_sid, **retired}]
                 shells = retired.get("shells") or {}
                 print(f"predecessor retirement · {predecessor_sid} · deleted {shells.get('deleted_shells', [])}"
                       f" · excluded {shells.get('excluded_shells', [])}")
             except Exception as error:
-                rec["predecessor_retirement"] = {"error": transport_problem(error)}
+                rec["tools"] = [*(rec.get("tools") or []), {
+                    "state": "error", "operation": "predecessor_retirement",
+                    "session": predecessor_sid, "error": transport_problem(error)}]
                 print(f"⚠️ successor {sid} is bound; predecessor retirement waits for the keeper: "
                       f"{transport_problem(error)}")
 

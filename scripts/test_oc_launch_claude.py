@@ -1357,7 +1357,9 @@ def test_a_claude_start_that_is_not_proved_dead_before_input_still_stays_out_of_
 
 
 @pytest.mark.parametrize("close_fails", [False, True])
-def test_w1_g_post_bind_retirement_deletes_waits_excludes_self_and_keeps_the_successor(env, monkeypatch, close_fails):
+@pytest.mark.parametrize("as_json", [False, True])
+def test_w1_g_post_bind_retirement_deletes_waits_excludes_self_and_keeps_the_successor(
+        env, monkeypatch, close_fails, as_json):
     """Exercise the real post-bind branch and native DELETE owner with local per-test fixtures only."""
     import oc_client
     import engine.door as door_module
@@ -1400,10 +1402,15 @@ def test_w1_g_post_bind_retirement_deletes_waits_excludes_self_and_keeps_the_suc
             return {"ok": True, "data": {"state": "admitted"}}
         return SimpleNamespace(store=store, door=door_module.Door(store), close=close)
     monkeypatch.setattr(Room, "open_commands", classmethod(lambda cls, path=None: commands()))
-    code, out = launch(self_resume=True, model="anthropic/claude-opus-5-5", variant="xhigh", target=0.7)
+    code, out = launch(self_resume=True, model="anthropic/claude-opus-5-5", variant="xhigh", target=0.7, json=as_json)
     assert code == 0, out
     assert deleted == ["/api/shell/sh_wait?location%5Bdirectory%5D=%2Ftest+launch"]
     assert [s["id"] for s in shells] == ["sh_self"]
     assert closes[0][0] == "ses_old1" and closes[0][1]["mode"] == "handover"
     assert oc_binding.row_session_id(rows_of(env.wf.note)[2]).startswith("cc-")
     assert env.host.methods().count("launch") == 1
+    if as_json:
+        receipt = json.loads(out.strip().splitlines()[-1])
+        assert receipt["outcome"] == "ok" and receipt["bound"] is True
+        record = next(t for t in receipt["tools"] if t.get("operation") == "predecessor_retirement")
+        assert record["state"] == ("error" if close_fails else "admitted")
