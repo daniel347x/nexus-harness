@@ -419,6 +419,8 @@ def birth_launch(tmp_path, monkeypatch):
                 children.insert(0, row)
                 events.append("card first")
                 answer = {"success": True}
+            elif (family, verb) == ("node", "export"):
+                answer = {"nodes": [dict(row) for row in children if row["id"] == params["node_handle"]]}
             else:
                 raise AssertionError((family, verb, params))
             return json.dumps(answer)
@@ -504,12 +506,13 @@ def test_birth_order_dry_run_writes_nothing(birth_launch, capsys, shape):
 
 @pytest.mark.parametrize("shape", ["fresh", "full brief"])
 def test_root_write_failure_never_publishes_the_birth_card(birth_launch, capsys, shape):
-    with pytest.raises(SystemExit):
-        birth_launch.run(shape, fail="root")
+    assert birth_launch.run(shape, fail="root") != 0
     assert "root write" in birth_launch.events
     assert "root acknowledged" not in birth_launch.events and "card read" not in birth_launch.events
     assert "card" not in birth_launch.events and "conductor" not in birth_launch.events
     assert birth_launch.cards.load("[ap:ROOT01]") is None
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["outcome"] == "failed" and receipt["bound"] is None
 
 
 @pytest.mark.parametrize("shape", ["fresh", "full brief"])
