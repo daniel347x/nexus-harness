@@ -1218,6 +1218,7 @@ def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, cap
         assert record["labels"] == labels and record["generation"] == 2 and record["role"] == "worker"
         monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(th.host.socket_path))
         capsys.readouterr()
+        _room_meta(monkeypatch, {**host.call("state", execution_id=eid), "id": eid})
         assert oc_claude.main(["info", eid[:15]]) == 0
         assert oc_claude.main(["socket", "[ap:SOCK1]"]) == 0
         assert oc_claude.main(["quota"]) == 0
