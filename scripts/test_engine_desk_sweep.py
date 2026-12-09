@@ -190,7 +190,7 @@ def test_new_exports_preserve_every_producer_exception_and_core_symbol():
         assert getattr(package, name) is getattr(schema, name)
 
 
-def test_all_old_live_handler_bodies_and_diagrams_are_byte_identical_to_producer():
+def test_all_old_live_handlers_match_producer_and_diagrams_match_reconciled_main():
     import ast
     from pathlib import Path
     import subprocess
@@ -206,6 +206,8 @@ def test_all_old_live_handler_bodies_and_diagrams_are_byte_identical_to_producer
         return {n.name: ast.get_source_segment(source, n) for n in ast.parse(source).body
                 if isinstance(n, ast.FunctionDef) and n.name in names}
     assert len(bodies(old)) == len(names) and bodies(old) == bodies(new)
-    changed = subprocess.run(["git", "diff", "--name-only", base, "--", "docs/architecture"], cwd=root,
+    # D1-G5 inherits upstream diagrams; only a D-1 change relative to reconciled main is forbidden.
+    diagram_base = "244ee68ee4b9d8cb087d2cce20d659a97547373e"
+    changed = subprocess.run(["git", "diff", "--name-only", diagram_base, "--", "docs/architecture"], cwd=root,
                              capture_output=True, text=True, check=True, timeout=30).stdout
     assert changed == ""
