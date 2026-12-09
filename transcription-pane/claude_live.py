@@ -1713,10 +1713,10 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer with Room-owned cold inventory and placement; native card-sync failures cannot discard Room rows or unknown overlays. Legacy host change following remains pending the Room warm-loop migration; lookup intake, immutable publication, health cadence, and own-CPU timing stay intact.,
+    #   comment=Single list and card-map writer following paged Room changes with program and session reconciliation, reset refills on retention gap backward head or store replacement, and fail-closed store-loss handling; degrades host health and card enrichment without aborting Room publication while keeping initial no-store legacy following and periodic Room placement protection intact.,
     # ]
     def follow(self):
-        """Publish Room cold fills with best-effort native card enrichment; retain the legacy warm loop for now."""
+        """Follow paged Room changes with reset refills and degraded host enrichment; keep initial no-store legacy following."""
         with self.follow_lock:
             started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
             self._host_error = None
@@ -1728,168 +1728,368 @@ class ClaudeList:
                 wanted_cards = set(self.card_wanted)
                 touched, self.dirty = self.dirty, set()
             try:
-                old_process = self.process
-                if now - self.health_at >= 10 or not self.health:
-                    try:
-                        self.health = self._read('health')
-                    except ReaderError:
-                        if self.snapshot is not None:
-                            raise
-                        self.health = {}  # older hosts can still answer their list
-                    self.health_at = now
-                    self.process = json.dumps(self.health.get('process_witness') or self.health.get('host_pid'),
-                                              sort_keys=True)
+                room = None
                 try:
-                    names = self.facade.names.all() if self.facade.names is not None else {}
-                except Exception:
-                    names = self.names
-                if names != self.names:
-                    uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
-                    touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
-                    self.names = dict(names)
-                drained_lookups = self._drain_lookups(touched)
-                wanted_cards.update(drained_lookups)
-                refill = (self.snapshot is None or self.process != old_process or
-                          self.health.get('questions') == 1 and self.host_version is None)
-                reset_store = False
-                force = refill
-                lap_feed = {}
-                old_cc_store, old_cc_ver = self.host_store, self.host_version
-                old_agy_store, old_agy_ver = self.agy_store, self.agy_version
-                if not refill and self.health.get('questions') == 1:
-                    since = self.host_version
-                    cc_from = since
-                    cc_changed, cc_writer = set(), None
-                    while True:
-                        answer = self._read('changes', since=since, fields='summary', limit=100)
-                        version = answer.get('version')
-                        if answer.get('store') != self.host_store or type(version) is not int or version < since:
-                            reset_store = answer.get('store') != self.host_store or (
-                                type(version) is int and version < since)
-                            lap_feed['refill_claude_reset'] = True
+                    room = pane_room.open_room()
+                    if room is None:
+                        if self.room_store_id is not None:
+                            raise ReaderError(502, 'read-failure', 'established Room store unavailable')
+                        is_room = False
+                    else:
+                        is_room = True
+                        self._places_complete = True
+                        drained_lookups = self._drain_lookups(touched)
+                        wanted_cards.update(drained_lookups)
+                        current_store_id = pane_room.store_identity()
+                        reset_store = (self.room_store_id is not None and current_store_id != self.room_store_id)
+                        refill = (self.snapshot is None or self.room_cursor is None or reset_store)
+                        if not refill and (views - self.loaded):
                             refill = True
-                            break
-                        rows_page = answer.get('rows') or ()
-                        for row in rows_page:
-                            if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
-                                cc_changed.add(row['execution_id'])
-                        if 'writer' in answer:
-                            cc_writer = answer.get('writer')
-                        self._hold(rows_page, touched)
-                        self.host_version = since = version
-                        if not answer.get('has_more'):
-                            break
-                    if not refill:
-                        lap_feed['claude'] = {
-                            'from_store': self.host_store, 'from_version': cc_from,
-                            'to_store': self.host_store, 'to_version': self.host_version,
-                            'changed_ids': cc_changed, 'writer': cc_writer,
-                        }
-                    if not refill and self._agy_enabled():
-                        if self.agy_version is None:
-                            refill = True
-                        else:
-                            agy_since = self.agy_version
-                            agy_from = agy_since
-                            agy_raw_rows, agy_writer = [], None
+                        force = refill
+                        lap_feed = {}
+                        changed_sessions, changed_programs, removed_sessions = set(), set(), set()
+                        pending_cursor = self.room_cursor
+                        reconcile_ok = True
+                        if not refill:
+                            since = self.room_cursor
                             while True:
-                                agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
-                                agy_version = agy_answer.get('version')
-                                if (agy_answer.get('store') != self.agy_store
-                                        or type(agy_version) is not int or agy_version < agy_since):
-                                    reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
-                                        type(agy_version) is int and agy_version < agy_since)
-                                    lap_feed['refill_agy_reset'] = True
+                                try:
+                                    ans = room.changes(since=since, limit=100)
+                                except pane_room.ROOM_READ_ERRORS as error:
+                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
+                                if (not pane_room.drain_ok(ans)
+                                        or (ans.get('coverage') or {}).get('store') == 'silent'
+                                        or not isinstance(ans.get('data'), dict)):
+                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed')
+                                data = ans['data']
+                                head = data.get('head')
+                                if type(head) is not int:
+                                    raise ReaderError(502, 'read-failure', 'Room changes returned invalid head')
+                                if data.get('reset') is True or head < since:
                                     refill = True
+                                    reset_store = True
                                     break
-                                raw_page = agy_answer.get('rows') or ()
-                                agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
-                                if 'writer' in agy_answer:
-                                    agy_writer = agy_answer.get('writer')
-                                agy_rows = [normalize_agy_record(r) for r in raw_page
-                                            if isinstance(r, dict) and (r.get('role') == 'Manager'
-                                                                        or r.get('execution_id') in self.rows
-                                                                        or r.get('execution_id') in self.one_rows)]
-                                self._hold(agy_rows, touched)
-                                self.agy_version = agy_since = agy_version
-                                if not agy_answer.get('has_more'):
+                                for ev in ans['items']:
+                                    if not isinstance(ev, dict):
+                                        continue
+                                    ev_sid = ev.get('session')
+                                    if isinstance(ev_sid, str) and ev_sid.startswith(('cc-', 'agy-')):
+                                        changed_sessions.add(ev_sid)
+                                    ev_prog = ev.get('program')
+                                    if isinstance(ev_prog, str) and ev_prog:
+                                        changed_programs.add(ev_prog)
+                                next_cur = ans.get('next_cursor')
+                                next_int = None
+                                if next_cur is not None:
+                                    if isinstance(next_cur, bool):
+                                        raise ReaderError(502, 'read-failure', 'Room changes returned invalid cursor')
+                                    try:
+                                        next_int = int(next_cur)
+                                    except (TypeError, ValueError) as error:
+                                        raise ReaderError(
+                                            502, 'read-failure', 'Room changes returned invalid cursor') from error
+                                if ans.get('has_more'):
+                                    if next_int is None or next_int <= since:
+                                        raise ReaderError(
+                                            502, 'read-failure', 'Room changes cursor did not advance')
+                                    since = pending_cursor = next_int
+                                else:
+                                    pending_cursor = next_int if next_int is not None else head
                                     break
                             if not refill:
-                                lap_feed['agy'] = {
-                                    'from_store': self.agy_store, 'from_version': agy_from,
-                                    'to_store': self.agy_store, 'to_version': self.agy_version,
-                                    'rows': agy_raw_rows, 'writer': agy_writer,
-                                }
-                elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
-                    refill = True
-                if refill:
-                    lap_feed.pop('claude', None)
-                    lap_feed.pop('agy', None)
-                    self._fill(touched, views, reset=reset_store)
-                    if old_cc_store is not None and (self.host_store != old_cc_store
-                                                     or (old_cc_ver is not None and self.host_version is not None
-                                                         and self.host_version < old_cc_ver)):
-                        lap_feed['refill_claude_reset'] = True
-                    if old_agy_store is not None and (self.agy_store != old_agy_store
-                                                      or (old_agy_ver is not None and self.agy_version is not None
-                                                          and self.agy_version < old_agy_ver)):
-                        lap_feed['refill_agy_reset'] = True
-                    force = True
-                else:
-                    for view in sorted(views - self.loaded,
-                                       key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
-                        self._load_view(view, touched)
+                                for prog in sorted(changed_programs):
+                                    try:
+                                        p_data, p_items, p_ans = pane_room.drain_program_sessions(
+                                            room, prog, page_size=200, index_only=True)
+                                    except pane_room.ROOM_READ_ERRORS:
+                                        reconcile_ok = False
+                                        continue
+                                    if (pane_room.drain_ok(p_ans)
+                                            and (p_ans.get('coverage') or {}).get('store') != 'silent'):
+                                        canon_prog = (p_data or {}).get('program') or prog
+                                        seen_in_prog = {
+                                            it['id'] for it in p_items
+                                            if isinstance(it, dict) and isinstance(it.get('id'), str)
+                                            and it['id'].startswith(('cc-', 'agy-'))
+                                        }
+                                        changed_sessions.update(seen_in_prog)
+                                        changed_sessions.update(
+                                            k for k, r in self.rows.items()
+                                            if r.get('program') == canon_prog and k not in seen_in_prog
+                                        )
+                                    elif not (isinstance(p_ans, dict)
+                                              and (p_ans.get('error') or {}).get('code') == 'not_found'):
+                                        reconcile_ok = False
+                                for sid in sorted(changed_sessions):
+                                    try:
+                                        res = room.session(sid, index_only=True)
+                                    except pane_room.ROOM_READ_ERRORS:
+                                        reconcile_ok = False
+                                        continue
+                                    cov = (res.get('coverage')
+                                           if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
+                                    if isinstance(res, dict) and (
+                                            (res.get('error') or {}).get('code') == 'not_found'
+                                            or (cov.get('store') != 'silent' and cov.get('index') == 'not_indexed')):
+                                        self.rows.pop(sid, None)
+                                        self._room_items.pop(sid, None)
+                                        self.evidence.pop(sid, None)
+                                        self.observed.pop(sid, None)
+                                        self.signatures.pop(sid, None)
+                                        self.manager_ids.discard(sid)
+                                        self.manager_selection.discard(sid)
+                                        self.places.pop(sid, None)
+                                        self.one_rows.pop(sid, None)
+                                        with self.lookup_lock:
+                                            self.lookup_rows.pop(sid, None)
+                                        wanted_cards.discard(sid)
+                                        removed_sessions.add(sid)
+                                        if self.cards.pop(sid, None) is not None:
+                                            self._cards_dirty.add(sid)
+                                        touched.add(sid)
+                                    elif (isinstance(res, dict) and res.get('ok')
+                                          and cov.get('store') != 'silent'
+                                          and isinstance(res.get('data'), dict)
+                                          and isinstance(res['data'].get('id'), str)):
+                                        item = res['data']
+                                        self._apply_room_place(sid, item)
+                                        merged = self._merge_room_host(item, self.rows.get(sid))
+                                        self._hold([merged], touched)
+                                        if merged.get('role') == 'Manager':
+                                            self.manager_selection.add(sid)
+                                        else:
+                                            self.manager_selection.discard(sid)
+                                    else:
+                                        reconcile_ok = False
+                finally:
+                    pane_room.close_room(room)
+                    room = None
+
+                if is_room:
+                    if now - self.health_at >= 10:
+                        try:
+                            self.health = self._read('health')
+                            self.process = json.dumps(
+                                self.health.get('process_witness') or self.health.get('host_pid'),
+                                sort_keys=True)
+                        except ReaderError:
+                            self._host_error = None
+                        self.health_at = now
+                    try:
+                        names = self.facade.names.all() if self.facade.names is not None else {}
+                    except Exception:
+                        names = self.names
+                    if names != self.names:
+                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
+                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
+                        self.names = dict(names)
+                    if refill:
+                        if reset_store:
+                            lap_feed['refill_claude_reset'] = True
+                            lap_feed['refill_agy_reset'] = True
+                        self._fill(touched, views, reset=reset_store)
                         force = True
-                # If a lookup for an id is currently in flight while this lap just observed that id change,
-                # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
-                with self.lookup_lock:
-                    in_flight = set(self.lookup_reads)
-                if in_flight:
-                    if 'claude' in lap_feed:
-                        wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
-                    if 'agy' in lap_feed:
-                        agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
-                        wanted_cards.update(in_flight & agy_changed)
-                if self.room_store_id is not None:
+                    else:
+                        with self.lookup_lock:
+                            in_flight = set(self.lookup_reads)
+                        if in_flight:
+                            wanted_cards.update(in_flight & (changed_sessions - removed_sessions))
                     try:
                         self._sync_cards(wanted_cards, lap_feed)
                     except ReaderError:
                         self._host_error = None
                         self._overlay_unknown_cards(wanted_cards)
-                else:
-                    self._sync_cards(wanted_cards, lap_feed)
-                if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
-                    if 'program_activity' in self.health.get('implemented', ()):
-                        try:
-                            answer = self._read('program_activity', since=(
-                                now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
-                            self.facade.universe.publish_idle('claude',
-                                {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
-                        except ReaderError:
-                            pass  # optional evidence keeps its last good value; no legacy window walk
-                    self.activity_at = now
-                minute = int(now // 60)
-                periodic = self.minute != minute
-                if periodic:
-                    if not refill:
-                        if self.room_store_id is None:
-                            current = self.facade._placed(list(self.rows.values()))
-                            touched.update(k for k in set(current) | set(self.places)
-                                           if current.get(k) != self.places.get(k))
-                            self.places = current
+                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
+                        if 'program_activity' in self.health.get('implemented', ()):
+                            try:
+                                answer = self._read('program_activity', since=(
+                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
+                                self.facade.universe.publish_idle('claude',
+                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
+                            except ReaderError:
+                                self._host_error = None  # optional evidence keeps its last good value; no legacy window walk
+                        self.activity_at = now
+                    minute = int(now // 60)
+                    periodic = self.minute != minute
+                    if periodic:
                         self._places_complete = True
-                    if self.facade.list_launch_rows is not None:
-                        missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
-                                   'launchRow' not in self.snapshot.rows.get(k)]
-                        found = self.facade.list_launch_rows.rows(missing)
-                        touched.update(found)
-                    self.minute = minute
-                    self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                members = self._membership(views, touched, force)
-                self._build(touched, members, complete=True)
-                self.last_error = None
-                if periodic:
-                    self._prune_refs()
+                        if self.facade.list_launch_rows is not None and self.snapshot is not None:
+                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
+                                       'launchRow' not in self.snapshot.rows.get(k)]
+                            found = self.facade.list_launch_rows.rows(missing)
+                            touched.update(found)
+                        self.minute = minute
+                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
+                    members = self._membership(views, touched, force)
+                    self._build(touched, members, complete=True)
+                    if not refill and reconcile_ok:
+                        self.room_cursor = pending_cursor
+                    self.last_error = None
+                    if periodic:
+                        self._prune_refs()
+                else:
+                    old_process = self.process
+                    if now - self.health_at >= 10 or not self.health:
+                        try:
+                            self.health = self._read('health')
+                        except ReaderError:
+                            if self.snapshot is not None:
+                                raise
+                            self.health = {}  # older hosts can still answer their list
+                        self.health_at = now
+                        self.process = json.dumps(self.health.get('process_witness') or self.health.get('host_pid'),
+                                                  sort_keys=True)
+                    try:
+                        names = self.facade.names.all() if self.facade.names is not None else {}
+                    except Exception:
+                        names = self.names
+                    if names != self.names:
+                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
+                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
+                        self.names = dict(names)
+                    drained_lookups = self._drain_lookups(touched)
+                    wanted_cards.update(drained_lookups)
+                    refill = (self.snapshot is None or self.process != old_process or
+                              self.health.get('questions') == 1 and self.host_version is None)
+                    reset_store = False
+                    force = refill
+                    lap_feed = {}
+                    old_cc_store, old_cc_ver = self.host_store, self.host_version
+                    old_agy_store, old_agy_ver = self.agy_store, self.agy_version
+                    if not refill and self.health.get('questions') == 1:
+                        since = self.host_version
+                        cc_from = since
+                        cc_changed, cc_writer = set(), None
+                        while True:
+                            answer = self._read('changes', since=since, fields='summary', limit=100)
+                            version = answer.get('version')
+                            if answer.get('store') != self.host_store or type(version) is not int or version < since:
+                                reset_store = answer.get('store') != self.host_store or (
+                                    type(version) is int and version < since)
+                                lap_feed['refill_claude_reset'] = True
+                                refill = True
+                                break
+                            rows_page = answer.get('rows') or ()
+                            for row in rows_page:
+                                if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
+                                    cc_changed.add(row['execution_id'])
+                            if 'writer' in answer:
+                                cc_writer = answer.get('writer')
+                            self._hold(rows_page, touched)
+                            self.host_version = since = version
+                            if not answer.get('has_more'):
+                                break
+                        if not refill:
+                            lap_feed['claude'] = {
+                                'from_store': self.host_store, 'from_version': cc_from,
+                                'to_store': self.host_store, 'to_version': self.host_version,
+                                'changed_ids': cc_changed, 'writer': cc_writer,
+                            }
+                        if not refill and self._agy_enabled():
+                            if self.agy_version is None:
+                                refill = True
+                            else:
+                                agy_since = self.agy_version
+                                agy_from = agy_since
+                                agy_raw_rows, agy_writer = [], None
+                                while True:
+                                    agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
+                                    agy_version = agy_answer.get('version')
+                                    if (agy_answer.get('store') != self.agy_store
+                                            or type(agy_version) is not int or agy_version < agy_since):
+                                        reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
+                                            type(agy_version) is int and agy_version < agy_since)
+                                        lap_feed['refill_agy_reset'] = True
+                                        refill = True
+                                        break
+                                    raw_page = agy_answer.get('rows') or ()
+                                    agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
+                                    if 'writer' in agy_answer:
+                                        agy_writer = agy_answer.get('writer')
+                                    agy_rows = [normalize_agy_record(r) for r in raw_page
+                                                if isinstance(r, dict) and (r.get('role') == 'Manager'
+                                                                            or r.get('execution_id') in self.rows
+                                                                            or r.get('execution_id') in self.one_rows)]
+                                    self._hold(agy_rows, touched)
+                                    self.agy_version = agy_since = agy_version
+                                    if not agy_answer.get('has_more'):
+                                        break
+                                if not refill:
+                                    lap_feed['agy'] = {
+                                        'from_store': self.agy_store, 'from_version': agy_from,
+                                        'to_store': self.agy_store, 'to_version': self.agy_version,
+                                        'rows': agy_raw_rows, 'writer': agy_writer,
+                                    }
+                    elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
+                        refill = True
+                    if refill:
+                        lap_feed.pop('claude', None)
+                        lap_feed.pop('agy', None)
+                        self._fill(touched, views, reset=reset_store)
+                        if old_cc_store is not None and (self.host_store != old_cc_store
+                                                         or (old_cc_ver is not None and self.host_version is not None
+                                                             and self.host_version < old_cc_ver)):
+                            lap_feed['refill_claude_reset'] = True
+                        if old_agy_store is not None and (self.agy_store != old_agy_store
+                                                          or (old_agy_ver is not None and self.agy_version is not None
+                                                              and self.agy_version < old_agy_ver)):
+                            lap_feed['refill_agy_reset'] = True
+                        force = True
+                    else:
+                        for view in sorted(views - self.loaded,
+                                           key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
+                            self._load_view(view, touched)
+                            force = True
+                    # If a lookup for an id is currently in flight while this lap just observed that id change,
+                    # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
+                    with self.lookup_lock:
+                        in_flight = set(self.lookup_reads)
+                    if in_flight:
+                        if 'claude' in lap_feed:
+                            wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
+                        if 'agy' in lap_feed:
+                            agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
+                            wanted_cards.update(in_flight & agy_changed)
+                    if self.room_store_id is not None:
+                        try:
+                            self._sync_cards(wanted_cards, lap_feed)
+                        except ReaderError:
+                            self._host_error = None
+                            self._overlay_unknown_cards(wanted_cards)
+                    else:
+                        self._sync_cards(wanted_cards, lap_feed)
+                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
+                        if 'program_activity' in self.health.get('implemented', ()):
+                            try:
+                                answer = self._read('program_activity', since=(
+                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
+                                self.facade.universe.publish_idle('claude',
+                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
+                            except ReaderError:
+                                pass  # optional evidence keeps its last good value; no legacy window walk
+                        self.activity_at = now
+                    minute = int(now // 60)
+                    periodic = self.minute != minute
+                    if periodic:
+                        if not refill:
+                            if self.room_store_id is None:
+                                current = self.facade._placed(list(self.rows.values()))
+                                touched.update(k for k in set(current) | set(self.places)
+                                               if current.get(k) != self.places.get(k))
+                                self.places = current
+                            self._places_complete = True
+                        if self.facade.list_launch_rows is not None:
+                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
+                                       'launchRow' not in self.snapshot.rows.get(k)]
+                            found = self.facade.list_launch_rows.rows(missing)
+                            touched.update(found)
+                        self.minute = minute
+                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
+                    members = self._membership(views, touched, force)
+                    self._build(touched, members, complete=True)
+                    self.last_error = None
+                    if periodic:
+                        self._prune_refs()
             except Exception as error:
                 with self.condition:
                     self.dirty.update(touched)
