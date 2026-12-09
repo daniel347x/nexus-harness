@@ -78,7 +78,7 @@ def put(tx, rows, *, findings=None) -> int:
 #   id=engine-meta-records@birth_rows,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Project accepted journal birth metadata by AP and destination ancestry; known words or derivative source kinds retain birth provenance and unlisted words become unknown, without treating a socket birth as a later Result receipt. Its caller, Meta.step, hands it the whole parsed snapshot as nodes, read again on every pass that carries a birth.,
+#   comment=Project accepted journal birth metadata by AP and destination ancestry; known words or derivative source kinds retain birth provenance and unlisted words become unknown, without treating a socket birth as a later Result receipt. Meta.step supplies nodes from its instance-local snapshot cache and indexed root fallback.,
 # ]
 def birth_rows(store, lines, *, nodes, now, findings) -> list[dict]:
     """Project birth facts only, with no source writes or Workflowy calls."""
@@ -249,10 +249,17 @@ def _read_export(path):
 #   id=engine-meta-records@read_snapshot,
 #   slice_labels=opc-engine,opc-record-kinds,
 #   kind=ast,
-#   comment=Read the explicit or daemon manifest-named nodes snapshot without a daemon call or a source write and return its path and nodes. Every call parses the whole file (about 275 MiB) with no unchanged-file check: once at each hourly kinds cycle's start, where typing and carrier reconciliation share the one observation, and once on every Meta.step pass whose journal carries a birth.,
+#   comment=Read the explicit or daemon manifest-named nodes snapshot without a daemon call or a source write and return its path and nodes. Direct callers parse afresh; Meta shares one instance-local cache across births and hourly kinds cycles, reusing nodes only while the selected path and file identity remain unchanged.,
 # ]
-def read_snapshot(snapshot=None) -> tuple[Path, list]:
-    """Return ``(path, nodes)`` using the existing runtime and manifest lookup."""
+def read_snapshot(snapshot=None, *, _cache: dict | None = None) -> tuple[Path, list]:
+    """Return ``(path, nodes)`` using the existing runtime and manifest lookup.
+
+    Default callers still read afresh. Meta alone supplies its private one-entry
+    cache: check the selected path, device, inode, size and nanosecond modification
+    and change times on every call. A miss releases the old nodes before parsing;
+    a file that changes during the read is returned but not cached, just as a
+    direct read may observe the file before a concurrent replacement.
+    """
     if snapshot is None:
         from oc_archive import runtime_path
         from oc_backup import _nodes_snapshot
@@ -261,8 +268,25 @@ def read_snapshot(snapshot=None) -> tuple[Path, list]:
         if snapshot is None:
             raise FileNotFoundError(str(why))
     path = Path(snapshot)
+    if _cache is not None:
+        identity = _snapshot_identity(path)
+        if _cache.get("identity") == identity:
+            return path, _cache["nodes"]
+        _cache.clear()
     _, nodes = _read_export(path)
+    if _cache is not None:
+        try:
+            if _snapshot_identity(path) == identity:
+                _cache.update(identity=identity, nodes=nodes)
+        except OSError:
+            pass  # The successful read remains usable; a later call checks the path again.
     return path, nodes
+
+
+def _snapshot_identity(path):
+    """Cheap current-file witness; include ctime for same-size, restored-mtime rewrites."""
+    stat = path.stat()
+    return (path.absolute(), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
 def _ancestors(row, nodes):

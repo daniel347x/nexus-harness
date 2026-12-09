@@ -155,8 +155,9 @@ class Meta:
     the keeper's (the Switchboard's watches), so Meta never reads another module's tables; ``waits(program) → list |
     None`` is the Docket's current waits for a program (U04 [ap:06TT8A] §5: None, no Docket; the keeper passes none in
     U04), merged into ``records.waits`` at view time; ``library`` is the folder the diary and shape files go under
-    (default: the Library's ``engine/programs``); ``snapshot() → (path, nodes)`` supplies the hourly local-cache read
-    in tests (default: the backfill's ``records.read_snapshot``)."""
+    (default: the Library's ``engine/programs``); ``snapshot() → (path, nodes)`` supplies births and hourly kinds
+    reads in tests, unchanged on every call. The default ``records.read_snapshot`` uses one instance-local,
+    file-identity-checked cache shared by both paths; other readers still parse afresh."""
 
     def __init__(self, store: Store, seats=None, *, feeds: dict | None = None, watched=None, open_work=None,
                  waits=None, library=None, snapshot=None, clock=time.time):
@@ -168,6 +169,7 @@ class Meta:
         self.waits = waits
         self.library = library
         self.snapshot = snapshot
+        self._snapshot_cache: dict = {}   # only the latest unchanged snapshot; never shared between Meta instances
         self.clock = clock
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
         self._kind_retry: dict[tuple, tuple] = {}   # failed first-sight facts, retried without another Workflowy read
@@ -195,7 +197,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain the one-time bounded schema-6 backfill from stored cards, then commit changed OpenCode rows before reading the host. Claude and Neon cards and Workflowy records follow in part B. One row derivation preserves state_at across unchanged lifecycle states and retains prior lifecycle provenance on unknown cards; quiet rows are never rewritten each pass. Existing ownership events and replayable watch intake remain.,
+    #   comment=Keeper-only lifecycle projection: drain the one-time bounded schema-6 backfill from stored cards, then commit changed OpenCode rows before reading the host. Claude and Neon cards and Workflowy records follow in part B; births reuse this Meta's unchanged-file snapshot cache shared with hourly kinds. One row derivation preserves state_at across unchanged lifecycle states and retains prior lifecycle provenance on unknown cards; quiet rows are never rewritten each pass. Existing ownership events and replayable watch intake remain.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -207,6 +209,8 @@ class Meta:
         Before the feeds, drain the one-time lifecycle backfill in bounded transactions without source I/O.
         Birth facts override guesses only, never deliberate retypes or earlier
         births. An unreadable fact leaves inference and every other feed running.
+        Birth ancestry uses this instance's file-checked snapshot cache unless a
+        snapshot callable was injected; that callable is still read on each pass.
         """
         now = self.clock() if now is None else now
         index.ensure(self.store)
@@ -363,7 +367,8 @@ class Meta:
                     record_kinds.ensure(self.store)
                     nodes = {}
                     try:
-                        _, snapshot = (self.snapshot or record_kinds.read_snapshot)()
+                        _, snapshot = (self.snapshot() if self.snapshot else
+                                       record_kinds.read_snapshot(_cache=self._snapshot_cache))
                         nodes = {row["id"]: row for row in snapshot}
                     except (OSError, ValueError):
                         pass  # Indexed roots still recover the program; no new Workflowy read.
@@ -471,14 +476,17 @@ class Meta:
 
     def housekeeping_kinds_step(self, now: float | None = None, *, limit: int = 500) -> dict:
         """One pass of Meta's hourly kinds-and-carriers cycle (P3 E3.2; ruling [ap:MJHIQZ]):
-        reads the local snapshot once per cycle, builds its compact carrier map and drops the raw nodes immediately,
+        observes the local snapshot once per cycle through the unchanged-file cache shared with births (or the
+        injected callable), builds its compact carrier map and releases this pass's raw-node reference,
         commits inferred kinds in bounded 500-row transactions (stepped across passes when > 500), then reconciles
-        stored carriers in 500-row ``ap``-ordered transactions until exhausted, dropping the in-memory map at end."""
+        stored carriers in 500-row ``ap``-ordered transactions until exhausted, dropping the in-memory map at end.
+        Only the default snapshot cache retains the latest parsed nodes between cycles."""
         now = self.clock() if now is None else now
         report = {"did": [], "errors": [], "done": False}
         if self._kinds_cycle is None:
             try:
-                _, nodes = (self.snapshot or record_kinds.read_snapshot)()
+                _, nodes = (self.snapshot() if self.snapshot else
+                            record_kinds.read_snapshot(_cache=self._snapshot_cache))
             except Exception as error:  # noqa: BLE001 — no snapshot means no new judgment or carrier count
                 report["errors"].append(f"meta snapshot: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
                 report["done"] = True
