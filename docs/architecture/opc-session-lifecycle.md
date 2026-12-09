@@ -150,6 +150,12 @@ checklist, including `previous` generations, through the existing Catalog and
 Meta card adapters. Close identity and preemption evidence survive card
 construction too. Historical cards without that evidence remain readable;
 absence alone never fabricates an empty checklist or a release time.
+The Catalog's internal derivation stamp is 4 (the public format is still
+`card/1`), so pre-activation Claude cards restage through the existing bounded
+background runner. Neon's existing 64-row warm-list slices mark only gone
+executions whose stored release is missing from an otherwise published card,
+then reuse the existing publisher; no second historical walk or startup
+blocking pass is added.
 
 `Door.close_session` sends the frozen request; `Host.close_session` routes Neon to
 `Runtime.close` and Claude to `close_task.admit`, and both read any durable
@@ -162,11 +168,20 @@ or the runtime's `durable` seam). `close_task.start` and the native writers run 
 before each EOF, `SIGTERM` or `SIGKILL`, still under `command_lock`; a refusal is
 `close_preempted:<code>`, sends no signal and leaves `Close.step` to record
 `cancelled` with `finished_by='preempted'`.
+The engine's explicit `operator`, `handover` and `force` readmissions can retry
+a cancelled generation through the fresh live gate; an old preemption receipt
+is not a permanent refusal. Closing, exited and released receipts remain
+idempotent.
 `force`/`final`/`setup_cleanup` bypass gate refusals, and `force` stamps
 `operator_force_closed`; `handover` cancels scheduled recoveries and waits only
 after admission. An OpenCode session settles logically in every non-handover
 mode, with no shell deletion; only `handover` retires its shells, and
 `oc_launch` post-bind calls that retirement directly.
+An already-absent exact generation also durably ends its obsolete host
+collector `stalled:*` causes through the existing item owner. Meta's normal
+card intake then clears inherited stayed watch rows instead of reopening an
+unclosable cause. This sends no OS signal, changes no other generation's
+causes, and does not migrate the retained legacy wrappers.
 
 `close_task.terminal` keeps the natural-exit path (binding census, pipe drain,
 owner-lock cleanup and `release_tick`). `release_tick` calls
@@ -226,7 +241,9 @@ Sources: `scripts/engine/meta/closes.py:Close,Close.step,health_summary`;
 `scripts/engine/door.py:Door.close_session,Door.retire_session,Door.begin_close`;
 `scripts/claude_headless/host.py:Host.close_session,Host.seed_readback`;
 `scripts/claude_headless/antigravity.py:Runtime.close`;
-`scripts/claude_headless/close_task.py:admit,preflight,release_tick,terminal`;
+`scripts/claude_headless/antigravity.py:Runtime._warm_backfill_slice`;
+`scripts/claude_headless/card_writer.py:claude_card,neon_card`;
+`scripts/claude_headless/close_task.py:admit,preflight,release_tick,terminal,retire_collection_items`;
 `scripts/claude_headless/syncer.py:release_session_watches,durability_health`;
 `scripts/engine/meta/items.py:project_closes`; `scripts/oc_managers.py:reaping_health`;
 `transcription-pane/server.py:_reaping_status`; `transcription-pane/static/sessions.js:paintReaping`.

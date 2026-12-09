@@ -39,9 +39,10 @@ import time
 from . import rules, schema
 from ..card_writer import claude_card
 
-CARD_FORMAT = 3
+CARD_FORMAT = 4
 """This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION`` (2: the
-cards carrying live fields are listed in catalog_meta; 3: the body carries card1, so a store restages once)."""
+cards carrying live fields are listed in catalog_meta; 3: the body carries card1;
+4: card1 carries generation release checklists, including previous generations, so pre-activation cards restage once)."""
 LIVELY = 'lively'
 """catalog_meta's key for the sids whose card carries a live field: one core's memory, cleared when the next attaches."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'

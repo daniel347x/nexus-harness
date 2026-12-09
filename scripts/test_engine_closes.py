@@ -771,7 +771,9 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
     """cc-f5925e43: a legacy writer refusal must not poison the Engine close or its watch intake."""
     mode("group")
     async def scenario():
-        from engine.seats.watch import indexed
+        from engine.seats import queue, watch
+        from engine.meta import items as meta_items
+        indexed = watch.indexed
         async with hosted(tmp_path) as host:
             session = await launch(host, tmp_path, sid="f5925e43-0000-4000-8000-000000000011")
             await send(session, "finished daily worker")
@@ -782,6 +784,17 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 session.process.terminate()
                 await until(lambda: session.record.get("release", {}).get("released_at") is not None)
                 assert session.sid not in host.sessions and session.record["owner"] == "gone"
+                legacy = sc.item(alive["id"], session.generation, "stalled:advisory",
+                                 raised_at=time.time() - 3600, detail={"code": "background_level_unknown"})
+                # Persist the real parked-reply shape: a pre-activation native cause
+                # and its stayed watch row, not merely a new empty watch inventory.
+                session.record["items"] = [legacy]
+                host.store.put("sessions", session.sid, session.record)
+                watch.reconcile(store, alive["id"], [legacy], source="card", at=T0 - 10)
+                [old_watch] = indexed(store, source="card", subject=alive["id"])
+                watch.dispose(store, old_watch["n"], by=decider("dan", "legacy stay"), how="stay", at=T0 - 10)
+                with queue.edit(store, watch.ROLE) as doc:
+                    doc["items"][str(old_watch["n"])]["until"] = T0 + 900
                 with pytest.raises(ValueError, match="no owned writer at requested generation"):
                     await host.dispatch({"method": "close_input", "params": {
                         "execution_id": session.record["execution_id"], "generation": session.generation}})
@@ -798,12 +811,15 @@ def test_joined_batch_11_finished_daily_absent_writer_never_reopens(tmp_path, mo
                 replace_card(store, gone)
                 for offset in (5, 905, 1810):
                     await joined_pass(host, close, now=T0 + offset)
+                    intake = {"errors": []}
+                    meta_items.sync(meta, T0 + offset, intake)
+                    assert intake["errors"] == []
                 [row] = for_session(store, alive["id"])
                 assert row["state"] == "released" and row["last_error"] is None
                 assert not close._pending
                 assert not [r for r in indexed(store) if r["item"]["key"][0] == alive["id"]]
-                assert not [i for i in session.record.get("items", ())
-                            if i["reason"].startswith("stalled:")]
+                assert not [i for i in gone.get("items", ()) if i.get("disposed") is None
+                            and i["reason"].startswith("stalled:")]
     asyncio.run(scenario())
 
 
@@ -911,6 +927,13 @@ def test_joined_preempted_receipt_survives_an_intermediate_closing_publication(t
                 assert row["state"] == "cancelled" and row["last_error"] == "close_preempted:held"
                 assert session.process.returncode is None
                 session.record["holds"] = []
+                retried = await asyncio.to_thread(room.close, card["id"], mode="operator",
+                                                  why="explicit retry after the hold ended")
+                assert retried["ok"] and retried["data"]["state"] == "terminating"
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 5)
+                assert for_session(store, card["id"])[0]["state"] == "released"
     asyncio.run(scenario())
 
 
@@ -1231,7 +1254,7 @@ def test_joined_upgrade_restages_a_finished_claude_cached_release_without_anothe
             snapshot = dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
             assert json.loads(snapshot["card"])["card1"]["release"]["released_at"] is not None
             assert schema.meta_get(restarted.store.db, "rules_version") == cards.DERIVATION
-            row = _claude_row(snapshot)
+            row = _claude_row({**json.loads(snapshot["card"]), **snapshot})
             async with joined(restarted, monkeypatch, [row]) as (store, meta, close, door, room):
                 admit(close, session.record["execution_id"])
                 report = await joined_pass(restarted, close)
@@ -1274,4 +1297,32 @@ def test_joined_upgrade_republishes_a_finished_neon_cached_release_in_the_existi
                 report = await joined_pass(restarted, close)
                 assert report["dispatched"] == 0 and not close._pending
                 assert for_session(store, session.record["execution_id"])[0]["state"] == "released"
+    asyncio.run(scenario())
+
+
+def test_joined_claude_force_latch_reaches_canonical_ended_state(tmp_path, monkeypatch, mode):
+    mode("group")
+    async def scenario():
+        from claude_headless.catalog.cards import derive
+        from engine.meta import _claude_row
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "force latch publication")
+            async with joined(host, monkeypatch, [host_card(host, session)]) as (store, meta, close, door, room):
+                answer = await asyncio.to_thread(room.close, session.record["execution_id"], mode="force",
+                                                 why="contracted explicit force")
+                assert answer["ok"] and answer["data"]["state"] == "terminating"
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                record = host.store.get("sessions", session.sid)
+                assert record["operator_force_closed"]["mode"] == "forced"
+                columns, body = derive(record, (False, None, False, None))
+                row = _claude_row({**body, **columns, "version": 1, "record_rowid": 1, "session_rowid": 1})
+                with store.write("meta") as tx:
+                    index.put_sessions(tx, [row])
+                await joined_pass(host, close)
+                assert index.session(store, record["execution_id"])["state"] == "ended"
+                view = room.session(record["execution_id"], index_only=True)["data"]
+                assert view["assessment"]["lifecycle"]["state"] == "ended"
+                assert view["assessment"]["lifecycle"]["end_reason"] == "force_closed"
+                assert for_session(store, record["execution_id"])[0]["state"] == "released"
     asyncio.run(scenario())

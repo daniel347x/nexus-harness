@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from claude_headless import close_task
 from test_neon_close_task import native, feed  # noqa: F401
+from session_card import item
 
 
 def test_one_failed_checkpoint_does_not_block_other_watch_retirements():
@@ -72,3 +73,19 @@ def test_restart_does_not_invent_absence_from_silent_release_history():
     before = copy.deepcopy(record)
     close_task.reconstruct_releases(owner, record)
     assert not owner.releasing and record == before
+
+
+def test_witnessed_retirement_clears_only_the_requested_generations_legacy_collector_cause():
+    record = {"execution_id": "cc-legacy", "generation": 2, "items": [
+        item("cc-legacy", 1, "stalled:advisory", raised_at=1),
+        item("cc-legacy", 2, "stalled:advisory", raised_at=2),
+        item("cc-legacy", 1, "release_stuck", raised_at=1),
+    ]}
+    before = copy.deepcopy(record)
+    assert close_task.retire_collection_items(record, 1, at=10)
+    assert record["items"][0]["disposed"] == {
+        "how": "cause_gone", "at": 10,
+        "by": {"kind": "collector", "ref": "cause_gone", "attested": True}}
+    assert record["items"][1:] == before["items"][1:]
+    assert not close_task.retire_collection_items(record, 1, at=11)
+    assert record["generation"] == 2

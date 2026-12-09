@@ -24,6 +24,7 @@ KILL_S = 10
 RELEASE_STUCK_S = 300
 ENTRIES = ('registry', 'tasks', 'readers', 'syncer_watch', 'owner_lock')
 CLOSE_MODES = frozenset(('automatic', 'handover', 'operator', 'force', 'final', 'setup_cleanup'))
+READMISSION_MODES = frozenset(('operator', 'handover', 'force'))  # the engine's explicit cancelled-row retries
 
 
 def validate_request(execution_id, generation, close_id, mode, decided):
@@ -81,7 +82,15 @@ def receipt(record, generation, close_id, *, status=None, code=None, card=None):
             'exited_at': current.get('exited_at'),
             'release': ({key: copy.deepcopy(release.get(key))
                          for key in ('generation', 'outstanding', 'released_at')}
-                        if isinstance(release, dict) else None)}
+                         if isinstance(release, dict) else None)}
+
+
+def retire_collection_items(record, generation, *, at):
+    """After witnessed absence, end only this generation's obsolete private-collector causes."""
+    from .collector import end_items_on_record
+    return end_items_on_record(
+        record, lambda row: (row.get('key') or [])[:2] == [record['execution_id'], generation]
+        and str(row.get('reason') or '').startswith('stalled:'), at=at)
 
 
 def close_gate(session, mode, *, admitted=False):

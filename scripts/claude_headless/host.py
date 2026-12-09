@@ -6003,10 +6003,10 @@ class Host:
     #   id=opc@Host.close_session,
     #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Route the frozen engine close request to exact generation actuators; read durable idempotent receipts first, then gate under command_lock and return after initial act admission without awaiting process exit. No host termination cap or private scheduling.,
+    #   comment=Route exact generation engine closes to idempotent actuators. Witnessed absence durably ends obsolete collector causes; explicit readmission after preemption rechecks the live gate instead of latching a refusal forever. No host cap or private scheduling.,
     # ]
     async def close_session(self, *, execution_id, generation, close_id, mode, decider):
-        """The engine owns admission and slots; this RPC owns only bounded native effects."""
+        """Own bounded effects and witnessed cause retirement; explicit retries recheck rather than latch preemption."""
         from . import close_task
         from .card_writer import claude_card
         from types import SimpleNamespace
@@ -6024,7 +6024,17 @@ class Host:
                 raise ValueError('no such exact Claude execution')
             card = claude_card(record, live=(session is not None, None, False, None))
             prior = close_task.receipt(record, generation, close_id, card=card if generation == record['generation'] else None)
-            if prior is not None:
+            if (prior is not None and not
+                    (prior['status'] == 'preempted' and mode in close_task.READMISSION_MODES)):
+                if prior['absence_proved'] and close_task.retire_collection_items(record, generation, at=time.time()):
+                    with self.store.deferred():
+                        if session is not None:
+                            session.update()
+                        else:
+                            self.store.put('sessions', sid, record)
+                            self.changed.set()
+                    if self.syncer is not None:
+                        await self.syncer.durable()
                 return prior
             if generation != record['generation']:
                 raise ValueError('Claude generation does not match')

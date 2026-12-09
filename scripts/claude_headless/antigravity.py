@@ -5598,11 +5598,11 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Execute exact generation engine close requests idempotently with the shared in-lock pure gate and deferred native writer; preserve legacy operator decider fences, forced latch and shielded wait. Engine replies never wait for process exit and handover cancels recovery only after admission.,
+    #   comment=Execute exact generation engine closes with the shared gate and deferred writer. Witnessed absence retires obsolete causes; explicit readmission after preemption rechecks current work. Preserve legacy fences and the forced latch; handover cancels recovery after admission.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
                     decider=None, binding=None, timeout=30.0, _internal_mode=None, close_id=None, mode=None, **extra):
-        """One close owner for the frozen engine wire and the retained operator interface."""
+        """One close owner for effects, witnessed cause retirement and explicit readmission after preemption."""
         from .host import SendBusy
         from . import close_task
         from .card_writer import neon_card
@@ -5626,7 +5626,17 @@ class Runtime:
                 card = neon_card(record, source=source)
                 prior = close_task.receipt(record, generation, close_id,
                                           card=card if generation == record['generation'] else None)
-                if prior is not None:
+                if (prior is not None and not
+                        (prior['status'] == 'preempted' and mode in close_task.READMISSION_MODES)):
+                    if prior['absence_proved'] and close_task.retire_collection_items(record, generation, at=time.time()):
+                        with self.store.deferred():
+                            self.store.agy_put('execution', sid, record)
+                        changed = getattr(self.host, 'changed', None)
+                        if changed is not None:
+                            changed.set()
+                        syncer = getattr(self.host, 'syncer', None)
+                        if syncer is not None:
+                            await syncer.durable()
                     return prior
                 if record['generation'] != generation:
                     raise ValueError('Antigravity generation does not match')
