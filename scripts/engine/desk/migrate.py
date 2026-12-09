@@ -102,7 +102,7 @@ def _unit_census():
     result = []
     for scope in ([], ["--user"]):
         done = subprocess.run(["systemctl", *scope, "list-units", "--all", "--no-legend", "--plain",
-                               "--type=service"], capture_output=True, text=True, timeout=30)
+                               "--type=service"], capture_output=True, text=True)
         if done.returncode:
             raise CutoverBlocked("Cannot census service units: " + done.stderr.strip())
         for line in done.stdout.splitlines():
@@ -207,7 +207,9 @@ def _generation(repo, state):
         size, offset = int(header[2]), end + 1
         bodies[blob] = output[offset:offset + size]
         offset += size + 1
-    history = _git(repo, "log", head, "--format=%H", "--name-only", "--", root).decode("utf-8", "replace")
+    history = _git(repo, "log", head, "--format=%H", "--name-only", "--", root,
+                   ARCHIVE_MODES if archived else MODES).decode("utf-8", "replace")
+    archive_commit = next((line for line in history.splitlines() if re.fullmatch(r"[0-9a-f]{40}", line)), head)
     commits, commit = {}, None
     for line in history.splitlines():
         if re.fullmatch(r"[0-9a-f]{40}", line):
@@ -220,7 +222,8 @@ def _generation(repo, state):
                                   "cards": _read_json(path.with_name("cards.json"), [])}
     tree = (_git(repo, "rev-parse", head + ":" + root).decode().strip()
             if any(p.startswith(root + "/") for p in selected) else None)
-    return {"head": head, "root": root, "tree": tree, "archived": archived, "paths": selected, "blobs": bodies,
+    return {"head": head, "root": root, "tree": tree, "archived": archived, "archive_commit": archive_commit,
+            "paths": selected, "blobs": bodies,
             "commits": commits, "runs": runs, "counters": _read_json(state / "counters.json", {}),
             "requests": _requests(state)}
 
@@ -636,7 +639,7 @@ def _rebuild(desk, gen, good, errors, run_id, at, flip):
 
 def _archive(repo, gen):
     if gen["archived"]:
-        return gen["head"]
+        return gen["archive_commit"]
     # Git moves are one archive commit, never per ruling. Empty source generations need no archive commit.
     moves = []
     if any(p.startswith(RULINGS + "/") for p in gen["paths"]):

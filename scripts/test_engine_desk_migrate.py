@@ -346,14 +346,20 @@ with Desk.open(path) as desk:
                              env={**os.environ, "PYTHONPATH": str(Path(__file__).parent)})
     assert child.wait(timeout=60) == 1
     before = desk.seq_witness(0)
+    archive_commit = git(Path(cfg["nexus_data"]), "rev-parse", "HEAD")
     phase = desk.store.read("SELECT text_value FROM desk_counters WHERE key='cutover_phase'")[0][0]
     if point == "phase4":
         assert phase == "phase4_moving"
         monkeypatch.setattr(migrate, "_generation", lambda *a: pytest.fail("Phase 4 rebuilt obligations."))
     else:
         assert phase == "phase2_staging"
+        repo = Path(cfg["nexus_data"])
+        (repo / "unrelated.md").write_text("A non-Desk commit after the archive.\n", encoding="utf-8")
+        git(repo, "add", "unrelated.md")
+        git(repo, "commit", "-m", "An unrelated fixture commit")
     result = import_legacy(desk.store, cfg, flip=True, preflight_checks=CLEAR, now_ms=NOW+1)
     assert result.phase == "live" and not list((state / "requests/active").glob("*.json"))
+    assert result.archive_commit == archive_commit
     assert len(list((state / "requests/done").glob("*.json"))) == 2
     assert desk.store.read("SELECT state FROM desk_deliveries")[0][0] == "pending"
     if point == "phase4":
