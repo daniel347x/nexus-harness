@@ -1324,9 +1324,15 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     if live_recipient_only and record.get("owner") != "host":
         print("NOT SENT: the current Claude recipient is unavailable; this notice does not reopen conversations.")
         return 1
+    from session_kinds import has_trait
     role = str(record.get("role") or "?")
-    is_worker = not manager and (role in oc_backend.SEAT_ROLES
-                                 or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
+    labels = record.get("labels") or {}
+    label_kind = str(labels.get("kind") or "")
+    is_worker = not manager and (
+        role in oc_backend.SEAT_ROLES
+        or has_trait(label_kind, "is_seat")
+        or (label_kind == "fork" and labels.get("fork_source") != "conductor")
+    )
     relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
               allocator=getattr(args, "allocator", False), relay=relay)
@@ -1998,11 +2004,16 @@ async def run_agy(args: argparse.Namespace, target: dict, short: str, row: dict 
     if live_recipient_only and record.get("owner") != "owned":
         print("NOT SENT: the current Antigravity recipient is unavailable; this notice does not reopen conversations.")
         return 1
+    from session_kinds import has_trait
     role = str(record.get("role") or "?")
     labels = record.get("labels") or {}
+    label_kind = str(labels.get("kind") or "")
     is_conductor = not manager and _is_agy_conductor(record, row=row, target=target)
     is_worker = not manager and not is_conductor and (
-        role in oc_backend.SEAT_ROLES or str(labels.get("kind") or "") in SEAT_KINDS)
+        role in oc_backend.SEAT_ROLES
+        or has_trait(label_kind, "is_seat")
+        or (label_kind == "fork" and labels.get("fork_source") != "conductor")
+    )
     relay = getattr(args, "relay", None)
     v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker,
               allocator=getattr(args, "allocator", False), relay=relay)

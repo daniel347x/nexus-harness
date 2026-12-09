@@ -461,7 +461,7 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
     workers = [s for s in ordered if s["id"] not in nodes and s.get("parentID") and root_conductor(s)]
     for s in workers:   # a conductor's child is a subagent worker unless its metadata names a seat kind (a parked warm)
         mk = str((s.get("metadata") or {}).get("kind") or "")
-        nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else "worker")
+        nodes[s["id"]] = Node(s, mk if (has_trait(mk, "is_seat") or mk == "warm") else "worker")
     for s in workers:
         (nodes.get(s["parentID"]) or nodes[root_conductor(s)]).children.append(nodes[s["id"]])
 
@@ -506,7 +506,9 @@ def lay_out(p: Program, members: list[dict], tenures=(), linked: dict[str, dict]
     for s in ordered:   # 5 · a member no link places: under the program, conductor unknown (never dropped)
         if s["id"] not in nodes:
             mk = str((s.get("metadata") or {}).get("kind") or "")
-            nodes[s["id"]] = Node(s, mk if mk in SEAT_KINDS else ("worker" if s.get("parentID") else "seat"))
+            nodes[s["id"]] = Node(
+                s, mk if (has_trait(mk, "is_seat") or mk == "warm") else ("worker" if s.get("parentID") else "seat"),
+            )
             p.orphans.append(nodes[s["id"]])
     for n in nodes.values():
         n.children.sort(key=lambda c: _t(c.s, "created"))
