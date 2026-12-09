@@ -1035,10 +1035,38 @@ def test_sockets_listing_and_busy_guard(tmp_path):
     assert oc_claude.busy_on_socket("[ap:SOCK]", host=host) == (False, [])
 
 
-def test_status_and_info_views(tmp_path):
+def _room_meta(monkeypatch, *cards):
+    """oc_claude.info asks Room now (Wave 1 D): the genuine in-memory Meta over these stored Claude cards, its index
+    stepped and every feed's cursor read (test_oc_view_now.meta_of's shape), with an owned reader per open_room()."""
+    import oc_meta
+    from engine.meta import Meta, feeds as meta_feeds, index as meta_index
+    from engine.store import Store
+    feeds = {"claude": meta_feeds.MemoryClaude(list(cards)),
+             "opencode": meta_feeds.MemoryOpenCode([]),
+             "antigravity": meta_feeds.HostAntigravity(meta_feeds.MemoryAntigravity()),
+             "journal": meta_feeds.MemoryJournal(), "records": meta_feeds.MemoryRecords()}
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
+    assert meta.step(time.time())["errors"] == []
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            meta_index.set_cursor(tx, backend, "0", now=time.time())
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return meta
+
+
+def test_status_and_info_views(tmp_path, monkeypatch):
     eid = eid_of()
     host = FakeHost(tmp_path, live(owning_conductor="cc-cond", program="[ap:PROG]"))
     done_receipt(host, eid)
+    record = dict(host.records[eid])
+    _room_meta(monkeypatch, {**record, "id": eid, "created": record.get("first_launched_at"),
+                             "recency": record.get("last_activity_at") or record.get("first_launched_at")})
     s = oc_claude.status(eid, host=host)
     assert s["phase"] == "done" and s["last_result"]["result"] == "RESULT TEXT" and s["labels"]["quick"] is True
     host.context = {"ok": True, "occupancy_tokens": 1234, "window_tokens": 1_000_000, "fraction_used": .001234,

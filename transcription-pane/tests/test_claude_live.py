@@ -1538,8 +1538,13 @@ def test_w1e_r5_cold_lookup_recovers_native_without_polling_confirmed_absence(
         assert 'room_only' in card['unknown']
         assert server._project_card_state(facade, sid, card, base=base)['maySend'] is False
         assert fault in ('disabled', 'not_found') or failures
+        host.clear_calls()
         follower.follow()
         assert 'room_only' in follower.snapshot.cards.get(sid)['unknown']
+        if fault == 'not_found':
+            absent_polls = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                            else host.reads('antigravity', operation='card', execution_id=sid))
+            assert absent_polls == [], 'Even the first follower lap must not repeat a confirmed absence lookup'
     host.clear_calls()
     for _ in range(4):
         rig.now += 1
