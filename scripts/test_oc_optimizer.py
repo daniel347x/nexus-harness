@@ -465,18 +465,177 @@ def test_declared_status_is_program_cores_rule_without_liveness(over, declared):
     assert O.declared_status(view(**over)) == declared
 
 
-class FakeMeta:
-    """oc_meta.open_meta() for program_facts: one program view and its sessions (a fresh read may differ)."""
+class RealMetaFixture:
+    """Isolated real Store/Meta/Room spec backing program_facts without FakeMeta or fake Room responses."""
 
     def __init__(self, program_view, sessions, fresh=None):
-        self.view, self.index, self.fresh = program_view, sessions, fresh or {}
+        self.view, self.index, self.fresh = program_view, dict(sessions or {}), dict(fresh or {})
 
-    def program(self, handle):
-        return self.view
+    def open_meta(self, **_kw):
+        import time as _time
+        from engine.meta import Meta, rules
+        from engine.meta.feeds import MemoryClaude, MemoryOpenCode, MemoryRecords
+        from engine.seats import Seats
+        from fixtures.w1_fixtures import make_card1, make_meta_store
 
-    def sessions(self, ids, fresh=False):
-        source = {**self.index, **self.fresh} if fresh else self.index
-        return {i: source[i] for i in ids if i in source}
+        v = self.view
+        handle = v.handle
+        kind = v.kind or "quick"
+        name = v.name or "PROGRAM · x"
+        records_in = v.records if isinstance(v.records, dict) else {}
+        quick = records_in.get("quick") if isinstance(records_in.get("quick"), dict) else None
+        card_rec = records_in.get("card") if isinstance(records_in.get("card"), dict) else None
+        lifecycle_in = v.lifecycle if isinstance(v.lifecycle, dict) else {}
+        sealed = lifecycle_in.get("sealed")
+
+        def _phase_of(state_str):
+            return {"busy": "running", "waiting": "waiting", "idle": "done",
+                    "ended": "gone", "attention": "attention", "unknown": "unknown"}.get(state_str, "done")
+
+        def _card_for(s):
+            ph = _phase_of(s.state.value)
+            at = s.state.at if s.state.at is not None else (s.started or NOW)
+            return make_card1(
+                s.id, phase=ph, program=handle, role=s.role,
+                lifetime_class="conductor" if s.role == "conductor" else "job",
+                updated_at=at,
+            )
+
+        oc_feed = MemoryOpenCode()
+        cc_feed = MemoryClaude()
+        oc_fresh_cards = {}
+        store_rows = []
+        registry = []
+        tenures = []
+        cond = v.conductor if isinstance(v.conductor, dict) and v.conductor.get("session") else None
+        if cond is not None:
+            raw_csid = str(cond["session"])
+            # Real oc_binding.row_binding requires canonical cc-<uuid> / agy-<uuid> / ses_… IDs.
+            if raw_csid.startswith("cc-") and len(raw_csid) != 39:
+                csid = "cc-00000000-0000-4000-8000-000000000001"
+            elif raw_csid.startswith("agy-") and len(raw_csid) != 40:
+                csid = "agy-00000000-0000-4000-8000-000000000001"
+            else:
+                csid = raw_csid
+            cnum = int(cond.get("number") or 1)
+            cphase = _phase_of(cond.get("state") or "idle")
+            ccard = make_card1(csid, phase=cphase, program=handle, role="conductor",
+                               lifetime_class="conductor", updated_at=NOW - HOUR)
+            registry.append({"number": cnum, "execution": {"backend": rules.backend_of(csid), "id": csid},
+                             "state": "running"})
+            tenures.append({"program": handle, "number": cnum, "session": csid, "state": "running",
+                            "since": NOW - 3 * HOUR})
+            if csid not in self.index and csid not in self.fresh:
+                store_rows.append({
+                    "id": csid, "backend": rules.backend_of(csid), "program": handle,
+                    "kind": "conductor", "role": "conductor", "title": f"{handle}-{cnum:03d}",
+                    "created": NOW - 3 * HOUR, "recency": NOW - HOUR,
+                    "busy": 1 if cond.get("state") == "busy" else 0,
+                    "facts": {"id": csid, "execution_id": csid, "program": handle, "role": "conductor",
+                              "labels": {"program": handle, "registry_n": cnum}, "card1": ccard},
+                })
+                if rules.backend_of(csid) == "claude":
+                    cc_feed.put({"id": csid, "execution_id": csid, "program": handle, "role": "conductor",
+                                 "labels": {"program": handle, "registry_n": cnum},
+                                 "created": NOW - 3 * HOUR, "recency": NOW - HOUR, "card1": ccard})
+                elif rules.backend_of(csid) == "opencode":
+                    oc_feed.write({"id": csid, "title": f"{handle}-{cnum:03d}",
+                                   "metadata": {"program": handle, "kind": "conductor", "conductor_n": cnum},
+                                   "time": {"created": int((NOW - 3 * HOUR) * 1000),
+                                            "updated": int((NOW - HOUR) * 1000)}})
+                    oc_fresh_cards[csid] = ccard
+
+        all_ids = list(dict.fromkeys([*self.index, *self.fresh]))
+        for sid in all_ids:
+            idx_s = self.index.get(sid)
+            fr_s = self.fresh.get(sid) or idx_s
+            if idx_s is not None:
+                c_idx = _card_for(idx_s)
+                created = idx_s.started if idx_s.started is not None else NOW - HOUR
+                at = idx_s.state.at if idx_s.state.at is not None else created
+                store_rows.append({
+                    "id": sid, "backend": rules.backend_of(sid), "program": handle,
+                    "kind": "seat", "role": idx_s.role, "title": sid,
+                    "created": created, "recency": at,
+                    "busy": 1 if idx_s.state.value == "busy" else 0,
+                    "facts": {"id": sid, "title": sid, "metadata": {"program": handle, "row": idx_s.role},
+                              "time": {"created": int(created * 1000), "updated": int(at * 1000)},
+                              "card1": c_idx},
+                })
+            if fr_s is not None:
+                c_fr = _card_for(fr_s)
+                created = fr_s.started if fr_s.started is not None else NOW - HOUR
+                at = fr_s.state.at if fr_s.state.at is not None else created
+                if rules.backend_of(sid) == "opencode":
+                    oc_feed.write({
+                        "id": sid, "title": sid,
+                        "metadata": {"program": handle, "kind": "seat", "row": fr_s.role},
+                        "time": {"created": int(created * 1000), "updated": int(at * 1000)},
+                    })
+                    if fr_s.state.value == "busy":
+                        oc_feed.busy.add(sid)
+                    oc_fresh_cards[sid] = c_fr
+                elif rules.backend_of(sid) == "claude":
+                    cc_feed.put({
+                        "id": sid, "execution_id": sid, "program": handle, "role": fr_s.role or "worker",
+                        "created": created, "recency": at, "card1": c_fr,
+                    })
+        oc_feed.card = lambda sid, **_k: dict(oc_fresh_cards[sid]) if sid in oc_fresh_cards else make_card1(
+            sid, phase="unknown", program=handle, updated_at=NOW)
+
+        pause_iso = _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime(NOW - 60))
+        note_blocks = ["```yaml\nprogram_interface:\n  schema_version: 1\n  sessions: []\n```"]
+        if kind == "quick":
+            q_lines = ["policy:\n  profile: quick"]
+            if quick is not None:
+                if quick.get("state"):
+                    q_lines.append(f"quick_state:\n  state: {quick['state']}")
+                else:
+                    q_lines.append("quick_state: {}")
+            note_blocks.append("```yaml\n" + "\n".join(q_lines) + "\n```")
+        if v.status == "paused":
+            note_blocks.append(f"```yaml\npause:\n  paused_at: \"{pause_iso}\"\n  by: Dan\n  why: paused\n```")
+        note = "\n\n".join(note_blocks) + "\n"
+
+        prog_records = {}
+        if quick is not None:
+            prog_records["quick"] = dict(quick)
+        if card_rec is not None:
+            prog_records["card"] = dict(card_rec)
+        if v.status == "paused":
+            prog_records["pause"] = {"paused_at": pause_iso, "by": "Dan", "why": "paused"}
+
+        records_feed = MemoryRecords()
+        records_feed.roots[handle] = {
+            "id": "11111111-aaaa-4111-8111-111111111111",
+            "name": f"{handle} {name} #prog-root",
+            "note": note,
+            "registry": registry,
+            "children": [],
+        }
+        if card_rec is not None:
+            records_feed.cards[handle] = dict(card_rec)
+        if sealed:
+            records_feed.seals[handle] = {
+                "state": "sealed", "outcome": str(sealed), "seal": "[ap:SEAL01]", "sealed_at": int(NOW * 1000)
+            }
+
+        quick_state = (quick or {}).get("state") if quick is not None else None
+        store = make_meta_store(
+            sessions=store_rows,
+            programs=[{
+                "handle": handle, "name": name, "kind": kind, "registry": registry, "note": note,
+                "status": quick_state or v.status,
+                "records": prog_records if (prog_records or records_in) else None,
+            }],
+            tenures=tenures,
+            now=NOW,
+        )
+        return Meta(store, Seats(store), feeds={"opencode": oc_feed, "claude": cc_feed, "records": records_feed},
+                    clock=lambda: NOW)
+
+
+FakeMeta = RealMetaFixture
 
 
 def sess(sid, state, role=None, started=NOW - HOUR, at=NOW - 60):
@@ -487,7 +646,12 @@ def sess(sid, state, role=None, started=NOW - HOUR, at=NOW - 60):
 def meta(monkeypatch):
     import oc_meta
     holder = {}
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_k: holder["meta"])
+
+    def _open(**kw):
+        spec = holder["meta"]
+        return spec.open_meta(**kw) if hasattr(spec, "open_meta") else spec
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open)
     return holder
 
 
@@ -501,9 +665,16 @@ def test_a_finished_program_with_live_looking_sessions_is_never_rung_counted_or_
                                                                                     capsys):
     meta["meta"] = FakeMeta(view(**over), {"ses_live": sess("ses_live", "busy")})
     facts_ = {**O.program_facts("[ap:ROOTAA]"), "first_started": NOW - 3 * HOUR, "last_active": NOW}   # working "now"
-    assert facts_["status"] == "running" and O.finished_reason(facts_)
+    sealed_case = bool((over.get("lifecycle") or {}).get("sealed"))
+    if sealed_case:
+        assert facts_["status"] == "sealed" and O.finished_reason(facts_)
+    else:
+        assert facts_["status"] == "running" and O.finished_reason(facts_)
     action, why, _ = O.doorbell({}, facts_, NOW)
-    assert action == "none" and why.startswith("finished: its own record says")
+    if sealed_case:
+        assert action == "none" and why == "finished: status sealed"
+    else:
+        assert action == "none" and why.startswith("finished: its own record says")
     assert O.pass_timing({}, facts_, NOW)["state"] == "finished"
     # the sweep: never rung, never active for the once-over; a running program beside it is unchanged
     monkeypatch.setattr(O, "STATE", state)
@@ -523,11 +694,17 @@ def test_a_finished_program_with_live_looking_sessions_is_never_rung_counted_or_
     O.cmd_status("[ap:ROOTAA]")
     single_out = capsys.readouterr().out
     line = next(x for x in single_out.splitlines() if x.startswith("[ap:ROOTAA]"))
-    assert "by its record (Program Core reads running)" in line and "finished: no pass due" in line and "DUE" not in line
+    if sealed_case:
+        assert "sealed" in line and "finished: no pass due" in line and "DUE" not in line
+    else:
+        assert "by its record (Program Core reads running)" in line and "finished: no pass due" in line and "DUE" not in line
     O.cmd_status(None, show_all=True)
     all_out = capsys.readouterr().out
     all_line = next(x for x in all_out.splitlines() if x.startswith("[ap:ROOTAA]"))
-    assert "by its record (Program Core reads running)" in all_line and "finished: no pass due" in all_line and "DUE" not in all_line
+    if sealed_case:
+        assert "sealed" in all_line and "finished: no pass due" in all_line and "DUE" not in all_line
+    else:
+        assert "by its record (Program Core reads running)" in all_line and "finished: no pass due" in all_line and "DUE" not in all_line
     assert "more finished · --all" not in all_out
     # the once-over's brief lists only the running program
     rows = [O.program_status(p, NOW) for p in ("[ap:ROOTAA]", "[ap:ROOTBB]")]

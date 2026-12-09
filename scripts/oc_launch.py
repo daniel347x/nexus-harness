@@ -771,47 +771,54 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 
 # @beacon[
 #   id=oc-launch@self_resume_predecessor,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=The row a self-resume hands over from: the program's Conductor as Meta answers it now (oc_meta.program_now through rules.acting_row), with a defensive read-only oc_agy.state fallback when the newest bound row is Antigravity and Meta lacks an Antigravity feed yet. Refuses, nothing written, when there is none.,
+#   comment=Resolve the self-resume predecessor through fresh Room holder evidence (oc_meta.room_holder) matched exactly by (session, number) in the authored registry rows. Refuses with nothing written when no live holder exists or holder coverage is unknown; no oc_agy.state liveness fallback remains.,
 # ]
 async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
-    """The registry row of the Conductor a self-resume replaces: Meta's acting Conductor, matched in ``rows`` (this
-    run's read of the same registry, rules.acting_row). Until Piece D lands Meta's Antigravity feed, if Meta cannot
-    confirm a newest bound ``antigravity`` row, fall back defensively to read-only ``oc_agy.state`` on that newest
-    bound row alone (never an older row). Refuses, nothing written, when there is no live predecessor."""
+    """The registry row of the Conductor a self-resume replaces: fresh Room holder matched by ``(session, number)`` in
+    ``rows``. Refuses, nothing written, when there is no live predecessor or holder coverage is unknown."""
+    import sqlite3
     import oc_meta
-    from engine.meta.rules import acting_row
-    bound = [r for r in rows if row_binding(r)]
-    newest = max(bound, key=lambda r: int(r.get("number") or 0)) if bound else None
-    meta_err = None
-    try:
-        me, why = acting_row(await oc_meta.program_now(program), rows)
-    except Exception as exc:  # noqa: BLE001 — fallback only when newest bound row is Antigravity
-        if newest is None or row_backend(newest) != "antigravity":
-            raise
-        me, why, meta_err = None, str(exc)[:200], exc
-    if me is not None:
-        return me
-    if newest is not None and row_backend(newest) == "antigravity":
-        import oc_agy
-        sid = row_session_id(newest)
+    from engine.meta.rules import ConductorUnknown, program_handle
+    from engine.store import StoreError
+
+    handle = program_handle(program) or str(program or "").strip()
+
+    def _ask_holder():
         try:
-            rec = oc_agy.state(oc_agy.connect(wait=False), sid)
-        except (oc_backend.SeatError, OSError) as exc:
-            raise SystemExit(
-                f"--self-resume: no live predecessor to resume from (Antigravity host unreadable for {sid}: "
-                f"{str(exc).splitlines()[0][:160]}); nothing written") from None
-        if isinstance(rec, dict) and rec.get("owner") == "owned" and rec.get("phase") != "gone":
-            detail = f"Meta error: {str(meta_err)[:120]}" if meta_err else f"Meta answered: {why}"
-            print(f"(note: {detail}; confirmed newest bound Antigravity predecessor {sid} live via oc_agy.state)")
-            return newest
-        phase = rec.get("phase") if isinstance(rec, dict) else "gone"
-        owner = rec.get("owner") if isinstance(rec, dict) else "gone"
+            with oc_meta.open_room() as room:
+                answer = room.holder(f"program:{handle}", fresh=True, index_only=False)
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise ConductorUnknown(f"{program}: {exc}") from exc
+        return oc_meta._room_holder_verdict(answer, program), answer
+
+    try:
+        holder, answer = await asyncio.to_thread(_ask_holder)
+    except ConductorUnknown as exc:
         raise SystemExit(
-            f"--self-resume: no live predecessor to resume from (newest bound Antigravity row "
-            f"-{int(newest.get('number') or 0):03d} {sid} is not live: owner={owner}, phase={phase}); nothing written")
-    raise SystemExit(f"--self-resume: no live predecessor to resume from ({why}); nothing written")
+            f"--self-resume: no live predecessor to resume from ({exc}); nothing written"
+        ) from None
+    if holder is None:
+        why = (
+            (answer.get("data") or {}).get("reason")
+            or (answer.get("error") or {}).get("message")
+            or f"no live holder for {program}"
+        )
+        raise SystemExit(
+            f"--self-resume: no live predecessor to resume from ({why}); nothing written"
+        )
+    sid, number = holder
+    for row in rows:
+        if row_session_id(row) != sid:
+            continue
+        if number and int(row.get("number") or 0) != number:
+            continue
+        return row
+    raise SystemExit(
+        f"--self-resume: no live predecessor to resume from (holder -{number:03d} {sid} is not in this read of the "
+        f"registry); nothing written"
+    )
 
 
 # ----------------------------------------------------------------------------- main

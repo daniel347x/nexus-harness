@@ -69,6 +69,31 @@ def server(monkeypatch, messages, *, active=(), inbox=(), shells=(), fail=None, 
         with store.write("meta") as tx:
             index.put_sessions(tx, [{"id": sid, "backend": "opencode", "facts": {**session, "card1": card}}])
             index.set_cursor(tx, "opencode", 1, now=time.time())
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryOpenCode
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import make_meta_store
+
+    def _open_oc_meta(**_kw):
+        oc_feed = MemoryOpenCode()
+        if fail is not None:
+            if getattr(fail, "status", None) != 404:
+                def _boom(*_a, **_k):
+                    raise fail
+                oc_feed.session = _boom
+                oc_feed.card = _boom
+        else:
+            oc_feed.write(dict(session))
+            oc_feed.card = lambda _sid, **_k: dict(card)
+        silent = ("opencode",) if (fail is not None and getattr(fail, "status", None) != 404) else ()
+        rows = [] if getattr(fail, "status", None) == 404 else [
+            {"id": sid, "backend": "opencode", "facts": {**session, "card1": card}}
+        ]
+        s = make_meta_store(sessions=rows, silent_feeds=silent, now=time.time())
+        return Meta(s, Seats(s), feeds={"opencode": oc_feed}, clock=time.time)
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open_oc_meta)
     def get(path, timeout=60):
         if fail:
             raise fail
@@ -530,6 +555,21 @@ def test_p22_cmd_info_single_read_on_claude_and_opencode_running_evidence(monkey
     calls = []
     real_read = seat_turn.turn_end
     fake_host = Host(record(native_wake_pending=True, native_session_state="idle"), {"u2": receipt(CLEAN)})
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def _open_claude_meta(**_kw):
+        c1 = make_card1(EID, phase="waiting", updated_at=T0)
+        cc_feed = MemoryClaude()
+        cc_feed.put({**record(native_wake_pending=True, native_session_state="idle"), "id": EID, "card1": c1})
+        cc_feed.records[EID] = {"phase": "waiting"}
+        s = make_meta_store(sessions=[{"id": EID, "backend": "claude", "facts": {"card1": c1}}], now=T0)
+        return Meta(s, Seats(s), feeds={"claude": cc_feed}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open_claude_meta)
     monkeypatch.setattr(oc_claude, "connect", lambda **kw: fake_host)
     monkeypatch.setattr(seat_turn, "_host_client", lambda: fake_host)
     monkeypatch.setattr(oc_claude, "_quota", lambda *a, **kw: "🔋 Max quota: unknown")

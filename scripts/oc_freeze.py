@@ -629,89 +629,206 @@ def agy_in_flight(record):
 
 # @beacon[
 #   id=oc-freeze@live_sessions,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,opc-archive,opc-room-api,
 #   kind=ast,
-#   comment=The live-session reader (§8.3 rev 3) the sweep and the cut use: every Claude host record of the program (oc_claude_view.program_members, read via claude_in_flight), every Antigravity record of the program (registry agy- rows via oc_agy.state and program select when supported, read via agy_in_flight), and its OpenCode sessions by status (busy, bg-wait); each with its recorded socket and why it is live. A host or list that cannot be read is unclear, so live (A-3); so is a host durability failure or a pending infrastructure_error escalation.,
+#   comment=Acquire canonical program members and lifecycle through Room (paged room.program plus room.session for extra bound registry IDs), then join exact-SID native durability, incident and pending-work diagnostics (claude_in_flight, agy_in_flight, OpenCode running shells). Unknown Room state or silent coverage preserves the conservative cut-hold Boolean (live=True with unclear/unknown why and readable=False) so cuts never proceed blind.,
 # ]
 def live_sessions(program, registry=()):
     """{'readable', 'sessions': [{'id', 'backend', 'role', 'socket', 'live', 'why'}], 'notes'} for one program."""
-    import time as _time
+    import oc_meta
+    from engine.meta import rules
+    from engine.meta.views import format_coverage, is_silent
     from oc_binding import row_binding
     from oc_common import ap_core
-    core, notes, out, readable = ap_core(program) or program, [], [], True
+
+    core = ap_core(program) or program
+    canonical_prog = f"[ap:{core.upper()}]" if ap_core(program) else program
+    notes, out, readable = [], [], True
     bound = [row_binding(row) for row in registry or ()]
-    known = {sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode", "antigravity")}
-    host, mine = None, {}
+    known = [sid for backend, sid in (b for b in bound if b) if backend in ("claude", "opencode", "antigravity")]
+    known_set = set(known)
+
+    room_items: dict[str, dict] = {}
+    watch_wait_ids: set[str] = set()
+    typed_cov: dict[str, dict] = {}
+    envelopes: list[dict] = []
     try:
-        import oc_claude
-        from oc_claude_view import asked_rows, observer_call, program_members
-        host = oc_claude.connect(require_seats=False, wait=False)
-        call = observer_call(host)
-        # Asked, never every record: the registry's own Claude sessions, then the program's members by core and by
-        # parent to closure (a helper's parent may itself be a seat found in the pass).
-        for record in asked_rows(call, "ids", sorted(sid for sid in known if sid.startswith("cc-"))):
-            if record.get("role") != "Manager":
-                mine[record["execution_id"]] = record
-        for eid, record in program_members(call, core, sorted(known)).items():
-            mine.setdefault(eid, record)
-    except Exception as error:  # noqa: BLE001 - an unread host is unclear, never idle
+        with oc_meta.open_room() as room:
+            prog_rows, prog_pages = oc_meta._room_pages(
+                lambda cursor: room.program(canonical_prog, sessions=True, include_history=True, cursor=cursor)
+            )
+            envelopes.extend(prog_pages)
+            if not all((p.get("error") or {}).get("code") == "not_found" for p in prog_pages):
+                for row in prog_rows:
+                    if row.get("id"):
+                        room_items[row["id"]] = row
+            for sid in list(dict.fromkeys(known)):
+                if sid in room_items:
+                    continue
+                ans = room.session(sid)
+                envelopes.append(ans)
+                err = ans.get("error") or {}
+                data = ans.get("data") or {}
+                if err.get("code") == "not_found":
+                    room_items[sid] = {"id": sid, "backend": rules.backend_of(sid), "state": "ended", "phase": "gone"}
+                elif data:
+                    room_items[sid] = data
+                else:
+                    room_items[sid] = {"id": sid, "backend": rules.backend_of(sid), "state": "unknown", "phase": "unknown"}
+            for sid, data in room_items.items():
+                if oc_meta._room_watch_wait(room, data):
+                    watch_wait_ids.add(sid)
+            typed_cov = oc_meta._room_typed_coverage(room, envelopes, listing=True)
+    except Exception as error:  # noqa: BLE001 — unreadable Room holds cuts conservatively
         readable = False
-        notes.append(f"the Claude host does not answer ({' '.join(str(error).split())[:160]}): its sessions are unclear")
-        mine = {}
-    for eid, record in mine.items():
-        why = claude_in_flight(record, incident=lambda incident_id, eid=eid: host.call(
-            "incident", execution_id=eid, incident_id=incident_id, wait=False))
-        out.append({"id": eid, "backend": "claude", "role": record.get("role"), "socket": record.get("socket"),
-                    "live": why is not None, "why": why or "landed, nothing pending"})
-    agy_ids = sorted(sid for sid in known if sid.startswith("agy-"))
-    agy_mine = {}
-    try:
-        import oc_agy
-        agy_host = None
-        if host is not None and oc_agy.supported(host):
-            agy_host = host
-        elif agy_ids:
-            agy_host = oc_agy.connect(wait=False)
-        if agy_host is not None:
+        why = f"Room unreadable ({' '.join(str(error).split())[:160]}): sessions are unclear"
+        notes.append(why)
+        for sid in list(dict.fromkeys(known)):
+            out.append({"id": sid, "backend": rules.backend_of(sid), "role": None, "socket": None,
+                        "live": True, "why": "unclear: cannot verify (Room unreadable)"})
+        return {"readable": readable, "sessions": out, "notes": notes}
+
+    silent_backends: set[str] = set()
+    backend_labels = {
+        "claude": "the Claude host does not answer",
+        "antigravity": "the Antigravity host does not answer",
+        "opencode": "OpenCode sessions unreadable",
+    }
+    for name, prefix in backend_labels.items():
+        if is_silent(typed_cov.get(name)):
+            silent_backends.add(name)
+            readable = False
+            notes.append(f"{prefix} ({format_coverage(typed_cov[name])}): its sessions are unclear")
+    if is_silent(typed_cov.get("store")) or is_silent(typed_cov.get("workflowy")):
+        readable = False
+        src = "store" if is_silent(typed_cov.get("store")) else "workflowy"
+        notes.append(f"Room {src} coverage unreadable ({format_coverage(typed_cov[src])}): sessions are unclear")
+    elif any((p.get("error") or {}).get("code") == "unknown_coverage" for p in envelopes):
+        readable = False
+        if not silent_backends:
+            notes.append("Room coverage unknown: sessions are unclear")
+
+    cc_ids = sorted(sid for sid, d in room_items.items()
+                    if (d.get("backend") or rules.backend_of(sid)) == "claude"
+                    and d.get("kind") != "manager" and d.get("role") != "Manager")
+    agy_ids = sorted(sid for sid, d in room_items.items()
+                     if (d.get("backend") or rules.backend_of(sid)) == "antigravity"
+                     and d.get("kind") != "manager" and d.get("role") != "Manager")
+    oc_ids = sorted(sid for sid, d in room_items.items()
+                    if (d.get("backend") or rules.backend_of(sid)) == "opencode"
+                    and d.get("kind") != "manager" and d.get("role") != "Manager")
+
+    host, cc_records, cc_host_err = None, {}, None
+    if cc_ids:
+        try:
+            import oc_claude
+            from oc_claude_view import asked_rows, observer_call
+            host = oc_claude.connect(require_seats=False, wait=False)
+            call = observer_call(host)
+            for record in asked_rows(call, "ids", cc_ids):
+                if record.get("role") != "Manager":
+                    cc_records[record["execution_id"]] = record
+        except Exception as error:  # noqa: BLE001 — an unread host is unclear, never idle
+            cc_host_err = " ".join(str(error).split())[:160]
+            readable = False
+            if "claude" not in silent_backends:
+                notes.append(f"the Claude host does not answer ({cc_host_err}): its sessions are unclear")
+
+    agy_records, agy_host_err = {}, None
+    if agy_ids:
+        try:
+            import oc_agy
+            agy_host = host if (host is not None and oc_agy.supported(host)) else oc_agy.connect(wait=False)
             for sid in agy_ids:
                 record = oc_agy.state(agy_host, sid)
                 if isinstance(record, dict):
-                    agy_mine[sid] = record
-            if oc_agy.supports_operation(agy_host, "select"):
-                canonical_prog = f"[ap:{core.upper()}]" if ap_core(program) else program
-                for record in oc_agy.select(agy_host, "program", canonical_prog):
-                    if isinstance(record, dict) and record.get("execution_id"):
-                        agy_mine.setdefault(record["execution_id"], record)
-    except Exception as error:  # noqa: BLE001 - an unread Antigravity host is unclear, never idle
-        readable = False
-        notes.append(f"the Antigravity host does not answer ({' '.join(str(error).split())[:160]}): its sessions are unclear")
-        agy_mine = {}
-    for eid, record in agy_mine.items():
-        why = agy_in_flight(record)
-        labels = record.get("labels") or {}
-        role = "conductor" if labels.get("standing_role") == "conductor" else record.get("role")
-        out.append({"id": eid, "backend": "antigravity", "role": role, "socket": record.get("socket"),
+                    agy_records[sid] = record
+        except Exception as error:  # noqa: BLE001 — an unread Antigravity host is unclear, never idle
+            agy_host_err = " ".join(str(error).split())[:160]
+            readable = False
+            if "antigravity" not in silent_backends:
+                notes.append(f"the Antigravity host does not answer ({agy_host_err}): its sessions are unclear")
+
+    oc_shells, oc_shells_err = {}, None
+    if oc_ids:
+        try:
+            from oc_client import oc_running_shells
+            oc_shells = oc_running_shells() or {}
+        except Exception as error:  # noqa: BLE001 — unreadable OpenCode shell registry is unclear
+            oc_shells_err = " ".join(str(error).split())[:160]
+            readable = False
+            if "opencode" not in silent_backends:
+                notes.append(f"OpenCode shell registry unreadable ({oc_shells_err}): its sessions are unclear")
+
+    def _room_phase_why(sid: str, data: dict) -> tuple[bool, str | None]:
+        """Return (is_unknown, room_why). Unknown always holds the cut."""
+        backend = data.get("backend") or rules.backend_of(sid)
+        r_state = data.get("state") or "unknown"
+        r_phase = data.get("phase") or "unknown"
+        if backend in silent_backends or r_state == "unknown" or r_phase == "unknown":
+            return True, "unclear (Room state unknown — cannot verify)"
+        if r_state == "ended" or r_phase == "gone":
+            return False, None
+        if r_phase in ("starting", "running"):
+            return False, "turn running"
+        if r_phase == "waiting":
+            return False, "background work pending"
+        if r_phase == "recovering":
+            return False, "recovery pending"
+        if r_phase == "done" and sid in watch_wait_ids:
+            return False, "background work pending"
+        return False, None
+
+    for sid in cc_ids:
+        data = room_items[sid]
+        record = cc_records.get(sid)
+        is_unk, why = _room_phase_why(sid, data)
+        if not is_unk and data.get("state") != "ended":
+            if record is not None and host is not None:
+                native_why = claude_in_flight(
+                    record,
+                    incident=lambda incident_id, eid=sid: host.call(
+                        "incident", execution_id=eid, incident_id=incident_id, wait=False
+                    ),
+                )
+                why = why or native_why
+            elif cc_host_err and why is None:
+                why = "unclear (Claude host unavailable — cannot verify)"
+        role = (record or {}).get("role") or data.get("role") or data.get("kind")
+        socket = data.get("socket") or (record or {}).get("socket")
+        out.append({"id": sid, "backend": "claude", "role": role, "socket": socket,
                     "live": why is not None, "why": why or "landed, nothing pending"})
-    try:
-        from oc_view_now import session_status, window_inventory
-        window = window_inventory(_time.time() * 1000, programs=(program,))
-        opencode = [s for s in window.sessions if str(s.get("id", "")).startswith("ses_")
-                    and (program in str(s.get("title") or "") or program in json.dumps(_metadata(s))
-                         or s.get("id") in known)]
-        for sid in [sid for backend, sid in (b for b in bound if b) if backend == "opencode"]:
-            if sid not in {s.get("id") for s in opencode}:
-                opencode.append({"id": sid})
-        for session in opencode:
-            state = session_status(window, session["id"])
-            why = {"busy": "turn running", "bg-wait": "background work pending", None: "unclear"}.get(
-                state, None if state == "idle" else "unclear")
-            out.append({"id": session["id"], "backend": "opencode", "role": _metadata(session).get("kind"),
-                        "socket": _metadata(session).get("socket"), "live": why is not None,
-                        "why": why or "landed, nothing pending"})
-        notes.extend(window.notes)
-    except Exception as error:  # noqa: BLE001
-        readable = False
-        notes.append(f"OpenCode sessions unreadable ({' '.join(str(error).split())[:160]}): its sessions are unclear")
+
+    for sid in agy_ids:
+        data = room_items[sid]
+        record = agy_records.get(sid)
+        is_unk, why = _room_phase_why(sid, data)
+        if not is_unk and data.get("state") != "ended":
+            if record is not None:
+                native_why = agy_in_flight(record)
+                why = why or native_why
+            elif agy_host_err and why is None:
+                why = "unclear (Antigravity host unavailable — cannot verify)"
+        labels = (record or {}).get("labels") or {}
+        role = ("conductor" if labels.get("standing_role") == "conductor"
+                else (record or {}).get("role") or data.get("role") or data.get("kind"))
+        socket = data.get("socket") or (record or {}).get("socket")
+        out.append({"id": sid, "backend": "antigravity", "role": role, "socket": socket,
+                    "live": why is not None, "why": why or "landed, nothing pending"})
+
+    for sid in oc_ids:
+        data = room_items[sid]
+        is_unk, why = _room_phase_why(sid, data)
+        if not is_unk and data.get("state") == "open" and data.get("phase") == "done":
+            if oc_shells_err and why is None:
+                why = "unclear (OpenCode shell registry unavailable — cannot verify)"
+            elif sid in oc_shells and why is None:
+                why = "background work pending"
+        role = data.get("kind") or data.get("role")
+        socket = data.get("socket")
+        out.append({"id": sid, "backend": "opencode", "role": role, "socket": socket,
+                    "live": why is not None, "why": why or "landed, nothing pending"})
+
     return {"readable": readable, "sessions": out, "notes": notes}
 
 

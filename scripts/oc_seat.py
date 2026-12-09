@@ -7341,9 +7341,9 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 
 # @beacon[
 #   id=oc-seat@cmd_state,
-#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-room-api,
 #   kind=ast,
-#   comment=Read one stored-card lifecycle verdict through read_state and turn_end and emit seat-state/1 JSON or its canonical line; no backend phase adapter or proxy silence decides it. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
+#   comment=Read one canonical Room-backed lifecycle verdict through seat_turn.read_state and emit seat-state/1 JSON or its canonical line; no backend phase adapter or proxy silence decides it. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
 # ]
 def cmd_state(a) -> int:
     """Read-only, non-blocking lifecycle state for any Claude, OpenCode, or Antigravity seat."""
@@ -7387,9 +7387,9 @@ def _dedupe_reasons(reasons) -> list[str]:
 # @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
-#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-room-api,
 #   kind=ast,
-#   comment=Publish independent OpenCode proxy facts before the single stored-card read through read_state and turn_end, then print canonical state, deduplicated reasons and concise backend status (last message only with --tail, raw host/session diagnostics only with --diagnostics). Reuse stored session and terminal-message evidence; diagnostic history never decides phase.,
+#   comment=Publish independent OpenCode proxy facts before the single canonical Room-backed read through seat_turn.read_state, then print canonical state, deduplicated reasons and concise backend status (last message only with --tail, raw host/session diagnostics only with --diagnostics). Reuse stored session and terminal-message evidence; diagnostic history never decides phase.,
 # ]
 def cmd_info(a) -> int:
     """Print the canonical lifecycle verdict via seat_turn.read_state, then concise backend status.

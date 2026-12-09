@@ -35,28 +35,46 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
     import oc_agy
     import oc_backend
     import oc_client
+    import oc_meta
     import oc_seat
+    import seat_turn
+    from engine.meta import Meta, index
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryOpenCode
+    from engine.seats import Seats
+    from engine.store import Store
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
 
     # Claude: gone/resumable, archived, draining (alive=True!), unknown
     record = {"execution_id": ALLOCATOR_ID, "actual_model": "claude-fable-5-2", "requested_model": "claude-opus-5-5",
               "owner": "gone", "state": "exited", "last_input_uuid": "test", "native_session_state": "idle"}
-    fake_host = SimpleNamespace(call=lambda method, **_k: dict(record) if method == "state"
-                                else ({"completed": True, "status": "completed", "results": []} if method == "receipt" else []))
-    monkeypatch.setattr(oc_backend, "connect", lambda **_k: fake_host)
-    claude = standing.read_session(ALLOCATOR_ID)
-    assert claude.alive is False and claude.can_resume and claude.model == "anthropic/claude-fable-5-2"
-    assert standing.read_session(ALLOCATOR_ID, resumable=True).alive
-    record["archived"] = {"at": 10}
-    assert not standing.read_session(ALLOCATOR_ID, resumable=True).can_resume
-    record["archived"] = None
-    record["owner"] = "draining"
-    record["state"] = "exited_draining"
-    assert standing.read_session(ALLOCATOR_ID).alive is True
-    record["owner"] = "unknown"
-    record["state"] = "ownership_unknown"
-    assert standing.read_session(ALLOCATOR_ID).alive is None
 
-    # OpenCode: single read through seat_turn.turn_end (running carries evidence.session -> zero second GET)
+    def _claude_card():
+        owner = record.get("owner")
+        archived = bool(record.get("archived"))
+        if owner == "unknown" or record.get("state") == "ownership_unknown":
+            return make_card1(ALLOCATOR_ID, phase="unknown", lifetime_class="standing", updated_at=T0)
+        if owner == "draining":
+            return make_card1(ALLOCATOR_ID, phase="done", process_state="draining", lifetime_class="standing", updated_at=T0)
+        return make_card1(ALLOCATOR_ID, phase="done", owner_gone=(owner == "gone"), archived=archived,
+                          lifetime_class="standing", updated_at=T0)
+
+    def _fake_claude_call(method, **kw):
+        if method == "antigravity":
+            return oc_agy.connect(wait=False).call(method, **kw)
+        if method == "session":
+            return {"row": dict(record), "last_receipt": {"completed": True, "status": "completed", "results": []},
+                    "recovery": None}
+        if method == "state":
+            return dict(record)
+        if method == "receipt":
+            return {"completed": True, "status": "completed", "results": []}
+        return []
+
+    fake_host = SimpleNamespace(call=_fake_claude_call)
+    monkeypatch.setattr(oc_backend, "connect", lambda **_k: fake_host)
+    monkeypatch.setattr(seat_turn, "_host_client", lambda: fake_host)
+
+    # OpenCode: single read through Room + seat_turn.read_state (zero second GET)
     oc_calls = []
     oc_session = {"id": INBOX_ID, "metadata": {"agent": "quick-grok47sub-high", "model": "xai/grok-4.7"},
                   "time": {"created": int(time.time() * 1000)}}
@@ -75,6 +93,94 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
     monkeypatch.setattr(oc_seat, "oc_get", fake_get)
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
+    with Store.open() as store:
+        index.ensure(store)
+        with store.write("meta") as tx:
+            index.put_sessions(tx, [{"id": INBOX_ID, "backend": "opencode", "facts": dict(oc_session)}])
+
+    # Antigravity: owned live, owner=gone, absent, unreachable (never falls into OpenCode 404!)
+    agy_id = "agy-11111111-1111-4111-8111-111111111111"
+    agy_rec = {"execution_id": agy_id, "owner": "owned", "phase": "waiting", "agent": "quick-neon-xhigh",
+               "model": "gemini-4-neon", "reasons": ["1 background task"]}
+
+    def _agy_card():
+        try:
+            conn = oc_agy.connect(wait=False)
+            rec = conn.call("antigravity", operation="state", execution_id=agy_id)
+        except Exception:
+            return make_card1(agy_id, phase="unknown", updated_at=T0)
+        if rec is None:
+            return make_card1(agy_id, phase="gone", owner_gone=True, updated_at=T0)
+        return make_card1(agy_id, phase=rec.get("phase") or "done", owner_gone=(rec.get("owner") == "gone"),
+                          lifetime_class="job", updated_at=T0)
+
+    def _card_for(sid, **_kw):
+        if sid == ALLOCATOR_ID:
+            return _claude_card()
+        if sid == INBOX_ID:
+            return make_card1(INBOX_ID, phase="running" if INBOX_ID in active_map else "done", updated_at=T0)
+        if sid == agy_id:
+            return _agy_card()
+        raise AssertionError(sid)
+
+    monkeypatch.setattr(seat_turn, "card", _card_for)
+
+    def _open_standing_meta(**_kw):
+        cc_card = _claude_card()
+        cc_feed = MemoryClaude()
+        cc_feed.put({**record, "id": ALLOCATOR_ID, "card1": cc_card})
+
+        oc_feed = MemoryOpenCode()
+
+        def _oc_session(sid):
+            try:
+                return oc_seat.oc_get(f"/api/session/{sid}")
+            except oc_client.OpenCodeError as exc:
+                if getattr(exc, "status", None) == 404:
+                    return None
+                raise
+
+        oc_feed.session = _oc_session
+        oc_feed.card = lambda sid, **_k: make_card1(
+            sid, phase="running" if sid in active_map else "done", updated_at=T0
+        )
+
+        agy_mem = MemoryAntigravity()
+        agy_feed = HostAntigravity(agy_mem)
+
+        def _agy_session(sid):
+            conn = oc_agy.connect(wait=False)
+            rec = conn.call("antigravity", operation="state", execution_id=sid)
+            if rec is None:
+                return None
+            c = make_card1(sid, phase=rec.get("phase") or "done", owner_gone=(rec.get("owner") == "gone"),
+                           lifetime_class="job", updated_at=T0)
+            agy_mem.put(sid, **{k: v for k, v in rec.items() if k not in ("id", "execution_id")}, card1=c)
+            return HostAntigravity(agy_mem).session(sid)
+
+        agy_feed.session = _agy_session
+        s = make_meta_store(sessions=[
+            {"id": ALLOCATOR_ID, "backend": "claude", "facts": {**record, "card1": cc_card}},
+            {"id": INBOX_ID, "backend": "opencode", "facts": {**oc_session, "card1": make_card1(
+                INBOX_ID, phase="running" if INBOX_ID in active_map else "done", updated_at=T0)}},
+        ], now=T0)
+        return Meta(s, Seats(s), feeds={"claude": cc_feed, "opencode": oc_feed, "antigravity": agy_feed}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open_standing_meta)
+
+    claude = standing.read_session(ALLOCATOR_ID)
+    assert claude.alive is False and claude.can_resume and claude.model == "anthropic/claude-fable-5-2"
+    assert standing.read_session(ALLOCATOR_ID, resumable=True).alive
+    record["archived"] = {"at": 10}
+    assert not standing.read_session(ALLOCATOR_ID, resumable=True).can_resume
+    record["archived"] = None
+    record["owner"] = "draining"
+    record["state"] = "exited_draining"
+    assert standing.read_session(ALLOCATOR_ID).alive is True
+    record["owner"] = "unknown"
+    record["state"] = "ownership_unknown"
+    assert standing.read_session(ALLOCATOR_ID).alive is None
+
     got_running = standing.read_session(INBOX_ID)
     assert got_running == standing.SessionReading(True, "alive (running)", "quick-grok47sub-high", "xai/grok-4.7")
     assert oc_calls.count(f"/api/session/{INBOX_ID}") == 1
@@ -89,17 +195,16 @@ def test_read_both_backends_without_guessing_missing_or_legacy_agents(monkeypatc
     monkeypatch.setattr(oc_seat, "oc_get", lambda *_a, **_k: (_ for _ in ()).throw(ConnectionError("503")))
     assert standing.read_session(INBOX_ID).alive is None
 
-    # Antigravity: owned live, owner=gone, absent, unreachable (never falls into OpenCode 404!)
-    agy_id = "agy-11111111-1111-4111-8111-111111111111"
-    agy_rec = {"execution_id": agy_id, "owner": "owned", "phase": "waiting", "agent": "quick-neon-xhigh",
-               "model": "gemini-4-neon", "reasons": ["1 background task"]}
-    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(call=lambda *_a, **_k: agy_rec))
+    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(
+        call=lambda _m, operation=None, **_p: {"rows": [agy_rec]} if operation == "select" else (
+            None if operation == "receipt" else agy_rec)))
     got_agy = standing.read_session(agy_id)
     assert got_agy == standing.SessionReading(True, "alive (waiting)", "quick-neon-xhigh", "antigravity/gemini-4-neon")
     agy_rec["owner"], agy_rec["phase"] = "gone", "done"
     gone_agy = standing.read_session(agy_id)
     assert gone_agy.alive is False and gone_agy.can_resume is False
-    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(call=lambda *_a, **_k: None))
+    monkeypatch.setattr(oc_agy, "connect", lambda **_k: SimpleNamespace(
+        call=lambda _m, operation=None, **_p: {"rows": []} if operation == "select" else None))
     assert standing.read_session(agy_id).alive is False
     monkeypatch.setattr(oc_agy, "connect", lambda **_k: (_ for _ in ()).throw(
         oc_backend.SeatError("❌ no host", oc_backend.EXIT_NO_HOST)))
@@ -135,19 +240,56 @@ def agy_record(**fields) -> dict:
 
 
 def agy_host(monkeypatch, record: dict | None = None, *, error: Exception | None = None) -> list:
-    """Patch the native host and record every OpenCode read: an agy- session must never fall through to one."""
+    """Patch the native host + real Room/Meta boundary and record every OpenCode read: an agy- session never falls through."""
     import oc_agy
     import oc_client
+    import oc_meta
+    import seat_turn
+    from engine.meta import Meta
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
 
+    rec = record or agy_record()
     if error is not None:
         def connect(*_a, **_k):
             raise error
     else:
-        host = FakeAgyHost(record or agy_record())
+        host = FakeAgyHost(rec)
 
         def connect(*_a, **_k):
             return host
+
+    def _card_for():
+        if error is not None or rec.get("owner") == "unknown":
+            return make_card1(AGY_ID, phase="unknown", lifetime_class="manager", updated_at=T0)
+        lclass = "manager" if rec.get("role") == "Manager" else "job"
+        ph = "done" if rec.get("owner") == "gone" else (rec.get("phase") or "done")
+        return make_card1(AGY_ID, phase=ph, owner_gone=(rec.get("owner") == "gone"),
+                          lifetime_class=lclass, updated_at=T0)
+
+    def _open_agy_meta(**_kw):
+        agy_mem = MemoryAntigravity()
+        agy_feed = HostAntigravity(agy_mem)
+        if error is not None:
+            def _boom(*_a, **_k):
+                raise error
+            agy_feed.session = _boom
+        else:
+            c = _card_for()
+            agy_mem.put(AGY_ID, **{k: v for k, v in rec.items() if k not in ("id", "execution_id")},
+                        occupied=(rec.get("owner") != "gone"), card1=c)
+        s = make_meta_store(
+            sessions=[] if error is not None else [{"id": AGY_ID, "backend": "antigravity",
+                                                    "facts": {**rec, "card1": _card_for()}}],
+            silent_feeds=("antigravity",) if error is not None else (),
+            now=T0,
+        )
+        return Meta(s, Seats(s), feeds={"antigravity": agy_feed}, clock=lambda: T0)
+
     monkeypatch.setattr(oc_agy, "connect", connect)
+    monkeypatch.setattr(oc_meta, "open_meta", _open_agy_meta)
+    monkeypatch.setattr(seat_turn, "card", lambda sid, **_k: _card_for())
     looked = []
     monkeypatch.setattr(oc_client, "oc_request", lambda *a, **k: (looked.append((a, k)), (404, {}))[1])
     return looked

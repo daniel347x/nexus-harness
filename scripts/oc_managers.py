@@ -132,15 +132,17 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
 
 # @beacon[
 #   id=opc-manager@read_conversations,
-#   slice_labels=opc-manager,
+#   slice_labels=opc-manager,opc-room-api,
 #   kind=ast,
-#   comment=Discovers Claude and Antigravity Managers by stored role selection and OpenCode Managers by typed session identity, with typed Manager numbers and independent backend coverage; worker forks never enter the directory.,
+#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), joining native host records, typed SessionNames and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
 # ]
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
-    """Manager inventory by stored role, never native transcript or display title; `records` supplies Claude rows."""
+    """Manager inventory backed by canonical Room state plus exact-SID native Manager labels; `records` supplies Claude rows."""
     import oc_backend
     import oc_doorbells
-    from oc_client import oc_get, oc_list
+    import oc_meta
+    from engine.meta.views import format_coverage, is_silent
+    from oc_client import oc_list
     convs: dict[str, dict] = {}
     ok = {"claude": False, "opencode": False, "antigravity": False}
     notes: list[str] = []
@@ -148,46 +150,136 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
     names, read_label = pane[0], pane[1]
     session_numbers = pane[2] if len(pane) > 2 else {}
     from claude_headless.client import HostError
+
+    room_ok = False
+    room_by_id: dict[str, dict] = {}
+    typed_cov: dict[str, dict] = {}
+    room_err = ""
+
+    def _project_claude(r_item: dict | None, native_rec: dict) -> tuple[str, bool | None]:
+        if r_item is None or r_item.get("state") == "unknown" or r_item.get("phase") in (None, "unknown"):
+            return "ownership unknown", None
+        if r_item.get("state") == "ended" or r_item.get("phase") == "gone":
+            return "ended", False
+        if r_item.get("state") == "closed":
+            return "process ended (a steer resumes it)", False
+        if r_item.get("phase") in ("starting", "running", "recovering"):
+            return "busy", True
+        tasks = native_rec.get("background_tasks") or {}
+        if tasks:
+            return f"idle ({len(tasks)} background task(s))", False
+        if r_item.get("phase") == "waiting":
+            return "idle (background tasks)", False
+        return "idle", False
+
+    def _project_agy(r_item: dict | None) -> tuple[str, bool | None]:
+        if r_item is None or r_item.get("state") == "unknown" or r_item.get("phase") in (None, "unknown"):
+            return "ownership or work unknown", None
+        if r_item.get("state") == "ended" or r_item.get("phase") == "gone":
+            return "ended", False
+        if r_item.get("state") == "closed":
+            return "process ended (a steer resumes it)", False
+        if r_item.get("phase") in ("starting", "running", "recovering"):
+            return "busy", True
+        if r_item.get("phase") == "waiting":
+            return "idle (background tasks)", False
+        return "idle", False
+
+    def _project_oc(r_item: dict | None) -> bool | None:
+        if r_item is None or r_item.get("state") == "unknown" or r_item.get("phase") in (None, "unknown"):
+            return None
+        if r_item.get("state") == "open" and r_item.get("phase") in ("starting", "running", "recovering"):
+            return True
+        return False
+
     try:
-        from oc_claude_view import asked_rows, observer_call
-        if records is None:   # the Managers only, any age (inventory by role), never every record
-            host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
-            records = asked_rows(observer_call(host), "role", ["Manager"])
-        for eid, scope in oc_doorbells.manager_scopes(records, names, read_label,
-                                                      session_numbers=session_numbers).items():
-            r = scope["record"]
-            convs[eid] = conversation(eid, "claude", scope, *claude_status(r),
-                                      r.get("last_activity_at") or r.get("first_launched_at"))
-        ok["claude"] = True
-    except (oc_backend.SeatError, OSError, HostError) as e:
-        notes.append(f"Claude host UNKNOWN ({str(e).splitlines()[0][:120]}): Claude Manager conversations not listed")
-    try:
-        import oc_agy
-        host = oc_agy.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
-        for eid, scope in oc_doorbells.manager_scopes(oc_agy.select(host, "role", "Manager"), names,
-                                                      session_numbers=session_numbers).items():
-            r = scope["record"]
-            convs[eid] = conversation(eid, "antigravity", scope, *agy_status(r), r.get("recency") or r.get("created"))
-        ok["antigravity"] = True
-    except (oc_backend.SeatError, OSError, HostError, ValueError) as e:
-        notes.append(f"Antigravity host UNKNOWN ({str(e).splitlines()[0][:120]}): native Manager conversations not listed")
-    try:
-        sessions = oc_list("/api/session", timeout=20, deadline=time.monotonic() + 30)
-        if not isinstance(sessions, list):
-            raise ValueError("unexpected session list response")
-        try:
-            active = set(oc_get("/api/session/active", timeout=20) or {})
-        except Exception:  # noqa: BLE001
-            active = None
-            notes.append("OpenCode busy/idle UNKNOWN")
-        for sid, scope in oc_doorbells.opencode_managers(sessions).items():
-            t = scope["record"].get("time") or {}
-            busy = None if active is None else sid in active
-            convs[sid] = conversation(sid, "opencode", scope, {True: "busy", False: "idle"}.get(busy, "busy/idle UNKNOWN"),
-                                      busy, (t.get("updated") or t.get("created") or 0) / 1000 or None)
-        ok["opencode"] = True
-    except Exception as e:  # noqa: BLE001 — an unreadable backend is not an empty one
-        notes.append(f"OpenCode sessions UNKNOWN ({str(e)[:120]}): OpenCode Manager conversations not listed")
+        with oc_meta.open_room() as room:
+            room_rows, room_pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
+            room_by_id = {r["id"]: r for r in room_rows if r.get("id")}
+            typed_cov = oc_meta._room_typed_coverage(room, room_pages, listing=True)
+            if is_silent(typed_cov.get("store")) or any((p.get("coverage") or {}).get("store", "ok") != "ok" for p in room_pages):
+                room_err = format_coverage(typed_cov.get("store")) or "store unavailable"
+            else:
+                room_ok = True
+
+            def _ensure_room_item(sid: str) -> dict | None:
+                if sid in room_by_id:
+                    return room_by_id[sid]
+                ans = room.session(sid)
+                if (ans.get("error") or {}).get("code") == "not_found":
+                    return None
+                data = ans.get("data")
+                if isinstance(data, dict):
+                    room_by_id[sid] = data
+                    return data
+                return None
+
+            if not room_ok:
+                notes.append(f"Room session inventory UNKNOWN ({room_err}): Manager conversations not listed")
+                return convs, ok, notes
+
+            if is_silent(typed_cov.get("claude")):
+                notes.append(f"Claude host UNKNOWN ({format_coverage(typed_cov['claude'])}): Claude Manager conversations not listed")
+            else:
+                try:
+                    from oc_claude_view import asked_rows, observer_call
+                    if records is None:   # the Managers only, any age (inventory by role), never every record
+                        host = oc_backend.connect(os.environ.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
+                        records = asked_rows(observer_call(host), "role", ["Manager"])
+                    for eid, scope in oc_doorbells.manager_scopes(records, names, read_label,
+                                                                  session_numbers=session_numbers).items():
+                        r = scope["record"]
+                        r_item = _ensure_room_item(eid)
+                        active_at = r.get("last_activity_at") or r.get("first_launched_at") or (
+                            (r_item or {}).get("recency") or (r_item or {}).get("created"))
+                        convs[eid] = conversation(eid, "claude", scope, *_project_claude(r_item, r), active_at)
+                    ok["claude"] = True
+                except (oc_backend.SeatError, OSError, HostError) as e:
+                    notes.append(f"Claude host UNKNOWN ({str(e).splitlines()[0][:120]}): Claude Manager conversations not listed")
+
+            if is_silent(typed_cov.get("antigravity")):
+                notes.append(f"Antigravity host UNKNOWN ({format_coverage(typed_cov['antigravity'])}): native Manager conversations not listed")
+            else:
+                try:
+                    import oc_agy
+                    host = oc_agy.connect(os.environ.get("AGY_CONTEXT_HOST_SOCKET") or None, wait=False)
+                    agy_records = list(oc_agy.select(host, "role", "Manager") or ())
+                    for eid, scope in oc_doorbells.manager_scopes(agy_records, names,
+                                                                  session_numbers=session_numbers).items():
+                        r = scope["record"]
+                        r_item = _ensure_room_item(eid)
+                        active_at = r.get("recency") or r.get("created") or (
+                            (r_item or {}).get("recency") or (r_item or {}).get("created"))
+                        convs[eid] = conversation(eid, "antigravity", scope, *_project_agy(r_item), active_at)
+                    ok["antigravity"] = True
+                except (oc_backend.SeatError, OSError, HostError, ValueError) as e:
+                    notes.append(f"Antigravity host UNKNOWN ({str(e).splitlines()[0][:120]}): native Manager conversations not listed")
+
+            if is_silent(typed_cov.get("opencode")):
+                notes.append(f"OpenCode sessions UNKNOWN ({format_coverage(typed_cov['opencode'])}): OpenCode Manager conversations not listed")
+            else:
+                try:
+                    sessions = oc_list("/api/session", timeout=20, deadline=time.monotonic() + 30)
+                    if not isinstance(sessions, list):
+                        raise ValueError("unexpected session list response")
+                    oc_unknown_noted = False
+                    for sid, scope in oc_doorbells.opencode_managers(sessions).items():
+                        t = scope["record"].get("time") or {}
+                        r_item = _ensure_room_item(sid)
+                        busy = _project_oc(r_item)
+                        if busy is None and not oc_unknown_noted:
+                            oc_unknown_noted = True
+                            notes.append("OpenCode busy/idle UNKNOWN")
+                        active_at = (t.get("updated") or t.get("created") or 0) / 1000 or (
+                            (r_item or {}).get("recency") or (r_item or {}).get("created") or None)
+                        convs[sid] = conversation(sid, "opencode", scope,
+                                                  {True: "busy", False: "idle"}.get(busy, "busy/idle UNKNOWN"),
+                                                  busy, active_at)
+                    ok["opencode"] = True
+                except Exception as e:  # noqa: BLE001 — an unreadable backend is not an empty one
+                    notes.append(f"OpenCode sessions UNKNOWN ({str(e)[:120]}): OpenCode Manager conversations not listed")
+    except Exception as e:  # noqa: BLE001 — unreadable Room never restores native lifecycle
+        notes.append(f"Room session inventory UNKNOWN ({str(e)[:120]}): Manager conversations not listed")
     return convs, ok, notes
 
 
@@ -368,21 +460,62 @@ def read_own(backend: str | None, cid: str):
 
 # @beacon[
 #   id=oc-managers@caller_identity,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Identify the actual caller from its runtime identity and one own-record read: typed Managers on each runtime, scoped Manager-fork relays, Conductors workers and helpers; an unread native identity remains its own session, never Dan or a guessed Manager.,
+#   comment=Identify the actual caller from its runtime identity, canonical Room session/program/holder acquisition and native own-record launch-label supplement: typed Managers on each runtime, scoped Manager-fork relays, Conductors, workers and helpers; an unread native identity remains its own session, never Dan or a guessed Manager.,
 # ]
 def caller_identity(env=None, *, runtime: str | None = "auto", convs: dict | None = None, ok: dict | None = None,
                     read=None) -> dict:
-    """identity_of the calling conversation. `convs`/`ok` (read_conversations) settle a Manager without a read; with
-    none, the own record decides (native role Manager, or OpenCode is_manager_session). `read` replaces read_own."""
+    """identity_of the calling conversation. `convs`/`ok` (read_conversations) settle a Manager without a read;
+    otherwise canonical session/program/holder facts come from Room joined with the native own-record supplement."""
     import oc_doorbell
+    import oc_meta
     env = os.environ if env is None else env
     rt = oc_doorbell.nearest_runtime(env) if runtime == "auto" else runtime
     caller = caller_of(convs or {}, ok or {}, env, rt)
     record = None
     if caller["conversation"] and not caller["manager"]:
-        record = (read or read_own)(caller["backend"], caller["conversation"])
+        cid = caller["conversation"]
+        room_data, room_holder = None, None
+        try:
+            with oc_meta.open_room() as room:
+                s_ans = room.session(cid)
+                if (s_ans.get("error") or {}).get("code") != "not_found" and isinstance(s_ans.get("data"), dict):
+                    room_data = s_ans["data"]
+                    prog = room_data.get("program")
+                    if prog:
+                        p_ans = room.program(prog)
+                        holder = (p_ans.get("data") or {}).get("holder")
+                        if isinstance(holder, dict):
+                            room_holder = holder
+        except Exception:  # noqa: BLE001 — unreadable Room leaves record supplement to decide unread/identity
+            room_data = None
+        record = (read or read_own)(caller["backend"], cid)
+        if isinstance(record, dict) and isinstance(room_data, dict):
+            merged = dict(record)
+            if caller.get("backend") in ("claude", "antigravity"):
+                if room_data.get("program"):
+                    merged["program"] = room_data["program"]
+                if room_data.get("socket"):
+                    merged["socket"] = room_data["socket"]
+                if room_data.get("parent"):
+                    merged["parent"] = room_data["parent"]
+                if room_holder and room_holder.get("session") == cid and room_holder.get("number"):
+                    labels = dict(merged.get("labels") or {})
+                    labels.setdefault("registry_n", room_holder["number"])
+                    merged["labels"] = labels
+            else:
+                md = dict(merged.get("metadata") or {})
+                if room_data.get("program"):
+                    md["program"] = room_data["program"]
+                if room_data.get("socket"):
+                    md["socket"] = room_data["socket"]
+                if room_data.get("parent"):
+                    md["parent_seat"] = room_data["parent"]
+                if room_holder and room_holder.get("session") == cid and room_holder.get("number"):
+                    md.setdefault("conductor_n", room_holder["number"])
+                merged["metadata"] = md
+            record = merged
     return as_inbox(identity_of(caller, record))
 
 

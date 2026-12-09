@@ -1793,18 +1793,35 @@ class Runtime:
                 agent, _, _ = oc_seat.worker_seat(agent, program=program, closure=closure, row=row)
         return oc_seat.start_quick(agent=agent, socket=socket, program=program, launcher="oc_relay", row=row)
 
+    # @beacon[
+    #   id=oc-relay@Runtime.find_session,
+    #   slice_labels=opc-relay-series,opc-room-api,
+    #   kind=ast,
+    #   comment=Find a socket's newest canonical session across Claude, OpenCode and Neon by paging Room.socket; return known(None) only with complete coverage and Evidence("unknown") on silent coverage or lookup failure.,
+    # ]
     def find_session(self, socket) -> Evidence:
-        import oc_seat
+        import oc_meta
         import oc_stamp
+        from engine.meta.views import any_silent, unread as coverage_unread
         try:
             target = oc_stamp.ap_handle(socket)
-            sessions = [s for s in oc_seat.oc_sessions()
-                        if oc_stamp.ap_handle((s.get("metadata") or {}).get("socket")) == target]
-            sessions += oc_seat.oc_claude.sessions_on_socket(socket)
-            def created(s):
-                return (s.get("time") or {}).get("created", 0) or s.get("created", 0) * 1000
-            newest = max(sessions, key=created, default={})
-            return known(newest.get("execution_id") or newest.get("id"))
+            if not target:
+                return Evidence("unknown", detail=f"Session lookup failed: invalid socket {socket!r}")
+            with oc_meta.open_room() as room:
+                rows, pages = oc_meta._room_pages(lambda cursor: room.socket(target, cursor=cursor))
+                if all((p.get("error") or {}).get("code") == "not_found" for p in pages):
+                    return known(None)
+                err = next((p.get("error") for p in pages if p.get("error")), None)
+                if err or any((p.get("coverage") or {}).get("store", "ok") != "ok" for p in pages):
+                    msg = (err or {}).get("message") or "Room socket lookup unavailable"
+                    return Evidence("unknown", detail=f"Session lookup failed: {msg}")
+                cov = oc_meta._room_typed_coverage(room, pages, listing=True)
+                if any_silent(cov) or (not rows and coverage_unread(cov)):
+                    return Evidence("unknown", detail=f"Session lookup incomplete: unread {', '.join(coverage_unread(cov)) or 'silent'}")
+            if not rows:
+                return known(None)
+            newest = max(rows, key=lambda r: (r.get("created") or 0, str(r.get("id") or "")))
+            return known(newest.get("id"))
         except Exception as exc:
             return Evidence("unknown", detail=f"Session lookup failed: {exc}")
 
@@ -1815,15 +1832,73 @@ class Runtime:
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             return oc_seat.finish_first_input(sid)
 
+    # @beacon[
+    #   id=oc-relay@Runtime.first_input_witness,
+    #   slice_labels=opc-relay-series,opc-room-api,
+    #   kind=ast,
+    #   comment=Read-only first-input admission witness across Claude, OpenCode and Neon: preserves existing Claude/OpenCode checks and for Neon checks every recorded candidate input UUID against exact accepted durable native receipts until a valid witness or exhaustion; phase or occupancy alone never proves input acceptance.,
+    # ]
     def first_input_witness(self, sid) -> dict:
         """Read-only: does this session already hold an accepted input? → {"present", "id", "read"}. It never
         sends and never raises; a failed read is `present: False`. OpenCode: accepted-input evidence only — an
         inbox item or a history user message whose top-level id is a msg_ string (an inbox holds only admitted
         prompts; being busy alone is no evidence). Claude: a recorded input (last_input_uuid, or a pending one)
         while the adapter's phase reads running, waiting, recovering or done — an attention, unknown or starting
-        phase is not evidence."""
+        phase is not evidence. Antigravity/Neon: stored state candidate input UUIDs verified against an exact
+        accepted, durable native receipt for that execution_id and message_uuid."""
         import oc_seat
         try:
+            if sid.startswith("agy-"):
+                import oc_agy
+                conn = oc_agy.connect(wait=False)
+                rec = oc_agy.state(conn, sid)
+                if not isinstance(rec, dict):
+                    return {"present": False, "id": None, "read": "antigravity state: no matched record"}
+                candidates: list[str] = []
+                seen: set[str] = set()
+
+                def _add_candidate(val) -> None:
+                    if isinstance(val, str):
+                        text = val.strip()
+                        if text and text not in seen:
+                            seen.add(text)
+                            candidates.append(text)
+
+                _add_candidate(rec.get("last_input_uuid"))
+                for item in (rec.get("pending_message_uuids") or ()):
+                    _add_candidate(item)
+                for item in (rec.get("pending_inputs") or ()):
+                    if isinstance(item, dict):
+                        _add_candidate(item.get("message_uuid") or item.get("id"))
+                    else:
+                        _add_candidate(item)
+                if not candidates:
+                    return {"present": False, "id": None, "read": "antigravity state: no recorded input candidate"}
+                last_reason = "no accepted durable receipt"
+                for mid in candidates:
+                    try:
+                        receipt = conn.call("antigravity", operation="receipt", execution_id=sid, message_uuid=mid)
+                    except Exception as exc:  # noqa: BLE001 — try remaining recorded candidates
+                        last_reason = f"receipt {mid} unreadable: {type(exc).__name__}"
+                        continue
+                    if (
+                        isinstance(receipt, dict)
+                        and receipt.get("execution_id") == sid
+                        and receipt.get("message_uuid") == mid
+                        and receipt.get("accepted") is True
+                        and receipt.get("durable") is True
+                        and (
+                            receipt.get("accepted_at") is not None
+                            or receipt.get("status") in ("accepted", "admitted")
+                        )
+                    ):
+                        return {
+                            "present": True,
+                            "id": mid,
+                            "read": f"antigravity receipt: input {mid} accepted and durable",
+                        }
+                    last_reason = f"receipt {mid} did not prove accepted durable admission"
+                return {"present": False, "id": None, "read": f"antigravity receipt: {last_reason}"}
             if sid.startswith("cc-"):
                 st = oc_seat.oc_claude.status(sid)
                 record = st.get("record") or {}
