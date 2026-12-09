@@ -716,7 +716,7 @@ class Labels:
 
     def program(self, key):
         if key.startswith('lane:'):
-            return self.lib.usage.LANE_NAMES.get(key[5:], key[5:])
+            return self.lib.usage.lane_title(key[5:])
         return self.names.get(key) or 'Title unavailable'
 
     def root(self, root):
@@ -1590,7 +1590,6 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
     index = {key: n for n, key in enumerate(order)}
     model_order = sorted(models, key=lambda key: (-models[key], key))
     model_index = {key: n for n, key in enumerate(model_order)}
-    lanes = lib.usage.LANE_NAMES
 
     programs, older = {}, 0
     for key, (ptok, ptrips, punknown, plast) in prog_totals.items():
@@ -1601,7 +1600,7 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
         pmods = sorted([index[role], model_index[mkey], tok] for (role, mkey), tok in prog_models.get(key, {}).items() if tok)
         programs[key] = {
             'lane': key.startswith('lane:'),
-            'label': lanes.get(key[5:], key[5:]) if key.startswith('lane:') else None,
+            'label': lib.usage.lane_title(key[5:]) if key.startswith('lane:') else None,
             'tokens': ptok, 'trips': ptrips, 'usageUnknown': punknown,
             'cells': cells, 'models': pmods,
         }
@@ -1642,7 +1641,7 @@ def _gauges(conn, lib, directory, plan_, window, frontier):
             'programs': programs, 'sessions': sessions,
             'models': [{'key': key, 'label': 'model unknown' if key == '~none' else key, 'tag': MISSING if key == '~none' else 'value',
                         'tokens': models[key]} for key in model_order],
-            'standing': {'lane:' + lane: lanes[lane] for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
+            'standing': {'lane:' + lane: lib.usage.lane_title(lane) for lane in sorted(set(lib.usage.STANDING_ROOTS.values()))},
             'known': known,
             'total': {'tokens': total_tokens, 'trips': total_trips, 'sessions': len(total_sessions)},
         },
