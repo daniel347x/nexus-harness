@@ -6,7 +6,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import threading
 import time
 from types import MappingProxyType
@@ -14,6 +13,8 @@ import uuid
 
 import oc_history_settings
 import oc_seal_ledger
+import pane_room
+from engine.store import Store
 from program_cards import GROUPS, QUIET_GRACE, core_of, group
 
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
@@ -225,16 +226,17 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
 
 
 class _EnginePauseCache:
-    """Cheap read-only change-mark cache over Program Core's SQLite store for pauses in force.
+    """Cheap read-only Room cache over Program Core's index for pauses in force.
 
-    Checks PRAGMA data_version first (~0.01 ms); when the engine store moved (e.g. session heartbeats),
-    inspects only the few meta_programs rows carrying a pause record and their legs/sessions/tenures marks
-    (~4 ms) and calls meta.program(handle) on those candidates only when a pause witness actually changed.
+    Checks PRAGMA data_version first; when the store moved, reads pause candidates and
+    their legs, sessions and tenures through engine.meta.index. Reuses the cached Room's
+    Meta program reader only when a pause witness changed, never on unrelated writes.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
         self._conn = None
+        self._room = None
         self._conn_id = None
         self._data_mark = None
         self._pause_witness = None
@@ -242,95 +244,95 @@ class _EnginePauseCache:
         self._token = 0
 
     def _close_conn(self):
-        if self._conn is not None:
+        if self._room is not None:
+            pane_room.close_room(self._room)
+        elif self._conn is not None:
             try:
                 self._conn.close()
             except Exception:  # noqa: BLE001
                 pass
-            self._conn = None
-            self._conn_id = None
+        self._room = None
+        self._conn = None
+        self._conn_id = None
 
-    def _connection(self, db_path: Path):
-        try:
-            st = os.stat(db_path)
-        except OSError:
+    def _connection(self, db_path: Path) -> tuple[Store | None, tuple | None]:
+        cid = pane_room.store_identity(db_path)
+        if cid is None:
             self._close_conn()
             return None, None
-        cid = (str(db_path), st.st_dev, st.st_ino)
         if self._conn is None or self._conn_id != cid:
             self._close_conn()
-            conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True,
-                                   isolation_level=None, timeout=5, check_same_thread=False)
-            self._conn, self._conn_id = conn, cid
+            room = pane_room.open_room(db_path)
+            if room is None:
+                return None, None
+            self._room = room
+            self._conn = room.store
+            self._conn_id = cid
         return self._conn, cid
 
     def all_paused(self, db_path: Path, seals_stamp):
         """Return (token, MappingProxyType({core: frozen_pause})) for every paused program in Program Core."""
         with self._lock:
             try:
-                conn, cid = self._connection(db_path)
-                if conn is None:
+                store, cid = self._connection(db_path)
+                if store is None:
                     if self._all_paused:
-                        self._all_paused = MappingProxyType({})
-                        self._pause_witness = None
-                        self._data_mark = None
                         self._token += 1
+                    self._all_paused = MappingProxyType({})
+                    self._pause_witness = None
+                    self._data_mark = None
                     return self._token, self._all_paused
-                dv = conn.execute('PRAGMA data_version').fetchone()[0]
+                dv = store.read('PRAGMA data_version')[0][0]
                 data_mark = (cid, dv, seals_stamp)
                 if data_mark == self._data_mark:
                     return self._token, self._all_paused
-                has_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"
-                ).fetchone()
-                if not has_table:
+                from engine.meta import index
+                if not index.present(store):
                     witness = ('no_table', seals_stamp)
                     candidates = ()
                 else:
-                    rows = conn.execute(
-                        "SELECT handle, core, version, updated_at, json_extract(records, '$.pause') "
-                        "FROM meta_programs "
-                        "WHERE records IS NOT NULL AND (json_valid(records) = 0 OR json_extract(records, '$.pause') IS NOT NULL) "
-                        "ORDER BY handle"
-                    ).fetchall()
+                    rows = index.programs(store)
+                    selected = [r for r in rows if r.get('records') is not None
+                                and (not isinstance(r.get('records'), dict) or r['records'].get('pause') is not None)]
                     details = []
-                    for handle, core_val, ver, upd, p_json in rows:
-                        leg_m = conn.execute(
-                            'SELECT count(*), max(dispatched_at), max(started_at), max(landed_at), max(read_at) '
-                            'FROM meta_legs WHERE program=?', (handle,)
-                        ).fetchone()
-                        ses_m = conn.execute(
-                            'SELECT count(*), max(version), max(updated_at), sum(busy) '
-                            'FROM meta_sessions WHERE program=?', (handle,)
-                        ).fetchone()
-                        ten_m = conn.execute(
-                            'SELECT count(*), max(number) FROM meta_tenures WHERE program=?', (handle,)
-                        ).fetchone()
-                        details.append((handle, core_val, ver, upd, p_json, tuple(leg_m), tuple(ses_m), tuple(ten_m)))
+                    for r in selected:
+                        handle, core_val, ver, upd = r['handle'], r.get('core'), r.get('version'), r.get('updated_at')
+                        records = r.get('records')
+                        pause_rec = records.get('pause') if isinstance(records, dict) else records
+                        legs = index.legs(store, handle)
+                        leg_m = (
+                            len(legs),
+                            max((l.get('dispatched_at') for l in legs if l.get('dispatched_at') is not None), default=None),
+                            max((l.get('started_at') for l in legs if l.get('started_at') is not None), default=None),
+                            max((l.get('landed_at') for l in legs if l.get('landed_at') is not None), default=None),
+                            max((l.get('read_at') for l in legs if l.get('read_at') is not None), default=None),
+                        )
+                        sess = index.sessions(store, program=handle)
+                        ses_m = (
+                            len(sess),
+                            max((s.get('version') for s in sess if s.get('version') is not None), default=None),
+                            max((s.get('updated_at') for s in sess if s.get('updated_at') is not None), default=None),
+                            sum(int(bool(s.get('busy'))) for s in sess) if sess else None,
+                        )
+                        tens = index.tenures(store, handle)
+                        ten_m = (len(tens), max((t.get('number') for t in tens if t.get('number') is not None), default=None))
+                        details.append((handle, core_val, ver, upd, _freeze(pause_rec), leg_m, ses_m, ten_m))
                     witness = (tuple(details), seals_stamp)
-                    candidates = tuple((r[0], r[1]) for r in rows)
+                    candidates = tuple((r['handle'], r.get('core')) for r in selected)
                 self._data_mark = data_mark
                 if witness == self._pause_witness:
                     return self._token, self._all_paused
                 found = {}
-                if candidates:
-                    from engine.meta import Meta
-                    from engine.store import Store
-                    store = Store.reader(db_path)
+                for handle, _core_val in candidates:
                     try:
-                        meta = Meta(store)
-                        for handle, _core_val in candidates:
-                            try:
-                                view = meta.program(handle)
-                            except Exception:  # noqa: BLE001
-                                continue
-                            if view.status == 'paused' and (view.pause or {}).get('in_force'):
-                                try:
-                                    found[core_of(handle)] = view.pause
-                                except ValueError:
-                                    continue
-                    finally:
-                        store.close()
+                        view = self._room.meta.program(handle)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if view.status == 'paused' and (view.pause or {}).get('in_force'):
+                        try:
+                            found[core_of(handle)] = view.pause
+                        except ValueError:
+                            continue
                 frozen = _freeze(found)
                 self._pause_witness = witness
                 if frozen != self._all_paused:
@@ -448,6 +450,14 @@ def _plain(value):
     return value
 
 
+def _safe_core(handle):
+    """Ignore an index handle that cannot identify a program card core."""
+    try:
+        return core_of(handle)
+    except ValueError:
+        return None
+
+
 def _normalize_seals(seals):
     """Normalize a seals dict (or cached builder seal bundle) into (frozen_seals, frozen_queue_entries)."""
     if isinstance(seals, dict) and seals.get('_cached_seals'):
@@ -508,16 +518,17 @@ class Snapshot:
 
 # @beacon[
 #   id=opc-pane@pane_program_cards.snapshot,
-#   slice_labels=opc-programs,opc-host-callers,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=The builder's local-only evidence join indexes liveness once by core, reuses pre-read/cached input stores and unchanged core projections, and records the earliest future quiet-grace crossing so idle laps skip work until an input or grace deadline moves. Never called by an HTTP request.,
+#   comment=The builder's immutable evidence join reuses cached local inputs and Room program name/kind fallbacks only, preserving authored card sections and the public schema. Tracks quiet-grace crossings and unchanged core witnesses; never called by an HTTP request.,
 # ]
 def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
-             _stored=None, _stars=None, _ledger=None, _live=None, _seals_norm=None):
+             _stored=None, _stars=None, _ledger=None, _live=None, _seals_norm=None, _room_facts=None):
     """Build one immutable projection on the builder thread; project changed cores only.
 
     The input witness contains exactly the facts the existing card rule reads. The quiet
     grace is also a fact: crossing it changes a group without a new file or evidence row.
+    Cached Room facts supply only missing titles and kinds; authored card state stays local.
     No published object is mutated, including when the next lap reuses its projections.
     """
     from engine.meta import rules
@@ -553,7 +564,10 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
             crossing = quiet_since + QUIET_GRACE
             next_quiet = crossing if next_quiet is None else min(next_quiet, crossing)
         seal = ledger.get(identity)
-        witness = _freeze((card, entry, live, quiet_since, seal, pauses.get(identity), crossed))
+        room_fact = (_room_facts or {}).get(identity)
+        room_fallback = (room_fact.get('name'), room_fact.get('kind')) if isinstance(
+            room_fact, (dict, MappingProxyType)) else None
+        witness = _freeze((card, entry, live, quiet_since, seal, pauses.get(identity), crossed, room_fallback))
         witnesses[identity] = witness
         if previous is not None and previous.witnesses.get(identity) == witness:
             programs[identity] = previous.programs[identity]
@@ -567,8 +581,9 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
         key, reason = group(card_plain or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
                             pause=pause_plain)
         programs[identity] = _freeze({
-            'core': identity, 'title': card_plain.get('title') or identity,
-            'kind': card_plain.get('kind'), 'group': key, 'reason': reason, 'live': live,
+            'core': identity, 'title': card_plain.get('title') or (room_fallback[0] if room_fallback else None) or identity,
+            'kind': card_plain.get('kind') or (room_fallback[1] if room_fallback else None),
+            'group': key, 'reason': reason, 'live': live,
             'sealed': outcome is not None, 'seal_outcome': outcome,
             'sealed_at': (seal or {}).get('sealed_at') if outcome else None,
             'mark': mark, 'starred': entry is not None,
@@ -592,12 +607,15 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
 
 # @beacon[
 #   id=opc-pane@SnapshotBuilder,
-#   slice_labels=opc-programs,opc-host-callers,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One program-cards-builder thread compares cheap version/change marks on each input store (cards folder/files, pins file, UniverseEvidence tuple identity, seal ledger/queue/scan, Program Core PRAGMA data_version + pause candidates, and quiet-grace deadlines) before reading. Idle laps skip full re-reads and reprojection completely; partial laps reread only moved inputs and publish one immutable revision for every tab. No request thread joins evidence and no old full-read path remains.,
+#   comment=One builder thread caches read-only pane_room readers and Room.program index-only facts, with title/kind fallbacks only. Cheap input and program witnesses plus the engine.meta.index pause scan skip Room/Meta program reads and reprojection on idle or unrelated writes; publishes one immutable revision for every tab.,
 # ]
 class SnapshotBuilder:
-    """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
+    """The sole snapshot writer, caching read-only Room facts for title/kind fallbacks.
+
+    Other Room facts stay private; HTTP readers take a pointer and copy at most 100 cores.
+    """
     def __init__(self, cards, pins, evidence, *, pauses=None, seals=None, interval=1):
         self.cards, self.pins, self.evidence = cards, pins, evidence
         self.pauses, self.seals, self.interval = pauses, seals, interval
@@ -619,6 +637,24 @@ class SnapshotBuilder:
         self._seals_token, self._seals_norm_cache = None, None
         self._pauses_cache = None
         self._pauses_cores = None
+        self._room = None
+        self._room_store_id = None
+        self._room_data_mark = None
+        self._room_prog_witness = None
+        self._room_indexed_cores = frozenset()
+        self._room_facts_cache = {}
+
+    def _reset_room(self) -> bool:
+        """Drop unavailable Room facts while keeping all authored local inputs."""
+        had_facts = bool(self._room_facts_cache)
+        pane_room.close_room(self._room)
+        self._room = None
+        self._room_store_id = None
+        self._room_data_mark = None
+        self._room_prog_witness = None
+        self._room_indexed_cores = frozenset()
+        self._room_facts_cache = {}
+        return had_facts
 
     def start(self):
         with self._condition:
@@ -643,9 +679,10 @@ class SnapshotBuilder:
             self._condition.notify_all()
         if self.thread is not None:
             self.thread.join(5)
+        self._reset_room()
 
     def _lap(self):
-        """Run one lap: skip full reads and reprojection when every tracked mark and quiet deadline stands."""
+        """Probe local and Room index marks; skip program reads and projection when unchanged."""
         previous = self._current
         cards_mark = _cards_mark(self.cards)
         pins_mark = _pins_mark(self.pins)
@@ -656,6 +693,44 @@ class SnapshotBuilder:
         pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
         rows_dirty = (not self._built_once or rows_mark is _UNMARKED or not _same_rows_mark(rows_mark, self._rows_mark))
         ledger_dirty = (not self._built_once or ledger_mark is _UNMARKED or ledger_mark != self._ledger_mark)
+
+        cid = pane_room.store_identity()
+        next_prog_witness = self._room_prog_witness
+        next_indexed_cores = self._room_indexed_cores
+        prog_refreshed = False
+        room_dirty = False
+        if cid is None:
+            room_dirty = self._reset_room()
+        else:
+            try:
+                if self._room is None or self._room_store_id != cid:
+                    pane_room.close_room(self._room)
+                    room = pane_room.open_room()
+                    if room is None:
+                        room_dirty = self._reset_room()
+                    else:
+                        self._room = room
+                        self._room_store_id = cid
+                        self._room_data_mark = None
+                        self._room_prog_witness = None
+                        self._room_indexed_cores = frozenset()
+                        next_prog_witness = None
+                        next_indexed_cores = frozenset()
+                if self._room is not None:
+                    dv = self._room.store.read('PRAGMA data_version')[0][0]
+                    if (cid, dv) != self._room_data_mark or not self._built_once:
+                        from engine.meta import index
+                        progs = index.programs(self._room.store) if index.present(self._room.store) else []
+                        next_prog_witness = tuple((r['handle'], r['version'], r['updated_at'],
+                                                   r['status'], r['name'], r['kind']) for r in progs)
+                        next_indexed_cores = frozenset(c for r in progs if (c := _safe_core(r['handle'])))
+                        self._room_data_mark = (cid, dv)
+                        prog_refreshed = True
+                        room_dirty = (not self._built_once) or (next_prog_witness != self._room_prog_witness)
+                    else:
+                        room_dirty = False
+            except pane_room.ROOM_READ_ERRORS:
+                room_dirty = self._reset_room()
 
         _builder_ctx.active = True
         try:
@@ -673,7 +748,7 @@ class SnapshotBuilder:
                              and time.time() >= previous.next_quiet_crossing)
 
             # Check pauses cleanly: on idle laps where no other input moved, probe with the prior core set.
-            inputs_moved = cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty
+            inputs_moved = cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty or room_dirty
             if not inputs_moved and not quiet_crossed:
                 if callable(self.pauses):
                     pauses_val = self.pauses(self._pauses_cores or set()) or {}
@@ -713,6 +788,31 @@ class SnapshotBuilder:
                 cores.update(self._seals_norm_cache[0].get('reopened', ()))
                 cores.update(self._seals_norm_cache[1])
                 cores.update(k[len('program:'):] for k in self._pins_cache if k.startswith('program:'))
+                if self._room is not None:
+                    try:
+                        if prog_refreshed:
+                            self._room_indexed_cores = next_indexed_cores
+                            self._room_prog_witness = next_prog_witness
+                        need_fallback = {
+                            identity for identity in (cores & self._room_indexed_cores)
+                            if not (
+                                isinstance((card := self._cards_cache.get(identity)), (dict, MappingProxyType))
+                                and card.get('title')
+                                and card.get('kind')
+                            )
+                        }
+                        for identity in set(self._room_facts_cache) - need_fallback:
+                            self._room_facts_cache.pop(identity, None)
+                        refresh_cores = sorted(need_fallback) if room_dirty else sorted(
+                            need_fallback - set(self._room_facts_cache))
+                        for identity in refresh_cores:
+                            ans = self._room.program(f'[ap:{identity}]', index_only=True)
+                            if isinstance(ans, dict) and ans.get('ok') and isinstance(ans.get('data'), dict):
+                                self._room_facts_cache[identity] = _freeze(ans['data'])
+                            else:
+                                self._room_facts_cache.pop(identity, None)
+                    except pane_room.ROOM_READ_ERRORS:
+                        self._reset_room()
                 self._pauses_cores = cores
                 pauses_val = self.pauses(cores) if callable(self.pauses) else (self.pauses or {})
                 pauses_arg = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
@@ -721,7 +821,7 @@ class SnapshotBuilder:
             built = snapshot(self.cards, self.pins, self.evidence, pauses=pauses_arg,
                              previous=previous, _stored=self._cards_cache, _stars=self._pins_cache,
                              _ledger=self._ledger_cache, _live=self._live_cache,
-                             _seals_norm=self._seals_norm_cache)
+                             _seals_norm=self._seals_norm_cache, _room_facts=self._room_facts_cache)
         finally:
             _builder_ctx.active = False
 

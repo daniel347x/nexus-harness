@@ -3667,9 +3667,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_route,
-    #   slice_labels=opc-pane,opc-host-callers,opc-programs,
+    #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots and session-state answers (target, state, targetInfo, context) read ClaudeList's card map with zero host state polls. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
+    #   comment=Route accounts controls and viewer reads through the shared origin funnel; warm host lists use ClaudeList snapshots, session-state answers (target, state, targetInfo, context) read ClaudeList's card map with zero host state polls, and GET /api/claude/turns falls back to read-only Room.turns when no local transcript ledger exists. Inventory diagnostics retain App-only tab attribution bytes host age and timings; client departure is checked before sending and never changes native execution.,
     # ]
     def _claude_route(self, path, query):
         """Share the Claude origin policy across account actions, Manager controls and viewer reads."""
@@ -3721,18 +3721,46 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError()
                 except ValueError:
                     raise ReaderError(400, "schema", "turns needs one Claude uuid and optional cwd") from None
+                uid = q["uuid"][0]
                 reader = getattr(self.server, "claude_reader", _claude_reader)
                 native = reader.history if isinstance(reader, ClaudeFacade) else reader
                 fork_at = None
                 if isinstance(reader, ClaudeFacade):
                     snap = getattr(getattr(reader, "claude_list", None), "snapshot", None)
-                    rec = snap.records.get("cc-" + q["uuid"][0]) if snap is not None else None
+                    rec = snap.records.get("cc-" + uid) if snap is not None else None
                     if isinstance(rec, dict):
                         from engine.meta.rules import fork_boundary_epoch
                         fork_at = fork_boundary_epoch(rec)
-                ledger = native.host_turn_ledger(q["uuid"][0], q.get("cwd", [None])[0], fork_at=fork_at)
-                return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": q["uuid"][0],
-                                       "turnFacts": ledger.summary() if ledger else None})
+                ledger = native.host_turn_ledger(uid, q.get("cwd", [None])[0], fork_at=fork_at)
+                if ledger is not None:
+                    turn_facts = ledger.summary()
+                else:
+                    import pane_room
+                    from claude_reader import turn_facts_from_room_turns
+                    turn_facts = None
+                    room = pane_room.open_room()
+                    if room is not None:
+                        try:
+                            try:
+                                if fork_at is None:
+                                    from engine.meta import index as meta_index
+                                    from engine.meta.rules import fork_boundary_epoch
+                                    idx_row = meta_index.session(room.store, "cc-" + uid)
+                                    if isinstance(idx_row, dict):
+                                        facts = idx_row.get("facts")
+                                        src = (facts or idx_row) if isinstance(facts, dict) else idx_row
+                                        fork_at = fork_boundary_epoch(src)
+                                items, ans = pane_room.drain_turns(room, f"cc-{uid}", page_size=100, body=False)
+                                if pane_room.drain_ok(ans):
+                                    turn_facts = turn_facts_from_room_turns(
+                                        items, complete=not bool(ans.get("has_more")), fork_at=fork_at,
+                                    )
+                            except pane_room.ROOM_READ_ERRORS:
+                                turn_facts = None
+                        finally:
+                            pane_room.close_room(room)
+                return self._json(200, {"schemaVersion": 1, "backend": "claude", "uuid": uid,
+                                       "turnFacts": turn_facts})
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live", "view",
                                          "since", "executionId", "uuid"},

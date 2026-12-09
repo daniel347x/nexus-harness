@@ -32,6 +32,7 @@ from pathlib import Path
 import sys
 import conversation_rows
 import item_keys
+import pane_room
 from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
@@ -253,15 +254,24 @@ def _card_version(record):
 
 
 def _row_newer(lookup, held, held_record=None):
-    """True when a versioned lookup row is newer than the held card/record for its id: none is held, the held
-    entry carries no card/1 version yet, or its version is lower than lookup.version. Applies identically to
-    Claude, Neon and OpenCode (P3 W2.1 deletes W2.6's unversioned-Claude presence-only rule)."""
+    """Compare native versions, letting a known equal-version lookup replace a recovered Room overlay.
+
+    A queued Room-unknown lookup cannot supersede a record whose Room lifecycle is already known.
+    Ordinary Claude, Neon and OpenCode cards retain their existing version ordering.
+    """
+    room_record = held_record if isinstance(held_record, dict) else lookup.record
+    room_known = isinstance(room_record, dict) and room_record.get('_room_state') not in (None, 'unknown')
+    lookup_unknown = 'room_unknown' in (lookup.card.get('unknown') or ())
+    if room_known and lookup_unknown:
+        return False
     if held is None and held_record is None:
         return True
     version = _card_version(held)
     if version is None:
         version = _card_version(held_record)
-    return version is None or version < lookup.version
+    recovered_equal = (room_known and version == lookup.version and isinstance(held, dict)
+                       and 'room_unknown' in (held.get('unknown') or ()) and not lookup_unknown)
+    return version is None or version < lookup.version or recovered_equal
 
 
 _BASE_SESSION_FIELDS = (
@@ -542,7 +552,7 @@ class _LapCardClient:
 #   id=opc-pane@ClaudeList,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=One pane-server list and card-map mirror shared by every tab; only its follower drains host changes, updates watched card/1 sessions through seat_turn.changes/card and builds rows closing membership over program and parent selectors. Immutable snapshots publish rows alongside the watched card map so warm list and server session-state answers make zero host polls; Manager fill publishes before the week and warm refills preserve the App instance.,
+#   comment=One pane-server list and card-map mirror shared by every tab; its follower drains Room changes, tracks backend coverage independently of events, and enriches watched card/1 sessions through native readers. Immutable snapshots publish Room-owned lifecycle and membership alongside the watched card map, with an initial no-store legacy host path.,
 # ]
 class ClaudeList:
     """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
@@ -567,6 +577,9 @@ class ClaudeList:
         self.published_one_rows = frozenset()
         self.host_store, self.host_version, self.process = None, None, None
         self.agy_store, self.agy_version = None, None
+        self.room_store_id, self.room_cursor = None, None
+        self.room_coverage = {}
+        self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
         self.dirty, self.one_rows = set(), {}
@@ -605,7 +618,8 @@ class ClaudeList:
 
     def card_for(self, execution):
         """Return ``(card/1, base_record)`` from the follower's snapshot card map or lookup table (zero host
-        calls once watched). On a cold first touch absent from both, runs one bounded seat_turn.card lookup."""
+        calls once watched). A known equal-version lookup supersedes a recovered Room overlay; current unknown
+        Room records still overlay request answers. Cold first touches run one bounded seat_turn.card lookup."""
         self.watch_card(execution)
         snapshot = self.snapshot
         snap_card = snapshot.cards.get(execution) if snapshot is not None else None
@@ -613,9 +627,11 @@ class ClaudeList:
         with self.lookup_lock:
             entry = self.lookup_rows.get(execution)
         if snap_card is not None or entry is not None:
-            if entry is not None and _row_newer(entry, snap_card):
-                return entry.card, base or entry.record
-            return snap_card, base or (entry.record if entry is not None else None)
+            if entry is not None and _row_newer(entry, snap_card, base):
+                base = base or entry.record
+                return self._room_card(execution, entry.card, record=base), base
+            base = base or (entry.record if entry is not None else None)
+            return self._room_card(execution, snap_card, record=base), base
         card = self._lookup_card(execution)
         snapshot = self.snapshot
         base = snapshot.records.get(execution) if snapshot is not None else None
@@ -624,9 +640,10 @@ class ClaudeList:
         if card is None:
             return None, base
         snap_card = snapshot.cards.get(execution) if snapshot is not None else None
-        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card)):
-            return snap_card, base
-        return card, base or (entry.record if entry is not None else None)
+        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card, base)):
+            return self._room_card(execution, snap_card, record=base), base
+        base = base or (entry.record if entry is not None else None)
+        return self._room_card(execution, card, record=base), base
 
     def request_view(self, view):
         with self.condition:
@@ -768,6 +785,194 @@ class ClaudeList:
         rows = answer.get('rows') if isinstance(answer, dict) else ()
         return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
 
+    @staticmethod
+    def _room_place(room_item) -> dict | None:
+        if not isinstance(room_item, dict):
+            return None
+        place = {}
+        prog = room_item.get('program')
+        if isinstance(prog, str) and re.fullmatch(r'\[ap:[A-Z0-9]{6}\]', prog.strip()):
+            place['program'] = prog.strip()
+        parent = room_item.get('parent')
+        if isinstance(parent, str) and parent:
+            place['parent'] = parent
+        return place or None
+
+    def _apply_room_place(self, sid: str, room_item: dict) -> None:
+        """Apply Room placement only on the follower; exact request reads use a local place map."""
+        self._room_items[sid] = dict(room_item)
+        place = self._room_place(room_item)
+        if place:
+            self.places[sid] = place
+        else:
+            self.places.pop(sid, None)
+
+    def _is_room_provenance(self, execution: str) -> bool:
+        return execution in self._room_items or '_room_state' in (self.rows.get(execution) or {})
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._room_to_record,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
+    # ]
+    @staticmethod
+    def _room_to_record(item: dict) -> dict:
+        """Synthesize host display roles and all five Room lifecycle readings, without native I/O."""
+        sid = item['id']
+        is_agy = is_agy_execution(sid)
+        uid = sid[4:] if is_agy else sid[3:]
+        raw_state = item.get('state')
+        rstate = raw_state if raw_state in ('starting', 'open', 'closed', 'ended') else 'unknown'
+        raw_phase = item.get('phase')
+        rphase = raw_phase if isinstance(raw_phase, str) and raw_phase else 'unknown'
+        created = (float(item['created']) if isinstance(item.get('created'), (int, float))
+                   and not isinstance(item.get('created'), bool) else None)
+        recency_raw = item.get('recency') if item.get('recency') is not None else item.get('created')
+        recency = (float(recency_raw) if isinstance(recency_raw, (int, float))
+                   and not isinstance(recency_raw, bool) else None)
+        title = item.get('title') or sid
+        # Room's role can be a stamp row (IMPL.code, RECON_FALLBACK, MGR_TOOL.desk_report),
+        # not a host role. Keep only host vocabulary here; kind supplies the display fallback.
+        role = str(item.get('role') or '').lower()
+        display_roles = ('manager', 'conductor', 'worker', 'helper', 'base')
+        if role not in display_roles:
+            role = item.get('kind') if item.get('kind') in display_roles else 'worker'
+        out = {
+            'execution_id': sid, 'generation': 0, 'backend': 'antigravity' if is_agy else 'claude',
+            'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
+            'role': 'Manager' if role == 'manager' else role,
+            'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
+            'title': title, 'label': title, 'cwd': None, 'first_launched_at': created,
+            'last_activity_at': recency,
+            'labels': {k: v for k, v in (
+                ('program', item.get('program')), ('socket', item.get('socket')),
+                ('parent_seat', item.get('parent')), ('kind', item.get('kind')), ('title', title))
+                if v is not None},
+            'account': {}, '_room_state': rstate,
+        }
+        if rstate == 'ended':
+            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
+                       own_turn='idle', state='exited', phase='gone')
+            if item.get('end_reason') in ('trimmed', 'forgotten', 'archived'):
+                out['archived'] = {'at': item.get('ended_at'), 'by': 'forget', 'decider': item.get('decider')}
+        elif rstate == 'closed':
+            collected = (item.get('decider') or {}).get('kind') == 'collector'
+            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
+                       own_turn='idle', state='collected' if collected else 'exited',
+                       close_reason='collected' if collected else None,
+                       phase=rphase if rphase in ('done', 'attention') else 'done')
+        elif rstate == 'starting':
+            out.update(owner='owned' if is_agy else 'host', ready=False, initialized=False, busy=True,
+                       active_response=False, own_turn='unknown', state='starting', phase='starting')
+        elif rstate == 'open':
+            is_running = rphase in ('running', 'recovering')
+            is_busy = rphase in ('starting', 'running', 'recovering')
+            out.update(owner='owned' if is_agy else 'host', ready=True, initialized=True, busy=is_busy,
+                       active_response=is_running, own_turn='running' if is_running else 'idle',
+                       state='ready', phase=rphase)
+            if not is_agy:
+                out.update(primary_turn_open=is_running, native_session_state='busy' if is_running else 'idle')
+        else:
+            out.update(owner='unknown', ready=False, initialized=False, busy=False, active_response=False,
+                       own_turn='unknown', state='unknown' if is_agy else 'ownership_unknown', phase='unknown')
+        return out
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._merge_room_host,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, and mutates no input records or follower maps.,
+    # ]
+    def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
+        """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
+        base_room = self._room_to_record(room_item)
+        sid = base_room['execution_id']
+        is_agy, uid = is_agy_execution(sid), base_room['native_uuid']
+        if not isinstance(host_rec, dict):
+            return dict(base_room)
+        out = deepcopy(normalize_agy_record(host_rec))
+        out['execution_id'] = sid
+        out.setdefault('native_uuid', uid)
+        if is_agy:
+            out.setdefault('host_uuid', uid)
+        out['backend'] = base_room['backend']
+        if type(out.get('generation')) is not int:
+            out['generation'] = 0
+        labels = dict(out.get('labels') or {})
+        was_fork = (labels.get('kind') == 'fork' or labels.get('fork') is True
+                    or host_rec.get('kind') == 'fork')
+        if 'program' in room_item:
+            prog = out['program'] = room_item['program']
+            labels.pop('program_core', None)
+            if prog is not None:
+                labels['program'] = prog
+            else:
+                labels.pop('program', None)
+        if 'parent' in room_item:
+            parent = out['parent'] = room_item['parent']
+            if parent is not None:
+                labels['parent_seat'] = parent
+            else:
+                for key in ('parent_seat', 'launched_by', 'conductor_id'):
+                    labels.pop(key, None)
+                out.pop('owning_conductor', None)
+        if 'socket' in room_item:
+            sock = out['socket'] = room_item['socket']
+            if sock is not None:
+                labels['socket'] = sock
+            else:
+                labels.pop('socket', None)
+        if not out.get('role'):
+            out['role'] = base_room['role']
+        if room_item.get('kind') is not None:
+            labels['kind'] = room_item['kind']
+        if was_fork and labels.get('kind') != 'warm':
+            labels['fork'] = True
+        if room_item.get('title') and not labels.get('title'):
+            labels['title'] = room_item['title']
+        out['labels'] = labels
+        out['_room_state'] = base_room['_room_state']
+        lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
+        out.update({key: base_room[key] for key in lifecycle})
+        for key in ('close_reason', 'archived', 'primary_turn_open', 'native_session_state'):
+            if key in base_room:
+                out[key] = base_room[key]
+            else:
+                out.pop(key, None)
+        return out
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._room_card,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Overlay current Room-unknown lifecycle onto card/1 while preserving its native version and store; after recovery replace missing or synthetic native facts with an honest version-zero room_only card, including request-local records without follower mutation.,
+    # ]
+    def _room_card(self, sid: str, card: dict | None, *, record: dict | None = None) -> dict | None:
+        """Keep unknown Room readings authoritative; recovered missing native facts become Room-only, not live."""
+        rec = record if isinstance(record, dict) else self.rows.get(sid)
+        if not isinstance(rec, dict) or '_room_state' not in rec:
+            return card
+        unknown = rec.get('_room_state') == 'unknown'
+        if not unknown and isinstance(card, dict) and 'room_unknown' not in (card.get('unknown') or ()):
+            return card
+        ver = (_card_version(card) or 0) if unknown else 0
+        if unknown and record is None:
+            ver = max(ver, _card_version(self.cards.get(sid)) or 0)
+        raw_store = card.get('store') if unknown and isinstance(card, dict) and isinstance(card.get('store'), dict) else None
+        store = (raw_store if raw_store and raw_store.get('kind') in session_card.STORE_KINDS else
+                 {'kind': 'engine', 'identity': self.room_store_id[0] if self.room_store_id else None})
+        prior_codes = [c for c in ((card.get('unknown') or ()) if unknown and isinstance(card, dict) else ())
+                       if isinstance(c, str) and c and c != 'not_found']
+        return session_card.unknown_card(
+            id=sid, runtime='neon' if is_agy_execution(sid) else 'claude',
+            native_id=rec.get('native_uuid'), generation=rec.get('generation'),
+            identity={k: rec.get(k) for k in ('role', 'program', 'socket', 'parent', 'agent')
+                      if rec.get(k) is not None},
+            labels=rec.get('labels') or {}, store=store, version=ver,
+            updated_at=rec.get('last_activity_at') or (card.get('updated_at') if isinstance(card, dict) else None),
+            codes=tuple(dict.fromkeys(prior_codes + ['room_unknown' if unknown else 'room_only'])))
+
     def _hold(self, records, touched):
         for raw in records:
             value = normalize_agy_record(raw)
@@ -788,13 +993,12 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._drain_lookups,
-    #   slice_labels=opc-programs,
+    #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The follower's side of the lookup lane, once at the start of each lap: a lookup-table card and record are held as read only where the follower's held card/record for that id is older (none held, or a lower card/1 version — identical for Claude, Neon and OpenCode). Host lookup ids are admitted as exact rows, dirty for this lap, and published at once with the published membership (complete=False). No host read; a table row leaves only when a published snapshot holds that id at its version or later (_build).,
+    #   comment=Follower intake of newer lookup rows, including known equal-version cards replacing recovered Room overlays; ignores queued Room-unknown cards after recovery, holds authoritative lifecycle and placement before storage, and publishes with existing membership without host reads.,
     # ]
     def _drain_lookups(self, touched):
-        """Take the lookup lane's versioned cards and rows into this lap ([ap:Y1I5DT] W2.6/W2.1). While a reset
-        refill has no published snapshot of this instance, the rows are held and the lap's own build publishes them."""
+        """Hold newer or recovered equal-version lookups before cards; never revive an obsolete Room overlay."""
         with self.lookup_lock:
             entries = dict(self.lookup_rows)
         if not entries:
@@ -803,11 +1007,26 @@ class ClaudeList:
         host_entries = set()
         for execution, entry in entries.items():
             if _row_newer(entry, self.cards.get(execution), self.rows.get(execution)):
-                self._store_card(execution, entry.card)
                 if entry.record is not None:
-                    merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
-                    self._hold([merged], touched)
-                    self.observed[execution] = entry.at
+                    if ('room_only' in (entry.card.get('unknown') or ())
+                            or ('_room_state' in entry.record and execution not in self._room_items)):
+                        merged = dict(entry.record)
+                        if execution in self._room_items:
+                            merged = self._merge_room_host(self._room_items[execution], merged)
+                        else:
+                            place = self._room_place(merged)
+                            if place:
+                                self.places[execution] = place
+                            else:
+                                self.places.pop(execution, None)
+                    else:
+                        merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
+                        if merged is not None and execution in self._room_items:
+                            merged = self._merge_room_host(self._room_items[execution], merged)
+                    if merged is not None:
+                        self._hold([merged], touched)
+                        self.observed[execution] = entry.at
+                self._store_card(execution, entry.card)
             if entry.row is not None:
                 self.one_rows[execution] = now
                 host_entries.add(execution)
@@ -832,11 +1051,118 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._fill,
-    #   slice_labels=opc-programs,
+    #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The follower's full refill, run when there is no snapshot, the host store or version moved back, or the host reports questions: a version probe, list(role=Manager), the Neon Manager select (every page, oc_agy.pages), then one host list per wanted view (_load_view: week and month windows, all, live). Each answer is held as evidence; rows and membership are rebuilt after it.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
+        """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
+        room = None
+        try:
+            room = pane_room.open_room()
+            if room is None:
+                if self.room_store_id is not None:
+                    raise ReaderError(502, 'read-failure', 'established Room store unavailable')
+            else:
+                store_id = pane_room.store_identity()
+                try:
+                    probe = room.changes(since=0, limit=1)
+                except pane_room.ROOM_READ_ERRORS:
+                    probe = None
+                probe_ok = (isinstance(probe, dict) and bool(probe.get('ok'))
+                            and (probe.get('coverage') or {}).get('store') != 'silent'
+                            and isinstance((probe.get('data') or {}).get('head'), int)
+                            and not isinstance((probe.get('data') or {}).get('head'), bool))
+                try:
+                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=20)
+                except pane_room.ROOM_READ_ERRORS:
+                    cc_items, cc_ans = [], None
+                try:
+                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=20)
+                except pane_room.ROOM_READ_ERRORS:
+                    agy_items, agy_ans = [], None
+                if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                    raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+
+                self._state('filling')
+                host_by_id: dict[str, dict] = {}
+                try:
+                    for r in self._read('list', summary=True, role='Manager'):
+                        if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
+                            host_by_id[r['execution_id']] = r
+                except ReaderError:
+                    self._host_error = None
+                covered = {'Manager'}
+                settings = self.facade.universe.settings
+                for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
+                    if ((view == 'week' and covered & {'month', 'all'})
+                            or (view == 'month' and 'all' in covered)
+                            or (view == 'live' and covered & {'week', 'month', 'all'})):
+                        continue
+                    params = ({'live': True} if view == 'live' else {'all': True} if view == 'all' else
+                              {'window_days': settings.view_wide_window_days if view == 'month'
+                               else settings.view_window_days})
+                    try:
+                        for r in self._read('list', summary=True, **params):
+                            if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
+                                host_by_id[r['execution_id']] = r
+                        covered.add(view)
+                    except ReaderError:
+                        self._host_error = None
+                if self._agy_enabled():
+                    try:
+                        for selected in agy_pages(lambda **cursor: self._read(
+                                'antigravity', operation='select', by='role', value='Manager', **cursor)):
+                            for r in selected.get('rows') or ():
+                                if isinstance(r, dict):
+                                    norm = normalize_agy_record(r)
+                                    if isinstance(norm.get('execution_id'), str):
+                                        host_by_id[norm['execution_id']] = norm
+                    except ReaderError:
+                        self._host_error = None
+                    for item in agy_items:
+                        sid = item.get('id')
+                        if not isinstance(sid, str) or sid in host_by_id:
+                            continue
+                        try:
+                            for norm in self._agy_select_one(sid):
+                                if isinstance(norm.get('execution_id'), str):
+                                    host_by_id[norm['execution_id']] = norm
+                        except ReaderError:
+                            self._host_error = None
+                            break
+
+                reset = reset or (self.room_store_id is not None and store_id != self.room_store_id)
+                if reset:
+                    self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
+                    self.encoded = {}
+                    self.card_rev = 0
+                    self._cards_dirty = set(self.cards)
+                previous = set(self.rows)
+                self.rows, self._room_items, self.places = {}, {}, {}
+                self.observed, self.evidence, self.signatures = {}, {}, {}
+                self.manager_ids = set()
+                self.loaded, self.programs, self.ids = set(), set(), set()
+                self._places_complete = True
+                merged = []
+                for item in (*cc_items, *agy_items):
+                    sid = item['id']
+                    self._apply_room_place(sid, item)
+                    merged.append(self._merge_room_host(item, host_by_id.get(sid)))
+                self._hold(merged, touched)
+                for missing in set(self.one_rows) - set(self.rows):
+                    self.one_rows.pop(missing, None)
+                self.manager_selection = {r['execution_id'] for r in merged if r.get('role') == 'Manager'}
+                self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
+                self.room_store_id = store_id
+                self.room_cursor = int(probe['data']['head'])
+                self.room_coverage = dict(cc_ans.get('coverage') or {})
+                touched.update(previous)
+                return
+        finally:
+            pane_room.close_room(room)
+
+        # A genuinely initial no-store start retains the existing host-only path.
         self._state('filling')
         if self.health.get('questions') == 1:
             probe = self._read('changes', since=HELD_PROBE_SINCE, fields='card', limit=1)
@@ -918,11 +1244,12 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._membership,
-    #   slice_labels=opc-programs,
+    #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Which units each view shows: when pins, the seal ledger, OpenCode's published rows, the window or a touched row's signature changed, re-runs universe() per week and month view over all held evidence and asks the host for every program core and parent id it newly names (list programs=[…] / execution_ids=[…], one Neon select per missing id), until no new edge appears. The cost grows with programs and sessions held, not with browser tabs.,
+    #   comment=Close view membership through Room program pages and exact session reads; commit coverage and signatures only after successful closure so failures retain publication and retry unchanged demand. Unknown Room rows remain in non-live views but never enter live; initial no-store closure keeps native selectors.,
     # ]
-    def _membership(self, views, touched, force):
+    def _membership(self, views, touched, force, *, room_full_fill=False):
+        """Close program and parent edges without caching failed Room reads as covered."""
         f, now = self.facade, self.clock()
         pins, ledger = f.universe.membership(), f.universe.ledger()
         with f.universe.lock:
@@ -942,6 +1269,7 @@ class ClaudeList:
         inputs = (frozenset(pins), frozenset(ledger), self.other_signature, id(idle_cc), id(idle_oc),
                   frozenset(views), int(now // 60), self.health.get('list_window_days'))
         changed = force or inputs != self.inputs
+        new_signatures = {}
         for execution in touched:
             r = self.evidence.get(execution)
             if r is None:
@@ -952,10 +1280,9 @@ class ClaudeList:
                          r['last_at'] >= (now - settings.view_wide_window_days * 86400) * 1000,
                          self._manager(self.rows[execution]))
             changed |= signature != self.signatures.get(execution)
-            self.signatures[execution] = signature
+            new_signatures[execution] = signature
         if not changed:
             return self.members
-        self.inputs = inputs
         pinned_ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
                       if key.startswith('session:claude:')} | {
                       key[len('session:antigravity:'):] for key in pins
@@ -968,6 +1295,7 @@ class ClaudeList:
         wanted_cores = {view: {key[len('program:'):] for key in pins if key.startswith('program:')}
                         for view in window_views}
         requested_ids = set(self.ids)
+        requested_programs = set(self.programs)
         from universe import universe, unit_keys
         while True:
             selected, assignments = {}, {}
@@ -986,7 +1314,13 @@ class ClaudeList:
                     assignments[view].get(r['key']) in selected[view])
             cores = set().union(*wanted_cores.values()) if wanted_cores else set()
             ids = set().union(*wanted_ids.values()) if wanted_ids else set()
-            missing_cores, missing_ids = cores - self.programs, ids - requested_ids
+            missing_cores, missing_ids = cores - requested_programs, ids - requested_ids
+            if room_full_fill and (missing_cores or missing_ids):
+                # Room _fill just drained every claude and antigravity row uncapped, so all
+                # indexed program members and parents for those backends are already in self.rows.
+                requested_programs.update(missing_cores)
+                requested_ids.update(missing_ids)
+                missing_cores, missing_ids = set(), set()
             if not missing_cores and not missing_ids:
                 # New edges can name rows already held for a different view. Close
                 # them before stopping, but never let that wider view seed this one.
@@ -996,27 +1330,84 @@ class ClaudeList:
                 if not pending:
                     break
                 continue
-            cc_missing = sorted(k for k in missing_ids if not is_agy_execution(k))
-            agy_missing = sorted(k for k in missing_ids if is_agy_execution(k))
-            params = {}
-            if missing_cores:
-                params['programs'] = sorted(missing_cores)
-                self.programs.update(missing_cores)
-            if cc_missing:
-                params['execution_ids'] = cc_missing
-            if missing_ids:
-                requested_ids.update(missing_ids)
-            if params:
-                self._hold(self._read('list', summary=True, **params), touched)
-            for execution in agy_missing:
-                self._hold(self._agy_select_one(execution), touched)
+            room = None
+            try:
+                room = pane_room.open_room()
+                if room is not None:
+                    fetched, covered_cores, covered_ids = [], set(), set()
+                    for core in sorted(missing_cores):
+                        try:
+                            _, p_items, p_ans = pane_room.drain_program_sessions(
+                                room, f'[ap:{core}]', page_size=200, index_only=True)
+                        except pane_room.ROOM_READ_ERRORS as error:
+                            raise ReaderError(502, 'read-failure',
+                                              f'Room program membership drain failed for {core}') from error
+                        if pane_room.drain_ok(p_ans):
+                            fetched.extend(item for item in p_items
+                                           if isinstance(item, dict) and isinstance(item.get('id'), str)
+                                           and item['id'].startswith(('cc-', 'agy-')))
+                            covered_cores.add(core)
+                        elif isinstance(p_ans, dict) and (p_ans.get('error') or {}).get('code') == 'not_found':
+                            covered_cores.add(core)
+                        else:
+                            raise ReaderError(502, 'read-failure',
+                                              f'Room program membership drain failed for {core}')
+                    for sid in sorted(missing_ids):
+                        if not sid.startswith(('cc-', 'agy-')):
+                            covered_ids.add(sid)
+                            continue
+                        try:
+                            res = room.session(sid, index_only=True)
+                        except pane_room.ROOM_READ_ERRORS as error:
+                            raise ReaderError(502, 'read-failure',
+                                              f'Room session membership lookup failed for {sid}') from error
+                        if (isinstance(res, dict) and res.get('ok')
+                                and (res.get('coverage') or {}).get('store') != 'silent'
+                                and isinstance(res.get('data'), dict) and isinstance(res['data'].get('id'), str)):
+                            fetched.append(res['data'])
+                            covered_ids.add(sid)
+                        elif isinstance(res, dict) and (res.get('error') or {}).get('code') == 'not_found':
+                            covered_ids.add(sid)
+                        else:
+                            raise ReaderError(502, 'read-failure',
+                                              f'Room session membership lookup failed for {sid}')
+                    requested_programs.update(covered_cores)
+                    requested_ids.update(covered_ids)
+                    for item in fetched:
+                        sid = item['id']
+                        self._apply_room_place(sid, item)
+                        self._hold([self._merge_room_host(item, self.rows.get(sid))], touched)
+                else:
+                    if self.room_store_id is not None:
+                        raise ReaderError(502, 'read-failure',
+                                          'established Room store unavailable during membership closure')
+                    cc_missing = sorted(k for k in missing_ids if not is_agy_execution(k))
+                    agy_missing = sorted(k for k in missing_ids if is_agy_execution(k))
+                    params = {}
+                    if missing_cores:
+                        params['programs'] = sorted(missing_cores)
+                        requested_programs.update(missing_cores)
+                    if cc_missing:
+                        params['execution_ids'] = cc_missing
+                    if missing_ids:
+                        requested_ids.update(missing_ids)
+                    if params:
+                        self._hold(self._read('list', summary=True, **params), touched)
+                    for execution in agy_missing:
+                        self._hold(self._agy_select_one(execution), touched)
+            finally:
+                pane_room.close_room(room)
+        self.inputs = inputs
+        self.signatures.update(new_signatures)
+        self.programs = requested_programs
         self.ids = requested_ids
         members = {}
         for view in views:
             if view == 'Manager':
                 members[view] = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
             elif view == 'live':
-                members[view] = frozenset(k for k, r in self.rows.items() if host_is_kept(r) and not f._ended(r))
+                members[view] = frozenset(k for k, r in self.rows.items()
+                                          if r.get('_room_state') != 'unknown' and host_is_kept(r) and not f._ended(r))
             elif view == 'all':
                 members[view] = frozenset(self.rows)
             else:
@@ -1080,10 +1471,12 @@ class ClaudeList:
             todo.update(k for k in admitted if k in self.rows and
                         (self.rows[k].get('last_completed_model_call') or {}).get('model') in learned)
         if not self._places_complete and todo:
-            placed = f._placed([self.rows[k] for k in todo if k in self.rows])
-            for execution in todo:
-                self.places.pop(execution, None)
-            self.places.update(placed)
+            legacy_todo = [k for k in todo if k in self.rows and not self._is_room_provenance(k)]
+            if legacy_todo:
+                placed = f._placed([self.rows[k] for k in legacy_todo])
+                for execution in legacy_todo:
+                    self.places.pop(execution, None)
+                self.places.update(placed)
         built, failed = self._display_rows([self.rows[k] for k in todo if k in self.rows], successors,
                                            self.places, self.observed, now)
         for execution in failed:
@@ -1198,6 +1591,9 @@ class ClaudeList:
     def _store_card(self, sid, card, *, force=False):
         if not isinstance(card, dict):
             return False
+        card = self._room_card(sid, card)
+        if (self.rows.get(sid) or {}).get('_room_state') == 'unknown':
+            force = True
         old = self.cards.get(sid)
         if old is not None and not force:
             old_store = (old.get('store') or {}).get('identity')
@@ -1211,18 +1607,33 @@ class ClaudeList:
             self._cards_dirty.add(sid)
         return changed
 
+    def _overlay_unknown_cards(self, wanted_cards):
+        """Publish unknown cards even when native sync has no group or no matching host card."""
+        for sid in sorted(wanted_cards):
+            if (self.rows.get(sid) or {}).get('_room_state') == 'unknown':
+                self._store_card(sid, self._room_card(sid, self.cards.get(sid)), force=True)
+
     # @beacon[
     #   id=opc-programs@ClaudeList._sync_cards,
-    #   slice_labels=opc-programs,opc-host-callers,opc-pane,
+    #   slice_labels=opc-programs,opc-host-callers,opc-pane,opc-room-api,
     #   kind=ast,
-    #   comment=Maintain the follower's watched card/1 map ({session: card} for ids touched within 600 s): updates each store sequentially on the follower thread via seat_turn.changes(cursor, ids=..., hold_s=0) reusing the lap's already-drained Neon changes and quiet Claude changes envelopes, refreshes writer-stall metadata on unchanged cards, reads each newly entering idle id once via seat_turn.card(id, fresh_if_stale=False) and drops expired entries.,
+    #   comment=Maintain watched card/1 sessions through native changes and exact reads; replace recovered Room overlays on this lap even at unchanged host versions or with a lookup in flight, retain room_only when native facts are absent, and still overlay every current Room-unknown lifecycle.,
     # ]
     def _sync_cards(self, wanted_cards, lap_feed):
-        """Advance the follower's watched card/1 map for this lap (P3 W2.1)."""
+        """Recover watched Room overlays immediately, advance native cards, and enforce current unknown readings."""
+        recovering = set()
         for sid in list(self.cards):
             if sid not in wanted_cards:
                 self.cards.pop(sid, None)
                 self._cards_dirty.add(sid)
+            elif ('room_unknown' in (self.cards[sid].get('unknown') or ())
+                  and (self.rows.get(sid) or {}).get('_room_state') != 'unknown'):
+                recovering.add(sid)
+                self.cards.pop(sid, None)
+                self._cards_dirty.add(sid)
+                # Native reads can be absent or fail. Clear the obsolete Room overlay either way,
+                # then replace this honest Room-only card with the exact native card on this lap.
+                self._store_card(sid, self._room_card(sid, None), force=True)
         if lap_feed.get('refill_claude_reset'):
             self.card_cursor.pop('claude', None)
             for sid in [k for k in self.cards if seat_turn._store_of(k) == 'claude']:
@@ -1242,6 +1653,7 @@ class ClaudeList:
                 continue
             groups.setdefault(store_name, []).append(sid)
         if not groups:
+            self._overlay_unknown_cards(wanted_cards)
             return
 
         # Seed missing host cursors from this lap's drain start so we never scan from version 0.
@@ -1318,7 +1730,8 @@ class ClaudeList:
                 with self.lookup_lock:
                     in_flight = set(self.lookup_reads)
                 for sid in store_ids:
-                    if sid not in self.cards and sid not in in_flight:
+                    if ((sid in recovering and sid not in returned_ids)
+                            or (sid not in self.cards and sid not in in_flight)):
                         client.last_error = None
                         card = seat_turn.card(sid, fresh_if_stale=False)
                         if client.last_error is not None and client.last_error is self._host_error:
@@ -1328,14 +1741,16 @@ class ClaudeList:
                         self._store_card(sid, card, force=True)
         finally:
             seat_turn._reader_client.reset(token)
+        self._overlay_unknown_cards(wanted_cards)
 
     # @beacon[
     #   id=opc-pane@ClaudeList.follow,
-    #   slice_labels=opc-pane,opc-host-callers,opc-programs,
+    #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The sole list and card-map writer drains Claude changes and Neon changes once per follower lap with health every 10 s, then syncs watched card/1 sessions via _sync_cards (reusing drained Neon and quiet Claude changes, so an ordinary quiet lap remains one changes request per backend). It serves no exact-row lookup: the lookup lane answers those on the asking request via seat_turn.card, and the lap's start drains the lane's table into a build (_drain_lookups). Rebuild admitted dirty rows once, publish the card map with the immutable snapshot, resolve new view/exact membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
+    #   comment=Single list and card-map writer following paged Room changes plus a bounded backend coverage read every warm lap; invalidates every held row on unread feeds and refreshes coverage transitions without session events, applies current Room lifecycle, and retains reset refills and degraded native enrichment.,
     # ]
     def follow(self):
+        """Follow Room changes and backend coverage, refreshing held lifecycle without requiring session events."""
         with self.follow_lock:
             started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
             self._host_error = None
@@ -1347,160 +1762,392 @@ class ClaudeList:
                 wanted_cards = set(self.card_wanted)
                 touched, self.dirty = self.dirty, set()
             try:
-                old_process = self.process
-                if now - self.health_at >= 10 or not self.health:
-                    try:
-                        self.health = self._read('health')
-                    except ReaderError:
-                        if self.snapshot is not None:
-                            raise
-                        self.health = {}  # older hosts can still answer their list
-                    self.health_at = now
-                    self.process = json.dumps(self.health.get('process_witness') or self.health.get('host_pid'),
-                                              sort_keys=True)
+                room = None
                 try:
-                    names = self.facade.names.all() if self.facade.names is not None else {}
-                except Exception:
-                    names = self.names
-                if names != self.names:
-                    uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
-                    touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
-                    self.names = dict(names)
-                drained_lookups = self._drain_lookups(touched)
-                wanted_cards.update(drained_lookups)
-                refill = (self.snapshot is None or self.process != old_process or
-                          self.health.get('questions') == 1 and self.host_version is None)
-                reset_store = False
-                force = refill
-                lap_feed = {}
-                old_cc_store, old_cc_ver = self.host_store, self.host_version
-                old_agy_store, old_agy_ver = self.agy_store, self.agy_version
-                if not refill and self.health.get('questions') == 1:
-                    since = self.host_version
-                    cc_from = since
-                    cc_changed, cc_writer = set(), None
-                    while True:
-                        answer = self._read('changes', since=since, fields='summary', limit=100)
-                        version = answer.get('version')
-                        if answer.get('store') != self.host_store or type(version) is not int or version < since:
-                            reset_store = answer.get('store') != self.host_store or (
-                                type(version) is int and version < since)
-                            lap_feed['refill_claude_reset'] = True
+                    room = pane_room.open_room()
+                    if room is None:
+                        if self.room_store_id is not None:
+                            raise ReaderError(502, 'read-failure', 'established Room store unavailable')
+                        is_room = False
+                    else:
+                        is_room = True
+                        self._places_complete = True
+                        drained_lookups = self._drain_lookups(touched)
+                        wanted_cards.update(drained_lookups)
+                        current_store_id = pane_room.store_identity()
+                        reset_store = (self.room_store_id is not None and current_store_id != self.room_store_id)
+                        refill = (self.snapshot is None or self.room_cursor is None or reset_store)
+                        if not refill and (views - self.loaded):
                             refill = True
-                            break
-                        rows_page = answer.get('rows') or ()
-                        for row in rows_page:
-                            if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
-                                cc_changed.add(row['execution_id'])
-                        if 'writer' in answer:
-                            cc_writer = answer.get('writer')
-                        self._hold(rows_page, touched)
-                        self.host_version = since = version
-                        if not answer.get('has_more'):
-                            break
-                    if not refill:
-                        lap_feed['claude'] = {
-                            'from_store': self.host_store, 'from_version': cc_from,
-                            'to_store': self.host_store, 'to_version': self.host_version,
-                            'changed_ids': cc_changed, 'writer': cc_writer,
-                        }
-                    if not refill and self._agy_enabled():
-                        if self.agy_version is None:
-                            refill = True
-                        else:
-                            agy_since = self.agy_version
-                            agy_from = agy_since
-                            agy_raw_rows, agy_writer = [], None
+                        force = refill
+                        lap_feed = {}
+                        changed_sessions, changed_programs, removed_sessions = set(), set(), set()
+                        pending_cursor = self.room_cursor
+                        reconcile_ok = True
+                        if not refill:
+                            since = self.room_cursor
                             while True:
-                                agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
-                                agy_version = agy_answer.get('version')
-                                if (agy_answer.get('store') != self.agy_store
-                                        or type(agy_version) is not int or agy_version < agy_since):
-                                    reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
-                                        type(agy_version) is int and agy_version < agy_since)
-                                    lap_feed['refill_agy_reset'] = True
+                                try:
+                                    ans = room.changes(since=since, limit=100)
+                                except pane_room.ROOM_READ_ERRORS as error:
+                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
+                                if (not pane_room.drain_ok(ans)
+                                        or (ans.get('coverage') or {}).get('store') == 'silent'
+                                        or not isinstance(ans.get('data'), dict)):
+                                    raise ReaderError(502, 'read-failure', 'Room changes drain failed')
+                                data = ans['data']
+                                head = data.get('head')
+                                if type(head) is not int:
+                                    raise ReaderError(502, 'read-failure', 'Room changes returned invalid head')
+                                if data.get('reset') is True or head < since:
                                     refill = True
+                                    reset_store = True
                                     break
-                                raw_page = agy_answer.get('rows') or ()
-                                agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
-                                if 'writer' in agy_answer:
-                                    agy_writer = agy_answer.get('writer')
-                                agy_rows = [normalize_agy_record(r) for r in raw_page
-                                            if isinstance(r, dict) and (r.get('role') == 'Manager'
-                                                                        or r.get('execution_id') in self.rows
-                                                                        or r.get('execution_id') in self.one_rows)]
-                                self._hold(agy_rows, touched)
-                                self.agy_version = agy_since = agy_version
-                                if not agy_answer.get('has_more'):
+                                for ev in ans['items']:
+                                    if not isinstance(ev, dict):
+                                        continue
+                                    ev_sid = ev.get('session')
+                                    if isinstance(ev_sid, str) and ev_sid.startswith(('cc-', 'agy-')):
+                                        changed_sessions.add(ev_sid)
+                                    ev_prog = ev.get('program')
+                                    if isinstance(ev_prog, str) and ev_prog:
+                                        changed_programs.add(ev_prog)
+                                next_cur = ans.get('next_cursor')
+                                next_int = None
+                                if next_cur is not None:
+                                    if isinstance(next_cur, bool):
+                                        raise ReaderError(502, 'read-failure', 'Room changes returned invalid cursor')
+                                    try:
+                                        next_int = int(next_cur)
+                                    except (TypeError, ValueError) as error:
+                                        raise ReaderError(
+                                            502, 'read-failure', 'Room changes returned invalid cursor') from error
+                                if ans.get('has_more'):
+                                    if next_int is None or next_int <= since:
+                                        raise ReaderError(
+                                            502, 'read-failure', 'Room changes cursor did not advance')
+                                    since = pending_cursor = next_int
+                                else:
+                                    pending_cursor = next_int if next_int is not None else head
                                     break
                             if not refill:
-                                lap_feed['agy'] = {
-                                    'from_store': self.agy_store, 'from_version': agy_from,
-                                    'to_store': self.agy_store, 'to_version': self.agy_version,
-                                    'rows': agy_raw_rows, 'writer': agy_writer,
-                                }
-                elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
-                    refill = True
-                if refill:
-                    lap_feed.pop('claude', None)
-                    lap_feed.pop('agy', None)
-                    self._fill(touched, views, reset=reset_store)
-                    if old_cc_store is not None and (self.host_store != old_cc_store
-                                                     or (old_cc_ver is not None and self.host_version is not None
-                                                         and self.host_version < old_cc_ver)):
-                        lap_feed['refill_claude_reset'] = True
-                    if old_agy_store is not None and (self.agy_store != old_agy_store
-                                                      or (old_agy_ver is not None and self.agy_version is not None
-                                                          and self.agy_version < old_agy_ver)):
-                        lap_feed['refill_agy_reset'] = True
-                    force = True
-                else:
-                    for view in sorted(views - self.loaded,
-                                       key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
-                        self._load_view(view, touched)
-                        force = True
-                # If a lookup for an id is currently in flight while this lap just observed that id change,
-                # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
-                with self.lookup_lock:
-                    in_flight = set(self.lookup_reads)
-                if in_flight:
-                    if 'claude' in lap_feed:
-                        wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
-                    if 'agy' in lap_feed:
-                        agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
-                        wanted_cards.update(in_flight & agy_changed)
-                self._sync_cards(wanted_cards, lap_feed)
-                if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
-                    if 'program_activity' in self.health.get('implemented', ()):
+                                # Changes reports event-store coverage only. Feed silence has no per-session
+                                # event, so ask one bounded inventory page for current backend coverage too.
+                                try:
+                                    coverage_answer = room.sessions(limit=1)
+                                except pane_room.ROOM_READ_ERRORS:
+                                    coverage_answer = None
+                                coverage = (coverage_answer.get('coverage') or {}
+                                            if pane_room.drain_ok(coverage_answer) else {})
+                                if coverage.get('store') == 'silent':
+                                    coverage = {}  # a failed coverage read is unknown, not a failed event drain
+                                for sid, held in tuple(self.rows.items()):
+                                    backend = 'antigravity' if is_agy_execution(sid) else 'claude'
+                                    current = coverage.get(backend, 'unknown')
+                                    unread = current not in ('ok', 'stale')
+                                    if unread or current != self.room_coverage.get(backend):
+                                        changed_sessions.add(sid)
+                                    if unread:
+                                        item = {**self._room_items.get(sid, {}), 'id': sid,
+                                                'state': 'unknown', 'phase': 'unknown'}
+                                        self._hold([self._merge_room_host(item, held)], touched)
+                                for prog in sorted(changed_programs):
+                                    try:
+                                        p_data, p_items, p_ans = pane_room.drain_program_sessions(
+                                            room, prog, page_size=200, index_only=True)
+                                    except pane_room.ROOM_READ_ERRORS:
+                                        reconcile_ok = False
+                                        continue
+                                    if (pane_room.drain_ok(p_ans)
+                                            and (p_ans.get('coverage') or {}).get('store') != 'silent'):
+                                        canon_prog = (p_data or {}).get('program') or prog
+                                        seen_in_prog = {
+                                            it['id'] for it in p_items
+                                            if isinstance(it, dict) and isinstance(it.get('id'), str)
+                                            and it['id'].startswith(('cc-', 'agy-'))
+                                        }
+                                        changed_sessions.update(seen_in_prog)
+                                        changed_sessions.update(
+                                            k for k, r in self.rows.items()
+                                            if r.get('program') == canon_prog and k not in seen_in_prog
+                                        )
+                                    elif not (isinstance(p_ans, dict)
+                                              and (p_ans.get('error') or {}).get('code') == 'not_found'):
+                                        reconcile_ok = False
+                                for sid in sorted(changed_sessions):
+                                    try:
+                                        res = room.session(sid, index_only=True)
+                                    except pane_room.ROOM_READ_ERRORS:
+                                        reconcile_ok = False
+                                        continue
+                                    cov = (res.get('coverage')
+                                           if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
+                                    if isinstance(res, dict) and (
+                                            (res.get('error') or {}).get('code') == 'not_found'
+                                            or (cov.get('store') != 'silent' and cov.get('index') == 'not_indexed')):
+                                        self.rows.pop(sid, None)
+                                        self._room_items.pop(sid, None)
+                                        self.evidence.pop(sid, None)
+                                        self.observed.pop(sid, None)
+                                        self.signatures.pop(sid, None)
+                                        self.manager_ids.discard(sid)
+                                        self.manager_selection.discard(sid)
+                                        self.places.pop(sid, None)
+                                        self.one_rows.pop(sid, None)
+                                        with self.lookup_lock:
+                                            self.lookup_rows.pop(sid, None)
+                                        wanted_cards.discard(sid)
+                                        removed_sessions.add(sid)
+                                        if self.cards.pop(sid, None) is not None:
+                                            self._cards_dirty.add(sid)
+                                        touched.add(sid)
+                                    elif (isinstance(res, dict) and res.get('ok')
+                                          and cov.get('store') != 'silent'
+                                          and isinstance(res.get('data'), dict)
+                                          and isinstance(res['data'].get('id'), str)):
+                                        item = res['data']
+                                        backend = 'antigravity' if is_agy_execution(sid) else 'claude'
+                                        if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
+                                            item = {**item, 'state': 'unknown', 'phase': 'unknown'}
+                                        self._apply_room_place(sid, item)
+                                        merged = self._merge_room_host(item, self.rows.get(sid))
+                                        self._hold([merged], touched)
+                                        if merged.get('role') == 'Manager':
+                                            self.manager_selection.add(sid)
+                                        else:
+                                            self.manager_selection.discard(sid)
+                                    else:
+                                        reconcile_ok = False
+                finally:
+                    pane_room.close_room(room)
+                    room = None
+
+                if is_room:
+                    if now - self.health_at >= 10:
                         try:
-                            answer = self._read('program_activity', since=(
-                                now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
-                            self.facade.universe.publish_idle('claude',
-                                {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
+                            self.health = self._read('health')
+                            self.process = json.dumps(
+                                self.health.get('process_witness') or self.health.get('host_pid'),
+                                sort_keys=True)
                         except ReaderError:
-                            pass  # optional evidence keeps its last good value; no legacy window walk
-                    self.activity_at = now
-                minute = int(now // 60)
-                periodic = self.minute != minute
-                if periodic:
-                    if not refill:
-                        current = self.facade._placed(list(self.rows.values()))
-                        touched.update(k for k in set(current) | set(self.places)
-                                       if current.get(k) != self.places.get(k))
-                        self.places = current
+                            self._host_error = None
+                        self.health_at = now
+                    try:
+                        names = self.facade.names.all() if self.facade.names is not None else {}
+                    except Exception:
+                        names = self.names
+                    if names != self.names:
+                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
+                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
+                        self.names = dict(names)
+                    if refill:
+                        if reset_store:
+                            lap_feed['refill_claude_reset'] = True
+                            lap_feed['refill_agy_reset'] = True
+                        self._fill(touched, views, reset=reset_store)
+                        force = True
+                    else:
+                        with self.lookup_lock:
+                            in_flight = set(self.lookup_reads)
+                        if in_flight:
+                            wanted_cards.update(in_flight & (changed_sessions - removed_sessions))
+                    try:
+                        self._sync_cards(wanted_cards, lap_feed)
+                    except ReaderError:
+                        self._host_error = None
+                        self._overlay_unknown_cards(wanted_cards)
+                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
+                        if 'program_activity' in self.health.get('implemented', ()):
+                            try:
+                                answer = self._read('program_activity', since=(
+                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
+                                self.facade.universe.publish_idle('claude',
+                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
+                            except ReaderError:
+                                self._host_error = None  # optional evidence keeps its last good value; no legacy window walk
+                        self.activity_at = now
+                    minute = int(now // 60)
+                    periodic = self.minute != minute
+                    if periodic:
                         self._places_complete = True
-                    if self.facade.list_launch_rows is not None:
-                        missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
-                                   'launchRow' not in self.snapshot.rows.get(k)]
-                        found = self.facade.list_launch_rows.rows(missing)
-                        touched.update(found)
-                    self.minute = minute
-                    self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                members = self._membership(views, touched, force)
-                self._build(touched, members, complete=True)
-                self.last_error = None
-                if periodic:
-                    self._prune_refs()
+                        if self.facade.list_launch_rows is not None and self.snapshot is not None:
+                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
+                                       'launchRow' not in self.snapshot.rows.get(k)]
+                            found = self.facade.list_launch_rows.rows(missing)
+                            touched.update(found)
+                        self.minute = minute
+                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
+                    members = self._membership(views, touched, force, room_full_fill=refill)
+                    self._build(touched, members, complete=True)
+                    if not refill and reconcile_ok:
+                        self.room_cursor = pending_cursor
+                        self.room_coverage = dict(coverage)
+                    self.last_error = None
+                    if periodic:
+                        self._prune_refs()
+                else:
+                    old_process = self.process
+                    if now - self.health_at >= 10 or not self.health:
+                        try:
+                            self.health = self._read('health')
+                        except ReaderError:
+                            if self.snapshot is not None:
+                                raise
+                            self.health = {}  # older hosts can still answer their list
+                        self.health_at = now
+                        self.process = json.dumps(self.health.get('process_witness') or self.health.get('host_pid'),
+                                                  sort_keys=True)
+                    try:
+                        names = self.facade.names.all() if self.facade.names is not None else {}
+                    except Exception:
+                        names = self.names
+                    if names != self.names:
+                        uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
+                        touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
+                        self.names = dict(names)
+                    drained_lookups = self._drain_lookups(touched)
+                    wanted_cards.update(drained_lookups)
+                    refill = (self.snapshot is None or self.process != old_process or
+                              self.health.get('questions') == 1 and self.host_version is None)
+                    reset_store = False
+                    force = refill
+                    lap_feed = {}
+                    old_cc_store, old_cc_ver = self.host_store, self.host_version
+                    old_agy_store, old_agy_ver = self.agy_store, self.agy_version
+                    if not refill and self.health.get('questions') == 1:
+                        since = self.host_version
+                        cc_from = since
+                        cc_changed, cc_writer = set(), None
+                        while True:
+                            answer = self._read('changes', since=since, fields='summary', limit=100)
+                            version = answer.get('version')
+                            if answer.get('store') != self.host_store or type(version) is not int or version < since:
+                                reset_store = answer.get('store') != self.host_store or (
+                                    type(version) is int and version < since)
+                                lap_feed['refill_claude_reset'] = True
+                                refill = True
+                                break
+                            rows_page = answer.get('rows') or ()
+                            for row in rows_page:
+                                if isinstance(row, dict) and isinstance(row.get('execution_id'), str):
+                                    cc_changed.add(row['execution_id'])
+                            if 'writer' in answer:
+                                cc_writer = answer.get('writer')
+                            self._hold(rows_page, touched)
+                            self.host_version = since = version
+                            if not answer.get('has_more'):
+                                break
+                        if not refill:
+                            lap_feed['claude'] = {
+                                'from_store': self.host_store, 'from_version': cc_from,
+                                'to_store': self.host_store, 'to_version': self.host_version,
+                                'changed_ids': cc_changed, 'writer': cc_writer,
+                            }
+                        if not refill and self._agy_enabled():
+                            if self.agy_version is None:
+                                refill = True
+                            else:
+                                agy_since = self.agy_version
+                                agy_from = agy_since
+                                agy_raw_rows, agy_writer = [], None
+                                while True:
+                                    agy_answer = self._read('antigravity', operation='changes', since=agy_since, limit=200)
+                                    agy_version = agy_answer.get('version')
+                                    if (agy_answer.get('store') != self.agy_store
+                                            or type(agy_version) is not int or agy_version < agy_since):
+                                        reset_store = reset_store or agy_answer.get('store') != self.agy_store or (
+                                            type(agy_version) is int and agy_version < agy_since)
+                                        lap_feed['refill_agy_reset'] = True
+                                        refill = True
+                                        break
+                                    raw_page = agy_answer.get('rows') or ()
+                                    agy_raw_rows.extend(r for r in raw_page if isinstance(r, dict))
+                                    if 'writer' in agy_answer:
+                                        agy_writer = agy_answer.get('writer')
+                                    agy_rows = [normalize_agy_record(r) for r in raw_page
+                                                if isinstance(r, dict) and (r.get('role') == 'Manager'
+                                                                            or r.get('execution_id') in self.rows
+                                                                            or r.get('execution_id') in self.one_rows)]
+                                    self._hold(agy_rows, touched)
+                                    self.agy_version = agy_since = agy_version
+                                    if not agy_answer.get('has_more'):
+                                        break
+                                if not refill:
+                                    lap_feed['agy'] = {
+                                        'from_store': self.agy_store, 'from_version': agy_from,
+                                        'to_store': self.agy_store, 'to_version': self.agy_version,
+                                        'rows': agy_raw_rows, 'writer': agy_writer,
+                                    }
+                    elif not refill and now - (self.host.get('rowsAsOf') or -math.inf) >= 10:
+                        refill = True
+                    if refill:
+                        lap_feed.pop('claude', None)
+                        lap_feed.pop('agy', None)
+                        self._fill(touched, views, reset=reset_store)
+                        if old_cc_store is not None and (self.host_store != old_cc_store
+                                                         or (old_cc_ver is not None and self.host_version is not None
+                                                             and self.host_version < old_cc_ver)):
+                            lap_feed['refill_claude_reset'] = True
+                        if old_agy_store is not None and (self.agy_store != old_agy_store
+                                                          or (old_agy_ver is not None and self.agy_version is not None
+                                                              and self.agy_version < old_agy_ver)):
+                            lap_feed['refill_agy_reset'] = True
+                        force = True
+                    else:
+                        for view in sorted(views - self.loaded,
+                                           key=lambda v: ('all', 'month', 'week', 'live', 'Manager').index(v)):
+                            self._load_view(view, touched)
+                            force = True
+                    # If a lookup for an id is currently in flight while this lap just observed that id change,
+                    # pull its newer card/1 into the snapshot so the in-flight lookup never beats a newer change.
+                    with self.lookup_lock:
+                        in_flight = set(self.lookup_reads)
+                    if in_flight:
+                        if 'claude' in lap_feed:
+                            wanted_cards.update(in_flight & lap_feed['claude']['changed_ids'])
+                        if 'agy' in lap_feed:
+                            agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
+                            wanted_cards.update(in_flight & agy_changed)
+                    if self.room_store_id is not None:
+                        try:
+                            self._sync_cards(wanted_cards, lap_feed)
+                        except ReaderError:
+                            self._host_error = None
+                            self._overlay_unknown_cards(wanted_cards)
+                    else:
+                        self._sync_cards(wanted_cards, lap_feed)
+                    if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
+                        if 'program_activity' in self.health.get('implemented', ()):
+                            try:
+                                answer = self._read('program_activity', since=(
+                                    now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
+                                self.facade.universe.publish_idle('claude',
+                                    {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
+                            except ReaderError:
+                                pass  # optional evidence keeps its last good value; no legacy window walk
+                        self.activity_at = now
+                    minute = int(now // 60)
+                    periodic = self.minute != minute
+                    if periodic:
+                        if not refill:
+                            if self.room_store_id is None:
+                                current = self.facade._placed(list(self.rows.values()))
+                                touched.update(k for k in set(current) | set(self.places)
+                                               if current.get(k) != self.places.get(k))
+                                self.places = current
+                            self._places_complete = True
+                        if self.facade.list_launch_rows is not None:
+                            missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
+                                       'launchRow' not in self.snapshot.rows.get(k)]
+                            found = self.facade.list_launch_rows.rows(missing)
+                            touched.update(found)
+                        self.minute = minute
+                        self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
+                    members = self._membership(views, touched, force)
+                    self._build(touched, members, complete=True)
+                    self.last_error = None
+                    if periodic:
+                        self._prune_refs()
             except Exception as error:
                 with self.condition:
                     self.dirty.update(touched)
@@ -1530,7 +2177,7 @@ class ClaudeList:
         return host
 
     def _lookup_entry(self, execution):
-        """Run or join one bounded seat_turn.card read into lookup_rows; returns (row, card)."""
+        """Read Room ownership plus optional native card facts into the request-only lookup table."""
         self.watch_card(execution)
         with self.lookup_lock:
             read = self.lookup_reads.get(execution)
@@ -1545,17 +2192,49 @@ class ClaudeList:
         try:
             with self.lookup_slots:
                 store_name = seat_turn._store_of(execution)
+                room_item, room_sid_store = None, None
+                if store_name != 'engine':
+                    room = None
+                    try:
+                        room = pane_room.open_room()
+                        if room is None:
+                            if self.room_store_id is not None:
+                                raise ReaderError(502, 'read-failure', 'established Room store unavailable')
+                        else:
+                            try:
+                                res = room.session(execution)
+                            except pane_room.ROOM_READ_ERRORS as error:
+                                raise ReaderError(502, 'read-failure',
+                                                  f'Room session lookup failed for {execution}') from error
+                            if (isinstance(res, dict) and res.get('ok')
+                                    and (res.get('coverage') or {}).get('store') != 'silent'
+                                    and isinstance(res.get('data'), dict) and isinstance(res['data'].get('id'), str)):
+                                room_item = res['data']
+                                room_sid_store = pane_room.store_identity()
+                            elif isinstance(res, dict) and (res.get('error') or {}).get('code') == 'not_found':
+                                room_item = None
+                            else:
+                                raise ReaderError(502, 'read-failure',
+                                                  f'Room session lookup failed for {execution}')
+                    finally:
+                        pane_room.close_room(room)
                 if store_name == 'antigravity' and self.health and not self._agy_enabled():
-                    return None, None
-                client = _LapCardClient(self._host_read)
-                token = seat_turn._reader_client.set(client)
-                try:
-                    card = seat_turn.card(execution, fresh_if_stale=False)
-                finally:
-                    seat_turn._reader_client.reset(token)
-                if client.last_error is not None:
-                    raise client.last_error
-                if not isinstance(card, dict) or 'not_found' in (card.get('unknown') or ()):
+                    if room_item is None:
+                        return None, None
+                    card = None
+                else:
+                    client = _LapCardClient(self._host_read)
+                    token = seat_turn._reader_client.set(client)
+                    try:
+                        card = seat_turn.card(execution, fresh_if_stale=False)
+                    finally:
+                        seat_turn._reader_client.reset(token)
+                    if client.last_error is not None:
+                        if room_item is None:
+                            raise client.last_error
+                        card = None
+                host_missing = not isinstance(card, dict) or 'not_found' in (card.get('unknown') or ())
+                if host_missing and room_item is None:
                     return None, None
                 now = self.clock()
                 version = _card_version(card)
@@ -1565,10 +2244,28 @@ class ClaudeList:
                 else:
                     snap = self.snapshot
                     base = snap.records.get(execution) if snap is not None else None
-                    record = _card_to_record(card, base=base, now=now)
-                    if record is None:
-                        return None, None
-                    built, _ = self._display_rows([record], self.successors, self.places, {execution: now}, now)
+                    if host_missing:
+                        record = self._merge_room_host(room_item, base)
+                        codes = ('room_only', 'room_unknown') if record.get('_room_state') == 'unknown' else ('room_only',)
+                        card = session_card.unknown_card(
+                            id=execution, runtime='neon' if is_agy_execution(execution) else 'claude',
+                            native_id=record['native_uuid'], generation=record['generation'],
+                            identity={k: record.get(k) for k in ('role', 'program', 'socket', 'parent', 'agent')
+                                      if record.get(k) is not None},
+                            labels=record['labels'],
+                            store={'kind': 'engine', 'identity': room_sid_store[0] if room_sid_store else None},
+                            version=0, updated_at=record.get('last_activity_at'), codes=codes)
+                        version = 0
+                    else:
+                        record = _card_to_record(card, base=base, now=now)
+                        if record is None:
+                            return None, None
+                        if room_item is not None:
+                            record = self._merge_room_host(room_item, record)
+                            card = self._room_card(execution, card, record=record)
+                    place = self._room_place(room_item) if room_item is not None else self.places.get(execution)
+                    local_places = {execution: place} if place else {}
+                    built, _ = self._display_rows([record], self.successors, local_places, {execution: now}, now)
                     if not built:
                         raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
                     entry = _LookupRow(card, record, built[0], now, version)
@@ -1593,13 +2290,12 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList.lookup,
-    #   slice_labels=opc-programs,opc-host-callers,
+    #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
     #   kind=ast,
-    #   comment=The lookup lane ([ap:Y1I5DT] W2.6 + W2.1): the asking request reads an exact session missing from the snapshot itself through seat_turn.card(id, fresh_if_stale=False) (Claude session(fields=card), Neon antigravity(operation=card), OpenCode engine index) with no follower bookkeeping, carrying an integer card/1 version for every runtime; one read per id at a time, at most four in flight across the App. The entry goes into the locked lookup table that list and card answers read and the follower drains; never a wait on the follower's lap and never a write to its snapshot or rows.,
+    #   comment=Request-thread exact lookup through positional Room.session plus optional native card enrichment; Room-only Neon workers remain readable and unknown lifecycle overlays card/1. Uses local placement and the existing bounded lookup table without writing follower rows or waiting on its lap.,
     # ]
     def lookup(self, execution):
-        """Read one exact row on the asking request through seat_turn.card into the lookup table: its display row,
-        or None when the host holds no such session. Waits only on this id's read already in flight, never on the follower."""
+        """Read one Room-owned row with optional native enrichment; wait only on this id's lookup, not the follower."""
         row, _ = self._lookup_entry(execution)
         return row
 
@@ -2930,23 +3626,23 @@ class ClaudeFacade:
             raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     def _universe_rows(self, records):
-        """Only normalize evidence; the existing ended/busy and program rules remain owners."""
+        """Normalize canonical membership evidence; Room-unknown lifecycle never supplies live evidence."""
         rows = []
         for raw in records:
             record = normalize_agy_record(raw)
             eid = record.get('execution_id')
-            key = item_keys.antigravity_session(eid) if is_agy_execution(eid) else session_key(eid)
+            key = session_key(eid)
             if key is None:
                 continue
             labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
             parent = record.get('parent') or labels.get('parent_seat')
-            parent_key = item_keys.antigravity_session(parent) if is_agy_execution(parent) else session_key(parent)
+            parent_key = session_key(parent)
             is_busy = bool(record.get('busy')) if is_agy_execution(eid) else seat_busy(record)
             rows.append({'key': key, 'program': list_program(record),
                          'parent_key': parent_key,
                          'manager': record.get('role') == 'Manager',
                          'last_at': (list_recency(record) or 0) * 1000,
-                         'live': not self._ended(record) or is_busy})
+                         'live': False if record.get('_room_state') == 'unknown' else (not self._ended(record) or is_busy)})
         return rows
 
     def live_address(self, uuid_value, agent=None, backend='claude'):

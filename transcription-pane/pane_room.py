@@ -1,0 +1,123 @@
+"""Shared read-only Room access and complete paged reads for Manager App readers."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+from engine.room import Room
+from engine.store import StoreError, default_path
+
+ROOM_READ_ERRORS = (StoreError, sqlite3.Error, OSError)
+
+
+def store_identity(path: str | os.PathLike | None = None) -> tuple[str, int, int] | None:
+    """Identify the resolved store file without opening or creating it."""
+    try:
+        resolved = (Path(path) if path is not None else default_path()).expanduser().resolve()
+        st = resolved.stat()
+        return str(resolved), st.st_dev, st.st_ino
+    except OSError:
+        return None
+
+
+# @beacon[
+#   id=opc-pane@open_room,
+#   slice_labels=opc-pane,opc-programs,opc-host-callers,opc-room-api,
+#   kind=ast,
+#   comment=Read-only Room opener and paged drain helpers for Manager App readers; returns None on missing or unreadable engine store with zero direct SQLite connections.,
+# ]
+def open_room(db_path: str | os.PathLike | None = None) -> Room | None:
+    """Open only an existing readable Room, without schema admission or writes."""
+    try:
+        return Room.open(db_path)
+    except ROOM_READ_ERRORS:
+        return None
+
+
+def close_room(room: Room | None) -> None:
+    """Release a cached Room's reader, including after a failed read."""
+    if room is not None:
+        try:
+            room.store.close()
+        except Exception:
+            pass
+
+
+def drain_ok(ans: object) -> bool:
+    """Distinguish a clean list, including an empty one, from unavailable coverage."""
+    return isinstance(ans, dict) and bool(ans.get("ok")) and isinstance(ans.get("items"), list)
+
+
+def drain_sessions(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every indexed session page, discarding partial results on failure."""
+    items, cursor = [], None
+    while True:
+        ans = room.sessions(limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans["items"])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        cursor = ans["next_cursor"]
+
+
+def drain_socket(room: Room, handle: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every socket member page, discarding partial results on failure."""
+    items, cursor = [], None
+    while True:
+        ans = room.socket(handle, limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans["items"])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        cursor = ans["next_cursor"]
+
+
+def drain_program_sessions(room: Room, handle: str, *, page_size: int = 200,
+                           **kwargs) -> tuple[dict | None, list[dict], dict | None]:
+    """Read all members and retain the latest non-None program data across pages."""
+    program_data, items, cursor = None, [], None
+    kwargs.pop("sessions", None)
+    while True:
+        ans = room.program(handle, sessions=True, limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return ans.get("data") if isinstance(ans, dict) else None, [], ans
+        if ans.get("data") is not None:
+            program_data = ans["data"]
+        items.extend(ans["items"])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return program_data, items, ans
+        cursor = ans["next_cursor"]
+
+
+def drain_tenures(room: Room, scope: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every tenure page, discarding partial results on failure."""
+    items, cursor = [], None
+    while True:
+        ans = room.tenures(scope, limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans["items"])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        cursor = ans["next_cursor"]
+
+
+def drain_turns(room: Room, sid: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read the complete turn copy in chronological order across newest-first pages."""
+    pages, cursor = [], None
+    while True:
+        ans = room.turns(sid, last=page_size, limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        pages.append(list(ans["items"]))
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return [item for page in reversed(pages) for item in page], ans
+        cursor = ans["next_cursor"]
