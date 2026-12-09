@@ -287,7 +287,7 @@ def _target(rec):
 
 
 def is_old_standing_role(rec, *, seats=None) -> bool:
-    """Primary Manager sends use the direct hook even with Seats; other roles and ambiguous syntax do not."""
+    """Primary Manager sends use the direct hook; role syntax errors stay ambiguous, but internal store errors escape."""
     d, p = _delivery(rec), _mapping(rec.get("payload"))
     if "_standing_role" in rec:
         return rec["_standing_role"]
@@ -317,27 +317,32 @@ def is_old_standing_role(rec, *, seats=None) -> bool:
                 or args.program not in (None, "role:primary")
                 or bool(args.manager and args.program))
     if seats is not None:
+        from ..seats.roles import UnknownRole
         try:
             return seats.resolve(target).kind == "role"
-        except Exception:
+        except (ValueError, UnknownRole):
             return True
     return not str(target).startswith(("program:", "socket:", "session:", "[ap:", "ses_", "cc-", "agy-")) and target != "role:primary"
 
 
 def _resolve_old_routes(store, gen):
-    """Use the existing Seats resolver read-only for page/session aliases; unreadable syntax stays ambiguous."""
+    """Resolve aliases on a read-only file snapshot without a writable opener's cold schema cache.
+
+    No registered tenure schema means no aliases. Memory stores cannot open a second connection: resolve through
+    their owner outside a read snapshot, where an already registered schema can safely warm its version cache.
+    Unexpected resolver or Store failures propagate rather than converting an ordinary target into a standing role.
+    """
     from ..seats import Seats
-    for _, rec in gen["requests"]:
-        if rec.get("delivery") is None:
-            continue
-        try:
-            with store.read_snapshot():
-                seats = Seats(store)
+    from ..store import Store
+    with ExitStack() as stack:
+        reader = stack.enter_context(Store.reader(store.path)) if store.path is not None else store
+        if store.path is not None:
+            stack.enter_context(reader.read_snapshot())
+        registered = reader.read("SELECT 1 FROM engine_schema WHERE name='seats.tenures'")
+        seats = Seats(reader) if registered else None
+        for _, rec in gen["requests"]:
+            if rec.get("delivery") is not None:
                 rec["_standing_role"] = is_old_standing_role(rec, seats=seats)
-        except Exception:
-            # Explicit logical direct addresses remain proved; an unresolved old page may name a role.
-            target = _target(rec)
-            rec["_standing_role"] = (is_old_standing_role(rec) or str(target).startswith(("[ap:", "cc-", "ses_", "agy-")))
 
 
 def _delivery_class(rec, effective):
@@ -745,7 +750,7 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import with real Meta census excluding archived rows and requiring input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Primary Manager S10 sends remain direct with Seats present; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
+#   comment=Offline Desk import with real Meta census excluding archived rows and requiring input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:

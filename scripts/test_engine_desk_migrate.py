@@ -365,6 +365,68 @@ def test_primary_route_full_import_uses_real_seats_before_s10_classification(
     assert row["dispatched_message_id"] is None
 
 
+@pytest.mark.parametrize("in_memory", [False, True])
+@pytest.mark.parametrize("has_tenure", [False, True])
+@pytest.mark.parametrize("target", ["[ap:PROG99]", "[ap:ALLOC1]", SESSION,
+                                    "cc-bbbbbbbb-0000-0000-0000-000000000002",
+                                    "ses_direct_migration", "agy-direct-migration"])
+@pytest.mark.parametrize("outer", ["delivering", "delivered"])
+def test_fresh_store_import_resolves_bare_routes_before_classification(
+        legacy, tmp_path, in_memory, has_tenure, target, outer):
+    _, cfg, payload, _ = legacy
+    path = tmp_path / "desk-migrate.sqlite3"
+    store = Store.memory() if in_memory else Store.open(path)
+    try:
+        if has_tenure:
+            Seats(store).hand_over("allocator", to=SESSION, page="[ap:ALLOC1]", tell=False, now=NOW/1000)
+        if not in_memory:
+            store.close()
+            store = Store.open(path)  # Match import_from_path: an empty module-version cache on every invocation.
+            assert "seats.tenures" not in store._versions
+        before = [tuple(r) for r in store.read("SELECT * FROM engine_schema WHERE name LIKE 'seats.%'")]
+        receipt = {"state": "failed", "output": "The send failed without a native dispatch."} if outer == "delivered" else None
+        rec = request(payload, outer=outer, receipt=receipt)
+        rec["delivery"]["argv"] = [target, "--desk", "001"]
+        write(Path(cfg["state_dir"]) / "requests/active/001-request-1.json", rec)
+        import_legacy(store, cfg, check_preconditions=False, now_ms=NOW)
+        row = dict(store.read("SELECT * FROM desk_deliveries")[0])
+        standing = has_tenure and target in ("[ap:ALLOC1]", SESSION)
+        expected = "uncertain" if standing else "pending" if outer == "delivering" else "failed"
+        assert (row["state"], row["legacy_imported"]) == (expected, int(standing))
+        assert row["dispatched_message_id"] is None
+        if expected == "failed":
+            assert row["retry_count"] == 0 and row["next_retry_at_ms"] == NOW
+        assert [tuple(r) for r in store.read("SELECT * FROM engine_schema WHERE name LIKE 'seats.%'")] == before
+    finally:
+        store.close()
+
+
+def test_route_resolver_store_errors_propagate_and_close_the_read_only_connection(legacy, tmp_path, monkeypatch):
+    from engine.store import StoreError
+    _, _, payload, _ = legacy
+    path = tmp_path / "desk-route-error.sqlite3"
+    with Store.open(path) as seed:
+        Seats(seed).hand_over("allocator", to=SESSION, page="[ap:ALLOC1]", tell=False, now=NOW/1000)
+    readers = []
+    original = Store.reader
+    def observe_reader(path):
+        reader = original(path)
+        readers.append(reader)
+        return reader
+    monkeypatch.setattr(Store, "reader", observe_reader)
+    def broken_resolver(*a, **kw):
+        raise StoreError("A real internal resolver failure must not become an uncertain legacy route.")
+    monkeypatch.setattr(Seats, "resolve", broken_resolver)
+    rec = request(payload, outer="delivering")
+    rec["delivery"]["argv"] = ["[ap:PROG99]", "--desk", "001"]
+    with Store.open(path) as store:
+        with pytest.raises(StoreError, match="internal resolver failure"):
+            migrate._resolve_old_routes(store, {"requests": [(None, rec)]})
+    assert "_standing_role" not in rec and len(readers) == 1
+    with pytest.raises(Exception, match="closed"):
+        readers[0].read("SELECT 1")
+
+
 def test_read_only_dry_run_and_nonflip_staging_move_no_requests_or_git(legacy):
     desk, cfg, p, path = legacy
     state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
