@@ -56,25 +56,24 @@ class Busy(RuntimeError):
 
 
 def proc_start_time(pid: int) -> str | None:
-    """Return Linux /proc/<pid>/stat field 22 (starttime in clock ticks), or None if absent."""
-    if pid <= 0:
-        return None
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return None
-    rparen = raw.rfind(")")
-    if rparen < 0:
-        return None
-    fields = raw[rparen + 2:].split()
-    return fields[19] if len(fields) > 19 else None
+    """The shared process witness's start tick as a string (the form stored in wait marks and claims), or None for
+    an absent, exited or zombie process. ``oc_export_relocate`` keeps reading a synthetic /proc with its own read."""
+    from proc_witness import proc_witness
+    seen = proc_witness(int(pid)) if isinstance(pid, int) else None
+    return str(seen["start_ticks"]) if seen else None
 
 
-def proc_alive(pid: int, start_time: str) -> bool:
-    """True iff pid is alive and carries the exact recorded /proc/<pid>/stat start_time."""
-    if pid <= 0 or not start_time:
-        return False
-    return proc_start_time(pid) == str(start_time)
+def proc_boot_id() -> str | None:
+    """This boot's id, recorded beside a new start tick so a start tick reused after a reboot cannot match."""
+    from proc_witness import boot_id
+    return boot_id()
+
+
+def proc_alive(pid: int, start_time: str, boot_id: str | None = None) -> bool:
+    """True iff pid is alive, not a zombie, and carries the exact recorded start tick; a recorded boot id (new
+    records) must be this boot's. A legacy record without one still proves the start tick on this boot."""
+    from proc_witness import witness_matches
+    return witness_matches({"pid": pid, "start_ticks": start_time, "boot_id": boot_id}) is True
 
 
 def _read_retired(nx_path: Path) -> Path | None:
@@ -181,16 +180,19 @@ def _flock_blocking(handle, timeout: float | None = None, *, label: str = "nexus
 
 
 def _acquire_wait_mark(waiting_dir: Path) -> Path:
-    """Write .git/nexus-export/waiting/<pid>-<start_time> before opening writer.lock."""
+    """Write .git/nexus-export/waiting/<pid>-<start_time>~<boot_id> before opening writer.lock. The boot suffix is
+    new; a reader still accepts a legacy name without it."""
     pid = os.getpid()
     start_time = proc_start_time(pid) or "0"
+    boot = proc_boot_id()
+    stem = f"{pid}-{start_time}" + (f"~{boot}" if boot else "")
     waiting_dir.mkdir(parents=True, exist_ok=True)
-    mark = waiting_dir / f"{pid}-{start_time}"
+    mark = waiting_dir / stem
     with _WAIT_MARK_LOCK:
         count = _WAIT_MARK_COUNTS.get(mark, 0)
         if count == 0 or not mark.exists():
-            side = waiting_dir / f".{pid}-{start_time}.{threading.get_ident()}.tmp"
-            side.write_text(f"{pid} {start_time}\n", encoding="ascii")
+            side = waiting_dir / f".{stem}.{threading.get_ident()}.tmp"
+            side.write_text(f"{pid} {start_time} {boot or ''}\n", encoding="ascii")
             os.replace(side, mark)
         _WAIT_MARK_COUNTS[mark] = count + 1
     return mark
@@ -300,10 +302,13 @@ class Repo:
             name = entry.name
             if name.startswith("."):
                 continue
-            pid_s, sep, start_s = name.partition("-")
-            if not sep or not pid_s.isdigit() or not start_s:
+            pid_s, sep, rest = name.partition("-")
+            if not sep or not pid_s.isdigit() or not rest:
                 continue
-            if proc_alive(int(pid_s), start_s):
+            start_s, _, boot = rest.partition("~")
+            if not start_s:
+                continue
+            if proc_alive(int(pid_s), start_s, boot or None):
                 alive = True
             else:
                 with contextlib.suppress(OSError):

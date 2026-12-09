@@ -5,6 +5,8 @@
     read_state(handle, *, host=None) -> tuple[str, str, TurnEnd]
     state_dict(session_id, backend, turn) -> dict
     format_state_line(session_id, backend, turn) -> str
+    ended_class(phase) -> str | None                       # the return lanes' one ended/live/unknown vocabulary
+    return_phase(assessment) -> str
     card(session, *, fresh_if_stale=True) -> dict          # P3 W1.1: stored card/1, inert until W1.2 and W1.3
     changes(cursor, *, ids=None, hold_s=25.0) -> dict
     follow(session, *, deadline) -> Iterator[dict]
@@ -22,7 +24,8 @@ fallback to the old close.
 - ``phase``: ``starting`` · ``running`` · ``waiting`` (own turn ended idle on background work/shells/wakes/watches) ·
   ``recovering`` (Claude: host sending one ``continue``) · ``done`` · ``attention`` · ``gone`` · ``unknown``.
 - ``live``: ``True`` for ``LIVE_PHASES`` (``starting``, ``running``, ``waiting``, ``recovering``), ``False`` for
-  settled phases (``done``, ``attention``, ``gone``), ``None`` for ``unknown``.
+  ended phases (``done``, ``attention``, ``gone``), ``None`` for ``unknown``. A phase that is not live is never
+  labelled settled: only ``session_card.assess()["work"]["settled"]`` says that.
 - ``owner``: typed host owner (``host`` · ``draining`` · ``owned`` · ``gone`` · ``unknown``) or ``None`` for OpenCode /
   absent / unreachable records.
 - ``resumable``: ``True`` iff the process exited (``owner == "gone"``) yet a follow-up transparently resumes it.
@@ -50,8 +53,9 @@ import threading
 import time
 from typing import Iterator
 
+from session_card import LIVE_PHASES
+
 PHASES = ("starting", "running", "waiting", "recovering", "done", "attention", "gone", "unknown")
-LIVE_PHASES = frozenset({"starting", "running", "waiting", "recovering"})
 BLOCKING_PHASES = frozenset({"starting", "running", "waiting", "recovering", "unknown"})
 
 PHASE_ICONS = {
@@ -144,13 +148,10 @@ def _watched(session: str) -> int:
 def _card_turn(current: dict, *, evidence: dict | None = None, watched: int = 0) -> TurnEnd:
     """The one verdict of an already read card; transports and waiters never decide a phase."""
     import session_card
-    phase = session_card.phase(current)
+    phase = session_card.effective_phase(current, watched_count=watched)
     reasons = tuple(session_card.phase_reasons(current))
-    if watched and phase == "done":
-        from engine.meta import rules
-        if rules.reading(current, watched=watched) == "waiting" and phase == "done":
-            phase = "waiting"
-            reasons += (f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it",)
+    if watched and session_card.phase(current) == "done":
+        reasons += (f"idle, waiting on {watched} open Switchboard watch(es): the Switchboard wakes it",)
     process, work = current.get("process") or {}, current.get("work") or {}
     runtime = current.get("runtime")
     state = process.get("state")
@@ -171,9 +172,11 @@ def _card_turn(current: dict, *, evidence: dict | None = None, watched: int = 0)
         ("background_tasks", bool(work.get("running"))), ("wake_pending", work.get("wake") == "pending"),
         ("pending_input", bool(work.get("pending_inputs"))), ("retry", bool(work.get("retry"))),
         ("recovery", bool(work.get("recovery"))), ("watches", bool(watched))) if holds)
+    assessment = session_card.assess(current, context={"watched_count": watched})
     held = {"session": None, "messages": None, "idle": None, "record": None, "receipt": None,
             "recovery": None, "result": None, "busy_kinds": kinds,
-            "input_id": (current.get("episode") or {}).get("input"), **(evidence or {}), "card": current}
+            "input_id": (current.get("episode") or {}).get("input"), "assessment": assessment,
+            **(evidence or {}), "card": current}
     return TurnEnd(phase, error, reasons, held, owner=owner,
                    resumable=bool(session_card.may_send(current).get("resume")),
                    delivery_attention=bool(phase in LIVE_PHASES and
@@ -317,17 +320,78 @@ def state_dict(session_id: str, backend: str, turn: TurnEnd) -> dict:
     }
 
 
+def _strictly_settled(turn: TurnEnd) -> bool:
+    """The strict settlement verdict: ``session_card.assess``' own answer, not the absence of a live phase."""
+    evidence = turn.evidence if isinstance(turn.evidence, dict) else {}
+    assessment = evidence.get("assessment")
+    if not isinstance(assessment, dict):
+        card = evidence.get("card")
+        if not isinstance(card, dict):
+            return False
+        import session_card
+        assessment = session_card.assess(card)
+    return (assessment.get("work") or {}).get("settled") is True
+
+
+# @beacon[
+#   id=seat-turn@format_state_line,
+#   slice_labels=opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The canonical Line 1 headline for oc.sh seat state and seat info: the work phase and the strict settlement verdict display separately, live is printed only for a live phase, and no phase that is merely not live ever prints settled.,
+# ]
 def format_state_line(session_id: str, backend: str, turn: TurnEnd) -> str:
-    """Canonical Line 1 verdict headline shared by ``oc.sh seat state`` and ``oc.sh seat info``."""
+    """Canonical Line 1 verdict headline shared by ``oc.sh seat state`` and ``oc.sh seat info``: the work phase
+    (``done``, ``attention``, ``waiting``, ``running`` …) stays distinct from ``session_card.assess``' strict
+    ``settled``; a phase that is not live never prints ``settled`` unless that strict verdict says so."""
     icon = PHASE_ICONS.get(turn.phase, "❓")
-    status = "live" if turn.live is True else ("settled" if turn.live is False else "unknown")
     where = f"{backend} (owner={turn.owner})" if turn.owner else backend
-    parts = [f"{icon} {session_id}", turn.phase, status, where]
+    parts = [f"{icon} {session_id}", turn.phase]
+    if turn.live is True:
+        parts.append("live")
+    elif turn.live is False and _strictly_settled(turn):
+        parts.append("settled")
+    parts.append(where)
     if turn.resumable:
         parts.append("resumable")
     if turn.delivery_attention:
         parts.append("delivery_attention")
     return " · ".join(parts)
+
+
+# @beacon[
+#   id=seat-turn@ended_class,
+#   slice_labels=opc-seat-lifecycle,opc-engine,
+#   kind=ast,
+#   comment=The return lanes' one ended/live/unknown vocabulary over a canonical phase: done, attention and gone are ended, the live phases are live, unknown is unknown, and a legacy value is never misread as a dead failed phase.,
+# ]
+def ended_class(phase: str | None) -> str | None:
+    """Canonical return-lane class of a canonical phase: ``done``, ``attention`` and ``gone`` are ``ended``; the
+    live phases are ``live``; ``unknown`` (and any value that is no phase at all) is ``unknown``; ``None`` stays
+    ``None``. There is no ``failed`` class: a failed turn is an ``attention`` end of the one card/1."""
+    if phase is None:
+        return None
+    if phase == "ended" or phase in ("done", "attention", "gone"):
+        return "ended"
+    if phase in LIVE_PHASES:
+        return "live"
+    return "unknown"
+
+
+# @beacon[
+#   id=seat-turn@return_phase,
+#   slice_labels=opc-seat-lifecycle,opc-engine,
+#   kind=ast,
+#   comment=The return lanes' phase from session_card.assess' own verdict: ended for a completed episode, live while the session's turn is live, and unknown whenever the assessment cannot tell.,
+# ]
+def return_phase(assessment: dict) -> str:
+    """The return-lane phase of one ``session_card.assess`` verdict: ``ended``, ``live`` or ``unknown``."""
+    work = assessment.get("work") if isinstance(assessment, dict) else None
+    work = work if isinstance(work, dict) else {}
+    if work.get("ended_class") == "ended":
+        return "ended"
+    if work.get("turn_live") is True:
+        return "live"
+    return "unknown"
 
 
 # ------------------------------------------------------------------ stored reads (P3 W1.1, seams 1 and 2)

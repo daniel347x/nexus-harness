@@ -6,7 +6,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import sqlite3
 import threading
 import time
 from types import MappingProxyType
@@ -225,126 +224,23 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
 
 
 class _EnginePauseCache:
-    """Cheap read-only change-mark cache over Program Core's SQLite store for pauses in force.
-
-    Checks PRAGMA data_version first (~0.01 ms); when the engine store moved (e.g. session heartbeats),
-    inspects only the few meta_programs rows carrying a pause record and their legs/sessions/tenures marks
-    (~4 ms) and calls meta.program(handle) on those candidates only when a pause witness actually changed.
-    """
+    """Memoize canonical Room pause projections, never open or name the engine's private tables."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._conn = None
-        self._conn_id = None
-        self._data_mark = None
-        self._pause_witness = None
         self._all_paused = MappingProxyType({})
         self._token = 0
 
-    def _close_conn(self):
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-            self._conn_id = None
-
-    def _connection(self, db_path: Path):
-        try:
-            st = os.stat(db_path)
-        except OSError:
-            self._close_conn()
-            return None, None
-        cid = (str(db_path), st.st_dev, st.st_ino)
-        if self._conn is None or self._conn_id != cid:
-            self._close_conn()
-            conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True,
-                                   isolation_level=None, timeout=5, check_same_thread=False)
-            self._conn, self._conn_id = conn, cid
-        return self._conn, cid
-
-    def all_paused(self, db_path: Path, seals_stamp):
-        """Return (token, MappingProxyType({core: frozen_pause})) for every paused program in Program Core."""
+    def all_paused(self, db_path: Path | None, seals_stamp):
+        """Return the existing cache shape from Room's own program answer; old path arguments are not read."""
         with self._lock:
-            try:
-                conn, cid = self._connection(db_path)
-                if conn is None:
-                    if self._all_paused:
-                        self._all_paused = MappingProxyType({})
-                        self._pause_witness = None
-                        self._data_mark = None
-                        self._token += 1
-                    return self._token, self._all_paused
-                dv = conn.execute('PRAGMA data_version').fetchone()[0]
-                data_mark = (cid, dv, seals_stamp)
-                if data_mark == self._data_mark:
-                    return self._token, self._all_paused
-                has_table = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"
-                ).fetchone()
-                if not has_table:
-                    witness = ('no_table', seals_stamp)
-                    candidates = ()
-                else:
-                    rows = conn.execute(
-                        "SELECT handle, core, version, updated_at, json_extract(records, '$.pause') "
-                        "FROM meta_programs "
-                        "WHERE records IS NOT NULL AND (json_valid(records) = 0 OR json_extract(records, '$.pause') IS NOT NULL) "
-                        "ORDER BY handle"
-                    ).fetchall()
-                    details = []
-                    for handle, core_val, ver, upd, p_json in rows:
-                        leg_m = conn.execute(
-                            'SELECT count(*), max(dispatched_at), max(started_at), max(landed_at), max(read_at) '
-                            'FROM meta_legs WHERE program=?', (handle,)
-                        ).fetchone()
-                        ses_m = conn.execute(
-                            'SELECT count(*), max(version), max(updated_at), sum(busy) '
-                            'FROM meta_sessions WHERE program=?', (handle,)
-                        ).fetchone()
-                        ten_m = conn.execute(
-                            'SELECT count(*), max(number) FROM meta_tenures WHERE program=?', (handle,)
-                        ).fetchone()
-                        details.append((handle, core_val, ver, upd, p_json, tuple(leg_m), tuple(ses_m), tuple(ten_m)))
-                    witness = (tuple(details), seals_stamp)
-                    candidates = tuple((r[0], r[1]) for r in rows)
-                self._data_mark = data_mark
-                if witness == self._pause_witness:
-                    return self._token, self._all_paused
-                found = {}
-                if candidates:
-                    from engine.meta import Meta
-                    from engine.store import Store
-                    store = Store.reader(db_path)
-                    try:
-                        meta = Meta(store)
-                        for handle, _core_val in candidates:
-                            try:
-                                view = meta.program(handle)
-                            except Exception:  # noqa: BLE001
-                                continue
-                            if view.status == 'paused' and (view.pause or {}).get('in_force'):
-                                try:
-                                    found[core_of(handle)] = view.pause
-                                except ValueError:
-                                    continue
-                    finally:
-                        store.close()
-                frozen = _freeze(found)
-                self._pause_witness = witness
-                if frozen != self._all_paused:
-                    self._all_paused = frozen
-                    self._token += 1
-                return self._token, self._all_paused
-            except Exception:  # noqa: BLE001 — Program Core unreadable: no pause shown, never one guessed
-                self._close_conn()
-                self._data_mark = None
-                self._pause_witness = None
-                if self._all_paused:
-                    self._all_paused = MappingProxyType({})
-                    self._token += 1
-                return self._token, self._all_paused
+            found = {core: row['pause'] for core, row in room_programs().items()
+                     if isinstance(row.get('pause'), dict) and row['pause'].get('in_force')}
+            frozen = _freeze(found)
+            if frozen != self._all_paused:
+                self._all_paused = frozen
+                self._token += 1
+            return self._token, self._all_paused
 
 
 _engine_pause_cache = _EnginePauseCache()
@@ -385,21 +281,14 @@ def pauses(owner, cards, pins, evidence, core=None, *, default_reader=None, defa
     unsealed program outside the live list). {} when no reader is wired or Program Core cannot answer: no pause is
     shown, never one guessed (§7).
 
-    When the reader is production program_cards.pauses, uses cheap SQLite PRAGMA data_version and pause-candidate
-    marks on Program Core's store instead of scanning meta.overview() every lap.
+    The production reader uses Room's canonical program pause projection, never private store queries.
     """
     reader = getattr(owner, 'pause_reader', None) or default_reader
     if reader is None:
         return {}
     if _is_default_fn(reader, 'program_cards', 'pauses'):
-        db_override = getattr(owner, 'meta_db_path', None)
-        if db_override is not None:
-            db_path = Path(db_override)
-        else:
-            from engine.store import default_path
-            db_path = default_path()
         seals_stamp = _seals_ledger_stamp()
-        _token, all_paused = _engine_pause_cache.all_paused(db_path, seals_stamp)
+        _token, all_paused = _engine_pause_cache.all_paused(None, seals_stamp)
         if not all_paused:
             return {}
         if core:
@@ -477,17 +366,56 @@ def _normalize_seals(seals):
     return _freeze(seals), _freeze(queue_entries)
 
 
-def _index_evidence(evidence_snapshot):
-    live_by_core, clocks = {}, {}
-    for side in evidence_snapshot:
-        for row in side:
-            identity = row.get('program')
-            if not identity or type(row.get('live')) is not bool:
-                continue
-            live_by_core[identity] = live_by_core.get(identity, False) or row['live']
-            if row.get('last_at'):
-                clocks[identity] = max(clocks.get(identity, row['last_at']), row['last_at'])
-    return live_by_core, clocks
+def room_programs():
+    """Room.programs' canonical answer by core (turn_live, quiet_since, pause, lifecycle), or {} unread.
+
+    The production default for the builder: Room's own program read, paged to the end, no direct
+    Meta/Store access and no fallback. An unreadable Room answers {} — every program unknown, never
+    an evidence-row guess."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+    except Exception:  # noqa: BLE001 — Room unreadable: no program has a verdict
+        return {}
+    out, cursor = {}, None
+    try:
+        while True:
+            page = room.programs(limit=100, cursor=cursor)
+            for item in page.get('items') or []:
+                handle = item.get('program')
+                if not isinstance(handle, str):
+                    continue
+                core = handle[4:-1] if handle.startswith('[ap:') and handle.endswith(']') else handle
+                out[core] = {'turn_live': item.get('turn_live') if isinstance(item.get('turn_live'), bool) else None,
+                             'quiet_since': item.get('quiet_since') if type(item.get('quiet_since')) in (int, float) else None,
+                             'pause': item.get('pause') if isinstance(item.get('pause'), dict) else None,
+                             'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None}
+            cursor = page.get('next_cursor')
+            if not cursor:
+                break
+    except Exception:  # noqa: BLE001 — a page that fails mid-walk is unknown, never a partial guess
+        return out
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001 — a close that fails changes no answer
+            pass
+    return out
+
+
+# @beacon[
+#   id=opc-pane@evidence_cores,
+#   slice_labels=opc-programs,
+#   kind=ast,
+#   comment=The program cores the live-universe evidence names, for core discovery only: liveness, quiet time, pause and lifecycle come from Room.programs, never from these rows.,
+# ]
+def evidence_cores(evidence_snapshot):
+    """The program cores the live-universe evidence names, for membership and core discovery only.
+
+    Liveness, quiet time, pause and lifecycle are NOT taken from these rows: Room.programs owns them
+    (W1-F2 A2, Lead correction), so an evidence row can never become a second program verdict."""
+    return {row['program'] for side in evidence_snapshot for row in side
+            if isinstance(row.get('program'), str) and row['program']}
 
 
 @dataclass(frozen=True)
@@ -510,67 +438,84 @@ class Snapshot:
 #   id=opc-pane@pane_program_cards.snapshot,
 #   slice_labels=opc-programs,opc-host-callers,
 #   kind=ast,
-#   comment=The builder's local-only evidence join indexes liveness once by core, reuses pre-read/cached input stores and unchanged core projections, and records the earliest future quiet-grace crossing so idle laps skip work until an input or grace deadline moves. Never called by an HTTP request.,
+#   comment=The builder joins Room.programs' canonical turn_live, quiet_since, pause and lifecycle once by core (never process_kept, so a resident done process is not working) with the local cards, pins, seal ledger and queue, reuses pre-read/cached input stores and unchanged core projections, and records the earliest future quiet-grace crossing so idle laps skip work until an input or grace deadline moves. Never called by an HTTP request.,
 # ]
-def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
-             _stored=None, _stars=None, _ledger=None, _live=None, _seals_norm=None):
+def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, programs=None,
+             _stored=None, _stars=None, _ledger=None, _programs=None, _seals_norm=None):
     """Build one immutable projection on the builder thread; project changed cores only.
 
-    The input witness contains exactly the facts the existing card rule reads. The quiet
-    grace is also a fact: crossing it changes a group without a new file or evidence row.
-    No published object is mutated, including when the next lap reuses its projections.
-    """
+    ``programs`` is Room.programs' canonical answer ({core: {turn_live, quiet_since, pause,
+    lifecycle}}) and is the only source for those four facts; ``pauses`` is used only when the
+    owner wired no Room reader. The input witness contains exactly the facts the card rule reads,
+    and the quiet grace is also a fact. No published object is mutated."""
     from engine.meta import rules
     stored = cards.all() if _stored is None else _stored
     stars = pins.all() if _stars is None else _stars
     ledger = evidence.ledger() if _ledger is None else _ledger
-    if _live is None:
-        live_by_core, clocks = _index_evidence(evidence.snapshot())
-    else:
-        live_by_core, clocks = _live
+    wired = programs is not None or _programs is not None
+    room = programs if isinstance(programs, (dict, MappingProxyType)) else {}
+    if _programs is not None:
+        room = _programs
     if _seals_norm is None:
         seals_frozen, queue_entries_frozen = _normalize_seals(seals)
     else:
         seals_frozen, queue_entries_frozen = _seals_norm
-    cores = set(stored) | set(live_by_core) | set(ledger) | set(seals_frozen.get('sealed', ()))
+    cores = set(stored) | set(room) | set(ledger) | set(seals_frozen.get('sealed', ()))
     cores.update(seals_frozen.get('reopened', ()))
     cores.update(queue_entries_frozen)
     cores.update(key[len('program:'):] for key in stars if key.startswith('program:'))
-    pauses = pauses(cores) if callable(pauses) else pauses or {}
+    cores.update(evidence_cores(evidence.snapshot()))
+    pauses = {} if wired else (pauses(cores) if callable(pauses) else pauses or {})
     cores.update(pauses)
     shown = {identity: {key: pause.get(key) for key in PAUSE_FIELDS}
              for identity, pause in pauses.items() if isinstance(pause, (dict, MappingProxyType)) and pause.get('in_force')}
+    for identity, answer in room.items():
+        pause = answer.get('pause') if isinstance(answer, (dict, MappingProxyType)) else None
+        if isinstance(pause, (dict, MappingProxyType)) and pause.get('in_force'):
+            shown[identity] = {key: pause.get(key) for key in PAUSE_FIELDS}
     now = time.time()
     next_quiet = None
     programs, witnesses = {}, {}
     for identity in cores:
         card = stored.get(identity)
         entry = stars.get('program:' + identity)
-        live = live_by_core.get(identity)
-        quiet_since = clocks.get(identity, 0) / 1000 if identity in clocks and live is False else None
+        answer = room.get(identity)
+        answer = answer if isinstance(answer, (dict, MappingProxyType)) else {}
+        live = answer.get('turn_live') if isinstance(answer.get('turn_live'), bool) else None
+        quiet_since = answer.get('quiet_since') if type(answer.get('quiet_since')) in (int, float) else None
+        room_life = answer.get('lifecycle') if isinstance(answer.get('lifecycle'), (dict, MappingProxyType)) else None
+        room_pause = answer.get('pause') if isinstance(answer.get('pause'), (dict, MappingProxyType)) else None
+        if room_life is not None:
+            life = _plain(room_life)
+        elif wired:
+            life = None
+        else:
+            seal = ledger.get(identity)
+            seal_plain = _plain(seal) if seal is not None else None
+            card_plain = _plain(card) if card is not None else {}
+            life = rules.lifecycle(seal_plain, request=card_plain.get('seal_request'))
+        sealed = life.get('sealed') if isinstance(life, dict) else life
         crossed = quiet_since is not None and now - quiet_since >= QUIET_GRACE
         if quiet_since is not None and not crossed:
             crossing = quiet_since + QUIET_GRACE
             next_quiet = crossing if next_quiet is None else min(next_quiet, crossing)
         seal = ledger.get(identity)
-        witness = _freeze((card, entry, live, quiet_since, seal, pauses.get(identity), crossed))
+        pause_plain = _plain(room_pause) if room_pause is not None else (
+            _plain(pauses.get(identity)) if not wired and pauses.get(identity) is not None else None)
+        witness = _freeze((card, entry, live, quiet_since, sealed, pause_plain, crossed))
         witnesses[identity] = witness
         if previous is not None and previous.witnesses.get(identity) == witness:
             programs[identity] = previous.programs[identity]
             continue
         card_plain = _plain(card) if card is not None else {}
-        seal_plain = _plain(seal) if seal is not None else None
-        pause_plain = _plain(pauses.get(identity)) if pauses.get(identity) is not None else None
-        life = rules.lifecycle(seal_plain, request=card_plain.get('seal_request'))
-        outcome = life['sealed']
         mark = (entry or {}).get('mark')
         key, reason = group(card_plain or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
                             pause=pause_plain)
         programs[identity] = _freeze({
             'core': identity, 'title': card_plain.get('title') or identity,
             'kind': card_plain.get('kind'), 'group': key, 'reason': reason, 'live': live,
-            'sealed': outcome is not None, 'seal_outcome': outcome,
-            'sealed_at': (seal or {}).get('sealed_at') if outcome else None,
+            'sealed': sealed is not None, 'seal_outcome': sealed,
+            'sealed_at': (seal or {}).get('sealed_at') if sealed else None,
             'mark': mark, 'starred': entry is not None,
             **{part: card_plain.get(part) for part in ('purpose', 'progress', 'result', 'reports', 'owed', 'card')},
             'root': card_plain.get('root') or f'[ap:{identity}]',
@@ -594,13 +539,16 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None,
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,
 #   kind=ast,
-#   comment=One program-cards-builder thread compares cheap version/change marks on each input store (cards folder/files, pins file, UniverseEvidence tuple identity, seal ledger/queue/scan, Program Core PRAGMA data_version + pause candidates, and quiet-grace deadlines) before reading. Idle laps skip full re-reads and reprojection completely; partial laps reread only moved inputs and publish one immutable revision for every tab. No request thread joins evidence and no old full-read path remains.,
+#   comment=One builder joins change-marked local cards pins seal state and Room program projections, publishing one immutable revision for every tab. Canonical pause and lifecycle never come from private table queries, and unchanged projections retain the existing quiet-grace memo and request-thread separation.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
-    def __init__(self, cards, pins, evidence, *, pauses=None, seals=None, interval=1):
+    def __init__(self, cards, pins, evidence, *, pauses=None, seals=None, interval=1, programs=None):
         self.cards, self.pins, self.evidence = cards, pins, evidence
         self.pauses, self.seals, self.interval = pauses, seals, interval
+        # Room.programs' canonical answer (turn_live, quiet_since, pause, lifecycle). The default reads
+        # Room itself, so the App needs no server wiring; a test may inject a focused answer.
+        self.programs = programs if programs is not None else room_programs
         self._condition = threading.Condition()
         self._wake, self._stop = threading.Event(), threading.Event()
         self._asked = self._finished = 0
@@ -614,8 +562,9 @@ class SnapshotBuilder:
         self._built_once = False
         self._cards_mark, self._cards_cache = _UNMARKED, None
         self._pins_mark, self._pins_cache = _UNMARKED, None
-        self._rows_mark, self._live_cache = _UNMARKED, None
+        self._rows_mark, self._cores_cache = _UNMARKED, None
         self._ledger_mark, self._ledger_cache = _UNMARKED, None
+        self._programs_cache = None
         self._seals_token, self._seals_norm_cache = None, None
         self._pauses_cache = None
         self._pauses_cores = None
@@ -644,6 +593,14 @@ class SnapshotBuilder:
         if self.thread is not None:
             self.thread.join(5)
 
+    def _programs(self):
+        """Room.programs' frozen answer for this lap; None when no reader is wired (not empty)."""
+        if self.programs is None:
+            return None
+        raw = self.programs() if callable(self.programs) else self.programs
+        return raw if isinstance(raw, MappingProxyType) else MappingProxyType(
+            {core: _freeze(value) for core, value in (raw or {}).items()})
+
     def _lap(self):
         """Run one lap: skip full reads and reprojection when every tracked mark and quiet deadline stands."""
         previous = self._current
@@ -651,6 +608,9 @@ class SnapshotBuilder:
         pins_mark = _pins_mark(self.pins)
         rows_mark = _evidence_rows_mark(self.evidence)
         ledger_mark = _ledger_mark(self.evidence)
+        programs_now = self._programs()
+        programs_dirty = (programs_now is not None
+                          and (not self._built_once or programs_now != self._programs_cache))
 
         cards_dirty = (not self._built_once or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
         pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
@@ -672,9 +632,12 @@ class SnapshotBuilder:
             quiet_crossed = (previous.next_quiet_crossing is not None
                              and time.time() >= previous.next_quiet_crossing)
 
-            # Check pauses cleanly: on idle laps where no other input moved, probe with the prior core set.
-            inputs_moved = cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty
+            # Room.programs is an input of its own: an idle lap that changed nothing returns at once.
+            inputs_moved = (cards_dirty or pins_dirty or rows_dirty or ledger_dirty or seals_dirty
+                            or programs_dirty)
             if not inputs_moved and not quiet_crossed:
+                if self.programs is not None:
+                    return  # The same canonical program input already carries every pause.
                 if callable(self.pauses):
                     pauses_val = self.pauses(self._pauses_cores or set()) or {}
                 else:
@@ -697,7 +660,7 @@ class SnapshotBuilder:
                 self._pins_cache = {k: _freeze(v) for k, v in raw_pins.items()}
                 self._pins_mark = pins_mark
             if rows_dirty:
-                self._live_cache = _index_evidence(self.evidence.snapshot())
+                self._cores_cache = evidence_cores(self.evidence.snapshot())
                 self._rows_mark = rows_mark
             if ledger_dirty:
                 raw_ledger = self.evidence.ledger()
@@ -706,21 +669,27 @@ class SnapshotBuilder:
             if seals_dirty:
                 self._seals_token = seals_token
                 self._seals_norm_cache = seals_norm
+            if programs_dirty:
+                self._programs_cache = programs_now
 
             if inputs_moved or quiet_crossed:
-                cores = (set(self._cards_cache) | set(self._live_cache[0]) | set(self._ledger_cache)
+                cores = (set(self._cards_cache) | set(self._cores_cache) | set(self._ledger_cache)
                          | set(self._seals_norm_cache[0].get('sealed', ())))
                 cores.update(self._seals_norm_cache[0].get('reopened', ()))
                 cores.update(self._seals_norm_cache[1])
                 cores.update(k[len('program:'):] for k in self._pins_cache if k.startswith('program:'))
+
+                cores.update(self._programs_cache or ())
                 self._pauses_cores = cores
-                pauses_val = self.pauses(cores) if callable(self.pauses) else (self.pauses or {})
+                pauses_val = ({} if self.programs is not None else
+                              self.pauses(cores) if callable(self.pauses) else (self.pauses or {}))
                 pauses_arg = pauses_val if isinstance(pauses_val, MappingProxyType) else _freeze(pauses_val)
                 self._pauses_cache = pauses_arg
 
             built = snapshot(self.cards, self.pins, self.evidence, pauses=pauses_arg,
                              previous=previous, _stored=self._cards_cache, _stars=self._pins_cache,
-                             _ledger=self._ledger_cache, _live=self._live_cache,
+                             _ledger=self._ledger_cache,
+                             _programs=self._programs_cache if self.programs is not None else None,
                              _seals_norm=self._seals_norm_cache)
         finally:
             _builder_ctx.active = False

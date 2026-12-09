@@ -251,10 +251,15 @@ def _worker_status(window, session: dict) -> tuple[str, str]:
     from oc_view_now import session_status
     sid = session["id"]
     backend = backend_of(sid)
+    observed = getattr(window, "room", None) or {}
+    reader = observed.get("room")
+    canonical = (reader.session(sid, index_only=True).get("data") or {}) if reader is not None else session
     if session.get("archived") or session.get("forgotten"):
         return "gone", "forgotten or archived"
-    if session.get("state") == "ended" or session.get("lifecycle_state") == "ended":
-        return "gone", session.get("end_reason") or "its session has ended"
+    if canonical.get("state") == "ended" or canonical.get("lifecycle_state") == "ended":
+        return "gone", canonical.get("end_reason") or "its session has ended"
+    if reader is not None and canonical.get("phase", "unknown") == "unknown":
+        return "unknown", "its current Room observation is unknown"
     if window is None:
         return "unknown", "the session inventory could not be read"
     token = session_status(window, sid)
@@ -271,7 +276,7 @@ def _worker_status(window, session: dict) -> tuple[str, str]:
         return "attention", "needs attention"
     if token == "unknown":
         return "unknown", "its state is not known"
-    if session.get("state") == "closed":
+    if canonical.get("state") == "closed":
         return "idle", "its process has ended: a message resumes the same conversation"
     return "idle", "idle"
 

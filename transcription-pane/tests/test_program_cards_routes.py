@@ -43,6 +43,8 @@ class CardsRoutes(unittest.TestCase):
         self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.ledger = {}
         self.evidence = UniverseEvidence(settings=settings, pins=self.pins, ledger=lambda: self.ledger)
+        # Room.programs' canonical per-core answer (turn_live, quiet_since, pause, lifecycle), stubbed here.
+        self.room_programs = {}
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.httpd.program_cards = self.cards
@@ -54,6 +56,7 @@ class CardsRoutes(unittest.TestCase):
         observer = object.__new__(server.Handler)
         observer.server = self.httpd
         self.builder = SnapshotBuilder(self.cards, self.pins, self.evidence, interval=3600,
+                                       programs=lambda: self.room_programs,
                                        pauses=lambda cores: observer._pauses(self.cards, self.httpd.session_pins, self.evidence),
                                        seals=observer._seal_block).start()
         self.httpd.program_card_snapshot = self.builder
@@ -252,9 +255,11 @@ class CardsRoutes(unittest.TestCase):
 
     def test_known_quiet_grace_and_live_join_both_backends(self):
         self.seed('CARD01', None)
-        self.evidence.publish('opencode', [{'program': 'CARD01', 'live': False, 'last_at': (time.time() - 601) * 1000}])
+        self.room_programs['CARD01'] = {'turn_live': False, 'quiet_since': time.time() - 601,
+                                        'pause': None, 'lifecycle': None}
         self.assertEqual(self.single()['program']['reason'], 'stuck')
-        self.evidence.publish('claude', [{'program': 'CARD01', 'live': True, 'last_at': time.time() * 1000}])
+        self.room_programs['CARD01'] = {'turn_live': True, 'quiet_since': None,
+                                        'pause': None, 'lifecycle': None}
         self.assertEqual((self.single()['program']['group'], self.single()['program']['live']), ('running', True))
 
     def test_completed_seal_is_input_not_a_short_circuit(self):
@@ -263,6 +268,8 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(self.single()['program']['reason'], 'owed')
         self.pins.set('program:CARD02')
         self.ledger['CARD02'] = {'sealed_at': 1}
+        self.room_programs['CARD02'] = {'turn_live': False, 'quiet_since': None, 'pause': None,
+                                        'lifecycle': {'sealed': 'completed'}}
         self.assertEqual(self.single('CARD02')['program']['group'], 'forgettable')
 
     def test_fresh_heals_newer_workflowy_without_a_text_write(self):
@@ -521,12 +528,9 @@ class CardsRoutes(unittest.TestCase):
         self.seed('PAUS01', 'halted')
         self.seed('PLAI01')
         pause = self.paused(underlying='halted', ref='[ap:PAUS01]')
-        asked = []
-
-        def read(cores):
-            asked.append(set(cores))
-            return {'PAUS01': dict(pause)} if 'PAUS01' in set(cores) else {}
-        self.httpd.pause_reader = read
+        # Room.programs carries the canonical pause (Conductor -041 assigns the key to F2-B; stubbed here).
+        self.room_programs['PAUS01'] = {'turn_live': False, 'quiet_since': None,
+                                        'pause': dict(pause), 'lifecycle': None}
         code, data = self.request()
         self.assertEqual(code, 200, data)
         self.assertEqual(data['pauses'], {'PAUS01': {'since': 1796400000.0, 'by': 'Dan', 'via': 'app:desktop',
@@ -536,7 +540,6 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(entry['group'], 'paused')
         self.assertTrue(entry['reason'].startswith('paused since '), entry['reason'])
         self.assertIn(' · halted', entry['reason'])          # its question waits on its card
-        self.assertIn('PAUS01', set().union(*asked))
         # The ?core= form carries the same block beside seals too.
         code, single = self.request('/api/program-cards?core=PAUS01')
         self.assertEqual(code, 200, single)
@@ -551,10 +554,10 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(code, 200, before)
         ended = self.paused(in_force=False, ended={'by': 'unpause', 'at': 1796500000.0})
         unknown = {'unknown': 'its program_pause block is doubled'}
-
-        def read(cores):
-            return {'DONE01': dict(ended), 'UNKN01': dict(unknown)}
-        self.httpd.pause_reader = read
+        self.room_programs['DONE01'] = {'turn_live': True, 'quiet_since': None,
+                                        'pause': dict(ended), 'lifecycle': None}
+        self.room_programs['UNKN01'] = {'turn_live': True, 'quiet_since': None,
+                                        'pause': dict(unknown), 'lifecycle': None}
         code, after = self.request()
         self.assertEqual((code, after['pauses']), (200, {}))
         self.assertEqual((self.card_entry(after, 'DONE01')['group'], self.card_entry(after, 'DONE01')['reason']),
@@ -586,7 +589,9 @@ class CardsRoutes(unittest.TestCase):
     def test_u03_clear_forgettable_never_clears_a_paused_program(self):
         self.seed('PAUS01')
         self.seed('DONE01')
-        self.httpd.pause_reader = lambda cores: {'PAUS01': self.paused()} if 'PAUS01' in set(cores) else {}
+        pause = self.paused()
+        self.room_programs['PAUS01'] = {'turn_live': False, 'quiet_since': None, 'pause': pause, 'lifecycle': None}
+        self.httpd.pause_reader = lambda cores: {'PAUS01': pause} if 'PAUS01' in set(cores) else {}
         code, data = self.change('clear', group='forgettable')
         self.assertEqual(code, 200, data)
         self.assertEqual([row['core'] for row in data['cleared']], ['DONE01'])
@@ -607,6 +612,30 @@ class CardsRoutes(unittest.TestCase):
         self.assertEqual(answer['pauses'], {})
         self.assertEqual([[p['core'] for p in g['programs']] for g in answer['groups']],
                          [[p['core'] for p in g['programs']] for g in plain['groups']])
+
+    def test_a_resident_done_process_is_never_a_live_program(self):
+        self.seed('CARD01', result='running')
+        now = time.time()
+        # Room.programs says the turn is closed while the process is kept: kept, not working.
+        self.room_programs = {'CARD01': {'turn_live': False, 'quiet_since': now - 3600,
+                                          'pause': None, 'lifecycle': None}}
+        self.builder.refresh(wait=True)
+        data = self.single('CARD01')
+        self.assertIs(data['program']['live'], False)
+        self.assertEqual(data['program']['group'], 'needs_you')
+        # A projected live turn wins over the old evidence row in the other direction too.
+        self.room_programs = {'CARD01': {'turn_live': True, 'quiet_since': None,
+                                          'pause': None, 'lifecycle': None}}
+        self.builder.refresh(wait=True)
+        data = self.single('CARD01')
+        self.assertIs(data['program']['live'], True)
+        self.assertEqual(data['program']['group'], 'running')
+        # Unknown stays unknown: no Room answer is no verdict, never the evidence row's old live bool.
+        self.room_programs = {}
+        self.evidence.publish('claude', [{'program': 'CARD01', 'live': True, 'last_at': int(now * 1000)}])
+        self.builder.refresh(wait=True)
+        data = self.single('CARD01')
+        self.assertIsNone(data['program']['live'])
 
 
 if __name__ == '__main__':

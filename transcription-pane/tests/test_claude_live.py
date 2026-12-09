@@ -127,6 +127,24 @@ class InertHost:
                     'next_start': start+len(data), 'total': len(raw), 'has_more': start+len(data)<len(raw)}
 
 
+def host_room(host):
+    """The local test's Room reader: the fixture host's own card/1 assessed exactly as Room.session's data.
+
+    Injected into ClaudeFacade so the App's canonical projection is exercised without the live engine;
+    the fixture row is the same card the host publishes, and every other id stays unknown."""
+    def read(ids):
+        from session_card import assess
+        card = host._card_row(1)['card1']
+        assessment = assess(card)
+        data = {'phase': assessment['work']['phase'], 'turn_live': assessment['work']['turn_live'],
+                'settled': assessment['work']['settled'],
+                'process_kept': assessment['lifecycle']['process_kept'],
+                'state': assessment['lifecycle']['state'],
+                'end_reason': assessment['lifecycle']['end_reason'], 'assessment': assessment}
+        return {sid: data for sid in ids}
+    return read
+
+
 class DrainClock:
     """Deterministic monotonic clock: drain-budget tests never sleep in real time."""
     def __init__(self, now=1000.0):
@@ -184,7 +202,7 @@ class LiveTests(unittest.TestCase):
         self.host = InertHost()
         self.list_clock = [time.time()]
         self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
-                                   clock=lambda: self.list_clock[0])
+                                   clock=lambda: self.list_clock[0], room=host_room(self.host))
         self.reader.claude_list.autostart = False
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.claude_reader = self.reader
@@ -708,7 +726,7 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(page['indexLimit'])
         self.assertTrue(page['targetRef'])
         self.assertIn('[ASSISTANT]\n3', self.reader.context(page['targetRef'], 1)['text'])
-        self.reader = ClaudeFacade(self.reader.history, self.host)
+        self.reader = ClaudeFacade(self.reader.history, self.host, room=host_room(self.host))
         self.httpd.claude_reader = self.reader
         self.host.add({'type':'assistant'}, raw=b'x'*(SOURCE_LIMIT+1))
         page = self.page(self.address())
@@ -1143,7 +1161,8 @@ class SubagentActivityTests(unittest.TestCase):
         self.host = InertHost()
         self.host.record.update(native_retry_active=False, pending_escalations=[], primary_turn_open=False,
                                 native_session_state='running', background_tasks={'a1': {'task_type': 'local_agent'}})
-        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host)
+        self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host,
+                                   room=host_room(self.host))
 
     def tearDown(self):
         self.temp.cleanup()
@@ -1223,6 +1242,132 @@ class SubagentActivityTests(unittest.TestCase):
         wake = page['events'][-1]
         self.assertEqual((wake['kind'], wake['receipt']['origin']['runId']), ('result', tasks[0]['runId']))
         self.assertTrue(all('runId' not in e for e in page['events'] if e['kind'] != 'task'))
+
+
+class ConsumerParityTests(unittest.TestCase):
+    """C19 (W1-F2 A2): the App consumes Room's canonical session envelope.
+
+    The two Neon witnesses whose empty pending list and absent primary_turn_open defeat the old raw
+    fields, the resident-done membership process_kept keeps, and the no-fallback rule: no envelope,
+    stale/silent/unknown evidence or a raw host phase never becomes a projected verdict.
+    """
+
+    LEAD = 'agy-11111111-1111-4111-8111-111111111111'
+    WAIT = 'agy-22222222-2222-4222-8222-222222222222'
+    DONE = 'cc-33333333-3333-4333-8333-333333333333'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.facade = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]),
+                                   clock=lambda: 1800000000.0)
+        self.facade.claude_list.autostart = False
+
+    def tearDown(self):
+        self.facade.claude_list.close()
+        self.temp.cleanup()
+
+    def _card(self, sid, *, runtime='neon', native_id=None, turn='in_progress', running=0, tasks=(), native_idle=False):
+        from session_card import card
+        return card(id=sid, runtime=runtime,
+                    native_id=native_id if native_id is not None else sid[4:],
+                    generation=1,
+                    lifetime_class='conductor', process={'state': 'alive', 'ready': True},
+                    turn={'state': turn},
+                    episode={'state': 'closed', 'input': 'in-1', 'outcome': 'succeeded', 'consumed': True},
+                    work={'coverage': 'complete', 'tasks': list(tasks), 'running': running, 'wake': 'none',
+                          'pending_inputs': 0, 'unconsumed_inputs': 0, 'retry': False, 'recovery': False,
+                          'native_idle': native_idle, 'advisories': []},
+                    close={'state': 'none'},
+                    store={'kind': 'host_neon' if runtime == 'neon' else 'host_claude', 'identity': None})
+
+    def _record(self, card, **extra):
+        record = {'execution_id': card['id'], 'backend': 'antigravity' if card['runtime'] == 'neon' else 'claude',
+                  'role': 'conductor', 'owner': 'owned', 'state': 'ready', 'card1': card,
+                  'pending_message_uuids': [], 'labels': {}, 'generation': card.get('generation')}
+        record.update(extra)
+        return record
+
+    def _envelope(self, card):
+        """Room's canonical session answer for one card, exactly the keys Room.session serves."""
+        from session_card import assess
+        assessment = assess(card)
+        return {'phase': assessment['work']['phase'], 'turn_live': assessment['work']['turn_live'],
+                'settled': assessment['work']['settled'],
+                'process_kept': assessment['lifecycle']['process_kept'],
+                'state': assessment['lifecycle']['state'], 'end_reason': assessment['lifecycle']['end_reason'],
+                'assessment': assessment}
+
+    def test_neon_lead_and_background_wait_project_running_and_waiting(self):
+        lead = self._card(self.LEAD, turn='in_progress')
+        wait = self._card(self.WAIT, turn='idle', running=1, native_idle=True,
+                          tasks=({'id': 't1', 'generation': 1, 'state': 'running', 'end_reason': None},))
+        records = [self._record(lead), self._record(wait)]
+        envelopes = {card['id']: self._envelope(card) for card in (lead, wait)}
+        lead_row, wait_row = self.facade._universe_rows(records, envelopes=envelopes)
+        # The two witnesses the raw fields cannot answer: pending_message_uuids == [] and no primary_turn_open.
+        for record in records:
+            self.assertEqual(record['pending_message_uuids'], [])
+            self.assertNotIn('primary_turn_open', record)
+        self.assertEqual((lead_row['phase'], lead_row['turn_live'], lead_row['live']), ('running', True, True))
+        self.assertEqual((wait_row['phase'], wait_row['turn_live'], wait_row['live']), ('waiting', True, True))
+        self.assertIs(lead_row['process_kept'], True)
+        self.assertIs(wait_row['process_kept'], True)
+        self.assertIs(lead_row['settled'], False)
+        self.assertIs(wait_row['settled'], False)
+        self.assertIs(lead_row['projected'], True)
+        # The served row carries the same five facts.
+        for card, phase in ((lead, 'running'), (wait, 'waiting')):
+            record = {**self._record(card), **self._envelope(card)}
+            state = self.facade._live_state(record)
+            self.assertEqual(state['phase'], phase)
+            self.assertIs(state['turn_live'], True)
+            self.assertIs(state['process_kept'], True)
+        projected = claude_live._card_to_record(wait)
+        self.assertEqual(projected['phase'], 'waiting')
+        self.assertIs(projected['turn_live'], True)
+        self.assertFalse(projected['primary_turn_open'])
+        self.assertEqual(projected['pending_message_uuids'], [])
+
+    def test_a_resident_done_process_is_kept_for_membership_but_never_a_live_turn(self):
+        card = self._card(self.DONE, runtime='claude', turn='idle', native_idle=True,
+                          native_id='33333333-3333-4333-8333-333333333333')
+        envelope = self._envelope(card)
+        row = self.facade._universe_rows([self._record(card)], envelopes={card['id']: envelope})[0]
+        self.assertEqual(row['phase'], 'done')
+        self.assertIs(row['turn_live'], False)
+        self.assertIs(row['live'], True)          # membership: process_kept keeps the resident done row
+        self.assertIs(row['process_kept'], True)
+
+    def test_no_envelope_stays_unknown_and_never_falls_through_to_a_raw_phase_or_card(self):
+        card = self._card(self.LEAD, turn='in_progress')
+        record = self._record(card, phase='running', owner='host', state='ready',
+                              primary_turn_open=True, background_tasks={'t': {'status': 'running'}})
+        row = self.facade._universe_rows([record], envelopes=None)[0]
+        self.assertEqual((row['phase'], row['turn_live'], row['settled'], row['process_kept']),
+                         ('unknown', None, None, None))
+        self.assertIs(row['projected'], True)   # Room is the always-wired authority; absent is unknown
+        # Canonical unknown from a wired Room also stays unknown, never the native busy or raw fields.
+        unknown = {'phase': 'unknown', 'turn_live': None, 'settled': None, 'process_kept': None,
+                   'assessment': {'work': {'phase': 'unknown'}, 'lifecycle': {}}}
+        row = self.facade._universe_rows([record], envelopes={card['id']: unknown})[0]
+        self.assertEqual((row['phase'], row['turn_live'], row['process_kept']), ('unknown', None, None))
+        self.assertIs(row['live'], None)
+        self.assertIs(row['projected'], True)
+
+    def test_sessions_js_running_functions_consume_only_the_projected_envelope(self):
+        source = (Path(claude_live.__file__).resolve().parent / 'static' / 'sessions.js').read_text()
+        active = source[source.index('function activeNow(row)'):source.index('function backgroundCount(row)')]
+        wstart = source.index('function waitingNow(row)')
+        waiting = source[wstart:source.index('// @beacon[', wstart)]
+        for body in (active, waiting):
+            self.assertIn('live.projected===true', body)
+            self.assertNotIn('live.primary_turn_open', body)      # no raw host evidence stands in
+            self.assertNotIn('live.pending_message_uuids', body)
+            self.assertNotIn('.background_tasks', body)   # the banner may describe the rule; the code reads none
+            self.assertNotIn('backgroundCount(', body)
+            self.assertNotIn('process_kept', body)
+        self.assertIn("live.turn_live===true", active)
+        self.assertIn("live.phase==='waiting'", waiting)
 
 
 if __name__ == '__main__':

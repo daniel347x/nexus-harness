@@ -79,14 +79,18 @@ def _hhmm(t: float | None) -> str:
 # ------------------------------------------------------------------------------------ processes
 
 def proc_start(pid: int) -> str | None:
-    """The kernel's start time of `pid` (clock ticks since boot, /proc/PID/stat field 22), or None when it is gone.
-    A pid plus its start time names one process for good: a reused pid has another start time."""
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return None
-    fields = raw[raw.rfind(")") + 2:].split()
-    return fields[19] if len(fields) > 19 else None
+    """The kernel's start time of `pid` (clock ticks since boot), or None when it is gone. The shared witness
+    (``proc_witness``) filters a zombie or dead process, so an exited but unreaped waiter never reads alive. The
+    value stays a string because the stored registry's ``pid_start`` entries are strings."""
+    from proc_witness import proc_witness
+    seen = proc_witness(int(pid)) if isinstance(pid, int) else None
+    return str(seen["start_ticks"]) if seen else None
+
+
+def _boot_id() -> str | None:
+    """This boot's id for a new record (``None`` where the kernel exposes none)."""
+    from proc_witness import boot_id
+    return boot_id()
 
 
 def _parent(pid: int) -> int | None:
@@ -106,8 +110,13 @@ def _comm(pid: int) -> str:
 
 
 def alive(entry: dict) -> bool:
+    """The shared witness answer for one stored waiter or handover: its pid, start tick and (on new records) the
+    boot id that keeps a start tick comparable across reboots."""
+    from proc_witness import witness_matches
     pid, start = entry.get("pid"), entry.get("pid_start")
-    return isinstance(pid, int) and pid > 0 and start is not None and proc_start(pid) == start
+    if not isinstance(pid, int) or pid <= 0 or start is None:
+        return False
+    return witness_matches({"pid": pid, "start_ticks": start, "boot_id": entry.get("boot_id")}) is True
 
 
 def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
@@ -446,7 +455,7 @@ def arm(target: str, caller: Caller, *, keep_others: bool = False, force: bool =
         pid: int | None = None) -> Bell:
     now = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
-    me = {"pid": pid, "pid_start": proc_start(pid), **asdict(caller), "armed_at": now}
+    me = {"pid": pid, "pid_start": proc_start(pid), "boot_id": _boot_id(), **asdict(caller), "armed_at": now}
     with _Locked(target) as path:
         data = _load(path) or {"target": target}
         waiters = [w for w in data.get("waiters") or [] if alive(w)]
@@ -465,6 +474,7 @@ def arm(target: str, caller: Caller, *, keep_others: bool = False, force: bool =
             for w in waiters:
                 if w.get("conversation") != caller.conversation and float(w.get("started") or 0) < caller.started:
                     handovers.append({"pid": w["pid"], "pid_start": w.get("pid_start"),
+                                      "boot_id": w.get("boot_id"),
                                       "conversation": w.get("conversation"), "label": w.get("label"),
                                       "to_conversation": caller.conversation, "to_label": caller.label, "at": now})
                     closed.setdefault(w.get("conversation"), (w.get("label"), []))[1].append(w["pid"])

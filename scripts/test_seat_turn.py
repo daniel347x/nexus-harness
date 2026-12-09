@@ -534,3 +534,38 @@ def test_p22_cmd_info_single_read_on_claude_and_opencode_running_evidence(monkey
     server(monkeypatch, turn(), active=[SES])
     got = seat_turn.turn_end(SES)
     assert got.phase == "running" and got.evidence["session"]["id"] == SES and got.evidence["messages"] is None
+
+
+# ---------------------------------------------------------------- the return lanes' one ended/live/unknown vocabulary
+
+def test_ended_class_is_the_one_return_vocabulary_with_no_dead_failed_phase():
+    assert [seat_turn.ended_class(phase) for phase in ("done", "attention", "gone")] == ["ended"] * 3
+    assert [seat_turn.ended_class(phase) for phase in seat_turn.LIVE_PHASES] == ["live"] * len(seat_turn.LIVE_PHASES)
+    assert seat_turn.ended_class("unknown") == "unknown"
+    assert seat_turn.ended_class("failed") == "unknown"      # no separate failed phase exists to classify
+    assert seat_turn.ended_class(None) is None
+
+
+def test_return_phase_reads_the_session_card_assessment():
+    import session_card
+    from test_turn_end_on_card import phase_card
+    for phase in ("done", "attention", "gone"):
+        assert seat_turn.return_phase(session_card.assess(phase_card(phase))) == "ended"
+    for phase in ("starting", "running", "waiting", "recovering"):
+        assert seat_turn.return_phase(session_card.assess(phase_card(phase))) == "live"
+    assert seat_turn.return_phase(session_card.assess(phase_card("unknown"))) == "unknown"
+    assert seat_turn.return_phase(session_card.assess(None)) == "unknown"
+
+
+def test_state_line_prints_settled_only_for_the_strict_settlement_verdict():
+    from test_seat_turn_card import CC
+    from test_turn_end_on_card import phase_card
+    settled = seat_turn._card_turn(phase_card("done", "claude", CC))
+    assert "· done · settled ·" in seat_turn.format_state_line(CC, "claude", settled)
+    advisory = phase_card("done")
+    advisory["work"]["advisories"] = ["background_level_unknown"]
+    unset = seat_turn._card_turn(advisory)
+    line = seat_turn.format_state_line(SES, "opencode", unset)
+    assert "· done ·" in line and "settled" not in line          # not live is not an excuse to say settled
+    waiting = seat_turn._card_turn(phase_card("waiting"))
+    assert "· waiting · live ·" in seat_turn.format_state_line(SES, "opencode", waiting)

@@ -63,16 +63,23 @@ def write_json(path, value):
 
 
 def process_start(pid):
-    """Linux process incarnation, not PID reuse or an elapsed-time lease."""
-    try:
-        return Path(f"/proc/{int(pid)}/stat").read_text().rsplit(")", 1)[1].split()[19]
-    except (OSError, ValueError, IndexError, TypeError):
-        return None
+    """Linux process incarnation, not PID reuse or an elapsed-time lease: the shared ``proc_witness`` read, returned
+    as the string the stored receipts keep (``ownerStart``). A zombie, dead or absent pid has no witness."""
+    from proc_witness import proc_witness
+    seen = proc_witness(int(pid)) if isinstance(pid, int) else None
+    return str(seen["start_ticks"]) if seen else None
+
+
+def _boot_id():
+    """This boot's id, beside the owner start tick: a witness from another boot can never match."""
+    from proc_witness import boot_id
+    return boot_id()
 
 
 def owner_alive(run):
-    start = run.get("ownerStart")
-    return bool(start is not None and process_start(run.get("ownerPid")) == str(start))
+    from proc_witness import witness_matches
+    return witness_matches({"pid": run.get("ownerPid"), "start_ticks": run.get("ownerStart"),
+                            "boot_id": run.get("ownerBootId")}) is True
 
 
 def owner_gone(run, *, root=None) -> bool:
@@ -82,7 +89,7 @@ def owner_gone(run, *, root=None) -> bool:
     re-arming forever. Unreadable is never proof: False."""
     from oc_view_cache import Cache, _process_matches
     if not run or run.get("state") in TERMINAL or not run.get("program") or not run.get("runId") or \
-            _process_matches(run.get("ownerPid"), run.get("ownerStart")):
+            _process_matches(run.get("ownerPid"), run.get("ownerStart"), run.get("ownerBootId")):
         return False
     try:
         cache = Cache(run["program"], root=root)
@@ -91,7 +98,7 @@ def owner_gone(run, *, root=None) -> bool:
     except OSError:
         return False
     return bool(latest) and latest.get("state") not in TERMINAL and \
-        not _process_matches(latest.get("ownerPid"), latest.get("ownerStart"))
+        not _process_matches(latest.get("ownerPid"), latest.get("ownerStart"), latest.get("ownerBootId"))
 
 
 def _normal(handle):
@@ -328,7 +335,7 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
                 # resuming this same receipt reconciles publication, never a new answer.
                 try:
                     pid, witness = (start or spawn_owner)(cache, run)
-                    run.update(ownerPid=pid, ownerStart=witness)
+                    run.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
                     cache.save_run(run["runId"], run)
                 except OSError as error:
                     run["warning"] = f"Owner restart unconfirmed: {error}"
@@ -345,7 +352,7 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
             latest.update(state="publishing", error=None, fullOwed=bool(refresh))
             cache.save_run(latest["runId"], latest)
             pid, witness = (start or spawn_owner)(cache, latest)
-            latest.update(ownerPid=pid, ownerStart=witness)
+            latest.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
             cache.save_run(latest["runId"], latest)
             return latest
         tool = bool(tools) or mode == "tools"
@@ -398,7 +405,7 @@ def request(cache, *, key, configuration, row, hint=None, mode="summary", refres
         try:
             pid, witness = (start or spawn_owner)(cache, run)
             run = cache.load_run(identifier) or run
-            run.update(ownerPid=pid, ownerStart=witness)
+            run.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
             cache.save_run(identifier, run)
         except OSError as error:
             run.update(state="failed", finishedAt=now, error=f"Background owner did not start: {error}", nextAutomaticAt=now + 3600)
@@ -1354,7 +1361,8 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
     try:
         with cache.lock("run-" + run_id, blocking=False):
             with cache.lock("key-" + run["key"]):
-                _save_run(cache, run, ownerPid=os.getpid(), ownerStart=process_start(os.getpid()))
+                _save_run(cache, run, ownerPid=os.getpid(), ownerStart=process_start(os.getpid()),
+                          ownerBootId=_boot_id())
                 scratch = Path(run.get("scratch") or Path(getattr(cache, "scratch", SCRATCH)) / run_id)
                 scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
                 _save_run(cache, run, scratch=str(scratch))

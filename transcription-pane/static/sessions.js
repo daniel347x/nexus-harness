@@ -794,18 +794,16 @@
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Claude busy primitive for sidebarActivity: its OWN turn is open or a Send unanswered in liveOf's newest host record, and that observation is fresh and readable. Failed/missing/stale reads say unknown, never keep an old running mark; streamed activity and subagents never light it.,
+    //   comment=Claude busy primitive for sidebarActivity: only Room's server-projected turn_live/phase (running/starting/recovering) light it; a missing or canonical-unknown projection stays unknown and is never recomputed from raw primary_turn_open or pending_message_uuids. Streamed activity, process_kept and subagents never light it.,
     // ]
-    // One rule: the Manager's own turn is running, however it started (Dan's Send or a
-    // background-task notification), or a Send is still unanswered. The host's
-    // primary_turn_open (primary system/init opens a turn, its primary result closes it) is the
-    // only turn signal. Streamed activity is not: only the selected view has it, and a stream
-    // shape it does not model leaves it stale (183: a notification-started turn ended with
-    // 'writing' still showing while a subagent ran), so selected and listed rows disagreed.
+    // One rule: Room's projected turn is the only turn authority. Raw host evidence is not a
+    // fallback; without a projection the answer is unknown. Streamed activity is not a turn signal.
     function activeNow(row) {
       if(row?.source!=='host' || ended(row) || hostActivityFailure(row))return false;
       const live=liveOf(row);
-      return live.primary_turn_open===true || (Array.isArray(live.pending_message_uuids) && live.pending_message_uuids.length>0);
+      // Room is the only authority: a row with no projection (or a canonical unknown) stays
+      // unknown, never a guess from raw primary_turn_open / pending_message_uuids.
+      return live.projected===true && live.turn_live===true && live.phase!=='waiting';
     }
     // Background tasks still open, from the same newest host evidence as the busy primitive.
     function backgroundCount(row) {
@@ -817,9 +815,14 @@
     //   id=opc-pane@waitingNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Claude waiting primitive for sidebarActivity: not ended, own turn closed, at least one background task still open; host fields from liveOf only, never streamed activity.,
+    //   comment=Claude waiting primitive for sidebarActivity: only Room's server-projected phase 'waiting' (a Neon bg-wait with an empty pending list and no primary_turn_open still waits); a missing or canonical-unknown projection stays unknown and is never recomputed from background_tasks. host fields from liveOf only, never streamed activity.,
     // ]
-    function waitingNow(row) { return row?.source==='host' && !ended(row) && !activeNow(row) && backgroundCount(row)>0; }
+    function waitingNow(row) {
+      if(row?.source!=='host' || ended(row) || activeNow(row))return false;
+      const live=liveOf(row);
+      // The projected phase is the only authority; no background_tasks recomputation stands in.
+      return live.projected===true && live.phase==='waiting';
+    }
 
     // @beacon[
     //   id=opc-pane@WAIT_RECOGNISERS,
@@ -947,7 +950,7 @@
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One per-render activity map drives badges counts Running now and minimal paths: OpenCode busy turns take precedence, idle owners of freshly observed shells are waiting, and known-idle ancestors may infer child waiting; Claude keeps host turn/task evidence. Each session's subagent rows come from one index of state.inventory built per call in one pass (list order; never kept past the call).,
+    //   comment=One per-render activity map drives badges counts Running now and minimal paths: each session's server-projected turn_live/phase is the verdict when the reader supplies it (Claude and OpenCode alike, so a live row outside the view's window stays busy and a resident done process stays quiet), while native OpenCode busy facts, owned shells and a known-idle ancestor's child guess remain evidence beside it, never over it. Each session's subagent rows come from one index of state.inventory built per call in one pass (list order; never kept past the call).,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -973,7 +976,14 @@
         for(const child of it.children)visit(child);
         const fact=it.backend==='opencode'?ocEvidence(it.row):null;
         const inferred=fact?.busy===false && !fact.shells.length && it.children.some(c=>map.get(c.key).any);
-        const own=fact ? (fact.busy===true?'busy':fact.shells.length || inferred?'waiting':'quiet') :
+        // OpenCode: Room's projected turn_live is the verdict when present (a live row outside
+        // view=week stays busy); the native busy fact, owned shells and the descendant guess are
+        // evidence for a row the projection cannot place, never an override of it.
+        const ocLive=it.backend==='opencode'?liveOf(it.row):null;
+        const ocOwn=!fact?null:(ocLive.projected===true
+          ? (ocLive.turn_live===true ? (ocLive.phase==='waiting'?'waiting':'busy') : 'quiet')
+          : 'quiet');   // no projection: unknown, never the native busy fact
+        const own=fact ? ocOwn :
           activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
         map.set(it.key,{...entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0),inferred});
       };

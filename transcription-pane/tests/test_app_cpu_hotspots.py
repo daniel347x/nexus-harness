@@ -97,6 +97,7 @@ def cards_rig(tmp_path, monkeypatch):
     evidence.publish('claude', [{'program': 'PROG01', 'live': True, 'last_at': int(time.time() * 1000)}])
 
     owner = SimpleNamespace(seal_queue=queue, seal_scan=scan, pause_reader=program_cards.pauses, meta_db_path=db_path)
+    room_programs = {}
     # Reset module caches so this isolated fixture starts clean.
     pane_program_cards._engine_pause_cache._close_conn()
     pane_program_cards._engine_pause_cache._data_mark = None
@@ -106,13 +107,14 @@ def cards_rig(tmp_path, monkeypatch):
 
     builder = pane_program_cards.SnapshotBuilder(
         cards, pins, evidence, interval=3600,
+        programs=lambda: room_programs,
         pauses=lambda cores: pane_program_cards.pauses(owner, cards, pins, evidence),
         seals=lambda: pane_program_cards.seal_block(owner),
     ).start()
     builder.refresh(wait=True)
     yield SimpleNamespace(builder=builder, cards=cards, pins=pins, evidence=evidence,
                           queue=queue, scan=scan, owner=owner, engine_store=engine_store,
-                          db_path=db_path, settings=settings)
+                          db_path=db_path, settings=settings, room_programs=room_programs)
     builder.close()
     engine_store.close()
     pane_program_cards._engine_pause_cache._close_conn()
@@ -159,18 +161,21 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
     assert ans['program']['mark'] == 'keep'
     rev = ans['revision']
 
-    # 3. Evidence change (cards.all and pins.all should both be skipped!)
-    with patch.object(rig.cards, 'all', side_effect=AssertionError('evidence-only change reread cards.all()')), \
-            patch.object(rig.pins, 'all', side_effect=AssertionError('evidence-only change reread pins.all()')):
-        rig.evidence.publish('claude', [{'program': 'PROG01', 'live': False, 'last_at': int(time.time() * 1000)}])
+    # 3. Room.programs change (cards.all and pins.all should both be skipped!)
+    with patch.object(rig.cards, 'all', side_effect=AssertionError('programs-only change reread cards.all()')), \
+            patch.object(rig.pins, 'all', side_effect=AssertionError('programs-only change reread pins.all()')):
+        rig.room_programs['PROG01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'lifecycle': None}
         rig.builder.refresh(wait=True)
     ans = rig.builder.read(core='PROG01')
     assert ans['revision'] != rev
     assert ans['program']['live'] is False
     rev = ans['revision']
 
-    # 4. Pause change in Program Core SQLite store
-    _put_meta_program(rig.engine_store, 'PROG02', paused=True, version=2)
+    # 4. Room.programs' canonical pause (Conductor -041: the pause key belongs to F2-B; stubbed here)
+    rig.room_programs['PROG02'] = {'turn_live': True, 'quiet_since': None,
+                                   'pause': {'in_force': True, 'since': 1_799_000_000.0, 'by': 'Dan',
+                                             'via': 'cli', 'why': 'hold', 'underlying': 'running'},
+                                   'lifecycle': None}
     rig.builder.refresh(wait=True)
     ans = rig.builder.read(core='PROG02')
     assert ans['revision'] != rev
@@ -188,8 +193,10 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
         rig.builder.refresh(wait=True)
     assert rig.builder.read()['revision'] == rev
 
-    # 6. Seal ledger change
+    # 6. Seal ledger change (the browser's seals block) and Room.programs' canonical lifecycle together
     oc_seal_ledger.append('PROG02', int(time.time() * 1000), '[ap:SEAL01]', 'oc_seal', outcome='completed')
+    rig.room_programs['PROG02'] = {'turn_live': True, 'quiet_since': None, 'pause': None,
+                                   'lifecycle': {'sealed': 'completed'}}
     rig.builder.refresh(wait=True)
     ans = rig.builder.read(core='PROG02')
     assert ans['revision'] != rev
@@ -201,8 +208,9 @@ def test_builder_rebuilds_when_quiet_grace_deadline_crosses(cards_rig):
     rig = cards_rig
     now = time.time()
     # Quiet since just 0.05s before crossing QUIET_GRACE -> still running on lap 1, crosses on lap 2.
-    almost_past = (now - program_cards.QUIET_GRACE + 0.08) * 1000
-    rig.evidence.publish('claude', [{'program': 'PROG01', 'live': False, 'last_at': almost_past}])
+    almost_past = now - program_cards.QUIET_GRACE + 0.08
+    rig.room_programs['PROG01'] = {'turn_live': False, 'quiet_since': almost_past,
+                                   'pause': None, 'lifecycle': None}
     rig.builder.refresh(wait=True)
     before = rig.builder.read(core='PROG01')
     assert before['program']['group'] == 'running'
@@ -351,3 +359,18 @@ def test_pane_tokens_gauges_burst_and_targeted_life_benchmark(tmp_path, monkeypa
     burst_ms = (time.perf_counter() - started) * 1000
     assert burst_ms < 2500.0, f'15 gauges on 12k calls should complete quickly, got {burst_ms:.1f} ms'
     print(f'15-gauge burst on 12k calls: {burst_ms:.1f} ms (avg {burst_ms / 15:.1f} ms/call)')
+
+# ------------------------------------------------------------------------------------------------ projected turn truth
+
+def test_program_liveness_is_room_programs_turn_never_an_evidence_row():
+    assert pane_program_cards.evidence_cores((( {'program': 'P1'}, {'program': 'P1'}), ())) == {'P1'}
+    # The old evidence-only liveness index is gone: a row's live bool cannot become a program verdict.
+    assert not hasattr(pane_program_cards, '_index_evidence')
+
+
+def test_builder_never_counts_process_kept_as_working(cards_rig):
+    rig = cards_rig
+    rig.room_programs['PROG01'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'lifecycle': None,
+                                   'process_kept': True}
+    rig.builder.refresh(wait=True)
+    assert rig.builder.read(core='PROG01')['program']['live'] is False

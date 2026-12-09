@@ -859,20 +859,22 @@ class ProgramCards:
 
     def _require_hold(self, core):
         """Fence only a program's bound Conductor before any local or Workflowy write."""
+        import sqlite3
         from engine.room import Room
         from engine.meta import calling_session
+        from engine.store import StoreError
         if not calling_session():
             return  # Dan's CLI has no Conductor session to fence.
         try:
             room = Room.open()
-        except OSError:
+            caller = (room.me().get('data') or {})
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, StoreError):
             # Eligibility requires a stamped Conductor, not merely a calling session id.
             return
-        caller = (room.me().get('data') or {})
         if not ({caller.get('role'), caller.get('lifetime_class')} & {'conductor', 'conductor_fork'}):
             return
         program = caller.get('program')
-        if not program or core_of(program) != core_of(core):
+        if not program:
             return
         try:
             answer = room.holds(f'program:[ap:{core_of(core)}]', session=caller.get('session'), index_only=True)

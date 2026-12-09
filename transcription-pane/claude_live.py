@@ -365,6 +365,14 @@ def _card_to_record(card, base=None, *, now=None):
         out['version'] = version
     out['phase'] = phase
     out['reasons'] = reasons
+    # The same pure assessment Room serves (P3 W2.1; W1-F2 A2): turn, settlement and process availability,
+    # never a lifecycle verdict of this App's own.
+    assessment = session_card.assess(card)
+    out['turn_live'] = (assessment.get('work') or {}).get('turn_live')
+    out['settled'] = (assessment.get('work') or {}).get('settled')
+    out['process_kept'] = (assessment.get('lifecycle') or {}).get('process_kept')
+    out['lifecycle'] = assessment.get('lifecycle')
+    out['projected'] = True  # this row carries canonical card/1 facts, never raw host fields
 
     out.pop('archived', None)
     out.pop('exit_code', None)
@@ -493,6 +501,82 @@ def _card_to_record(card, base=None, *, now=None):
         if not out.get('cwd') and isinstance(out.get('workspace'), str):
             out['cwd'] = out['workspace']
         return normalize_agy_record(out)
+    return out
+
+
+# @beacon[
+#   id=opc-pane@session_projection,
+#   slice_labels=opc-pane,opc-session-lifecycle,
+#   kind=ast,
+#   comment=The Manager App's one projection of Room's session envelope: phase, turn_live, settled, process_kept and lifecycle read from Room.session's canonical answer, with activity gated by that truth so a resident process is never a live turn. No card, host record or local rule stands in when the envelope is unknown.,
+# ]
+def session_projection(data):
+    """Room's five facts from one Room session envelope, or all-unknown when there is none.
+
+    ``data`` is ``Room.session(id)["data"]`` (Room.sessions items carry the same keys). Canonical
+    unknown, stale or silent evidence stays unknown: this projection never falls through to a raw
+    host record, a host-published card or a locally derived one (W1-F2 A2, Lead correction).
+    """
+    blank = {'phase': 'unknown', 'turn_live': None, 'settled': None, 'process_kept': None,
+             'lifecycle': None, 'state': None, 'end_reason': None, 'projected': False}
+    if not isinstance(data, dict) or not data:
+        return blank
+    assessment = data.get('assessment') if isinstance(data.get('assessment'), dict) else {}
+    work = assessment.get('work') if isinstance(assessment.get('work'), dict) else {}
+    lifecycle = assessment.get('lifecycle') if isinstance(assessment.get('lifecycle'), dict) else None
+    phase = data.get('phase') or work.get('phase') or 'unknown'
+    if phase not in session_card.PHASES:
+        phase = 'unknown'
+    unknown = phase == 'unknown'
+    return {'phase': phase,
+            'turn_live': work.get('turn_live') if not unknown else None,
+            'settled': work.get('settled') if not unknown else None,
+            'process_kept': data.get('process_kept') if not unknown else None,
+            'lifecycle': lifecycle,
+            'state': data.get('state'), 'end_reason': data.get('end_reason'), 'projected': True}
+
+
+def projected_activity(record, projection):
+    """The display activity gated by a projection: a closed canonical turn is idle, an unknown one unknown."""
+    try:
+        observed = ClaudeFacade._activity(record)
+    except Exception:  # noqa: BLE001 — activity is display; its failure is an unknown, never a crash
+        observed = {'state': 'unknown'}
+    if projection.get('phase') == 'unknown' or projection.get('turn_live') is None:
+        return {**observed, 'state': 'unknown', 'tool': None, 'attempt': None}
+    if projection.get('turn_live') is not True:
+        return {**observed, 'state': 'idle', 'tool': None, 'attempt': None}
+    return observed
+
+
+def room_sessions(ids):
+    """Room's canonical session envelopes for these ids, or {} when Room cannot answer.
+
+    The one accepted source (Lead correction): ``Room.session(id)`` per id, read-only. No direct
+    Meta, Store or default_path access and no fallback of any kind; an unreadable Room is unknown
+    evidence, never a guessed state."""
+    wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
+    if not wanted:
+        return {}
+    try:
+        from engine.room import Room
+        room = Room.open()
+    except Exception:  # noqa: BLE001 — Room unreadable: every row stays unknown
+        return {}
+    out = {}
+    try:
+        for sid in wanted:
+            try:
+                data = (room.session(sid) or {}).get('data')
+            except Exception:  # noqa: BLE001 — one unread id is unknown, never a failed page
+                data = None
+            if isinstance(data, dict):
+                out[sid] = data
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001 — a close that fails changes no answer
+            pass
     return out
 
 
@@ -769,11 +853,12 @@ class ClaudeList:
         return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
 
     def _hold(self, records, touched):
-        for raw in records:
-            value = normalize_agy_record(raw)
-            execution = value.get('execution_id') if isinstance(value, dict) else None
-            if not isinstance(execution, str):
-                continue
+        values = [normalize_agy_record(raw) for raw in records]
+        values = [value for value in values if isinstance(value, dict)
+                  and isinstance(value.get('execution_id'), str)]
+        envelopes = self.facade._room_envelopes([value['execution_id'] for value in values]) if values else {}
+        for value in values:
+            execution = value['execution_id']
             old = self.rows.get(execution)
             changed = old is None or (old != value and self._bytes(old) != self._bytes(value))
             self.rows[execution] = dict(value)
@@ -783,7 +868,7 @@ class ClaudeList:
                 self.manager_ids.discard(execution)
             self.observed[execution] = self.clock()
             if changed:
-                self.evidence[execution] = self.facade._universe_rows([value])[0]
+                self.evidence[execution] = self.facade._universe_rows([value], envelopes=envelopes)[0]
                 touched.add(execution)
 
     # @beacon[
@@ -1016,7 +1101,7 @@ class ClaudeList:
             if view == 'Manager':
                 members[view] = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
             elif view == 'live':
-                members[view] = frozenset(k for k, r in self.rows.items() if host_is_kept(r) and not f._ended(r))
+                members[view] = frozenset(k for k, r in self.rows.items() if host_is_kept(r) and not f._terminal(r))
             elif view == 'all':
                 members[view] = frozenset(self.rows)
             else:
@@ -1165,6 +1250,12 @@ class ClaudeList:
             execution = record.get('execution_id')
             try:
                 record = dict(record)
+                projection = self.evidence.get(execution) if isinstance(execution, str) else None
+                if isinstance(projection, dict):
+                    # Room's five facts ride to the served row (W1-F2 A2); its activity is display-only here,
+                    # because the row builder re-projects the stream with this index when it has one.
+                    record.update({key: projection.get(key) for key in
+                                   ('phase', 'turn_live', 'settled', 'process_kept', 'lifecycle', 'projected')})
                 if self.names.get(record.get('native_uuid')) and not record.get('label'):
                     record['label'] = self.names[record['native_uuid']]
                 row = f._list_row(record, successors.get(execution), places.get(execution))
@@ -2281,12 +2372,15 @@ class ClaudeFacade:
 
     def __init__(self, history, host_client=None, *, command_client=None,
                  summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time,
-                 places=None):
+                 places=None, room=None):
         self.history = history
         self._operation = _OperationState()
         # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
         # server.main); None: the launch labels' own reading only.
         self.places = places
+        # Room's session envelopes (ids → Room.session's canonical data). The default reads Room itself, so
+        # the App projects canonical truth with no server wiring; a test may inject a focused reader.
+        self.room = room if room is not None else room_sessions
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
@@ -2483,6 +2577,7 @@ class ClaudeFacade:
         record = normalize_agy_record(record)
         keys = ('backend', 'state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
                 'owner', 'initialized', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
+                'turn_live', 'settled', 'process_kept', 'projected',
                 'fully_idle', 'wake_pending', 'active_response', 'terminal_error', 'reasons', 'choices',
                 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
@@ -2854,22 +2949,30 @@ class ClaudeFacade:
         except Exception:  # noqa: BLE001 — Meta unreadable: the labels' reading, never an empty tree
             return {}
 
+    def _room_envelopes(self, ids):
+        """Room's canonical envelopes for these ids; {} when Room cannot answer (never a record substitute)."""
+        try:
+            return self.room(ids) or {}
+        except Exception:  # noqa: BLE001 — Room unreadable: every row keeps an honest unknown
+            return {}
+
     def _inventory_record(self, record, successor=None, fields=None):
         """Snapshot the shared display fields plus the facade's existing live augmentation."""
         record = normalize_agy_record(record)
         summary = {k: record[k] for k in (
             'execution_id', 'native_uuid', 'host_uuid', 'backend', 'generation', 'role', 'cwd',
             'createdAt', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
+            'turn_live', 'settled', 'process_kept', 'projected',
             'wake_pending', 'fully_idle', 'choices', 'context') if k in record}
         summary.update(host_row_fields(record) if fields is None else fields)
         summary.update(self._live_state(record))
-        summary['lifecycle'] = self._lifecycle(record)
+        summary['lifecycle'] = self._lifecycle_word(record)
         last_context = self._row_context(record)
         if last_context:
             summary['lastContext'] = last_context  # the Manager gauges' figure (display only)
         if record.get('archived'):
             summary['trimmed'] = True  # a host tombstone: History's trim forgot it; its conversation is in 📦 History
-        if record.get('role') == 'Manager' and self._ended(record):
+        if record.get('role') == 'Manager' and self._terminal(record):
             summary['successor'] = successor
             blocked = self._reconnect_blockers(record)
             summary['reconnectBlocked'] = blocked[0] if blocked else None
@@ -2929,9 +3032,17 @@ class ClaudeFacade:
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
-    def _universe_rows(self, records):
-        """Only normalize evidence; the existing ended/busy and program rules remain owners."""
+    def _universe_rows(self, records, *, envelopes=None):
+        """Project Room's five canonical facts onto universe-evidence rows.
+
+        ``envelopes`` are Room's session envelopes for these ids. ``live`` is list membership: the
+        canonical ``process_kept`` keeps a resident done row available (a process that is gone does
+        not), never the working verdict; ``turn_live`` is that verdict and is never inferred from a
+        host record when Room cannot answer. An unprojected row keeps the host's own kept rule for
+        membership only, so the list does not collapse while Room is unavailable.
+        """
         rows = []
+        envelopes = envelopes or {}
         for raw in records:
             record = normalize_agy_record(raw)
             eid = record.get('execution_id')
@@ -2941,12 +3052,17 @@ class ClaudeFacade:
             labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
             parent = record.get('parent') or labels.get('parent_seat')
             parent_key = item_keys.antigravity_session(parent) if is_agy_execution(parent) else session_key(parent)
-            is_busy = bool(record.get('busy')) if is_agy_execution(eid) else seat_busy(record)
+            projection = session_projection(envelopes.get(eid))
+            kept = projection['process_kept']
             rows.append({'key': key, 'program': list_program(record),
                          'parent_key': parent_key,
                          'manager': record.get('role') == 'Manager',
                          'last_at': (list_recency(record) or 0) * 1000,
-                         'live': not self._ended(record) or is_busy})
+                         'live': kept if isinstance(kept, bool) else None,
+                         'phase': projection['phase'], 'turn_live': projection['turn_live'],
+                         'settled': projection['settled'], 'process_kept': kept,
+                         'lifecycle': projection['lifecycle'], 'projected': True,
+                         'activity': projected_activity(record, projection)})
         return rows
 
     def live_address(self, uuid_value, agent=None, backend='claude'):
@@ -3065,7 +3181,7 @@ class ClaudeFacade:
         idx = None if is_agy else self._cached_index(execution)
         row = {'storeRef': self.store_ref,
             'sessionRef': self._ref('session', (execution, generation)),
-            'targetRef': self._ref('archive' if self._ended(summary) else 'target', (execution, generation)),
+            'targetRef': self._ref('archive' if self._terminal(summary) else 'target', (execution, generation)),
             'uuid': summary['uuid'], 'title': summary['title'],
             'cwd': summary['cwd'], 'status': summary.get('state', 'unknown'),
             'fileEpoch': idx.epoch if idx else None,
@@ -3075,7 +3191,7 @@ class ClaudeFacade:
             'createdAt': summary.get('createdAt') or None,
             'state': summary.get('state', 'unknown'), 'liveState': self._live_state(summary),
             'capabilities': self._capabilities(summary),
-            'lifecycle': summary.get('lifecycle', self._lifecycle(summary)),
+            'lifecycle': summary['lifecycle'] if isinstance(summary.get('lifecycle'), str) else self._lifecycle_word(summary),
             'historySeam': {'policy': 'independent-provenance',
                 'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
         if is_agy:
@@ -3445,27 +3561,21 @@ class ClaudeFacade:
             raise ReaderError(409, 'stale-generation', 'host generation changed; reselect')
         return state
 
-    ENDED_STATES = frozenset(('exited', 'exited_draining', 'ownership_unknown', 'launch_failed', 'collected', 'setup failed'))
+    @staticmethod
+    def _terminal(record):
+        """Terminal, read from Room's canonical lifecycle (or process_kept when only that is carried).
 
-    @classmethod
-    def _ended(cls, state):
-        """Terminal host states: stored target authority then requires reselection."""
-        return (state.get('state') in cls.ENDED_STATES or state.get('owner') in ('gone', 'draining')
-                or state.get('exit_code') is not None)
+        A display/target helper (archive instead of target, the successor note), never a liveness
+        or lifecycle verdict of its own: a missing projection is not terminal."""
+        if not isinstance(record, dict):
+            return False
+        lifecycle = record.get('lifecycle')
+        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
+        if lifecycle.get('state') == 'ended':
+            return True
+        return record.get('process_kept') is False
 
-    @classmethod
-    def _sleeping(cls, record):
-        """A collected conversation: the host closed a settled process on purpose.
-
-        Nothing is lost (resume restores the conversation exactly), so the pane shows
-        `sleeping (reconnects on Send)` instead of `ended`. Only the host's durable
-        `collected` close reason distinguishes it from a crash or a manual close. A tombstone
-        (`archived`: History's trim forgot it) never sleeps: its live conversation is gone."""
-        return (cls._ended(record) and record.get('role') == 'Manager' and not record.get('archived')
-                and record.get('state') != 'ownership_unknown'
-                and (record.get('close_reason') or record.get('state')) == 'collected')
-
-    # @beacon[
+        # @beacon[
     #   id=opc-pane@ClaudeFacade._reconnect_blockers,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -3477,7 +3587,7 @@ class ClaudeFacade:
 
         The very function the host's ``reconnect`` enforces, under the policy stamped on the
         record by the host that produced it, so the pane never offers what that host refuses."""
-        if record.get('role') != 'Manager' or not cls._ended(record):
+        if record.get('role') != 'Manager' or not cls._terminal(record):
             return ['only an ended registered Manager conversation is reconnected by Send.']
         if record.get('archived'):
             # The host's reconnect refuses a tombstone (refuse_archived); never offer it.
@@ -3525,12 +3635,19 @@ class ClaudeFacade:
         return uid if isinstance(uid, str) and uid else 'unknown'
 
     @classmethod
-    def _lifecycle(cls, record):
-        """Live (ready, writable Manager) / sleeping (collected) / ended (terminal) / pending.
+    def _lifecycle_word(cls, record):
+        """The display word beside Room's canonical facts: live / pending / sleeping / ended.
 
-        Derived from the same observations as the capabilities, never a guessed busy flag."""
-        if cls._ended(record) and record.get('state') != 'ownership_unknown':
-            return 'sleeping' if cls._sleeping(record) else 'ended'
+        A pure mapping of the projected lifecycle state and the row's capabilities; it decides no
+        busy, waiting or working verdict (W1-F2 A2, Lead correction)."""
+        lifecycle = record.get('lifecycle') if isinstance(record.get('lifecycle'), dict) else {}
+        state = lifecycle.get('state')
+        if state == 'ended':
+            collected = (lifecycle.get('end_reason') == 'collected'
+                         or record.get('close_reason') == 'collected')
+            return 'sleeping' if collected and record.get('role') == 'Manager' and not record.get('archived') else 'ended'
+        if state == 'starting':
+            return 'pending'
         return 'live' if cls._capabilities(record)['nativeInput'] else 'pending'
 
     @classmethod
@@ -3608,7 +3725,7 @@ class ClaudeFacade:
             tasks = r.get('background_tasks')
             agy_active = (execution_backend(r.get('execution_id'), r) == 'antigravity'
                           and (r.get('own_turn') == 'running' or r.get('busy') is True or r.get('phase') == 'running'))
-            if not self._ended(r) and (agy_active or r.get('primary_turn_open') is True or
+            if not self._terminal(r) and (agy_active or r.get('primary_turn_open') is True or
                     r.get('pending_message_uuids') or isinstance(tasks, dict) and tasks and not tasks.get('status')):
                 active.add(r.get('execution_id'))
         for execution in active:
@@ -3650,7 +3767,7 @@ class ClaudeFacade:
         managers = [r for r in records if r.get('role') == 'Manager' and self._capabilities(r)['nativeInput']]
         found = {}
         for record in records:
-            if record.get('role') != 'Manager' or not self._ended(record):
+            if record.get('role') != 'Manager' or not self._terminal(record):
                 continue
             best = None
             record_backend = execution_backend(record.get('execution_id'), record)
@@ -3699,7 +3816,7 @@ class ClaudeFacade:
         return deepcopy(row.get('successor')) if row is not None else None, True
 
     def _ended_message(self, state):
-        if self._lifecycle(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
+        if self._lifecycle_word(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
             return 'host session exited or ownership is unknown; reselect'
         successor, known = self._successor_for(state)
         replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
@@ -3708,7 +3825,7 @@ class ClaudeFacade:
                         'the list refreshes automatically.')
         if state.get('archived'):
             return 'This Manager was trimmed into 📦 History; Send cannot reconnect it. ' + replacement
-        if self._sleeping(state):
+        if self._lifecycle_word(state) == 'sleeping':
             return 'This Manager is sleeping (reconnects on Send). ' + replacement
         return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'
 
@@ -3740,7 +3857,7 @@ class ClaudeFacade:
         """State behind a target: live authority needs a live owner; archived authority is
         the ended session's read-only history, still bound to its exact generation."""
         state = self._state(execution, generation)
-        if not archived and self._ended(state):
+        if not archived and self._terminal(state):
             raise ReaderError(409, 'exit', self._ended_message(state))
         return state
 
@@ -4611,7 +4728,7 @@ class ClaudeFacade:
             if targetRef:
                 target = targetRef
             elif scope == 'main':
-                target = self._ref('archive' if self._ended(state) else 'target', (execution, generation))
+                target = self._ref('archive' if self._terminal(state) else 'target', (execution, generation))
             else:
                 target = None
             result = envelope(sessionRef=self._ref('session', (execution, generation)),
@@ -5028,7 +5145,7 @@ class ClaudeFacade:
         more = end < limit_total
         pinned_revision = leaf_boundary if (targetRef and leaf_boundary is not None and mode != 'delta') else total
         leaf = self._ref('leaf', (execution, epoch, scope, limit_total, pinned_revision))
-        target = targetRef if targetRef else self._ref('archive' if self._ended(state) else 'target', (execution, generation))
+        target = targetRef if targetRef else self._ref('archive' if self._terminal(state) else 'target', (execution, generation))
         result = envelope(
             backend='antigravity',
             sessionRef=self._ref('session', (execution, generation)),
@@ -5068,7 +5185,7 @@ class ClaudeFacade:
                                     'sourceBytes': None, 'status': 'complete', 'kind': 'host-agy-stored'}
         if target:
             leaf_uuid = canonical_leaf(events)
-            fields = self._target_fields(target, execution, generation, state, archived if targetRef else self._ended(state))
+            fields = self._target_fields(target, execution, generation, state, archived if targetRef else self._terminal(state))
             result['targetInfo'] = envelope(**{
                 **fields,
                 'backend': 'antigravity',
@@ -5143,10 +5260,10 @@ class ClaudeFacade:
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
             capabilities=self._capabilities(state), bindingRef=None,
-            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state),
+            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle_word(state),
             successor=successor,
             reconnectBlocked=((self._reconnect_blockers(state) or [None])[0]
-                              if state.get('role') == 'Manager' and self._ended(state) else None),
+                              if state.get('role') == 'Manager' and self._terminal(state) else None),
             **({} if known else {'successorUnknown': True}))
         if backend == 'antigravity':
             fields['backend'] = 'antigravity'
@@ -5187,7 +5304,7 @@ class ClaudeFacade:
                 if scope != 'main':
                     raise ReaderError(400, 'schema', 'only the main conversation can be targeted')
                 state = self._state(execution, generation)
-                archived = self._ended(state)
+                archived = self._terminal(state)
                 targetRef = self._ref('archive' if archived else 'target', (execution, generation))
             backend = execution_backend(execution, state)
             info = envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
@@ -5236,7 +5353,7 @@ class ClaudeFacade:
         if not recovery and not archived:
             # Live authority, not a captured leaf: the exact session must still be owned
             # and unexited, and mutations need the matching independent capability.
-            if self._ended(state):
+            if self._terminal(state):
                 raise ReaderError(409, 'exit', self._ended_message(state))
             if mutation:
                 if action == 'control':
@@ -5248,7 +5365,7 @@ class ClaudeFacade:
         return state, envelope(backend=backend, targetRef=targetRef, source='host', role='Manager',
             executionId=execution, generation=generation, currentGeneration=current,
             uuid=uid, capabilities=capabilities,
-            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle(state))
+            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle_word(state))
 
     def _command(self, method, **params):
         try:
@@ -5495,7 +5612,7 @@ class ClaudeFacade:
         current = state.get('generation')
         if type(current) is not int or current < generation:
             raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
-        if self._ended(state):
+        if self._terminal(state):
             if is_agy and current != generation:
                 raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
             blocked = self._reconnect_blockers(state)
@@ -5509,7 +5626,7 @@ class ClaudeFacade:
         try:
             if is_agy:
                 # Reuse an already-live generation idempotently; resume only when ended and proved gone.
-                if not self._ended(state):
+                if not self._terminal(state):
                     record = state
                 else:
                     record = normalize_agy_record(
@@ -5543,10 +5660,10 @@ class ClaudeFacade:
         extra = ({'sessionRef': self._ref('session', (execution, current)),
                   'scopeRef': self._ref('scope', (execution, current, 'main'))} if is_agy else {})
         return envelope(backend=backend,
-            targetRef=self._ref('archive' if self._ended(record) else 'target', (execution, current)),
+            targetRef=self._ref('archive' if self._terminal(record) else 'target', (execution, current)),
             executionId=execution, previousGeneration=generation, generation=current,
             uuid=uid, role='Manager', state=record.get('state', 'unknown'),
-            liveState=self._live_state(record), lifecycle=self._lifecycle(record),
+            liveState=self._live_state(record), lifecycle=self._lifecycle_word(record),
             capabilities=self._capabilities(record), **extra)
 
     @classmethod
@@ -5575,7 +5692,7 @@ class ClaudeFacade:
                 return envelope(backend='antigravity', targetRef=targetRef, fileEpoch=epoch, indexRevision=total,
                                 executionId=execution, generation=generation, status='valid',
                                 authority=self._authority(archived), archived=archived,
-                                lifecycle=self._lifecycle(state),
+                                lifecycle=self._lifecycle_word(state),
                                 capabilities=self._capabilities(state))
             # This is session authority, not a path read: use the observed epoch without
             # probing rows (or draining history) on a Send/control validation path.
@@ -5583,7 +5700,7 @@ class ClaudeFacade:
             return envelope(targetRef=targetRef, fileEpoch=idx.epoch, indexRevision=idx.revision,
                             executionId=execution, generation=generation, status='valid',
                             authority=self._authority(archived), archived=archived,
-                            lifecycle=self._lifecycle(state),
+                            lifecycle=self._lifecycle_word(state),
                             capabilities=self._capabilities(state))
 
     # @beacon[

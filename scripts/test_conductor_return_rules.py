@@ -177,6 +177,13 @@ def test_fixed_lines_and_current_gate_record():
     empty = R.extract_outcome({"native": {"phase": "ended", "messages": ["Start.", ""]}},
                               {"source": "native_last_line"})
     assert empty["available"] is False
+    # A snapshot stored before the ended-class migration carries the bare phase: gone is an ended episode (never
+    # unknown), and no separate failed phase exists to read.
+    ended = R.extract_outcome({"native": {"phase": "gone", "messages": ["done [ap:R]"]}},
+                              {"source": "native_last_line"})
+    assert ended["available"] is True and ended["value"] == "done [ap:R]"
+    assert R.extract_outcome({"native": {"phase": "failed", "messages": ["done [ap:R]"]}},
+                             {"source": "native_last_line"})["available"] is False
     # Typed equality selects only the current expected revision and episode.
     current = R.extract_outcome(gate_snapshot(), gate_selector())
     assert current["available"] is True

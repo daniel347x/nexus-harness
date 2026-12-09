@@ -93,10 +93,27 @@ def stores(monkeypatch):
     import oc_seal_ledger
     monkeypatch.setattr(oc_pins.SessionPins, "all", lambda self: {})
     monkeypatch.setattr(oc_seal_ledger, "read", lambda: {})
+    monkeypatch.setattr(N, "_program_execution", lambda handles, **kw: {})   # no Room index here: the window's own
 
 
-def window(sessions, status):
-    return N.Window(sessions, status, True, [], "database")
+def live(*sids, token="busy", coverage=None, ok=True):
+    """Room's running inventory as window_inventory carries it: the live sessions, their display tokens and the
+    answer's per-source coverage (the one live verdict every NOW reader trusts)."""
+    active = {sid: {"id": sid, "phase": "running"} for sid in sids}
+    return {"ok": ok, "active": active, "tokens": {sid: token for sid in sids},
+            "coverage": coverage or {"opencode": "ok", "claude": "ok", "antigravity": "ok"},
+            "room": None, "notes": []}
+
+
+def window(sessions, status, liveness=None):
+    """A NOW window as window_inventory builds it: Room's live set and each shown row's own token (a hand-built
+    window names them here; window_inventory pages them from Room). Without liveness there is no Room answer, so every
+    state reads UNKNOWN — never the native status."""
+    if liveness:
+        tokens = {s["id"]: "idle" for s in sessions if isinstance(s, dict) and s.get("id")}
+        tokens.update(liveness.get("tokens") or {})
+        liveness = {**liveness, "tokens": tokens}
+    return N.Window(sessions, status, True, [], "database", room=liveness or {})
 
 
 def test_window_spans():
@@ -106,17 +123,18 @@ def test_window_spans():
         N.window_seconds("soon")
 
 
-def test_rows_group_running_halted_and_finished_with_owed(stores):
+def test_rows_group_running_halted_and_finished_with_owed(stores, monkeypatch):
+    monkeypatch.setattr(N, "_program_execution", lambda handles, **kw: {})   # no index here: Room's page decides
     sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=3),
                 session("ses_a2", "[ap:AAAAAA]-003 ▸ worker", NOW - HOUR, parent="ses_a1"),
                 session("ses_b1", "[ap:BBBBBB]-007 · PROGRAM · Beta", NOW - 10 * HOUR, program="[ap:BBBBBB]", conductor_n=7),
                 session("ses_c1", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 20 * HOUR, program="[ap:CCCCCC]", conductor_n=1)]
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"),
                    "CCCCCC": card("done", ["Dan: reload and try Y"], "Gamma")})
-    rows = N.program_rows(window(sessions, {"ses_a2": "busy"}), cards=cards, now_ms=NOW)
+    rows = N.program_rows(window(sessions, {"ses_a2": "busy"}, live("ses_a2")), cards=cards, now_ms=NOW)
     groups = {r.handle: r.group for r in rows}
     assert groups == {"[ap:AAAAAA]": "running", "[ap:BBBBBB]": "needs_you", "[ap:CCCCCC]": "finished"}
-    lines = N.render_compact(rows, window(sessions, {"ses_a2": "busy"}), "48h", now_ms=NOW)
+    lines = N.render_compact(rows, window(sessions, {"ses_a2": "busy"}, live("ses_a2")), "48h", now_ms=NOW)
     assert lines[0].startswith("NOW · active in the last 48h · 1 running · 1 need you · 1 finished")
     alpha, beta, gamma = (next(l for l in lines if h in l) for h in ("AAAAAA", "BBBBBB", "CCCCCC"))
     assert alpha.startswith("▶") and "C-003 idle" in alpha and "+1 busy" in alpha
@@ -162,7 +180,7 @@ def test_block_shows_current_texts_tool_and_previous_three(stores, monkeypatch):
     def newest(sid, *, types=("assistant",), limit=N.SCAN):
         return list(reversed(histories[sid]))
     monkeypatch.setattr(N, "newest_messages", newest)
-    w = window(sessions, {"ses_new": "busy"})
+    w = window(sessions, {"ses_new": "busy"}, live("ses_new"))
     row = next(r for r in N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW))
     text = "\n".join(N.program_block(row, w, now_ms=NOW))
     assert "Conductor -002 · ses_new · busy · its newest 5 assistant messages" in text
@@ -196,14 +214,16 @@ def test_verbose_lines_carry_the_newest_round_and_the_closing_turn_whole(monkeyp
     assert [N.msg_text(m) for m in texts] == ["earlier step 1", "earlier final", "closing final"]
 
 
-def paused_meta(monkeypatch, handle="[ap:PROG01]"):
+def paused_meta(monkeypatch, handle="[ap:PROG01]", *, opencode=(), busy=()):
     """The real Meta on in-memory adapters ([ap:2UPBBM] §5.4: never a stubbed answer) holding this program's root with
-    Dan's pause block, so Program Core's index reads it paused; a program not named here has no root and no pause."""
+    Dan's pause block, so Program Core's index reads it paused; a program not named here has no root and no pause.
+    ``opencode``/``busy`` put the program's live OpenCode members in the same index, exactly as the keeper's step
+    would reach them."""
     import oc_meta
     from test_engine_meta import C1, PAUSED, QUICK_NOTE, card as claude_card, meta_indexed, pause_block
     meta = meta_indexed(roots={handle: {"name": f"{handle} Demo #prog", "note": QUICK_NOTE + pause_block()}},
                         claude=[claude_card(C1, program=handle, title=f"{handle}-001 · Demo",
-                                            created=PAUSED - 3600)])
+                                            created=PAUSED - 3600)], opencode=list(opencode), busy=tuple(busy))
     assert [(c.handle, c.status) for c in meta.overview().programs] == [(handle, "paused")]
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
     return meta
@@ -216,16 +236,16 @@ def test_u03_a_paused_program_is_nows_paused_group_and_a_halt_is_still_needs_you
     import program_cards
     from test_engine_meta import PAUSED
     paused, halted = "[ap:PROG01]", "[ap:PROG02]"
-    paused_meta(monkeypatch, paused)
     sessions = [session("ses_p1", f"{paused}-001 · PROGRAM · Paused one", NOW - 2 * HOUR, program=paused,
                         kind="conductor"),
                 session("ses_p2", f"{paused}-001 ▸ worker", NOW - HOUR, parent="ses_p1", program=paused),
                 session("ses_h1", f"{halted}-001 · PROGRAM · Halted one", NOW - 3 * HOUR, program=halted,
                         kind="conductor")]
+    paused_meta(monkeypatch, paused, opencode=sessions[:2], busy=["ses_p2"])
     pause_card = card("halted", ["Dan: route"], "Paused one")
     pause_card["state_seen"] = {"value": "halted", "question": "May I deploy?", "at": 2}
     cards = Cards({"PROG01": pause_card, "PROG02": card("halted", ["Dan: route"], "Halted one")})
-    w = window(sessions, {"ses_p2": "busy"})
+    w = window(sessions, {"ses_p2": "busy"}, live("ses_p2"))
     rows = N.program_rows(w, cards=cards, now_ms=NOW)
     assert {r.handle: r.group for r in rows} == {paused: "paused", halted: "needs_you"}   # busy or not, Paused first
     lines = N.render_compact(rows, w, "48h", now_ms=NOW)
@@ -291,12 +311,12 @@ def test_shown_programs_reach_their_conductors_past_the_window(stores, monkeypat
                  session("ses_f", "[ap:CCCCCC]-001 · PROGRAM · Gamma", NOW - 5 * HOUR, program="[ap:CCCCCC]", conductor_n=1)]
     meta_of(monkeypatch, [*older, *in_window])
     cards = Cards({"AAAAAA": card(), "BBBBBB": card("halted", ["Dan: rule on X"], "Beta"), "CCCCCC": card("done")})
-    w = window(list(in_window), {"ses_w": "busy"})
+    w = window(list(in_window), {"ses_w": "busy"}, live("ses_w"))
     first = N.program_rows(w, cards=cards, now_ms=NOW)
     alpha = next(r for r in first if r.handle == "[ap:AAAAAA]")
     assert N.lead_text(alpha, w.status, NOW) == "Conductor busy"      # the window alone: a worker stands in
 
-    lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}), cards=cards, now_ms=NOW)
+    lean = N.complete_rows(first, window(list(in_window), {"ses_w": "busy"}, live("ses_w")), cards=cards, now_ms=NOW)
     assert asked == [{"ses_c1", "ses_c2", "ses_w"}]                    # compact: only the running program's
     assert "C-002 idle 3h +1 busy" in N.row_line(next(r for r in lean if r.handle == "[ap:AAAAAA]"), w.status, NOW)
 

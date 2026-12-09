@@ -39,6 +39,16 @@ def test_lg20_ended_unarchived_workers_are_gone_not_askable(sid, reason):
     assert rows and rows[0]["askable"] is False and rows[0]["status"] == "gone"
 
 
+def test_lg20_window_phase_done_does_not_hide_canonical_ended_lifecycle():
+    worker = session("ses_ended123", socket="[ap:SOCK01]", kind="seat")
+    win = window(worker, status={worker["id"]: "idle"})
+    win.room = {"room": SimpleNamespace(session=lambda *a, **kw: {
+        "data": {"state": "ended", "phase": "done", "end_reason": "force_closed"}})}
+    assert e._worker_status(win, worker) == ("gone", "force_closed")
+    rows, _ = e.workers_of(look(), win, [worker], Rooms())
+    assert rows[0]["askable"] is False
+
+
 def row(n, sid, state="running"):
     return {"number": n, "state": state,
             "execution": {"backend": "claude", "id": sid, "model": "anthropic/claude-opus-5-5", "variant": "xhigh"}}

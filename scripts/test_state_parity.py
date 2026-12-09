@@ -147,6 +147,157 @@ def test_program_cards_retired_conductor_fork_cannot_create_a_lock(tmp_path, mon
     assert refusal.value.code == 5 and not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("sid", ["ses_room123", "cc-00000000-0000-4000-8000-000000000001",
+                                "agy-00000000-0000-4000-8000-000000000001"])
+def test_inbox_target_identity_uses_room_for_every_runtime(sid, monkeypatch):
+    import oc_inbox_agent
+    import oc_client
+    import oc_claude
+    from engine.meta.feeds import HostAntigravity
+    def refuse(*args, **kwargs):
+        raise AssertionError("No native runtime is read by the Room inventory proof.")
+    monkeypatch.setattr(oc_client, "oc_get", refuse)
+    monkeypatch.setattr(oc_claude, "connect", refuse)
+    monkeypatch.setattr(HostAntigravity, "session", refuse)
+    calls = []
+    def session(given, **kwargs):
+        calls.append((given, kwargs))
+        return {"data": {"id": sid, "program": P, "socket": "[ap:SOCKET]",
+                         "role": "conductor", "lifetime_class": "conductor"}}
+    fake = SimpleNamespace(session=session, program=lambda *a, **kw: {"data": {"holder": {"session": sid}}})
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: fake))
+    assert oc_inbox_agent.describe_target(sid) == {
+        "target": sid, "program": P, "socket": "[ap:SOCKET]", "conductor": True, "why": None}
+    assert calls == [(sid, {"fresh": True})]
+    assert oc_inbox_agent._conductor_now(P) == sid
+
+
+def test_neon_room_app_rows_reach_actual_sessions_js_running_items(tmp_path, monkeypatch):
+    """The two cold Neon witnesses traverse the real Python projection and real JavaScript running owner."""
+    import json
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "transcription-pane"))
+    from claude_live import ClaudeFacade, session_projection
+    from claude_reader import ClaudeReader
+    ids = ["agy-11111111-1111-4111-8111-111111111111", "agy-22222222-2222-4222-8222-222222222222"]
+    programs = ["[ap:NEONAA]", "[ap:NEONBB]"]
+    cards = [make_card1(sid, runtime="neon", phase=phase, program=program, role="conductor",
+                        labels={"kind": "conductor", "conductor_n": "1", "program": program})
+             for sid, phase, program in zip(ids, ("running", "waiting"), programs)]
+    store = make_meta_store(sessions=cards,
+        programs=[{"handle": p, "kind": "full", "records": {"card": {"state": "done"}}} for p in programs],
+        tenures=[{"program": p, "number": 1, "session": sid} for p, sid in zip(programs, ids)])
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    facade = ClaudeFacade(ClaudeReader([{"id": "fixture", "root": str(tmp_path)}]), room=lambda wanted: {
+        sid: room.session(sid, index_only=True)["data"] for sid in wanted}, clock=lambda: T0)
+    facade.claude_list.autostart = False
+    try:
+        records = [{"execution_id": card["id"], "native_uuid": card["id"][4:], "backend": "antigravity",
+            "role": "conductor", "owner": "owned", "state": "ready", "generation": 1,
+            "title": f"{p}-001 · Neon parity", "labels": card["labels"], "program": p,
+            "pending_message_uuids": [], "created_at": T0 - 10} for p, card in zip(programs, cards)]
+        envelopes = {sid: room.session(sid, index_only=True)["data"] for sid in ids}
+        evidence = facade._universe_rows(records, envelopes=envelopes)
+        assert [row["turn_live"] for row in evidence] == [True, True]
+        rows = [facade._list_row({**record, **session_projection(envelopes[record["execution_id"]])}, None, None)
+                for record in records]
+        for row in rows:
+            assert row["liveState"]["pending_message_uuids"] == []
+            row["liveState"].pop("primary_turn_open", None)
+        assert {p["program"] for p in room.programs(running=True)["items"]} == set(programs)
+        driver = r"""
+const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),{createRequire}=require('node:module');
+const root=process.argv[1],file=path.join(root,'transcription-pane/tests/claude-live-sessions.test.cjs');
+const text=fs.readFileSync(file,'utf8'),prefix=text.slice(0,text.indexOf('\ntest('));
+const scope={require:createRequire(file),__dirname:path.dirname(file),module:{exports:{}},
+ TextEncoder,TextDecoder,AbortController,URL,URLSearchParams,Response,setImmediate,queueMicrotask,console};
+vm.runInNewContext(prefix+'\nmodule.exports=fixture;',scope);
+const rows=JSON.parse(fs.readFileSync(0,'utf8'));
+(async()=>{const f=scope.module.exports(url=>url.startsWith('/api/claude/sessions')?
+ {schemaVersion:1,backend:'claude',status:'complete',hasMore:false,sessions:rows}:undefined,{sidebarOnly:false});
+ await f.api.list();process.stdout.write(JSON.stringify(f.api.runningItems()));})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+        result = subprocess.run(["node", "-e", driver, str(root)], input=json.dumps(rows), text=True,
+                                capture_output=True, timeout=30, check=True)
+        actual = json.loads(result.stdout)
+        assert actual["source"] == "live"
+        assert {item["key"] for item in actual["items"]} == {"p:NEONAA", "p:NEONBB"}
+        assert sum(item["busy"] for item in actual["items"]) == 1
+        assert sum(item["waiting"] for item in actual["items"]) == 1
+    finally:
+        facade.claude_list.close()
+        store.close()
+
+
+def test_opencode_app_retains_known_done_and_live_rows_beyond_the_native_page(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "transcription-pane"))
+    from opencode_programs import OpenCodePrograms
+    done = make_card1("ses_nativedone1", program=P)
+    older = make_card1("ses_oldrunning1", program="[ap:OLDAPP]", phase="running")
+    store = make_meta_store(sessions=[
+        {"id": done["id"], "program": P, "recency": T0, "facts": {"card1": done}},
+        {"id": older["id"], "program": "[ap:OLDAPP]", "created": T0 - 40 * 86400,
+         "recency": T0 - 40 * 86400, "facts": {"card1": older}}])
+    room = Room.over(store, meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+    # The production reader owns its Room. Preserve this fixture's shared store for assertions below.
+    room.store.close = lambda: None
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room))
+    def request(path, timeout):
+        if path.startswith("/api/session?"):
+            return [{"id": done["id"], "title": "A native done row", "metadata": {"kind": "seat", "program": P},
+                     "time": {"created": T0 * 1000, "updated": T0 * 1000}}]
+        if path == "/api/session/active":
+            return {done["id"]: {"type": "busy"}}  # Contradictory native evidence never overrides Room.
+        raise AssertionError(path)
+    owner = OpenCodePrograms(request=request, clock=lambda: T0, spawn=lambda work: None)
+    answer = owner._read(10, full=True)
+    rows = {row["id"]: row for row in answer["sessions"]}
+    assert rows[done["id"]]["phase"] == "done" and rows[done["id"]]["turn_live"] is False
+    assert rows[done["id"]]["nativeBusy"] is True
+    assert rows[older["id"]]["phase"] == "running" and rows[older["id"]]["turn_live"] is True
+    owner.cached, owner.last_full_scan = (T0, answer), T0
+    assert older["id"] in {row["id"] for row in owner.programs("week")["sessions"]}
+
+
+def test_standing_app_uses_declared_roles_and_room_health_not_a_cli_child(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "transcription-pane"))
+    import standing_agents
+    import usage_db_sources
+    calls = []
+    monkeypatch.setattr(usage_db_sources, "standing_roles", lambda: {"inbox", "desk"})
+    def holder(role):
+        calls.append(role)
+        return {"data": {"session": "ses_standing1", "number": 3, "phase": "done", "backend": "opencode"}}
+    fake = SimpleNamespace(holder=holder, health=lambda: {"data": {"roles": {
+        "inbox": {"state": "covering", "holder_exists": True, "resumable_holder": True},
+        "desk": {"state": "unknown", "holder_exists": True, "resumable_holder": None}}}})
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: fake))
+    def no_child(*args, **kwargs):
+        raise AssertionError("Room is the standing status authority.")
+    code, payload = standing_agents.StandingAgents(runner=no_child, clock=lambda: T0).status()
+    assert code == 200 and set(payload["agents"]) == {"inbox", "desk"}
+    assert payload["agents"]["inbox"]["status"]["status"] == "covering"
+    assert payload["agents"]["desk"]["status"]["resumable_holder"] is None
+    assert set(calls) == {"role:inbox", "role:desk"}
+
+
+def test_program_card_pause_cache_reads_room_not_private_tables(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "transcription-pane"))
+    import pane_program_cards
+    pause = {"in_force": True, "since": T0, "by": "Dan"}
+    monkeypatch.setattr(pane_program_cards, "room_programs", lambda: {"PARITY": {"pause": pause}})
+    cache = pane_program_cards._EnginePauseCache()
+    first, rows = cache.all_paused(tmp_path / "must-not-open", None)
+    assert dict(rows["PARITY"]) == pause
+    assert cache.all_paused(tmp_path / "must-not-open", None)[0] == first
+    assert not list(tmp_path.iterdir())
+
+
 def test_f2a_negative_static_contracts():
     root = Path(__file__).resolve().parents[1]
     turn = (root / "scripts/seat_turn.py").read_text()

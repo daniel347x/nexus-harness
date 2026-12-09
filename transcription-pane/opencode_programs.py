@@ -24,6 +24,8 @@ import urllib.request
 
 from universe import UniverseEvidence, session_key
 
+import session_card  # noqa: E402  (universe put scripts/ on sys.path; card/1's phase vocabulary)
+
 READ_LIMIT = 16 * 1024 * 1024        # one OpenCode response, bytes
 LIST_TIMEOUT = 10.0                  # seconds for the whole session list while nothing is cached yet
 REFRESH_TIMEOUT = 120.0              # a background refresh behind the served list may take this long
@@ -296,13 +298,105 @@ def opencode_evidence(rows):
     """Normalize legacy display seconds to evidence ms; activity is max(updated, idle).
 
     The raw OpenCode time.* values are ms. opencode_row's existing display fields
-    are seconds (shared with the browser/History); never guess their unit here.
+    are seconds (shared with the browser/History); never guess their unit here. Each row's canonical
+    ``turn_live`` (Room's assessment, W1-F2 A2) is the liveness verdict when present; the native busy
+    fact and owned-shell waiting stay beside it, never over it.
     """
     return [{'key': 'opencode:' + row['id'], 'program': row.get('program'),
              'parent_key': session_key(row.get('parentId') or row.get('parentSeat')),
-             'manager': row.get('manager') is True, 'live': row.get('busy') is True or row.get('waiting') is True,
+             'manager': row.get('manager') is True,
+             'live': row.get('turn_live'),
+             'turn_live': row.get('turn_live'), 'phase': row.get('phase'),
+             'settled': row.get('settled'), 'process_kept': row.get('process_kept'),
              'last_at': max(row.get('updatedAt', 0), row.get('idleAt', 0)) * 1000}
             for row in rows]
+
+
+# @beacon[
+#   id=opc-pane@opencode_programs.room_live_envelopes,
+#   slice_labels=opc-pane,opc-programs,
+#   kind=ast,
+#   comment=Read Room's paged running membership and the canonical state of each displayed native id; known done attention and gone are not lost just because the running page excludes them. No native field rescues an unknown Room answer.,
+# ]
+def room_live_envelopes(ids=()):
+    """Read the complete live set and each displayed native row's canonical state, including done and unknown."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+    except Exception:  # noqa: BLE001 — Room unreadable: no row gets a verdict
+        return {}
+    out, cursor = {}, None
+    try:
+        while True:
+            page = room.sessions(running=True, limit=100, cursor=cursor)
+            for item in page.get('items') or []:
+                sid = item.get('id')
+                if isinstance(sid, str):
+                    out[sid] = dict(item)
+            cursor = page.get('next_cursor')
+            if not cursor:
+                break
+        for sid in dict.fromkeys(ids):
+            if sid not in out:
+                data = (room.session(sid, index_only=True) or {}).get('data')
+                if isinstance(data, dict):
+                    out[sid] = data
+    except Exception:  # noqa: BLE001 — a page that fails mid-walk leaves the rest unknown, never guessed
+        pass
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001 — a close that fails changes no answer
+            pass
+    return out
+
+
+# @beacon[
+#   id=opc-pane@opencode_programs.project_turn_truth,
+#   slice_labels=opc-pane,opc-programs,
+#   kind=ast,
+#   comment=Project canonical Room phase turn_live settled and process_kept onto display rows while retaining native busy and waiting only as evidence beside them; unknown Room state never becomes native busy.,
+# ]
+def project_turn_truth(rows, views):
+    """Put Room's canonical turn truth on OpenCode rows without discarding the native evidence.
+
+    ``views`` is Room's canonical envelopes by id (None: no Room reader is wired, so no row is
+    marked projected and the native facts remain the only evidence). A row Room does not hold is
+    projected unknown: its native busy fact is preserved for display but never read as the verdict.
+    """
+    if views is None:
+        return rows
+    for row in rows:
+        row['nativeBusy'] = row.get('busy')
+        row['nativeWaiting'] = row.get('waiting')
+        row['projected'] = True
+        data = views.get(row.get('id')) if isinstance(row.get('id'), str) else None
+        if not isinstance(data, dict):
+            row['phase'] = 'unknown'
+            row['turn_live'] = None
+            row['settled'] = None
+            row['process_kept'] = None
+            row['busy'] = row['waiting'] = None
+            continue
+        assessment = data.get('assessment') if isinstance(data.get('assessment'), dict) else {}
+        work = assessment.get('work') if isinstance(assessment.get('work'), dict) else {}
+        lifecycle = assessment.get('lifecycle') if isinstance(assessment.get('lifecycle'), dict) else {}
+        phase = data.get('phase') or work.get('phase') or 'unknown'
+        if phase not in session_card.PHASES or phase == 'unknown':
+            row['phase'] = 'unknown'
+            row['turn_live'] = None
+            row['settled'] = None
+            row['process_kept'] = None
+            row['busy'] = row['waiting'] = None
+            continue
+        row['phase'] = phase
+        row['turn_live'] = work.get('turn_live')
+        row['settled'] = work.get('settled')
+        row['process_kept'] = data.get('process_kept')
+        if isinstance(row['turn_live'], bool):
+            row['busy'] = row['turn_live']
+            row['waiting'] = phase == 'waiting'
+    return rows
 
 
 # @beacon[
@@ -347,11 +441,15 @@ def _message_text(m: dict) -> str:
 class OpenCodePrograms:
     """Independent incremental inventory, periodic full catch-up and per-session glances."""
 
-    def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None):
+    def __init__(self, request=default_request, clock=time.time, spawn=None, *, universe_state=None, places=None,
+                 room=None):
         self.request, self.clock = request, clock
         # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
         # server.main); None: the stamps' own reading only.
         self.places = places
+        # Room's canonical envelopes by id; the default reads Room's own live set (no server wiring).
+        # A test may inject a focused mapping; the native evidence is kept beside, never over, it.
+        self.room = room
         # Runs one background refresh; tests pass a synchronous one.
         self.spawn = spawn or (lambda work: threading.Thread(target=work, daemon=True,
                                                              name="opencode-programs-refresh").start())
@@ -435,7 +533,13 @@ class OpenCodePrograms:
         try:
             sessions = self._list(limit, full=full)
             busy = self._busy(GLANCE_TIMEOUT)
-            rows = program_rows(sessions, busy, places=self._placed(sessions))
+            ids = [s['id'] for s in sessions if isinstance(s.get('id'), str)]
+            views = self.room(ids) if self.room is not None else room_live_envelopes(ids)
+            # Native inventory is display evidence, not a bound on Room's live membership.
+            from oc_view_now import _session_from_room
+            sessions += [_session_from_room({**data, "id": sid}) for sid, data in views.items()
+                         if sid.startswith("ses_") and sid not in ids and data.get("turn_live") is True]
+            rows = project_turn_truth(program_rows(sessions, busy, places=self._placed(sessions)), views)
             evidence = opencode_evidence(rows)
             self.universe.publish('opencode', evidence)
             if self._last_list_full or self.last_full_scan is None:
@@ -465,7 +569,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=GET /api/opencode/programs: project the shared whole-unit universe over independent cached inventory plus fresh owned-shell waits; incremental reads stop at unchanged members and uncapped background enumeration catches old members/deletions. Never waits for activity; source busy timestamps stay unchanged.,
+    #   comment=Project the whole-unit universe over canonical Room work and independent native display evidence; Room's live rows survive age filtering and cold native-page gaps while incremental native enumeration retains its own cadence. Never wait for activity or turn native busy into a work verdict.,
     # ]
     def programs(self, view='all') -> dict:
         """Read a page-local view; no query preserves the Manager picker's all scope."""
@@ -506,8 +610,9 @@ class OpenCodePrograms:
                 activity = self.activity_cached[1] if self.activity_cached and not self.activity_last_error else {}
             owners = {row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
                       now - row.get('shellObservedAt', 0) <= 15}
-            result['sessions'] = [{**row, 'waiting': row['id'] in owners and not row.get('busy')}
-                                  for row in result['sessions']]
+            result['sessions'] = [{**row, 'nativeWaiting': row['id'] in owners,
+                                   'waiting': row.get('phase') == 'waiting' if row.get('turn_live') is not None else None}
+                                   for row in result['sessions']]
             evidence = opencode_evidence(result['sessions'])
             self.universe.publish('opencode', evidence)  # Claude members of an old mixed unit stay available too.
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
