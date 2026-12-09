@@ -45,7 +45,12 @@ flowchart TB
 ```
 
 No arrow runs from refresh completion to render completion. Catalog, metadata,
-ancestors and writer reads remain independent requests. View Refresh repeats
+ancestors and writer reads remain independent requests; View's writer attribution
+(`view_writer.py`) reads read-only `Room` (`socket`/`tenures`/`program`/`sessions`/
+`session`/`turns` via `pane_room.py`, with explicit `copy_unavailable` disclosure and
+read-only Antigravity live turn descriptors), while Claude glance and `/api/claude/turns`
+Room fallbacks live in [opc-programs.md](opc-programs.md) and
+[opc-host-callers.md](opc-host-callers.md). View Refresh repeats
 the existing render; it never starts map or cache refresh work.
 
 ## Observation contract
@@ -114,6 +119,7 @@ find, copy, history, composer and surrounding controls retain their owners.
 | File | Consequential owners |
 | --- | --- |
 | `transcription-pane/glimpse_client.py` | `GlimpseClient`, `call`, `_rpc`, `read_refresh_activity`; boundary validation and response-local age helpers |
+| `transcription-pane/view_writer.py` | `resolve_writer`, `WriterSources` (`seats`, `candidate`, `managers`, `writing`, `turn`); read-only `Room` ownership and `Room.turns` drains via `pane_room.py` |
 | `transcription-pane/server.py` | `Handler._glimpse_route`; `main` retains published-source startup |
 | `transcription-pane/static/glimpse.js` | `render`, `watchPendingRefresh`, `showStatus`, `shown`, `restorePoint`, `glimpseStart`; existing catalog, handle and maximize owners |
 | `transcription-pane/static/sessions.js` | `viewChanged`, `showPane`, `openView` |
