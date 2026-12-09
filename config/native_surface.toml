@@ -401,6 +401,10 @@ autoMemoryEnabled = { status = "consumed" }
 fastMode = { status = "consumed" }
 hooks = { status = "consumed" }
 env = { status = "consumed" }
+attribution = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; the harness does not inspect the returned commit or PR attribution settings" }
+bashOutputMaxChars = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; native Bash output sizing has no key-specific harness reader" }
+cleanupPeriodDays = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; transcript retention is set in the launch profile, not checked from readback" }
+includeGitInstructions = { status = "ignored", version = "2.1.337", why = "retained in the effective-settings snapshot; native Git instruction inclusion has no key-specific harness reader" }
 
 # The control requests the host sends (controls.CONTROL_METHODS).
 [surface.claude.control]
