@@ -1,6 +1,15 @@
-# The WSL backup's watchdog (plan [ap:UT4IK9] §5.2): an hourly per-user task that shows a Windows notification when
-# the newest good snapshot in E:\WSL-Backup is over 45 minutes old, an alarm is latched, or WSL is not running. It is
-# the one check that still works when WSL itself is gone or its timers have vanished. Pattern:
+# The WSL backup's watchdog (plan [ap:UT4IK9], MasterSpec section 5.11): an hourly per-user task that shows a Windows
+# notification from the backup's ONE health truth, E:\WSL-Backup\receipts\health.json, read directly and judged live:
+#   (a) E:\WSL-Backup\.oc-backup-root.json is missing (is E: there?);
+#   (b) health.json is missing, unreadable or structurally incomplete (no readable published_at or
+#       tiers.15m.last_good_at), was published over 60 minutes ago (unless an active long run within its limit
+#       explains the delay), or the 15m tier's last_good_at is over 45 minutes old while no 15m run is in progress and
+#       no long run within its limit explains it -- every age is computed live from the UTC timestamps, never from a
+#       stored age_minutes, so a fresh hourly copy can never hide a dead 15-minute snapshot;
+#   (c) health.json.state is "red" (its problems are reported);
+#   (d) WSL itself is not running.
+# degraded and a non-zero unaccounted_count NEVER notify: those are the census's and the Manager App's to read, not a
+# Windows toast. It is the one check that still works when WSL itself is gone or its timers have vanished. Pattern:
 # start_after_reboot_task.ps1. Run from PowerShell, not as administrator (from WSL:
 # powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'E:\...\scripts\windows\wsl_backup_watchdog.ps1' -Install):
 #   -Install         register (or re-register) the hourly task; it runs hidden (conhost --headless), never a window
@@ -14,48 +23,77 @@ param([switch]$Install, [switch]$Status, [switch]$Uninstall, [switch]$Run, [swit
 $ErrorActionPreference = 'Stop'
 $taskName = 'wsl-backup-watchdog'
 
+function Convert-Utc($value) {
+    # Every stored timestamp is UTC ISO-8601: parse it as UTC, and never trust a stored age in its place.
+    if ($null -eq $value -or "$value".Trim() -eq '') { return $null }
+    if ($value -is [datetime]) { return $value.ToUniversalTime() }
+    try {
+        return [datetime]::Parse([string]$value, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+    } catch { return $null }
+}
+
 function Get-Problems {
     $problems = @()
     $receipts = Join-Path $Root 'receipts'
     if (-not (Test-Path -LiteralPath (Join-Path $Root '.oc-backup-root.json'))) {
         $problems += "$Root has no backup marker: is E: there?"
     }
-    $success = Join-Path $receipts 'last-success.json'
-    if (Test-Path -LiteralPath $success) {
+    # A long run (hourly, 6-hour, daily, Library, verify) holds the lock for minutes and displaces 15-minute runs:
+    # inside its limit (config busy_fail_minutes) the backup is busy, not stale. A 15m run is never in this table:
+    # a 15m run stuck over its own limit explains nothing and must not mask 15m staleness.
+    $busy = $false
+    $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 180; 'verify' = 90 }
+    $current = Join-Path $receipts 'current-run.json'
+    if (Test-Path -LiteralPath $current) {
         try {
-            $data = Get-Content -LiteralPath $success -Raw | ConvertFrom-Json
-            $value = $data.finished_at
-            if ($value -is [datetime]) { $finished = $value.ToUniversalTime() }
-            else {
-                $finished = [datetime]::Parse([string]$value, [Globalization.CultureInfo]::InvariantCulture,
-                    [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+            $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
+            $tier = [string]$run.tier
+            $since = Convert-Utc $run.started_at
+            if ($run.state -eq 'running' -and $limits.ContainsKey($tier) -and $null -ne $since) {
+                $held = [int]([datetime]::UtcNow - $since).TotalMinutes
+                if ($held -le $limits[$tier]) { $busy = $true }
+                else { $problems += "a $tier run has been running for $held minutes (limit $($limits[$tier]) minutes)" }
             }
-            $age = [int]([datetime]::UtcNow - $finished).TotalMinutes
-            # A long run (hourly, 6-hour, daily, Library, verify) holds the lock for minutes and displaces 15-minute
-            # runs: inside its limit (config busy_fail_minutes) the backup is busy, not stale.
-            $busy = $false
-            $current = Join-Path $receipts 'current-run.json'
-            if (Test-Path -LiteralPath $current) {
-                $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
-                $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 180; 'verify' = 90 }
-                if ($run.state -eq 'running' -and $limits.ContainsKey([string]$run.tier)) {
-                    $since = $run.started_at
-                    if ($since -isnot [datetime]) {
-                        $since = [datetime]::Parse([string]$since, [Globalization.CultureInfo]::InvariantCulture,
-                            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
-                    } else { $since = $since.ToUniversalTime() }
-                    $held = [int]([datetime]::UtcNow - $since).TotalMinutes
-                    if ($held -le $limits[[string]$run.tier]) { $busy = $true }
-                    else { $problems += "a $($run.tier) run has been running for $held minutes" }
-                }
-            }
-            if ($age -gt $StaleMinutes -and -not $busy) {
-                $problems += "the newest good snapshot is $age minutes old ($($data.snapshot))"
-            }
-        } catch { $problems += "last-success.json is unreadable: $($_.Exception.Message)" }
-    } else { $problems += 'no good snapshot has ever been recorded' }
-    if (Test-Path -LiteralPath (Join-Path $receipts 'ALARM.json')) {
-        $problems += 'an alarm is latched (a source shrank or vanished); thinning is stopped: oc.sh backup status'
+        } catch { }   # an unreadable current-run file is no evidence of an active run
+    }
+    # ONE atomic truth, read directly: receipts\health.json.
+    $healthPath = Join-Path $receipts 'health.json'
+    $health = $null
+    if (-not (Test-Path -LiteralPath $healthPath)) {
+        $problems += 'no receipts\health.json: the backup has never published its health'
+    } else {
+        $why = $null
+        try { $health = Get-Content -LiteralPath $healthPath -Raw | ConvertFrom-Json }
+        catch { $why = $_.Exception.Message }
+        if ($null -eq $health) {
+            $problems += "receipts\health.json is unreadable or empty$(if ($why) { ': ' + $why })"
+        }
+    }
+    if ($null -ne $health) {
+        $published = Convert-Utc $health.published_at
+        if ($null -eq $published) {
+            $problems += 'receipts\health.json is incomplete: no readable published_at'
+        } elseif (([datetime]::UtcNow - $published).TotalMinutes -gt 60 -and -not $busy) {
+            $age = [int]([datetime]::UtcNow - $published).TotalMinutes
+            $problems += "the backup's health was published $age minutes ago (limit 60 minutes)"
+        }
+        $tier15 = $null
+        if ($null -ne $health.tiers) { $tier15 = $health.tiers.'15m' }
+        $good15 = $null
+        if ($null -ne $tier15) { $good15 = Convert-Utc $tier15.last_good_at }
+        if ($null -eq $good15) {
+            $problems += 'receipts\health.json is incomplete: no readable tiers.15m.last_good_at'
+        } elseif (([datetime]::UtcNow - $good15).TotalMinutes -gt $StaleMinutes -and
+                  $null -eq $tier15.in_progress -and -not $busy) {
+            $age = [int]([datetime]::UtcNow - $good15).TotalMinutes
+            $problems += "the newest 15-minute snapshot is $age minutes old (limit $StaleMinutes minutes)"
+        }
+        if ($health.state -eq 'red') {
+            $reported = @($health.problems | Where-Object { $null -ne $_ -and "$_".Trim() -ne '' })
+            if ($reported.Count) { foreach ($entry in $reported) { $problems += "$entry" } }
+            else { $problems += 'receipts\health.json reports state red: oc.sh backup status' }
+        }
     }
     $env:WSL_UTF8 = '1'
     $running = ((& wsl.exe --list --running --quiet 2>$null) -join "`n") -replace "`0", ''
@@ -116,8 +154,9 @@ if ($Install) {
         -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
         -Settings $settings -Force -Description (
-        'Hourly: a Windows notification when the WSL backup in E:\WSL-Backup is over 45 minutes stale, an alarm is ' +
-        'latched, or WSL is not running (opencode-companion scripts/windows/wsl_backup_watchdog.ps1).') | Out-Null
+        'Hourly: a Windows notification when the WSL backup in E:\WSL-Backup reports red, its health.json is missing, ' +
+        'unreadable, stale or incomplete, its newest 15-minute snapshot is over 45 minutes old without a long run ' +
+        'explaining it, or WSL is not running (opencode-companion scripts/windows/wsl_backup_watchdog.ps1).') | Out-Null
     $Status = $true
 }
 if ($Uninstall) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false; "Removed $taskName"; exit 0 }

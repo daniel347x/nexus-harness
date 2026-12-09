@@ -297,7 +297,128 @@ def test_backup_results_duration_and_missing_peak(census, tmp_path):
     assert census.judge(config, data, now=NOW)["items"] == []
 
 
-def test_only_the_one_intake_is_called_and_the_first_available_run_sends_pending_items(census, monkeypatch):
+def backup_unaccounted_line(path):
+    return {**row(id="backup:unaccounted"), "kind": "status",
+            "source": {"type": "backup_unaccounted", "path": str(path)},
+            "way": "alarm", "line": {"max_unaccounted": 0}, "owner": "the Manager on duty",
+            "basis": "section 5.11"}
+
+
+def test_backup_unaccounted_reads_health_json_and_crosses_only_above_the_line(census, tmp_path):
+    receipts = tmp_path / "WSL-Backup/receipts"
+    receipts.mkdir(parents=True)
+    health = receipts / "health.json"
+    line = backup_unaccounted_line(health)
+    config = table(line)
+    health.write_text(json.dumps({"state": "degraded", "unaccounted_count": 2, "unaccounted": [
+        {"path": "/home/x/one"}, {"path": "/home/x/two"}]}))
+    data = census.measure(config, home=tmp_path, now=NOW)
+    assert data["lines"][0]["value"] == 2 and data["lines"][0]["state"] == "degraded"
+    report = census.judge(config, data, now=NOW)
+    assert reasons(report) == {"unaccounted"}
+    detail = report["items"][0]["detail"]
+    assert detail["unaccounted_paths"] == ["/home/x/one", "/home/x/two"]
+    assert detail["command"] == "oc.sh backup unaccounted"
+    assert detail["owner"] == "the Manager on duty"
+    assert detail["state"] == "degraded"
+
+    health.write_text(json.dumps({"state": "ok", "unaccounted_count": 0, "unaccounted": []}))
+    assert census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)["items"] == []
+
+    # Without unaccounted_count the rows themselves are the count; the raised detail keeps at most twelve paths.
+    health.write_text(json.dumps({"state": "ok", "unaccounted": [{"path": f"/p{i}"} for i in range(15)]}))
+    data = census.measure(config, home=tmp_path, now=NOW)
+    assert data["lines"][0]["value"] == 15
+    detail = census.judge(config, data, now=NOW)["items"][0]["detail"]
+    assert detail["unaccounted_paths"] == [f"/p{i}" for i in range(12)]
+
+    # Missing or unreadable is unknown, never a false clear.
+    health.unlink()
+    missing = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
+    assert missing["lines"][0]["judgment"] == "unknown" and missing["items"] == []
+    health.write_text("{not json")
+    unreadable = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
+    assert unreadable["lines"][0]["judgment"] == "unknown" and unreadable["items"] == []
+
+
+def test_new_backup_config_lines_are_the_locked_section_5_11_ones(census):
+    lines = {line["id"]: line for line in json.loads((ROOT / "config/census.json").read_text())["lines"]}
+    unaccounted = lines["backup:unaccounted"]
+    assert unaccounted["kind"] == "status" and unaccounted["way"] == "alarm"
+    assert unaccounted["source"] == {"type": "backup_unaccounted",
+                                     "path": "/mnt/e/WSL-Backup/receipts/health.json"}
+    assert unaccounted["line"] == {"max_unaccounted": 0}
+    assert unaccounted["judged_from"] == "now" and unaccounted["owner"] == "the Manager on duty"
+    decisions = lines["store:backup-decisions"]
+    assert decisions["kind"] == "tree" and decisions["way"] == "windowed"
+    assert decisions["paths"] == ["~/.local/state/opencode-companion/backup"]
+    assert decisions["line"] == 100_000_000 and decisions["judged_from"] == "now"
+    assert decisions["owner"] == "[ap:64F35O]"
+
+
+def test_backup_config_falls_back_to_the_published_file_when_the_shim_has_no_loader(census, monkeypatch):
+    import sys
+    import types
+    shim = types.ModuleType("oc_backup")
+    monkeypatch.setitem(sys.modules, "oc_backup", shim)
+    config = census._backup_config()
+    assert config and config["local_root"]
+    assert config["local_root"] == json.loads((ROOT / "config/backup.json").read_text())["local_root"]
+
+
+def test_backup_success_reads_health_json_tiers_before_snapshot_receipts(census, tmp_path):
+    root = tmp_path / "WSL-Backup"
+    receipts = root / "receipts"
+    receipts.mkdir(parents=True)
+    (receipts / "health.json").write_text(json.dumps({"tiers": {
+        "15m": {"last_good_at": "2027-01-15T07:45:00Z", "last_outcome": "ok"},
+        "1h": {"last_good_at": "2027-01-15T07:05:00Z", "last_outcome": "degraded"},
+        "6h": {"last_good_at": "2027-01-14T20:20:00Z", "last_outcome": "red"},
+        "library": {"last_good_at": "2027-01-14T09:40:00Z", "last_outcome": "ok"},
+    }}))
+    assert census._backup_success({"local_root": str(root)}) == {
+        "15m": census.epoch("2027-01-15T07:45:00Z"),
+        "1h": census.epoch("2027-01-15T07:05:00Z"),
+        "library": census.epoch("2027-01-14T09:40:00Z"),
+    }
+    # An absent health.json falls back to the older snapshot receipts and library-*.json files.
+    (receipts / "health.json").unlink()
+    snap = root / "snapshots" / "20270114T2000Z-6h-usage"
+    snap.mkdir(parents=True)
+    (snap / "receipt.json").write_text(json.dumps(
+        {"started_at": "2027-01-14T20:00:00Z", "groups": {"E": {"status": "ok"}}}))
+    (receipts / "library-20270114.json").write_text(json.dumps(
+        {"outcome": "ok", "started_at": "2027-01-14T09:30:00Z"}))
+    fallback = census._backup_success({"local_root": str(root)})
+    assert fallback["6h"] == census.epoch("2027-01-14T20:00:00Z")
+    assert fallback["library"] == census.epoch("2027-01-14T09:30:00Z")
+
+
+def test_backup_library_unit_is_discovered_and_judged_without_a_duration_line(census, monkeypatch, tmp_path):
+    names = ["wsl-backup-daily.service", "wsl-backup-library.service"]
+
+    def run(argv, **kwargs):
+        if argv[:2] == ["systemctl", "list-unit-files"]:
+            return subprocess.CompletedProcess(argv, 0, "\n".join(name + " static -" for name in names), "")
+        assert argv[:2] == ["systemctl", "show"] and all(name in argv for name in names)
+        blocks = ["Id=wsl-backup-daily.service\nLoadState=loaded\nActiveState=inactive\nResult=success\n"
+                  "MemoryPeak=[not set]\n",
+                  "Id=wsl-backup-library.service\nLoadState=loaded\nActiveState=failed\nResult=timeout\n"
+                  "MemoryPeak=[not set]\n"]
+        return subprocess.CompletedProcess(argv, 0, "\n".join(blocks), "")
+
+    monkeypatch.setattr(census.subprocess, "run", run)
+    assert {r["Id"] for r in census._unit_rows(NOW)} == set(names)
+    line = {**row(id="backup:{unit}"), "kind": "status", "source": {"type": "backup_units"},
+            "way": "alarm", "line": {"daily_seconds": 2700}}
+    data = census.measure(table(line), home=tmp_path,
+                          sources={"units": census._unit_rows(NOW), "backup_success": {}}, now=NOW)
+    rows = {reading["id"]: reading for reading in data["lines"]}
+    library = rows["backup:wsl-backup-library"]
+    assert library["unit_failed"] is True and library["daily"] is False
+    assert library["duration_seconds"] is None, "the Library unit adds no new duration line"
+    assert rows["backup:wsl-backup-daily"]["unit_failed"] is False
+    assert reasons(census.judge(table(line), data, now=NOW)) == {"unit_failed"}
     line = row()
     report = census.judge(table(line), readings(census, line, 101), now=NOW)
     calls = []
@@ -403,6 +524,7 @@ def test_locked_table_has_every_explicit_line_and_the_right_lines():
                 "store:memory-state", "memory:trim", "store:view-summaries", "store:view-questions",
                 "store:telemetry-cache", "store:memory-cap", "store:engine", "store:history",
                 "history:trim", "usage:horizon", "bookkeeping:cut", "backup:{unit}", "backup:store", "backup:disk",
+                "backup:unaccounted", "store:backup-decisions",
                 "memory:available", "memory:past-grace", "memory:host", "memory:opencode", "memory:app",
                 "memory:keeper", "memory:proxy", "pty", "loop", "workflowy", "workflowy:finished",
                 "workflowy:manager-sessions", "workflowy:held", "map:behind", "store:neon-index",

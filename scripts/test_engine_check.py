@@ -703,8 +703,8 @@ def test_one_failed_run_of_a_frequent_job_is_never_told_and_the_one_run_of_a_dai
     assert watch(world, T + 17 * M)["jobs"]["wsl-backup-daily"] == "watching" and world.sent == []
     result = watch(world, T + 18 * M)
     assert result["jobs_told"] == [("wsl-backup-daily", "alarm")] and world.sent[0][1].startswith(
-        "Engine check writes: BACKGROUND JOB FAILING: wsl-backup-daily (the daily base and local Git set, daily; "
-        f"on success triggers wsl-backup-library.service): every run since {hhmm(daily)} has failed "
+        "Engine check writes: BACKGROUND JOB FAILING: wsl-backup-daily (the daily base and local Git set, daily): "
+        f"every run since {hhmm(daily)} has failed "
         f"(1 run in 15 minutes; the newest at {hhmm(daily)}: "
         f"exit-code); its last good run was at 2027-01-14 08:00 UTC.")
     world.jobs["oc-history-capture"] = timer_job(T + 17 * M, T + 10 * M, failed=0)  # a later blip, passed since

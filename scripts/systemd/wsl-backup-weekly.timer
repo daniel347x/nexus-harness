@@ -1,8 +1,8 @@
 [Unit]
-Description=WSL backup: the weekly verify, Sunday 05:45 (opencode-companion oc.sh backup)
+Description=WSL backup: the weekly verify, Sunday 09:30 (opencode-companion oc.sh backup)
 
 [Timer]
-OnCalendar=Sun *-*-* 05:45:00
+OnCalendar=Sun *-*-* 09:30:00
 Persistent=true
 AccuracySec=1min
 

@@ -450,12 +450,31 @@ def _unit_rows(now):
 
 
 def _backup_config():
-    from oc_backup import load_config
+    try:
+        from oc_backup import load_config
+    except (ImportError, AttributeError):
+        # U1b's thin shim may not keep the loader: the published config is the same file it would read.
+        return _json(HERE.parent / "config/backup.json") or {}
     return load_config()
 
 
 def _backup_success(config):
-    """Only the existing backup receipts; a newer successful run clears a failed unit result."""
+    """Only the existing backup receipts; a newer successful run clears a failed unit result.
+
+    receipts/health.json is the one atomic truth when it is published (its tiers carry the run of each tier that
+    last ended ok or degraded); the older snapshot receipts and library-*.json files are read only while it is absent.
+    """
+    receipts = Path(config["local_root"]) / "receipts"
+    health = _json(receipts / "health.json")
+    if isinstance(health, dict):
+        successes = {}
+        tiers = health.get("tiers")
+        for tier, info in (tiers.items() if isinstance(tiers, dict) else ()):
+            if isinstance(info, dict) and info.get("last_outcome") in ("ok", "degraded"):
+                at = epoch(info.get("last_good_at"))
+                if at is not None:
+                    successes[tier] = max(successes.get(tier, 0), at)
+        return successes
     from oc_backup import list_snapshots
     successes = {}
     for snapshot in list_snapshots(Path(config["local_root"])):
@@ -465,7 +484,7 @@ def _backup_success(config):
             at = epoch(receipt.get("started_at")) or snapshot["at"].timestamp()
             tier = snapshot["tier"]
             successes[tier] = max(successes.get(tier, 0), at)
-    for path in (Path(config["local_root"]) / "receipts").glob("library-*.json"):
+    for path in receipts.glob("library-*.json"):
         receipt = _json(path) or {}
         if receipt.get("outcome") == "ok":
             at = epoch(receipt.get("started_at"))
@@ -553,9 +572,9 @@ def _workflowy_primary():
 
 # @beacon[
 #   id=oc-census@measure,
-#   slice_labels=opc-stores,
+#   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure the one P4 limits table at idle priority: SQLite headers (incl. store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, incl. ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' records (S1/S4/S8/M1/S10/S11 runtime:prune/C11.1/S6), backup units and vitals. Slow 9P outside-root lines report cached weekly figures with their dates instead of stalling the daily run.,
+#   comment=Measure the one P4 limits table at idle priority: SQLite headers (incl. store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, incl. ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' records (S1/S4/S8/M1/S10/S11 runtime:prune/C11.1/S6), backup units and vitals, the backup's own receipts/health.json unaccounted count (backup:unaccounted; missing or unreadable reads unknown, never a false clear) and the shared decision ledger tree (store:backup-decisions). Slow 9P outside-root lines report cached weekly figures with their dates instead of stalling the daily run.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING):
@@ -882,6 +901,22 @@ def measure(config, *, home=None, proc=None, now=None, sources=None, previous=No
                                    "unit_failed": failed, "duration_seconds": unit.get("duration_seconds"),
                                    "memory_peak": peak, "daily": tier == "daily"})
                 continue
+            elif kind == "backup_unaccounted":
+                # The backup's one health truth: its own live unaccounted count, never a copy.
+                data = source("backup_health", lambda: _json(_path(spec["path"], home)), None)
+                if isinstance(data, dict):
+                    rows = data.get("unaccounted")
+                    rows = rows if isinstance(rows, list) else []
+                    count = data.get("unaccounted_count")
+                    try:
+                        value = int(count) if count is not None else len(rows)
+                    except (TypeError, ValueError):
+                        value = len(rows)
+                    reading.update(value=value, unaccounted=rows, state=data.get("state"))
+                else:
+                    reading.update(value=None, state=None,
+                                   missing=errors.get("backup_health")
+                                   or "receipts/health.json is missing or unreadable")
             elif kind == "disk_free":
                 reading["value"] = shutil.disk_usage(_path(spec["path"], home)).free
             elif line["kind"] == "sqlite":
@@ -973,7 +1008,7 @@ def _causes(line, now, baseline):
                 "freelist_count", "free_bytes", "saved_conversations", "native", "partial",
                 "entry_count", "walk_ceiling", "churn_7d", "largest_folders", "daily_bytes",
                 "weekly_bytes", "weekly_measured_at", "measured_mode", "system_bytes", "user_bytes",
-                "worktrees_unknown", "worktrees_unknown_since"):
+                "worktrees_unknown", "worktrees_unknown_since", "state"):
         if key in line:
             detail[key] = line[key]
     spec = line.get("source") or {}
@@ -1022,6 +1057,14 @@ def _causes(line, now, baseline):
             found.append("unit_failed")
         if line.get("daily") and (line.get("duration_seconds") or 0) > limit["daily_seconds"]:
             found.append("run_long")
+    elif kind == "backup_unaccounted":
+        allowed = limit.get("max_unaccounted", 0) if isinstance(limit, dict) else limit
+        if isinstance(value, (int, float)) and isinstance(allowed, (int, float)) and value > allowed:
+            found.append("unaccounted")
+            rows = line.get("unaccounted") if isinstance(line.get("unaccounted"), list) else []
+            detail["unaccounted_paths"] = [str(row.get("path")) for row in rows
+                                           if isinstance(row, dict) and row.get("path")][:12]
+            detail["command"] = "oc.sh backup unaccounted"
     elif kind == "vitals_loop" and isinstance(value, dict):
         if ((value.get("max_stall_ms") or 0) >= limit["stall_ms"] or
             (value.get("lag_p99_ms") or 0) > limit["lag_p99_ms"] or

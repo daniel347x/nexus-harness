@@ -19,10 +19,15 @@ import server  # noqa: E402
 import standing_agents  # noqa: E402
 
 RED = {"state": "red", "problems": ["no good run for 52 min (limit 45 min)", "verify 20261129T1045Z-verify failed: B: x"],
-       "checked_at": "2026-11-24T10:00:00Z", "last_success": {"finished_at": "2026-11-24T09:08:00Z"},
+       "checked_at": "2027-01-15T08:00:00Z", "last_success": {"finished_at": "2027-01-15T07:08:00Z"},
        "last_success_age_minutes": 52.0, "alarm": None, "verify": {"last_ok": {"finished_at": "2026-11-22T10:52:00Z"}}}
-OK = {"state": "ok", "problems": [], "checked_at": "2026-11-24T10:00:00Z", "alarm": None,
-      "last_success": {"finished_at": "2026-11-24T09:58:00Z"}, "last_success_age_minutes": 2.0}
+OK = {"state": "ok", "problems": [], "checked_at": "2027-01-15T08:00:00Z", "alarm": None,
+      "last_success": {"finished_at": "2027-01-15T07:58:00Z"}, "last_success_age_minutes": 2.0}
+DEGRADED = {"state": "degraded", "problems": [], "checked_at": "2027-01-15T08:00:00Z", "alarm": None,
+            "notices": [{"code": "degraded_capture", "group": "A", "path": f"/home/x/file{i}"} for i in range(13)],
+            "unaccounted": [{"path": f"/home/x/stray{i}"} for i in range(4)], "unaccounted_count": 4,
+            "last_success": {"finished_at": "2027-01-15T07:53:00Z"}, "last_success_age_minutes": 999.0,
+            "verify": {"last_ok": {"finished_at": "2027-01-14T10:52:00Z"}}}
 HISTORY = {"status": "complete", "capture_state": "ok", "capture_age_minutes": 3.1, "settings": {"x": 1}}
 
 
@@ -82,6 +87,33 @@ def test_a_good_reading_answers_again_for_45_s_and_a_failed_read_is_answered_nev
 def test_history_failing_never_fails_the_backup_reading():
     payload = owner(Runner(history=(2, "usage: oc_history.py"))).status()[1]
     assert payload["ok"] is True and payload["history"]["ok"] is False
+
+
+def test_degraded_is_a_reading_with_notices_capped_and_unaccounted_counted_live_age_recomputed():
+    runner = Runner(backup=(0, DEGRADED))
+    payload = owner(runner).status()[1]
+    assert payload["ok"] is True
+    backup = payload["backup"]
+    assert backup["state"] == "degraded" and backup["problems"] == []
+    assert len(backup["notices"]) == 12 and backup["notices"][0]["code"] == "degraded_capture"
+    assert backup["unaccountedCount"] == 4
+    # 07:53Z against the fixed clock at 08:00:00Z: seven minutes live, never the stored 999.
+    assert backup["lastSuccessAgeMinutes"] == pytest.approx(7.0)
+    assert backup["lastSuccessAt"] == "2027-01-15T07:53:00Z"
+    assert backup["verifyOkAt"] == "2027-01-14T10:52:00Z"
+
+
+@pytest.mark.parametrize("last_success", [{}, {"finished_at": ""}, {"finished_at": "not a timestamp"},
+                                          {"finished_at": None}])
+def test_a_missing_or_unparseable_last_success_time_is_no_age(last_success):
+    payload = owner(Runner(backup=(0, {**OK, "last_success": last_success}))).status()[1]
+    assert payload["backup"]["ok"] is True and payload["backup"]["lastSuccessAgeMinutes"] is None
+
+
+def test_unaccounted_falls_back_to_zero_when_absent_or_unreadable():
+    for broken in ({}, {"unaccounted_count": "many"}, {"unaccounted_count": None}):
+        payload = owner(Runner(backup=(0, {**OK, **broken}))).status()[1]
+        assert payload["backup"]["unaccountedCount"] == 0, broken
 
 
 def test_the_reader_uses_the_bounded_child_runner():
