@@ -15,9 +15,10 @@ identifies the Store, conversation epoch, generation and hashed committed prefix
 an older overlapping capture cannot replace a longer prefix.
 
 Neon participates in capture, sweep, monthly export, rebuild, verification and
-the App's read-only History view. Its live copies are explicitly trim-exempt:
-full native originals and a verified native restore round trip are not implemented.
-This exemption does not restrict reading, archiving or verifying Neon history.
+the App's read-only History view. Its execution can be trimmed after a current
+closed-with-proof card, while the host advertises `export_original` and
+`forget_neon`. Native conversation removal is separate: History requests it
+only while the host advertises `forget_native`; History never deletes a native file.
 
 Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
 sweep with trimming enabled, removes verified live copies, and only
@@ -113,6 +114,8 @@ bash scripts/oc.sh history status
 bash scripts/oc.sh history prune --dry-run
 # On Dan's word, the Manager may perform one trim run:
 bash scripts/oc.sh history prune
+bash scripts/oc.sh history prune --key antigravity:agy-UUID [--now] [--dry-run]
+bash scripts/oc.sh history prune --key antigravity-native:UUID [--now] [--dry-run]
 bash scripts/oc.sh history restore opencode:ses_ID
 bash scripts/oc.sh history restore claude:cc-UUID
 bash scripts/oc.sh history junk
@@ -186,7 +189,7 @@ or pin. OpenCode bytes are the archive's `raw_bytes` (message JSON,
 not measured database pages); Claude estimates count transcripts, subagent and
 run folders. Host database and OpenCode legacy-copy sizes are not measured.
 
-The single `trim_plan` rule reports the first failing rule, in this order:
+The single `history_trim.plan` rule reports the first failing rule, in this order:
 
 1. **R1:** a conversation of no program (a fork, a Manager-direct quick worker,
    an old standing agent, an old Manager) goes once ended and idle at least
@@ -277,6 +280,12 @@ them), on both backends. Explicit `history prune` may still trim them. The
 durable `restored_at` fact survives recapture, backup and archive rebuild;
 repeating a completed restore does not change it.
 
+`scripts/history_trim.py` owns the four trim operations: `run`, `plan`,
+`trim_one` and `restore`. Its private Claude, OpenCode and Neon adapters own
+inventory, original members, native removal requests and completion observations.
+`oc_history.py` retains capture, archive queries, verification, read-only original
+decoding and the commands; it does not keep another trim executor.
+
 The one executor deletes children first through OpenCode's existing API
 deleter (404 means already gone), or uses the host's `forget` verb when health
 advertises it. Older hosts leave Claude conversations **waiting for the host's
@@ -286,7 +295,7 @@ conversation that action removes. A changed/unarchived descendant keeps its
 ancestors, with the failing key in the result. The two original Workflowy
 root/seal observations are reused, not a cached verification result.
 
-Then, still before the deletion, `write_originals` writes that action's full
+Then, still before the deletion, the trim module writes that action's full
 original (§ *Full originals*) and reads it back. A source that changed since
 the check is a skip; a write or read-back failure is a skip and a failure. Either
 way that conversation and its ancestors stay live, and nothing half-written is
@@ -297,7 +306,8 @@ job is not completion: the executor reads `state` once by id after acceptance
 and records deletion only when `archived` is present and `forget_pending` is
 clear. Otherwise it reports the conversation as *forgotten on the host,
 recorded on the next run*; the next run observes the tombstone again.
-No polling wait delays the command. Completed changes republish their months
+The sweep observes once and continues. The one-key door waits up to 90 seconds
+and prints the actual end, including a removal still in progress. Completed changes republish their months
 through the existing complete, atomic export writer. Database files do not
 shrink; their freed pages are reused, with no VACUUM.
 
@@ -308,6 +318,27 @@ its explicit program scope. Unattributed history always stays;
 `--keep-unattributed` remains accepted but changes nothing. A plain prune does
 not build the snapshot or read its own seal dates first. Dan's explicit
 `oc.sh sessions --delete H` remains separate and unchanged.
+
+`history prune --key KEY` uses that same rule for one recorded conversation.
+`--now` changes only its age requirement: Keep, the ★, `#oc-persist`, live work,
+program references, verified capture and the full original still hold. It is
+not a force delete.
+
+Once the host advertises `forget_native`, the sweep also examines at most 500
+native directory names per run, retaining a wrapping cursor in History `meta`.
+An unnamed conversation leaves after 30 quiet days, through a fresh full
+original and the host's `forget_native` request, at most 20 per run. Named ones
+stay with the ordinary program rule. Up to 50 forgotten executions' leftovers
+get fresh originals too: no wait if unchanged since their forget, otherwise
+the same 30 days. Index-only orphans and earlier-boot parked files reported as
+aside are archived through this path; aside originals take free names and are
+never replaced. Only the host removes files or index rows.
+
+History's Neon execution inventory keeps the host feed's `{store, version}`
+cursor and each page's cards in its own archive database, committed together.
+Each run reads at most 50 pages of 200 cards. A new store identity resets that
+cursor; catch-up spreads over runs and reports `inventory: catching up`.
+No History command launches `agy` or lists every native conversation.
 
 ## The seal script's interface
 
@@ -804,9 +835,18 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
 - `full-originals/YYYY-MM/antigravity-agy-<uuid>.tar.gz`: the execution's run
   folder (`run/<uuid>/`: every generation and workspace), its native Antigravity
   conversation files (`native/conversations/<conversationId>.db` with any `-wal`
-  and `-shm`, and `native/brain/<conversationId>/`; omitted when the execution
+   and `-shm`, `native/brain/<conversationId>/`, and
+   `native/annotations/<conversationId>.pbtxt`; omitted when the execution
   never got a `native_session_id`), and `agy-records.json` + `agy-events.json`
-  read from P1's `export_original` under one consistent `cut` (no derived rows).
+   read from P1's `export_original` under one consistent `cut` (no derived rows).
+   `agy-cut.json` records that cut. `native-index.json` copies the conversation's
+   summary, parent and full-text chunk rows through a read-only committed SQLite
+   snapshot, WAL included, plus its metadata-cache entry. Restore writes no index row.
+   SQLite BLOB values, including `raw_summary`, are lossless `{"$bytes":"<base64>"}` values.
+- `full-originals/YYYY-MM/antigravity-native-<UUID>.tar.gz`: an unnamed
+  conversation's own files and `native-index.json`. Aside originals are named
+  `antigravity-aside-<UUID>-<boot id>-<folder number>-<free number>.tar.gz`;
+  their members retain each file's whole path under the parked root.
 - Every file carries `manifest.json`: key, backend, program, title,
   `created_at`, `written_at`, the stored witnesses, and each member's source,
   size and SHA-256.
@@ -853,6 +893,17 @@ original's `records` (excluding the execution row) and `events` rows in pages
 (N1.3), printing `resumable` or `readable, not resumable`. Only `run_dir` and
 the expected transcript path move to those restored locations; cwd, program,
 labels and other fields stay as stored. Nothing is launched and no login is copied.
+
+On a host advertising `forget_native`, restore first sends its initial
+`reinstate` page with the native witness. The host returns the restore id and
+`prior`, and holds the conversation as `restoring` before History writes a file.
+History writes native files only for `prior: removed`, from archive bytes through
+`antigravity-restoring/<restore id>/`, by a hard link that replaces nothing.
+For `released` or `none`, it only compares the standing native files, stopping
+with `conflict` if they differ. Later pages and the commit carry that restore id.
+An interrupted restore is the host's rollback, not a second History deleter.
+`history restore antigravity-native:UUID` uses the same order through
+`restore_native`. No restore opens a parked file or modifies the original.
 
 A Claude original without its run folder (the folder was already gone when the
 conversation was trimmed) restores too: the transcript and its folder come back

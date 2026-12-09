@@ -12,8 +12,9 @@ import zlib
 
 import pytest
 
+import history_trim as t
 import oc_history as h
-REAL_FREESTANDING_KEEPS = h.freestanding_keeps
+REAL_FREESTANDING_KEEPS = t._freestanding_keeps
 from oc_pins import SessionPins
 
 
@@ -123,9 +124,9 @@ def isolated_settings(tmp_path, monkeypatch):
     monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
     monkeypatch.setenv('OC_CLAUDE_HOST_SOCKET', str(tmp_path / 'host.sock'))
     # The trim's keep directory reads the live Managers, standing agents and doorbells: never from a test.
-    monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
+    monkeypatch.setattr(t, '_freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
     # Nor the live relay series' state files (their legs are kept inside programs not sealed).
-    monkeypatch.setattr(h, 'relay_named', lambda cache=None: set())
+    monkeypatch.setattr(t, '_relay_named', lambda cache=None: set())
     monkeypatch.setattr(h, '_send_keep_plan', lambda plan: True, raising=False)
 
 
@@ -1233,7 +1234,7 @@ def test_r2_reads_root_and_seal_notes_stored_with_escaped_quotes():
             '  sessions: []\n```')
     seal = '```yaml\nprogram_seal:\n  program: &quot;[ap:3DDO5P]&quot;\n  state: sealed\n```'
     wf = FakeWorkflowy({'3DDO5P': root, 'FGYGHG': seal})
-    facts = h._trim_program_notes(['3DDO5P'], {'3DDO5P': {'seal': None}}, lambda: wf)
+    facts = t._trim_program_notes(['3DDO5P'], {'3DDO5P': {'seal': None}}, lambda: wf)
     assert facts['3DDO5P']['seal'] == '[ap:FGYGHG]' and facts['3DDO5P']['sealed'] is True
 
 
@@ -1474,7 +1475,7 @@ class FakeHost:
 def trim_env(archive_env, monkeypatch):
     e = archive_env
     e.keeps = {'conversations': {}, 'targets': [], 'error': None}
-    monkeypatch.setattr(h, 'freestanding_keeps', lambda: e.keeps)
+    monkeypatch.setattr(t, '_freestanding_keeps', lambda: e.keeps)
     e.sources.records[0].update(owner='gone', native_transcript_path_expected=str(e.path))
     archive_and_export(e)
     h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
@@ -1484,9 +1485,9 @@ def trim_env(archive_env, monkeypatch):
     e.pins = SessionPins()
     e.pins.path.parent.mkdir(parents=True, exist_ok=True)
     e.pins.path.write_text(json.dumps({'schemaVersion': 1, 'pins': {}, 'lineage': {'from': 'cutover', 'at': 0}}))
-    e.plan = lambda **kw: h.trim_plan(MS, con=e.con, sources=e.sources, host=e.host,
+    e.plan = lambda **kw: t.plan(MS, con=e.con, sources=e.sources, host=e.host,
                                     workflowy_factory=lambda: e.wf, pins=e.pins, **kw)
-    e.run = lambda **kw: h.prune(e.con, sources=e.sources, host=e.host,
+    e.run = lambda **kw: t.run(e.con, sources=e.sources, host=e.host,
                                 workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False, **kw)
     return e
 
@@ -1535,7 +1536,7 @@ def test_h1_star_standing_is_fail_closed_at_r4_and_reported_once(trim_env, monke
 def test_h2_prune_rechecks_star_store_that_broke_after_planning(trim_env, monkeypatch):
     e = trim_env
     calls = fake_oc_delete(e, monkeypatch)
-    write_plan = h.write_trim_plan
+    write_plan = t._write_plan
 
     def break_after_plan(plan, settings):
         assert set(plan['eligible']) == {CC, OC}
@@ -1543,7 +1544,7 @@ def test_h2_prune_rechecks_star_store_that_broke_after_planning(trim_env, monkey
         e.pins.path.write_bytes(b'{broken after plan')
         return result
 
-    monkeypatch.setattr(h, 'write_trim_plan', break_after_plan)
+    monkeypatch.setattr(t, '_write_plan', break_after_plan)
     result = e.run()
     assert calls == [] and result['deleted'] == []
     assert any('★ store unreadable' in item['reason'] for item in result['skipped'])
@@ -1907,7 +1908,7 @@ def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkey
     settings = h.oc_history_settings.load()
     before, changes = data_rows(e.con), e.con.total_changes
     files = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in e.tmp.rglob('*') if p.is_file()}
-    result = h.prune(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
+    result = t.run(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
     output = capsys.readouterr().out
     assert 'nothing deleted' in output and 'Fixture program' in output and 'Automatic trimming is OFF' in output
     assert '0 Managers · 0 unsealed programs · 0 held units (Keep, program ★ or session ★, informational) · 0 unverified sessions' in output
@@ -1923,8 +1924,8 @@ def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkey
 
 def test_prune_cli_dry_run_uses_the_one_plan(trim_env, monkeypatch, capsys):
     e = trim_env
-    actual = h.prune
-    monkeypatch.setattr(h, 'prune', lambda **kw: actual(sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, **kw))
+    actual = t.run
+    monkeypatch.setattr(t, 'run', lambda **kw: actual(sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, **kw))
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     assert h.main(['prune', '--dry-run']) == 0
     assert 'nothing deleted' in capsys.readouterr().out
@@ -1949,7 +1950,7 @@ def fake_oc_delete(e, monkeypatch, after=None):
         assert e.con.execute('SELECT pruned_at FROM sessions WHERE id=?', (sid,)).fetchone()[0] is None
         live = {'opencode:' + s['id']: {'key': 'opencode:' + s['id'],
                 'parent_key': 'opencode:' + s['parentID'] if s.get('parentID') else None} for s in e.sources.infos}
-        removed = set(h._trim_descendants(live, 'opencode:' + sid))
+        removed = set(t._trim_descendants(live, 'opencode:' + sid))
         e.sources.infos = [s for s in e.sources.infos if 'opencode:' + s['id'] not in removed]
         if after:
             after(sid)
@@ -1980,7 +1981,7 @@ def test_prune_children_first_marks_only_after_delete_and_republishes_month(trim
 @pytest.mark.parametrize('change', ['witness', 'new-child', 'program-star', 'manager', 'export'])
 def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatch, change):
     e = trim_env
-    actual = h.trim_plan
+    actual = t.plan
     changed = False
 
     def plan(*args, **kw):
@@ -2007,7 +2008,7 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
                 e.keeps['conversations'][SID] = ('R5', 'Manager-Session-333 (primary, current) is current')
         return actual(*args, **kw)
 
-    monkeypatch.setattr(h, 'trim_plan', plan)
+    monkeypatch.setattr(t, 'plan', plan)
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert changed and calls == [] and result['deleted'] == [] and not result['failures']
@@ -2021,7 +2022,7 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
 
 def test_prune_last_moment_session_star_does_not_hold_or_change_mark(trim_env, monkeypatch):
     e = trim_env
-    actual = h.trim_plan
+    actual = t.plan
     marked = []
 
     def plan(*args, **kw):
@@ -2030,7 +2031,7 @@ def test_prune_last_moment_session_star_does_not_hold_or_change_mark(trim_env, m
             marked.append(e.pins.path.read_bytes())
         return actual(*args, **kw)
 
-    monkeypatch.setattr(h, 'trim_plan', plan)
+    monkeypatch.setattr(t, 'plan', plan)
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert calls == [SID] and result['deleted'] == [OC] and not result['skipped'] and not result['failures']
@@ -2042,14 +2043,14 @@ def test_prune_last_moment_session_star_does_not_hold_or_change_mark(trim_env, m
 def test_prune_failed_descendant_keeps_both_ancestors_with_its_key(trim_env, monkeypatch):
     e = trim_env
     child, grandchild = add_oc_family(e)
-    actual = h.trim_plan
+    actual = t.plan
 
     def plan(*args, **kw):
         if kw.get('recheck_key') == 'opencode:' + grandchild:
             e.sources.messages[grandchild].append({'type': 'user', 'text': 'changed'})
         return actual(*args, **kw)
 
-    monkeypatch.setattr(h, 'trim_plan', plan)
+    monkeypatch.setattr(t, 'plan', plan)
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert calls == [] and result['deleted'] == [] and not result['failures']
@@ -2187,7 +2188,7 @@ def test_sweep_trim_disabled_adds_no_plan_or_host_work(trim_env, monkeypatch):
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     e.sources.metrics.host_calls.clear()
-    monkeypatch.setattr(h, 'prune', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('trim called while disabled')))
+    monkeypatch.setattr(t, 'run', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('trim called while disabled')))
     result = h.sweep(e.con, sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: e.wf, host=e.host)
     assert 'trim' not in result and not e.host.calls and not e.wf.calls
     assert e.sources.metrics.host_calls == [{'execution_ids': ['cc-' + UUID]}]
@@ -2209,7 +2210,7 @@ def test_sweep_trim_enabled_archives_and_exports_before_same_executor(trim_env, 
 
 def test_prune_cli_explicit_run_has_no_confirmation_or_force_argument(monkeypatch):
     calls = []
-    monkeypatch.setattr(h, 'prune', lambda **kw: calls.append(kw) or {'failures': []})
+    monkeypatch.setattr(t, 'run', lambda **kw: calls.append(kw) or {'failures': []})
     assert h.main(['prune']) == 0
     assert calls[0]['dry_run'] is False and h.oc_history_settings.load().trim_enabled is False
 
@@ -2220,14 +2221,14 @@ def test_sessions_prune_uses_same_fixtures_plan_and_executor(trim_env, monkeypat
     e = trim_env
     calls = fake_oc_delete(e, monkeypatch)
     expected = e.plan()
-    actual, seen = h.prune, []
+    actual, seen = t.run, []
 
     def execute(**kwargs):
         result = actual(**kwargs)
         seen.append(result)
         return result
 
-    monkeypatch.setattr(h, 'prune', execute)
+    monkeypatch.setattr(t, 'run', execute)
     count, failed = oc_sessions.run_prune(None, dry_run, con=e.con, sources=e.sources, host=e.host,
         workflowy_factory=lambda: e.wf, pins=e.pins, print_report=False)
     assert set(seen[0]['plan']['eligible']) == set(expected['eligible']) == {CC, OC}
@@ -2494,7 +2495,7 @@ def test_trimmed_row_is_never_replaced_two_connections(archive_env):
             # A holds its capture; meanwhile a prune trims the stored conversation and records it.
             other = h.open_archive(h.oc_history_settings.load().archive_path)
             try:
-                assert h._mark_pruned(other, [CC]) == [CC]
+                assert t._mark_pruned(other, [CC]) == [CC]
                 landed.append(data_rows(other))
             finally:
                 other.close()
@@ -2561,11 +2562,11 @@ def test_trim_report_shows_trimmed_rows_as_already_gone_not_kept(trim_env, monke
     e.host.implemented, e.host.pending = ['forget'], True
     fake_oc_delete(e, monkeypatch)
     run = dict(sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins)
-    first = h.prune(e.con, **run)
+    first = t.run(e.con, **run)
     output = capsys.readouterr().out
     assert first['deleted'] == [OC] and [p['key'] for p in first['pending']] == [CC]
     assert '1 forgotten on the host, recorded on the next run' in output and 'pending host completion' not in output
-    h.prune(e.con, dry_run=True, **run)
+    t.run(e.con, dry_run=True, **run)
     output = capsys.readouterr().out
     assert 'Already gone from the live stores (in 📦 History): 2 conversations (1 program).' in output
     assert 'Kept' not in output
@@ -2575,7 +2576,7 @@ def test_prune_dry_run_names_originals_folder_and_writes_none(trim_env, capsys):
     e = trim_env
     e.host.implemented = ['forget']
     settings = h.oc_history_settings.load()
-    result = h.prune(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
+    result = t.run(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
     assert result['plan']['originals'] == {'dir': settings.originals_dir, 'files': 2}
     assert f"Full originals: 2 compressed files would be written to {settings.originals_dir}/YYYY-MM/" in capsys.readouterr().out
     assert Path(settings.originals_dir).parent == Path(settings.export_dir) and not Path(settings.originals_dir).exists()
@@ -2673,7 +2674,7 @@ def test_prune_source_changed_after_recheck_is_a_skip_without_original(trim_env,
     e = trim_env
     e.host.implemented = ['forget']
     key = CC if backend == 'claude' else OC
-    actual = h.trim_plan
+    actual = t.plan
 
     def plan(*args, **kw):
         fresh = actual(*args, **kw)
@@ -2681,7 +2682,7 @@ def test_prune_source_changed_after_recheck_is_a_skip_without_original(trim_env,
             append_turn(e, backend, 'arrived after the last-moment check')
         return fresh
 
-    monkeypatch.setattr(h, 'trim_plan', plan)
+    monkeypatch.setattr(t, 'plan', plan)
     fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert key not in result['deleted'] and not result['failures']
@@ -2885,7 +2886,7 @@ def active_program(e, monkeypatch, woke=False, program_star=False):
     e.pins.set('session:claude:' + ids['starred'])
     if program_star:
         e.pins.set('program:ACTIVE')
-    monkeypatch.setattr(h, 'relay_named', lambda cache=None: {ids['relay']})
+    monkeypatch.setattr(t, '_relay_named', lambda cache=None: {ids['relay']})
     quick = f'  state: halted\n  active_socket: "[ap:LEG2]"\n  worker_sessions: ["{ids["worker"]}"]\n  support: []'
     e.wf.notes.update({'ACTIVE': ('[ap:ACTIVE] ⚡ QUICK PROGRAM · Holiday fixture', active_root(ids['conductor'], quick_state=quick)),
                        'LEG1': '## Task\nleg 1\n\n## Result\ndone', 'LEG2': '## Task\nleg 2\n\n## Result\ndone',
@@ -2914,20 +2915,20 @@ def test_trim_partial_keep_is_the_current_shared_landing(trim_env, monkeypatch, 
     e = trim_env
     ids = active_program(e, monkeypatch)
     e.wf.notes['HELP01'] = note
-    facts = h.program_trim_state({'ACTIVE': [(ids['partial'], '[ap:HELP01]')]}, lambda: e.wf)
+    facts = t._program_trim_state({'ACTIVE': [(ids['partial'], '[ap:HELP01]')]}, lambda: e.wf)
     assert facts['ACTIVE']['error'] is None
     assert facts['ACTIVE']['sockets'] == {'[ap:HELP01]': expected}
 
 
 def test_program_newest_measures_a_woken_program_from_before_its_quiet_spell():
     busy = [T0 - n * DAY for n in range(30)]
-    assert h.program_newest(busy, 7, T0 + DAY) == (T0, None)                       # Dan's rule: the newest activity
+    assert t._program_newest(busy, 7, T0 + DAY) == (T0, None)                       # Dan's rule: the newest activity
     woke = busy + [T0 + 8 * DAY]                                                    # a question after 8 quiet days
-    assert h.program_newest(woke, 7, T0 + 8 * DAY + 3600000) == (T0, {'woke_at': T0 + 8 * DAY, 'measured_from': T0})
+    assert t._program_newest(woke, 7, T0 + 8 * DAY + 3600000) == (T0, {'woke_at': T0 + 8 * DAY, 'measured_from': T0})
     awake = woke + [T0 + 8 * DAY + n * DAY for n in range(1, 8)]                  # 7 days awake again
-    assert h.program_newest(awake, 7, T0 + 15 * DAY + 3600000) == (T0 + 15 * DAY, None)
-    assert h.program_newest(woke, 7, T0 + 16 * DAY) == (T0 + 8 * DAY, None)       # a week after the wake, quiet again
-    assert h.program_newest([], 7, T0) == (None, None) and h.program_newest([None], 7, T0) == (None, None)
+    assert t._program_newest(awake, 7, T0 + 15 * DAY + 3600000) == (T0 + 15 * DAY, None)
+    assert t._program_newest(woke, 7, T0 + 16 * DAY) == (T0 + 8 * DAY, None)       # a week after the wake, quiet again
+    assert t._program_newest([], 7, T0) == (None, None) and t._program_newest([None], 7, T0) == (None, None)
 
 
 @pytest.mark.parametrize('program_star', [False, True], ids=['unstarred', 'program-starred'])
@@ -2941,7 +2942,7 @@ def test_holiday_a_question_after_eight_quiet_days_trims_nothing_the_program_sti
     needed = {'conductor': "the program's newest Conductor", 'worker': "named by its program's state (root note or ConductorState)",
               'prepass': 'a pre-pass or fork base the program can fork again', 'partial': 'its socket holds a ## PARTIAL',
               'relay': 'a relay series leg (a BACK resumes it)', 'starred': 'conversation is starred'}
-    plan_at = lambda now: h.trim_plan(now, con=e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf,
+    plan_at = lambda now: t.plan(now, con=e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf,
                                       pins=e.pins)
     quiet = plan_at(T0 + DAY)                                                       # on holiday: Dan's rule as written
     before = {k for k, r in active_rows(quiet).items() if r['eligible']}
@@ -3008,12 +3009,12 @@ def test_in_program_anything_unreadable_holds_the_whole_program(trim_env, monkey
         e.wf.notes['ACTIVE'] = (name, note.replace('  seal: null', '  seal: "[ap:SEAL02]"'))
         e.wf.notes['SEAL02'] = '```yaml\nprogram_seal:\n  state: sealed\n```'
     elif fault == 'relay':
-        monkeypatch.setattr(h, 'relay_named', lambda cache=None: (_ for _ in ()).throw(PermissionError('relay state')))
+        monkeypatch.setattr(t, '_relay_named', lambda cache=None: (_ for _ in ()).throw(PermissionError('relay state')))
     elif fault == 'keeps':
         e.keeps['error'] = 'fixture: directory unreadable'
     else:
         e.wf.notes['ACTIVE'] = (name + ' #oc-persist', note)
-    rows = active_rows(h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+    rows = active_rows(t.plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
                                    workflowy_factory=lambda: e.wf, pins=e.pins))
     assert rows and not any(r['eligible'] for r in rows.values()), {k: r['reason'] for k, r in rows.items()}
     held = {r['rule'] for r in rows.values() if r['id'] in (ids['old_worker'], ids['finished'])}
@@ -3025,7 +3026,7 @@ def test_in_program_a_program_star_holds_nothing_but_a_sealed_program_keep_holds
     sessions go and a session ★ still holds its own. Once sealed, Keep or ★ holds it whole."""
     e = trim_env
     ids = active_program(e, monkeypatch, woke=True, program_star=True)
-    plan_at = lambda: h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+    plan_at = lambda: t.plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
                                   workflowy_factory=lambda: e.wf, pins=e.pins)
     plan = plan_at()
     rows, group = active_rows(plan), next(g for g in plan['programs'] if g['core'] == 'ACTIVE')
@@ -3063,7 +3064,7 @@ def test_in_program_state_names_a_session_by_id_prefix_socket_or_in_a_conductor_
                                                   state='[ap:STATE1]' if where == 'pointer' else None))
         e.wf.notes['STATE1'] = state
         e.wf.notes['children:ACTIVE'] = [] if where == 'pointer' else [{'id': 'STATE1', 'name': '[ap:STATE1] ⚙️ ConductorState · v3'}]
-        rows = active_rows(h.trim_plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
+        rows = active_rows(t.plan(T0 + 16 * DAY, con=e.con, sources=e.sources, host=e.host,
                                        workflowy_factory=lambda: e.wf, pins=e.pins))
         assert rows[ids['old_worker']]['reason'] == "named by its program's state (root note or ConductorState)"
         assert rows[ids['finished']]['reason'] == "its socket is named by its program's state (root note or ConductorState)"
@@ -3075,7 +3076,7 @@ def test_prune_keeps_an_opencode_session_updated_between_its_final_verification_
     the session's time.updated; the re-read just before the native DELETE keeps the session. Base: deleted."""
     e = trim_env
     calls = fake_oc_delete(e, monkeypatch)
-    verify, originals, armed, moved = h.verified, h.write_originals, [], []
+    verify, originals, armed, moved = h.verified, t._write_originals, [], []
 
     def written(con, settings, decision, removed, **kw):
         if OC in removed:
@@ -3089,7 +3090,7 @@ def test_prune_keeps_an_opencode_session_updated_between_its_final_verification_
             moved.append(OC)
         return ok, reason
 
-    monkeypatch.setattr(h, 'write_originals', written)
+    monkeypatch.setattr(t, '_write_originals', written)
     monkeypatch.setattr(h, 'verified', verified)
     result = e.run()
     assert moved == [OC] and calls == [] and OC not in result['deleted'] and not result['failures']

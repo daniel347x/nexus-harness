@@ -16,7 +16,7 @@ like live programs; all older ones collapse into ONE table node (seal date, sess
 sealed when the Library's seal index says so (oc_seal_ledger.read(): a reopened one is not); "Sealed when" is its
 index line's sealed_at (last session activity, marked ≈, when the line carries none).
 
---prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
+--prune is a front end on history_trim.plan/run, not the snapshot's seal-age rule. It reports and trims
 both backends, archive first, by History's one rule (docs/session-history.md § Trimming): a still-sealed program
 whole after trim_sealed_days (or --older-than); in a program not sealed, an ended session idle trim_program_idle_days
 before the program's own newest activity that the program no longer names or needs (a program ★ does not hold it);
@@ -1342,13 +1342,13 @@ def _delete(sids: list[str]) -> tuple[int, int]:
 #   id=oc_sessions@run_prune,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=--prune front end on oc_history.prune's ONE plan/executor for both OpenCode and Claude: archive-first R1-R7, last-moment descendant checks, optional --older-than override and shared dry-run report/JSON. No snapshot seal-age eligibility or unattributed deletion; --keep-unattributed is a no-op.,
+#   comment=The sessions --prune door calls history_trim.run for the shared three-runtime R1-R7 policy, verified originals, adapter forget and completion observation. The optional age override and shared report remain; no snapshot seal-age rule or unattributed deletion is added.,
 # ]
 def run_prune(older_than_s: float | None = None, dry_run: bool = False, **kwargs) -> tuple[int, int]:
     """The shared history executor; kwargs are its test-injection and program-scope seam."""
-    from oc_history import prune
-    result = prune(older_than_days=None if older_than_s is None else older_than_s / 86400,
-                   dry_run=dry_run, **kwargs)
+    from history_trim import run
+    result = run(older_than_days=None if older_than_s is None else older_than_s / 86400,
+                 dry_run=dry_run, **kwargs)
     return len(result['deleted']), len(result['failures'])
 
 

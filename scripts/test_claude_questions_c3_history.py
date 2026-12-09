@@ -17,6 +17,7 @@ import zlib
 import pytest
 
 import oc_backend
+import history_trim as t
 import oc_history as h
 import oc_usage
 import oc_view_summary
@@ -127,7 +128,7 @@ def reader(e, cls, host):
 
 
 def plan(e, sources):
-    result = h.trim_plan(MS, con=e.con, sources=sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins,
+    result = t.plan(MS, con=e.con, sources=sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins,
                          program_states=copy.deepcopy(UNSEALED))
     return {key: value for key, value in result.items() if key not in ('duration_seconds', 'metrics')}
 

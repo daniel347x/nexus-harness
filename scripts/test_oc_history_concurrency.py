@@ -11,13 +11,14 @@ import time
 
 import pytest
 
+import history_trim as t
 import oc_history as h
 from test_oc_history import (CC, MS, OC, SID, UUID, FakeSources, FakeTelemetry, append_turn,
                              archive_env, body, data_rows, export_lines, fake_oc_delete,
                              isolated_settings, jsonl, oc_info, record, trim_env)
 from test_oc_history_capture import capture
 
-REAL_RELAY_NAMED = h.relay_named
+REAL_RELAY_NAMED = t._relay_named
 
 
 def settings():
@@ -39,7 +40,7 @@ def maintenance_thread(e, *, sweep=False):
                 outcome['result'] = h.sweep(con, replace(settings(), trim_enabled=True),
                                             telemetry=FakeTelemetry(), **kwargs)['trim']
             else:
-                outcome['result'] = h.prune(con, print_report=False, **kwargs)
+                outcome['result'] = t.run(con, print_report=False, **kwargs)
         except BaseException as error:
             outcome['error'] = error
         finally:
@@ -54,14 +55,14 @@ def test_capture_defers_only_the_locked_key_and_retries_after_a_changed_original
     e = trim_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     entered, release = threading.Event(), threading.Event()
-    original = h.write_originals
+    original = t._write_originals
     calls = fake_oc_delete(e, monkeypatch)
 
     def paused(*args, **kw):
         entered.set()
         assert release.wait(20)
         return original(*args, **kw)
-    monkeypatch.setattr(h, 'write_originals', paused)
+    monkeypatch.setattr(t, '_write_originals', paused)
     thread, outcome = maintenance_thread(e, sweep=sweep)
     try:
         assert entered.wait(20)
@@ -91,7 +92,7 @@ def test_capture_defers_only_the_locked_key_and_retries_after_a_changed_original
 def test_capture_cannot_publish_between_original_and_delete_but_other_keys_can(trim_env, monkeypatch, capsys,
                                                                              source_changes):
     e = trim_env
-    original = h.write_originals
+    original = t._write_originals
     observations = []
 
     def after_original(con, configuration, row, removed, **kw):
@@ -116,7 +117,7 @@ def test_capture_cannot_publish_between_original_and_delete_but_other_keys_can(t
         assert dict(con.execute('SELECT key,witness FROM sessions WHERE key=?', (OC,))) == archived
         observations.append((archived[OC], result))
         return result
-    monkeypatch.setattr(h, 'write_originals', after_original)
+    monkeypatch.setattr(t, '_write_originals', after_original)
     fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert result['deleted'] == ([] if source_changes else [OC]) and not result['failures']
@@ -141,7 +142,7 @@ def test_final_gate_checks_a_changed_claude_child_not_only_the_main(trim_env, mo
     h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     h.export_archive(e.con)
     e.host.implemented = ['forget']
-    original = h.write_originals
+    original = t._write_originals
 
     def child_changes(*args, **kwargs):
         result = original(*args, **kwargs)
@@ -149,7 +150,7 @@ def test_final_gate_checks_a_changed_claude_child_not_only_the_main(trim_env, mo
             with path.open('ab') as stream:
                 stream.write((json.dumps(record('user', 'child after the original')) + '\n').encode())
         return result
-    monkeypatch.setattr(h, 'write_originals', child_changes)
+    monkeypatch.setattr(t, '_write_originals', child_changes)
     fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert result['deleted'] == [OC] and not result['failures']
@@ -169,15 +170,15 @@ def test_publication_locks_release_after_every_failed_trim_stage(trim_env, monke
     def broken(*args, **kw):
         raise OSError('synthetic ' + stage + ' failure')
     if stage == 'recheck':
-        original = h.trim_plan
+        original = t.plan
 
         def plan(*args, **kw):
             return broken() if kw.get('recheck_key') else original(*args, **kw)
-        monkeypatch.setattr(h, 'trim_plan', plan)
+        monkeypatch.setattr(t, 'plan', plan)
     elif stage == 'original':
-        monkeypatch.setattr(h, 'write_originals', broken)
+        monkeypatch.setattr(t, '_write_originals', broken)
     elif stage == 'stamp':
-        monkeypatch.setattr(h, '_mark_pruned', broken)
+        monkeypatch.setattr(t, '_mark_pruned', broken)
     else:
         import oc_sessions
         monkeypatch.setattr(oc_sessions, '_delete', broken)
@@ -193,7 +194,7 @@ def test_publication_locks_release_after_every_failed_trim_stage(trim_env, monke
 
 def test_a_new_already_captured_descendant_cannot_join_an_unlocked_removal(trim_env, monkeypatch):
     e = trim_env
-    original = h.trim_plan
+    original = t.plan
     child = 'ses_new12345678'
     added = False
 
@@ -206,7 +207,7 @@ def test_a_new_already_captured_descendant_cannot_join_an_unlocked_removal(trim_
             h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=FakeTelemetry())
             h.export_archive(e.con)
         return original(*args, **kw)
-    monkeypatch.setattr(h, 'trim_plan', plan)
+    monkeypatch.setattr(t, 'plan', plan)
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert added and calls == [] and not result['deleted'] and not result['failures']
@@ -251,7 +252,7 @@ def test_capture_landing_after_export_is_held_until_its_backup_is_current(trim_e
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert calls == [] and not result['deleted']
-    assert 'export-stale' in {r['reason'] for r in h._trim_rows(result['plan']).values()}
+    assert 'export-stale' in {r['reason'] for r in t._trim_rows(result['plan']).values()}
     # The executor's existing final snapshot export heals the image for the next action.
     assert result['exports']['exported']
     result = e.run()
@@ -385,12 +386,12 @@ def test_relay_extraction_reuses_only_identical_bytes_and_observes_every_change(
     one, two = folder / 'one.json', folder / 'two.json'
     one.write_text('{"leg":"ses_11111111","notes":"cc-12345678"}')
     two.write_text('{"leg":"ses_22222222"}')
-    extract, extractions = h._state_names, []
+    extract, extractions = t._state_names, []
 
     def observed(texts):
         extractions.extend(texts)
         return extract(texts)
-    monkeypatch.setattr(h, '_state_names', observed)
+    monkeypatch.setattr(t, '_state_names', observed)
     cache = {}
     expected = {'ses_11111111', 'ses_22222222', 'cc-12345678'}
     for _ in range(100):

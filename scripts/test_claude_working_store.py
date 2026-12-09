@@ -40,6 +40,7 @@ if str(PANE_DIR) not in sys.path:
     sys.path.insert(0, str(PANE_DIR))
 
 import item_keys
+import history_trim as t
 import oc_history as h
 from oc_pins import SessionPins
 from claude_headless import projector, reader, syncer
@@ -2226,8 +2227,8 @@ def test_collected_session_preserves_history_hierarchy_and_favorites(tmp_path, m
     monkeypatch.setenv('OPENCODE_PASSWORD', 'working-store-test')
     monkeypatch.setattr(h.oc_client, 'oc_request', lambda *a, **kw: (503, 'isolated'))
     monkeypatch.setattr(h.oc_client, 'oc_raw', lambda *a, **kw: (503, 'isolated'))
-    monkeypatch.setattr(h, 'freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
-    monkeypatch.setattr(h, 'relay_named', lambda cache=None: set())
+    monkeypatch.setattr(t, '_freestanding_keeps', lambda: {'conversations': {}, 'targets': [], 'error': None})
+    monkeypatch.setattr(t, '_relay_named', lambda cache=None: set())
 
     settings = h.oc_history_settings.load()
     sid = str(uuid.uuid4())
@@ -2326,7 +2327,7 @@ def test_collected_session_preserves_history_hierarchy_and_favorites(tmp_path, m
                           for n, d in orig_files.items()],
             }
             orig_path = Path(settings.originals_dir) / '2026-10' / (cc_key.replace(':', '-') + '.tar.gz')
-            h._publish_original(orig_path, [('manifest.json', json.dumps(manifest).encode('utf-8'), 1)]
+            t._publish_original(orig_path, [('manifest.json', json.dumps(manifest).encode('utf-8'), 1)]
                                 + [(n, d, 1) for n, d in orig_files.items()])
             assert h.read_original(orig_path)['manifest']['key'] == cc_key
 
@@ -2349,13 +2350,13 @@ def test_collected_session_preserves_history_hierarchy_and_favorites(tmp_path, m
             assert hist_only[cc_key]['program_core'] == prog_id and hist_only[sub_key]['parent_key'] == cc_key
             assert hist_only[cc_key]['pruned_at'] is not None
 
-            # Restore via real oc_history.restore calling real host.reinstate!
+            # Restore via real t.restore calling real host.reinstate!
             class _HostBridge:
                 def call(self, method, **params):
                     params.pop('wait', None)
                     return asyncio.run(host.dispatch({'method': method, 'params': params}))
 
-            restored_res = h.restore(con, settings, cc_key, sources=sources, host=_HostBridge())
+            restored_res = t.restore(cc_key, con=con, settings=settings, sources=sources, host=_HostBridge())
             assert restored_res['conversations'][0]['original'] == str(orig_path)
             assert tx_path.exists() and sub_tx.exists() and (run_dir / 'prompt.md').exists()
             reinstated = host.store.get('sessions', sid)

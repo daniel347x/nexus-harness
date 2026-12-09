@@ -12,6 +12,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import history_trim as t
 import oc_history as h
 
 BASE_MS = 1_800_000_000_000
@@ -174,7 +175,7 @@ def test_optional_sections_and_full_sweep_meta_return_stay_unchanged(monkeypatch
     trim = data.pop('trim')
     monkeypatch.setattr(h, 'archive', lambda *a, **k: data)
     monkeypatch.setattr(h, 'finish_archive_run', lambda *a, **k: None)
-    monkeypatch.setattr(h, 'prune', lambda *a, **k: trim)
+    monkeypatch.setattr(t, 'run', lambda *a, **k: trim)
     try:
         result = h.sweep(con, cfg, sources=object(), telemetry=object())
         before = deepcopy(result)
@@ -231,7 +232,7 @@ def test_plan_rule_switch_exact_grammar_keep_zero_and_unchanged_bytes(enabled, k
     (folder / 'prune-plan-20270115T080000.888888Z.json').symlink_to(target)
     before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
     new = plan(10)
-    path = h.write_trim_plan(new, cfg)
+    path = t._write_plan(new, cfg)
     # owned() follows symlinks; the writer deliberately never treats one as its emitted file.
     names = [name for name in owned(folder) if not (folder / name).is_symlink()]
     assert len(names) == expected and Path(path).name in names
@@ -249,7 +250,7 @@ def test_off_uses_baseline_writer_without_listing_or_new_settings_fields(monkeyp
         raise AssertionError('disabled rule must not enumerate')
     monkeypatch.setattr(h.os, 'scandir', forbidden)
     old = SimpleNamespace(archive_path=cfg.archive_path)
-    path = h.write_trim_plan(plan(0), old)
+    path = t._write_plan(plan(0), old)
     assert Path(path).read_text() == h.compact(plan(0)) + '\n'
 
 
@@ -260,8 +261,8 @@ def test_all_dry_run_routes_reach_the_same_enabled_writer(monkeypatch, capsys, e
     folder = Path(cfg.archive_path).parent
     seed(folder)
     new = plan(10)
-    actual = h.prune
-    monkeypatch.setattr(h, 'trim_plan', lambda **kw: new)
+    actual = t.run
+    monkeypatch.setattr(t, 'plan', lambda **kw: new)
     monkeypatch.setattr(h, 'ExportIndex', lambda *_: object())
     def run(**kw):
         return actual(con=object(), settings=kw.pop('settings', cfg), sources=object(), host=object(), pins=object(),
@@ -270,11 +271,11 @@ def test_all_dry_run_routes_reach_the_same_enabled_writer(monkeypatch, capsys, e
         result = run(dry_run=True)
         assert result['plan'] is new and result['plan_path'] == str(folder / plan_name(10))
     elif entry == 'main_prune_dry':
-        monkeypatch.setattr(h, 'prune', run)
+        monkeypatch.setattr(t, 'run', run)
         assert h.main(['prune', '--dry-run']) == 0
     else:
         import oc_sessions
-        monkeypatch.setattr(h, 'prune', run)
+        monkeypatch.setattr(t, 'run', run)
         assert oc_sessions.run_prune(dry_run=True) == (0, 0)
     assert owned(folder) == [plan_name(i) for i in (4, 5, 10)]
     assert not (folder / 'history-operations.log').exists()
@@ -295,7 +296,7 @@ def test_failed_base_write_never_runs_cleanup_or_changes_prior_evidence(monkeypa
     monkeypatch.setattr(h.os, 'open', denied)
     monkeypatch.setattr(h.os, 'scandir', lambda *a: pytest.fail('retention before successful write'))
     with pytest.raises(PermissionError, match='base write denied'):
-        h.write_trim_plan(plan(10), cfg)
+        t._write_plan(plan(10), cfg)
     monkeypatch.undo()
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
 
@@ -308,7 +309,7 @@ def test_listing_error_is_receipted_but_successful_plan_and_old_prefix_survive(m
     def denied(*args):
         raise PermissionError('listing denied')
     monkeypatch.setattr(h.os, 'scandir', denied)
-    path = h.write_trim_plan(plan(10), cfg)
+    path = t._write_plan(plan(10), cfg)
     assert Path(path).read_text() == h.compact(plan(10)) + '\n'
     receipt = (folder / 'history-operations.log').read_bytes()
     assert receipt.startswith(evidence['history-operations.log'])
@@ -332,7 +333,7 @@ def test_partial_removal_missing_race_and_next_quiescent_pass_converge(monkeypat
             raise PermissionError('remove denied')
         return original(path, *args, **kw)
     monkeypatch.setattr(Path, 'unlink', failing)
-    path = h.write_trim_plan(plan(10), cfg)
+    path = t._write_plan(plan(10), cfg)
     assert Path(path).exists() and attempted == [plan_name(i) for i in range(4)]
     assert owned(folder) == [plan_name(i) for i in (2, 4, 5, 10)]  # honestly partial, not three
     receipt = (folder / 'history-operations.log').read_bytes()
@@ -340,7 +341,7 @@ def test_partial_removal_missing_race_and_next_quiescent_pass_converge(monkeypat
     assert f'history: trim plan retention: could not remove {plan_name(2)}: remove denied'.encode() in receipt
     assert b'already removed' not in receipt
     monkeypatch.setattr(Path, 'unlink', original)
-    h.write_trim_plan(plan(11), cfg)
+    t._write_plan(plan(11), cfg)
     assert owned(folder) == [plan_name(i) for i in (5, 10, 11)]
     for name, data in evidence.items():
         assert (folder / name).read_bytes().startswith(data) if name == 'history-operations.log' else (folder / name).read_bytes() == data
@@ -362,12 +363,12 @@ def test_interruption_leaves_only_old_eligible_deletions_then_converges(monkeypa
         return original(path, *args, **kwargs)
     monkeypatch.setattr(Path, 'unlink', interrupted)
     with pytest.raises(Interrupted):
-        h.write_trim_plan(plan(10), cfg)
+        t._write_plan(plan(10), cfg)
     assert (folder / plan_name(10)).read_text() == h.compact(plan(10)) + '\n'
     assert owned(folder) == [plan_name(i) for i in (1, 2, 3, 4, 5, 10)]
     assert all((folder / name).read_bytes() == value for name, value in evidence.items())
     monkeypatch.setattr(Path, 'unlink', original)
-    h.write_trim_plan(plan(11), cfg)
+    t._write_plan(plan(11), cfg)
     assert owned(folder) == [plan_name(i) for i in (5, 10, 11)]
 
 
@@ -413,7 +414,7 @@ def test_overlapping_writer_windows_protect_own_plan_ignore_gone_and_converge(mo
     def run(number, name):
         threading.current_thread().name = name
         try:
-            return h.write_trim_plan(plan(number), cfg)
+            return t._write_plan(plan(number), cfg)
         finally:
             if name == 'writer-A':
                 a_finished.set()
@@ -435,5 +436,5 @@ def test_overlapping_writer_windows_protect_own_plan_ignore_gone_and_converge(mo
     assert all((folder / name).read_bytes() == value for name, value in evidence.items())
     monkeypatch.setattr(os, 'scandir', original_scan)
     monkeypatch.setattr(Path, 'unlink', original_unlink)
-    h.write_trim_plan(plan(12), cfg)
+    t._write_plan(plan(12), cfg)
     assert owned(folder) == [plan_name(i) for i in ((12,) if keep == 1 else (10, 11, 12))]
