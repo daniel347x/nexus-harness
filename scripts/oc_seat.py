@@ -1888,7 +1888,7 @@ def helper_seat(agent: str, *, model: str | None = None, variant: str | None = N
     family = posture.family_of(model or posture.model_of_agent(agent), families)
     if not family:
         return agent, model, variant
-    closure = posture.closed_families(program) if program else posture.Closure()
+    closure = posture.closed_families(program)
     from oc_view_research import company_facing
 
     company = company_facing(program)
@@ -5973,7 +5973,7 @@ def cmd_quick(a) -> int:
         if not (parent_seat or helper):
             import oc_seat_posture as posture   # the program's closures, read once: worker_seat, then the warning
             try:
-                closure = posture.Closure() if posture.disabled() or not program else posture.closed_families(program)
+                closure = posture.Closure() if posture.disabled() else posture.closed_families(program)
             except Exception as error:  # noqa: BLE001 — an unreadable closure refuses the start, never starts as asked
                 raise SystemExit(f"❌ {program}: {error}: nothing started") from None
             company = False

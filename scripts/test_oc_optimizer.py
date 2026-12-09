@@ -445,15 +445,13 @@ def test_lost_events_recover_the_due_from_work_facts():
     assert timing["why"] == "the last pass ended without done: 2 h after it"
 
 
-def test_a_late_done_next_none_keeps_work_that_arrived_after_the_start(state):
+def test_a_late_done_next_none_keeps_work_that_arrived_after_the_start(state, monkeypatch):
     u0, u1 = unit("ses_p", "m0", NOW - 4 * HOUR), unit("ses_p", "m1", NOW - 2 * HOUR)
     O.save_state("[ap:ROOTAA]", {"last_start": start_at(NOW - 3 * HOUR, "ses_p", [u0["id"]]),
                                  "history": [start_at(NOW - 3 * HOUR, "ses_p", [u0["id"]])]})
     # the pass calls done with --next none: the uncovered unit still re-arms (assessed_work_ids, not "none")
-    st = O.load_state("[ap:ROOTAA]")
-    st["last_done"] = done_at(NOW, "ses_p", st["last_start"]["assessed_work_ids"], none=True, why="looks quiet",
-                              hot_list="[ap:HOTHOT]")
-    O.save_state("[ap:ROOTAA]", st)
+    monkeypatch.setattr(O, "_caller", lambda: "ses_p")
+    assert O.cmd_done("[ap:ROOTAA]", "[ap:HOTHOT]", "none", "looks quiet") == 0
     timing = O.pass_timing(O.load_state("[ap:ROOTAA]"), facts(units=[u0, u1]), NOW - 60)
     assert timing["due_at"] == u1["at"] + 2 * HOUR and timing["state"] == "later"
 
