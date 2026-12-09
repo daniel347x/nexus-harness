@@ -53,7 +53,7 @@ VALID_POST_STATES = (
     "witness_changed",
     "error",
 )
-VALID_COUNT_SOURCES = ("exact_walk", "witness_on_resume", "witnessed_on_reconcile")
+VALID_COUNT_SOURCES = ("exact_walk", "witness_on_resume", "witnessed_on_reconcile", "vault_partial_cumulative")
 VALID_EXECUTORS = ("backup.vault", "delete_guard.shell")
 ALLOWLIST_GROUPS = ("A", "S")
 
@@ -207,6 +207,12 @@ class DecisionTarget:
     executor: str | None = None
     receipt_id: str | None = None
     credit_scopes: list[dict[str, str]] = field(default_factory=list)
+    # Caught backup.vault partial progress from an earlier pass (never part of decision_sha256):
+    # written only when > 0 so existing v1 JSON records stay byte-compatible and hashes never break on resume.
+    vault_partial_files: int = field(default=0, repr=False)
+    vault_partial_dirs: int = field(default=0, repr=False)
+    vault_partial_bytes: int = field(default=0, repr=False)
+    vault_partial_error: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -225,12 +231,21 @@ class DecisionTarget:
                 {"group": str(s["group"]), "source": str(s["source"])}
                 for s in self.credit_scopes
             ]
+        if self.vault_partial_files or self.vault_partial_dirs or self.vault_partial_bytes:
+            out["vault_partial"] = {
+                "files": self.vault_partial_files,
+                "dirs": self.vault_partial_dirs,
+                "bytes": self.vault_partial_bytes,
+                "error": self.vault_partial_error,
+            }
         return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DecisionTarget:
         raw_witness = data.get("witness")
         raw_scopes = data.get("credit_scopes") or []
+        raw_partial = data.get("vault_partial")
+        partial = raw_partial if isinstance(raw_partial, dict) else {}
         return cls(
             requested_path=str(data["requested_path"]),
             canonical_path=str(data["canonical_path"]),
@@ -246,6 +261,10 @@ class DecisionTarget:
                 for s in raw_scopes
                 if isinstance(s, dict) and "group" in s and "source" in s
             ],
+            vault_partial_files=max(0, int(partial.get("files") or 0)),
+            vault_partial_dirs=max(0, int(partial.get("dirs") or 0)),
+            vault_partial_bytes=max(0, int(partial.get("bytes") or 0)),
+            vault_partial_error=partial.get("error"),
         )
 
 
@@ -1604,6 +1623,12 @@ def _append_shrink_credits_locked(
     credits: Sequence[ShrinkCredit],
     now: datetime | None = None,
 ) -> None:
+    """Persist prepared credits, keeping a strictly higher cumulative for one (decision, path, group, source).
+
+    Exact duplicate credit_ids and non-increasing repeats are dropped, so Pass 2's remainder after a Pass 1
+    partial credit is never lost and a re-prepared identical total is never double-counted. A prior cumulative
+    already applied in a snapshot stays untouched; the higher total is appended under its own credit_id.
+    """
     if not credits:
         return
     store = _load_shrink_credits_locked(store_dir)
@@ -1612,23 +1637,30 @@ def _append_shrink_credits_locked(
         for idx, row in enumerate(store["credits"])
         if isinstance(row, dict)
     }
-    existing_by_tuple = {
-        (
+    indexes_by_tuple: dict[tuple[str, str, str, str], list[int]] = {}
+    for idx, row in enumerate(store["credits"]):
+        if not isinstance(row, dict):
+            continue
+        tup = (
             str(row.get("decision_id")),
             str(row.get("canonical_path")),
             str(row.get("group")),
             str(row.get("source")),
-        ): idx
-        for idx, row in enumerate(store["credits"])
-        if isinstance(row, dict)
-    }
+        )
+        indexes_by_tuple.setdefault(tup, []).append(idx)
     for credit in credits:
         tup = (credit.decision_id, credit.canonical_path, credit.group, credit.source)
-        if credit.credit_id in existing_by_id or tup in existing_by_tuple:
+        if credit.credit_id in existing_by_id:
             continue
+        prior_rows = [store["credits"][i] for i in indexes_by_tuple.get(tup, [])]
+        if prior_rows:
+            top_files = max(int(row.get("removed_files", 0)) for row in prior_rows)
+            top_bytes = max(int(row.get("removed_bytes", 0)) for row in prior_rows)
+            if credit.removed_files <= top_files and credit.removed_bytes <= top_bytes:
+                continue  # exact duplicate or non-increasing repeat: already represented
         store["credits"].append(credit.to_dict())
         existing_by_id[credit.credit_id] = len(store["credits"]) - 1
-        existing_by_tuple[tup] = len(store["credits"]) - 1
+        indexes_by_tuple.setdefault(tup, []).append(len(store["credits"]) - 1)
     _prune_shrink_credits_locked(store, store_dir, now)
     _write_json_atomic(store_dir / "shrink-credits.json", store)
 
@@ -1664,6 +1696,17 @@ def complete_vault_delete(
                 target.consumed_by = receipt.executor
                 target.executor = receipt.executor
                 target.receipt_id = receipt.receipt_id
+                target.vault_partial_files = 0
+                target.vault_partial_dirs = 0
+                target.vault_partial_bytes = 0
+                target.vault_partial_error = None
+            elif rt.removed_files > 0 or rt.removed_dirs > 0 or rt.removed_bytes > 0:
+                # Caught partial progress (post_state error / witness_changed / held_in_use): keep it on the
+                # recorded approval so a later apply resumes monotonically instead of refusing witness_changed.
+                target.vault_partial_files = max(target.vault_partial_files, rt.removed_files)
+                target.vault_partial_dirs = max(target.vault_partial_dirs, rt.removed_dirs)
+                target.vault_partial_bytes = max(target.vault_partial_bytes, rt.removed_bytes)
+                target.vault_partial_error = rt.error
 
         if all(t.consumed_at is not None for t in record.targets):
             record.state = "consumed"
@@ -2113,7 +2156,7 @@ def record_shrink_credit(
 #   id=backup.decisions@consume_shrink_credits,
 #   slice_labels=opc-backup,opc-delete-guard,
 #   kind=ast,
-#   comment=Computes incremental high-water shrink credits (delta_k = max(0, cum_removed - cumulative_credited)) across finalized unapplied credits and in-flight executing/admitted targets (measured strictly on disk outside decisions.lock so unexecuted deletions yield 0), advancing cumulative_credited and stamping applied_in_snapshot on finalized credits under <1 ms decisions.lock.,
+#   comment=Computes incremental high-water shrink credits (delta_k = max(0, cum_removed - cumulative_credited)) across finalized unapplied credits and in-flight executing/admitted targets (measured strictly on disk outside decisions.lock so unexecuted deletions yield 0), using a local per-key monotonic high-water so multiple unapplied rows for one key — a partial Pass 1 credit plus a higher cumulative Pass 2 credit — count exactly once even in the commit=False preview pass, advancing cumulative_credited and stamping applied_in_snapshot on finalized credits under <1 ms decisions.lock.,
 # ]
 def consume_shrink_credits(
     group: str,
@@ -2194,6 +2237,9 @@ def consume_shrink_credits(
         store = _load_shrink_credits_locked(store_dir)
         hw_map: dict[str, dict[str, Any]] = store["high_water"]
         finalized_keys: set[str] = set()
+        # Local monotonic high-water per key, independent of hw_map mutation: with commit=False the store is
+        # untouched between loop iterations, so several unapplied rows for one key must still never double-count.
+        local_top: dict[str, tuple[int, int]] = {}
         dirty = False
 
         # 2a. Unapplied finalized credits for this group with recorded_at >= since_iso.
@@ -2226,8 +2272,12 @@ def consume_shrink_credits(
             }
             prev_files = int(hw_entry.get("cumulative_credited_files", 0))
             prev_bytes = int(hw_entry.get("cumulative_credited_bytes", 0))
+            if key in local_top:
+                prev_files = max(prev_files, local_top[key][0])
+                prev_bytes = max(prev_bytes, local_top[key][1])
             delta_files = max(0, cum_files - prev_files)
             delta_bytes = max(0, cum_bytes - prev_bytes)
+            local_top[key] = (prev_files + delta_files, prev_bytes + delta_bytes)
 
             total_files += delta_files
             total_bytes += delta_bytes
@@ -2245,7 +2295,7 @@ def consume_shrink_credits(
                 row["applied_in_snapshot"] = snap_id
                 dirty = True
 
-        # 2b. In-flight active targets (deduplicated against finalized credits).
+        # 2b. In-flight active targets (deduplicated against finalized credits and local high-water).
         for key, (dec_id, canon, src, cum_files, cum_bytes) in in_flight_measured.items():
             if key in finalized_keys:
                 continue
@@ -2260,10 +2310,14 @@ def consume_shrink_credits(
             }
             prev_files = int(hw_entry.get("cumulative_credited_files", 0))
             prev_bytes = int(hw_entry.get("cumulative_credited_bytes", 0))
+            if key in local_top:
+                prev_files = max(prev_files, local_top[key][0])
+                prev_bytes = max(prev_bytes, local_top[key][1])
             delta_files = max(0, cum_files - prev_files)
             delta_bytes = max(0, cum_bytes - prev_bytes)
             if delta_files == 0 and delta_bytes == 0:
                 continue
+            local_top[key] = (prev_files + delta_files, prev_bytes + delta_bytes)
 
             total_files += delta_files
             total_bytes += delta_bytes
