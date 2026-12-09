@@ -27,6 +27,7 @@ RUNTIMES = ('claude', 'neon', 'opencode')
 LIFETIME_CLASSES = ('job', 'conductor', 'manager', 'standing', 'base')
 CLASSES = LIFETIME_CLASSES + ('unknown',)
 PHASES = ('starting', 'running', 'waiting', 'recovering', 'done', 'attention', 'gone', 'unknown')
+LIVE_PHASES = frozenset({'starting', 'running', 'waiting', 'recovering'})
 
 GRACE = {'job': 900, 'conductor': 10800, 'manager': 10800, 'standing': 10800, 'base': 900, 'unknown': 10800}
 QUIET = 900            # self_started_turn, work_unknown, never_started and most stalled bounds (seconds)
@@ -562,6 +563,61 @@ def phase(card):
     return _phase(card)[0]
 
 
+# @beacon[
+#   id=opc@effective_phase,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Canonical work phase over card/1 plus the explicit owned-watch count; only done becomes waiting while watches remain.,
+# ]
+def effective_phase(card: dict | None, *, watched_count: int = 0) -> str:
+    """Read the native phase, promoting done to waiting while this session owns watches."""
+    ph = phase(card)
+    return 'waiting' if ph == 'done' and _count(watched_count) > 0 else ph
+
+
+# @beacon[
+#   id=opc@lifecycle_state,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=The sole lifecycle truth table: preserve starting and open work, end unspawned failed Claude launches and unattached absent Neon sessions, and keep resumable closed generations distinct.,
+# ]
+def lifecycle_state(card: dict | None, *, archived: bool = False,
+                    fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
+    """Project lifecycle separately from work phase and Send admission, without any I/O."""
+    if fresh_socket_gone:
+        return 'ended', 'fresh_socket_gone'
+    ph = phase(card)
+    if not isinstance(card, dict) or card.get('format') != FORMAT or ph == 'unknown':
+        return None, None
+    if card.get('operator_force_closed'):
+        return 'ended', 'force_closed'
+    forgotten = card.get('forgotten') or {}
+    reason = 'trimmed' if (forgotten.get('decider') or {}).get('kind') == 'history' else 'forgotten'
+    if forgotten:
+        return 'ended', reason
+    if archived:
+        return 'ended', 'archived'
+    if ph == 'gone':
+        return 'ended', reason
+    if ph == 'starting':
+        return 'starting', None
+    if ph in LIVE_PHASES:
+        return 'open', None
+    runtime, process = card.get('runtime'), _get(card, 'process', 'state')
+    if runtime == 'claude' and process == 'absent':
+        if card.get('generation') == 0 and any(
+                isinstance(f, dict) and f.get('code') == 'launch_failed'
+                and (not isinstance(f.get('detail'), dict) or f['detail'].get('has_run_dir') is not True)
+                for f in card.get('faults') or ()):
+            return 'ended', 'launch_failed'
+        return 'closed', None
+    if runtime == 'neon' and process == 'absent' and not socket_occupied(card) and ph in ('done', 'attention'):
+        return ('closed', None) if card.get('native_id') else ('ended', 'no_native_id')
+    if runtime == 'opencode' and _get(card, 'close', 'state') == 'closed':
+        return 'closed', None
+    return 'open', None
+
+
 def _plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
 
@@ -816,13 +872,14 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
 
 
 # @beacon[
-#   id=opc@session_card.stalled_bound,
+#   id=opc@collection_bound,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=How long a refusal may stand with no native boundary before it is the item stalled:code; own_turn uses STALL_BUSY while the turn is running or background work is active, and QUIET otherwise.,
+#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise; collector keeps a transitional stalled_bound alias.,
 # ]
-def stalled_bound(card, code):
-    """The stalled deadline's span, never an age read (§3.3, rev 2.4/2.6); codes with their own item return None."""
+def collection_bound(card: dict | None, code: str | None) -> int | None:
+    """The collection deadline's span, never an age read; codes with their own item return None."""
+    card = card if isinstance(card, dict) else {}
     if code == 'own_turn':
         if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
                for row in card.get('items') or ()):
@@ -839,6 +896,159 @@ def stalled_bound(card, code):
     if code == 'advisory':
         return GRACE[card.get('class', 'unknown')]
     return None
+
+
+# Transitional collector compatibility until W1-G retires its autonomous reaper.
+stalled_bound = collection_bound
+
+
+def _settlement_blockers(card, watched_count):
+    """List each failed strict-settlement clause, in contract order."""
+    tests = [
+        ('forgotten', card.get('forgotten') is not None),
+        ('closing', _get(card, 'close', 'state') != 'none'),
+        ('process_not_alive', _get(card, 'process', 'state') != 'alive'),
+        ('process_not_ready', _get(card, 'process', 'ready') is not True),
+        ('turn_in_progress', _get(card, 'turn', 'state') == 'in_progress'),
+        ('turn_unknown', _get(card, 'turn', 'state') not in ('idle', 'in_progress')),
+        ('episode_open', _get(card, 'episode', 'state') == 'open'),
+        ('episode_unknown', _get(card, 'episode', 'state') not in ('none', 'closed', 'open')),
+        ('work_unknown', _get(card, 'work', 'coverage') != 'complete'),
+        ('work_running', _get(card, 'work', 'running') != 0),
+        ('wake_pending', _get(card, 'work', 'wake') == 'pending'),
+        ('wake_unknown', _get(card, 'work', 'wake') not in ('none', 'pending')),
+        ('pending_inputs', _get(card, 'work', 'pending_inputs') != 0),
+        ('retry', bool(_get(card, 'work', 'retry'))),
+        ('recovery', bool(_get(card, 'work', 'recovery'))),
+        ('not_native_idle', _get(card, 'work', 'native_idle') is not True),
+    ]
+    blockers = [code for code, fails in tests if fails]
+    blockers.extend(f'advisory:{code}' for code in _get(card, 'work', 'advisories', []) or ())
+    if _open_hold(card):
+        blockers.append('held')
+    if watched_count:
+        blockers.append('watched')
+    return blockers
+
+
+def _close_eligibility(card, context, watched_count):
+    """Project automatic admission without inventing a monotonic clock."""
+    mono, boot = _number(context.get('now_mono')), context.get('boot_id')
+    if mono is not None and isinstance(boot, str):
+        answer = may_close(card, mode='automatic', now_mono=mono, boot_id=boot,
+                           not_before=context.get('not_before'))
+    else:
+        answer = may_close(card, mode='operator')
+        if answer['ok']:
+            code = ('advisory' if _get(card, 'work', 'advisories') else
+                    'never_started' if card.get('class') == 'job' and _get(card, 'episode', 'state') == 'none' else
+                    'held' if _open_hold(card) else 'watched' if watched_count else 'clock_not_supplied')
+            answer = {'ok': None if code == 'clock_not_supplied' else False, 'code': code, 'eligible_at': None}
+    if answer['ok'] is True and watched_count:
+        answer = {'ok': False, 'code': 'watched', 'eligible_at': None}
+    return {'eligible': answer['ok'], 'code': answer['code'],
+            'advisory_detail': list(_get(card, 'work', 'advisories', []) or ()) if answer['code'] == 'advisory' else [],
+            'eligible_at': answer['eligible_at']}
+
+
+# @beacon[
+#   id=opc@assess,
+#   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock.,
+# ]
+def assess(card: dict | None, *, context: dict | None = None,
+           observed_at: float | None = None, now: float | None = None) -> dict:
+    """Assess identity, observation, lifecycle, work, collection and diagnostics without mutating inputs.
+
+    Context supplies Program Core's watched count, coverage, birth attribution and optional landing,
+    holder or close row. Machine quiet remains external; all clocks are supplied by the caller.
+    Unknown coverage explains the missing observation rather than reporting a stored phase as live.
+    """
+    ctx = context if isinstance(context, dict) else {}
+    c = card if isinstance(card, dict) else {}
+    coverage = ctx.get('coverage_state')
+    writer = c.get('writer') if isinstance(c.get('writer'), dict) else {}
+    faults = c.get('faults') if isinstance(c.get('faults'), (list, tuple)) else ()
+    raw_advisories = _get(c, 'work', 'advisories', [])
+    malformed = (not all(isinstance(c.get(k), dict) for k in (*STATE_GROUPS, 'close'))
+                 or not isinstance(c.get('faults', []), (list, tuple))
+                 or any(not isinstance(f, dict) for f in faults)
+                 or not isinstance(c.get('holds', []), (list, tuple))
+                 or not isinstance(raw_advisories, (list, tuple)))
+    unknown = _not_current(card) or malformed or coverage in ('silent', 'not_offered', 'not_indexed', 'unknown')
+    status = 'unknown' if unknown else 'stale' if coverage == 'stale' else 'current'
+    basis = None if unknown else card
+    watched = _count(ctx.get('watched_count'))
+    ph = 'unknown' if unknown else effective_phase(card, watched_count=watched)
+    state, reason = (None, None) if unknown else lifecycle_state(
+        card, archived=bool(ctx.get('archived')), fresh_socket_gone=bool(ctx.get('fresh_socket_gone')))
+    blockers = ['observation_unknown'] if unknown else _settlement_blockers(card, watched)
+    advisories = list(raw_advisories) if isinstance(raw_advisories, (list, tuple)) else []
+    eligibility = ({'eligible': None, 'code': 'card_behind', 'advisory_detail': [], 'eligible_at': None}
+                   if unknown else _close_eligibility(card, ctx, watched))
+    bound = None if unknown else collection_bound(card, eligibility['code'])
+    send = may_send(basis, only_if_idle=ctx.get('only_if_idle', True),
+                    bg_prompt_supported=ctx.get('bg_prompt_supported'))
+    send_status = ('admitted' if send['ok'] else 'busy' if send['code'] in (
+        'own_turn', 'pending_input', 'wake_due', 'retry', 'bg_rpc_open', 'episode_open') else f"refused:{send['code']}")
+    process = _get(c, 'process', 'state', 'unknown')
+    process_kept = (None if unknown or process == 'unknown' else
+                    True if process in ('starting', 'alive', 'draining') else
+                    False if process in ('absent', 'none') else None)
+    close_row = ctx.get('close_row') if isinstance(ctx.get('close_row'), dict) else None
+    admission = ({k: close_row.get(k) for k in ('state', 'close_id', 'generation', 'mode', 'decider')}
+                 if close_row is not None else None)
+    released = _get(c, 'process', 'released')
+    release = {'generation': c.get('generation'),
+               'state': 'released' if released is True else 'releasing' if released is False else 'none',
+               'outstanding': [], 'released_at': None, 'stuck_since': None}
+    if close_row is not None:
+        release.update(generation=close_row.get('generation', c.get('generation')),
+                       outstanding=copy.deepcopy(close_row.get('release_outstanding') or []),
+                       released_at=close_row.get('released_at'), stuck_since=close_row.get('stuck_since'))
+        if close_row.get('state') in ('releasing', 'released', 'release_stuck'):
+            release['state'] = close_row['state']
+    codes = []
+    if eligibility['eligible'] is False and (bound is not None or eligibility['code'] == 'advisory'):
+        codes.append(f"collection_blocked:{eligibility['code']}")
+    codes += [f'writer_{key}' for key in ('stalled', 'behind') if writer.get(key) is True]
+    codes += [f['code'] for f in faults if isinstance(f, dict) and isinstance(f.get('code'), str)]
+    reasons = phase_reasons(None if malformed else card) if malformed or _not_current(card) or not unknown else []
+    if coverage in ('silent', 'not_offered', 'not_indexed', 'unknown'):
+        reasons.append(f'backend coverage is {coverage}')
+    if not unknown and phase(card) == 'done' and watched:
+        reasons.append(f"{_plural(watched, 'owned watch')} still open")
+    identity = c.get('identity') if isinstance(c.get('identity'), dict) else {}
+    labels = c.get('labels') if isinstance(c.get('labels'), dict) else {}
+    return {
+        'identity': {'id': c.get('id'), 'runtime': c.get('runtime'), 'native_id': c.get('native_id'),
+                     'generation': c.get('generation'), 'lifetime_class': c.get('class', 'unknown'),
+                     **{k: identity.get(k) for k in IDENTITY_KEYS},
+                     'accounting_owner': ctx.get('accounting_owner') or labels.get('accounting_owner')},
+        'observation': {'status': status, 'as_of': _number(now),
+                        'observed_at': _number(observed_at) if observed_at is not None else _number(c.get('updated_at')),
+                        'source_revision': ctx.get('source_revision') or c.get('version'), 'coverage': coverage,
+                        'writer_stalled': writer.get('stalled') is True, 'writer_behind': writer.get('behind') is True,
+                        'unknown_codes': list(c['unknown']) if isinstance(c.get('unknown'), (list, tuple, set)) else []},
+        'lifecycle': {'state': state, 'end_reason': reason, 'resumable': None if state is None else state == 'closed',
+                      'process_state': process, 'absence_proved': _get(c, 'process', 'absence_proved') is True,
+                      'process_kept': process_kept, 'socket_occupied': socket_occupied(basis)},
+        'work': {'phase': ph, 'turn_live': None if ph == 'unknown' else ph in LIVE_PHASES,
+                 'turn_completed': None if ph == 'unknown' else ph in ('done', 'attention', 'gone'),
+                 'ended_class': 'ended' if ph in ('done', 'attention', 'gone') else None,
+                 'settled': None if unknown else not blockers, 'settlement_blockers': blockers,
+                 'advisories': advisories, 'watched_count': watched,
+                 'recoverable': None if unknown else bool(_get(c, 'work', 'recovery')),
+                 'can_receive_now': {'status': send_status, **send},
+                 'authored_landing': copy.deepcopy(ctx.get('landing')) if isinstance(ctx.get('landing'), dict) else None},
+        'collection': {'close_state': _get(c, 'close', 'state', 'unknown'), 'close_eligibility': eligibility,
+                       'collection_bound': bound, 'close_admission': copy.deepcopy(admission), 'release': release},
+        'diagnostics': {'codes': list(dict.fromkeys(codes)), 'reasons': reasons,
+                        'stuck': bool((admission or {}).get('state') in ('close_stuck', 'release_stuck')
+                                      or release['state'] == 'release_stuck'),
+                        'health': copy.deepcopy(ctx.get('holder')) if isinstance(ctx.get('holder'), dict) else None},
+    }
 
 
 # ------------------------------------------------------------------------------------ the stored forms' adapters (§3.5)

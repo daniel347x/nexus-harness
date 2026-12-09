@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc.sh room: ten read-only questions, compact by default; --json preserves the complete answer envelope."""
+"""oc.sh room: thirteen read-only questions, compact by default; --json preserves the complete answer envelope."""
 from __future__ import annotations
 
 import argparse
@@ -25,15 +25,25 @@ def parser():
     common.add_argument("--cursor", default=argparse.SUPPRESS)
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
-    for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes"):
+    for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
+                 "programs", "holds", "health"):
         p = verbs.add_parser(name, parents=[common])
-        if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns"):
+        if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds"):
             p.add_argument("target")
         if name == "resolve":
             p.add_argument("--fallback-program")
         if name == "program":
             p.add_argument("--sessions", action="store_true")
             p.add_argument("--include-history", action="store_true")
+            p.add_argument("--running", action="store_true")
+        if name == "programs":
+            p.add_argument("--running", action="store_true")
+            p.add_argument("--status")
+            p.add_argument("--kind")
+            p.add_argument("--include-sealed", action="store_true")
+        if name == "holds":
+            p.add_argument("--session")
+            p.add_argument("--role", default="conductor")
         if name in ("program", "sessions"):
             p.add_argument("--state")
         if name == "sessions":
@@ -59,16 +69,25 @@ def dispatch(room, args):
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
-    if fresh and verb in ("sessions", "tenures", "changes"):
+    if fresh and verb in ("sessions", "tenures", "changes", "programs"):
         raise ValueError(f"--fresh is not supported for the index-only {verb} query")
+    if fresh and verb == "health":
+        raise ValueError("--fresh is not supported for the read-only health query")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
     if verb == "me":
         return room.me(fresh=fresh, index_only=not fresh)
+    if verb == "programs":
+        return room.programs(running=a["running"], status=a.get("status"), kind=a.get("kind"),
+                             include_sealed=a["include_sealed"], **page)
+    if verb == "holds":
+        return room.holds(a["target"], session=a.get("session"), role=a.get("role") or "conductor", **modes)
+    if verb == "health":
+        return room.health()
     if verb == "resolve":
         return room.resolve(a["target"], fallback_program=a["fallback_program"], **modes)
     if verb == "program":
-        return room.program(a["target"], sessions=a["sessions"], state=a["state"],
+        return room.program(a["target"], sessions=a["sessions"], running=a["running"], state=a["state"],
                             include_history=a["include_history"], **page, **modes)
     if verb == "holder":
         return room.holder(a["target"], **modes)
@@ -112,7 +131,41 @@ def present(answer, verb):
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
-    if holder is not None:
+    if verb == "programs" and answer.get("items") is not None:
+        for row in answer["items"]:
+            head = row.get("holder") or {}
+            who = (f"Conductor -{head['number']:03d}" if head.get("number") is not None else
+                   f"session:{head['session']}" if head.get("session") else "unheld")
+            turn = {True: "live", False: "quiet", None: "unknown"}.get(row.get("turn_live"), "unknown")
+            lines.append(f"{row['program']} · {row.get('name') or 'unnamed'} · {row.get('kind')}"
+                         f" · {row.get('status')} · turn {turn} · {who}"
+                         f" · {(row.get('counts') or {}).get('active_sessions', 0)} active · as of {at}")
+        if not answer["items"]:
+            lines.append(f"no matching programs · as of {at}")
+    elif verb == "holds" and data:
+        verdict = {True: "holds", False: "does not hold", None: "unknown"}.get(data.get("ok"), "unknown")
+        lines.append(f"{data.get('scope') or 'unknown scope'} · {data.get('role') or 'conductor'}"
+                     f" · session:{data.get('session') or 'none'} · {verdict} · as of {at}")
+        if data.get("holder_session"):
+            number = data.get("holder_number")
+            who = (f"Conductor -{number:03d}" if data.get("role") == "conductor" and number is not None else
+                   f"{data.get('role')} tenure {number}" if number is not None else f"session:{data['holder_session']}")
+            lines.append(f"holder {who} · {data.get('ended_reason') or 'holds'}")
+        if data.get("refusal"):
+            lines.append(data["refusal"])
+    elif verb == "health" and data:
+        lines.append(f"health {data.get('status') or 'unknown'} · as of {at}")
+        keeper = data.get("keeper") or {}
+        lines.append(f"keeper · {'present' if keeper.get('present') else 'absent'} · pass {keeper.get('pass')}"
+                     f" · age {keeper.get('age_s')} s" + (" · stale" if keeper.get("stale") else ""))
+        for role in (data.get("roles") or {}).values():
+            late = f" · {role['overdue_kind']}" if role.get("overdue_kind") else ""
+            lines.append(f"role:{role.get('role')} · {role.get('state')}{late} · {role.get('reason') or '—'}")
+        backlog = data.get("watch_backlog") or {}
+        lines.append(f"watch backlog · {backlog.get('items_open', 0)} open")
+        closes = data.get("closes") or {}
+        lines.append(f"closes · {closes.get('populated_by') or 'unpopulated'} · in flight {closes.get('closes_in_flight') or {}}")
+    elif holder is not None:
         number = holder.get("number")
         name = f"Conductor -{number:03d}" if number is not None and (
             verb == "program" or str(data.get("canonical") or "").startswith("program:")) else (
@@ -131,6 +184,8 @@ def present(answer, verb):
     if verb == "changes" and data:
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
+        if verb == "programs":   # its rows are presented whole, never as session rows
+            continue
         if verb == "turns":
             lines.append(f"{row['address']} · {row['role']} · {row['preview']}")
             if "text" in row:
@@ -166,7 +221,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,
 #   kind=ast,
-#   comment=Ten read-only Room CLI verbs with compact rows or the uniform JSON envelope and explicit stale warnings. Fresh reaches source-backed queries including me; strictly indexed sessions, tenures and changes reject fresh with invalid_argument exit 2. Turns always use the source copy reader. Closed holders print resumable, UNKNOWN exits 5, and the existing oc.sh auto-dispatch needs no change.,
+#   comment=Thirteen read-only Room CLI verbs with compact rows or the uniform JSON envelope and explicit stale evidence. Programs and health stay indexed; holds can read fresh program authority and exits 5 only while unknown. Health unknown exits 5 and degraded exits 0. Indexed lists reject fresh with invalid_argument exit 2. Program --running uses canonical live phases. Turns use the existing copy reader and oc.sh auto-dispatch is unchanged.,
 # ]
 def main(argv=None):
     """Parse one question, honor source freshness or reject unsupported fresh mode, and close the store reader."""

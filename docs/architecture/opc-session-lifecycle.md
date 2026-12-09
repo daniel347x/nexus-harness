@@ -11,8 +11,9 @@ This describes implemented behavior, not an attestation of resident activation.
 accounting owner, optional row reference and traits. `session_card.LIFETIME_CLASSES`
 still owns the five classes; `oc_stamp.ROWS` owns row codes, and
 `config/standing_roles.toml` owns standing roles' rows. The stdlib `session_kinds`
-loader validates those references and reloads on `(resolved_path, st_mtime_ns,
-st_size)` changes, so adding one row needs no classifier edit or resident restart.
+loader validates those references and reloads on `(st_mtime_ns, st_size)` changes of the
+resolved file, and `session_kinds.catalog()` returns one immutable `MappingProxyType`
+over its single cache, so adding one row needs no classifier edit or resident restart.
 
 ```mermaid
 flowchart LR
@@ -40,6 +41,51 @@ OpenCode Manager fallback are frozen historical/unmanaged readers, not extension
 points. Phase A1 adds no launch-boundary refusals. Phase A2's strict presence
 checks remain deferred until resident activation, the closed-cohort check and
 the fresh-launch audit; the live one-row, three-runtime witness follows G2.
+
+## The orthogonal assessment (W1-F1)
+
+`session_card.assess(card, *, context=None, observed_at=None, now=None)` is the one pure
+projection of a `card/1` plus explicit Program Core context. It returns six groups —
+`identity`, `observation`, `lifecycle`, `work`, `collection`, `diagnostics` — and keeps
+the 13 orthogonal facts separate instead of collapsing them into a coarse boolean. It
+performs no I/O and reads no clock: every time is a parameter, and unknown evidence
+stays `unknown`/`None`. Its single-rule companions are:
+
+- `session_card.LIVE_PHASES = frozenset({"starting", "running", "waiting", "recovering"})`
+  is the sole canonical live-phase set. W1-F1 readers import it; W1-F2 migrates the
+  remaining consumers.
+- `session_card.effective_phase(card, watched_count=…)` is the sole owner of the
+  `done` + owned-watches → `waiting` promotion.
+- `session_card.lifecycle_state(card, archived=…, fresh_socket_gone=…)` is the sole
+  card/1 lifecycle truth table, and `rules.session_state` delegates to it. It includes
+  A1 Fix 1: an unspawned Claude `launch_failed` (`generation == 0`, `has_run_dir` not
+  `True`) reads `ended/launch_failed`, and an absent unoccupied Neon `done`/`attention`
+  card with `native_id is None` reads `ended/no_native_id`.
+- `session_card.collection_bound(card, code)` is the canonical close bound;
+  `stalled_bound` remains a documented alias until `W1-G` retires `collector.py`.
+
+Unknown is never idle: a missing or malformed card, a non-current writer
+(`writer.stalled`/`writer.behind`), or `silent`/`not_offered`/`not_indexed` backend
+coverage makes observation `unknown`, `turn_live` and `settled` `None`, and
+`socket_occupied` fails closed `True`. `!turn_live` never implies `settled=True`.
+`Room.session` exposes the assessment beside birth-stamped `accounting_owner`, and
+`Room.sessions(running=True)` selects `state IN ('starting','open')` with
+`session_card.LIVE_PHASES`, so a `starting` session or a `done` session with owned
+watches stays live while unknown cards and silent feeds stay excluded.
+
+```mermaid
+flowchart LR
+    TOML["config/session_kinds.toml"] --> SK["session_kinds.catalog() · _DEFAULT_RAW fast path · MappingProxyType"]
+    SK -->|"1 stat / worked_at"| RULES["engine/meta/rules.py · program_work / worked_at / program_status / session_state"]
+    CW["claude_headless/card_writer.py · claude_card (+has_run_dir)"] --> SC["session_card.py · LIVE_PHASES · effective_phase · lifecycle_state · collection_bound · assess (13 facts)"]
+    SC --> RULES
+    RULES --> META["engine/meta · Meta.programs / _program_view / _session_view / _lifecycle_fix1_reclassify"]
+    META --> ROOM["engine/room.py (Store.reader only) · programs / program(running=) / sessions(running=) / session(+accounting_owner,+assess) / holds / health"]
+    SEATSQL["seats_tenures / seats_items / seats_duties / engine_heartbeat (read-only SQL)"] --> ROOM
+    ROOM --> CLI["oc.sh room · 13 read-only verbs"]
+    PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] -. "consumed by W1-F2" .-> W1F2["W1-F2 (parallel) & W1-G (parallel)"]
+    ROOM -. "sole prerequisite" .-> W1F2
+```
 
 ## Send admission and delivery across the three runtimes
 

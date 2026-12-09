@@ -10,7 +10,8 @@ forgetting). Native execution and reaping remain separate: see
 Grounded against companion main `63467c22` (U05's Program Core half included; the
 creator rollout as refreshed against `b8c3e2ad`) and NEXUS main `f7d292f3`.
 These are source facts, not an attestation of the code loaded by resident services.
-W1-A adds the lifecycle projection and read-only Room facade below on `erd/w1-a`;
+W1-A adds the lifecycle projection and read-only Room facade below on `erd/w1-a`; W1-F1
+adds the orthogonal assessment, the fail-closed holder check and the health answer;
 integration and activation remain separate. The promoted [data inventory](opc-data-map.md)
 retains its dated pre-build baseline.
 
@@ -47,7 +48,8 @@ flowchart TD
     OBS --> FEEDS
     AGY --> FEEDS
     FEEDS --> NATIVE["Native phase and ownership / resumability"]
-    NATIVE --> LIFE["rules.session_state over card/1: starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
+    NATIVE --> ASSESS["session_card.assess: 13 orthogonal facts in six groups<br/>LIVE_PHASES is the sole live-phase set"]
+    ASSESS --> LIFE["session_card.lifecycle_state over card/1 (rules.session_state delegates):<br/>starting / open / closed / ended<br/>unknown is a reading, never a stored state"]
     LIFE --> FACTS["session.closed / forgotten / captured, each with a typed decider"]
     LC --> CLAIMS["Meta.claims: tenure, base, watch; admitted False"]
     SESSION --> CLAIMS
@@ -55,9 +57,10 @@ flowchart TD
     LEG --> VIEW
     NOW --> VIEW
     NATIVE --> VIEW
+    ASSESS --> VIEW
     VIEW --> PAUSE["oc.sh pause --status: fresh program view"]
-    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown"]
-    ROOM --> CLIROOM["oc.sh room: ten compact questions<br/>entity pages 20, changes 100, explicit larger limits and cursors"]
+    VIEW --> ROOM["Room: read-only facade, Store.reader for file opens<br/>closed holder is resumable; silent or unknown card is unknown<br/>programs, program --running, holds (fail-closed), health"]
+    ROOM --> CLIROOM["oc.sh room: thirteen compact read-only questions<br/>entity pages 20, changes 100, explicit larger limits and cursors"]
 ```
 
 `vocab` names relationships; it does not allocate a native execution. A session's
@@ -91,10 +94,32 @@ does not decide liveness, and an unreadable backend means `UNKNOWN`.
 `Meta.step` alone stores schema 6 lifecycle state, class and provenance. Its bounded
 one-time backfill derives quiet older rows from their stored cards. `Meta.holder_live`
 is index-only: starting, open and closed are resumable; ended is not; unread is unknown.
+`session_card.assess` is the one pure projection of a `card/1` plus explicit context:
+identity, observation, lifecycle, work, collection and diagnostics, with the 13
+orthogonal facts kept apart. `session_card.LIVE_PHASES` is the sole live-phase set,
+`effective_phase` owns `done` + owned watches → `waiting`, and `rules.session_state`
+delegates to `session_card.lifecycle_state`, so an absent unspawned Claude
+`launch_failed` at generation 0 without a run directory, or an absent unoccupied
+Neon `done`/`attention` card without a native ID, reads `ended` (A1 Fix 1);
+`Meta._lifecycle_fix1_reclassify` moves historical `closed` rows once on restart.
+Unknown coverage reads `unknown`/`None` throughout, and `socket_occupied` fails closed.
 Room keeps legacy `Reading` separate from canonical card phase and lifecycle, and
 opens file stores with `Store.reader()` only. It reads Meta facts through Meta and
 its index functions, standing tenures and event tails through read-only SQL.
 `Room.turns` delegates to `oc_claude_view.conversation`; it adds no second copy reader.
+Room adds `programs`, `holds` and `health` to its original ten read-only questions,
+and `program` gains `--running`. `Room.sessions(running=True)` selects
+`state IN ('starting','open')` with canonical `LIVE_PHASES` (a `starting` session, or
+`done` with owned watches, is live; unknown cards and silent feeds are not), and
+`Room.program(..., running=True)` applies the same member filter on indexed and fresh
+paths. `Room.holds` is fail-closed: `data.ok` is `None` (exit 5) whenever coverage or
+holder authority is unknown, and it never falls back to Workflowy registry YAML.
+`Room.health` reports the keeper heartbeat, standing-role `holder_gone` versus
+`duty_late`, watch backlog and the W1-G close/release slots, strictly read-only
+(`ensure()` and host RPC never run). `session_kinds.catalog()` is one immutable catalog
+over the single cache; `rules.worked_at` calls it once (0 stats with no members, 1
+otherwise). `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness that W1-F2
+consumers will use.
 `Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
 preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
 member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`
@@ -102,9 +127,10 @@ state without another live lookup. Concrete state filters exclude unknown cards
 and silent backends, scanning onward to fill each page.
 Index-only program reads include the local seal ledger, so seals and reopens are
 immediately visible without Workflowy, runtime or History I/O. `room me --fresh`
-reads the caller's source; strictly indexed `sessions`, `tenures` and `changes`
-reject `--fresh` with `invalid_argument` and exit 2. Turns always read their source copy.
-The five entity lists default to 20 with cursor paging; event changes default to 100
+reads the caller's source; strictly indexed `programs`, `sessions`, `tenures`,
+`changes` and `health` reject `--fresh` with `invalid_argument` and exit 2. Turns always
+read their source copy.
+The paged entity lists default to 20; event changes default to 100
 and report retention resets. Explicit larger limits have no ceiling; message bodies
 require `body=True` or `--body`. Every answer carries `as_of`, coverage and stale reasons.
 K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses without resume, and Meta reads `ended` / `force_closed` with the latch decider until explicit operator reopen clears it.
@@ -134,6 +160,9 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | `session.closed`, `session.forgotten`, `session.captured` | `Meta._plan`, `_forgotten_outside_history`, hourly `_history_facts` | `engine_events` readers | Typed event with `holds.decider` `{kind, ref}` | Who closed or forgot a session, as the card or History records it; `unknown` when neither does |
 | Claims: tenure, base, watch | `holds.claims_of` over index rows, Seats' holders and owned watches | `Meta.claims` | Typed claim, `admitted: False` | That a session should stay; not a hold until its owner admits it |
 | Feed cursor, source coverage and program version | `Meta.step` / `index`; keeper heartbeat | Meta readers | Typed database / coverage fields | What feeds were observed; not a per-session, all-stores completion receipt |
+| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`; W1-F2 consumers | One pure dict in six groups | Each fact separately; never a coarse boolean or a second FSM |
+| Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)`, W1-F2 consumers | Frozen set | Which phases are live; an unknown card is never live |
+| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | W1-F2 mutating callers | Typed `{ok: True/False/None, holder, refusal}` | Whether a session still holds the scope; `None` when unreadable |
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
@@ -142,7 +171,8 @@ Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/engine/meta/rules.py:RunningOwners,session_socket,conductor_now,leg_status,socket_marks,landing_attribution,landing_counts`;
 `scripts/engine/meta/holds.py:decider,claims_of`; `scripts/engine/meta/opencode.py:observe`;
 `scripts/conductor_bookkeeping.py:state_adapter,project_state,_record_start_id,_Tree.record_row`;
-`scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`.
+`scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`;
+`scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound`.
 
 ## The database and observation path
 

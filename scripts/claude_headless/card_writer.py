@@ -50,7 +50,7 @@ def _forgotten(record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The one Claude writer of card/1 from stored facts: map settlement holds and advisories, emit additive episode.consumed and work.unconsumed_inputs (P2 rev 2.7), keep turn.state idle after primary_turn_open=False background waits, map last_outcome and record-only attention faults, and keep only what outlives a proved-gone process.,
+#   comment=The one Claude card/1 writer from stored facts: preserve settlement and consumed-input parity, keep background waits idle after the primary turn ends, and add has_run_dir to launch_failed faults so lifecycle distinguishes unspawned failures from resumable generations.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -68,7 +68,7 @@ def claude_card(record, *, live):
     ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic
     stamp (the session's ``seen_at``, never stored) is not on the record. A process this card says is alive reads
     ``unknown`` when it is not resident; ``session_card.from_claude_row`` applies the same rule to the live column at
-    read time."""
+    read time. Launch failures carry additive ``has_run_dir`` evidence; launch blocks keep their existing detail."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]
@@ -96,7 +96,10 @@ def claude_card(record, *, live):
     if isinstance(halt, dict) and halt.get('generation') == generation:
         faults.append({'code': 'quota_halt', 'detail': {'generation': generation, 'status': halt.get('status')}})
     if state in ('launch_blocked', 'launch_failed'):
-        faults.append({'code': state, 'detail': {'state': state}})
+        detail = {'state': state}
+        if state == 'launch_failed':
+            detail['has_run_dir'] = bool(record.get('run_dir'))
+        faults.append({'code': state, 'detail': detail})
     if record.get('settings_mismatch') and not record.get('last_input_uuid'):
         faults.append({'code': 'settings_mismatch', 'detail': {'initial': True}})
     if record.get('pending_escalations'):

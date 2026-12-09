@@ -51,9 +51,11 @@ import html
 import json
 import math
 import re
+from typing import Mapping
 
 from oc_binding import row_binding, row_session_id
 import session_card
+import session_kinds
 from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
 
@@ -1555,7 +1557,8 @@ def pause_now(record: dict | None, *, sealed_at: float | None = None, resumed_at
             "ended": {"by": ended[0], "at": ended[1]} if ended else None}
 
 
-def program_work(session: dict, program: str) -> bool:
+def program_work(session: dict, program: str, *,
+                 catalog: Mapping[str, session_kinds.SessionKind] | None = None) -> bool:
     """Whether a session's start is its program's own work (§5.2 (b)): launched with this program's own launch stamp
     (its ``program``), with a registered work or Conductor trait or a legacy non-Manager fork, never a
     session that only reads the program (a Manager's fork or forklift, a boom, the Desk, the inbox, the allocator: their
@@ -1564,7 +1567,7 @@ def program_work(session: dict, program: str) -> bool:
     if not program or program_handle(md.get("program")) != program_handle(program):
         return False
     kind = md.get("kind") or session.get("kind")
-    if not (has_trait(kind, "is_work") or has_trait(kind, "is_conductor")
+    if not (has_trait(kind, "is_work", catalog=catalog) or has_trait(kind, "is_conductor", catalog=catalog)
             or (kind == "fork" and md.get("fork_source") != "manager")):
         return False
     if md.get("fork_source") == "manager" or md.get("forklift"):
@@ -1577,14 +1580,17 @@ def program_work(session: dict, program: str) -> bool:
 #   id=engine-meta@worked_at,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U03 (2UPBBM §5.2, A1 of INI0Z6): Program Core's reading of a program's real work, the work end of a pause: the newest of a leg's dispatched_at (its socket node's created time as the record gives it) and the start of a program session (program_work: the program's own launch stamp, as Conductor, seat, helper or Conductor's fork; never a boom, a Manager's fork or forklift, the Desk or the inbox). started_at and landed_at never enter it (the keeper pass's own clock); a time Program Core did not read from the record never ends a pause. None with none.,
+#   comment=Newest authored leg dispatch or qualifying member birth for pause termination; never keeper observation clocks. Hoist the immutable session-kind catalog once for nonempty members and perform no catalog stat for empty members.,
 # ]
 def worked_at(legs, members, program: str) -> float | None:
     """The newest record time of this program's real work (§5.2): its legs' ``dispatched_at`` (each socket node's
     created time) and the ``created`` time of each member ``program_work`` counts; never a leg's ``started_at`` or
-    ``landed_at``, which the keeper's pass stamps when it first reads a marker. None when there is none."""
+    ``landed_at``, which the keeper's pass stamps when it first reads a marker. Hoist one catalog read
+    for all members, and none when empty. None when there is no qualifying time."""
     times = [leg.get("dispatched_at") for leg in legs or ()]
-    times += [m.get("created") for m in members or () if program_work(m, program)]
+    member_rows = tuple(members or ())
+    catalog = session_kinds.catalog() if member_rows else None
+    times += [m.get("created") for m in member_rows if program_work(m, program, catalog=catalog)]
     found = [float(t) for t in times if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0]
     return max(found) if found else None
 
@@ -1622,7 +1628,7 @@ def pause_problems(pause: dict | None, *, busy=(), lost: dict | None = None) -> 
 #   id=engine-meta@program_status,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=A program's status, read over its records (spec VXED27 §4, JRXE4M, as U03 2UPBBM §5.2 amends it), the one status reading oc_seal_status's words (status_word, record_finished) and the seal's outcome decide through: sealed from its lifecycle (liveness after a seal is moot); UNKNOWN when its pause record cannot be read (pause_now's unknown); paused while a pause is in force (pause_now); running while a leg is open or a member is busy; halted or done from the 📇 card's verdict (card_verdict: its current Result), else the root's quick_state (seeded reads running); UNKNOWN otherwise. Without pause, exactly the answer before U03.,
+#   comment=Normative eight-row program status precedence: sealed, unread pause, paused, canonical open work, card verdict, seeded quick state, named quick state, UNKNOWN. Meta excludes retired Conductors before supplying open_work.,
 # ]
 def program_status(lifecycle_: dict | None, *, open_work: bool, card: dict | None = None,
                    quick_state: str | None = None, pause: dict | None = None) -> str:
@@ -1669,39 +1675,12 @@ SESSION_STATES = ("starting", "open", "closed", "ended")
 #   id=engine-meta@session_state,
 #   slice_labels=opc-engine,opc-session-lifecycle,opc-addressing,
 #   kind=ast,
-#   comment=Project lifecycle from the one card phase: unknown stays unwritten; operator_force_closed ends it with force_closed before forgotten or archived; fresh-socket absence ends it; owner-gone Claude and unoccupied unlatched Neon done or attention remain closed and resumable.,
+#   comment=Delegate lifecycle directly to session_card.lifecycle_state: unknown stays unwritten, live executions stay open, unspawned failed launches and unattached absent Neon sessions end, and valid closed generations remain resumable.,
 # ]
 def session_state(card: dict | None, *, archived: bool = False,
                   fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
-    """Lifecycle truth table, distinct from PHASE_READINGS and native Send admission."""
-    if fresh_socket_gone:
-        return "ended", "fresh_socket_gone"
-    ph = session_card.phase(card)
-    if not isinstance(card, dict) or card.get("format") != "card/1" or ph == "unknown":
-        return None, None
-    if card.get("operator_force_closed"):
-        return "ended", "force_closed"
-    forgotten = card.get("forgotten") or {}
-    reason = "trimmed" if (forgotten.get("decider") or {}).get("kind") == "history" else "forgotten"
-    if forgotten:
-        return "ended", reason
-    if archived:
-        return "ended", "archived"
-    if ph == "gone":
-        return "ended", reason
-    if ph == "starting":
-        return "starting", None
-    if ph in ("running", "waiting", "recovering"):
-        return "open", None
-    runtime, process = card.get("runtime"), (card.get("process") or {}).get("state")
-    if runtime == "claude" and process == "absent":
-        return "closed", None
-    if (runtime == "neon" and process == "absent" and not session_card.socket_occupied(card)
-            and ph in ("done", "attention")):
-        return "closed", None
-    if runtime == "opencode" and (card.get("close") or {}).get("state") == "closed":
-        return "closed", None
-    return "open", None
+    """The public Meta home of the sole pure card lifecycle truth table."""
+    return session_card.lifecycle_state(card, archived=archived, fresh_socket_gone=fresh_socket_gone)
 
 
 def _phase_of(card, stalled: bool, watched) -> str:
@@ -1711,8 +1690,7 @@ def _phase_of(card, stalled: bool, watched) -> str:
         return "unknown"
     if stalled:
         card = {**card, "writer": {**(card.get("writer") or {}), "stalled": True}}
-    phase = session_card.phase(card)
-    return "waiting" if phase == "done" and isinstance(watched, int) and watched > 0 else phase
+    return session_card.effective_phase(card, watched_count=watched)
 
 
 # @beacon[

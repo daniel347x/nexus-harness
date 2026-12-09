@@ -49,6 +49,17 @@ SIGNAL = {'owner', 'state', 'native_session_state', 'native_state_required', 'pe
           'background_tasks', 'background_level_known', 'primary_turn_open'}
 
 
+@pytest.mark.parametrize('state,run_dir,detail', [
+    ('launch_failed', None, {'state': 'launch_failed', 'has_run_dir': False}),
+    ('launch_failed', '/tmp/g000002', {'state': 'launch_failed', 'has_run_dir': True}),
+    ('launch_blocked', None, {'state': 'launch_blocked'}),
+])
+def test_w1_f1_launch_failure_run_directory_evidence(state, run_dir, detail):
+    record = {'execution_id': CC, 'state': state, 'owner': 'gone', 'generation': 0, 'run_dir': run_dir}
+    card = claude_card(record, live=(0, None, 0, None))
+    assert next(f['detail'] for f in card['faults'] if f['code'] == state) == detail
+
+
 def _harvest():
     """Every literal dict in the Claude test files that reads as a host record (``owner`` and another record key)."""
     files = sorted(glob.glob(str(SCRIPTS / 'test_*claude*.py')) + glob.glob(str(SCRIPTS / 'claude_headless' /

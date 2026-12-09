@@ -17,6 +17,103 @@ from engine.store import FILE_NAME, Store
 T0 = 1_800_000_000.0
 
 
+def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once():
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    cards = [make_card1("cc-unspawned", owner_gone=True, generation=0,
+                        faults=[{"code": "launch_failed", "detail": {}}]),
+             make_card1("agy-4540416c", owner_gone=True, native_id=None),
+             make_card1("agy-resumable", owner_gone=True, native_id="native-ok")]
+    store = make_meta_store(sessions=cards)
+    with store.write("meta") as tx:
+        for c in cards:
+            tx.execute("UPDATE meta_sessions SET state='closed', end_reason=NULL, ended_at=NULL WHERE id=?", (c["id"],))
+        index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
+    _, feeds, _ = build(registry=[])
+    meta = Meta(store, feeds=feeds, clock=lambda: T0)
+    assert meta.session("cc-unspawned", index_only=True).lifecycle_state == "ended"
+    assert meta.session("cc-unspawned", index_only=True).end_reason == "launch_failed"
+    assert meta.session("agy-4540416c", index_only=True).lifecycle_state == "ended"
+    assert index.session(store, "agy-4540416c")["state"] == "closed"
+    assert meta.step(T0)["errors"] == []
+    for sid, reason in (("cc-unspawned", "launch_failed"), ("agy-4540416c", "no_native_id")):
+        assert (index.session(store, sid)["state"], index.session(store, sid)["end_reason"]) == ("ended", reason)
+    assert index.session(store, "agy-resumable")["state"] == "closed"
+    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
+    versions = {c["id"]: index.session(store, c["id"])["version"] for c in cards}
+    statements = []
+    store.db.set_trace_callback(statements.append)
+    assert meta.step(T0 + 5)["errors"] == []
+    assert versions == {c["id"]: index.session(store, c["id"])["version"] for c in cards}
+    assert not any("INTO meta_sessions" in s or "UPDATE meta_sessions" in s for s in statements)
+
+
+def test_w1_f1_reclassification_resumes_committed_cursor_after_crash(monkeypatch):
+    import engine.meta as module
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    store = make_meta_store(sessions=[make_card1(f"agy-{n}", owner_gone=True, native_id=None) for n in range(3)])
+    with store.write("meta") as tx:
+        tx.execute("UPDATE meta_sessions SET state='closed', end_reason=NULL, ended_at=NULL")
+        index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
+    _, feeds, _ = build(registry=[])
+    meta = Meta(store, feeds=feeds, clock=lambda: T0)
+    monkeypatch.setattr(module, "BATCH", 1)
+    original = index.set_cursor
+    calls = []
+
+    def cursor(tx, key, value, **kwargs):
+        if key == "sessions.lifecycle_a1_fix1":
+            calls.append(value)
+            if len(calls) == 2:
+                raise RuntimeError("simulated keeper crash")
+        return original(tx, key, value, **kwargs)
+
+    monkeypatch.setattr(index, "set_cursor", cursor)
+    with pytest.raises(RuntimeError, match="simulated keeper crash"):
+        meta.step(T0)
+    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "agy-0"
+    first_version = index.session(store, "agy-0")["version"]
+    assert index.session(store, "agy-1")["state"] == "closed"
+    monkeypatch.setattr(index, "set_cursor", original)
+    assert meta.step(T0 + 5)["errors"] == []
+    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
+    assert index.session(store, "agy-0")["version"] == first_version
+    assert all(index.session(store, f"agy-{n}")["state"] == "ended" for n in range(3))
+
+
+def test_w1_f1_program_execution_excludes_retired_conductor_and_shared_listing(monkeypatch):
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+    old = make_card1("ses_old", phase="waiting", program=P)
+    current = make_card1("ses_current", program=P)
+    current["turn"]["boundary_at"] = {"at": T0 - 1}
+    store = make_meta_store(
+        sessions=[{"id": old["id"], "program": P, "recency": T0 + 100, "facts": {"card1": old}},
+                  {"id": current["id"], "program": P, "created": T0 - 20, "recency": T0 - 10,
+                   "facts": {"card1": current}}],
+        programs=[{"handle": P, "kind": "full", "records": {"card": {"state": "done"}}}],
+        tenures=[{"program": P, "number": 1, "session": old["id"]},
+                 {"program": P, "number": 2, "session": current["id"]}])
+    meta = Meta(store, feeds={}, clock=lambda: T0)
+    view = meta.program(P, index_only=True)
+    assert view.status == "done" and view.turn_live is False and view.active_sessions == ()
+    assert view.quiet_since == T0 - 1 and view.conductor["turn_live"] is False
+    with store.write("meta") as tx:
+        row = index.session(store, current["id"])
+        index.put_sessions(tx, [{**row, "facts": {**row["facts"], "watched": 1}}])
+    watched = meta.program(P, index_only=True)
+    assert watched.status == "running" and watched.turn_live is True and watched.quiet_since is None
+    assert watched.active_sessions == (current["id"],) and watched.conductor["phase"] == "waiting"
+    listing = meta._listing
+    calls = []
+
+    def shared(coverage):
+        calls.append(coverage)
+        return listing(coverage)
+
+    monkeypatch.setattr(meta, "_listing", shared)
+    assert meta.programs()[0].active_sessions == (current["id"],)
+    assert len(calls) == 1
+
+
 def test_w1_schema6_normalizes_v5_sockets_and_adds_lifecycle():
     store = Store.memory()
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])

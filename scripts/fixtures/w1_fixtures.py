@@ -6,13 +6,14 @@ from engine.meta import Meta, index, rules
 from engine.store import Store
 
 T0 = 1_800_000_000.0
+_UNSET = object()
 
 
 def make_card1(sid, *, runtime=None, phase="done", lifetime_class="job", process_state="alive",
                owner_gone=False, occupied=False, archived=False, forgotten=False, close_state=None,
                decider=None, operator_force_closed=None, program=None, socket=None, parent=None, role=None, labels=None, version=1,
-               updated_at=T0) -> dict:
-    """A constructor-valid card for every runtime and phase, with an optional force-close latch; no host I/O."""
+               updated_at=T0, native_id=_UNSET, generation=_UNSET, faults=()) -> dict:
+    """A constructor-valid card with resumable runtime defaults and explicit failed-launch overrides; no host I/O."""
     runtime = runtime or {"claude": "claude", "antigravity": "neon", "opencode": "opencode"}[rules.backend_of(sid)]
     labels = dict(labels or {})
     labels.update({k: v for k, v in {"program": program, "socket": socket, "parent_seat": parent,
@@ -36,8 +37,11 @@ def make_card1(sid, *, runtime=None, phase="done", lifetime_class="job", process
         process["state"], turn["state"] = "unknown", "unknown"
     elif phase not in ("done", "gone"):
         raise ValueError("phase must be a canonical card phase")
+    resolved_native_id = (f"native-{sid}" if runtime == "neon" else None) if native_id is _UNSET else native_id
+    resolved_generation = (None if runtime == "opencode" else 1) if generation is _UNSET else generation
     built = session_card.card(
-        id=sid, runtime=runtime, lifetime_class=lifetime_class,
+        id=sid, runtime=runtime, lifetime_class=lifetime_class, native_id=resolved_native_id,
+        generation=resolved_generation, faults=faults,
         identity={"program": program, "socket": socket, "parent": parent, "role": role}, labels=labels,
         process=process, turn=turn, episode=episode, work=work,
         schedule={"coverage": "complete"}, close={"state": close_state or "none",
