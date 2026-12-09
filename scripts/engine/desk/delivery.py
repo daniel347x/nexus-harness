@@ -111,10 +111,10 @@ def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=Fa
 #   id=engine-desk@DeliverySeam,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback that can advance only its own busy-refused ID within one call; persisted bindings remain query-only. Manager pass-ups and notices always ask the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
+#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends require a numeric Desk label before invoking oc_steer and bind exact identity and hash through an attempt-fenced callback that can advance only its own busy-refused ID within one call; persisted bindings remain query-only. Manager pass-ups and notices always ask the primary without impersonating a Manager. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
 # ]
 class DeliverySeam:
-    """Own delivery effects and steer receipts, not ruling authority or the retiring legacy CLI helpers."""
+    """Own Desk effects and attempt-local retries; default transport uses numeric Desk identity, never Manager authority."""
 
     def __init__(self, desk: Desk, *, seats: Seats | None = None, steer_fn=None, look_fn=None,
                  standing_fn=None, extra_guard=None):
@@ -247,8 +247,14 @@ class DeliverySeam:
                 "via": voice.get("via"), "rules": rules, "nnn": nnn, "who": who}, voice["kind"]
 
     def _direct(self, row, at):
+        """Send as the numbered Desk, never a detached caller's implicit Manager identity."""
         import oc_steer
         label, _ = self._voice(row)
+        if self.steer_fn is None and label["nnn"] is None:
+            return self._settle(
+                row["delivery_key"], "failed", at, attempt=row["attempt_seq"], native="failed",
+                detail=f"NOT SENT: missing or invalid numeric Desk label {label['who']['label']!r};"
+                       " expected Desk-NNN before invoking oc_steer.", clear_binding=True)
         # A short-lived input file is only the existing steer's text input, not a second delivery store.
         with tempfile.TemporaryDirectory(prefix="desk-send-") as folder:
             path = Path(folder) / "message.txt"

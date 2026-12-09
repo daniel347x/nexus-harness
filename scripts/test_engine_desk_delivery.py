@@ -62,12 +62,12 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
     record = live(101, role="conductor", labels={"kind": "conductor"}, primary_turn_open=False)
     host = BoundaryHost(tmp_path, record)
     host.dispatches, host.busy_once, host.on_busy = [], False, None
-    caller = {"kind": "desk", "label": "Desk", "conversation": SESSION, "reply": None}
+    caller = {"kind": "unknown", "label": None, "conversation": None, "reply": None}
     conv = {"id": record["execution_id"], "backend": "claude", "numbers": ["401"], "title": "",
             "status": "idle", "busy": False, "active_at": NOW / 1000}
     state = oc_managers.assemble((401, {"uuid": "fixture-manager-dock"}), {}, {conv["id"]: conv},
                                 {"claude": True, "opencode": True},
-                                {**caller, "kind": "session", "label": "The fixture sender"})
+                                dict(caller))
 
     async def manager_state(**kwargs):
         return state
@@ -77,6 +77,11 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
 
     async def no_resume(*args, **kwargs):
         return False
+
+    verify_calls = []
+    async def no_manager_identity(*args, **kwargs):
+        verify_calls.append((args, kwargs))
+        pytest.fail("A detached Desk deliverer tried to verify a Manager identity.")
 
     async def queue_event(*args, **kwargs):
         return None
@@ -104,9 +109,11 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
     monkeypatch.setattr(oc_claude, "connect", lambda *args, **kwargs: host)
     monkeypatch.setattr(oc_steer, "program_digest", lambda args, eid, text, who: (text, None))
     monkeypatch.setattr(oc_steer, "may_resume", no_resume)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda args: ("401", "fixture"))
+    monkeypatch.setattr(oc_steer, "verify_manager_session", no_manager_identity)
     monkeypatch.setattr(oc_allocator_queue, "steer_event", queue_event)
     monkeypatch.setattr(oc_steer, "record_steer", record_steer)
-    return SimpleNamespace(host=host, record=record, seen=seen)
+    return SimpleNamespace(host=host, record=record, seen=seen, caller=caller, verify_calls=verify_calls)
 
 
 @pytest.mark.parametrize("transport_kind", ["real_claude", "injected"])
@@ -229,6 +236,8 @@ def test_default_direct_manager_deliveries_ask_primary_and_bind_before_send(
     assert ns.queue and ns.desk == "001"
     assert len(transport.host.sent) == 1
     assert oc_steer.DESK_PERMISSION not in transport.host.sent[0]
+    assert transport.caller["kind"] == "unknown" and transport.verify_calls == []
+    assert "Manager-Session-" not in transport.host.sent[0]
 
 
 @pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "returned"])
@@ -248,31 +257,48 @@ def test_default_direct_program_voice_and_permission(desk, ruling_payload, defau
     assert ns.rules == voice["rules"] == rules and ns.asks != rules
     assert ns.under == voice["under"] == (oc_steer.DESK_PERMISSION if rules else None)
     assert len(transport.host.sent) == 1
+    assert transport.caller["conversation"] is None and transport.verify_calls == []
+    assert "Manager-Session-" not in transport.host.sent[0]
 
 
 @pytest.mark.parametrize("run_label,voice_label,number", [
     (None, None, None), ("Desk", None, None), ("Desk-unknown", None, None),
     (None, "Desk-unknown", None), ("Desk-017", None, "017"), (None, "Desk-023", "023"),
+    ("Desk-000", None, "000"), (None, "Desk-1", "1"),
 ])
-@pytest.mark.parametrize("outcome", ["decided", "to-manager"])
-def test_default_direct_nullable_labels_never_pass_a_noninteger_desk(
+@pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "returned", "to-manager", "card_notice"])
+def test_default_direct_numeric_labels_or_definite_pre_send_failure(
         desk, ruling_payload, default_direct_transport, run_label, voice_label, number, outcome):
     seed_run(desk)
-    _, delivery, _ = issue(desk, ruling_payload, outcome=outcome)
+    if outcome == "card_notice":
+        issue(desk, ruling_payload, outcome="to-dan")
+        _, delivery = desk.finish_run(RUN, card_notice_payload={"message_text": "One card notice."}, now_ms=NOW)
+    else:
+        _, delivery, _ = issue(desk, ruling_payload, outcome=outcome)
     with desk.store.write("desk") as tx:
         tx.execute("UPDATE desk_runs SET desk_label=?", (run_label,))
         tx.execute("UPDATE desk_deliveries SET voice_label=?", (voice_label,))
-        if outcome == "to-manager":
+        if outcome in ("to-manager", "card_notice"):
             tx.execute("UPDATE desk_deliveries SET target_address='role:primary'")
     transport = default_direct_transport
     transport.host.key = delivery["delivery_key"]
-    if outcome == "to-manager":
+    if outcome in ("to-manager", "card_notice"):
         transport.record["role"] = "Manager"
     result = DeliverySeam(desk).deliver(delivery["delivery_key"], now_ms=NOW)
-    assert result.state == "delivered", result.row["receipt_text"]
-    ns, = transport.seen
-    assert ns.desk == number
-    assert len(transport.host.sent) == 1
+    assert transport.caller["kind"] == "unknown" and transport.caller["conversation"] is None
+    assert transport.verify_calls == []
+    if number is None:
+        assert result.state == "failed" and result.row["delivery_native_state"] == "failed"
+        assert "numeric Desk label" in result.row["last_error"]
+        assert result.row["receipt_text"].startswith("NOT SENT:")
+        assert result.row["dispatched_message_id"] is None and result.row["retry_count"] == 1
+        assert transport.seen == [] and transport.host.sent == [] and transport.host.dispatches == []
+    else:
+        assert result.state == "delivered", result.row["receipt_text"]
+        ns, = transport.seen
+        assert ns.desk == number
+        assert len(transport.host.sent) == 1
+        assert "Manager-Session-" not in transport.host.sent[0]
 
 
 def test_delivery_module_has_no_legacy_desk_dependency():
