@@ -111,7 +111,7 @@ def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=Fa
 #   id=engine-desk@DeliverySeam,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback; Manager pass-ups and notices always ask the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
+#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback that can advance only its own busy-refused ID within one call; persisted bindings remain query-only. Manager pass-ups and notices always ask the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
 # ]
 class DeliverySeam:
     """Own delivery effects and steer receipts, not ruling authority or the retiring legacy CLI helpers."""
@@ -204,23 +204,30 @@ class DeliverySeam:
                                self.standing_fn, clear=True)
 
     def _on_dispatch(self, row, at):
+        """Bind once, then replace only this callback's own busy-refused ID under the same attempt and validity."""
+        bound_mid = None
         def bind(info):
+            nonlocal bound_mid
             with self.store.write("desk") as tx:
                 if self.extra_guard is not None:
                     with self.store.read_snapshot() as snap:
                         if not self.extra_guard(snap):
                             raise DeliveryFenced("Desk's injected delivery predicate no longer holds")
+                ownership = (" AND state='claimed' AND dispatched_message_id IS NULL" if bound_mid is None
+                             else " AND state='dispatched' AND dispatched_message_id=?")
+                previous = () if bound_mid is None else (bound_mid,)
                 changed = tx.execute(
                     "UPDATE desk_deliveries SET state='dispatched', dispatched_session=?, dispatched_backend=?,"
                     " dispatched_message_id=?, message_sha256=COALESCE(?,message_sha256), dispatched_at_ms=?,"
-                    " updated_at_ms=? WHERE delivery_key=? AND attempt_seq=? AND state='claimed'"
-                    " AND dispatched_message_id IS NULL AND legacy_imported=0 AND " + VALIDITY_SQL,
+                    " updated_at_ms=? WHERE delivery_key=? AND attempt_seq=?" + ownership
+                    + " AND legacy_imported=0 AND " + VALIDITY_SQL,
                     (info["conversation"], info["backend"], info["message_id"], info.get("message_sha256"),
-                     at, at, row["delivery_key"], row["attempt_seq"])).rowcount
+                     at, at, row["delivery_key"], row["attempt_seq"], *previous)).rowcount
                 if not changed:
                     raise DeliveryFenced(f"Desk delivery attempt no longer owns {row['delivery_key']}")
                 tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE delivery_key=?",
                            (row["delivery_key"],))
+            bound_mid = info["message_id"]
         return bind
 
     def _voice(self, row):
