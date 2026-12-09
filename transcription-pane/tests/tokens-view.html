@@ -16,7 +16,7 @@
   const errors=[];window.addEventListener('error',e=>errors.push(e.message));window.addEventListener('unhandledrejection',e=>errors.push(String(e.reason)));
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
   // ?shot=pivot|dock|burn stops the run there, leaving that state alone on screen for a Chrome screenshot
-  // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/tokens-view.html?shot=dock).
+  // (bash scripts/headless_chrome.sh --window-size=1400,1000 --screenshot=… …/tokens-view.html?shot=dock).
   const SHOT=new URLSearchParams(location.search).get('shot'),alone=(node,lift)=>{for(const n of [...document.body.children])if(n!==node)n.style.display='none';
     if(lift){const box=document.createElement('div');box.className='tk';box.style.width='1340px';box.append(node);document.body.prepend(box);}scrollTo(0,0);};   // a screenshot is of the page's top
   const A=await (await fetch('fixtures/tokens/answers.json')).json();

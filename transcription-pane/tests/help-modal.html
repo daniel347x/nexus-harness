@@ -26,7 +26,7 @@
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  // ?shot=desk|phone stops with the modal open, for a Chrome screenshot (chrome --headless=new --screenshot …): w and h size
+  // ?shot=desk|phone stops with the modal open, for a Chrome screenshot (bash scripts/headless_chrome.sh --screenshot=… …): w and h size
   // the frame; tab, sec and open (entry ids, comma-separated) choose what shows; fold=1 folds At a glance; y scrolls the
   // section (the whole Help on the phone); chip=N presses the open section's Nth jump chip; term=N shows the Nth term's
   // definition. <body data-shot> then carries the scroller's height/viewport@position, for a script that pages through.
