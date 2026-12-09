@@ -214,10 +214,13 @@
     //   id=opc-pane@paintReaping,
     //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
-    //   comment=Paint P3 §4.8's reaping line in the shared desktop/phone Programs health strip (#sessions-reaping) from host health.lifecycle (resident, past_grace) and watch queue Meta.reaping (items_open, oldest_item_s); hides in History or when no reaping block is carried.,
+    //   comment=Paint shared desktop and phone reaping telemetry using numeric close/release counts and boolean durability faults, never Room lists; active faults and unavailable evidence remain prominent and non-green outside History.,
     // ]
     function paintReaping(reaping) {
       const line=$('sessions-reaping');if(!line)return;
+      if(!state.archive && (!reaping || typeof reaping!=='object') && paintReaping.lastFault) {
+        reaping={...paintReaping.lastFault,available:false};
+      }
       if(state.archive || !reaping || typeof reaping!=='object') {
         line.textContent='';line.title='';line.hidden=true;return;
       }
@@ -235,7 +238,19 @@
         const age=oldest!==null?Math.round(oldest)+' s':items===0?'none':'unknown';
         text=`Reaping: resident ${resN!==null?resN:'unknown'} · past grace ${pastN!==null?pastN:'unknown'} · watch items ${items!==null?items:'unknown'} · oldest ${age}`;
       }
+      const warnings=[];
+      if(Number.isSafeInteger(reaping.close_stuck) && reaping.close_stuck>0)warnings.push(`close stuck ${reaping.close_stuck}`);
+      if(Number.isSafeInteger(reaping.release_stuck) && reaping.release_stuck>0)warnings.push(`release stuck ${reaping.release_stuck}`);
+      if(reaping.host_durability_unhealthy===true)warnings.push('host durability unhealthy');
+      if(reaping.available===false)warnings.push('close evidence unavailable');
+      const degraded=warnings.length>0 || reaping.degraded===true;
+      paintReaping.lastFault=degraded?reaping:null;
+      if(warnings.length)text+=' · ⚠ '+warnings.join(' · ');
       const details=[text];
+      if(reaping.closes_in_flight && typeof reaping.closes_in_flight==='object' && !Array.isArray(reaping.closes_in_flight)) {
+        const counts=Object.entries(reaping.closes_in_flight).filter(([,v])=>Number.isSafeInteger(v)).map(([k,v])=>`${k}: ${v}`);
+        if(counts.length)details.push('terminating · '+counts.join(', '));
+      }
       if(reaping.resident && typeof reaping.resident==='object' && !Array.isArray(reaping.resident)) {
         const parts=Object.entries(reaping.resident).filter(([,v])=>Number.isFinite(v) && v>0).map(([k,v])=>`${k}: ${v}`);
         if(parts.length)details.push('resident by class · '+parts.join(', '));
@@ -243,7 +258,10 @@
       if(reaping.past_grace && typeof reaping.past_grace==='object' && Number.isSafeInteger(reaping.past_grace.without_item)) {
         details.push('past grace without item: '+reaping.past_grace.without_item);
       }
-      line.textContent=text;line.title=details.join('\n');line.hidden=!text;
+      line.style.color=degraded?'#d58b17':'';
+      line.style.fontWeight=degraded?'700':'';
+      line.setAttribute('role','status');
+      line.textContent=text;line.title=details.join('\n');line.hidden=!text && !degraded;
     }
     function warn(field) { if(!state.warnings.has(field)){state.warnings.add(field);globalThis.console?.warn?.('History display metadata unavailable: '+field);} }
     function listField(value,field) {if(value==null)return [];if(Array.isArray(value))return value;warn(field);return [];}

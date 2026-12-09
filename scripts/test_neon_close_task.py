@@ -361,12 +361,8 @@ def test_reconstruct_only_marks_the_close_until_the_post_serve_act(feed, monkeyp
         feed.scan_schedule_prefix = no_background_work
         await feed.start()
         try:
-            if reason == 'reconstruct':
-                task = feed.close_tasks[session.sid]
-                assert not task.done() and process.returncode is None
-            else:
-                assert not feed.close_tasks  # failed setup is handed to the paced collector after serve
-                task = None
+            task = feed.close_tasks[session.sid]
+            assert not task.done() and process.returncode is None  # both paths wait for serve, not a private collector
             feed.host.server = SimpleNamespace()
             close_task.served(feed.host)
             task = task or close_task.start(feed, adopted, first_step='terminate')
@@ -1331,7 +1327,8 @@ def test_close_task_census_skips_redundant_scans_when_clean_and_rescans_when_nee
             procs = [{'pid': 919191, 'start_ticks': '77', 'state': 'S'}] if orphan_present[0] else []
             return {'processes': procs, 'defunct_children': [], 'lock_holders': []}
 
-        def clear_orphans(r):
+        def clear_orphans(r, *, exclude_pids=()):
+            assert os.getpid() in exclude_pids
             orphan_calls.append(r)
             orphan_present[0] = False
             return [{'pid': 919191, 'start_ticks': '77', 'outcome': 'ended'}]
@@ -1465,7 +1462,8 @@ def test_close_task_census_followup_failure_keeps_orphan_item_open_and_finishes_
                 'lock_holders': [],
             }
 
-        def fake_end_orphans(record):
+        def fake_end_orphans(record, *, exclude_pids=()):
+            assert os.getpid() in exclude_pids
             if fail_step == 'end_orphans':
                 raise subprocess.CalledProcessError(returncode=2, cmd=['census.py'], stderr='orphan scan failed')
             return [{'pid': 919192, 'start_ticks': '55', 'outcome': 'ended'}]

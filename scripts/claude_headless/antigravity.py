@@ -3215,7 +3215,7 @@ class Runtime:
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 if (session.record.get('close') or {}).get('state') != 'closing' and not session.record.get('close_pending'):
                     session.ready.set()
-            if session.record.get('close_pending') == 'reconstruct':
+            if session.record.get('close_pending') in ('reconstruct', 'setup_failed', 'abandoned'):
                 from . import close_task
                 evidence = session.record.get('owner_evidence') or {}
                 close_task.start(self, session,
@@ -4602,6 +4602,9 @@ class Runtime:
             return True
         if record.get('close_pending'):
             return True
+        release = record.get('release') or {}
+        if release.get('outstanding') or any(row.get('outstanding') for row in release.get('previous') or ()):
+            return True
         start_failure = record.get('start_failure')
         return isinstance(start_failure, dict) and not start_failure.get('closed')
 
@@ -4621,6 +4624,15 @@ class Runtime:
             ") "
             "ORDER BY host_uuid"
         ).fetchall()
+        releases = self.store.db.execute(
+            "SELECT body FROM agy_records WHERE kind='execution' AND record_key='' "
+            "AND (json_array_length(json_extract(body,'$.release.outstanding')) > 0 "
+            "OR EXISTS (SELECT 1 FROM json_each(body,'$.release.previous') "
+            "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0))").fetchall()
+        for (body,) in releases:
+            record = json.loads(body)
+            from . import close_task
+            close_task.reconstruct_releases(self, record)
         for (body,) in rows:
             self.reconstruct(json.loads(body), startup=True)
 
@@ -4662,11 +4674,13 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=At host start (Host.__init__ or reconstruct_startup), skip already-gone records untouched while backfill_tick fills warm ended/pipe lists in 20 ms slices; reattach owned, unknown, closing or failed-setup generations without replay, preserving proved settled spans and scheduling worker-thread full-prefix checks for adopted sessions.,
+    #   comment=Restore exited generation release obligations before the normal bounded ownership reconstruction; preserve engine close identity and unknown witnesses, reattach exact owners without replay, and leave completed gone records untouched.,
     # ]
     def reconstruct(self, record, *, startup=None):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
+        from . import close_task
+        close_task.reconstruct_releases(self, record)
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
         if startup is None:
@@ -5566,11 +5580,11 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit a close under the command lock with typed decider/binding attestation through its durable closing record, then hand it to the host-owned close task; rejects legacy authority, refuses unattested/forbidden deciders on forced closes, latches an operator force-close (dan/manager) on the record so resume needs an explicit reopen, never cancels on caller timeout, and answers with card/1.,
+    #   comment=Execute exact generation engine close requests idempotently with the shared in-lock pure gate and deferred native writer; preserve legacy operator decider fences, forced latch and shielded wait. Engine replies never wait for process exit and handover cancels recovery only after admission.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
-                    decider=None, binding=None, timeout=30.0, _internal_mode=None, **extra):
-        """Admission is the only refusal point; the host owns every step after the durable closing record."""
+                    decider=None, binding=None, timeout=30.0, _internal_mode=None, close_id=None, mode=None, **extra):
+        """One close owner for the frozen engine wire and the retained operator interface."""
         from .host import SendBusy
         from . import close_task
         from .card_writer import neon_card
@@ -5580,6 +5594,34 @@ class Runtime:
             raise ValueError('authority is replaced by decider')
         if extra:
             raise ValueError('unexpected close parameters')
+        if close_id is not None or mode is not None:
+            decided = close_task.validate_request(execution_id, generation, close_id, mode, decider)
+            sid = host_id(execution_id)
+            session = self.sessions.get(sid)
+            lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+            async with lock:
+                session = self.sessions.get(sid)
+                record = session.record if session is not None else self.store.agy_get('execution', sid)
+                if record is None or record.get('execution_id') != execution_id:
+                    raise ValueError('no such exact Antigravity execution')
+                source = self.store.agy_get('source', sid, record['generation']) or {}
+                card = neon_card(record, source=source)
+                prior = close_task.receipt(record, generation, close_id,
+                                          card=card if generation == record['generation'] else None)
+                if prior is not None:
+                    return prior
+                if record['generation'] != generation:
+                    raise ValueError('Antigravity generation does not match')
+                if session is None:
+                    session = Native(self, record, None, None)
+                    session.command_lock = lock
+                result = await close_task.admit(self, session, close_id=close_id, mode=mode, decided=decided)
+            if result['status'] == 'admitted':
+                status = await asyncio.shield(session._close_effect)
+                if status == 'preempted':
+                    return close_task.receipt(record, generation, close_id, status='preempted',
+                                              code=record['close']['preempted'])
+            return result
         sid = host_id(execution_id)
         if type(only_if_idle) is not bool or type(force) is not bool:
             raise ValueError('only_if_idle and force must be booleans')

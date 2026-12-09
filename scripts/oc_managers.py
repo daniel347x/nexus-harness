@@ -1071,10 +1071,10 @@ def workflowy_size_health() -> dict:
 #   id=oc-managers@reaping_health,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=The reaping line: Meta's stored watch queue count and oldest current age beside resident and past_grace from host health.lifecycle. Reuse the host connection's health; never scan sessions or ask for state, and show unavailable facts as unknown.,
+#   comment=Join resident and watch telemetry with Room close/release/durability evidence; project numeric browser counts separately from Room lists, warn on faults, and keep unreadable evidence visibly unavailable rather than green.,
 # ]
-def reaping_health(standing: dict | None, *, health: dict | None = None) -> dict:
-    """P3 §4.8's two owners, shown together without deriving host lifecycle counts in the caller."""
+def reaping_health(standing: dict | None, *, health: dict | None = None, room_health=None) -> dict:
+    """Read-only health projection; Room retains its lists and the browser receives counts."""
     if health is None:
         try:
             from oc_backend import connect
@@ -1089,10 +1089,49 @@ def reaping_health(standing: dict | None, *, health: dict | None = None) -> dict
     past_n = past.get("count") if isinstance(past, dict) else past
     oldest = queue.get("oldest_item_s")
     age = f"{oldest:.0f} s" if oldest is not None else "none" if queue.get("items_open") == 0 else "unknown"
+    if room_health is None:
+        try:
+            from engine.room import Room
+            with Room.open() as room:
+                room_health = room.health()
+        except Exception:
+            room_health = {}
+    data = room_health.get("data") if isinstance(room_health, dict) else None
+    closes = data.get("closes") if isinstance(data, dict) and room_health.get("ok") is True else None
+    available = (isinstance(closes, dict) and closes.get("populated_by") == "w1-g"
+                 and isinstance(closes.get("close_stuck"), list) and isinstance(closes.get("release_stuck"), list)
+                 and isinstance(closes.get("closes_in_flight"), dict)
+                 and isinstance(closes.get("host_durability"), dict))
+    durability = closes["host_durability"] if available else {}
+    available = available and durability.get("status") in ("ok", "degraded", "unhealthy", "unknown")
+    available = available and isinstance(durability.get("unhealthy"), list)
+    counts = closes["closes_in_flight"] if available else None
+    available = available and all(type(counts.get(rt)) is int and counts[rt] >= 0
+                                  for rt in ("claude", "neon", "opencode"))
+    stuck = len(closes["close_stuck"]) if available else None
+    releases = len(closes["release_stuck"]) if available else None
+    unhealthy = (durability["status"] in ("degraded", "unhealthy") or bool(durability["unhealthy"])) if available else None
+    warnings = []
+    if stuck:
+        warnings.append(f"⚠ close_stuck {stuck}")
+    if releases:
+        warnings.append(f"⚠ release_stuck {releases}")
+    if unhealthy:
+        warnings.append("⚠ host durability unhealthy")
+    if not available or durability.get("status") == "unknown":
+        warnings.append("⚠ close evidence unavailable")
+    telemetry_known = resident_n is not None and past_n is not None and type(queue.get("items_open")) is int
+    if not telemetry_known:
+        warnings.append("⚠ lifecycle telemetry unavailable")
+    line = (f"Reaping: resident {resident_n if resident_n is not None else 'unknown'}"
+            f" · past grace {past_n if past_n is not None else 'unknown'}"
+            f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}")
+    known = available and durability.get("status") != "unknown"
     return {"resident": resident, "past_grace": past, **queue,
-            "line": f"Reaping: resident {resident_n if resident_n is not None else 'unknown'}"
-                    f" · past grace {past_n if past_n is not None else 'unknown'}"
-                    f" · watch items {queue.get('items_open', 'unknown')} · oldest {age}"}
+            "close_stuck": stuck, "release_stuck": releases, "host_durability_unhealthy": unhealthy,
+            "closes_in_flight": dict(counts) if available else None,
+            "available": bool(known), "ok": known and telemetry_known and not warnings, "degraded": bool(warnings),
+            "line": line + (" · " + " · ".join(warnings) if warnings else "")}
 
 
 def _compact_store_item(item: dict) -> dict:
