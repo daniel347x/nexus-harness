@@ -14,6 +14,7 @@ import scratch_settings  # noqa: F401
 from dataclasses import replace
 import http.client
 import json
+import os
 from pathlib import Path
 import sys
 import threading
@@ -369,3 +370,34 @@ def test_w25r_reaping_line_from_fixture_lifecycle_and_watch_queue(cards_env):
     code, pre_h2 = http_req(httpd, 'GET', '/api/claude/sessions?details=0&native=0&role=Manager')
     assert code == 200
     assert pre_h2['reaping']['line'] == 'Reaping: resident unknown · past grace unknown · watch items 0 · oldest none'
+
+
+def test_autouse_private_engine_store_isolates_app_tests(tmp_path):
+    """Decision [ap:LHDD5Z] Fix 2: transcription-pane/tests/conftest.py isolates Store.open() and
+    oc_inbox_agent._SEATS inside tmp_path without any per-test OC_ENGINE_DIR fixture."""
+    import oc_inbox_agent
+
+    expected_dir = tmp_path / 'engine'
+    assert os.environ['OC_ENGINE_DIR'] == str(expected_dir)
+    assert os.environ['OC_ENGINE_SENDS'] == 'off'
+    assert 'OC_STANDING_ROLES' not in os.environ
+    assert oc_inbox_agent._SEATS == {}
+
+    home_engine = Path.home() / '.local' / 'state' / 'opencode-companion' / 'engine'
+    xdg_state = os.environ.get('XDG_STATE_HOME')
+    xdg_engine = Path(xdg_state) / 'opencode-companion' / 'engine' if xdg_state else None
+
+    with Store.open() as store:
+        assert store.path.parent == expected_dir
+        assert store.path.parent != home_engine
+        if xdg_engine is not None:
+            assert store.path.parent != xdg_engine
+        meta_index.ensure(store)
+        assert meta_index.present(store)
+
+    seats = oc_inbox_agent.seats()
+    assert seats.store.path.parent == expected_dir
+    assert seats.store.path.parent != home_engine
+    if xdg_engine is not None:
+        assert seats.store.path.parent != xdg_engine
+    assert set(oc_inbox_agent._SEATS) == {str(seats.store.path)}

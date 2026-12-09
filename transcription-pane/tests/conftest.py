@@ -6,6 +6,28 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def _private_engine_store(tmp_path, monkeypatch):
+    """No test may open the live engine store or read another declarations file: Store.open() finds its folder here
+    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise.
+
+    Parity with scripts/conftest.py:_private_engine_store: isolates OC_ENGINE_DIR, unsets OC_STANDING_ROLES, disables
+    live sends via OC_ENGINE_SENDS="off", and keeps oc_inbox_agent._SEATS per-test with stores closed on teardown."""
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import oc_inbox_agent
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
+    monkeypatch.setenv("OC_ENGINE_SENDS", "off")
+    opened: dict = {}
+    monkeypatch.setattr(oc_inbox_agent, "_SEATS", opened)
+    yield
+    for seats in opened.values():
+        seats.store.close()
+    opened.clear()
+
+
+@pytest.fixture(autouse=True)
 def no_live_neon_quota_reads(monkeypatch, tmp_path):
     """No ordinary unit test may spend a live Neon quota read (one global hourly allowance).
 
