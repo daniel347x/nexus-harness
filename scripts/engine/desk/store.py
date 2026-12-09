@@ -189,7 +189,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Finish reuses failed notices without requeuing a bound dispatch identity. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -576,6 +576,7 @@ class Desk:
 
     def finish_run(self, run_id: str, *, enroll_explain: bool = False, card_notice_payload: dict | None = None,
                    confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None]:
+        """Finish all accepted items and enroll cards or shown information; a bound notice stays query-only."""
         at = _now(now_ms)
         self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
         with self.store.write("desk") as tx:
@@ -592,7 +593,7 @@ class Desk:
             if card_notice_payload is not None and tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone():
                 if notice is None:
                     notice = self._new_delivery(tx, key, run_id, None, "card_notice", card_notice_payload, at)
-                elif notice["state"] == "failed":
+                elif notice["state"] == "failed" and notice["dispatched_message_id"] is None:
                     tx.execute("UPDATE desk_deliveries SET state='pending', updated_at_ms=? WHERE delivery_key=?",
                                (at, key))
                     notice = dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchone())

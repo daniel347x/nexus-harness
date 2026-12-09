@@ -313,6 +313,18 @@ def test_finish_refuses_unruled_items_and_rolls_back_run_state(desk):
     assert desk.store.read("SELECT * FROM desk_deliveries") == []
 
 
+def test_finish_never_requeues_a_notice_with_a_bound_dispatch_identity(desk, ruling_payload):
+    seed_run(desk)
+    issue(desk, ruling_payload, outcome="to-dan")
+    # A previously failed notice may be reused, but a bound dispatch must remain query-only.
+    with desk.store.write("desk") as tx:
+        desk._new_delivery(tx, "notice:" + RUN, RUN, None, "card_notice",
+                           {"message_text": "Cards"}, NOW)
+        tx.execute("UPDATE desk_deliveries SET state='failed', dispatched_message_id='bound' WHERE kind='card_notice'")
+    _, notice = desk.finish_run(RUN, card_notice_payload={"message_text": "Cards"}, now_ms=NOW+1)
+    assert notice["state"] == "failed" and notice["dispatched_message_id"] == "bound"
+
+
 def test_delivery_required_and_schema_constraints_rollback_counters(desk, ruling_payload):
     import sqlite3
     seed_run(desk)
