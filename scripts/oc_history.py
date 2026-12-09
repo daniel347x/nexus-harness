@@ -642,7 +642,7 @@ TRIM_RECORD_KEYS = ('execution_id', 'program', 'role', 'socket', 'archived', 'na
 """Every key of a host record the trim rules read: trim_plan itself and the rules it calls (rules.program_of,
 rules.recency, rules.is_busy, settlement.owner_proved_gone, _claude_run_folder). A rule that reads another key adds it
 here; test_claude_questions_c3_history's key guard fails until it does."""
-TRIM_LABEL_KEYS = ('program_core', 'title', 'seat_base', 'pre_pass', 'registry_n')
+TRIM_LABEL_KEYS = ('program_core', 'title', 'seat_base', 'pre_pass', 'registry_n', 'kind', 'warm_sid')
 """Every launch label the trim rules read."""
 
 REMEMBERED_SHAPE = json.dumps([TRIM_RECORD_KEYS, TRIM_LABEL_KEYS])
@@ -962,11 +962,11 @@ class Sources:
             return rows
         con = getattr(self, '_history_con', None)
         writable = getattr(self, '_history_writable', False)
+        owned_reader = False
         if con is None:
             settings = oc_history_settings.load()
-            con = open_archive(settings.archive_path)
-            self._neon_owned_con = con
-            writable = True
+            con = open_archive(settings.archive_path, readonly=True)
+            owned_reader = con is not None
         if not writable:
             overlay = sqlite3.connect(':memory:', isolation_level=None)
             overlay.row_factory = sqlite3.Row
@@ -978,6 +978,8 @@ class Sources:
                 value = meta_get(con, 'neon_inventory_cursor')
                 if value:
                     meta_set(overlay, 'neon_inventory_cursor', value)
+            if owned_reader:
+                con.close()
             con = self._neon_owned_con = overlay
         cursor = json.loads(meta_get(con, 'neon_inventory_cursor') or '{"store":null,"version":0}')
         pages = 0

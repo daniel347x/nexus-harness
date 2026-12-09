@@ -169,12 +169,12 @@ def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
         con.close()
 
 
-def test_sources_drain_native_changes_without_observing_state(native, tmp_path):
+def test_sources_read_incremental_native_changes_without_observing_state(native, tmp_path):
     populate(native)
     source = h.Sources(tmp_path / 'projects')
     source._host = SimpleNamespace(call=lambda method, wait=False, **params: native.call(method, **params))
     assert source.antigravity_list(role='Manager')[0]['execution_id'] == native.record['execution_id']
-    assert source.antigravity_list()[0]['execution_id'] == native.record['execution_id']
+    assert next(iter(source.antigravity_list()))['execution_id'] == native.record['execution_id']
     assert not {'state', 'list', 'send'} & set(native.calls)
 
 

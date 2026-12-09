@@ -15,7 +15,7 @@ import pytest
 import history_trim as t
 import oc_history as h
 from test_oc_history import (CC, OC, MS, SID, FakeSources, isolated_settings, trim_env,
-                             archive_env, fake_oc_delete, trim_rows)
+                             archive_env, active_program, fake_oc_delete, trim_rows)
 from test_oc_history_neon_s2 import NeonHostFixture, archive_neon
 
 DAY = 86400
@@ -392,6 +392,27 @@ def test_native_unknown_wire_value_is_not_mistaken_for_removed(native_vocab):
         t.NeonTrim._native_answer({'unrecognized': True})
 
 
+def test_readonly_inventory_does_not_create_or_mutate_history(tmp_path):
+    settings = h.oc_history_settings.load()
+    sources = h.Sources(tmp_path / 'projects')
+    sources._antigravity_call = lambda method, **params: {
+        'store': 'fixture', 'version': 1, 'has_more': False,
+        'rows': [{'execution_id': 'agy-fixture', 'version': 1}]}
+    assert not Path(settings.archive_path).exists()
+    assert list(sources.antigravity_list())[0]['execution_id'] == 'agy-fixture'
+    assert not Path(settings.archive_path).exists()
+    con = h.open_archive(settings.archive_path)
+    sources._history_con, sources._history_writable = con, False
+    changes = con.total_changes
+    try:
+        assert list(sources.antigravity_list())[0]['execution_id'] == 'agy-fixture'
+        assert con.total_changes == changes
+        assert h.meta_get(con, 'neon_inventory_cursor') is None
+        assert con.execute('SELECT count(*) FROM neon_inventory').fetchone()[0] == 0
+    finally:
+        con.close()
+
+
 @pytest.mark.parametrize('answer', ['kept', 'busy', 'index_pending'])
 def test_native_admission_refusal_keeps_its_meaning(tmp_path, native_vocab, answer):
     con, settings, sources, base, adapter = native_env(tmp_path)
@@ -451,7 +472,9 @@ def test_managed_restore_first_page_before_files_id_on_pages_and_commit(tmp_path
                 assert params['restore'] == rid
             if 'part' in params:
                 totals[params['part']] += len(params['rows'])
-                return {'restore': rid, 'prior': prior, 'restored': dict(totals)}
+                if 'native' in params:
+                    return {'restore': rid, 'prior': prior}
+                return {'restored': {**totals, 'extra_detail': 'not a counter'}}
             assert 'commit' in params and params['restore'] == rid
             assert all(p.read_bytes() == data for p, data in expected.items())
             base.forgotten_map.clear()
@@ -500,8 +523,7 @@ def test_managed_restore_conflict_after_begin_writes_no_native_or_run_file(tmp_p
                 return health
             if method == 'reinstate':
                 calls.append(params)
-                return {'restore': str(uuid.uuid4()), 'prior': 'released',
-                        'restored': {'records': len(params['rows']), 'events': 0}}
+                return {'restore': str(uuid.uuid4()), 'prior': 'released'}
             return base.call(method, **params)
     try:
         result = t.restore(key, con=con, settings=settings, sources=sources, host=Door())
@@ -544,3 +566,29 @@ def test_native_only_door_now_and_restore_use_host_verbs(tmp_path, native_vocab)
         assert len(calls) == 2 and 'begin' in calls[0] and 'commit' in calls[1]
     finally:
         con.close()
+
+
+@pytest.mark.parametrize('number', [None, 'old', True, 2.5, [], {}])
+def test_malformed_conductor_registry_number_does_not_abort_plan(trim_env, monkeypatch, number):
+    e = trim_env
+    ids = active_program(e, monkeypatch)
+    old = next(r for r in e.sources.records if r['execution_id'] == ids['old_conductor'])
+    old['labels']['registry_n'] = number
+    result = t.plan(MS, con=e.con, sources=e.sources, host=e.host, pins=e.pins,
+                    workflowy_factory=lambda: e.wf, programs=['ACTIVE'])
+    assert not result['source_failures']
+    rows = trim_rows(result)
+    assert rows['claude:' + ids['conductor']]['reason'] == "the program's newest Conductor"
+
+
+def test_unrelated_loose_inventory_failure_does_not_hold_selected_program(trim_env):
+    e = trim_env
+    original = e.sources.host_list
+
+    def selected(**selector):
+        if selector.get('all'):
+            raise OSError('loose inventory fixture unavailable')
+        return original(**selector)
+    e.sources.host_list = selected
+    result = e.plan()
+    assert {CC, OC} <= set(result['eligible'])

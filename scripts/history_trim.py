@@ -1094,9 +1094,6 @@ class NeonTrim(_TrimAdapter):
             return []
         restore_id, prior = first['restore'], NativePrior(first['prior'])
         sent = {'records': len(batch), 'events': 0} if not native_only else {}
-        if not native_only and first.get('restored') != sent:
-            item.update(outcome='failed', detail='host reinstate running totals mismatch; commit not sent', host=first)
-            return []
         stage = Path(health['state_root']) / 'antigravity-restoring' / restore_id
         plans = []
         for name, data in original['members'].items():
@@ -1133,7 +1130,10 @@ class NeonTrim(_TrimAdapter):
                 answer = host.call('reinstate', execution_id=eid, part=part, rows=batch,
                                    restore=restore_id, wait=True)
                 sent[part] += len(batch)
-                if not isinstance(answer, dict) or answer.get('restored') != sent:
+                restored = answer.get('restored') if isinstance(answer, dict) else None
+                if (not isinstance(restored, dict)
+                        or any(type(restored.get(kind)) is not int or restored[kind] != sent[kind]
+                               for kind in ('records', 'events'))):
                     item.update(outcome='failed', detail='host reinstate running totals mismatch; commit not sent', host=answer)
                     return []
             answer = host.call('reinstate', execution_id=eid, restore=restore_id, commit={'record': record}, wait=True)
@@ -1933,7 +1933,9 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
             for adapter in adapters.values():
                 if backend is not None and adapter.backend != backend:
                     continue
-                error = errors.get((adapter.backend, core)) or errors.get((adapter.backend, None))
+                error = errors.get((adapter.backend, core))
+                if core is None or adapter.initial_inventory:
+                    error = error or errors.get((adapter.backend, None))
                 if error:
                     return 'R3', adapter.backend + ' live membership or status is unavailable: ' + error, adapter.backend + ':*'
 
@@ -2016,7 +2018,11 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                                                if r['evidence'] == 'live' and not r.get('delete_with')], member_days, now)
                 group.update(unsealed=True, newest_activity=newest, woke=woke)
                 conductors = [r for r in members if r['evidence'] == 'live' and str(r.get('role') or '').lower() == 'conductor']
-                newest_conductors = ({max(conductors, key=lambda r: (adapters[r['backend']].labels(r).get('registry_n', -1),
+                def number(row):
+                    value = adapters[row['backend']].labels(row).get('registry_n')
+                    return value if type(value) is int else -1
+
+                newest_conductors = ({max(conductors, key=lambda r: (number(r),
                                         adapters[r['backend']].activity(r) or 0))['id'],
                                       max(conductors, key=lambda r: adapters[r['backend']].activity(r) or 0)['id']} if conductors else set())
             for row in members:
