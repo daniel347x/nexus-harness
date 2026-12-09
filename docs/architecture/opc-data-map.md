@@ -7,7 +7,8 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 (`opc-addressing`), [host store](opc-host-store.md), [Neon host](opc-neon-host.md), [Desk rulings](opc-desk-rulings.md).
 
 **Drawn from:** `origin/main` at `d33ffaa5` (2026-12-07), with live read-only checks of every database named here the
-same day. This is the system as it is, faults included; it draws no fix. Row counts, sizes and growth live in the
+same day, with the W1-G close/release authority delta shown below. The other inventory paths retain their
+recorded baseline; joined publication and resident activation are separate. Row counts, sizes and growth live in the
 program's inventory ([ap:8J9OSE]), not here.
 
 ## 1. Stores grouped by entity, with their writers
@@ -39,6 +40,9 @@ flowchart LR
         HISTDB[("history/archive.sqlite3: sessions, bodies, facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
         META[("engine.sqlite3 meta_sessions<br/>(rebuildable index, all three runtimes)")]
+        CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
+        ACT["Door lifecycle transport<br/>host admission / OpenCode shell DELETE"]
+        CLOSEHEALTH["Room.closes / session / health<br/>read-only generation receipts and durability"]
     end
 
     subgraph PRG["Programs"]
@@ -97,6 +101,12 @@ flowchart LR
     UDB --> USE
     UDB --> LED
     KEEP --> META
+    KEEP -->|"Close.step"| CLOSE
+    CLI -->|"Room.close"| CLOSE
+    CLOSE -.->|"injected actuator dispatch"| ACT
+    ACT -->|"exact close identity"| HOSTDB
+    HOSTDB -.->|"card/1 release.previous + health.syncer"| CLOSE
+    CLOSE -.-> CLOSEHEALTH
     KEEP --> MPROG
     KEEP --> KINDS
     KEEP --> INBOX
@@ -229,6 +239,7 @@ flowchart LR
 | Sessions | `~/.gemini/antigravity-cli/{brain,conversations}/<native-uuid>` | one Neon native conversation | truth (prose) | Antigravity CLI |
 | Sessions | `claude-headless/host.sqlite3` `sessions`, `cards`, `receipts`, `events`, … | one Claude conversation record / card / send receipt / event | truth for host state | Claude host `Store` |
 | Sessions | `host.sqlite3` `agy_records`, `agy_cards`, `agy_versions`, `agy_event_order`, `agy_events` | one Neon execution record (by kind) / card / ordered step | truth for Neon host state | Claude host `Store.agy_put` |
+| Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; read by `Room` through Meta only |
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |

@@ -1015,3 +1015,23 @@ def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):
     keeper(s).run_pass(T0)
     reader = Store.open(tmp_path / FILE_NAME)
     assert health.keeper(reader)["pass"] == 1
+
+
+def test_w1_g_keeper_injects_close_actuators_and_runs_after_holds_before_switchboard(monkeypatch):
+    from engine.meta import Meta
+    from engine.meta.closes import Close
+    from engine.switchboard import Switchboard
+    s, backend = wired()
+    order, injected = [], []
+    monkeypatch.setattr(Meta, "admit_holds", lambda self, now: order.append("holds"))
+    def close_step(self, **kwargs):
+        order.append("closes")
+        injected.append((self.door, self.read_holds, kwargs["now"]))
+        return {"admitted": 2, "errors": []}
+    monkeypatch.setattr(Close, "step", close_step)
+    monkeypatch.setattr(Switchboard, "step", lambda *a, **kw: order.append("switchboard") or {"did": [], "errors": []})
+    k = keeper(s)
+    report = k.run_pass(T0)
+    assert order[:3] == ["holds", "closes", "switchboard"]
+    assert injected[0][0] is s.door and callable(injected[0][1]) and injected[0][2] == T0
+    assert report["steps"]["closes"] == ["admitted 2"]

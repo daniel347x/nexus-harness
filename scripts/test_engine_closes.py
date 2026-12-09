@@ -1,11 +1,80 @@
-"""W1-G R1 pure close-policy proofs. Engine and actuator proofs are still owed at G5."""
+"""W1-G R1 engine proofs with injected actuators; actual joined host fault injection remains G5-owned."""
 from __future__ import annotations
 
 import copy
+from concurrent.futures import Future
 
 import pytest
 
 import session_card as sc
+from engine.meta import Meta, index
+from engine.meta.closes import Close, card_close_mode, for_session, health_summary
+from engine.meta.holds import decider
+from engine.room import Room
+from engine.store import FILE_NAME, Store
+from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+HEALTH = {"syncer": {"mode": "group", "state": "running", "syncer_lag": False,
+                     "durability_degraded": False, "host_durability_unhealthy": False}}
+P = "[ap:CLOSE1]"
+
+
+def close_card(sid, *, generation=1, lifetime_class="job", **kwargs):
+    card = make_card1(sid, generation=0 if sid.startswith("ses_") else generation,
+                      lifetime_class=lifetime_class, **kwargs)
+    card["settled_since"] = {"mono": 0, "at": T0 - 20000, "boot_id": "fixture boot"}
+    return card
+
+
+def replace_card(store, card):
+    row = index.session(store, card["id"])
+    row["facts"] = {**row["facts"], "card1": card}
+    row["updated_at"] = T0
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+
+
+class Actuator:
+    """A frozen-wire fake, not a host implementation or an OS teardown proof."""
+    def __init__(self):
+        self.calls, self.seeds, self.responses = [], [], {}
+        self.before_close = None
+
+    def close_session(self, sid, **params):
+        self.calls.append((sid, params))
+        if self.before_close:
+            return self.before_close(sid, params)
+        if sid in self.responses:
+            return {**self.responses[sid], "generation": params["generation"], "close_id": params["close_id"]}
+        if sid.startswith("ses_"):
+            return {"ok": True, "status": "already_absent", "absence_proved": True,
+                    "finished_by": "already_absent", "generation": params["generation"], "close_id": params["close_id"],
+                    "release": {"generation": params["generation"], "outstanding": [], "released_at": T0}}
+        return {"ok": True, "status": "admitted", "generation": params["generation"], "close_id": params["close_id"]}
+
+    def seed_readback(self, sid, **params):
+        self.seeds.append((sid, params))
+        return {"ok": True, "status": "queued"}
+
+
+def closer(cards=(), *, store=None, actuator=None, programs=(), tenures=()):
+    store = store or make_meta_store(sessions=cards, programs=programs, tenures=tenures)
+    meta = Meta(store, feeds={}, clock=lambda: T0)
+    door = actuator or Actuator()
+    close = Close(store, meta=meta, door=door, clock=lambda: T0)
+    close.boot_id, close.monotonic = "fixture boot", lambda: 20000
+    close.read_holds = Room.over(store, meta=meta, clock=lambda: T0).holds
+    meta._closes = close
+    return store, meta, close, door
+
+
+def step(close, now=T0):
+    return close.step(now=now, host_health=HEALTH)
+
+
+def admit(close, sid, *, mode="operator", generation=1, dispatch=False, now=T0):
+    return close.admit(sid, generation=generation, mode=mode, decider=decider("dan", "fixture"),
+                       dispatch=dispatch, now=now)
 
 
 def handover_card(**changes):
@@ -90,3 +159,377 @@ def test_w1_g_handover_does_not_change_historical_forced_mode():
     assert sc.may_close(active, mode="forced")["ok"] is True
     assert sc.may_close(active, mode="handover")["code"] == "own_turn"
     assert not hasattr(sc, "stalled_bound")
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("force", "forced"), ("setup_cleanup", "forced"), ("handover", "handover"),
+    ("automatic", "automatic"), ("operator", "operator"), ("final", "final"),
+])
+def test_database_mode_normalization_is_only_at_the_card_boundary(mode, expected):
+    assert card_close_mode(mode) == expected
+
+
+def test_schema_identity_cas_and_explicit_cancelled_readmission():
+    from engine.meta.closes import _cas
+    store, meta, close, door = closer([close_card("cc-one")])
+    original = admit(close, "cc-one")
+    assert original["close_id"] == "close:cc-one:1" and original["state"] == "admitted"
+    assert admit(close, "cc-one") == original
+    assert health_summary(store)["closes_in_flight"] == {"claude": 0, "neon": 0, "opencode": 0}
+    cancelled = _cas(store, original, state="cancelled")
+    assert _cas(store, original, state="released") is None
+    assert admit(close, "cc-one", mode="automatic") == cancelled
+    assert admit(close, "cc-one", mode="handover")["version"] > cancelled["version"]
+    assert admit(close, "cc-one", generation=2)["close_id"] == "close:cc-one:2"
+    assert len(for_session(store, "cc-one")) == 2
+    assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 6
+
+
+@pytest.mark.parametrize("runtime", ["cc", "agy"])
+@pytest.mark.parametrize("mode", ["automatic", "handover", "operator", "force", "final", "setup_cleanup"])
+def test_every_mode_obeys_the_same_four_terminating_slot_cap(runtime, mode):
+    ids = [f"{runtime}-cap-{n}" for n in range(5)]
+    store, meta, close, door = closer([close_card(sid) for sid in ids])
+    rows = [admit(close, sid, mode=mode, dispatch=True) for sid in ids]
+    assert [r["state"] for r in rows] == ["terminating"] * 4 + ["admitted"]
+    assert len(door.calls) == 4
+    counts = health_summary(store)["closes_in_flight"]
+    assert counts["claude" if runtime == "cc" else "neon"] == 4
+    assert counts["opencode"] == 0
+
+
+def test_four_release_stuck_generations_take_zero_slots_and_both_runtimes_continue():
+    ids = [f"agy-stuck-{n}" for n in range(5)]
+    cards = [close_card(sid, owner_gone=True) for sid in ids]
+    for card in cards:
+        card["release"] = {"generation": 1, "outstanding": ["watches", "readers"], "released_at": None}
+        card["exited_at"] = T0 - 301
+    cards += [close_card("cc-next"), close_card("agy-next")]
+    store, meta, close, door = closer(cards)
+    for sid in ids:
+        admit(close, sid)
+    step(close)
+    assert all(for_session(store, sid)[0]["state"] == "release_stuck" for sid in ids)
+    assert all(for_session(store, sid)[0]["release_outstanding"] == ["syncer_watch", "readers"] for sid in ids)
+    assert {sid for sid, params in door.calls} == {"cc-next", "agy-next"}
+    summary = health_summary(store, host_health=HEALTH)
+    assert summary["closes_in_flight"] == {"claude": 1, "neon": 1, "opencode": 0}
+    assert len(summary["release_stuck"]) == 5
+    room = Room.over(store, meta=meta, clock=lambda: T0)
+    assert room.health()["data"]["status"] == "degraded"
+    assert {r["id"] for r in room.sessions(release_stuck=True)["items"]} == set(ids)
+    previous = room.session(ids[0], index_only=True)["data"]["assessment"]["collection"]["release"]
+    assert previous["state"] == "release_stuck"
+
+
+def test_sixty_second_wedged_close_frees_its_slot_and_projects_a_watch_item():
+    from engine.seats.watch import indexed
+    ids = [f"cc-wedged-{n}" for n in range(5)]
+    store, meta, close, door = closer([close_card(sid) for sid in ids])
+    for sid in ids:
+        admit(close, sid, dispatch=True)
+    step(close, T0 + 60)
+    assert all(for_session(store, sid)[0]["state"] == "close_stuck" for sid in ids[:4])
+    assert for_session(store, ids[4])[0]["state"] == "terminating"
+    assert health_summary(store)["closes_in_flight"]["claude"] == 1
+    assert any(row["item"]["reason"] == "close_stuck" for row in indexed(store))
+    assert Room.over(store, meta=meta, clock=lambda: T0 + 60).health()["data"]["status"] == "degraded"
+
+
+@pytest.mark.parametrize("race", ["input", "hold"])
+def test_frozen_preempted_response_cancels_without_a_teardown_slot(race):
+    store, meta, close, door = closer([close_card("agy-race")])
+    signals = []
+    def fresh_recheck(sid, params):
+        fresh = close_card(sid)
+        if race == "input":
+            fresh["work"]["pending_inputs"] = 1
+        else:
+            fresh["holds"] = [{"class": "stays", "ref": "item:1", "released": None}]
+        gate = sc.may_close(fresh, mode=card_close_mode(params["mode"]))
+        if not gate["ok"]:
+            return {"ok": False, "status": "preempted", "code": f"close_preempted:{gate['code']}",
+                    "close_id": params["close_id"], "generation": params["generation"]}
+        signals.append(sid)
+        return {"status": "admitted"}
+    door.before_close = fresh_recheck
+    admit(close, "agy-race", mode="handover")
+    step(close)
+    row = for_session(store, "agy-race")[0]
+    assert row["state"] == "cancelled" and row["finished_by"] == "preempted"
+    assert not signals and health_summary(store)["closes_in_flight"]["neon"] == 0
+
+
+def test_seed_readback_is_one_shot_per_work_revision_with_all_slots_full():
+    cards = [close_card(f"cc-full-{n}") for n in range(4)]
+    seed = close_card("cc-seed")
+    seed["episode"]["state"] = "none"
+    seed["work"]["advisories"] = ["background_level_unknown"]
+    seed["work_revision"] = 1
+    cards.append(seed)
+    store, meta, close, door = closer(cards)
+    for n in range(4):
+        admit(close, f"cc-full-{n}", dispatch=True)
+    step(close)
+    step(close, T0 + 5)
+    assert len(door.seeds) == 1 and health_summary(store)["closes_in_flight"]["claude"] == 4
+    restarted = Close(store, meta=meta, door=door, clock=lambda: T0)
+    restarted.boot_id, restarted.monotonic = "fixture boot", lambda: 20000
+    step(restarted, T0 + 10)
+    assert len(door.seeds) == 1
+    seed["work_revision"] = 2
+    replace_card(store, seed)
+    step(restarted, T0 + 15)
+    assert len(door.seeds) == 2
+    from engine.seats.watch import indexed
+    assert all(not row["item"]["reason"].startswith("stalled:") for row in indexed(store))
+
+
+def test_generation_isolation_restart_and_previous_release_witness(tmp_path):
+    path = tmp_path / FILE_NAME
+    card = close_card("cc-generations")
+    store, meta, close, door = closer([card])
+    first = admit(close, card["id"], dispatch=True)
+    card["process"].update(state="absent", absence_proved=True)
+    card["release"] = {"generation": 1, "outstanding": ["watches"], "released_at": None}
+    card["exited_at"] = T0 - 400
+    replace_card(store, card)
+    step(close)
+    store.backup(path)
+    store.close()
+    with Store.open(path) as resumed:
+        store, meta, close, door = closer(store=resumed)
+        current = close_card(card["id"], generation=2)
+        current["release"] = {"generation": 2, "outstanding": [], "released_at": None,
+                              "previous": [{"generation": 1, "outstanding": [], "released_at": T0 + 1}]}
+        replace_card(store, current)
+        admit(close, card["id"], generation=2)
+        step(close, T0 + 5)
+        rows = for_session(store, card["id"])
+        assert [r["generation"] for r in rows] == [2, 1]
+        assert rows[1]["close_id"] == first["close_id"] and rows[1]["state"] == "released"
+        assert rows[0]["state"] == "terminating"
+        assert len(door.calls) == 1 and door.calls[0][1]["generation"] == 2
+
+
+@pytest.mark.parametrize("fault", ["silent", "behind", "missing", "wrong_generation"])
+def test_missing_witness_is_nonterminal_honest_and_breaks_only_its_runtime(fault):
+    cards = [close_card("cc-unread"), close_card("cc-queued"), close_card("agy-independent")]
+    store, meta, close, door = closer(cards)
+    admit(close, "cc-unread")
+    admit(close, "cc-queued")
+    if fault == "silent":
+        with store.write("meta") as tx:
+            index.set_silent(tx, "claude", "fixture host unreachable", now=T0)
+    else:
+        card = cards[0]
+        if fault == "behind":
+            card["writer"] = {"behind": True}
+        elif fault == "wrong_generation":
+            card["generation"] = 9
+        else:
+            row = index.session(store, card["id"])
+            row["facts"] = {}
+            with store.write("meta") as tx:
+                index.put_sessions(tx, [row])
+            card = None
+        if card:
+            replace_card(store, card)
+    step(close)
+    row = next(r for r in for_session(store, "cc-unread") if r["generation"] == 1)
+    assert row["state"] == "admitted" and row["last_error"] in ("witness_missing", "host_unreachable")
+    assert {sid for sid, params in door.calls} == {"agy-independent"}
+    assert health_summary(store)["host_durability"]["status"] == "unknown"
+    assert Room.over(store, meta=meta, clock=lambda: T0).health()["data"]["status"] != "ok"
+
+
+def test_slow_and_unhealthy_syncer_witnesses_project_without_a_private_reaper():
+    from engine.seats.watch import indexed
+    store, meta, close, door = closer([close_card("cc-health")])
+    for status, unhealthy in (("degraded", False), ("unhealthy", True)):
+        health = {"syncer": {"mode": "group", "state": status, "syncer_lag": True,
+                            "durability_degraded": True, "host_durability_unhealthy": unhealthy}}
+        close.step(now=T0, host_health=health)
+        answer = Room.over(store, meta=meta, clock=lambda: T0).health()["data"]
+        assert answer["status"] == "degraded" and answer["closes"]["host_durability"]["status"] == status
+    assert any(r["item"]["reason"] == "host_durability_unhealthy" for r in indexed(store))
+    legacy = health_summary(store, host_health={"syncer": {"mode": "inline", "state": "fallen_back"}})
+    assert legacy["host_durability"]["status"] == "unknown"
+    assert legacy["host_durability"]["unhealthy"]
+
+
+@pytest.mark.parametrize("prefix", ["cc", "agy", "ses"])
+def test_handover_uses_the_real_answered_room_holds_envelope(prefix):
+    old_id = "ses_retired" if prefix == "ses" else f"{prefix}-retired"
+    new_id = "ses_current" if prefix == "ses" else f"{prefix}-current"
+    old = close_card(old_id, lifetime_class="conductor", program=P, role="conductor",
+                     process_state="none" if prefix == "ses" else "alive")
+    old["work"].update(running=1, recovery=True, native_idle=False)
+    old["settled_since"] = None
+    new = close_card(new_id, lifetime_class="conductor", program=P, role="conductor")
+    new["settled_since"] = None
+    store, meta, close, door = closer([old, new], programs=[{"handle": P, "kind": "full"}],
+        tenures=[{"program": P, "number": 1, "session": old_id, "state": "closed"},
+                 {"program": P, "number": 2, "session": new_id, "state": "open"}])
+    answer = close.read_holds(f"program:{P}", session=old_id, index_only=True)
+    assert answer["ok"] is True and answer["data"]["ok"] is False
+    assert answer["data"]["ended_reason"] == "handed_over"
+    step(close)
+    rows = for_session(store, old_id)
+    assert rows and rows[0]["mode"] == "handover"
+    assert rows[0]["state"] == ("released" if prefix == "ses" else "terminating")
+    assert not for_session(store, new_id)
+
+
+@pytest.mark.parametrize(("held", "reason", "error"), [
+    (None, None, None), (False, "not_holder", None), (False, "unheld", None),
+    (False, "not_live", None), (False, "handed_over", {"code": "unknown_coverage"}),
+])
+def test_unanswered_or_nonretirement_hold_envelopes_do_not_admit(held, reason, error):
+    card = close_card("agy-not-retired", lifetime_class="conductor", program=P, role="conductor")
+    card["work"]["running"] = 1
+    store, meta, close, door = closer([card])
+    close.read_holds = lambda *a, **kw: {"ok": True, "error": error, "data": {"ok": held, "ended_reason": reason}}
+    step(close)
+    assert not door.calls and not for_session(store, card["id"])
+
+
+def test_opencode_none_is_not_retirement_and_active_handoff_is_protected():
+    card = close_card("ses_handoff", process_state="none", lifetime_class="conductor", program=P)
+    card["turn"]["state"], card["episode"]["state"] = "in_progress", "open"
+    card["work"]["native_idle"] = False
+    store, meta, close, door = closer([card])
+    close.read_holds = lambda *a, **kw: {"ok": True, "data": {"ok": False, "ended_reason": "handed_over"}}
+    step(close)
+    assert not for_session(store, card["id"]) and not door.calls
+    card["work"]["tasks"] = [{"id": "shell", "command": "bash oc_self_resume.sh"}]
+    replace_card(store, card)
+    step(close, T0 + 29)
+    assert not door.calls
+    step(close, T0 + 30)
+    assert for_session(store, card["id"])[0]["state"] == "released"
+
+
+@pytest.mark.parametrize("pending_inputs", [0, 1])
+def test_opencode_active_card_can_use_a_native_only_self_shell_drain_witness(pending_inputs):
+    class Probe(Actuator):
+        def __init__(self):
+            super().__init__()
+            self.probes = []
+        def begin_retirement_witness(self, sid):
+            future = Future()
+            self.probes.append(future)
+            return future
+    card = close_card("ses_native_drain", process_state="none", lifetime_class="conductor", program=P)
+    card["turn"]["state"], card["episode"]["state"] = "in_progress", "open"
+    # This is the active OpenCode writer's real coarse shape, not a fabricated alive-process card.
+    card["work"].update(coverage="unknown", native_idle=False, tasks=[], pending_inputs=0)
+    store, meta, close, door = closer([card], actuator=Probe())
+    close.read_holds = lambda *a, **kw: {"ok": True, "data": {"ok": False, "ended_reason": "handed_over"}}
+    step(close)
+    step(close, T0 + 30)
+    assert not door.calls and len(door.probes) == 1
+    door.probes[0].set_result({"ok": True, "only_self_shell": True, "pending_inputs": pending_inputs})
+    step(close, T0 + 35)
+    rows = for_session(store, card["id"])
+    assert bool(rows) is (pending_inputs == 0)
+    if rows:
+        assert rows[0]["state"] == "released"
+
+
+def test_async_pending_admissions_are_transport_pacing_not_persisted_slots():
+    class Deferred(Actuator):
+        def __init__(self):
+            super().__init__()
+            self.futures = []
+        def begin_close(self, sid, **params):
+            future = Future()
+            self.futures.append((sid, params, future))
+            return future
+    door = Deferred()
+    ids = [f"cc-future-{n}" for n in range(6)]
+    store, meta, close, _ = closer([close_card(sid) for sid in ids], actuator=door)
+    for sid in ids:
+        admit(close, sid)
+    step(close)
+    assert len(door.futures) == 4 and health_summary(store)["closes_in_flight"]["claude"] == 0
+    assert all(for_session(store, sid)[0]["state"] == "admitted" for sid in ids)
+    for sid, params, future in door.futures:
+        future.set_result({"status": "admitted", "generation": 1, "close_id": params["close_id"]})
+    step(close, T0 + 5)
+    assert health_summary(store)["closes_in_flight"]["claude"] == 4 and len(door.futures) == 4
+
+
+def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
+    from engine.meta import closes
+    path = tmp_path / FILE_NAME
+    with Store.open(path):
+        pass
+    with Store.reader(path) as reader:
+        statements = []
+        reader.db.set_trace_callback(statements.append)
+        room = Room.over(reader, clock=lambda: T0)
+        assert room.closes()["items"] == []
+        assert closes.for_session(reader, "cc-missing") == []
+        assert closes.health_summary(reader)["closes_in_flight"] == {"claude": 0, "neon": 0, "opencode": 0}
+        assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+                       for s in statements)
+
+
+def test_absence_never_guesses_empty_release_or_release_timestamp():
+    card = close_card("agy-absence", owner_gone=True)
+    store, meta, close, door = closer([card])
+    admit(close, card["id"])
+    step(close, T0 + 400)
+    row = for_session(store, card["id"])[0]
+    assert row["absence_proved"] == 1 and row["state"] == "process_absent"
+    assert row["last_error"] == "witness_missing"
+    card["release"] = {"generation": 1, "outstanding": [], "released_at": None}
+    replace_card(store, card)
+    step(close, T0 + 405)
+    assert for_session(store, card["id"])[0]["state"] == "process_absent"
+    card["release"]["released_at"] = T0 + 410
+    replace_card(store, card)
+    step(close, T0 + 415)
+    assert for_session(store, card["id"])[0]["state"] == "released"
+
+
+def test_collection_blocked_has_its_bound_and_clears_without_a_work_stall():
+    from engine.seats.watch import indexed
+    card = close_card("cc-blocked")
+    card["work"]["advisories"] = ["background_level_unknown"]
+    store, meta, close, door = closer([card])
+    step(close)
+    assert not [r for r in indexed(store) if r["item"]["reason"].startswith("collection_blocked:")]
+    step(close, T0 + sc.GRACE["job"])
+    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    assert len(blocked) == 1 and blocked[0]["cleared_at"] is None
+    assert blocked[0]["item"]["detail"]["advisory_detail"] == ["background_level_unknown"]
+    card["work"]["advisories"] = []
+    replace_card(store, card)
+    step(close, T0 + sc.GRACE["job"] + 5)
+    blocked = [r for r in indexed(store) if r["item"]["reason"] == "collection_blocked:advisory"]
+    assert not blocked
+    import json
+    retained = [json.loads(r["body"]) for r in store.read("SELECT body FROM seats_items WHERE role='watch'")]
+    assert any(r["item"]["reason"] == "collection_blocked:advisory" and r["cleared_at"] is not None for r in retained)
+    assert all(not r["item"]["reason"].startswith("stalled:") for r in indexed(store))
+
+
+def test_close_page_cursors_do_not_hide_old_generations_or_starve_reconciliation():
+    from engine.meta import closes
+    cards = [close_card(f"cc-page-{n:03d}", lifetime_class="standing") for n in range(70)]
+    store, meta, close, door = closer(cards)
+    door.responses = {card["id"]: {"status": "host_unreachable"} for card in cards}
+    for card in cards:
+        admit(close, card["id"])
+    step(close)
+    step(close, T0 + 5)
+    assert all(for_session(store, card["id"])[0]["last_witness_at"] is not None for card in cards)
+    read, cursor = [], None
+    while True:
+        page, more, cursor = closes.list(store, limit=13, cursor=cursor)
+        read.extend(r["close_id"] for r in page)
+        if not more:
+            break
+    assert len(read) == len(set(read)) == 70

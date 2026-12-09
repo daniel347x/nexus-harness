@@ -801,7 +801,7 @@ def test_w1_f1_room_health_missing_or_stale_keeper_is_unknown(beat):
 @pytest.mark.parametrize("phase,state,kind,status", [
     ("done", "covering", None, "ok"), ("gone", "overdue", "holder_gone", "degraded"),
     ("unknown", "unknown", None, "unknown")])
-def test_w1_f1_room_health_holder_liveness_and_stub(phase, state, kind, status):
+def test_w1_f1_room_health_holder_liveness_and_close_projection(phase, state, kind, status):
     health = _w1_f1_health_room(phase=phase).health()["data"]
     assert health["status"] == status
     role = health["roles"]["watch"]
@@ -809,8 +809,9 @@ def test_w1_f1_room_health_holder_liveness_and_stub(phase, state, kind, status):
     assert role["resumable_holder"] is (True if phase == "done" else False if phase == "gone" else None)
     assert health["watch_backlog"] == {"items_open": 0, "oldest_item_s": None}
     assert health["closes"] == {
-        "populated_by": "w1-f1-stub", "closes_in_flight": {"claude": 0, "neon": 0, "opencode": 0},
-        "close_stuck": [], "release_stuck": [], "host_durability": {"status": "not_populated", "unhealthy": []}}
+        "populated_by": "w1-g", "closes_in_flight": {"claude": 0, "neon": 0, "opencode": 0},
+        "close_stuck": [], "release_stuck": [],
+        "host_durability": {"status": "unknown", "unhealthy": [], "syncer_lag": False}}
 
 
 @pytest.mark.parametrize("kind", ["wake", "nudge", "batch"])
@@ -859,3 +860,100 @@ def test_w1_f1_cli_program_running_and_health_payload_exits():
     for status, code in (("unknown", 5), ("degraded", 0), ("ok", 0)):
         answer = room._answer(data={"status": status})
         assert oc_room.exit_code(answer) == code
+
+
+def test_w1_g_close_hold_commands_and_older_release_projection():
+    from engine.meta import closes
+    from engine.meta.holds import decider
+    from engine.room import Room
+    class Commands:
+        def __init__(self):
+            self.calls = []
+        def close_session(self, sid, **params):
+            self.calls.append(("close", sid, params))
+            return {"ok": True, "status": "already_absent", "absence_proved": True,
+                    "close_id": params["close_id"], "generation": params["generation"],
+                    "release": {"generation": params["generation"], "outstanding": ["watches"], "released_at": None}}
+        def hold_session(self, sid, **params):
+            self.calls.append(("hold", sid, params))
+            return {"hold": {"ref": params["ref"]}}
+        def release_session_hold(self, sid, **params):
+            self.calls.append(("release", sid, params))
+            return {"released": True}
+    card = make_card1(C)
+    store = make_meta_store(sessions=[card])
+    door = Commands()
+    meta = Meta(store, feeds={}, clock=lambda: T0)
+    room = Room.over(store, meta=meta, door=door, clock=lambda: T0)
+    told = decider("dan", "fixture")
+    answer = room.close(C, generation=1, mode="operator", decider=told)
+    assert_envelope(answer)
+    assert answer["data"]["state"] == "process_absent"
+    assert answer["data"]["release_outstanding"] == ["syncer_watch"]
+    assert room.hold(C, ref="item:1", decider=told)["ok"]
+    assert room.release_hold(C, ref="item:1", decider=told)["data"]["released"]
+    assert [c[0] for c in door.calls] == ["close", "hold", "release"]
+    assert {e["kind"] for e in store.events()} >= {"hold.admitted", "hold.released"}
+    old = closes.for_session(store, C)[0]
+    closes._cas(store, old, state="release_stuck", stuck_since=T0)
+    card["generation"] = 2
+    row = index.session(store, C)
+    row["facts"]["card1"] = card
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    projected = room.session(C, index_only=True)["data"]["assessment"]["collection"]
+    assert projected["close_admission"] is None
+    assert projected["release"]["previous"][0]["generation"] == 1
+    assert room.sessions(release_stuck=True)["items"][0]["id"] == C
+    assert room.closes(state="release_stuck")["items"][0]["generation"] == 1
+
+
+def test_w1_g_read_only_queries_keep_exact_close_health_shapes(tmp_path):
+    from engine.meta import closes
+    from engine.meta.holds import decider
+    from engine.room import Room
+    path = tmp_path / FILE_NAME
+    with make_meta_store(sessions=[make_card1(C)]) as source:
+        close = closes.Close(source)
+        close.admit(C, generation=1, mode="operator", decider=decider("dan"), dispatch=False, now=T0)
+        closes._remember(source, "health", {"syncer": {"state": "degraded", "syncer_lag": True}}, T0)
+        source.backup(path)
+    with Store.reader(path) as reader:
+        traced = []
+        reader.db.set_trace_callback(traced.append)
+        room = Room.over(reader, clock=lambda: T0)
+        assert room.closes()["items"][0]["state"] == "admitted"
+        assert room.sessions(release_stuck=True)["items"] == []
+        assert room.session(C, index_only=True)["data"]["assessment"]["collection"]["close_admission"]["generation"] == 1
+        health = room.health()["data"]
+        assert health["status"] == "degraded"
+        block = health["closes"]
+        assert set(block) == {"populated_by", "closes_in_flight", "close_stuck", "release_stuck", "host_durability"}
+        assert block["populated_by"] == "w1-g"
+        assert isinstance(block["close_stuck"], list) and isinstance(block["release_stuck"], list)
+        assert set(block["host_durability"]) == {"status", "unhealthy", "syncer_lag"}
+        assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+                       for s in traced)
+
+
+@pytest.mark.parametrize(("argv", "method", "expected"), [
+    (["close", C, "--mode", "handover", "--why", "fixture"], "close",
+     {"mode": "handover", "why": "fixture", "generation": None}),
+    (["closes", "--state", "release_stuck", "--session", C], "closes",
+     {"state": "release_stuck", "session": C, "release_stuck": False, "limit": 20, "cursor": None}),
+    (["hold", C, "--ref", "item:1", "--class", "stays"], "hold",
+     {"ref": "item:1", "hold_class": "stays", "expiry": None}),
+    (["release-hold", C, "--ref", "item:1"], "release_hold", {"ref": "item:1"}),
+    (["sessions", "--release-stuck"], "sessions",
+     {"running": False, "program": None, "kind": None, "state": None, "lifetime_class": None,
+      "backend": None, "release_stuck": True, "limit": 20, "cursor": None}),
+])
+def test_w1_g_cli_close_cases_are_additive_and_exact(argv, method, expected):
+    import oc_room
+    calls = []
+    class Surface:
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: calls.append((name, args, kwargs)) or {"ok": True}
+    answer = oc_room.dispatch(Surface(), oc_room.parser().parse_args(argv))
+    assert answer == {"ok": True}
+    assert calls == [(method, () if method in ("closes", "sessions") else (C,), expected)]

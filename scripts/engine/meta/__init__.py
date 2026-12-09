@@ -77,6 +77,7 @@ from workflowy_invocation import missed_since, pass_mark
 from ..store import Store
 from . import feeds as _feeds
 from . import index, items as watch_items, kinds, records as record_kinds, rules, vocab
+from . import closes as close_state
 from .holds import decider
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
                     RunningLeg, SessionView, SocketSession, SocketView, any_silent, as_json, coverage_entry,
@@ -148,7 +149,7 @@ class NoSuchSocket(LookupError):
 #   id=engine-meta@Meta,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Answer session, socket, program, overview and change questions from the rebuildable index with explicit coverage and problems. The keeper ingests three runtime feeds and the Workflowy journal; shared rules derive ownership, lifecycle, pause, waits, milestones and stop records. Cold and fresh views can read sources without persisting their answers; stored Antigravity cards are not live transcript observations.,
+#   comment=Answer canonical session program and change questions with explicit source coverage; ingest runtime feeds and the Workflowy journal without writing native control state. Expose the independent durable Close owner and project its generation release receipts and watch-intake facts without making query paths writable.,
 # ]
 class Meta:
     """The read model over one store. ``feeds`` (tests): ``{claude, opencode, journal, records}`` adapters (default:
@@ -175,6 +176,32 @@ class Meta:
         self._unanswered: set[str] = set()   # sockets _rehydrate asked for that the records did not return (this run)
         self._kind_retry: dict[tuple, tuple] = {}   # failed first-sight facts, retried without another Workflowy read
         self._kinds_cycle: dict | None = None       # P3 E3.2 / [ap:MJHIQZ]: one hourly cycle's compact carrier map + tail
+        self._closes = None
+
+    @property
+    def closes(self):
+        """The lazy close owner; constructing or querying it never admits a schema."""
+        if self._closes is None:
+            self._closes = close_state.Close(self.store, meta=self, clock=self.clock)
+        return self._closes
+
+    def close_rows(self, sid):
+        return close_state.for_session(self.store, sid)
+
+    def close_health(self, *, host_health=None):
+        return close_state.health_summary(self.store, host_health=host_health)
+
+    def sync_close_items(self, subjects, *, host_health, now, report):
+        """Close facts enter the same sanctioned intake seam; Seats still owns all queue writes."""
+        try:
+            watch_items.project_closes(self, subjects, host_health=host_health, now=now)
+        except Exception as error:
+            report["errors"].append(f"close intake: {type(error).__name__}: {error}")
+
+    def record_hold_command(self, sid, *, ref, action, answer, decider):
+        """Journal the existing host hold protocol without importing or executing control code."""
+        kind = ("hold.admitted" if action == "hold" else "hold.released") if answer.get("ok", True) else "hold.refused"
+        self.store.event("meta", kind, session=sid, ref=ref, decider=decider, answer=answer)
 
     @classmethod
     def open(cls, *, seats=None, **kw) -> "Meta":
@@ -2222,6 +2249,7 @@ class Meta:
             "fresh_socket_gone": row.get("end_reason") == "fresh_socket_gone",
             "accounting_owner": owner, "holder": holds if isinstance(holds, dict) else None},
             observed_at=row.get("updated_at"), now=self.clock())
+        assessment = close_state.project_assessment(assessment, self.close_rows(row["id"]))
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
                            index.socket_handle(row.get("socket")),
