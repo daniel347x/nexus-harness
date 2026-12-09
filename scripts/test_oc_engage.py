@@ -134,7 +134,8 @@ def moves(card):
 def standard_window():
     return window(session(COND, f"{PROG}-003 · Program engagement", updated=9),
                   session(WORK, "⚡ worker", socket="[ap:SOCK01]", updated=8),
-                  session(HELP, "helper", socket="[ap:SOCK02]", kind="helper", updated=7))
+                  session(HELP, "helper", socket="[ap:SOCK02]", kind="helper", updated=7),
+                  status={HELP: "idle"})  # An explicit Room token, never idle inferred from native absence.
 
 
 def test_a_running_program_with_an_idle_conductor_prints_the_card_in_its_order(host):

@@ -1044,6 +1044,7 @@ def core_over(env, monkeypatch, **facts):
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
     monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
         program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+        me=lambda **kw: {'ok': True, 'data': None},  # This fixture is Dan's operator, not a Conductor.
         store=SimpleNamespace(close=lambda: None))))
     return meta
 
