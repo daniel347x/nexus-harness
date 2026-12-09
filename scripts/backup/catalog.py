@@ -16,6 +16,7 @@ import json
 import os
 import posixpath
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -540,15 +541,26 @@ def load_catalog(
 
 
 # @beacon[
+#   id=backup@is_clean_group_receipt,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=The ONE clean-receipt rule: a group entry counts as a clean/good copy only when it reports status "ok" AND names no missing required source, so a receipt with missing_required is never selected for restore, last-good, unchanged reuse, verification or retention.,
+# ]
+def is_clean_group_receipt(group: Any) -> bool:
+    """True only for a group entry that is both `status == "ok"` and free of `missing_required` (§5.3, WO1)."""
+    return isinstance(group, Mapping) and group.get("status") == "ok" and not group.get("missing_required")
+
+
+# @beacon[
 #   id=backup@catalog_fingerprint,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Computes the deterministic SHA-256 scope digest for one Asset (kind, resolved_root, effective_sources, effective_excludes, required, delta) so declared catalog edits trigger a one-shot baseline_reset instead of a false shrink alarm.,
+#   comment=Computes the deterministic SHA-256 scope digest for one Asset (kind, resolved_root, effective_sources, effective_excludes, required, delta, and the tree-only measure contract) so declared catalog edits or a measure-rule change trigger a one-shot baseline_reset instead of a false shrink alarm.,
 # ]
 def catalog_fingerprint(asset: Asset) -> str:
-    """Deterministic SHA-256 digest of an Asset's declared scope (§5.2)."""
+    """Deterministic SHA-256 digest of an Asset's declared scope and measure contract (§5.2, §5.4)."""
     root_str = str(asset.resolved_root) if asset.resolved_root is not None else f"root_key:{asset.root_key}"
-    payload = {
+    payload: dict[str, Any] = {
         "kind": asset.kind,
         "root": root_str,
         "sources": sorted(asset.effective_sources),
@@ -556,6 +568,11 @@ def catalog_fingerprint(asset: Asset) -> str:
         "required": sorted(asset.required),
         "delta": bool(asset.delta),
     }
+    if asset.kind == "tree":
+        # Tree measures count packed files only: SQLite -wal/-shm/-journal sidecars are excluded.
+        # Changing the rule changes the digest, so the first run on the new rule resets the
+        # percentage baseline once instead of comparing clean counts against old inflated ones.
+        payload["measure_excludes_sqlite_sidecars"] = True
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 

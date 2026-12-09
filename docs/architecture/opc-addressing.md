@@ -17,6 +17,10 @@ a deliverable or resumable holder, not a running process: a closed Conductor rem
 `NOT_LIVE`, no target session and its own ended provenance, never an older holder.
 Missing lifecycle or silent source evidence is `UNKNOWN`, not idle or live.
 Fresh socket absence is answer-only `ended` with `fresh_socket_gone`, never closed.
+For sockets, the current resolver returns `LIVE` for the newest known lifecycle state
+other than `ended`, including `closed` or a session whose turn is `done`. It does not
+treat a landed Result or a done phase as a separate routing disposition. `LIVE` target
+selection is not proof that a runtime Send gate will admit the message.
 
 ```mermaid
 flowchart TD
@@ -183,7 +187,8 @@ U06 L1 to L4 made one resolver (`engine.seats.address.resolve`) and one liveness
 `ce0d0bd3`) moved the CLI conversation, boom, telemetry context-growth and `seat info`
 readers onto stored host `events` v2 (`oc_agy` + `oc_claude_view`). Two classes of gaps
 remain on `main`: smaller 2-backend lookup/parentage/cache/caller-identity splits outside
-U06 L1–L5's surfaces, and the background-wait Send-admission gap. This section records
+U06 L1–L5's surfaces, and the omitted-Stop turn-state defect. Qualified parked
+background waits are supported by the current send path. This section records
 today's behavior; it is not a target design.
 
 ```mermaid
@@ -210,13 +215,19 @@ flowchart LR
         RELAY["Tracked relay/bookkeeping & profiler follow-ups: oc_relay, conductor_bookkeeping (_latest_input, _handoff_native_evidence), claude_headless/observations.py"]
     end
 
-    subgraph UNREACHED["Found, but a held send cannot reach it"]
-        BG["a Neon holder waiting on native background work (Stop fullyIdle=False):<br/>session_card.may_send answers own_turn (episode open), so --queue waits until fullyIdle or its deadline and sends nothing"]
+    subgraph ADMISSION["Target selection, lifecycle, occupancy and Send admission are separate"]
+        SELECT["address._resolve_socket: newest known non-ended session -> LIVE;<br/>done turn or landed Result alone does not redirect to the Conductor"]
+        BG["Qualified Neon parked wait after Stop(fullyIdle=False): own_turn=idle;<br/>NEON_BG_PROMPT_SUPPORTED = True; consumed inputs + bg work can admit via may_send;<br/>wake/retry/readiness/currency gates still apply; multi-RPC preserves running tasks"]
+        SEPARATE["Lifecycle can be waiting and socket writer exclusion remains occupied;<br/>neither implies Send refusal"]
+        OMIT["Omitted Stop: completed planner/PostInvocation alone leaves own_turn=running;<br/>may_send refuses own_turn; a final reply without Stop can mark unknown, not idle"]
     end
 
     META["Meta (sole 3-backend holder and liveness authority) + address.resolve"] --> FOUND
     HOSTREADER["host stored reads: agy_reads events v2, turn_reply, tool_step (oc_agy + oc_claude_view)"] --> SHIPPED_READERS
-    HOLD -->|"verdict wait"| BG
+    META --> SELECT
+    HOLD -->|"idle-turn admission check"| BG
+    BG --> SEPARATE
+    HOLD -->|"no Stop idle witness"| OMIT
 ```
 
 | Surface | On `main` | Owner of what remains |
@@ -224,7 +235,9 @@ flowchart LR
 | `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1 `31d91b4d`); Neon-only programs listed | none |
 | Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max` | none |
 | `peek`, `search`, boom message readers, telemetry context growth, `seat info` turns | **shipped 3-backend by U06-L5 (`7a2aa4b5`)** on stored host `events` v2 (`oc_agy` + `oc_claude_view`); `oc_common.resolve_session_id` intentionally keeps its OpenCode-only `agy-` safety refusal | none (shipped) |
-| A held send to a Neon holder in a background wait | refused `own_turn` until the outer ACP prompt answers (`active_response` keeps `episode` open across `Stop(fullyIdle=False)`) | P2 §3.3 rule 5 and §3.5 (H4.1; see `opc-session-lifecycle.md`, *Send admission*) |
+| A held send to a Neon holder in a background wait | qualified idle-turn waits admit through `may_send` with `NEON_BG_PROMPT_SUPPORTED = True`, consumed inputs and background work, even while an RPC keeps the episode open; wake/retry/readiness/currency still gate admission | current multi-RPC send path and CF-32 reply bounds; see `opc-session-lifecycle.md`, *Send admission* |
+| A completed model turn whose Stop hook was omitted | own turn stays running after planner completion / `PostInvocation`, so `may_send` refuses `own_turn`; a later final reply without Stop may mark unknown, never idle | `Runtime.hook` remains the only hook that sets own-turn idle; no secondary completion transition exists |
+| A socket's newest session has a done turn or landed Result but is not ended | resolver still returns that session as `LIVE`; no landed-socket disposition or done-phase redirect is implemented | `engine.seats.address._resolve_socket`; runtime and caller delivery gates are separate |
 | Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` in `oc_view_run` / `oc_view_find` / `oc_session` / `oc_tripwire` / `oc_managers:943`) | two-backend (`cc-` / OpenCode only) | P3 E4 (engine `[ap:KAGHVA]`) |
 | Out-of-E4 relay/bookkeeping & profiler sites (`oc_relay`, `conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
 | A new prefix split elsewhere | nothing forbids it yet: no static parity guard or behavioral parity arrival line | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
@@ -236,4 +249,6 @@ Sources: `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.
 `scripts/oc_search.py:messages`; `scripts/oc_telemetry.py:cache_sources,cache_source_removed,short_sid`;
 `scripts/oc_seat.py:cmd_fork,fork_claude,quick_result,own_session_id`; `scripts/oc_doorbells.py`;
 `scripts/oc_view_run.py`; `scripts/oc_view_find.py`; `scripts/oc_session.py`; `scripts/oc_tripwire.py`;
-`scripts/session_card.py:may_send`.
+`scripts/session_card.py:may_send`; `scripts/engine/seats/address.py:_resolve_socket`;
+`scripts/claude_headless/antigravity.py:Runtime.hook,Native.send,Native.prompt_response`;
+`scripts/oc_agy.py:socket_occupied`.
