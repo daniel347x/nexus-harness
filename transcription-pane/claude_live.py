@@ -32,6 +32,7 @@ from pathlib import Path
 import sys
 import conversation_rows
 import item_keys
+import pane_room
 from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
@@ -567,6 +568,8 @@ class ClaudeList:
         self.published_one_rows = frozenset()
         self.host_store, self.host_version, self.process = None, None, None
         self.agy_store, self.agy_version = None, None
+        self.room_store_id, self.room_cursor = None, None
+        self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
         self.dirty, self.one_rows = set(), {}
@@ -768,6 +771,191 @@ class ClaudeList:
         rows = answer.get('rows') if isinstance(answer, dict) else ()
         return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
 
+    @staticmethod
+    def _room_place(room_item) -> dict | None:
+        if not isinstance(room_item, dict):
+            return None
+        place = {}
+        prog = room_item.get('program')
+        if isinstance(prog, str) and re.fullmatch(r'\[ap:[A-Z0-9]{6}\]', prog.strip()):
+            place['program'] = prog.strip()
+        parent = room_item.get('parent')
+        if isinstance(parent, str) and parent:
+            place['parent'] = parent
+        return place or None
+
+    def _apply_room_place(self, sid: str, room_item: dict) -> None:
+        """Apply Room placement only on the follower; exact request reads use a local place map."""
+        self._room_items[sid] = dict(room_item)
+        place = self._room_place(room_item)
+        if place:
+            self.places[sid] = place
+        else:
+            self.places.pop(sid, None)
+
+    def _is_room_provenance(self, execution: str) -> bool:
+        return execution in self._room_items or '_room_state' in (self.rows.get(execution) or {})
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._room_to_record,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; maps starting open closed ended and unknown exhaustively, normalizes invalid states to unknown, and keeps closed resumable rows distinct from archived ended rows.,
+    # ]
+    @staticmethod
+    def _room_to_record(item: dict) -> dict:
+        """Synthesize display facts for all five Room lifecycle readings, without native I/O."""
+        sid = item['id']
+        is_agy = is_agy_execution(sid)
+        uid = sid[4:] if is_agy else sid[3:]
+        raw_state = item.get('state')
+        rstate = raw_state if raw_state in ('starting', 'open', 'closed', 'ended') else 'unknown'
+        raw_phase = item.get('phase')
+        rphase = raw_phase if isinstance(raw_phase, str) and raw_phase else 'unknown'
+        created = (float(item['created']) if isinstance(item.get('created'), (int, float))
+                   and not isinstance(item.get('created'), bool) else None)
+        recency_raw = item.get('recency') if item.get('recency') is not None else item.get('created')
+        recency = (float(recency_raw) if isinstance(recency_raw, (int, float))
+                   and not isinstance(recency_raw, bool) else None)
+        title = item.get('title') or sid
+        out = {
+            'execution_id': sid, 'generation': 0, 'backend': 'antigravity' if is_agy else 'claude',
+            'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
+            'role': item.get('role') or ('Manager' if item.get('kind') == 'manager'
+                                        else item.get('kind') or 'worker'),
+            'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
+            'title': title, 'label': title, 'cwd': None, 'first_launched_at': created,
+            'last_activity_at': recency,
+            'labels': {k: v for k, v in (
+                ('program', item.get('program')), ('socket', item.get('socket')),
+                ('parent_seat', item.get('parent')), ('kind', item.get('kind')), ('title', title))
+                if v is not None},
+            'account': {}, '_room_state': rstate,
+        }
+        if rstate == 'ended':
+            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
+                       own_turn='idle', state='exited', phase='gone')
+            if item.get('end_reason') in ('trimmed', 'forgotten', 'archived'):
+                out['archived'] = {'at': item.get('ended_at'), 'by': 'forget', 'decider': item.get('decider')}
+        elif rstate == 'closed':
+            collected = (item.get('decider') or {}).get('kind') == 'collector'
+            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
+                       own_turn='idle', state='collected' if collected else 'exited',
+                       close_reason='collected' if collected else None,
+                       phase=rphase if rphase in ('done', 'attention') else 'done')
+        elif rstate == 'starting':
+            out.update(owner='owned' if is_agy else 'host', ready=False, initialized=False, busy=True,
+                       active_response=False, own_turn='unknown', state='starting', phase='starting')
+        elif rstate == 'open':
+            is_running = rphase in ('running', 'recovering')
+            is_busy = rphase in ('starting', 'running', 'recovering')
+            out.update(owner='owned' if is_agy else 'host', ready=True, initialized=True, busy=is_busy,
+                       active_response=is_running, own_turn='running' if is_running else 'idle',
+                       state='ready', phase=rphase)
+            if not is_agy:
+                out.update(primary_turn_open=is_running, native_session_state='busy' if is_running else 'idle')
+        else:
+            out.update(owner='unknown', ready=False, initialized=False, busy=False, active_response=False,
+                       own_turn='unknown', state='unknown' if is_agy else 'ownership_unknown', phase='unknown')
+        return out
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._merge_room_host,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Pure native display enrichment beneath Room ownership and non-live lifecycle; present null relationships clear stale host fallbacks, fork provenance survives kind replacement, and no follower maps or input records are mutated.,
+    # ]
+    def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
+        """Room owns relationships and non-live readings; native records retain richer live display facts."""
+        base_room = self._room_to_record(room_item)
+        sid = base_room['execution_id']
+        is_agy, uid = is_agy_execution(sid), base_room['native_uuid']
+        if not isinstance(host_rec, dict):
+            return dict(base_room)
+        out = deepcopy(normalize_agy_record(host_rec))
+        out['execution_id'] = sid
+        out.setdefault('native_uuid', uid)
+        if is_agy:
+            out.setdefault('host_uuid', uid)
+        out['backend'] = base_room['backend']
+        if type(out.get('generation')) is not int:
+            out['generation'] = 0
+        labels = dict(out.get('labels') or {})
+        was_fork = (labels.get('kind') == 'fork' or labels.get('fork') is True
+                    or host_rec.get('kind') == 'fork')
+        if 'program' in room_item:
+            prog = out['program'] = room_item['program']
+            labels.pop('program_core', None)
+            if prog is not None:
+                labels['program'] = prog
+            else:
+                labels.pop('program', None)
+        if 'parent' in room_item:
+            parent = out['parent'] = room_item['parent']
+            if parent is not None:
+                labels['parent_seat'] = parent
+            else:
+                for key in ('parent_seat', 'launched_by', 'conductor_id'):
+                    labels.pop(key, None)
+                out.pop('owning_conductor', None)
+        if 'socket' in room_item:
+            sock = out['socket'] = room_item['socket']
+            if sock is not None:
+                labels['socket'] = sock
+            else:
+                labels.pop('socket', None)
+        if room_item.get('role') is not None:
+            out['role'] = room_item['role']
+        if room_item.get('kind') is not None:
+            labels['kind'] = room_item['kind']
+        if was_fork and labels.get('kind') != 'warm':
+            labels['fork'] = True
+        if room_item.get('title') and not labels.get('title'):
+            labels['title'] = room_item['title']
+        out['labels'] = labels
+        rstate = out['_room_state'] = base_room['_room_state']
+        lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
+        if rstate in ('unknown', 'ended', 'closed'):
+            out.update({key: base_room[key] for key in lifecycle})
+            for key in ('close_reason', 'archived'):
+                if key in base_room:
+                    out[key] = base_room[key]
+                else:
+                    out.pop(key, None)
+            out.pop('primary_turn_open', None)
+            out.pop('native_session_state', None)
+        else:
+            for key in lifecycle:
+                out.setdefault(key, base_room[key])
+        return out
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._room_card,
+    #   slice_labels=opc-programs,opc-room-api,
+    #   kind=ast,
+    #   comment=Overlay an unknown Room lifecycle onto card/1 without changing Send rules; preserves version and valid store identity, removes not_found, and supports request-local records without follower mutation.,
+    # ]
+    def _room_card(self, sid: str, card: dict | None, *, record: dict | None = None) -> dict | None:
+        rec = record if isinstance(record, dict) else self.rows.get(sid)
+        if not isinstance(rec, dict) or rec.get('_room_state') != 'unknown':
+            return card
+        ver = _card_version(card) or 0
+        if record is None:
+            ver = max(ver, _card_version(self.cards.get(sid)) or 0)
+        raw_store = card.get('store') if isinstance(card, dict) and isinstance(card.get('store'), dict) else None
+        store = (raw_store if raw_store and raw_store.get('kind') in session_card.STORE_KINDS else
+                 {'kind': 'engine', 'identity': self.room_store_id[0] if self.room_store_id else None})
+        prior_codes = [c for c in ((card.get('unknown') or ()) if isinstance(card, dict) else ())
+                       if isinstance(c, str) and c and c != 'not_found']
+        return session_card.unknown_card(
+            id=sid, runtime='neon' if is_agy_execution(sid) else 'claude',
+            native_id=rec.get('native_uuid'), generation=rec.get('generation'),
+            identity={k: rec.get(k) for k in ('role', 'program', 'socket', 'parent', 'agent')
+                      if rec.get(k) is not None},
+            labels=rec.get('labels') or {}, store=store, version=ver,
+            updated_at=rec.get('last_activity_at') or (card.get('updated_at') if isinstance(card, dict) else None),
+            codes=tuple(dict.fromkeys(prior_codes + ['room_unknown'])))
+
     def _hold(self, records, touched):
         for raw in records:
             value = normalize_agy_record(raw)
@@ -788,13 +976,12 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._drain_lookups,
-    #   slice_labels=opc-programs,
+    #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The follower's side of the lookup lane, once at the start of each lap: a lookup-table card and record are held as read only where the follower's held card/record for that id is older (none held, or a lower card/1 version — identical for Claude, Neon and OpenCode). Host lookup ids are admitted as exact rows, dirty for this lap, and published at once with the published membership (complete=False). No host read; a table row leaves only when a published snapshot holds that id at its version or later (_build).,
+    #   comment=Follower intake of newer versioned lookup rows; holds Room lifecycle and authoritative placement before card storage, preserves native enrichment, and publishes with existing membership without legacy placement overwrites or host reads.,
     # ]
     def _drain_lookups(self, touched):
-        """Take the lookup lane's versioned cards and rows into this lap ([ap:Y1I5DT] W2.6/W2.1). While a reset
-        refill has no published snapshot of this instance, the rows are held and the lap's own build publishes them."""
+        """Hold lookup records before cards, preserving Room lifecycle and placement through partial builds."""
         with self.lookup_lock:
             entries = dict(self.lookup_rows)
         if not entries:
@@ -803,11 +990,26 @@ class ClaudeList:
         host_entries = set()
         for execution, entry in entries.items():
             if _row_newer(entry, self.cards.get(execution), self.rows.get(execution)):
-                self._store_card(execution, entry.card)
                 if entry.record is not None:
-                    merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
-                    self._hold([merged], touched)
-                    self.observed[execution] = entry.at
+                    if ('room_only' in (entry.card.get('unknown') or ())
+                            or ('_room_state' in entry.record and execution not in self._room_items)):
+                        merged = dict(entry.record)
+                        if execution in self._room_items:
+                            merged = self._merge_room_host(self._room_items[execution], merged)
+                        else:
+                            place = self._room_place(merged)
+                            if place:
+                                self.places[execution] = place
+                            else:
+                                self.places.pop(execution, None)
+                    else:
+                        merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
+                        if merged is not None and execution in self._room_items:
+                            merged = self._merge_room_host(self._room_items[execution], merged)
+                    if merged is not None:
+                        self._hold([merged], touched)
+                        self.observed[execution] = entry.at
+                self._store_card(execution, entry.card)
             if entry.row is not None:
                 self.one_rows[execution] = now
                 host_entries.add(execution)
@@ -1080,10 +1282,12 @@ class ClaudeList:
             todo.update(k for k in admitted if k in self.rows and
                         (self.rows[k].get('last_completed_model_call') or {}).get('model') in learned)
         if not self._places_complete and todo:
-            placed = f._placed([self.rows[k] for k in todo if k in self.rows])
-            for execution in todo:
-                self.places.pop(execution, None)
-            self.places.update(placed)
+            legacy_todo = [k for k in todo if k in self.rows and not self._is_room_provenance(k)]
+            if legacy_todo:
+                placed = f._placed([self.rows[k] for k in legacy_todo])
+                for execution in legacy_todo:
+                    self.places.pop(execution, None)
+                self.places.update(placed)
         built, failed = self._display_rows([self.rows[k] for k in todo if k in self.rows], successors,
                                            self.places, self.observed, now)
         for execution in failed:
@@ -2930,23 +3134,23 @@ class ClaudeFacade:
             raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
     def _universe_rows(self, records):
-        """Only normalize evidence; the existing ended/busy and program rules remain owners."""
+        """Normalize canonical membership evidence; Room-unknown lifecycle never supplies live evidence."""
         rows = []
         for raw in records:
             record = normalize_agy_record(raw)
             eid = record.get('execution_id')
-            key = item_keys.antigravity_session(eid) if is_agy_execution(eid) else session_key(eid)
+            key = session_key(eid)
             if key is None:
                 continue
             labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
             parent = record.get('parent') or labels.get('parent_seat')
-            parent_key = item_keys.antigravity_session(parent) if is_agy_execution(parent) else session_key(parent)
+            parent_key = session_key(parent)
             is_busy = bool(record.get('busy')) if is_agy_execution(eid) else seat_busy(record)
             rows.append({'key': key, 'program': list_program(record),
                          'parent_key': parent_key,
                          'manager': record.get('role') == 'Manager',
                          'last_at': (list_recency(record) or 0) * 1000,
-                         'live': not self._ended(record) or is_busy})
+                         'live': False if record.get('_room_state') == 'unknown' else (not self._ended(record) or is_busy)})
         return rows
 
     def live_address(self, uuid_value, agent=None, backend='claude'):
