@@ -1062,8 +1062,9 @@ def _causes(line, now, baseline):
         if isinstance(value, (int, float)) and isinstance(allowed, (int, float)) and value > allowed:
             found.append("unaccounted")
             rows = line.get("unaccounted") if isinstance(line.get("unaccounted"), list) else []
-            detail["unaccounted_paths"] = [str(row.get("path")) for row in rows
-                                           if isinstance(row, dict) and row.get("path")][:12]
+            # Live health.json rows carry "canonical_path" (§5.6); a legacy receipt's "path" still names its path.
+            detail["unaccounted_paths"] = [str(row.get("canonical_path") or row.get("path")) for row in rows
+                                           if isinstance(row, dict) and (row.get("canonical_path") or row.get("path"))][:12]
             detail["command"] = "oc.sh backup unaccounted"
     elif kind == "vitals_loop" and isinstance(value, dict):
         if ((value.get("max_stall_ms") or 0) >= limit["stall_ms"] or

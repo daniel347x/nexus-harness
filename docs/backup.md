@@ -214,7 +214,7 @@ Six system timer+service pairs live in `/etc/systemd/system` (installed dynamica
 
 1. `wsl-backup-15m.timer` (`:00/:15/:30/:45`, `TimeoutStartSec=600`) — `run --tier 15m` (`A`, `N`, `B`, `C` delta, `D`)
 2. `wsl-backup-1h.timer` (`:05`, `TimeoutStartSec=3600`) — `run --tier 1h --library-catch-up` (`G` + Library catch-up)
-3. `wsl-backup-6h.timer` (`00/06/12/18:20`, `TimeoutStartSec=5400`) — `run --tier 6h` (`E`, `F`)
+3. `wsl-backup-6h.timer` (`00/06/12/18:20`, `TimeoutStartSec=5400`) — `run --tier 6h` (`E`, `F`; waits up to `six_hour_lock_wait_seconds=3600` on `run.lock`)
 4. `wsl-backup-daily.timer` (`05:15`, `TimeoutStartSec=3600`) — `run --tier daily` (`A`, `N`, `B`, `C` full, `D`, `H`, `I`, `J`, `K`, `L`, `M`, `S` delta; **no `OnSuccess=`**)
 5. `wsl-backup-library.timer` (`05:35`, `TimeoutStartSec=10800`) — `library` (waits up to 3600 s on `run.lock`)
 6. `wsl-backup-weekly.timer` (**Sunday `09:30`**, `TimeoutStartSec=7200`) — `verify` (waits up to `verify_lock_wait_seconds=3600`, strictly past worst-case daily + Library + SyncBack)

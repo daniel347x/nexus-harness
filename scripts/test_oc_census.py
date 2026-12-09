@@ -310,8 +310,9 @@ def test_backup_unaccounted_reads_health_json_and_crosses_only_above_the_line(ce
     health = receipts / "health.json"
     line = backup_unaccounted_line(health)
     config = table(line)
+    # Live health.json rows (backup.engine.scan_unaccounted / UnaccountedEntry, §5.6) key the path "canonical_path".
     health.write_text(json.dumps({"state": "degraded", "unaccounted_count": 2, "unaccounted": [
-        {"path": "/home/x/one"}, {"path": "/home/x/two"}]}))
+        {"canonical_path": "/home/x/one"}, {"canonical_path": "/home/x/two"}]}))
     data = census.measure(config, home=tmp_path, now=NOW)
     assert data["lines"][0]["value"] == 2 and data["lines"][0]["state"] == "degraded"
     report = census.judge(config, data, now=NOW)
@@ -325,8 +326,15 @@ def test_backup_unaccounted_reads_health_json_and_crosses_only_above_the_line(ce
     health.write_text(json.dumps({"state": "ok", "unaccounted_count": 0, "unaccounted": []}))
     assert census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)["items"] == []
 
+    # A legacy receipt row keyed "path" still names its path.
+    health.write_text(json.dumps({"state": "ok", "unaccounted_count": 1,
+                                  "unaccounted": [{"path": "/home/x/legacy"}]}))
+    detail = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)["items"][0]["detail"]
+    assert detail["unaccounted_paths"] == ["/home/x/legacy"]
+
     # Without unaccounted_count the rows themselves are the count; the raised detail keeps at most twelve paths.
-    health.write_text(json.dumps({"state": "ok", "unaccounted": [{"path": f"/p{i}"} for i in range(15)]}))
+    health.write_text(json.dumps({"state": "ok", "unaccounted": [
+        {"canonical_path": f"/p{i}"} for i in range(15)]}))
     data = census.measure(config, home=tmp_path, now=NOW)
     assert data["lines"][0]["value"] == 15
     detail = census.judge(config, data, now=NOW)["items"][0]["detail"]
@@ -339,6 +347,46 @@ def test_backup_unaccounted_reads_health_json_and_crosses_only_above_the_line(ce
     health.write_text("{not json")
     unreadable = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
     assert unreadable["lines"][0]["judgment"] == "unknown" and unreadable["items"] == []
+
+
+def test_scan_unaccounted_entries_flow_into_census_detail_without_key_drift(census, tmp_path):
+    """The real producer's UnaccountedEntry dict reaches judge's detail through "canonical_path" unchanged."""
+    import sys
+    from types import SimpleNamespace
+
+    scripts = Path(__file__).resolve().parent
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    from backup import engine as backup_engine
+    from backup.health import ItemNotice
+
+    home = tmp_path / "home"
+    rogue = home / ".config" / "rogue-entry"
+    rogue.mkdir(parents=True)
+    (rogue / "payload.bin").write_text("x", encoding="utf-8")
+    # scan_unaccounted's watched-root leg needs a real Catalog; the degraded_capture leg (a persistent
+    # cataloged notice, §5.6 rule 6) is the same UnaccountedEntry shape and needs only these attributes.
+    catalog = SimpleNamespace(home=home, watched_roots=[],
+                              decisions_dir=tmp_path / "decisions", state_dir=tmp_path / "state")
+    notice = ItemNotice(code="parse_check_fallback", group="A", path=str(rogue),
+                        detail="fixture notice", first_seen="2026-12-09T00:00:00Z", consecutive=2)
+    entries = backup_engine.scan_unaccounted(catalog, tmp_path / "decisions", [notice],
+                                            persist_seen=False)
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry["canonical_path"] == str(rogue.resolve())
+    assert "path" not in entry
+
+    receipts = tmp_path / "WSL-Backup/receipts"
+    receipts.mkdir(parents=True)
+    health = receipts / "health.json"
+    health.write_text(json.dumps({"state": "degraded", "unaccounted_count": 1,
+                                  "unaccounted": entries}))
+    line = backup_unaccounted_line(health)
+    config = table(line)
+    report = census.judge(config, census.measure(config, home=tmp_path, now=NOW), now=NOW)
+    assert reasons(report) == {"unaccounted"}
+    assert report["items"][0]["detail"]["unaccounted_paths"] == [entry["canonical_path"]]
 
 
 def test_new_backup_config_lines_are_the_locked_section_5_11_ones(census):
