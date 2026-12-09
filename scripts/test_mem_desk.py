@@ -309,7 +309,7 @@ def test_run_starts_real_seat_shape_modes_own_id_and_status(tmp_path, cfg, capsy
     assert run["format"] == "desk-run/1" and run["state"] == "running" and run["desk"] == "Desk-001"
     assert run["session"] == run["desk_session"] == "cc-fake"
     assert launches[0][0] == "desk" and launches[0][1] == directory
-    assert launches[0][3]["extra_labels"] == {"run": run["run"], "desk": run["desk"], "lifetime_class": "job"}
+    assert launches[0][3]["extra_labels"] == {"run": run["run"], "desk": run["desk"]}
     assert "Your own id for helper --parent-seat: cc-fake" in launches[0][2]
     assert "Bar: 1,2 · Grill Me: auto" in launches[0][2]
     assert "[ap:U3KYEY]" in launches[0][2]
