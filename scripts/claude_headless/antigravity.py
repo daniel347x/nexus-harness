@@ -2791,7 +2791,7 @@ class Native:
     #   id=opc-neon-host@Native.prompt,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Deliver a non-idle (launch/pre-ready) prompt after ready.wait() with §5.3 rule 5 pre-rpc generation/owner/closing/M9-B guards (marking refused receipts never written without mutating a newer generation), multi-RPC active_responses registration, and running-task preservation.,
+    #   comment=Deliver a launch/pre-ready prompt after ready.wait() with generation, owner and closing checks; register multi-RPC active_responses and preserve running tasks; the extra active-RPC refusal applies only when NEON_BG_PROMPT_SUPPORTED is false, not the current True default.,
     # ]
     async def prompt(self, mid):
         import session_card

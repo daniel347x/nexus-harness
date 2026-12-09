@@ -15,7 +15,7 @@ import time
 import session_card
 from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
 from .meta.views import coverage_state, format_coverage
-from .seats import Seats, ResolveStatus
+from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
@@ -125,7 +125,7 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Thirteen read-only questions over canonical Meta facts, declaration-driven standing SQL and the sole conversation reader. Programs share execution assessments, holds fails closed on unread authority, health separates holder loss from late duties, and Store.reader never writes or migrates.,
+#   comment=Thirteen read-only questions over canonical Meta facts, declaration-driven standing SQL and the sole conversation reader. Session filters use live lifecycle projections, health uses pure queue readings to separate holder loss from late duties, and Store.reader never writes or migrates.,
 # ]
 class Room:
     """One answer shape for existing facts, with no writer, migration or resident machinery."""
@@ -446,11 +446,17 @@ class Room:
                             stale=["session lifecycle or card is unknown"] if unknown else (),
                             error=("unknown_coverage", "session lifecycle is unknown") if unknown else None)
 
+    # @beacon[
+    #   id=engine-room@Room.sessions,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Page indexed sessions through the live Meta lifecycle projection; ended scans stored closed and ended rows for A1 reclassification, archived and fresh socket loss stay concrete, and filtered keyset pages retain exact order.,
+    # ]
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
                  limit: int = 20, cursor: str | None = None) -> dict:
-        """Page the index only, scanning past unknown evidence before filling a concrete state query."""
+        """Page the index by projected lifecycle, scanning past unknown and reclassified rows."""
         _limit(limit)
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
@@ -468,14 +474,17 @@ class Room:
         while len(rows) <= limit:
             batch = index.sessions(self.store, program=program, state=(("starting", "open") if state is None else state)
                                    if running else (
-                None if state == "unknown" else state), kind=kind, lifetime_class=(
+                None if state == "unknown" else ("closed", "ended") if state == "ended" else state),
+                kind=kind, lifetime_class=(
                 None if lifetime_class == "unknown" else lifetime_class), backend=backend, limit=limit + 1, cursor=after)
             if not batch:
                 break
             for row in batch:
                 entry = coverage.get(row["backend"])
-                unknown = coverage_state(entry) in ("silent", "not_offered") or rules.session_state(
-                    (row.get("facts") or {}).get("card1"))[0] is None
+                projected = rules.session_state((row.get("facts") or {}).get("card1"),
+                                                archived=bool(row.get("archived")),
+                                                fresh_socket_gone=row.get("end_reason") == "fresh_socket_gone")[0]
+                unknown = coverage_state(entry) in ("silent", "not_offered") or projected is None
                 watched = (row.get("facts") or {}).get("watched", 0)
                 ph = "unknown" if unknown else session_card.effective_phase(
                     (row.get("facts") or {}).get("card1"), watched_count=watched)
@@ -483,7 +492,7 @@ class Room:
                     continue
                 if state == "unknown" and not unknown:
                     continue
-                if state in rules.SESSION_STATES and unknown:
+                if state in rules.SESSION_STATES and (unknown or projected != state):
                     continue
                 if lifetime_class == "unknown" and row.get("lifetime_class") is not None:
                     continue
@@ -582,7 +591,7 @@ class Room:
         return answer
 
     def _role_health(self, role, keeper, now):
-        """Project existing standing facts with no queue, clock or holder admission calls."""
+        """Project standing SQL through pure queue readings, with no schema or holder admission calls."""
         decl = self.seats.roles.roles[role]
         holder = self._standing_holder(role)
         result = {"role": role, "state": "unknown", "overdue_kind": None,
@@ -609,17 +618,23 @@ class Room:
         late, unknown = None, None
         duties = {r["duty"]: r for r in self._table_rows("seats_duties", "role=?", (role,))}
         if "nudge" in kinds or "batch" in kinds:
-            items = [{**r, **json.loads(r["body"])} for r in self._table_rows("seats_items", "role=?", (role,))]
-            open_items = [r for r in items if r.get("state") in ("new", "held", "urgent")]
-            out = [r["id"] for r in self._table_rows("seats_batches", "role=?", (role,))
-                   if r["state"] in ("composed", "sent", "replied")]
-            due = (duties.get("batch") or {}).get("due_at")
+            batch = duties.get("batch") or {}
+            doc = {"items": {str(r["n"]): json.loads(r["body"])
+                             for r in self._table_rows("seats_items", "role=?", (role,))},
+                   "batches": {r["id"]: json.loads(r["body"])
+                               for r in self._table_rows("seats_batches", "role=?", (role,))},
+                   "window": {**json.loads(batch.get("detail") or "{}"), "due_at": batch["due_at"]}
+                   if batch.get("due_at") is not None else None}
+            open_items = queue.open_items(doc)
+            out = [b["id"] for b in doc["batches"].values() if b.get("state") in queue.OUT]
+            due = queue.due(doc)
             facts.update(open=sum(r.get("state") != "new" for r in open_items),
                          unhandled=sum(r.get("state") == "new" for r in open_items),
                          due_at=due, out=out[0] if out else None)
             nudge = kinds.get("nudge")
             if nudge and getattr(nudge, "gates_coverage", True) and nudge.after:
-                stale = [r for r in open_items if r.get("state") == "new" and now - float(r["at"]) > nudge.after]
+                stale = [r for r in open_items if r.get("state") == "new"
+                         and now - float(r.get("at") or now) > nudge.after]
                 if stale:
                     late = f"item {stale[0]['n']} waits for its disposition"
             if late is None and "batch" in kinds and due is not None and now > due + LATE_AFTER and not out:

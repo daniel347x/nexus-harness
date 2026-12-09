@@ -45,7 +45,14 @@ from . import catalog as _catalog
 from . import decisions as _decisions
 from . import health as _health
 from . import vault as _vault
-from .catalog import Asset, Catalog, assets_for_tier, catalog_fingerprint, classify_watched_entry
+from .catalog import (
+    Asset,
+    Catalog,
+    assets_for_tier,
+    catalog_fingerprint,
+    classify_watched_entry,
+    is_clean_group_receipt,
+)
 from .decisions import (
     GLOB_CHARS,
     VALID_EXECUTORS,
@@ -296,6 +303,7 @@ def walk_tree(
     unreadable: list[list[str]] = []
     special = 0
     by_source: dict[str, dict[str, int]] = {}
+    file_source: dict[str, str] = {}
     skip = exclude if callable(exclude) else (lambda rel: _excluded(rel, exclude))
 
     for source in sources:
@@ -335,6 +343,7 @@ def walk_tree(
             elif stat.S_ISREG(st0.st_mode):
                 if rel0 not in files:
                     files[rel0] = _file_member(rel0, path0, st0, stable=stable)
+                    file_source[rel0] = rel_key
                     counts["files"] += 1
                     counts["bytes"] += st0.st_size
             elif stat.S_ISDIR(st0.st_mode):
@@ -375,6 +384,7 @@ def walk_tree(
                             stack.append(rel)
                     elif stat.S_ISREG(st.st_mode):
                         files[rel] = _file_member(rel, home / rel, st, stable=stable)
+                        file_source[rel] = rel_key
                         counts["files"] += 1
                         counts["bytes"] += st.st_size
                     else:
@@ -387,6 +397,7 @@ def walk_tree(
         "unreadable": unreadable,
         "special": special,
         "by_source": by_source,
+        "file_source": file_source,
     }
 
 
@@ -417,6 +428,20 @@ def _hardlinks(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def tree_witness(cat: Catalog, asset: Asset, library_settings: LibrarySettingsPort | None = None) -> list[list[Any]]:
     listing = walk_tree(group_root(cat, asset, library_settings), asset.effective_sources, asset.effective_excludes)
     return sorted([rel, m["size"], m["mtime_ns"]] for rel, m in listing["files"].items())
+
+
+def _measure_by_source(
+    by_source: dict[str, dict[str, int]], dropped: dict[str, list[int]]
+) -> dict[str, dict[str, int]]:
+    """Per-source file/byte counts of what is actually packed: a dropped SQLite sidecar is never counted."""
+    out: dict[str, dict[str, int]] = {}
+    for src, counts in by_source.items():
+        drop_files, drop_bytes = dropped.get(src, (0, 0))
+        out[src] = {
+            "files": max(0, int(counts.get("files", 0)) - int(drop_files)),
+            "bytes": max(0, int(counts.get("bytes", 0)) - int(drop_bytes)),
+        }
+    return out
 
 
 def _is_sqlite(path: str | Path, size: int) -> bool:
@@ -623,7 +648,7 @@ def _apply_parse_checks(
 #   id=backup@pack_tree_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one file-tree Asset (full or delta C/S) expanding glob sources against resolved_root, running private-staged incidental SQLite hot-journal recovery (zero source writes, zero 256 MB cap cliff), emitting typed ItemNotices (staged_hot_journal_recovered, incidental_sqlite_unrecoverable, parse_check_fallback, optional_absent, degraded_capture), and failing critical trees only on missing_required or >5% unreadable files.,
+#   comment=Packs one file-tree Asset (full or delta C/S) expanding glob sources against resolved_root, running private-staged incidental SQLite hot-journal recovery (zero source writes, zero 256 MB cap cliff), emitting typed ItemNotices (staged_hot_journal_recovered, incidental_sqlite_unrecoverable, parse_check_fallback, optional_absent, degraded_capture), measuring packed files per source with dropped SQLite sidecars excluded, and failing a critical tree with any missing_required (the partial snapshot is still packed and published) or >5% unreadable files.,
 # ]
 def pack_tree_group(
     cat: Catalog,
@@ -655,6 +680,13 @@ def pack_tree_group(
     missing = [src for src in asset.required if not (root / src).exists() and not (root / src).is_symlink()]
     if missing:
         result["missing_required"] = missing
+        if asset.criticality == "critical":
+            # WO1 capture honesty: an incomplete critical tree is never a clean copy. The remaining
+            # readable sources are still packed and the partial snapshot published below, the scoped
+            # missing_required alarm still fires (shrink_alarms reads it before the status check), and
+            # sibling Assets of the unit carry on normally.
+            result["status"] = "failed"
+            result["error"] = f"missing required source(s): {', '.join(missing)}"
     absent_optional = [src for src in listing["absent"] if src not in missing]
     if absent_optional:
         result["absent"] = absent_optional
@@ -676,12 +708,18 @@ def pack_tree_group(
     staged: list[Path] = []
     members: list[dict[str, Any]] = []
     skipped: list[list[str]] = []
+    # Every file whose base SQLite database is packed as a consistent online copy; its -wal/-shm/-journal
+    # is neither packed nor measured (an ephemeral sidecar is not a shrink signal).
+    dropped_sidecars: dict[str, list[int]] = {}
 
     for rel in sorted(files):
         member = files[rel]
         if rel.endswith(SQLITE_SIDECARS) and any(
             rel[: -len(s)] in sqlite_rels for s in SQLITE_SIDECARS if rel.endswith(s)
         ):
+            drop = dropped_sidecars.setdefault(str(listing["file_source"].get(rel) or ""), [0, 0])
+            drop[0] += 1
+            drop[1] += int(member.get("size") or 0)
             continue
         if rel in sqlite_rels:
             try:
@@ -824,7 +862,7 @@ def pack_tree_group(
         result["measure"] = {"files": len(manifest), "bytes": result["tree_bytes"]}
     else:
         result["measure"] = {"files": result["files"], "bytes": result["bytes"]}
-    result["measure_by_source"] = listing["by_source"]
+    result["measure_by_source"] = _measure_by_source(listing["by_source"], dropped_sidecars)
     if listing["special"]:
         result["special_skipped"] = listing["special"]
     result["seconds"] = round(time.monotonic() - started, 2)
@@ -838,7 +876,7 @@ def pack_tree_group(
 #   id=backup@pack_sqlite_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs one declared SQLite Asset (B, D, E, F, M, or N engine.sqlite3) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse.,
+#   comment=Packs one declared SQLite Asset (B, D, E, F, M, or N engine.sqlite3) via online sqlite_snapshot with zero inline-size cap, catalog_fingerprint stamping, and optional only_when_changed reuse against an earlier clean receipt only.,
 # ]
 def pack_sqlite_group(
     cat: Catalog,
@@ -874,7 +912,7 @@ def pack_sqlite_group(
     reusable = bool(
         asset.only_when_changed
         and tier != "daily"
-        and earlier.get("status") == "ok"
+        and is_clean_group_receipt(earlier)
         and holder
         and (snapshots_dir / holder / f"{name}.sqlite3.gz").is_file()
     )
@@ -917,14 +955,50 @@ def pack_sqlite_group(
     return result
 
 
+def _parse_nexus_snapshot_v1(parsed: Any) -> dict[str, Any]:
+    """Decode the ONE authoritative NEXUS v1 snapshot envelope: `snapshot_schema_version == 1` and `nodes_export.nodes`.
+
+    Strict boundary, zero fallback: a bare top-level `nodes` list, a missing or unsupported
+    `snapshot_schema_version`, or a missing `nodes_export.nodes` raises `SnapshotError` loudly — never a
+    silent `nodes=None`, never a second reader. Isolated so it can move verbatim into
+    `scripts/nexus_adapter.py` when the Engine Room boundary adapter lands ([ap:PIOK4P]).
+    """
+    if not isinstance(parsed, dict):
+        raise SnapshotError(f"a NEXUS snapshot must be a JSON object, not {type(parsed).__name__}")
+    version = parsed.get("snapshot_schema_version")
+    if version != 1:
+        raise SnapshotError(f"unsupported NEXUS snapshot_schema_version {version!r} (only 1 is understood)")
+    export = parsed.get("nodes_export")
+    if not isinstance(export, dict):
+        raise SnapshotError("a NEXUS v1 snapshot must carry a nodes_export object")
+    nodes = export.get("nodes")
+    if not isinstance(nodes, list):
+        raise SnapshotError("a NEXUS v1 snapshot must carry nodes_export.nodes as a list")
+    return {
+        "nodes": len(nodes),
+        "snapshot_schema_version": 1,
+        "epoch_number": parsed.get("epoch_number"),
+        "epoch_id": parsed.get("epoch_id"),
+        "snapshot_timestamp": parsed.get("snapshot_timestamp"),
+        "publication_kind": parsed.get("publication_kind"),
+    }
+
+
 def _nodes_snapshot(folder: Path | str) -> tuple[Path | None, str]:
     """Return (snapshot_path, manifest_path) from the daemon's coherence manifest without listing cartographer_jobs."""
     manifests: list[tuple[str, str, dict[str, Any]]] = []
+    unsupported: list[str] = []
     for path in glob.glob(str(Path(folder) / "cartographer_jobs" / ".coherence" / "*" / "manifest.json")):
         data = read_json(path)
-        if isinstance(data, dict) and data.get("base_snapshot_path"):
-            manifests.append((str(data.get("updated_at") or ""), path, data))
+        if not (isinstance(data, dict) and data.get("base_snapshot_path")):
+            continue
+        if data.get("schema_version") != 1:
+            unsupported.append(f"{path}: unsupported coherence manifest schema_version {data.get('schema_version')!r}")
+            continue
+        manifests.append((str(data.get("updated_at") or ""), path, data))
     if not manifests:
+        if unsupported:
+            return None, "; ".join(unsupported)[:300]
         return None, "no coherence manifest names a nodes-cache snapshot"
     _, path, data = max(manifests)
     return Path(windows_to_wsl(data["base_snapshot_path"])), path
@@ -934,7 +1008,7 @@ def _nodes_snapshot(folder: Path | str) -> tuple[Path | None, str]:
 #   id=backup@pack_nodes_group,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Packs Group G (Workflowy nodes-cache snapshot named by the daemon coherence manifest) read-only into G.json.gz with one manifest retry, JSON validation, node count recording for floor_only shrink checks, and catalog_fingerprint stamping.,
+#   comment=Packs Group G (Workflowy nodes-cache snapshot named by the daemon coherence manifest, manifest schema_version strictly 1) read-only into G.json.gz with one manifest retry, decoding the NEXUS v1 envelope by _parse_nexus_snapshot_v1 (nodes_export.nodes, zero fallback) and recording nodes/snapshot_schema_version/epoch_number/epoch_id for floor_only shrink checks and catalog_fingerprint stamping.,
 # ]
 def pack_nodes_group(cat: Catalog, asset: Asset, tmpdir: Path) -> dict[str, Any]:
     started = time.monotonic()
@@ -963,14 +1037,21 @@ def pack_nodes_group(cat: Catalog, asset: Asset, tmpdir: Path) -> dict[str, Any]
         except (OSError, ValueError, SnapshotError) as error:
             result["attempts"].append(f"{source.name}: {type(error).__name__}: {error}"[:300])
             continue
-        nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+        try:
+            meta = _parse_nexus_snapshot_v1(parsed)
+        except SnapshotError as error:
+            result["attempts"].append(f"{source.name}: {error}"[:300])
+            continue
         del parsed
         result.update(
             source=str(source),
             source_name=source.name,
             manifest=manifest,
             bytes=len(data),
-            nodes=len(nodes) if isinstance(nodes, list) else None,
+            nodes=meta["nodes"],
+            snapshot_schema_version=meta["snapshot_schema_version"],
+            epoch_number=meta["epoch_number"],
+            epoch_id=meta["epoch_id"],
             measure={"bytes": len(data)},
             packed=[_gzip_bytes(data, tmpdir / f"{name}.json.gz", asset.level)],
         )
@@ -1640,7 +1721,7 @@ def previous_by_group(snaps: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=backup@shrink_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: never waives missing_required, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with unified §5.5 incremental high-water shrink-credits.json deltas.,
+#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits the scoped missing_required alarm for every group BEFORE any status gate (a failed critical tree is never silenced), compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with unified §5.5 incremental high-water shrink-credits.json deltas.,
 # ]
 def shrink_alarms(
     current: dict[str, Any],
@@ -1729,7 +1810,7 @@ def shrink_alarms(
 
         # policy == "strict"
         earlier = ((previous or {}).get("groups") or {}).get(name) or {}
-        if earlier.get("status") != "ok":
+        if not is_clean_group_receipt(earlier):
             continue
 
         cur_fp = group.get("catalog_fingerprint")
@@ -1847,7 +1928,7 @@ def _week_start(day: Any) -> Any:
 #   id=backup@plan_thinning,
 #   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
-#   comment=Unconditional per-domain retention planner with universal Last-Good Pin: pauses ONLY domains present in latched_domains while thinning every sibling domain unconditionally, pins last-good snapshots for active degraded notices and missed Git repositories, enforces depends_on closure, and caps removals per domain.,
+#   comment=Unconditional per-domain retention planner with universal Last-Good Pin: counts only clean receipts (status ok, no missing_required) toward own-folder newest/keep-ladder floors, pauses ONLY domains present in latched_domains while thinning every sibling domain unconditionally, pins last-good snapshots for active degraded notices and missed Git repositories, enforces depends_on closure, and caps removals per domain.,
 # ]
 def plan_thinning(
     snaps: list[dict[str, Any]],
@@ -1903,7 +1984,7 @@ def plan_thinning(
             for s in snaps
             if s.get("label") == folder
             and s["tier"] in asset.tiers
-            and (((s["receipt"] or {}).get("groups") or {}).get(asset.group) or {}).get("status") == "ok"
+            and is_clean_group_receipt(((s["receipt"] or {}).get("groups") or {}).get(asset.group))
         ]
         if not own:
             continue
@@ -2444,7 +2525,7 @@ def _unchanged_copy(
 ) -> dict[str, Any] | None:
     earlier = (previous.get("groups") or {}).get(asset.group) or {}
     holder = earlier.get("held_in") or earlier.get("copy_in")
-    if earlier.get("status") != "ok" or not holder or not (snapshots_dir / holder).is_dir():
+    if not is_clean_group_receipt(earlier) or not holder or not (snapshots_dir / holder).is_dir():
         return None
     witness = tree_witness(cat, asset, library_settings)
     if witness != earlier.get("witness"):
@@ -2668,7 +2749,7 @@ def _run_tier_locked(
             (
                 r
                 for s in reversed(snaps)
-                if (r := (((s["receipt"] or {}).get("groups") or {}).get("K") or {})) and r.get("status") == "ok"
+                if (r := (((s["receipt"] or {}).get("groups") or {}).get("K") or {})) and is_clean_group_receipt(r)
             ),
             {},
         )
@@ -2740,7 +2821,7 @@ def _run_tier_locked(
         names.append(unit_name)
         if u_alarms:
             latch_domain_alarms(root, cat, u_alarms, unit_name, ports.clock.utc_now())
-        if receipt["groups"].get("K", {}).get("status") == "ok":
+        if is_clean_group_receipt(receipt["groups"].get("K")):
             git_receipt = receipt
 
     # Build last-good snapshot map per group for universal Last-Good Pin.
@@ -2748,7 +2829,7 @@ def _run_tier_locked(
     last_good_by_group: dict[str, str] = {}
     for snap in reversed(snaps):
         for gname, gdata in ((snap["receipt"] or {}).get("groups") or {}).items():
-            if gname not in last_good_by_group and isinstance(gdata, dict) and gdata.get("status") == "ok":
+            if gname not in last_good_by_group and is_clean_group_receipt(gdata):
                 last_good_by_group[gname] = snap["name"]
     if git_receipt:
         k_missed = git_receipt["groups"]["K"].get("missed_repositories") or {}
@@ -3417,7 +3498,7 @@ def _library_sources(snaps: list[dict[str, Any]]) -> dict[str, tuple[dict[str, A
     out: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     for snap in reversed(snaps):
         for group, result in ((snap["receipt"] or {}).get("groups") or {}).items():
-            if group in out or result.get("status") != "ok" or not result.get("packed"):
+            if group in out or not is_clean_group_receipt(result) or not result.get("packed"):
                 continue
             if group == "C" and result.get("mode") != "full":
                 continue
@@ -3804,7 +3885,7 @@ def _library_repository(cat: Catalog, tmpdir: Path, zl: dict[str, Zone]) -> dict
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library set (daily including Group N engine.sqlite3 when configured, separate memory and nexus-data items, new exports, or weekly transcripts/host) in staging with best-effort credential scrubbing.,
+#   comment=Builds one Library set (daily including Group N engine.sqlite3 when configured, separate memory and nexus-data items, new exports, or weekly transcripts/host) in staging with best-effort credential scrubbing; an item counts as built only under the one clean-receipt rule.,
 # ]
 def library_build_set(
     cat: Catalog,
@@ -3829,13 +3910,13 @@ def library_build_set(
                 _check_item(item, tmpdir, needles, workers)
             if item.get("found"):
                 item["note"] = f"{item['found']} known value(s) still found after the best-effort scrub: moved in"
-            if item.get("status") == "ok" and not none_mode:
+            if is_clean_group_receipt(item) and not none_mode:
                 item["credentials"] = "clear: carried as they are"
         except (OSError, SnapshotError, sqlite3.Error, tarfile.TarError, GuardError, EOFError) as error:
             item = {"status": "failed", "error": f"{type(error).__name__}: {error}"[:400]}
         item["seconds"] = round(time.monotonic() - started, 2)
         items[group] = item
-        if item["status"] != "ok":
+        if not is_clean_group_receipt(item):
             failures.append(f"{group}: {item.get('error')}")
 
     def tree_item(group: str, extra_omit: Sequence[str] = (), from_group: str | None = None) -> dict[str, Any]:
@@ -3929,7 +4010,7 @@ def library_build_set(
 #   id=backup@plan_library_thinning,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Per-domain Library rotation planner: pauses only Library domains whose upstream local domain is alarmed, rotating unalarmed daily, weekly, memory, and nexus-data sets unconditionally while never rotating exports.,
+#   comment=Per-domain Library rotation planner: pauses only Library domains whose upstream local domain is alarmed, rotating unalarmed daily, weekly, memory, and nexus-data sets unconditionally while never rotating exports and counting only clean-set memory and nexus-data items as good copies.,
 # ]
 def plan_library_thinning(
     daily: list[dict[str, Any]],
@@ -3981,7 +4062,7 @@ def plan_library_thinning(
             mark(snap, f"weekly {label}: among the newest {keep_weeks}")
 
     newest_m = int(((cat.groups.get("M").library if "M" in cat.groups else None) or {}).get("newest", 3))
-    good_m = [s for s in memory if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
+    good_m = [s for s in memory if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("M"))]
     if "memory" in paused or "library-memory" in paused:
         for snap in memory:
             mark(snap, "upstream memory alarm latched: kept")
@@ -3989,7 +4070,7 @@ def plan_library_thinning(
         mark(snap, f"daily memory: among the newest {newest_m} good copies")
 
     newest_r = int((cat.library_repository or {}).get("newest", 3))
-    good_r = [s for s in repository if ((s["receipt"] or {}).get("items") or {}).get("K", {}).get("status") == "ok"]
+    good_r = [s for s in repository if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("K"))]
     if "git" in paused or "library-repository" in paused:
         for snap in repository:
             mark(snap, "upstream git alarm latched: kept")
@@ -4066,7 +4147,11 @@ def library_due(cat: Catalog, now_local: datetime) -> bool:
                 extras.append(("nexus-data", LIBRARY_REPOSITORY_RE, "K"))
 
             def present(folder: str, pattern: Any, group: str) -> bool:
-                good = [s for s in _library_sets(lib / folder, pattern) if ((s["receipt"] or {}).get("items") or {}).get(group, {}).get("status") == "ok"]
+                good = [
+                    s
+                    for s in _library_sets(lib / folder, pattern)
+                    if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get(group))
+                ]
                 return bool(good) and good[-1]["at"].astimezone(local.tzinfo).date() == local.date()
 
             if all(present(*extra) for extra in extras):
@@ -4301,7 +4386,7 @@ def _library_locked(
             entry["items"][sname] = items
             final = (zl[zone_key].container if zone_key else lib / "exports" if kind == "exports" else lib / "weekly") / sname
             entry["notes"] += [f"{sname} {g}: {i['note']}" for g, i in items.items() if i.get("note")]
-            if dry_run or not any(i.get("status") == "ok" for i in items.values()):
+            if dry_run or not any(is_clean_group_receipt(i) for i in items.values()):
                 guarded_delete(tmpdir, zl["library-stage"], cat)
                 continue
             try:
@@ -4475,13 +4560,17 @@ def _verify_db(cat: Catalog, folder: Path, group: str, entry: dict[str, Any], st
 
 
 def _verify_json_gz(path: Path) -> dict[str, Any]:
+    """Read one gzipped JSON file once and report raw size, raw SHA-256 and the parsed document.
+
+    A pure JSON + bytes + SHA-256 verifier: it never interprets the document's shape, so Group H's plain
+    Workflowy export JSON and a NEXUS envelope are both read here and decoded by their own owner readers.
+    """
     with gzip.open(path, "rb") as handle:
         data = handle.read()
     parsed = json.loads(data)
-    nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
     return {
         "bytes": len(data),
-        "nodes": len(nodes) if isinstance(nodes, list) else None,
+        "parsed": parsed,
         "raw_sha256": hashlib.sha256(data).hexdigest(),
     }
 
@@ -4559,7 +4648,7 @@ def _verify_delta(snap: dict[str, Any], group: str, by_name: dict[str, dict[str,
         return (f"{snap['name']}: its full {group} manifest places {len(others)} file(s) elsewhere" if others else None), manifest
     base = by_name.get(str(base_name))
     base_g = (((base or {}).get("receipt") or {}).get("groups") or {}).get(group) or {}
-    if not base or base_g.get("status") != "ok" or base_g.get("mode") != "full":
+    if not base or not isinstance(base_g, dict) or base_g.get("status") != "ok" or base_g.get("mode") != "full":
         return f"{snap['name']}: its {group} base {base_name} is missing or holds no full {group}", manifest
     base_files = (manifests.setdefault((str(base_name), group), _load_manifest(base["path"], group)) or {}).get("files") or {}
     wrong = [
@@ -4645,18 +4734,24 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
         newest: dict[str, dict[str, Any]] = {}
         for snap in reversed(snaps):
             for g, r in ((snap["receipt"] or {}).get("groups") or {}).items():
-                if g not in newest and isinstance(r, dict) and r.get("status") == "ok":
+                if g not in newest and is_clean_group_receipt(r):
                     newest[g] = snap
         chosen = [(g, newest[g]) for g in cat.groups if g in newest]
         absent = [g for g in cat.groups if g not in newest and cat.groups[g].criticality == "critical"]
     for g, snap in chosen:
         gentry = snap["receipt"]["groups"][g]
+        if not is_clean_group_receipt(gentry):
+            # An operator-named snapshot is verified honestly: an incomplete group reports the
+            # missing-required failure instead of a green checksum-only pass.
+            detail = gentry.get("error") or f"missing required source(s): {', '.join(gentry.get('missing_required') or [])}"
+            picks.append((g, snap, None, f"the receipt is not a clean copy: {detail}"))
+            continue
         holder = gentry.get("copy_in") or (gentry.get("held_in") if gentry.get("mode") == "unchanged" else None)
         if holder and holder != snap["name"]:
             held = by_name.get(holder)
             gentry = (((held or {}).get("receipt") or {}).get("groups") or {}).get(g)
-            if not held or not gentry:
-                picks.append((g, snap, None, f"its copy lives in {holder}, which is missing"))
+            if not held or not is_clean_group_receipt(gentry):
+                picks.append((g, snap, None, f"its copy lives in {holder}, which is missing or is not a clean copy"))
                 continue
             snap = held
         picks.append((g, snap, gentry, None))
@@ -4667,7 +4762,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under run.lock (verify_lock_wait_seconds=3600): checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts in receipts/deletes/.,
+#   comment=Full or single-snapshot verification under run.lock (verify_lock_wait_seconds=3600): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, and checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts in receipts/deletes/.,
 # ]
 def run_verify(
     cat: Catalog,
@@ -4802,7 +4897,7 @@ def _verify_locked(
                 raise SnapshotError("no second-disk Git snapshot")
             for snap in copies:
                 git_entry = ((snap["receipt"] or {}).get("groups") or {}).get("K") or {}
-                if git_entry.get("status") != "ok":
+                if not is_clean_group_receipt(git_entry):
                     raise SnapshotError(f"{snap['name']}: no readable K receipt on the second disk")
                 sha_jobs.extend((f"second disk/{snap['name']}/{p['file']}", str(snap["path"] / p["file"]), p["sha256"]) for p in git_entry["packed"])
         except (OSError, GuardError, SnapshotError) as error:
@@ -4814,7 +4909,7 @@ def _verify_locked(
 
     tar_jobs: dict[str, list[Any]] = {}
     db_jobs: list[tuple[str, Path, str, dict[str, Any], tuple[str, ...]]] = []
-    json_jobs: list[tuple[str, Path, dict[str, Any]]] = []
+    json_jobs: list[tuple[str, Path, dict[str, Any], bool]] = []
     git_jobs: list[tuple[str, dict[str, Any], dict[str, Any], set[str] | None]] = []
     post: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
 
@@ -4838,7 +4933,7 @@ def _verify_locked(
             if kind == "sqlite":
                 db_jobs.append((g, snap["path"], g, gentry, ()))
             elif kind == "nodes":
-                json_jobs.append((g, snap["path"] / gentry["packed"][0]["file"], gentry))
+                json_jobs.append((g, snap["path"] / gentry["packed"][0]["file"], gentry, True))
             elif kind == "git":
                 git_jobs.append((g, snap, gentry, None))
                 if not snapshot:
@@ -4866,14 +4961,14 @@ def _verify_locked(
             checks["Library daily"] = {"status": "failed", "error": "the Library holds no daily set"}
         for s in daily:
             for g, item in (s["receipt"].get("items") or {}).items():
-                if item.get("status") != "ok" or not item.get("packed"):
+                if not is_clean_group_receipt(item) or not item.get("packed"):
                     continue
                 key = f"Library daily {g}"
                 checks[key] = {"status": "ok", "snapshot": s["name"]}
                 if g in ("B", "F", "N"):
                     db_jobs.append((key, s["path"], g, item, ()))
                 elif g == "G":
-                    json_jobs.append((key, s["path"] / item["packed"][0]["file"], item))
+                    json_jobs.append((key, s["path"] / item["packed"][0]["file"], item, True))
                 else:
                     tars(key, s["path"], item["packed"], g)
                     post.append((key, g, item, s))
@@ -4890,7 +4985,7 @@ def _verify_locked(
                     tars(key, s["path"], item.get("packed") or [], "C")
                     post.append((key, "C", item, s))
         if lib and "M" in cat.groups:
-            good_m = [s for s in newest.get("memory", []) if (s["receipt"].get("items") or {}).get("M", {}).get("status") == "ok"]
+            good_m = [s for s in newest.get("memory", []) if is_clean_group_receipt((s["receipt"].get("items") or {}).get("M"))]
             key = "Library daily memory"
             if not good_m:
                 checks[key] = {"status": "failed", "error": "the Library holds no good memory index"}
@@ -4899,7 +4994,7 @@ def _verify_locked(
                 checks[key] = {"status": "ok", "snapshot": snap["name"]}
                 db_jobs.append((key, snap["path"], "M", snap["receipt"]["items"]["M"], ()))
         if lib and cat.library_repository:
-            good_r = [s for s in newest.get("repository", []) if (s["receipt"].get("items") or {}).get("K", {}).get("status") == "ok"]
+            good_r = [s for s in newest.get("repository", []) if is_clean_group_receipt((s["receipt"].get("items") or {}).get("K"))]
             key = "Library daily repository"
             if not good_r:
                 checks[key] = {"status": "failed", "error": "the Library holds no good repository copy"}
@@ -4919,21 +5014,31 @@ def _verify_locked(
                 checks[g].update(status="failed", error=f"{type(error).__name__}: {error}"[:300])
             except OSError as error:
                 checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])
-        for g, path, gentry in json_jobs:
+        for g, path, gentry, nexus in json_jobs:
             try:
                 got = _verify_json_gz(path)
-                checks[g].update(bytes=got["bytes"], nodes=got["nodes"])
-                if gentry.get("nodes") is not None and got["nodes"] != gentry["nodes"]:
-                    checks[g].update(status="failed", error=f"{got['nodes']} nodes, the receipt says {gentry['nodes']}")
+                parsed = got.pop("parsed")
+                checks[g].update(bytes=got["bytes"])
+                if nexus:
+                    meta = _parse_nexus_snapshot_v1(parsed)
+                    checks[g].update(
+                        nodes=meta["nodes"],
+                        snapshot_schema_version=meta["snapshot_schema_version"],
+                        epoch_number=meta["epoch_number"],
+                        epoch_id=meta["epoch_id"],
+                    )
+                    if gentry.get("nodes") is not None and meta["nodes"] != gentry["nodes"]:
+                        checks[g].update(status="failed", error=f"{meta['nodes']} nodes, the receipt says {gentry['nodes']}")
+                del parsed
             except FileNotFoundError as error:
                 checks[g].update(status="failed", error=f"missing: {error.filename}")
-            except (ValueError, EOFError, zlib.error, gzip.BadGzipFile) as error:
-                checks[g].update(status="failed", error=f"does not read back as JSON: {type(error).__name__}: {error}"[:300])
+            except (SnapshotError, ValueError, EOFError, zlib.error, gzip.BadGzipFile) as error:
+                checks[g].update(status="failed", error=f"does not read back as NEXUS v1 JSON: {type(error).__name__}: {error}"[:300])
             except OSError as error:
                 checks[g].update(status="skipped", error=f"could not be read now: {error}"[:300])
         for key, snap, gentry, sources in git_jobs:
             try:
-                if gentry.get("status") != "ok":
+                if not is_clean_group_receipt(gentry):
                     raise SnapshotError(gentry.get("error") or "no good Git copy")
                 k_raw = cat.groups["K"].raw if "K" in cat.groups else {}
                 checks[key].update(_verify_git_group(cat, k_raw, snap["path"], gentry, zones_["git-check"], sources=sources))
