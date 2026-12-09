@@ -730,6 +730,7 @@ def test_joined_real_resume_preserves_old_release_without_closing_the_successor(
                     await until(lambda: old.record.get("release", {}).get("outstanding") == ["readers"])
                     replace_card(store, host_card(host, old))
                     await joined_pass(host, close)
+                    await joined_pass(host, close, now=T0 + 301)
                     [before] = for_session(store, old.record["execution_id"])
                     assert before["state"] == "release_stuck" and before["generation"] == 1
                     await host.launch(native_uuid=old.sid, cwd=str(tmp_path), model="haiku", effort="low",
@@ -739,12 +740,12 @@ def test_joined_real_resume_preserves_old_release_without_closing_the_successor(
                                 and not current.record.get("pending_control_requests") and not current.writer_busy)
                     assert current.generation == 2 and current.process.returncode is None
                     replace_card(store, host_card(host, current))
-                    await joined_pass(host, close, now=T0 + 5)
+                    await joined_pass(host, close, now=T0 + 306)
                     assert for_session(store, old.record["execution_id"])[0]["state"] == "release_stuck"
                     monkeypatch.setattr(old.process, "close_readers", restore)
                     close_task.release_tick(host)
                     replace_card(store, host_card(host, current))
-                    await joined_pass(host, close, now=T0 + 10)
+                    await joined_pass(host, close, now=T0 + 311)
                     [previous] = for_session(store, old.record["execution_id"])
                     assert previous["generation"] == 1 and previous["state"] == "released"
                     assert current.process.returncode is None and current.record["close"]["state"] == "none"
@@ -754,7 +755,7 @@ def test_joined_real_resume_preserves_old_release_without_closing_the_successor(
                     await until(lambda: current.record.get("release", {}).get("released_at") is not None
                                 and current.record["release"]["generation"] == 2)
                     replace_card(store, host_card(host, current))
-                    await joined_pass(host, close, now=T0 + 15)
+                    await joined_pass(host, close, now=T0 + 316)
                     rows = for_session(store, current.record["execution_id"])
                     assert [r["generation"] for r in rows] == [2, 1]
                     assert all(row["state"] == "released" for row in rows)
