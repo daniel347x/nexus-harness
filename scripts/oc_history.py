@@ -962,24 +962,22 @@ class Sources:
             return rows
         con = getattr(self, '_history_con', None)
         writable = getattr(self, '_history_writable', False)
-        owned_reader = False
         if con is None:
             settings = oc_history_settings.load()
             con = open_archive(settings.archive_path, readonly=True)
-            owned_reader = con is not None
+        base, base_valid = None, False
         if not writable:
+            base = con
+            base_valid = bool(base is not None and base.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='neon_inventory'").fetchone())
             overlay = sqlite3.connect(':memory:', isolation_level=None)
             overlay.row_factory = sqlite3.Row
             overlay.executescript('CREATE TABLE meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);'
                                   'CREATE TABLE neon_inventory (execution_id TEXT PRIMARY KEY,version INTEGER,body TEXT);')
             if con is not None:
-                if con.execute("SELECT 1 FROM sqlite_master WHERE name='neon_inventory'").fetchone():
-                    overlay.executemany('INSERT INTO neon_inventory VALUES (?,?,?)', con.execute('SELECT * FROM neon_inventory'))
                 value = meta_get(con, 'neon_inventory_cursor')
                 if value:
                     meta_set(overlay, 'neon_inventory_cursor', value)
-            if owned_reader:
-                con.close()
             con = self._neon_owned_con = overlay
         cursor = json.loads(meta_get(con, 'neon_inventory_cursor') or '{"store":null,"version":0}')
         pages = 0
@@ -997,6 +995,7 @@ class Sources:
             try:
                 if reset:
                     con.execute('DELETE FROM neon_inventory')
+                    base_valid = False
                     cursor = {'store': store, 'version': 0}
                 else:
                     for row in page['rows']:
@@ -1021,6 +1020,10 @@ class Sources:
 
         class Inventory:
             def __iter__(self):
+                if base_valid:
+                    for row in base.execute('SELECT execution_id,body FROM neon_inventory ORDER BY execution_id'):
+                        if not con.execute('SELECT 1 FROM neon_inventory WHERE execution_id=?', (row[0],)).fetchone():
+                            yield json.loads(row[1])
                 for row in con.execute('SELECT body FROM neon_inventory ORDER BY execution_id'):
                     yield json.loads(row[0])
 

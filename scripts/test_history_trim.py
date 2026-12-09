@@ -402,13 +402,20 @@ def test_readonly_inventory_does_not_create_or_mutate_history(tmp_path):
     assert list(sources.antigravity_list())[0]['execution_id'] == 'agy-fixture'
     assert not Path(settings.archive_path).exists()
     con = h.open_archive(settings.archive_path)
+    con.executemany('INSERT INTO neon_inventory VALUES (?,?,?)', [
+        ('agy-base', 0, json.dumps({'execution_id': 'agy-base', 'version': 0})),
+        ('agy-fixture', 0, json.dumps({'execution_id': 'agy-fixture', 'version': 0})),
+    ])
+    h.meta_set(con, 'neon_inventory_cursor', json.dumps({'store': 'fixture', 'version': 0}))
     sources._history_con, sources._history_writable = con, False
     changes = con.total_changes
     try:
-        assert list(sources.antigravity_list())[0]['execution_id'] == 'agy-fixture'
+        rows = {r['execution_id']: r for r in sources.antigravity_list()}
+        assert set(rows) == {'agy-base', 'agy-fixture'} and rows['agy-fixture']['version'] == 1
         assert con.total_changes == changes
-        assert h.meta_get(con, 'neon_inventory_cursor') is None
-        assert con.execute('SELECT count(*) FROM neon_inventory').fetchone()[0] == 0
+        assert json.loads(h.meta_get(con, 'neon_inventory_cursor'))['version'] == 0
+        assert con.execute('SELECT count(*) FROM neon_inventory').fetchone()[0] == 2
+        assert sources._neon_owned_con.execute('SELECT count(*) FROM neon_inventory').fetchone()[0] == 1
     finally:
         con.close()
 
