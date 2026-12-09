@@ -594,7 +594,10 @@ def _ascii_context(path: Path, name: str) -> str:
     if at < 0:
         return "(the name does not appear as plain bytes)"
     chunk = data[max(0, at - CONTEXT_BYTES): at + CONTEXT_BYTES]
-    text = chunk.decode("ascii", "backslashreplace").replace("\r", "\\r").replace("\n", "\\n")
+    text = "".join(
+        chr(b) if 32 <= b <= 126 else (r"\n" if b == 10 else r"\r" if b == 13 else r"\t" if b == 9 else f"\\x{b:02x}")
+        for b in chunk
+    )
     return text.strip()
 
 
