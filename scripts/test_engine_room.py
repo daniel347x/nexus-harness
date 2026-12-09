@@ -1003,6 +1003,10 @@ def test_w1_f1_room_health_late_duty_is_not_holder_gone(kind):
         if kind in ("wake", "batch"):
             tx.execute("INSERT INTO seats_duties(role,duty,due_at) VALUES ('watch',?,?)",
                        ("check" if kind == "wake" else "batch", T0 - 601))
+            if kind == "batch":
+                body = {"n": 1, "state": "held", "at": T0 - 1000, "held_at": T0 - 900}
+                tx.execute("INSERT INTO seats_items(role,n,state,at,body) VALUES ('watch',1,'held',?,?)",
+                           (T0 - 1000, json.dumps(body)))
         else:
             body = {"n": 1, "state": "new", "at": T0 - 101, "item": {"raised_at": T0 - 101}}
             tx.execute("INSERT INTO seats_items(role,n,state,at,body) VALUES ('watch',1,'new',?,?)",
@@ -1040,3 +1044,158 @@ def test_w1_f1_cli_program_running_and_health_payload_exits():
     for status, code in (("unknown", 5), ("degraded", 0), ("ok", 0)):
         answer = room._answer(data={"status": status})
         assert oc_room.exit_code(answer) == code
+
+
+def _c1_inbox_room(*, items=(), batches=(), window=None, nudge=False):
+    from engine.room import Room
+    from engine.seats import Seats, queue
+    from engine.seats.roles import Address, Duty, Role, Roles
+    store = make_meta_store(sessions=[make_card1(C), make_card1(N)], seats_tenures=[
+        {"role": "primary", "session": C, "started_at": T0 - 10000},
+        {"role": "inbox", "session": N, "started_at": T0 - 10000}])
+    with queue.edit(store, "inbox") as doc:
+        doc["items"] = {str(r["n"]): r for r in items}
+        doc["batches"] = {r["id"]: r for r in batches}
+        doc["window"] = window
+    duties = [Duty("batch", "batch")]
+    if nudge:
+        duties.append(Duty("items", "nudge", after=100))
+    roles = Roles({"inbox": Role("inbox", "held", duties=tuple(duties)),
+                   "primary": Role("primary", "adopted")},
+                  {"manager": Address("manager", "inbox-if-covering-else-primary")})
+    return Room.over(store, seats=Seats(store, roles=roles),
+                     meta=Meta(store, feeds={}, clock=lambda: T0), clock=lambda: T0)
+
+
+@pytest.mark.parametrize("window", ["absent", "null", "later"])
+def test_c1_f1_urgent_due_matches_seats_and_manager_fails_over(window, monkeypatch):
+    from engine.seats import queue
+    from engine.seats.health import health as seats_health, LATE_AFTER
+    due = T0 - LATE_AFTER - 10
+    room = _c1_inbox_room(items=[
+        {"n": 2, "state": "urgent", "at": due - 100, "held_at": due + 1},
+        {"n": 1, "state": "urgent", "at": due}],
+        window={"due_at": T0 + 10000} if window == "later" else None)
+    if window == "null":
+        with room.store.write("seats") as tx:
+            tx.execute("INSERT INTO seats_duties(role,duty,due_at) VALUES ('inbox','batch',NULL)")
+    expected = seats_health(room.seats, "inbox", now=T0, alive=lambda sid: (True, "fixture holder"))
+    statements = []
+    room.store.db.set_trace_callback(statements.append)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Room must not admit or write the queue schema")
+
+    monkeypatch.setattr(queue, "ensure", forbidden)
+    health = room.health()["data"]
+    inbox = health["roles"]["inbox"]
+    assert health["status"] == "degraded"
+    assert inbox["state"] == expected.state == "overdue" and inbox["overdue_kind"] == "duty_late"
+    assert inbox["facts"]["due_at"] == expected.facts["due_at"] == due
+    assert {k: inbox["facts"][k] for k in ("open", "unhandled", "out")} == {
+        k: expected.facts[k] for k in ("open", "unhandled", "out")}
+    holds = room.holds("manager", session=C, index_only=True)["data"]
+    assert holds["ok"] is True and holds["role"] == "primary" and holds["holder_session"] == C
+    resolved = room.resolve("manager", index_only=True)["data"]
+    assert resolved["role"] == "primary" and resolved["session"] == C
+    assert not any(s.lstrip().upper().startswith(("BEGIN", "CREATE", "ALTER", "INSERT", "UPDATE", "DELETE"))
+                   for s in statements)
+
+
+@pytest.mark.parametrize("items,batches", [
+    ([], []),
+    ([{"n": 1, "state": "new", "at": T0}], []),
+    ([{"n": 1, "state": "settled", "at": T0 - 1000}], []),
+    ([{"n": 1, "state": "urgent", "at": T0 - 1000}],
+     [{"id": "B0001", "state": "sent", "items": [1]}]),
+])
+def test_c1_f1_stale_window_without_waiting_items_is_not_overdue(items, batches):
+    from engine.seats.health import health as seats_health
+    room = _c1_inbox_room(items=items, batches=batches, window={"due_at": T0 - 1000})
+    expected = seats_health(room.seats, "inbox", now=T0, alive=lambda sid: (True, "fixture holder"))
+    result = room.health()["data"]
+    assert result["status"] == "ok"
+    inbox = result["roles"]["inbox"]
+    assert inbox["state"] == expected.state == "covering"
+    assert inbox["facts"]["due_at"] is expected.facts["due_at"] is None
+
+
+def test_c1_f1_nudge_null_time_and_number_order_match_queue():
+    room = _c1_inbox_room(nudge=True, items=[
+        {"n": 9, "state": "new", "at": T0 - 1000},
+        {"n": 1, "state": "new", "at": None},
+        {"n": 2, "state": "new", "at": T0 - 200}])
+    assert room.health()["data"]["roles"]["inbox"]["reason"] == "item 2 waits for its disposition"
+
+
+def test_c1_f3_closed_and_ended_lists_match_live_a1_projection_before_and_after_restart():
+    cards = [
+        make_card1(C, phase="attention", owner_gone=True, generation=0,
+                   faults=[{"code": "launch_failed"}]),
+        make_card1("agy-4540416c", owner_gone=True, native_id=None),
+        make_card1(N, owner_gone=True, native_id="native-ok"),
+    ]
+    store = make_meta_store(sessions=cards)
+    # Simulate a pre-restart index, before the keeper's A1 Fix 1 backfill.
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [{**index.session(store, card["id"]), "state": "closed",
+                                 "end_reason": None} for card in cards])
+    room = room_over(store)
+    for restarted in (False, True):
+        closed = room.sessions(state="closed")["items"]
+        ended = room.sessions(state="ended")["items"]
+        assert [r["id"] for r in closed] == [N]
+        assert {r["id"] for r in ended} == {C, "agy-4540416c"}
+        for state, items in (("closed", closed), ("ended", ended)):
+            assert all(r["state"] == state and r == room.session(r["id"], index_only=True)["data"] for r in items)
+        if not restarted:
+            room.meta._lifecycle_fix1_reclassify(T0)
+
+
+def test_c1_f3_cardless_fresh_socket_gone_and_archived_rows_are_ended_not_unknown():
+    store = make_meta_store(sessions=[{"id": C}, make_card1(N)])
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [
+            {**index.session(store, C), "state": "ended", "end_reason": "fresh_socket_gone", "facts": {}},
+            {**index.session(store, N), "state": "closed", "archived": 1},
+        ])
+    room = room_over(store)
+    ended = room.sessions(state="ended")["items"]
+    assert {r["id"] for r in ended} == {C, N}
+    assert all(r["state"] == "ended" and r == room.session(r["id"], index_only=True)["data"] for r in ended)
+    assert room.sessions(state="unknown")["items"] == []
+
+
+@pytest.mark.parametrize("state", ["closed", "ended"])
+def test_c1_f3_projection_filtered_keyset_pages_are_exact(state, monkeypatch):
+    rows = []
+    for n in range(75):
+        sid = f"agy-projection-{n:03d}"
+        card = make_card1(sid, owner_gone=True, native_id=None if n % 3 else "native-ok")
+        rows.append({"id": sid, "recency": T0 + n // 4, "facts": {"card1": card}})
+    store = make_meta_store(sessions=rows)
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [{**index.session(store, r["id"]), "state": "closed"} for r in rows])
+    room = room_over(store)
+    scan, states = index.sessions, []
+
+    def sessions(store, **kwargs):
+        if "ids" not in kwargs:
+            states.append(kwargs.get("state"))
+        return scan(store, **kwargs)
+
+    monkeypatch.setattr(index, "sessions", sessions)
+    expected = [r["id"] for n, r in reversed(list(enumerate(rows))) if
+                (n % 3 == 0 if state == "closed" else n % 3 != 0)]
+    found, cursor = [], None
+    while True:
+        page = room.sessions(state=state, limit=7, cursor=cursor)
+        assert all(r["state"] == state for r in page["items"])
+        found.extend(r["id"] for r in page["items"])
+        if not page["has_more"]:
+            assert page["next_cursor"] is None
+            break
+        assert len(page["items"]) == 7 and page["next_cursor"] != cursor
+        cursor = page["next_cursor"]
+    assert found == expected and len(found) == len(set(found))
+    assert states and all(s == (("closed", "ended") if state == "ended" else "closed") for s in states)

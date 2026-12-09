@@ -36,7 +36,7 @@ flowchart TD
         C_CSTAT["oc.sh claude status (oc_claude.status: real phase, no .word)"]
         C_META["oc.sh meta session id --fresh (Meta.session) & Meta._busy_now"]
         C_STAND["oc_standing.read_session (keeper, seats/recover, seats/health, hand-over --to agy-)"]
-        C_SB["Switchboard (Watches._facts / _native, return_lanes._snapshot; death.stalled agy- deferred)"]
+        C_SB["Switchboard (Watches._facts / _native, return_lanes._snapshot;<br/>death.stalled retains its private Neon branch)"]
         C_PRE["oc_preflight (prior_session & other_busy_conductors; _agy_state_busy DELETED)"]
         C_STEER["oc_steer.agy_gate & oc_ask (send-admission callers)"]
         C_AWAIT["oc_ask.wait_agy: exact question receipt and stored reply"]
@@ -88,7 +88,10 @@ flowchart TD
         AG_CARD["Stored Neon card publication: agy_reads.card_body (tasks, delivery, occupied and card1)"]
         AG_PHASE["Invariant 1 — Lifecycle: work_status → card_writer.neon_card → session_card.phase"]
         AG_OCC["Invariant 2 — Writer Exclusion: oc_agy.socket_occupied (fail-closed owner_evidence & empty work)"]
-        AG_GATE["Invariant 3 — Send Admission: antigravity.idle_blocker (delegates to session_card.may_send/may_close, N1) linearized inside Native.writer()'s synchronous pre_write_gate (0 awaits before stdin.write) & oc_steer.agy_gate; under committed M9-B (NEON_BG_PROMPT_SUPPORTED=False), open background RPCs refuse truthfully as bg_rpc_open and wedged open episodes refuse episode_open (never own_turn)"]
+        AG_GATE["Invariant 3 — Send Admission: idle_blocker -> session_card.may_send; oc_steer.agy_gate<br/>NEON_BG_PROMPT_SUPPORTED = True: idle turn + consumed inputs + bg work can admit with an open RPC;<br/>wake/retry/currency gates still apply; no bg work + open episode -> episode_open;<br/>Native.writer pre_write_gate is synchronous, after durable(), with 0 awaits before stdin.write"]
+        AG_STOP["Runtime.hook: Stop alone changes a running own turn to idle;<br/>fullyIdle=False keeps bg work; CF-32 bounds qualified consumed receipts"]
+        AG_OMIT["Omitted Stop: planner/PostInvocation alone leaves own_turn=running;<br/>final reply without Stop can mark unknown, never idle; no secondary completion owner"]
+        AG_STALL["death.stalled Neon branch: stored card turn.state=in_progress + boundary_at.at;<br/>age at least max(2 min, HANG_MINUTES) diagnoses a stall, not death"]
 
         AG_WAIT --> FO
         AG_WAIT --> AG_COLL
@@ -99,6 +102,9 @@ flowchart TD
         AG_CARD --> AG_PHASE
         AG_CARD --> AG_OCC
         AG_STATE -.->|"Native.send -> idle_blocker delegate"| AG_GATE
+        AG_STOP --> AG_CARD
+        AG_OMIT --> AG_CARD
+        AG_CARD --> AG_STALL
     end
 
     subgraph META["Engine Meta State Projection"]
@@ -140,6 +146,7 @@ flowchart TD
     C_SB -->|"return_lanes._snapshot (3-backend identity)"| ST
     C_SB -->|"Watches._facts / _native"| C_META
     C_SB --> AG_COLL
+    C_SB --> AG_STALL
 
     %% Meta fresh & cached paths
     C_META --> M_STATE
@@ -207,7 +214,16 @@ flowchart TD
 |---|---|---|
 | **1 · Lifecycle (`session_card.phase`)** | `scripts/session_card.py`, mapped by `scripts/claude_headless/card_writer.py` | The `card/1` first-match table above (P2 `[ap:DSXMTG]` rev 2.6). `work_status` delegates to it. Neither an absent process nor an unknown owner reads `running` (P4 -> P7 `attention` or P6 `unknown`); absent processes with non-closed episodes, unfinished turn/input/work/wake, or permanent unknown coverage/wake read `attention` while transient `observation_pending` falls through to P9 `unknown`; a failed idle episode can read `attention` while settled. Writer age and record currency are read-path facts, never stored heartbeats. |
 | **2 · Writer exclusion (`oc_agy.socket_occupied`)** | `scripts/oc_agy.py` | Fail-closed occupancy. Gone-owner release needs matching generation, run directory and process witness, with `process_checked`, `process_absent=True` and `lock_held=False`. Owned-idle release needs an idle own turn, no active response, positively empty pending inputs and pending message UUIDs, complete empty tasks, no wake and `fully_idle=True`. Lifecycle done alone proves neither release nor process exit. |
-| **3 · Send Admission (`antigravity.idle_blocker` & `session_card.may_send`)** | `scripts/session_card.py`, `scripts/claude_headless/antigravity.py`, `scripts/claude_headless/host.py`, `scripts/oc_steer.py` | Unified `only_if_idle` send-admission authority across Claude and Neon (`session_card.may_send`, P2 `[ap:DSXMTG]` rev 2.7 §3.3, §4.13 N1, §5.3): `antigravity.idle_blocker` delegates to `may_send` (and `may_close(mode='operator')` when `include_tasks=True`) over `card_writer.neon_card`, linearized inside `Native.writer()`'s synchronous `pre_write_gate()` after the final `durable()` with zero `await`s before `stdin.write(raw)` (strictly pre-input rollback to `not admitted` + `SendBusy` on wake/exit races); Claude `NativeSession.send` delegates `only_if_idle` to `may_send(claude_card(...))`. Under rev 2.7 rule 5b and committed M9-B (`docs/measurements/host-reaper/m9-neon-bg-prompt.json`, `NEON_BG_PROMPT_SUPPORTED=False`), an idle-turn Neon background wait with an open RPC refuses truthfully as `bg_rpc_open` (never `own_turn`), an open episode without background work refuses `episode_open`, and unconsumed inputs refuse `pending_input` (fail-closed on pre-H4 cards; see `opc-session-lifecycle.md`, *Send admission*). `Native.idle_blocker` is deleted. |
+| **3 · Send Admission (`antigravity.idle_blocker` & `session_card.may_send`)** | `scripts/session_card.py`, `scripts/claude_headless/antigravity.py`, `scripts/claude_headless/host.py`, `scripts/oc_steer.py` | Unified `only_if_idle` authority: `idle_blocker` delegates to `may_send` (or `may_close(mode='operator')` when `include_tasks=True`) over `neon_card`; `Native.writer()` rechecks synchronously after final `durable()`, with zero `await`s before `stdin.write(raw)` and pre-input `SendBusy` rollback. Claude delegates to `may_send(claude_card(...))`. With `NEON_BG_PROMPT_SUPPORTED = True`, an idle-turn Neon background wait with consumed inputs can admit despite an open RPC; wake, retry, readiness and card currency still gate it. `bg_rpc_open` remains only for an explicit false setting. No background work with an open episode refuses `episode_open`; unconsumed inputs refuse `pending_input` (including pre-H4 uncertainty). An in-progress own turn, not an open episode alone, refuses `own_turn`. `Native.idle_blocker` is deleted. |
+
+A parked wait can therefore read lifecycle `waiting`, retain writer-exclusion occupancy,
+and admit a Send. This is not the omitted-Stop case: `Runtime.hook`'s `Stop` is the only
+hook that changes a running own turn to idle. Planner completion and `PostInvocation`
+alone leave it running; a final ACP reply lacking Stop can make it unknown, not idle.
+The observer reconciles retained evidence but supplies no secondary idle transition.
+`engine.switchboard.death.stalled` still has a private Neon branch over stored
+`turn.state` and wall-clock `boundary_at.at`, with the existing `max(2.0, HANG_MINUTES)`
+minute threshold. Claude/OpenCode instead retain the conditional Relay probe.
 
 ---
 

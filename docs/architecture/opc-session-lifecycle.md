@@ -111,11 +111,11 @@ flowchart TD
   subgraph CALLERS["Senders"]
     STEER["oc_steer.run + --queue hold (Desk-408 re-resolution)"]
     ASK["oc_ask.ask (--when-idle revalidation)"]
-    DOOR["engine Door.send / future TE5SN4 Mail adapter (stateless per-attempt gate; surfaces typed SendBusy)"]
+    DOOR["engine Door.send (stateless per-attempt gate; surfaces typed SendBusy)"]
   end
 
   subgraph ONE["ONE only_if_idle Admission Gate (scripts/session_card.py::may_send, N1)"]
-    MS["may_send(card, only_if_idle=True, bg_prompt_supported=NEON_BG_PROMPT_SUPPORTED):<br/>turn in_progress -> own_turn · turn unknown -> unknown ·<br/>idle + open episode + unconsumed_inputs>0 -> pending_input ·<br/>idle + open episode + bg wait (consumed): M9-A admits / M9-B -> bg_rpc_open ·<br/>idle + open episode + no bg work -> episode_open ·<br/>wake pending -> wake_due · retry -> retry (strictly pre-input)"]
+    MS["may_send(card, only_if_idle=True): NEON_BG_PROMPT_SUPPORTED = True<br/>turn in_progress -> own_turn · turn unknown -> unknown ·<br/>idle + open episode + unconsumed input -> pending_input ·<br/>idle + open episode + consumed inputs + bg work: admits past episode gate ·<br/>idle + open episode + no bg work -> episode_open ·<br/>wake pending -> wake_due · retry -> retry · wake unknown -> unknown (strictly pre-input)"]
   end
 
   subgraph CLAUDE["Claude Code (cc-)"]
@@ -125,9 +125,13 @@ flowchart TD
   subgraph NEON["Neon / Antigravity (agy-) — NO host-side inbox queue"]
     NS["Native.send (in command_lock): idle_blocker -> may_send; single pre-write batch<br/>(receipt + stdin.bin + control); awaits Native.writer() handoff BEFORE returning"]
     NW["Native.writer (sole stdin writer): control.possible_write=True -> final await durable()<br/>-> SYNCHRONOUS pre_write_gate() (0 awaits before stdin.write):<br/>refuse -> rollback not admitted + SendBusy | pass -> active_responses[rpc_id] + stdin.write(raw)"]
-    STOP["Stop hook: own_turn=idle, fully_idle=payload.fullyIdle<br/>(M9-B: Switchboard E4-M9B watch/watch-cmd keeps wait turns fullyIdle=True)"]
+    STOP["Stop: the only hook that sets own_turn=idle; fully_idle=payload.fullyIdle<br/>fullyIdle=False preserves background tasks; qualified CF-32 receipts get own_turn_stopped + own_turn_stop_step"]
     RESP["Native.prompt_response: pops correlated rpc_id from active_responses;<br/>reconcile_receipts skips not-admitted/never-written & updates pending/unconsumed_inputs"]
     EXIT["Native.exited: fails pending RPC futures; clears active_responses;<br/>pre-write exit caught by pre_write_gate -> SendBusy(gone) -> rule 3 resume"]
+    OMIT["Omitted Stop: planner/PostInvocation alone leaves own_turn=running;<br/>no secondary idle transition; a final reply without Stop can mark unknown"]
+    CARD["card_writer.neon_card: own_turn -> turn.state;<br/>active RPCs or pending inputs -> open episode"]
+    LIFE["Lifecycle: work_status -> session_card.phase<br/>parked wait can read waiting"]
+    OCC["Writer exclusion: oc_agy.socket_occupied<br/>parked work still occupies the socket"]
   end
 
   subgraph OPENCODE["OpenCode (ses_)"]
@@ -140,41 +144,54 @@ flowchart TD
   STEER --> OP
   DOOR --> OP
   ONE -->|"cc- ok"| CS
-  ONE -->|"agy- ok (incl. M9-A bg wait; M9-B fullyIdle via E4-M9B)"| NS --> NW --> STOP --> RESP
-  STOP -.->|"process exit: no reply"| EXIT
+  ONE -->|"agy- ok, including qualified parked bg waits"| NS --> NW
+  NW -->|"native Stop boundary"| STOP
+  NW -->|"correlated ACP reply, independent of Stop timing"| RESP
+  NW -.->|"model ends without Stop"| OMIT
+  STOP --> CARD
+  RESP --> CARD
+  OMIT --> CARD
+  CARD --> LIFE
+  CARD --> OCC
+  NW -.->|"frontend exit"| EXIT
   NW -.->|"pre-write wake/exit: 0 bytes written -> SendBusy"| CALLERS
-  ONE -->|"typed SendBusy: own_turn / bg_rpc_open / episode_open / pending_input / wake_due"| CALLERS
+  ONE -->|"typed SendBusy; bg_rpc_open only with explicit false setting"| CALLERS
 ```
 
 | Fact | Claude (`cc-`) | Neon (`agy-`) | OpenCode (`ses_`) |
 | --- | --- | --- | --- |
 | Who decides `only_if_idle` admission | `session_card.may_send` over `claude_card` in `NativeSession.send` (N1); caller `claude_gate` | `session_card.may_send` over `neon_card` via `idle_blocker`, linearized in `Native.writer()`'s synchronous `pre_write_gate()` (zero `await`s before `stdin.write`); caller `agy_gate` | OpenCode's server admits; `run_opencode`'s own refusals are policy (an idle worker), never turn state |
 | A mid-turn message | admitted as a steer (`steer=True, only_if_idle=False`, native queue, next tool step); `only_if_idle=True` refuses `own_turn` | refused `own_turn` (`turn.state == 'in_progress'`) | admitted (`delivery: steer`, next step boundary) |
-| A background wait after the model's turn | admitted (`primary_turn_open` is false -> `turn.state == 'idle'`, episode closed) | `NEON_BG_PROMPT_SUPPORTED = False` (committed M9-B verdict): refused truthfully as `bg_rpc_open` while a legacy native background RPC stays open (never `own_turn`); Switchboard wait-custody (P3 `E4-M9B`) ends wait turns `Stop(fullyIdle=True)` so they admit immediately | admitted |
+| A background wait after the model's turn | admitted (`primary_turn_open` is false -> `turn.state == 'idle'`, episode closed) | `NEON_BG_PROMPT_SUPPORTED = True`: an idle own turn with consumed inputs and background work can admit another prompt while an earlier RPC remains open; wake/retry/readiness/currency gates still apply. An explicit `bg_prompt_supported=False` retains `bg_rpc_open`, but is not the default | admitted |
 | A wedged open episode with no background work | refused `episode_open` | refused `episode_open` (never `own_turn`; bounded by `QUIET` -> `stalled:own_turn` -> 48 h final bound) | n/a |
 | An unconsumed input | refused `pending_input` (`unconsumed_inputs > 0`, fail-closed on legacy cards lacking `unconsumed_inputs`) | refused `pending_input` (`unconsumed_inputs > 0` or `episode.consumed is False`, fail-closed on pre-H4 cards/records) | queued |
 | Pre-write wake or exit race | refused pre-input inside `command_lock` | caught by `Native.writer()`'s synchronous `pre_write_gate()` after the final `durable()` with zero `await`s before `stdin.write(raw)`: rolls back `receipt` & `control` (`not admitted, write_intent=False, possible_write=False`), writes zero stdin bytes, raises typed `SendBusy` (`own_turn`/`gone`/`closing`), and re-admits exact-match retries cleanly | n/a |
 
-**Committed Measurement M9 (`docs/measurements/host-reaper/m9-neon-bg-prompt.json`, `verdict: "M9-B"`).**
-Measured on commit `066df0bf` (`agy` ACP Server `1.5.26`, seat `agy-9e4a7976-6fde-4008-90c2-8f296ccd42c5`)
-with `NEON_BG_PROMPT_SUPPORTED = True` scratch-probe mode. Writing `rpc2` (`M9_PONG`) to `stdin.bin` while
-`rpc1`'s 20 s background `run_command` had 15.88 s remaining triggered a rolling outer-RPC hand-off:
-`agy acp` closed `rpc1` early with `stopReason="end_turn"` (+36.7 ms), executed `rpc2`'s model turn
-immediately (+273 ms `PreInvocation`, `M9_PONG` and `Stop(fullyIdle=False)` 7.35 s before `bg_done`), and
-preserved the 20 s background task through exit 0 and its wake turn with clean framing — **but deferred
-`rpc2`'s JSON-RPC response until `Stop(fullyIdle=True)`** (+58 ms after `Stop(fullyIdle=True)`, +12.68 s
-after `M9_PONG`). Under P2 §7 M9's mechanical trigger rules (and because deferred JSON-RPC completion leaves
-`receipt.completed == False`, stalling `oc_ask.wait_agy` / `turn_reply_page` and mixing wake text into
-`mid2`'s reply), `m9-neon-bg-prompt.json` commits `verdict: "M9-B"` and `scripts/session_card.py` sets
-`NEON_BG_PROMPT_SUPPORTED = False`. The full multi-RPC transport seam (`active_responses`, `unconsumed_inputs`,
-`final_response_seq`, C18 rollback mirrors `active_response`/`prompt_hook_baseline`/`pending_inputs`) and
-linearized `Native.writer()` remain landed and tested under both `NEON_BG_PROMPT_SUPPORTED=True` and `False`.
+**Current parked-wait admission.** `session_card.py` sets `NEON_BG_PROMPT_SUPPORTED = True`.
+The multi-RPC transport tracks `active_responses`, `unconsumed_inputs` and `final_response_seq`;
+the synchronous pre-write gate admits qualified idle-turn background waits without discarding
+running tasks. CF-32 stamps positively consumed active receipts at a clean, reconciled
+`Stop(fullyIdle=False)` with `own_turn_stopped` and `own_turn_stop_step`. `agy_reads.turn_reply_page`
+can then bound that input's reply before a later wake, without fabricating wire `responded` or
+`completed`. The old M9 measurement still records `verdict: "M9-B"` and deferred ACP replies;
+it is historical transport evidence, not the current default admission setting.
+
+**Four different questions.** `session_card.phase` decides lifecycle; `oc_agy.socket_occupied`
+decides writer exclusion; `session_card.may_send` decides Send admission. A qualified parked
+background wait can be `waiting`, occupied, and send-admissible at the same time.
+`Stop` is the only native hook that changes an already-running own turn to `idle`
+(setup initializes an unused generation idle). A completed planner response or `PostInvocation`
+without `Stop` leaves `own_turn='running'`, hence `turn.state='in_progress'` and `own_turn`
+refusal. A later final ACP response with no current Stop witness can mark it `unknown`,
+but never repairs it to idle. That omitted-Stop defect is distinct from supported parked waits;
+there is no secondary end-of-turn transition in this code.
 
 Sources: `scripts/session_card.py:NEON_BG_PROMPT_SUPPORTED,may_send`; `scripts/claude_headless/card_writer.py:neon_card,claude_card`;
 `scripts/claude_headless/antigravity.py:idle_blocker,Native.send,Native.writer,Native.prompt,Native.prompt_response,Native.reconcile_receipts,Native.exited,Runtime.hook`;
 `scripts/claude_headless/host.py:NativeSession.send`;
 `scripts/oc_steer.py:claude_gate,_claude_gate,agy_gate,agy_queue,claude_queue,run_opencode`;
-`scripts/oc_client.py:oc_prompt`; `scripts/engine/door.py:ClaudeAdapter,AgyAdapter,OpenCodeAdapter`;
+`scripts/oc_client.py:oc_prompt`; `scripts/oc_agy.py:socket_occupied`; `scripts/claude_headless/agy_reads.py:turn_reply_page`;
+`scripts/engine/door.py:ClaudeAdapter,AgyAdapter,OpenCodeAdapter`;
 `docs/measurements/host-reaper/m9-neon-bg-prompt.json`.
 
 ## The per-generation `source` row: its writers and its readers

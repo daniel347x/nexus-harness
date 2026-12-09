@@ -699,7 +699,7 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole only_if_idle Send admission over card/1 for Claude and Neon; operator_force_closed refuses without resume beside forgotten; preserves own_turn, unknown, bg_rpc_open (or M9-A consumed-input bg wait) and episode_open; strictly pre-input.,
+#   comment=Sole strictly pre-input only_if_idle Send gate for Claude and Neon; the True default admits qualified consumed-input parked background waits; active turns refuse own_turn and work-free open episodes refuse episode_open; bg_rpc_open requires explicit bg_prompt_supported=False; forgotten and operator_force_closed still refuse.,
 # ]
 def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
     """``{ok, code, resume}``: sole ``only_if_idle`` Send admission predicate over ``card/1`` for Claude and Neon
@@ -955,7 +955,7 @@ def _close_eligibility(card, context, watched_count):
 #   id=opc@assess,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context; unknown observation never becomes idle or authorized and no process or clock is read.,
+#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock.,
 # ]
 def assess(card: dict | None, *, context: dict | None = None,
            observed_at: float | None = None, now: float | None = None) -> dict:
@@ -963,6 +963,7 @@ def assess(card: dict | None, *, context: dict | None = None,
 
     Context supplies Program Core's watched count, coverage, birth attribution and optional landing,
     holder or close row. Machine quiet remains external; all clocks are supplied by the caller.
+    Unknown coverage explains the missing observation rather than reporting a stored phase as live.
     """
     ctx = context if isinstance(context, dict) else {}
     c = card if isinstance(card, dict) else {}
@@ -1013,7 +1014,9 @@ def assess(card: dict | None, *, context: dict | None = None,
         codes.append(f"collection_blocked:{eligibility['code']}")
     codes += [f'writer_{key}' for key in ('stalled', 'behind') if writer.get(key) is True]
     codes += [f['code'] for f in faults if isinstance(f, dict) and isinstance(f.get('code'), str)]
-    reasons = phase_reasons(None if malformed else card)
+    reasons = phase_reasons(None if malformed else card) if malformed or _not_current(card) or not unknown else []
+    if coverage in ('silent', 'not_offered', 'not_indexed', 'unknown'):
+        reasons.append(f'backend coverage is {coverage}')
     if not unknown and phase(card) == 'done' and watched:
         reasons.append(f"{_plural(watched, 'owned watch')} still open")
     identity = c.get('identity') if isinstance(c.get('identity'), dict) else {}
