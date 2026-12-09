@@ -50,7 +50,7 @@ def _forgotten(record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits and failed-launch provenance. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
+#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance and the force-close latch. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -69,7 +69,8 @@ def claude_card(record, *, live):
     stamp (the session's ``seen_at``, never stored) is not on the record. A process this card says is alive reads
     ``unknown`` when it is not resident; ``session_card.from_claude_row`` applies the same rule to the live column at
     read time. Launch failures carry additive ``has_run_dir`` evidence; launch blocks keep their existing detail.
-    The stored generation release checklist, including previous generations, passes through unchanged."""
+    The stored generation release checklist, including previous generations, passes through unchanged.
+    The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]
@@ -169,7 +170,7 @@ def claude_card(record, *, live):
         id=record.get('execution_id'), runtime='claude', native_id=record.get('native_uuid'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
-        account=None,
+        account=None, operator_force_closed=record.get('operator_force_closed') or None,
         process=process, turn=turn, episode=episode, work=work,
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
         settled_since=settled_since, close=record.get('close'), release=record.get('release'),
