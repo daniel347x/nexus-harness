@@ -21,9 +21,9 @@
 #   OC_CHROME_TIMEOUT           seconds before the run is killed (default 30; timeout --kill-after=5)
 #   OC_CHROME_TMPROOT           parent of the private tree (default /tmp; a test gives it its own root)
 #
-# A caller's own --user-data-dir is honoured (the last one wins, as in Chrome) and stays the caller's to clean;
-# only $P, still holding the XDG homes, is always removed. Exit status is the browser's own (124 =
-# OC_CHROME_TIMEOUT expired, 137 = it had to be SIGKILLed, 130/143 = this wrapper was interrupted).
+# A caller's own --user-data-dir is dropped: the run is always confined to $P (its profile, XDG homes and every
+# SQLite database inside), and $P is always removed. Exit status is the browser's own (124 = OC_CHROME_TIMEOUT
+# expired, 137 = it had to be SIGKILLed, 130/143 = this wrapper was interrupted).
 set -euo pipefail
 
 die() { printf 'headless_chrome.sh: %s\n' "$*" >&2; exit 2; }
@@ -74,7 +74,8 @@ find_full_chrome() {
   return 1
 }
 
-# --full-chrome is this script's own switch, never Chrome's; so is --print-browser, which only reports the choice.
+# --full-chrome is this script's own switch, never Chrome's; so is --print-browser, which only reports the choice. A
+# caller's own --user-data-dir is dropped: the run is always confined to this wrapper's private tree.
 want_full=0
 headless_flag=0
 print_browser=0
@@ -83,6 +84,7 @@ for arg in "$@"; do
   case "$arg" in
     --full-chrome) want_full=1 ;;
     --print-browser) print_browser=1 ;;
+    --user-data-dir|--user-data-dir=*) ;;
     --headless|--headless=*|--headless-shell) headless_flag=1; args+=("$arg") ;;
     *) args+=("$arg") ;;
   esac
@@ -109,36 +111,24 @@ fi
 [ -x "$browser" ] || die "not executable: $browser (set OC_CHROME_BIN, or OC_CHROME_HEADLESS_SHELL / OC_CHROME_FULL_CHROME)"
 if [ "$print_browser" -eq 1 ]; then printf 'browser=%s\n' "$browser"; exit 0; fi
 
-# One delete target for this whole run, and the profile path that names exactly this run's browser processes.
+# One delete target for this whole run, and the profile path that names exactly this run's browser processes. It
+# goes last on the command line, so Chrome takes it and never a path a caller named.
 P="$(mktemp -d "${OC_CHROME_TMPROOT:-/tmp}/oc-chrome-XXXXXX")"
 mkdir -p -- "$P/config" "$P/cache" "$P/data" "$P/state" "$P/profile"
 export XDG_CONFIG_HOME="$P/config" XDG_CACHE_HOME="$P/cache" XDG_DATA_HOME="$P/data" XDG_STATE_HOME="$P/state"
 profile="$P/profile"
-own_profile=1
-for arg in "${args[@]}"; do
-  case "$arg" in
-    --user-data-dir=*) profile="${arg#--user-data-dir=}"; own_profile=0 ;;
-  esac
-done
 
 child=""
 chrome_processes() {
   # Every process of this run: the browser, its helpers (crashpad handlers and zygotes carry the profile path in
-  # their arguments without --user-data-dir), and anything orphaned by a SIGKILLed browser. Each one names a path no
-  # other run can carry — this run's own mktemp tree, plus a caller-supplied profile outside that tree — so nothing
-  # else is ever matched.
-  local pid rest marker markers=("$P/" "$P")
-  [ "$own_profile" -eq 1 ] || markers+=("$profile")
+  # their arguments without --user-data-dir), and anything orphaned by a SIGKILLed browser. Each one names this run's
+  # own mktemp path, which no other run and no unrelated process can carry, so nothing else is ever matched.
+  local pid rest
   while read -r pid rest; do
     case "$pid" in ''|*[!0-9]*) continue ;; esac
     [ "$pid" = "$$" ] && continue
     case "$rest" in
-      *chrome*)
-        for marker in "${markers[@]}"; do
-          [ -n "$marker" ] || continue
-          case "$rest" in *"$marker"*) printf '%s\n' "$pid"; break ;; esac
-        done
-        ;;
+      *chrome*) case "$rest" in *"$P"/*|*"$P") printf '%s\n' "$pid" ;; esac ;;
     esac
   done < <(ps -ww -eo pid=,args= 2>/dev/null || true)
 }
