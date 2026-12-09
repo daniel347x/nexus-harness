@@ -70,6 +70,23 @@ test('the box says what is wrong in Dan\'s terms, with History\'s capture as its
   assert.deepEqual(box.problemsOf(green()), []);
 });
 
+test('degraded and unaccounted keep the emergency box quiet', () => {
+  const degraded = (extra = {}) => ({ ok: true, backup: {
+    ok: true, state: 'degraded', problems: [], notices: [{ code: 'degraded_capture', group: 'A' }],
+    unaccountedCount: 3, lastSuccessAt: '2026-11-24T09:58:00Z', ...extra },
+  history: { ok: true, captureState: 'ok' } });
+  assert.deepEqual(box.problemsOf(degraded()), [], 'a degraded verdict is not a problem to show');
+  assert.deepEqual(box.problemsOf(degraded({ state: 'ok', unaccountedCount: 12 })), [],
+    'unaccounted_count on an ok verdict is not a problem either');
+  const watch = box.createWatch();
+  for (let m = 0; m <= 30; m++) {
+    watch.observe(degraded(), m * MIN);
+    assert.deepEqual(watch.visible(m * MIN), [], `minute ${m}`);
+  }
+  watch.observe(degraded({ state: 'ok', unaccountedCount: 12 }), 31 * MIN);
+  assert.deepEqual(watch.visible(31 * MIN), []);
+});
+
 // ---- the mount, on a desktop-shaped and a phone-shaped page
 
 function element(tag) {

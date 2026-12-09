@@ -8,7 +8,8 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# A run takes seconds; the tool skips itself when another run holds its lock.
+# A run takes seconds: the explicit allowlist (Group A) and the engine database (SQLite Group N) are snapshotted, and
+# the one health verdict is published as ok, degraded or red. The tool skips itself when another run holds its lock.
 ExecStart=/bin/bash "@OC_SH@" backup run --tier 15m
 TimeoutStartSec=600
 Nice=10

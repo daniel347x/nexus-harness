@@ -1,4 +1,4 @@
-"""The minute check watches the daily OnSuccess Library oneshot through its parent's timer, not as a daemon."""
+"""The minute check watches each Library run on the Library's own timer, not as a daemon."""
 import json
 import subprocess
 from types import SimpleNamespace
@@ -12,7 +12,7 @@ T = 1_800_000_000.0
 M = engine.MINUTE
 H = engine.HOUR
 LIBRARY = "wsl-backup-library"
-PARENT_TIMER = "wsl-backup-daily.timer"
+LIBRARY_TIMER = "wsl-backup-library.timer"
 
 
 @pytest.fixture
@@ -24,7 +24,7 @@ def library(monkeypatch):
             "LoadState": "loaded", "UnitFileState": "static", "ActiveState": "inactive", "SubState": "dead",
             "Result": "success", "NRestarts": "0",
         },
-        PARENT_TIMER: {
+        LIBRARY_TIMER: {
             "LoadState": "loaded", "UnitFileState": "enabled", "ActiveState": "active", "SubState": "waiting",
             "ActiveEnterTimestamp": f"@{T - H}",
         },
@@ -71,26 +71,25 @@ def library(monkeypatch):
     return w
 
 
-def test_library_job_names_the_daily_schedule_and_daily_description_no_longer_claims_its_work():
+def test_library_job_names_its_own_timer_and_daily_description_no_longer_claims_its_work():
     jobs = {job.unit: job for job in engine.JOBS}
     job = jobs[LIBRARY]
-    assert job.every == engine.DAY and job.timer == PARENT_TIMER
+    assert job.every == engine.DAY and job.timer == LIBRARY_TIMER
     assert not job.user and not job.answers and not job.bookmark
-    assert jobs["wsl-backup-daily"].what == (
-        "the daily base and local Git set, daily; on success triggers wsl-backup-library.service")
+    assert jobs["wsl-backup-daily"].what == "the daily base and local Git set, daily"
 
 
 @pytest.mark.parametrize("last_good", [None, T - 20 * H])
-def test_installed_idle_library_is_healthy_without_a_library_timer_or_active_service(library, last_good):
+def test_installed_idle_library_is_healthy_on_its_idle_timer(library, last_good):
     if last_good:
         library.journal.append((last_good, engine.SUCCEEDED[False], "success"))
-        library.units[PARENT_TIMER]["ActiveEnterTimestamp"] = f"@{T - 2 * engine.DAY}"
-    # Idle between daily runs, or before a newly active parent's first daily run, is normal.
+        library.units[LIBRARY_TIMER]["ActiveEnterTimestamp"] = f"@{T - 2 * engine.DAY}"
+    # Idle between daily runs, or before its newly active timer's first daily run, is normal.
     for minute in (0, 5, 60):
         assert library.look(T + minute * M)["jobs"][LIBRARY] == "ok"
     assert library.sent == []
     shown = [argv[2] for argv in library.calls if argv[0] == "systemctl"]
-    assert PARENT_TIMER in shown and LIBRARY + ".timer" not in shown
+    assert LIBRARY_TIMER in shown
     assert any(f"UNIT={LIBRARY}.service" in argv for argv in library.calls)
 
 
@@ -138,8 +137,8 @@ def test_library_uses_unit_last_result_when_the_journal_is_empty(library, result
     assert library.look()["jobs"][LIBRARY] == ("ok" if result == "success" else "failing")
 
 
-@pytest.mark.parametrize("missing", [LIBRARY + ".service", PARENT_TIMER])
-def test_missing_library_or_parent_timer_raises_uninstalled_and_recovers_when_installed(library, missing):
+@pytest.mark.parametrize("missing", [LIBRARY + ".service", LIBRARY_TIMER])
+def test_missing_library_or_its_timer_raises_uninstalled_and_recovers_when_installed(library, missing):
     installed = library.units[missing].copy()
     library.units[missing] = {"LoadState": "not-found", "ActiveState": "inactive"}
     for minute in range(5):
@@ -149,7 +148,6 @@ def test_missing_library_or_parent_timer_raises_uninstalled_and_recovers_when_in
     assert alarm["jobs"][LIBRARY] == "uninstalled" and alarm["jobs_told"] == [(LIBRARY, "alarm")]
     assert "BACKGROUND JOB UNINSTALLED: wsl-backup-library" in library.sent[0]
     assert f"{missing}, LoadState=not-found" in library.sent[0]
-    assert LIBRARY + ".timer" not in library.sent[0]
     assert library.look(T + 6 * M)["jobs_told"] == []
     library.units[missing] = installed
     back = library.look(T + 7 * M)
@@ -158,8 +156,8 @@ def test_missing_library_or_parent_timer_raises_uninstalled_and_recovers_when_in
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_disabled_parent_timer_is_quiet_even_with_an_old_failed_library_run(library, failed):
-    library.units[PARENT_TIMER].update(ActiveState="inactive", UnitFileState="disabled")
+def test_disabled_library_timer_is_quiet_even_with_an_old_failed_library_run(library, failed):
+    library.units[LIBRARY_TIMER].update(ActiveState="inactive", UnitFileState="disabled")
     if failed:
         library.journal.append((T - H, engine.FAILED, "timeout"))
         library.units[LIBRARY + ".service"].update(
@@ -170,17 +168,17 @@ def test_disabled_parent_timer_is_quiet_even_with_an_old_failed_library_run(libr
     assert not any(argv[0] == "journalctl" for argv in library.calls)
 
 
-def test_disabling_parent_timer_holds_an_existing_outage_without_false_recovery(library):
+def test_disabling_library_timer_holds_an_existing_outage_without_false_recovery(library):
     library.journal.append((T - H, engine.FAILED, "timeout"))
     assert library.look()["jobs_told"] == [(LIBRARY, "alarm")]
-    library.units[PARENT_TIMER].update(ActiveState="inactive", UnitFileState="disabled")
+    library.units[LIBRARY_TIMER].update(ActiveState="inactive", UnitFileState="disabled")
     assert library.look(T + M)["jobs"][LIBRARY] == "off"
     assert library.look(T + H)["jobs_told"] == [] and len(library.sent) == 1
     assert engine.recall()["jobs"][LIBRARY]["outage"] is not None
 
 
-def test_enabled_but_stopped_parent_timer_is_not_a_library_daemon_failure(library):
-    library.units[PARENT_TIMER]["ActiveState"] = "inactive"
+def test_enabled_but_stopped_library_timer_is_not_a_library_daemon_failure(library):
+    library.units[LIBRARY_TIMER]["ActiveState"] = "inactive"
     assert library.look()["jobs"][LIBRARY] == "watching"
     assert library.look(T + 5 * M)["jobs"][LIBRARY] == "stopped"
     assert "its timer is enabled but not running" in library.sent[0]

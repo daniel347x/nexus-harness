@@ -7,11 +7,13 @@ server.Handler._backup_status_route → BackupStatus.status() → two `bash scri
 worker thread (standing_agents.run_child), never in a request thread, stopped after CHILD_SECONDS. A good reading
 answers again for STATUS_SECONDS, so the desktop and the phone polling together start one pair; reads in flight are
 shared; a failed read is answered (ok false) and never kept. The answer is a projection of the CLI's own status
-(state, its plain-sentence problems, a few ages): nothing is stored. When to show a box is the page's
-(static/backup-warning.js: five unbroken minutes of red; a failed or late read never shows one by itself).
+(its three-state verdict, plain-sentence problems, notices and unaccounted count, a few ages computed live): nothing
+is stored. When to show a box is the page's (static/backup-warning.js: five unbroken minutes of red; degraded and
+unaccounted keep it quiet; a failed or late read never shows one by itself).
 """
 from __future__ import annotations
 
+import datetime
 import json
 from pathlib import Path
 import threading
@@ -31,11 +33,18 @@ def _tail(text):
     return ' '.join((text or '').split())[-300:]
 
 
+def _count(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 # @beacon[
 #   id=opc-pane@BackupStatus,
 #   slice_labels=opc-pane,opc-backup,
 #   kind=ast,
-#   comment=GET /api/backup/status's owner, for the 💾 backup warning box: `oc.sh backup status --json` (exit 0 ok or 1 red, with its JSON, is a reading) and `oc.sh history status` (capture_state) as two own-process-group children at once on a worker thread, stopped after 60 s. Answers state, problems (the CLI's own sentences), last good run, alarm and verify, and History's capture state beside readAt/servedAt/cacheHit; a good reading is reused 45 s, reads in flight share one pair, a failed read is answered ok false and never kept.,
+#   comment=GET /api/backup/status's owner, for the 💾 backup warning box: `oc.sh backup status --json` (exit 0 ok or 1 red, with its JSON, is a reading) and `oc.sh history status` (capture_state) as two own-process-group children at once on a worker thread, stopped after 60 s. Answers the three-state verdict (ok | degraded | red), problems (the CLI's own sentences), notices capped at 12 and unaccountedCount beside last good run, alarm and verify, and History's capture state beside readAt/servedAt/cacheHit; lastSuccessAgeMinutes is recomputed live from last_success.finished_at against the clock and never read from the stored age; a good reading is reused 45 s, reads in flight share one pair, a failed read is answered ok false and never kept.,
 # ]
 class BackupStatus:
     def __init__(self, *, runner=None, clock=time.time, start=None, oc_sh=OC_SH, cwd=REPO,
@@ -110,15 +119,30 @@ class BackupStatus:
             data = None
         return code, data, text, err
 
+    def _age_minutes(self, value):
+        """Live minutes from an immutable UTC timestamp; None when it is missing or cannot be parsed."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            stamp = datetime.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.fromtimestamp(self.clock(), datetime.timezone.utc) - stamp).total_seconds() / 60.0
+
     def _backup(self):
         code, data, text, err = self._child(['backup', 'status', '--json'])
-        if code in (0, 1) and isinstance(data, dict) and data.get('state') in ('ok', 'red'):
+        if code in (0, 1) and isinstance(data, dict) and data.get('state') in ('ok', 'degraded', 'red'):
             verify = data.get('verify') or {}
             good = verify.get('last_ok') or {}
+            last = data.get('last_success') or {}
             return {'ok': True, 'state': data['state'],
                     'problems': [str(p)[:400] for p in (data.get('problems') or [])][:12],
-                    'lastSuccessAt': (data.get('last_success') or {}).get('finished_at'),
-                    'lastSuccessAgeMinutes': data.get('last_success_age_minutes'),
+                    'notices': list(data.get('notices') or [])[:12],
+                    'unaccountedCount': _count(data.get('unaccounted_count')),
+                    'lastSuccessAt': last.get('finished_at'),
+                    'lastSuccessAgeMinutes': self._age_minutes(last.get('finished_at')),
                     'alarm': bool(data.get('alarm')),
                     'verifyOkAt': good.get('finished_at'), 'checkedAt': data.get('checked_at')}
         what = 'no output' if not text else 'output that is not its status JSON'

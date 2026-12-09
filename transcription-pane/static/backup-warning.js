@@ -53,7 +53,7 @@
   //   id=opc-pane@createBackupWatch,
   //   slice_labels=opc-pane,opc-backup,
   //   kind=ast,
-  //   comment=The backup warning's five-minute rule (title-bar item on desktop, card in the phone warning overlay on /m), pure (no DOM, no fetch, no timer): each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; the warning is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap.,
+  //   comment=The backup warning's five-minute rule (title-bar item on desktop, card in the phone warning overlay on /m), pure (no DOM, no fetch, no timer): the box is driven ONLY by a sustained red verdict, or by History's capture failed/stale. Each good reading either starts or continues the problem (its first red reading is since) or clears it; a failed or unreadable reading neither starts, continues past STALE_MS nor clears one; the warning is visible only when the newest good reading is red, at most STALE_MS old, and the problem has held GRACE_MS without a good clear reading or a gap. state degraded and unaccountedCount > 0 keep the emergency box quiet (they are the census's and oc.sh backup status's to read).,
   // ]
   function createWatch({ graceMs = GRACE_MS, staleMs = STALE_MS } = {}) {
     let since = null, lastAt = null, problems = [];
