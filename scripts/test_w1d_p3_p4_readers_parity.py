@@ -315,12 +315,15 @@ def recorded_watch(state, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("backend", ["claude", "antigravity"])
 def test_d4_13_recorded_watch_waiting_survives_room_canonical_done(scene, tmp_path, monkeypatch, backend):
-    """D4.13 migration: preserve the retained watch owner's legacy waiting projection after Room gating."""
+    """D4.13: Room and turn readers share effective waiting while the stored native card stays done."""
     import seat_turn
+    import session_card
     state = scene(backend=backend, workers=False)
     wire_sources(state, monkeypatch)
     recorded_watch(state, tmp_path, monkeypatch)
-    assert state.room.session(state.sid, index_only=True)["data"]["phase"] == "done"
+    reading = state.room.session(state.sid, index_only=True)["data"]
+    assert reading["phase"] == "waiting" and reading["watched_count"] == 1
+    assert session_card.phase(index.session(state.store, state.sid)["facts"]["card1"]) == "done"
     state.reset()
     sid, found_backend, turn = seat_turn.read_state(state.sid)
     assert sid == state.sid and found_backend == backend

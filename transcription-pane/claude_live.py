@@ -240,12 +240,13 @@ class _LookupRead:
 @dataclass(frozen=True)
 class _LookupRow:
     """One row of the lookup table: the card/1 read through seat_turn.card, its projected record and display row
-    (None for OpenCode ids), when it was read, and its integer card/1 version (P3 W2.1)."""
+    (None for OpenCode ids), read time, native version and whether transient native enrichment needs retry."""
     card: dict
     record: dict | None
     row: dict | None
     at: float
     version: int
+    retry_native: bool = False
 
 
 def _card_version(record):
@@ -996,10 +997,10 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._drain_lookups,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Follower intake of newer lookup rows, including known equal-version cards replacing recovered Room overlays; ignores queued Room-unknown cards after recovery, holds authoritative lifecycle and placement before storage, and publishes with existing membership without host reads.,
+    #   comment=Follower intake of newer lookup rows holds Room lifecycle and placement before card storage, enrolls transient cold native failures for recovery and clears recovery on real native cards. Known equal-version cards replace recovered Room overlays; obsolete Room-unknown lookups are ignored. Publishes with existing membership without host reads.,
     # ]
     def _drain_lookups(self, touched):
-        """Hold newer or recovered equal-version lookups before cards; never revive an obsolete Room overlay."""
+        """Hold authoritative lookup rows, carry transient native retry intent and preserve Room overlays."""
         with self.lookup_lock:
             entries = dict(self.lookup_rows)
         if not entries:
@@ -1028,6 +1029,10 @@ class ClaudeList:
                         self._hold([merged], touched)
                         self.observed[execution] = entry.at
                 self._store_card(execution, entry.card)
+                if entry.retry_native:
+                    self._card_recovery.add(execution)
+                elif not {'room_only', 'room_unknown'} & set(entry.card.get('unknown') or ()):
+                    self._card_recovery.discard(execution)
             if entry.row is not None:
                 self.one_rows[execution] = now
                 host_entries.add(execution)
@@ -2183,7 +2188,7 @@ class ClaudeList:
         return host
 
     def _lookup_entry(self, execution):
-        """Read Room ownership plus optional native card facts into the request-only lookup table."""
+        """Read Room ownership and optional native facts, retaining retry intent only for transient native gaps."""
         self.watch_card(execution)
         with self.lookup_lock:
             read = self.lookup_reads.get(execution)
@@ -2224,10 +2229,12 @@ class ClaudeList:
                                                   f'Room session lookup failed for {execution}')
                     finally:
                         pane_room.close_room(room)
+                retry_native = False
                 if store_name == 'antigravity' and self.health and not self._agy_enabled():
                     if room_item is None:
                         return None, None
                     card = None
+                    retry_native = True
                 else:
                     client = _LapCardClient(self._host_read)
                     token = seat_turn._reader_client.set(client)
@@ -2239,6 +2246,7 @@ class ClaudeList:
                         if room_item is None:
                             raise client.last_error
                         card = None
+                        retry_native = True
                 host_missing = not isinstance(card, dict) or 'not_found' in (card.get('unknown') or ())
                 if host_missing and room_item is None:
                     return None, None
@@ -2274,7 +2282,7 @@ class ClaudeList:
                     built, _ = self._display_rows([record], self.successors, local_places, {execution: now}, now)
                     if not built:
                         raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
-                    entry = _LookupRow(card, record, built[0], now, version)
+                    entry = _LookupRow(card, record, built[0], now, version, retry_native=retry_native)
                 with self.lookup_lock:
                     old = self.lookup_rows.get(execution)
                     if old is None or not _row_newer(old, entry.card, entry.record):
@@ -2298,16 +2306,18 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList.lookup,
     #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
     #   kind=ast,
-    #   comment=Request-thread exact lookup through positional Room.session plus optional native card enrichment; Room-only Neon workers remain readable and unknown lifecycle overlays card/1. Uses local placement and the existing bounded lookup table without writing follower rows or waiting on its lap.,
+    #   comment=Request-thread exact lookup through Room.session and optional native card enrichment; Room-only workers stay readable, transient native gaps carry follower retry intent and confirmed absence does not hot poll. Room unknown overlays card/1. Uses local placement and the bounded lookup table without writing follower rows or waiting on its lap.,
     # ]
     def lookup(self, execution):
-        """Read one Room-owned row with optional native enrichment; wait only on this id's lookup, not the follower."""
+        """Read one Room-owned row with optional native enrichment and transient retry intent, without a lap wait."""
         row, _ = self._lookup_entry(execution)
         return row
 
     def _exact(self, snapshot, execution):
-        """The newer of the snapshot's row and the lookup table's for one id, judged by card/1 version."""
+        """Prefer active Room-unknown snapshot rows; otherwise compare native card versions for one exact row."""
         row = snapshot.rows.get(execution)
+        if row is not None and (snapshot.records.get(execution) or {}).get('_room_state') == 'unknown':
+            return row
         with self.lookup_lock:
             entry = self.lookup_rows.get(execution)
         if (entry is None or entry.row is None

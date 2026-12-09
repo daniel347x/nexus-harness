@@ -180,7 +180,7 @@ class Scene:
             "own_turn": "running" if phase == "running" else "idle",
             "fully_idle": phase in ("done", "closed"), "pending_inputs": [], "pending_message_uuids": [],
             "tasks": {"coverage": "complete", "items": []}, "wake_pending": False, "reasons": [],
-            "background_level_known": True, "card1": card,
+            "background_level_known": True, "card1": card, "native_session_id": card.get("native_id"),
         }
         self.native.append(native)
         self.raw[sid], self.cards[sid] = raw, card

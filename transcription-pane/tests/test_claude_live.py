@@ -1484,5 +1484,104 @@ def test_w1e_F3_lookup_drain_cannot_revive_stale_room_state_during_outage(
     assert state['capabilities'] == initial_states[sid]['capabilities']
 
 
+@pytest.mark.parametrize('backend,fault', [
+    (backend, fault)
+    for backend in ('claude', 'antigravity')
+    for fault in ('reader', 'gap', 'not_found')
+] + [('antigravity', 'disabled')])
+def test_w1e_r5_cold_lookup_recovers_native_without_polling_confirmed_absence(
+        memory_room_app, monkeypatch, backend, fault):
+    """A cold Room arrival must recover without a native version change or poll genuine absence."""
+    rig = memory_room_app
+    rig.program()
+    seed, sid = (w1e_execution(backend, number) for number in (500, 501))
+    rig.session(seed, phase='done', kind='manager', role='Manager')
+    factory = w1e_claude_record if backend == 'claude' else w1e_neon_record
+    natives = [factory(seed, role='Manager')]
+    if fault != 'not_found':
+        natives.append(factory(sid, role='Manager'))
+    facade, host = rig.facade(natives if backend == 'claude' else [],
+                              natives if backend == 'antigravity' else [])
+    follower = facade.claude_list
+    follower.watch_card(seed)
+    follower.follow()
+    assert follower.snapshot.cards.get(seed) is not None and follower.snapshot.cards.get(sid) is None
+    native_head = host.version if backend == 'claude' else host.agy_version
+    assert follower.card_cursor[backend]['version'] >= native_head
+    # Room learns the session after the native cursor has already passed its unchanged card.
+    rig.session(sid, phase='done', kind='manager', role='Manager')
+    rig.event(sid)
+    identity = (host.store, host.version, host.agy_store, host.agy_version)
+    failures = []
+    with monkeypatch.context() as degraded:
+        if fault == 'disabled':
+            degraded.setattr(follower, '_agy_enabled', lambda: False)
+        elif fault != 'not_found':
+            original = host.call
+            error_type = ReaderError if fault == 'reader' else claude_live.HostGap
+
+            def fail_native_card(method, **params):
+                exact = ((method == 'session' and params.get('id') == sid and params.get('fields') == 'card')
+                         if backend == 'claude' else
+                         method == 'antigravity' and params.get('operation') == 'card'
+                         and params.get('execution_id') == sid)
+                if exact:
+                    failures.append((method, params))
+                    raise error_type(502, 'read-failure', 'Fixture cold native lookup failed')
+                return original(method, **params)
+
+            degraded.setattr(host, 'call', fail_native_card)
+        card, base = follower.card_for(sid)
+        assert 'room_only' in card['unknown']
+        assert server._project_card_state(facade, sid, card, base=base)['maySend'] is False
+        assert fault in ('disabled', 'not_found') or failures
+        follower.follow()
+        assert 'room_only' in follower.snapshot.cards.get(sid)['unknown']
+    host.clear_calls()
+    for _ in range(4):
+        rig.now += 1
+        follower.card_for(sid)
+        follower.follow()
+    assert (host.store, host.version, host.agy_store, host.agy_version) == identity
+    exact_reads = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                   else host.reads('antigravity', operation='card', execution_id=sid))
+    assert len(exact_reads) == (0 if fault == 'not_found' else 1)
+    for card in (follower.cards[sid], follower.snapshot.cards.get(sid), follower.card_for(sid)[0]):
+        state = server._project_card_state(facade, sid, card, base=follower.snapshot.records.get(sid))
+        if fault == 'not_found':
+            assert 'room_only' in card['unknown'] and state['maySend'] is False
+        else:
+            assert not {'room_only', 'room_unknown'} & set(card.get('unknown') or ())
+            assert state['maySend'] is True and state['capabilities']['nativeInput'] is True
+
+
+@pytest.mark.parametrize('backend', ['claude', 'antigravity'])
+def test_w1e_r5_exact_room_unknown_beats_undrained_higher_version_lookup(
+        memory_room_app, monkeypatch, backend):
+    """A failed Room opener must not expose a queued pre-outage known exact row."""
+    rig = memory_room_app
+    facade, _, ids, _ = _w1e_watched_managers(rig, [backend])
+    follower, sid = facade.claude_list, ids[backend]
+    known_card = copy.deepcopy(follower.snapshot.cards.get(sid))
+    known_record = copy.deepcopy(follower.snapshot.records.get(sid))
+    known_row = copy.deepcopy(follower.snapshot.rows.get(sid))
+    assert known_row['liveState']['phase'] == 'done'
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_silent(tx, backend, 'Fixture active Room outage before exact lookup', now=rig.now)
+    follower.follow()
+    assert follower.snapshot.records.get(sid)['_room_state'] == 'unknown'
+    known_card['version'] += 1
+    with follower.lookup_lock:
+        follower.lookup_rows[sid] = claude_live._LookupRow(
+            known_card, known_record, known_row, rig.now, known_card['version'])
+    monkeypatch.setattr(claude_live.pane_room, 'open_room', lambda *a, **kw: None)
+    follower.follow()
+    assert follower.last_error is not None and sid in follower.lookup_rows
+    assert follower.snapshot.rows.get(sid)['liveState']['phase'] == 'unknown'
+    assert 'room_unknown' in follower.card_for(sid)[0]['unknown']
+    answer = follower.answer('Manager', execution=sid)
+    assert answer['sessions'][0]['liveState']['phase'] == 'unknown'
+
+
 if __name__ == '__main__':
     unittest.main()
