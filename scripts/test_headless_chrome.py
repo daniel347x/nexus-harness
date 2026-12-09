@@ -29,7 +29,8 @@ SCRIPTS = HERE.parent
 REPO = SCRIPTS.parent
 WRAPPER = SCRIPTS / 'headless_chrome.sh'
 
-pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='real headless Chrome processes: WSL/Linux only')
+pytestmark = [pytest.mark.skipif(sys.platform != 'linux', reason='real headless Chrome processes: WSL/Linux only'),
+              pytest.mark.exclusive]  # real-process proofs: they run alone, after the parallel pass
 
 DATA_URL = 'data:text/html,<title>probe</title><p>headless</p>'
 FIXTURE = 'transcription-pane/tests/help-modal.html'  # one of the six headers that now name this wrapper
