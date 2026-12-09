@@ -6,6 +6,7 @@
   bash …/oc.sh delete_guard status [--limit N]   # mode, the last 24 hours' refusals and verdicts, recent events
   bash …/oc.sh delete_guard wait R0123456789     # wait (up to --max seconds) for one review's verdict
   bash …/oc.sh delete_guard check --cwd DIR -- 'rm -rf …'   # judge a command's text (never runs it; ignores the mode)
+  bash …/oc.sh delete_guard check --with-decisions -- 'rm -rf …'   # the full admission path (mode honoured, never runs it)
 
 `mode … --by TEXT` also takes `--by-file FILE` ('-' is stdin): use it for long text or any text holding $,
 a backtick or a quote.
@@ -60,11 +61,23 @@ def events(limit_hours=24):
     return out
 
 
+def active_delete_decisions():
+    """How many distinct delete decisions are live in the shared backup store; 0 when it is absent or unreadable.
+
+    Read lazily so `status` still works before `U1`'s store exists (ImportError) or on a fresh machine."""
+    try:
+        from backup import decisions
+        active = decisions.load_active()
+        return len({d.decision_id for pairs in active.delete_targets.values() for d, _ in pairs})
+    except Exception:  # ImportError, absent dir, unreadable record: report 0 rather than fail the status
+        return 0
+
+
 # @beacon[
 #   id=opc@oc_delete_guard.cmd_status,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=oc.sh delete_guard status: the live mode and its source, the last 24 hours' refusals (enforced and shadow), re-runs allowed after review and reviewer verdicts, pending reviews, then the most recent events with token-masked commands.,
+#   comment=oc.sh delete_guard status: the live mode and its source, the last 24 hours' refusals (enforced and shadow), re-runs allowed after review, deletes allowed by a recorded decision (and shadow's would-allow), decision-witness mismatches, reviewer verdicts, pending reviews, the live active delete-decision count read lazily from the shared backup store (0 when it is absent), then the most recent events with token-masked commands.,
 # ]
 def cmd_status(args):
     conf = guard.settings()
@@ -75,10 +88,16 @@ def cmd_status(args):
         count[key] = count.get(key, 0) + 1
     pending = [r for r in guard.recent_reviews(args.hours) if r.get('state') == 'pending']
     print(f"delete guard: {conf['mode']} ({'switch' if conf['mode_source'] == 'switch' else 'repository default'})")
+    shadow_allowed = count.get('would_allow_by_decision', 0)
+    mismatch = count.get('refused_decision_mismatch', 0)
     print(f"last {args.hours} h: refused {count.get('refused', 0)} · would refuse (shadow) {count.get('would_refuse', 0)}"
           f" · allowed after review {count.get('allowed_after_review', 0)} · refused after a DENY "
-          f"{count.get('refused_after_deny', 0)} · verdicts ALLOW {count.get('verdict allow', 0)} / DENY "
+          f"{count.get('refused_after_deny', 0)} · allowed by decision {count.get('allowed_by_decision', 0)}"
+          f"{f' · would allow by decision (shadow) {shadow_allowed}' if shadow_allowed else ''}"
+          f"{f' · refused decision mismatch {mismatch}' if mismatch else ''}"
+          f" · verdicts ALLOW {count.get('verdict allow', 0)} / DENY "
           f"{count.get('verdict deny', 0)} / failed {count.get('verdict failed', 0)} · pending {len(pending)}")
+    print(f"active delete decisions: {active_delete_decisions()}")
     shown = [r for r in rows if r.get('event') != 'mode' or args.limit][-args.limit:] if args.limit else []
     for row in shown:
         what = row.get('event')
@@ -147,7 +166,7 @@ def cmd_review(args):
 #   id=opc@oc_delete_guard.cmd_bridge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The OpenCode plugin's one call (plugins/delete-guard.ts, only for a command holding a delete token): reads {command, cwd, session, context} on stdin and answers {deny, message, outcome} through delete_guard.check, so both backends share one check, one switch and one review store. judge_only answers the pure verdict (the shared vectors).,
+#   comment=The OpenCode plugin's one call (plugins/delete-guard.ts, only for a command holding a delete token): reads {command, cwd, session, context} on stdin and answers {deny, message, outcome} through delete_guard.check, so both backends share one check, one switch and one review store. judge_only answers the pure verdict (the shared vectors), forwarding an optional `approved` list unchanged into the pure judge for Python/Node parity.,
 # ]
 def cmd_bridge(_args):
     request = json.loads(sys.stdin.read() or '{}')
@@ -155,7 +174,7 @@ def cmd_bridge(_args):
     env = guard.Env(home=environment['home'], repos=environment['repos']) if environment else None
     if request.get('judge_only'):
         try:
-            refusal = guard.judge(request.get('command'), request.get('cwd'), env)
+            refusal = guard.judge(request.get('command'), request.get('cwd'), env, approved=request.get('approved'))
         except Exception as error:
             print(json.dumps({'refuse': True, 'error': type(error).__name__}))
             return 0
@@ -171,6 +190,14 @@ def cmd_bridge(_args):
 
 def cmd_check(args):
     command = ' '.join(args.command)
+    if args.with_decisions:
+        decision = guard.check(command, args.cwd, session='cli-check', backend='cli')
+        record = decision.record if decision else {}
+        print(json.dumps({'deny': bool(decision and decision.deny), 'message': decision.message if decision else None,
+                          'outcome': (record.get('outcome') if decision else 'pass'),
+                          'decisions': list(record.get('decisions') or [])},
+                         ensure_ascii=False, indent=1))
+        return 1 if decision and decision.deny else 0
     refusal = guard.judge(command, args.cwd)
     print(json.dumps({'refuse': bool(refusal), **({'refusal': refusal.record()} if refusal else {})},
                      ensure_ascii=False, indent=1))
@@ -200,6 +227,8 @@ def main(argv=None):
     p.set_defaults(func=cmd_bridge)
     p = sub.add_parser('check', help="judge a command's text (never runs it; ignores the mode)")
     p.add_argument('--cwd', default=None)
+    p.add_argument('--with-decisions', action='store_true',
+                   help='run the full admission path (mode honoured, decisions consulted, command never executed)')
     p.add_argument('command', nargs='+')
     p.set_defaults(func=cmd_check)
     args = parser.parse_args(argv)

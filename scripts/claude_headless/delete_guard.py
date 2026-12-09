@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import time
+from typing import Literal
 
 from . import delete_guard_shell as shell
 from .delete_guard_shell import GLOBS, G_BR, G_Q, G_STAR, MK, OPAQUE, Unk, norm, win
@@ -48,6 +49,13 @@ PREFILTER = re.compile(r'\brm\b|rmdir|-delete|rmtree|rimraf|\bclean\b|worktree\s
 """A delete token: only a command holding one is parsed (about 1 shell call in 125). plugins/delete-guard.ts holds
 the same pattern; test_delete_guard.mjs checks that the two sources are identical."""
 WAIT_HINT = 'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh delete_guard wait'
+REFUSAL_CODES = ('managed', 'unresolved', 'danger', 'default', 'guard_error')
+"""Every `Refusal.code`, in the 6-step precedence they stand for: step 0 `managed` ([ap:AK9X3T] N1.5 owns it, reserved
+here so `approved` can never lift it), steps 1 `unresolved`, 2 `danger`, 5 `default`, and a parser failure `guard_error`."""
+RefusalCode = Literal['managed', 'unresolved', 'danger', 'default', 'guard_error']
+DECIDE_HINT = ('A recorded delete decision lets the guard admit this path without a reviewer: '
+               '`oc.sh backup decide --action delete --apply <canonical_path>` records and executes it, and '
+               '`oc.sh backup unaccounted` lists the leftovers worth approving.')
 ALLOW_LIST = ('…/__repos/oc-scratch/‹project›/…, /tmp, /mnt/c/tmp, /var/tmp, a mktemp folder made in the same '
               'command, `git worktree remove`, …/__repos/oc-worktrees/‹name›, .codenomad/worktrees/‹name›, ~/.cache/…, '
               'or a build folder (node_modules, __pycache__, dist, …) inside a repository')
@@ -178,53 +186,70 @@ def show(text):
 
 @dataclass
 class Refusal:
-    """One refused delete: what it is, the target as written, where it resolves (None: unresolved), and why."""
+    """One refused delete: what it is, the target as written, where it resolves (None: unresolved), why, and which
+    step of the 6-step precedence refused it (`code`: managed · unresolved · danger · default · guard_error)."""
     form: str
     target: str
     paths: list | None
     reason: str
     kind: str = 'policy'  # policy | guard_error
+    code: str = 'default'
 
     @property
     def piece(self):
         return (self.form + ' ' + self.target)[:200]
 
     def record(self):
-        return {'kind': self.kind, 'form': self.form, 'target': self.target[:200], 'paths': self.paths,
-                'reason': self.reason}
+        return {'kind': self.kind, 'code': self.code, 'form': self.form, 'target': self.target[:200],
+                'paths': self.paths, 'reason': self.reason}
 
 
 # @beacon[
 #   id=opc-delete-guard@evaluate,
 #   slice_labels=opc-delete-guard,
 #   kind=ast,
-#   comment=The policy for one recursive-delete finding and in this order: a target that cannot be resolved is refused; danger_hit refuses anything that is or holds a protected location (the filesystem root and the home folder and ~/.config and ~/.local and ~/.claude and /home and /mnt and the drives); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; everything else is refused by default. There is no table of named stores and no per-path switch: ~/.gemini and the host's state folder are refused only by that default and a reviewer's ALLOW is their only admission.,
+#   comment=The policy for one recursive-delete finding, in a fixed precedence whose Refusal.code names the step: a target that cannot be resolved is refused (code=unresolved); danger_hit refuses anything that is or holds a protected location (code=danger); allowed admits only temp folders and oc-scratch project folders and repository build folders and a same-command mktemp folder and git worktree remove and the E: oc-worktrees folder and ~/.cache; step 4 (approved_decision) admits a literal target whose canonical path is in the caller's approved set, recording it for admission; everything else is refused by default (code=default). Step 0 (code=managed) belongs to P4 N1.5 and is reserved here so approved can never lift it. Pure: zero disk I/O, so only the caller's approved set decides step 4.,
 # ]
-def evaluate(finding, env):
-    """The first refused target of one finding, or None when every target is allowed."""
+def evaluate(finding, env, *, approved=None):
+    """The first refused target of one finding, or None when every target is allowed.
+
+    `approved` is a pure set of canonical paths (no disk I/O here): step 4 admits a literal path in it, strictly after
+    allowed() and strictly after danger_hit, so it can never lift a protected root or an unresolved target."""
+    return _evaluate(finding, env, approved, None)
+
+
+def _evaluate(finding, env, approved, matched):
+    """`evaluate`'s engine; `matched` (a list) collects each canonical path step 4 admits, for the admission seam."""
     cwd = finding.get('cwd')
     form = finding['form']
     targets = finding.get('targets')
     if targets is None:
-        return Refusal(form, '‹none›', None, 'its target is not visible in the command')
+        return Refusal(form, '‹none›', None, 'its target is not visible in the command', code='unresolved')
     if not targets:
         return None  # `rm -rf` / `git worktree remove` with no operand deletes nothing
     for raw, value in targets:
         if isinstance(value, Unk):
-            return Refusal(form, raw, None, 'its target cannot be resolved without running the command (' + value.why + ')')
+            return Refusal(form, raw, None, 'its target cannot be resolved without running the command (' + value.why + ')',
+                           code='unresolved')
         paths = []
         for alt in value:
             path = absolute(alt.text, cwd)
             if path is None:
-                return Refusal(form, raw, None, 'its target is relative and the folder the command runs in is unknown')
+                return Refusal(form, raw, None, 'its target is relative and the folder the command runs in is unknown',
+                               code='unresolved')
             paths.append((path, alt.mk))
         shown = [show(p) for p, _ in paths]
         for path, mk in paths:
             if danger_hit(path, env) and not (mk and under(path, mk)):
-                return Refusal(form, raw, shown, describe(path, env))
+                return Refusal(form, raw, shown, describe(path, env), code='danger')
             ok, _why = allowed(path, mk, form, env)
             if not ok:
-                return Refusal(form, raw, shown, describe(path, env))
+                canonical = path.rstrip('/') or '/'
+                if approved and not is_glob(path) and canonical in approved:  # step 4: approved_decision
+                    if matched is not None:
+                        matched.append(canonical)
+                    continue
+                return Refusal(form, raw, shown, describe(path, env), code='default')
     return None
 
 
@@ -248,21 +273,28 @@ def describe(path, env):
 #   id=opc@delete_guard.judge,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule). Pure; mode, reviews and logging live in check.,
+#   comment=The delete guard's verdict on one shell command's text, never executed: parses it with real shell semantics (prefix vs standalone assignments, cd, mktemp, bash -c/eval/trap, Python rmtree in heredocs) and refuses the first recursive delete whose target is unresolved or not provably inside a scratch, temp or worktree folder (P2v without the sibling rule), unless the caller passes a pure `approved` set of canonical paths covering every target (step 4). Pure; mode, reviews, logging and the decision store live in check.,
 # ]
-def judge(command, cwd, env=None):
+def judge(command, cwd, env=None, *, approved=None):
     """The first refused recursive delete in this command, or None. Raises on a parser failure (check turns that
-    into a guard-error refusal). `cwd` is the folder the shell starts in, or None when unknown."""
+    into a guard-error refusal). `cwd` is the folder the shell starts in, or None when unknown. `approved` is a pure
+    set of canonical paths: no disk I/O happens here, so the same verdict is vector-testable in Python and Node."""
+    return _judge_with_matches(command, cwd, env, approved=approved)[0]
+
+
+def _judge_with_matches(command, cwd, env=None, *, approved=None):
+    """`judge` plus the canonical paths step 4 admitted: (refusal, matched) — matched is empty when nothing was approved."""
     env = env or default_env()
     if not isinstance(command, str) or not PREFILTER.search(command):
-        return None
+        return None, []
     start = norm(win(cwd)) if isinstance(cwd, str) and (cwd.startswith('/') or re.match(r'^[A-Za-z]:[\\/]', cwd)) else None
     sh = shell.analyze(command, start, home=env.home)
+    matched = []
     for finding in sh.findings:
-        refusal = evaluate(finding, env)
+        refusal = _evaluate(finding, env, approved, matched)
         if refusal:
-            return refusal
-    return None
+            return refusal, matched
+    return None, matched
 
 
 # ---------------------------------------------------------------- the switch, the log and the reviews
@@ -419,7 +451,7 @@ class Decision:
 #   id=opc@delete_guard.check,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's one entry point for all three hooks (the Claude host's PreToolUse and the OpenCode plugin's bridge and Neon's Runtime.pre_tool): no delete token or mode off returns None at once; otherwise judges the text (a parser crash becomes a guard-error refusal, never an allow), lets a reviewer-ALLOWED identical command (same session, folder and text) through once within the window, starts a background review for a new refusal (hourly cap), logs it, and denies in enforce (shadow only logs).,
+#   comment=The delete guard's one entry point for all three hooks (the Claude host's PreToolUse and the OpenCode plugin's bridge and Neon's Runtime.pre_tool): no delete token or mode off returns None at once; otherwise judges the text (a parser crash becomes a guard-error refusal, never an allow) and, ONLY on a code='default' refusal, lazily loads the shared backup decision store and re-judges with its approved canonical paths. A fully approved command is verified and admitted through backup.decisions.verify_and_admit_for_guard with zero reviewer calls (shadow: would_allow_by_decision, no stamp); a witness/holder mismatch refuses without a reviewer and points to oc.sh backup unaccounted; a mixed or unapproved command consumes nothing and takes the ordinary review path: a reviewer-ALLOWED identical command (same session, folder and text) runs once within the window, a new refusal starts a background review (hourly cap), every outcome is logged, and enforce denies while shadow only logs.,
 # ]
 def check(command, cwd, *, session, backend, context=None, env=None, spawn=None):
     """None when the call may run unremarked (no delete token, mode off, or nothing refused); else a Decision.
@@ -438,9 +470,16 @@ def check(command, cwd, *, session, backend, context=None, env=None, spawn=None)
         refusal = judge(command, cwd, env)
     except Exception as error:  # a delete token and a parser failure: refused and reviewed, never allowed
         refusal = Refusal('‹unread›', '‹the whole command›', None,
-                          f'the guard could not read this command ({type(error).__name__})', kind='guard_error')
+                          f'the guard could not read this command ({type(error).__name__})', kind='guard_error',
+                          code='guard_error')
     if refusal is None:
         return None
+    if refusal.code == 'default':
+        # Step 4: only a default refusal may consult the decision store (lazy import, zero I/O on ~99%+ of calls).
+        decision, refusal = _admit_by_decision(command, cwd, env, refusal, conf, session=session, backend=backend,
+                                               mode=mode)
+        if decision is not None:
+            return decision
     try:
         return _decide(command, cwd, refusal, conf, session=session, backend=backend, context=context,
                        spawn=spawn or spawn_review)
@@ -452,6 +491,82 @@ def check(command, cwd, *, session, backend, context=None, env=None, spawn=None)
         return Decision(mode == 'enforce', message if mode == 'enforce' else None,
                         {'mode': mode, 'outcome': 'refused' if mode == 'enforce' else 'would_refuse',
                          'refusal': refusal.record()})
+
+
+def _admit_by_decision(command, cwd, env, refusal, conf, *, session, backend, mode):
+    """Step 4's admission seam: (a Decision to answer with, refusal) — a None Decision means fall through to _decide.
+
+    Only a `code == 'default'` refusal reaches here. The decision store is imported lazily and every failure fails
+    closed: the original default refusal is handed back, so nothing is ever allowed by a broken store."""
+    try:
+        from backup import decisions
+        active = decisions.load_active()
+        if not active.delete_paths:
+            return None, refusal
+        refusal2, matched = _judge_with_matches(command, cwd, env, approved=active.delete_paths)
+        if refusal2 is not None:  # mixed approved + unapproved (or danger): consume nothing, review the real refusal
+            return None, refusal2
+        if not matched:
+            return None, refusal
+        meta = {'session': session, 'backend': backend, 'command': mask(command)[:400],
+                'home': (env.home if env is not None else None)}
+        result = decisions.verify_and_admit_for_guard(matched, meta, dry_run=(mode != 'enforce'))
+        if result.ok:  # every matched target verified and admitted: zero reviewer calls
+            log_event({'event': result.outcome, 'mode': mode, 'backend': backend, 'session': session, 'cwd': cwd,
+                       'decisions': list(result.decision_ids), 'receipts': list(result.receipt_ids),
+                       'command': mask(command)[:400]}, conf)
+            return Decision(False, None, {'mode': mode, 'outcome': result.outcome,
+                                          'decisions': list(result.decision_ids)}), refusal
+        if result.outcome in ('refused_decision_mismatch', 'executing_in_vault', 'default'):
+            message = decision_mismatch_message(refusal, result)
+            log_event({'event': 'refused_decision_mismatch', 'mode': mode, 'backend': backend, 'session': session,
+                       'cwd': cwd, 'outcome': result.outcome, 'decisions': list(result.decision_ids),
+                       'command': mask(command)[:400]}, conf)
+            return Decision(mode == 'enforce', message,
+                            {'mode': mode, 'outcome': 'refused_decision_mismatch',
+                             'decisions': list(result.decision_ids)}), refusal
+        return None, refusal  # 'not_approved' (a store race) and anything unknown: the ordinary reviewer path
+    except Exception as error:  # a broken store must never allow: the default refusal still stands
+        log_event({'event': 'guard_decision_error', 'mode': mode, 'error': type(error).__name__}, conf)
+        return None, refusal
+
+
+def holder_words(result):
+    """The live holder evidence a mismatch message adds when its reason does not already name it."""
+    evidence = result.holder_evidence
+    if evidence is None:
+        return ''
+    reason = result.reason or ''
+    bits = []
+    pids = [int(pid) for pid in (getattr(evidence, 'open_fd_pids', ()) or ())]
+    if pids and not any(str(pid) in reason for pid in pids):
+        bits.append('open file descriptors held by PID(s) ' + ', '.join(str(pid) for pid in pids))
+    locks = []
+    for lock in getattr(evidence, 'lock_symlinks', ()) or ():
+        if not isinstance(lock, dict) or not lock.get('pid_alive'):
+            continue
+        name = str(lock.get('name') or 'SingletonLock')
+        pid = lock.get('pid')
+        if pid is not None and str(pid) in reason:
+            continue
+        locks.append(f'{name} held by live PID {pid}' if pid is not None else f'{name} present')
+    if locks:
+        bits.append('; '.join(locks))
+    if getattr(evidence, 'active_in_use', False) and not bits and 'held in use' not in reason:
+        bits.append('a live holder is still using it')
+    return '; '.join(bits)
+
+
+def decision_mismatch_message(refusal, result):
+    """The refusal for a decision whose witness/holder/lifecycle no longer admits the target: no reviewer involved."""
+    extra = holder_words(result)
+    reason = result.reason or 'the recorded decision no longer matches the target on disk'
+    detail = f' ({extra})' if extra else ''
+    return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. An approved delete decision covers '
+            f'this path, but its witness no longer admits it: {reason}{detail}. Nothing in this command ran. Run '
+            f'`oc.sh backup unaccounted` to surface the path, then a fresh `oc.sh backup decide --action delete '
+            f'--apply <canonical_path>` decides it from the current bytes. Never rephrase a refused delete to get '
+            f'past the guard.')
 
 
 def _decide(command, cwd, refusal, conf, *, session, backend, context, spawn):
@@ -473,9 +588,11 @@ def _decide(command, cwd, refusal, conf, *, session, backend, context, spawn):
             return Decision(False, None, {**base, 'outcome': 'allowed_after_review'})
         if state == 'deny' and now - decided <= conf['deny_hold_hours'] * 3600_000:
             reason = (record.get('verdict') or {}).get('reason') or 'no reason given'
+            hint = f' {DECIDE_HINT}' if refusal.code == 'default' else ''
             message = (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
                        f'The reviewing agent already DENIED this exact command (review {review_id}): {reason} '
-                       f'Do not delete it; work inside your own scratch or worktree, or report it to whoever started you. '
+                       f'Do not delete it; work inside your own scratch or worktree, or report it to whoever started you.'
+                       f'{hint} '
                        f'Never rephrase a refused delete to get past the guard.')
             log_event({'event': 'refused_after_deny' if mode == 'enforce' else 'would_refuse', **base,
                        'command': mask(command)[:400]}, conf)
@@ -513,8 +630,9 @@ def held_message(refusal, review_id, conf, again=False):
         head = (f'Refused by the delete guard: {refusal.reason}, and it holds a delete, so it is refused rather than '
                 f'allowed unread. Nothing in this command ran.')
     else:
+        hint = f' {DECIDE_HINT}' if refusal.code == 'default' else ''
         head = (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-                f'Deletes are allowed inside: {ALLOW_LIST}.')
+                f'Deletes are allowed inside: {ALLOW_LIST}.{hint}')
     review = ('This exact command is still under review' if again else
               'A reviewing agent is checking this exact command now')
     return (f'{head} {review} (review {review_id}, usually within two minutes): run `{WAIT_HINT} {review_id}` to '

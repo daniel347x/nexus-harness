@@ -39,11 +39,21 @@ agent's own scratch, temporary, test or build output, something it or this very 
 needs, and that no variable (empty or set elsewhere), glob, `cd`, prefix assignment, loop or command substitution \
 can make it reach anything else.
 
-Answer DENY when it could reach the home folder or any folder directly in it (~/.config, ~/.local, ~/.claude, \
-~/backups …), a drive or a folder at a drive's top (/mnt/e/…, /mnt/c/…), a whole repository or anything in a \
-repository's primary checkout other than build output, the quick-worker instructions folder, backups \
-(E:\\WSL-Backup), Claude, OpenCode or Workflowy state, another agent's files, or anything you cannot pin down. \
-When in doubt, DENY: a wrong DENY costs the agent a minute; a wrong ALLOW can destroy Dan's data.
+Answer DENY when the command could delete a protected root itself: the filesystem root `/`, the home folder \
+$HOME, ~/.config, ~/.local, ~/.claude, /home, /mnt or a drive root (/mnt/e, /mnt/c …); or a whole repository or \
+anything in a repository's primary checkout other than build output; or the quick-worker instructions folder, \
+backups (E:\\WSL-Backup), Claude, OpenCode or Workflowy state, another agent's files; or anything you cannot pin \
+down. A specific child folder INSIDE ~/.config, ~/.local or ~/.claude is not a protected root: deleting \
+`~/.config/google-chrome-for-testing-headless/scoped_dirX` removes one folder inside it, and the guard's own \
+danger_hit refuses ~/.config itself and never a child strictly inside it — so such a child may be ALLOWED under \
+the rule above when it is an ephemeral leftover nothing else needs.
+
+Never instruct the agent to ask Dan to delete files manually, and never answer "ask Dan to confirm and delete them \
+himself": that bounces the work onto Dan and leaves the path in place. For an unapproved or unresolved non-scratch \
+path, answer DENY and direct the agent to surface the path via `oc.sh backup unaccounted`, and to have the approved \
+deletion executed deterministically via `oc.sh backup decide --action delete --apply <canonical_path>` (or to run \
+the identical command again when it is statically resolved and covered by an active decision, which the guard \
+admits without any reviewer). Do not invent another approval route: the shared decision store is the only one.
 
 Reply with exactly one JSON object and nothing else: {"verdict": "ALLOW" or "DENY", "reason": "<one or two \
 sentences the agent can act on>"}"""
@@ -159,7 +169,7 @@ def claude_run(message, model, effort, timeout):
 #   id=opc@delete_guard_review.review,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p with a typed JSON schema whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused.,
+#   comment=The delete guard's reviewer for one pending review record: asks the deciding Claude ladder (Opus 5.5 max, then xhigh; never GPT) through a tool-less claude -p with a typed JSON schema whether that exact command may run, and records ALLOW (lets the identical re-run through once within the window) or DENY; no answer, a failure or the timeout records failed, which keeps it refused. Its SYSTEM prompt distinguishes protected roots (~/.config itself, $HOME, /) from specific child folders and never bounces a delete to Dan by hand: unapproved or unresolved non-scratch paths are DENIED with oc.sh backup unaccounted and oc.sh backup decide --action delete --apply; prompt() stays byte-identical with zero decision-store I/O, so the reviewer never becomes a second ALLOW path.,
 # ]
 def review(review_id, *, runner=None):
     """Decide one pending review and write the verdict into its record; returns the record."""

@@ -1,14 +1,21 @@
 """The delete guard (docs/delete-guard.md): the shared vectors, the switch, the review flow, the reviewer, the
-CLI and the Claude host's hook. Command texts are only ever judged, never run; the reviewer's model is faked."""
+CLI, the approved-decision admission seam and the Claude host's hook. Command texts are only ever judged, never run;
+the reviewer's model is faked, and every decision-store test uses a temporary home and decisions directory."""
 import asyncio
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import socket
 import subprocess
 import sys
+import time
 
 import pytest
 
+from backup import catalog as backup_catalog
+from backup import decisions as backup_decisions
 from claude_headless import delete_guard as guard
 from claude_headless import delete_guard_review as reviewer
 from claude_headless import delete_guard_shell as shell
@@ -30,7 +37,8 @@ def expand(value):
 
 @pytest.mark.parametrize('vector', VECTORS['vectors'], ids=[v['id'] for v in VECTORS['vectors']])
 def test_shared_vectors(vector):
-    refusal = guard.judge(expand(vector['command']), expand(vector['cwd']), FIXTURE_ENV)
+    refusal = guard.judge(expand(vector['command']), expand(vector['cwd']), FIXTURE_ENV,
+                          approved=expand(vector.get('approved')))
     assert ('refuse' if refusal else 'allow') == vector['expect'], vector['why']
     if 'paths' in vector:
         assert refusal.paths == expand(vector['paths'])
@@ -269,8 +277,8 @@ def test_parse_verdict_prefers_structured_output_and_ignores_quoted_allow_inside
 
 # ---------------------------------------------------------------- the CLI and the OpenCode bridge
 
-def cli(state, *args, stdin=None):
-    env = {**os.environ, guard.STATE_ENV: str(state['dir'])}
+def cli(state, *args, stdin=None, extra_env=None):
+    env = {**os.environ, guard.STATE_ENV: str(state['dir']), **(extra_env or {})}
     return subprocess.run([sys.executable, str(SCRIPTS / 'oc_delete_guard.py'), *args], input=stdin, text=True,
                           capture_output=True, env=env, timeout=60)
 
@@ -356,3 +364,287 @@ def test_host_permission_path_judges_a_bash_call_the_hook_never_saw(tmp_path, mo
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------- the approved-decision seam (§5.9 step 4)
+
+@pytest.fixture
+def decisions_store(tmp_path, monkeypatch):
+    """An isolated fake home plus the shared decision store, for the step-4 admission seam.
+
+    pytest's TMPDIR sits under /tmp, which step 3 admits as scratch; a real approved target is a child of ~/.config
+    and never is. Narrowing TMP_ROOTS here makes step 4 the only way through, while the real /tmp policy stays
+    covered by the shared vectors (their paths live under /home/daniel347x)."""
+    monkeypatch.setattr(guard, 'TMP_ROOTS', ())
+    home = tmp_path / 'home'
+    (home / '.config').mkdir(parents=True)
+    for name in ('vault-local', 'vault-library', 'state', 'decisions'):
+        (tmp_path / name).mkdir()
+    raw = json.loads((SCRIPTS.parent / 'config/backup.json').read_text(encoding='utf-8'))
+    raw.update(home=str(home), local_root=str(tmp_path / 'vault-local'),
+               library_root=str(tmp_path / 'vault-library'), state_dir=str(tmp_path / 'state'),
+               decisions_dir=str(tmp_path / 'decisions'))
+    config = tmp_path / 'backup.json'
+    config.write_text(json.dumps(raw), encoding='utf-8')
+    catalog = backup_catalog.load_catalog(config, decisions_dir=tmp_path / 'decisions')
+    monkeypatch.setenv(backup_decisions.DECISIONS_DIR_ENV, str(tmp_path / 'decisions'))
+    return {'home': home, 'decisions': tmp_path / 'decisions', 'cat': catalog, 'tmp': tmp_path,
+            'env': guard.Env(home=str(home), repos=ENV['repos_root'])}
+
+
+def config_child(store, name='google-chrome-for-testing-headless/scoped_dirzYRfAB'):
+    """A real leftover-shaped child folder inside the fake ~/.config, with one data file."""
+    target = store['home'] / '.config' / name
+    (target / 'Default').mkdir(parents=True, exist_ok=True)
+    (target / 'Default' / 'Preferences').write_text('{}', encoding='utf-8')
+    return target
+
+
+def approved_delete(store, target, reason='U5 approved-decision seam test'):
+    request = backup_decisions.DecisionRequest('delete', [str(target)], 'dan', '[ap:OJIWMN]', reason)
+    return backup_decisions.create_decision(request, store['cat'], store['decisions'])
+
+
+def check_decided(state, store, command, cwd='/tmp', session='cc-1'):
+    return guard.check(command, cwd, session=session, backend='claude', context={'role': 'worker'},
+                       env=store['env'], spawn=state['spawn'])
+
+
+def decision_json(store, decision_id, folder='active'):
+    path = store['decisions'] / folder / f'{decision_id}.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else None
+
+
+def receipts(store):
+    folder = store['decisions'] / 'receipts'
+    return sorted(p.name for p in folder.glob('*.json')) if folder.is_dir() else []
+
+
+def consumed(store):
+    folder = store['decisions'] / 'consumed'
+    return sorted(p.name for p in folder.glob('*.json')) if folder.is_dir() else []
+
+
+def test_an_approved_child_of_config_passes_enforce_with_zero_reviewer_calls(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    decision = check_decided(state, decisions_store, f'rm -rf {target}')
+    assert not decision.deny and decision.message is None
+    assert decision.record['outcome'] == 'allowed_by_decision'
+    assert decision.record['decisions'] == [record.decision_id]
+    assert state['spawned'] == []  # the Opus reviewer is never started for an approved delete
+    assert events(state)[-1]['event'] == 'allowed_by_decision'
+    live = decision_json(decisions_store, record.decision_id)
+    assert live['state'] == 'active' and live['targets'][0]['consumed_at'] is None
+    assert live['targets'][0]['admitted_at']  # stamped, never consumed early (D24 retry stays possible)
+    assert receipts(decisions_store) and consumed(decisions_store) == []
+
+
+def test_danger_roots_are_never_lifted_by_approved():
+    for path in (ENV['home'] + '/.config', ENV['home'], '/'):
+        refusal = guard.judge(f'rm -rf {path}', '/tmp', FIXTURE_ENV, approved={path})
+        assert refusal is not None and refusal.code == 'danger', path
+        assert refusal.record()['code'] == 'danger'
+    # the same child path with no approved set still refuses by default (the pre-change behaviour)
+    child = ENV['home'] + '/.config/google-chrome-for-testing-headless/scoped_dirX'
+    assert guard.judge(f'rm -rf {child}', '/tmp', FIXTURE_ENV).code == 'default'
+    assert guard.judge(f'rm -rf {child}', '/tmp', FIXTURE_ENV, approved={child}) is None
+
+
+def test_a_mixed_command_consumes_nothing_and_takes_the_review_path(state, decisions_store):
+    guard.set_mode('enforce')
+    approved = config_child(decisions_store, 'chromium')
+    unapproved = config_child(decisions_store, 'other-tool')
+    record = approved_delete(decisions_store, approved)
+    decision = check_decided(state, decisions_store, f'rm -rf {approved} {unapproved}')
+    assert decision.deny and decision.record['outcome'] == 'refused'
+    assert len(state['spawned']) == 1  # the ordinary reviewer path, not an admission
+    live = decision_json(decisions_store, record.decision_id)
+    assert live['targets'][0]['admitted_at'] is None
+    assert receipts(decisions_store) == [] and consumed(decisions_store) == []
+
+
+def test_a_shm_mtime_bump_never_breaks_an_approved_witness(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    database = target / 'Default' / 'Reporting and NEL'
+    database.write_bytes(b'journal')
+    shm = target / 'Default' / 'Reporting and NEL-shm'
+    shm.write_bytes(b'')
+    approved_delete(decisions_store, target)
+    future = time.time() + 3600
+    os.utime(shm, (future, future))  # a read-only SQLite open must not invalidate the witness
+    decision = check_decided(state, decisions_store, f'rm -rf {target}')
+    assert decision.record['outcome'] == 'allowed_by_decision' and state['spawned'] == []
+
+
+def test_a_live_singleton_lock_refuses_without_a_reviewer(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    (target / 'SingletonLock').symlink_to(f'{socket.gethostname()}-{os.getpid()}')
+    decision = check_decided(state, decisions_store, f'rm -rf {target}')
+    assert decision.deny and decision.record['outcome'] == 'refused_decision_mismatch'
+    assert str(os.getpid()) in decision.message and 'oc.sh backup unaccounted' in decision.message
+    assert state['spawned'] == []
+    assert decision_json(decisions_store, record.decision_id)['targets'][0]['admitted_at'] is None
+
+
+def test_a_live_open_fd_refuses_without_a_reviewer(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    holder = target / 'Default' / 'Preferences'
+    script = 'import sys, time; f = open(sys.argv[1], "rb"); print("ready", flush=True); time.sleep(120)'
+    child = subprocess.Popen([sys.executable, '-c', script, str(holder)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == 'ready'
+        decision = check_decided(state, decisions_store, f'rm -rf {target}')
+    finally:
+        child.kill()
+        child.wait()
+    assert decision.deny and decision.record['outcome'] == 'refused_decision_mismatch'
+    assert str(child.pid) in decision.message and 'oc.sh backup unaccounted' in decision.message
+    assert state['spawned'] == []
+    assert decision_json(decisions_store, record.decision_id)['targets'][0]['admitted_at'] is None
+
+
+def test_shadow_would_allow_logs_and_never_stamps(state, decisions_store):
+    guard.set_mode('shadow')
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    decision = check_decided(state, decisions_store, f'rm -rf {target}')
+    assert not decision.deny and decision.message is None
+    assert decision.record['outcome'] == 'would_allow_by_decision'
+    assert events(state)[-1]['event'] == 'would_allow_by_decision'
+    assert decision_json(decisions_store, record.decision_id)['targets'][0]['admitted_at'] is None
+    assert receipts(decisions_store) == [] and consumed(decisions_store) == []
+
+
+def test_a_failed_or_killed_admitted_shell_delete_retries_cleanly(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    for name in ('a.txt', 'b.txt', 'c.txt'):
+        (target / name).write_text(name, encoding='utf-8')
+    record = approved_delete(decisions_store, target)
+    first = check_decided(state, decisions_store, f'rm -rf {target}')
+    assert first.record['outcome'] == 'allowed_by_decision'
+    # the shell command failed or was killed: part of the tree is gone, the directory inode is the same
+    (target / 'a.txt').unlink()
+    (target / 'b.txt').unlink()
+    second = check_decided(state, decisions_store, f'rm -rf {target}', session='cc-2')
+    assert not second.deny and second.record['outcome'] == 'allowed_by_decision'  # D24: clean retry
+    live = decision_json(decisions_store, record.decision_id)
+    assert live is not None and live['state'] == 'active' and live['targets'][0]['consumed_at'] is None
+    assert consumed(decisions_store) == []
+
+
+def test_a_recreated_inode_reconciles_the_old_decision_and_refuses_the_new_object(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    assert check_decided(state, decisions_store, f'rm -rf {target}').record['outcome'] == 'allowed_by_decision'
+    aside = target.with_name(target.name + '-old')
+    os.replace(target, aside)  # the approved inode leaves the path (and stays allocated, so no inode reuse)
+    target.mkdir()
+    (target / 'fresh.txt').write_text('a different object', encoding='utf-8')
+    decision = check_decided(state, decisions_store, f'rm -rf {target}', session='cc-2')
+    assert decision.deny and decision.record['outcome'] == 'refused_decision_mismatch'
+    assert state['spawned'] == []
+    assert 'oc.sh backup unaccounted' in decision.message
+    assert decision_json(decisions_store, record.decision_id) is None  # moved to consumed/
+    assert record.decision_id + '.json' in consumed(decisions_store)
+
+
+def test_the_reviewer_system_prompt_forbids_manual_delete_bounces_and_keeps_the_roots():
+    system = reviewer.SYSTEM
+    assert 'Never instruct the agent to ask Dan to delete files manually' in system
+    assert 'ask Dan to confirm and delete them himself' in system  # quoted only as forbidden
+    assert 'oc.sh backup unaccounted' in system
+    assert 'oc.sh backup decide --action delete --apply' in system
+    assert 'child folder INSIDE ~/.config' in system and '~/.config itself' in system
+    assert 'When in doubt, DENY' not in system  # the removed blanket rule
+    assert 'folder directly in it' not in system  # the removed ~/.config blanket DENY
+    assert 'decision store is the only one' in system
+
+
+def test_the_reviewer_prompt_has_no_decision_store_io():
+    import inspect
+    source = inspect.getsource(reviewer.prompt)
+    assert 'backup' not in source and 'decisions' not in source
+    record = {'command': 'rm -rf x', 'cwd': '/tmp', 'refusal': {'form': 'rm -r', 'target': 'x', 'reason': 'r',
+              'paths': ['/tmp/x']}, 'backend': 'claude', 'session': 'cc-1', 'context': {}}
+    assert 'May this exact command run?' in reviewer.prompt(record)
+
+
+def test_a_managed_refusal_never_consults_the_decision_store(state, monkeypatch):
+    guard.set_mode('enforce')
+    loaded = []
+    monkeypatch.setattr(backup_decisions, 'load_active', lambda *a, **k: loaded.append(1))
+    managed = guard.Refusal('rm -r', '~/.gemini/antigravity-cli/x', ['/home/daniel347x/.gemini/antigravity-cli/x'],
+                            'a P4 MANAGED store', code='managed')
+    monkeypatch.setattr(guard, 'judge', lambda *a, **k: managed)
+    decision = check(state)
+    assert decision.deny and decision.record['refusal']['code'] == 'managed'
+    assert loaded == []
+
+
+def test_step_zero_is_reserved_and_the_shared_store_refuses_managed_targets(decisions_store):
+    assert guard.REFUSAL_CODES == ('managed', 'unresolved', 'danger', 'default', 'guard_error')
+    assert guard.Refusal('x', 'y', None, 'z', code='managed').code == 'managed'
+    assert guard.Refusal('x', 'y', None, 'z').record()['code'] == 'default'
+    managed = decisions_store['home'] / '.gemini' / 'antigravity-cli' / 'conversations'
+    managed.mkdir(parents=True)
+    with pytest.raises(backup_decisions.GuardError):
+        approved_delete(decisions_store, managed)  # step 0 absent here, but no decision can approve it
+
+
+def test_the_approved_delete_verb_matches_zero_prefilter_tokens():
+    command = ('bash scripts/oc.sh backup decide --action delete --apply '
+               '/home/daniel347x/.config/google-chrome-for-testing-headless/scoped_dirX')
+    assert guard.PREFILTER.search(command) is None
+
+
+def test_the_plugin_prefilter_is_still_character_for_character():
+    text = (SCRIPTS.parent / 'plugins/delete-guard.ts').read_text(encoding='utf-8')
+    match = re.search(r'^export const PREFILTER = /(.*)/i$', text, re.MULTILINE)
+    assert match is not None and match.group(1) == guard.PREFILTER.pattern
+
+
+def test_cli_status_reports_allowed_by_decision_and_the_active_count(state, decisions_store):
+    guard.set_mode('enforce')
+    target = config_child(decisions_store)
+    approved_delete(decisions_store, target)
+    check_decided(state, decisions_store, f'rm -rf {target}')
+    out = cli(state, 'status', extra_env={backup_decisions.DECISIONS_DIR_ENV: str(decisions_store['decisions'])})
+    assert 'allowed by decision 1' in out.stdout
+    assert 'active delete decisions: 1' in out.stdout
+
+
+def test_bridge_judge_only_forwards_approved(state):
+    child = ENV['home'] + '/.config/chromium'
+    request = {'command': f'rm -rf {child}', 'cwd': '/tmp', 'judge_only': True, 'approved': [child],
+               'environment': {'home': ENV['home'], 'repos': ENV['repos_root']}}
+    passed = cli(state, 'bridge', stdin=json.dumps(request))
+    assert json.loads(passed.stdout)['refuse'] is False
+    denied = cli(state, 'bridge', stdin=json.dumps({**request, 'approved': None}))
+    assert json.loads(denied.stdout)['refuse'] is True
+
+
+def test_cmd_check_with_decisions_runs_the_full_admission_path(state, decisions_store, monkeypatch, capsys):
+    import oc_delete_guard as cli_module
+    guard.set_mode('enforce')
+    monkeypatch.setenv('HOME', str(decisions_store['home']))
+    monkeypatch.setattr(guard, 'spawn_review', lambda rid: None)
+    target = config_child(decisions_store)
+    record = approved_delete(decisions_store, target)
+    code = cli_module.main(['check', '--with-decisions', '--cwd', '/tmp', 'rm -rf', str(target)])
+    answer = json.loads(capsys.readouterr().out)
+    assert code == 0 and answer['deny'] is False
+    assert answer['outcome'] == 'allowed_by_decision' and answer['decisions'] == [record.decision_id]
+    unapproved = config_child(decisions_store, 'other-tool')
+    code = cli_module.main(['check', '--with-decisions', '--cwd', '/tmp', 'rm -rf', str(unapproved)])
+    answer = json.loads(capsys.readouterr().out)
+    assert code == 1 and answer['deny'] is True and answer['outcome'] == 'refused'
