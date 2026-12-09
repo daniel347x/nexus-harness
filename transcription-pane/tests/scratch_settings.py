@@ -1,4 +1,4 @@
-"""Install a scratch Library and WSL lock home before any pane project import."""
+"""Install a scratch Library, engine directory and WSL lock home before pane imports."""
 import atexit
 import json
 import os
@@ -18,4 +18,7 @@ if 'OC_SESSION_HISTORY_CONFIG' not in os.environ:
         'export_dir': str(_root / 'exports'),
     }), encoding='utf-8')
     os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_config)
+    os.environ.setdefault('OC_ENGINE_DIR', str(_root / 'engine'))
     atexit.register(shutil.rmtree, _root, ignore_errors=True)
+else:
+    os.environ.setdefault('OC_ENGINE_DIR', str(Path(os.environ['OC_SESSION_HISTORY_CONFIG']).parent / 'engine'))

@@ -6,6 +6,12 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def isolate_engine_dir(monkeypatch, tmp_path):
+    """Keep every test's engine reads away from the live store."""
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+
+
+@pytest.fixture(autouse=True)
 def no_live_neon_quota_reads(monkeypatch, tmp_path):
     """No ordinary unit test may spend a live Neon quota read (one global hourly allowance).
 
