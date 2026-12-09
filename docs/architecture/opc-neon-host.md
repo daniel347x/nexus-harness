@@ -137,15 +137,39 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Fact | Producer and authority | Qualification |
 | --- | --- | --- |
 | Registered, starting, initializing, ready | `Runtime.launch`, `Native.setup`; host bookkeeping and ACP setup/config replies | Ready is setup readiness, not completion or a certified MCP tool catalog. |
-| Own turn running | `Native.prompt` sets it on admitted prompt; `Runtime.hook` sets it on native `PreInvocation`, with `turned_generation` and `turn_started_by` (`input` for an admitted unresolved receipt or active response, otherwise `runtime`) | Host intent and a native hook are separate witnesses. |
-| Own turn idle, fully idle | Native `Stop` hook and its typed `fullyIdle` field | Idle alone does not prove empty background work, delivery or a positive prompt response. |
+| Own turn running | `Native.send`'s committed writer handoff or `Native.prompt` sets it on admitted input; `Runtime.hook` sets it on native `PreInvocation`, with `turned_generation` and `turn_started_by` (`input` for an admitted unresolved receipt or active response, otherwise `runtime`) | Host intent and a native hook are separate witnesses. |
+| Own turn idle, fully idle | Native `Stop` is the only hook that sets `own_turn='idle'`; setup initializes an unused generation idle | `fullyIdle=False` keeps background tasks. Idle alone does not prove empty work, delivered data or a positive prompt response. |
 | Background tasks and wake pending | `Transcript.background_settlement`, native task artifacts and `SYSTEM_MESSAGE` completion, `manage_task` observations, `Native.reconcile_background_tasks` | A matched completion can make a wake due; it does not prove the wake turn finished. |
 | Final response | Correlated ACP `session/prompt` response with `stopReason == end_turn` | Receipt completion also needs an exact native input consumption witness. |
 | Input consumed | `Native.reconcile_receipts` inside each receipt's step boundaries | Typed IDs/cursors first; typed payload comparison next; native 1.5.25 has a flagged exact-text / `USER_REQUEST` wrapper fallback. |
 | Required tool data delivered | Retained result bytes, normalized transcript ranges and a subsequent completed model invocation | Hook stdout is emission only; a later checkpoint changes residency, not historical delivery. |
 | Gone owner | `Native.exited` or `Runtime.reconstruct`, plus `owner_evidence` | Positive frontend process absence and an unheld matching owner lock are distinct from the label `gone`. |
-| Phase done | Pure `phase` / `_phase_with_flags` over the above evidence | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
+| Lifecycle phase | `antigravity.work_status` → `card_writer.neon_card` → `session_card.phase`; `_phase_with_flags` is deleted | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
+| Socket writer exclusion | `oc_agy.socket_occupied`, separate from lifecycle | Parked background work remains occupied; a done phase or collected Result alone proves no writer release. |
+| Send admission | `antigravity.idle_blocker` → `session_card.may_send`, rechecked in `Native.writer` before input | `NEON_BG_PROMPT_SUPPORTED = True`: qualified idle-turn waits with consumed inputs and background work admit even with an open RPC; wake/retry/readiness/currency still gate admission. |
 | Socket Result collected | `oc_agy.collection` after phase done, required delivery and an execution/input-attributed Result or PARTIAL | This is report collection, **not process collection**. It sends no close. |
+
+```mermaid
+flowchart LR
+    Stop["Runtime.hook Stop: own_turn=idle;<br/>fullyIdle=False preserves bg work and qualifies CF-32 reply bounds"]
+    Missing["Planner/PostInvocation without Stop: own_turn stays running;<br/>a final ACP reply without Stop may mark unknown, never idle"]
+    Facts["neon_card maps own_turn to turn.state;<br/>active RPCs or pending inputs keep episode open"]
+    Phase["Lifecycle: work_status -> session_card.phase"]
+    Occupied["Writer exclusion: oc_agy.socket_occupied"]
+    Send["Send admission: idle_blocker -> may_send;<br/>True default admits qualified parked waits via multi-RPC"]
+    Stop --> Facts
+    Missing --> Facts
+    Facts --> Phase
+    Facts --> Occupied
+    Facts --> Send
+```
+
+A parked wait can be lifecycle `waiting`, writer-occupied and send-admissible at once.
+The omitted-Stop defect is different: no transcript or `PostInvocation` path changes a
+running own turn to idle. While no final response corrects its hook coverage to unknown,
+it stays `running` and `may_send` refuses `own_turn`. No secondary end-of-turn transition
+is implemented. `Native.prompt_response` correlates and retires RPCs; CF-32 bounds replies
+at a qualified consumed-input Stop without forging wire completion.
 
 ### Native schedule accounting (P2 H2.2)
 
@@ -362,7 +386,7 @@ retained native history, R its result history, B its batches and U its input rec
 | `inputs` | `agy_reads.inputs_page`: the `agy_receipts_by_acceptance` index range after `seen` through `newest` | None | No | O(page), at most `limit` (default 200) receipts; `{complete, inputs, has_more, next_after, version}`, the caller continues with `after`. Answers before the kept order is built (Conductor's ruling [ap:YBGCZ7]). Program Core input observation, History. |
 | `events` | `agy_reads.events_page`: `agy_event_order` rows `offset` to `offset+limit` of the current order epoch, each native row by its key; when a page carries `GENERIC`/`MODEL` tool steps, same-execution retained hooks and results supply call enrichment | None | No | O(page) + O(H+R) when a page has tool steps; `answer` applies the 1 MiB page rule with at least one whole row and advances `next_offset`; `schema_version: 2`, `epoch: agy-rows/2:…:<order_epoch>` (a pager restarts across a rebuild's flip); `order_pending` (retry 1 s) until the first build. App conversation, Refine and History adapter. |
 | `tool_step` | `agy_reads.tool_step_read`: one `agy_event_order` identity lookup `(native_session_id, step_index)`, same-execution retained hooks/results, and the selected step's verified `original.bin` when linked | None | No | O(1) native lookup + O(H+R) evidence + one optional verified artifact read (8 MiB combined `bodyLimit`, never cropped); `order_pending` until the first build. App Inspect, `/m` tool bars, call stars and note context. |
-| `turn_reply` | `agy_reads.turn_reply_page`: the receipt, the next same-generation receipt by the receipt index, then the order's identity range between their steps | None | No | O(the turn's rows); `order_pending` for a completed turn until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
+| `turn_reply` | `agy_reads.turn_reply_page`: the receipt, next same-generation receipt and kept-order range, bounded also by CF-32 `own_turn_stop_step + 1` when present | None | No | O(the turn's rows); serves wire-completed or positively consumed `own_turn_stopped` turns without claiming a wire response. `order_pending` until the first build. `oc_agy.turn_reply` and socketless `wait_turn` / forks. |
 | `receipt` | Exact execution/message receipt | None | No | Point read plus body size. Send reconciliation and App retained Send. |
 | `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
 | `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | One host request for an explicit 8–32 hex prefix, else `prefix_ambiguous` or `prefix_not_found`; exact `agy-` IDs need no lookup. `seat_turn.read_state` keeps ambiguous-handle and gone outcomes for those two codes. |
@@ -402,7 +426,8 @@ the schedule note reads `{"complete": false, "reason": "no typed tool name"}` fo
 
 ### Pollers and boundary triggers
 
-`oc_agy.wait` and `wait_turn` default to one state read per 5 s; startup readiness
+`oc_agy.wait` and `wait_turn` follow stored card versions through `seat_turn.follow`
+and held `changes`, not a periodic state observation; startup readiness
 polls every 0.25 s. The App list follower can run every 1 s while recently requested;
 the engine keeper runs a 5 s pass and pages the stored feed. Conversation and Refine
 requests add stored state and history reads; Refine can walk the whole conversation.
