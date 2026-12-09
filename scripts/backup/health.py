@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Protocol, Sequence
 
 from . import decisions as _decisions
-from .catalog import Catalog
+from .catalog import Catalog, is_clean_group_receipt
 from .decisions import (
     ActiveDecisions,
     GuardError,
@@ -412,7 +412,7 @@ def _git_last_good(snaps: list[dict[str, Any]], sources: Any) -> dict[str, dict[
         if not wanted:
             break
         entry = ((snap["receipt"] or {}).get("groups") or {}).get("K") or {}
-        if entry.get("status") != "ok":
+        if not is_clean_group_receipt(entry):
             continue
         for source in wanted.intersection(entry.get("repositories", {})):
             found[source] = snap
@@ -621,7 +621,7 @@ def _library_status(cat: Catalog, vault_root: Path, now: datetime) -> dict[str, 
         out["problems"].append(f"Library: no daily set for {since} (limit {limit / 60:.0f} h)")
 
     if "M" in cat.groups:
-        good_m = [s for s in memory if ((s["receipt"] or {}).get("items") or {}).get("M", {}).get("status") == "ok"]
+        good_m = [s for s in memory if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("M"))]
         out["memory"] = {
             "count": len(good_m),
             "newest": good_m[-1]["name"] if good_m else None,
@@ -631,7 +631,7 @@ def _library_status(cat: Catalog, vault_root: Path, now: datetime) -> dict[str, 
             out["problems"].append(f"Library: no daily memory index within {limit / 60:.0f} h")
 
     if cat.library_repository:
-        good_r = [s for s in repository if ((s["receipt"] or {}).get("items") or {}).get("K", {}).get("status") == "ok"]
+        good_r = [s for s in repository if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("K"))]
         out["repository"] = {
             "count": len(good_r),
             "newest": good_r[-1]["name"] if good_r else None,
@@ -803,7 +803,7 @@ def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalo
 #   id=backup@evaluate_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=100% read-only evaluation of 3-state ok|degraded|red health across all 6 tiers, preserving unrelated tiers' last_good_at and re-evaluating every tier's staleness against now so hourly/daily runs never mask a stale 15m tier.,
+#   comment=100% read-only evaluation of 3-state ok|degraded|red health across all 6 tiers: the newest good copy per group and each tier's last_good_at count only clean receipts (status ok, no missing_required), preserving unrelated tiers' last_good_at and re-evaluating every tier's staleness against now so hourly/daily runs never mask a stale 15m tier.,
 # ]
 def evaluate_health(
     cat: Catalog,
@@ -996,7 +996,7 @@ def evaluate_health(
     for snap in reversed(snaps):
         receipt = snap["receipt"] or {}
         for gname, gdata in (receipt.get("groups") or {}).items():
-            if gname in groups_summary or not isinstance(gdata, dict) or gdata.get("status") != "ok":
+            if gname in groups_summary or not is_clean_group_receipt(gdata):
                 continue
             groups_summary[gname] = {
                 "snapshot": snap["name"],
@@ -1082,7 +1082,7 @@ def evaluate_health(
                     gmap = s["receipt"].get("groups") or {}
                     present = [g for g in tier_groups if g in gmap]
                     if present and all(
-                        gmap[g].get("status") == "ok"
+                        is_clean_group_receipt(gmap[g])
                         for g in present
                         if cat.groups[g].criticality == "critical"
                     ):
@@ -1092,7 +1092,7 @@ def evaluate_health(
                 if s["tier"] == "daily" and s["receipt"]:
                     gmap = s["receipt"].get("groups") or {}
                     if gmap and all(
-                        g.get("status") == "ok"
+                        is_clean_group_receipt(g)
                         for gname, g in gmap.items()
                         if gname in cat.groups and cat.groups[gname].criticality == "critical"
                     ):
@@ -1102,7 +1102,7 @@ def evaluate_health(
                 if s["tier"] == tier_name and s["receipt"]:
                     gmap = s["receipt"].get("groups") or {}
                     if gmap and all(
-                        g.get("status") == "ok"
+                        is_clean_group_receipt(g)
                         for gname, g in gmap.items()
                         if gname in cat.groups and cat.groups[gname].criticality == "critical"
                     ):
@@ -1194,7 +1194,7 @@ def evaluate_health(
             copies = [
                 s
                 for s in list_snapshots(sec_root)
-                if ((s["receipt"] or {}).get("groups") or {}).get("K", {}).get("status") == "ok"
+                if is_clean_group_receipt(((s["receipt"] or {}).get("groups") or {}).get("K"))
             ]
             if copies:
                 git_second_out.update(
