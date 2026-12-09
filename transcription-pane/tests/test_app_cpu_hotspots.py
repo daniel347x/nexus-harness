@@ -99,9 +99,7 @@ def cards_rig(tmp_path, monkeypatch):
     owner = SimpleNamespace(seal_queue=queue, seal_scan=scan, pause_reader=program_cards.pauses, meta_db_path=db_path)
     room_programs = {}
     # Reset module caches so this isolated fixture starts clean.
-    pane_program_cards._engine_pause_cache._close_conn()
-    pane_program_cards._engine_pause_cache._data_mark = None
-    pane_program_cards._engine_pause_cache._pause_witness = None
+    pane_program_cards._engine_pause_cache = pane_program_cards._EnginePauseCache()
     with pane_program_cards._seal_cache_lock:
         pane_program_cards._seal_cache['mark'] = pane_program_cards._UNMARKED
 
@@ -117,7 +115,6 @@ def cards_rig(tmp_path, monkeypatch):
                           db_path=db_path, settings=settings, room_programs=room_programs)
     builder.close()
     engine_store.close()
-    pane_program_cards._engine_pause_cache._close_conn()
 
 
 def test_builder_unchanged_lap_skips_full_reads_and_keeps_cpu_near_zero(cards_rig):
