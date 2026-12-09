@@ -1,277 +1,283 @@
 # The WSL backup
 
-`oc.sh backup` (`scripts/oc_backup.py`, settings in `config/backup.json`) backs up WSL home data, selected Windows
-files and local Git work into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`), outside the home and not uploaded.
-The separate daily set goes to the Manager Library, also on E:, where this system ends. Copying the Library
-off this machine is the user's own, with their own tools, outside this system (recommended; Dan's SyncBack →
-`D:` at 09:00 → Backblaze is one example). Why and what: the backup plan [ap:UT4IK9].
-Check it all with one command:
+`oc.sh backup` (`scripts/backup/{catalog,decisions,vault,health,engine}.py` behind the 249-line
+`scripts/oc_backup.py` CLI shim; settings in `config/backup.json` v2) backs up WSL home data,
+selected Windows files and local Git work into **`E:\WSL-Backup\`** (`/mnt/e/WSL-Backup`),
+outside the home and not uploaded. The separate daily set goes to the Manager Library, also on
+E:, where this system ends. Copying the Library off this machine is the user's own, with their
+own tools, outside this system (recommended; Dan's SyncBack → `D:` at 09:00 → Backblaze is one
+example). Architecture: `docs/architecture/opc-backup.md`. Plan: `[ap:UT4IK9]`. MasterSpec v2:
+`[ap:K22O85]` (`[ap:64F35O]`).
+
+Check it all with one read-only command:
 
 ```bash
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh backup status        # --json for the App
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh backup unaccounted   # unrecognized watched-root items
 ```
 
-## What is copied, and how often
+## What is copied, and how often (Asset Catalog v2)
 
-| Group | What | Every 15 minutes | Daily base (05:15) |
-|---|---|---|---|
-| A | registries, logins, account homes, `~/.config`, dotfiles, small state, proxy state | whole | whole |
-| B | OpenCode's database (`opencode.db`) | whole | whole |
-| C | Claude transcripts (`~/.claude/projects`) and the host's run folders | files changed since the base | whole |
-| D | History's database (`archive.sqlite3`) | only when it changed | whole |
+`config/backup.json` (`schema_version: 2`) declares every asset explicitly with a criticality
+(`critical` | `standard`), an independent `retention_domain`, and a `shrink_policy` (`strict` |
+`floor_only` | `off`). `backup.catalog.load_catalog` merges active `allowlist` decisions and
+refuses bare catch-all roots (`.config`, `.local/state/opencode-companion`, `.claude`, `$HOME`,
+`/`) in any critical tree group.
 
-The engine's store (`~/.local/state/opencode-companion/engine/engine.sqlite3`: the standing roles' tenures, queue, duties
-and the keeper's heartbeat, spec [ap:D0GOY0] §3, §22.4) is small state in **A**: copied every 15 minutes and in the
-daily base by SQLite's online backup, like every database here, with nothing added to the scripts. The engine's index
-lives inside that store, alongside Program Core's durable record kinds and retype history, so A carries all of them.
-The engine's Library folder (`‹library_dir›/engine/programs/‹program›/`:
-each program's diary of the engine's journal and its shape, written by the engine's keeper) is group **L**, a tree
-copied in the daily base. Its root is the Library's one setting, `library_dir` in `config/session-history.json`,
-named by the group's `root_key`, so no path is written for it. L never enters the Library's own daily set: it comes
-from the Library.
+| Group | Kind | Tiers | Domain · Shrink | What |
+|---|---|---|---|---|
+| **A** | `tree` | `15m`, `daily` | `ladder` · `strict` | **Explicit allowlist (~60 MB):** `.config/{opencode,opencode-companion,workflowy-mcp,systemd,gh,uv,antigravity,OC-SENTINEL-DO-NOT-DELETE}`, `.claude.json`, `.claude/{settings*,remote-settings*,policy-limits*,plugins,skills,OC-SENTINEL*}`, `.claude-third`, `.claude-work` (excl. ephemeral subdirs), `.codex`, `.codex-2`, `.ssh`, `.databucket`, `.amr`, dotfiles, explicit small companion state (`billing-identity`, `claude-annual-enrollments`, `transcription-pane/{chatgpt-switch,opencode-managers}.sqlite3`, `delete-guard/mode.json`, `opencode-payload-proxy`). Never bare `.config`, `.local/state/opencode-companion`, or `.claude`. |
+| **N** | `sqlite` | `15m`, `daily` | `engine` · `strict` | **Engine Room database** (`~/.local/state/opencode-companion/engine/engine.sqlite3`), promoted out of `A` into its own online SQLite group (`folder: "engine"`, zero 256 MB cap cliff). Also included in the daily Library set. |
+| **B** | `sqlite` | `15m`, `daily` | `ladder` · `strict` | OpenCode's database (`~/.local/share/opencode/opencode.db`). |
+| **C** | `tree` (delta) | `15m`, `daily` | `ladder` · `strict` | Claude transcripts (`~/.claude/projects`), host run folders (`claude-headless`, excl. `host.sqlite3*`, `rows.sqlite3*`, and `antigravity-{removing,parked,restoring}/`), plus optional `.gemini/antigravity-cli/{conversations,brain,annotations}` (`optional_absent` if missing, never `red`). 15m saves files changed since the daily base. |
+| **D** | `sqlite` | `15m`, `daily` | `ladder` · `strict` | History's database (`archive.sqlite3`, `only_when_changed: true`; kept current by `oc-history-capture.timer` at :10/:25/:40/:55). |
+| **E** | `sqlite` | `6h` | `usage` · `strict` | Usage database (`usage.sqlite`, 00:20/06:20/12:20/18:20; its own 04:30 Library backup is unchanged). |
+| **F** | `sqlite` | `6h` | `host` · `strict` | Claude host database (`host.sqlite3`, only that file; `rows.sqlite3` is rebuilt by the host). |
+| **G** | `nodes` | `1h` | `nodes` · `floor_only` (`min_nodes: 1000`) | Workflowy nodes cache: the snapshot named by `cartographer_jobs/.coherence/*/manifest.json` (:05). `floor_only` prevents daily Workflowy archiving from false-alarming. |
+| **H** | `tree` | `daily` | `ladder` · `off` | Workflowy daemon's `archive_folder.json`, `broker_token`, and pre-delete exports (`nexus_backups\`). |
+| **I** | `rebuild` | `daily` | `ladder` · `off` | Version manifests, dpkg/unit lists, `/etc` pieces (root-only files via narrow sudo rule), repo-local files, five AutoHotkey Startup shortcuts, and checkout patches (`git --no-optional-locks`). |
+| **J** | `tree` | `daily` | `claude` · `off` | Claude Code binaries (`only_when_changed: true`, stored once per version). |
+| **K** | `git` | `daily` | `git` · `strict` | Local Git stores and working changes for ordinary clones under `__repos`. |
+| **L** | `tree` | `daily` | `ladder` · `floor_only` (`min_files: 1`) | Engine's Library folder (`‹library_dir›/engine`, via `root_key: "library_dir"`; never re-enters the Library's own daily set). |
+| **M** | `sqlite` | `daily` | `memory` · `strict` | Manager memory search index (`~/.cache/opencode-companion/memory/index.sqlite3`, including paid embeddings): 1 local copy, 3 in `system-backup\memory\`. |
+| **S** | `tree` (delta) | `daily` | `state` · `floor_only` (`min_files: 0`) | Durable non-15m companion operational state moved out of `A`: `conductor-bookkeeping`, `view-summaries/v2/questions`, `memory/{desk,claims}`, `archive`, `dictation`, `read-aloud`, `asks`, `inbox-agent`, `delete-guard/reviews`, `relay`, `stream-native`, `memory-cap/events.sqlite3`, and `openai-usage-*.jsonl`. |
 
-Manager memory's search index (`~/.cache/opencode-companion/memory/index.sqlite3`, about 4.7 GB including paid
-embeddings) is group **M**, copied **daily only**, at 05:15, by SQLite's online backup and `quick_check`. One local
-copy stays in `E:\WSL-Backup\snapshots\…-daily-memory\M.sqlite3.gz`; the Library job carries it into
-`‹library_dir›\system-backup\memory\…-daily-memory\M.sqlite3.gz`, keeping the newest **three good copies**, not
-the daily set's 14-day/monthly rotation. A shrink over 30 % latches the usual alarm and suspends thinning until
-`oc.sh backup ack` after checking. Restore the local copy with `restore M --from …-daily-memory --to NEW_FOLDER`,
-or decompress the Library's `M.sqlite3.gz` to a side file and run `PRAGMA quick_check`. Stop the memory ingest timer
-and any running `mem` writer before replacing `index.sqlite3`; move the old database and its `-wal`/`-shm` aside
-together, then install the checked copy without old sidecars and restart the timer. Other derived caches rebuild.
-Without a copy, `oc.sh mem ingest` then `oc.sh mem embed` recreates the index, paying to embed its documents again.
+**SQLite capture & incidental hot-journal recovery.** Declared SQLite groups (`B`, `D`, `E`, `F`,
+`M`, `N`) are copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage`
+(Linux disk), checked with `PRAGMA quick_check`, then compressed (large DBs with parallel gzip
+workers) — never a raw copy of a live `.db`, `-wal`, or `-shm`, and with zero 256 MB inline-size
+cap cliff. A copy the Linux disk cannot hold (database + WAL + 8 GB reserve) is refused
+(`NoRoomError`, failing immediately). Inside tree groups (`A`, `C`, `S`), incidental SQLite files
+(such as `events.sqlite3` in `S`) also use online `sqlite_snapshot(mode=ro)`. If a read-only open
+hits `readonly` beside a `-journal` sidecar, `sqlite_snapshot` copies the database and journal
+strictly read-only into Linux staging, rolls back the private staged copy, verifies `quick_check`,
+and packs it with informational notice `staged_hot_journal_recovered` (**zero writes to source**).
+If recovery still fails, it records a typed non-critical notice (`incidental_sqlite_unrecoverable`,
+state `degraded`, exit `0`, Last-Good Pin active) instead of failing the run or halting thinning.
+Symlinks are stored as symlinks, never followed. `parse_check` files (`~/.claude.json`, etc.)
+retry once and fall back to the last good copy (`parse_check_fallback`, `degraded`).
 
-Every 6 hours (00:20, 06:20, 12:20, 18:20), each in its own folder: **E** the usage database (`usage.sqlite`; its own
-daily copy into the Library at 04:30 is unchanged) and **F** the Claude host database (`host.sqlite3`, about 32 GB,
-only that file). D is current because History's own capture (`oc-history-capture.timer`, at :10/:25/:40/:55)
-copies every changed conversation, open ones included, five minutes before each 15-minute run
-(`docs/session-history.md` § *Background operation*). Hourly (:05) **G** the Workflowy nodes cache: the snapshot
-the daemon's `cartographer_jobs/.coherence/*/manifest.json` names (only that glob is read; `cartographer_jobs` itself is
-never listed). In the daily base, **H** the daemon's `archive_folder.json`, `broker_token` and pre-delete exports
-(`nexus_backups\`) and **I** the rebuild facts: version manifests (OpenCode by `--version` only), the dpkg and unit
-lists, `/etc` pieces (the two root-only files through the one narrow sudo rule, below), the repositories' ignored local
-files, five AutoHotkey Startup shortcuts, and each named home checkout's HEAD, status, uncommitted diff and small
-untracked files (`git --no-optional-locks`). **J** the Claude Code binaries, only when their version changes (a
-hard-linked copy is stored once). **K** saves local Git stores and checkout changes daily at 05:15. The daemon's
-Windows folder, `/etc`, the repositories and the home are only read.
+**Git data (K) and `nexus-data` Library capsule.** `groups.K.roots` lists parent directories
+whose immediate children are ordinary clones (a real `.git` directory). One archive per clone holds
+its common Git store (refs, reflogs, objects, stashes, staging indexes, linked worktree metadata)
+plus Git-reported working overlays and removal lists. Git is read without optional locks, clean
+filters, or fetching, staged on Linux disk, and connectivity-checked before publishing. A single
+day's missed repo emits `git_repo_missed_once` (`degraded`, Last-Good Pin holds its last good
+snapshot); two consecutive daily misses of the same repo turn `state` `red`. `groups.K.second_root`
+defaults to `null` (copies stay on E: unless Dan opts into D:). Separately, `library_repository`
+captures `/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data` (including `memory/` and all
+program records) as a daily Library recovery capsule in `system-backup\nexus-data\` (newest 3
+good copies, checked with offline `git fsck`, Git bytes intact and not credential-masked).
 
-A database is copied only by SQLite's one-step online backup into `/var/lib/wsl-backup/stage` (Linux disk), checked
-with `quick_check`, then compressed (a big one by parallel workers, into one gzip file `gunzip` reads as usual): never
-a raw copy of a live `.db`, `-wal` or `-shm`. A copy the Linux disk cannot hold (the database, its WAL and 8 GB to
-spare) is refused, and that is a failure at once. Symlinks are stored as
-symlinks, never followed. `~/.claude.json` and the other files rewritten whole must parse, else one retry, else the
-last good copy is packed (twice in a row is a failure).
+## Where it goes, retention domains, and `health.json`
 
-**Git data (K).** `groups.K.roots` lists the parent directories whose immediate children are ordinary clones
-(a real `.git` directory). One archive per clone contains its common Git store with refs, reflogs, objects,
-stashes, staging indexes and linked worktree metadata. Registered checkouts, including ones outside those parents,
-add only Git-reported changes: working bytes for unstaged changes and non-ignored untracked files, plus a list
-of removals. Staged bytes are already in Git. Excludes cover dependencies, builds, caches, `tmp` and `oc-scratch`;
-`exclude` matches a name anywhere or a slash-containing pattern relative to the checkout, and
-`exclude_worktree_roots` skips registered checkouts below named paths. `allow_ignored` defaults to `{}`; to add an
-ignored file, map its absolute checkout path to a list of exact relative file names. It does not override excludes.
-The three named companion settings remain in I. Git is read without optional locks, clean filters or fetching.
-K stages objects first on the Linux disk, checks refs and worktree registrations as a set, and checks object
-connectivity before publishing. An index refresh does not invalidate a stable copy. Each checkout's overlay uses
-its saved index. K retries a missed repository after the others rather than holding up their copies. It does not
-heal missing objects from a remote. A clone that disappears still trips the missing-source alarm.
+- **Snapshots (`E:\WSL-Backup\snapshots\`):** `YYYYMMDDTHHMMZ-15m|daily\` (`A`, `B`, `C`, `D`,
+  plus `H`, `I`, `L` in daily bases), `…-15m|daily-engine\N.sqlite3.gz`, `…-6h-usage\E.sqlite3.gz`,
+  `…-6h-host\F.sqlite3.gz`, `…-1h-nodes\G.json.gz`, `…-daily-claude\J.tar.gz`,
+  `…-daily-git\K-‹n›.tar.gz`, `…-daily-memory\M.sqlite3.gz`, and `…-daily-state\S.tar.gz` +
+  `S-manifest.json.gz`. Each folder carries `receipt.json` (with per-group `catalog_fingerprint`,
+  checksums, and notices) and is published whole by one rename.
+- **Unconditional per-domain retention:** `plan_thinning` and `plan_library_thinning` run after
+  every capture, bounded by `max_removals_per_run: 4` per domain:
+  - `ladder`: 8×15m, 12×hourly, 8×6h, 14×daily, 8×weekly, 12×monthly (+ `depends_on` closure)
+  - `engine` (`N`): 8×15m, 12×hourly, 14×daily, 4×weekly
+  - `usage` (`E`): 4×6h, 7×daily · `host` (`F`): 4×6h, 7×daily, 4×weekly
+  - `nodes` (`G`): 24×1h, 14×daily, 8×weekly · `claude` (`J`): newest 2 · `memory` (`M`): newest 1
+  - `git` (`K`): newest 1, 14×daily, 4×weekly · `state` (`S`): 14×daily, 4×weekly
+  - Library: `library-daily` (14×daily + monthly firsts), `library-weekly` (4×weekly),
+    `library-memory` (newest 3), `library-repository` (newest 3); `exports` never rotates.
+- **Authoritative receipts (`E:\WSL-Backup\receipts\`):**
+  - **`health.json`** (`schema_version: 2`) — single atomic 3-state health truth (`ok | degraded | red`)
+    published only by `backup.health.publish_health` under `run.lock`. Also writes backward-compatible
+    `last-success.json` / `library-last-success.json` on `ok | degraded` (never on `red`) beside
+    `current-run.json`, `last-run.json`, `last-failure.json`, `runs.jsonl`, `library-last-run.json`,
+    and `verify-last-run.json`.
+  - **`alarms.json`** (`schema_version: 2`) — per-domain latched shrink/missing alarms (replaces
+    legacy global `ALARM.json`, which is migrated once automatically). A latched alarm in domain
+    `D` pauses thinning ONLY for domain `D` (and dependent Library sets), never sibling domains.
+    Changing a group's declared scope changes `catalog_fingerprint` and emits a one-shot
+    `baseline_reset` instead of a false shrink alarm; approved deletes offset baselines via
+    `shrink-credits.json`. Acknowledge with `oc.sh backup ack [DOMAIN | --all]`.
+  - **`deletes\dr-*.json`** — read-only atomic mirror of approved-delete receipts from
+    `~/.local/state/opencode-companion/backup/decisions/receipts/`.
 
-**The whole nexus-data repository** also gets its own daily Library recovery copy, including `memory/` (rulings,
-claims, `horizon.md`, `desk-modes.yaml`) and all program records/artifacts. `library_repository.source` selects only
-that repository (`/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data`, which after S10.5 is the read-only E: clone
-fast-forwarded from `~/nexus-data` at the end of every export run — about a minute behind, or the sweep's length at
-03:00 Eastern, watched by `nexus:view` so a blocked fast-forward never silently stalls backups; both group K and the
-Library capsule keep reading that E: clone as before, and its `commit.gpgsign=true` / `gpg.program=/bin/false` fence
-does not affect group K capture or offline `git fsck --full`); no other K repository enters the Library. The shared Git
-capture saves every ref, object, reflog, index and working change, including ignored/untracked files for this item. It
-repacks only the private staged Git store, then compresses it; it never repacks or changes the source. The receipt and
-recovery manifest record the capture window and whether source metadata/working-file stamps changed during it. A
-changing source is reported, not described as an atomic current checkout; later edits need the next copy.
+## Three-state health & observers
 
-## Where it goes
+- **`ok` (exit `0`):** All 6 tiers (`15m`, `1h`, `6h`, `daily`, `library`, `verify`) fresh and
+  clean, zero unacknowledged alarms on strict critical domains, zero non-informational notices.
+  Informational notices (`baseline_reset`, `staged_hot_journal_recovered`, `optional_absent`,
+  `ignored_degraded`) and pure `watched_root_unaccounted` items keep `state == "ok"`.
+- **`degraded` (exit `0`):** Non-critical item notice (`incidental_sqlite_unrecoverable`,
+  `parse_check_fallback`, `git_repo_missed_once`, or `degraded_capture`). Revealed immediately
+  from run #1 in `oc.sh backup status` with a Last-Good Pin on the newest clean snapshot; any
+  persistent cataloged notice reaching `consecutive >= 2` enters `health.json.unaccounted[]`
+  (`source_kind: "degraded_capture"`) so `oc_census` raises a standing item, while keeping the
+  Manager App 💾 box and Windows watchdog quiet. A `git_repo_missed_once` escalates to `red` on
+  day 2.
+- **`red` (exit `1`):** Vault root missing/unmarked, staging disk full, critical asset failed or
+  missing a required source (>5% unreadable), any tier stale without an active long run within
+  `busy_fail_minutes`, a failed/timed-out `wsl-backup-*.service` without a newer `ok|degraded` run
+  of that same tier, Group `K` repo missed 2 consecutive days, latest `verify` failed, unacknowledged
+  alarm on a strict critical domain, or missing/corrupt `health.json`.
 
-`E:\WSL-Backup\snapshots\YYYYMMDDTHHMMZ-15m|daily\`: one folder per run, each a restore point with its base: `A.tar.gz`,
-`B.sqlite3.gz`, `C.tar.gz` (or `C-0…7.tar.gz` in a base) with `C-manifest.json.gz`, `D.sqlite3.gz` when it changed,
-and `receipt.json` (bytes, files, seconds and the checksum of every file, anything skipped and why). A 6-hour run
-writes `YYYYMMDDTHHMMZ-6h-usage\E.sqlite3.gz` and `…-6h-host\F.sqlite3.gz`, each with its receipt.
-G writes `…-1h-nodes\G.json.gz`, J `…-daily-claude\J.tar.gz` (a daily base whose J is unchanged names that folder),
-and K `…-daily-git\K-‹number›.tar.gz` (the receipt lists each original repo and its archive). H, I and L sit in the
-daily base. `receipts\` holds `last-run.json`, `last-success.json`, `last-failure.json`,
-`runs.jsonl` (rotated at 512 KB), the Library's `library-last-run.json` (and `-success`, `-failure`), the verify's
-`verify-last-run.json` (and `-success`, `-failure`; `verify-one-…` for one snapshot) and, while an alarm is latched,
-`ALARM.json`. Thinning keeps 8 fifteen-minute runs, 12 hourly, 8 six-hourly, 14 daily, 8 weekly
-and 12 monthly, plus any snapshot a kept one depends on; E keeps its newest 4 and the first of each of 7 days, F the
-same plus the first of each of 4 weeks, G its newest 24 and the first of each of 14 days and 8 weeks, J its
-newest 2, M its newest 1, and K the first copy of each of 14 days and 4 weeks, plus the newest if different. A partial K copy
-keeps every successful archive and holds each missed repository's last good snapshot outside that schedule if
-needed (`oc.sh backup prune --dry-run` shows why).
+All four observers read the one `receipts/health.json` contract and compute ages live from
+immutable UTC timestamps (`published_at`, `tiers[t].last_good_at`), so an hourly/daily publish
+never masks a stale `15m` tier:
+- **CLI:** `oc.sh backup status [--json]` (`evaluate_health` is strictly read-only).
+- **Manager App:** `transcription-pane/backup_status.py` (`BackupStatus`, 45 s cache) accepts
+  `ok | degraded | red` and forwards `notices` and `unaccountedCount`; `static/backup-warning.js`
+  (`createBackupWatch`) shows the amber 💾 box ONLY after 5 unbroken minutes of `red` (or History
+  `captureState` `failed`/`stale`), keeping `degraded` and `unaccountedCount > 0` quiet.
+- **Windows watchdog:** `scripts/windows/wsl_backup_watchdog.ps1` (`wsl-backup-watchdog` task)
+  reads `E:\WSL-Backup\receipts\health.json` directly and notifies on missing root marker,
+  missing/stale `health.json` (>60 min), `state == "red"`, `15m` >45 min stale without an active
+  long run, or WSL down; never notifies on `degraded` or `unaccounted_count > 0`.
+- **Store census (`oc_census`):** `backup:unaccounted` reads `receipts/health.json` and raises
+  one standing item via `oc.sh standing item raise` when `unaccounted_count > 0`; `store:backup-decisions`
+  watches `~/.local/state/opencode-companion/backup` (0.1 GB windowed, 90-day consumed prune);
+  `backup:{unit}` covers all six `wsl-backup-*.service` units including `wsl-backup-library.service`.
 
-**Second disk for K (off by default).** This is the one place this script would copy outside E:, and by
-Dan's line a copy outside E: is outside this system. A separation is proposed in [ap:JZ9UYE] (Question 4);
-the option stays off until Dan decides. To protect against loss of E:, set `groups.K.second_root` in
-`config/backup.json` from `null` to `"/mnt/d/WSL-Git-Backup"` and run `oc.sh backup init` once. The next daily
-run copies K's archives there with the same checksums and independent dated retention. It is outside
-SyncBack's `D:\Backup` mirror. **Backblaze watches D:** and may upload the copies, including private code.
-Ordinary K snapshots do not enter the Manager Library. Only the separate nexus-data item below reaches it.
-With the setting left at `null`, the other K repositories stay on E: and cannot survive loss of E:.
+## Unrecognized-path surfacing & approved-delete loop
+
+Because Group `A` is now an explicit allowlist, `backup.engine.scan_unaccounted` shallow-scans
+`watched_roots` (`.config`, `.local/state/opencode-companion`, `.claude`), excluding declared
+assets, `known_unbacked`, `known_ephemeral`, and active `ignore`/`allowlist` decisions (persisting
+transient-process suppression counts in `/var/lib/wsl-backup/unaccounted-seen.json`), and also
+surfaces persistent cataloged degraded captures (`consecutive >= 2`).
+
+All decisions live in one ext4 ledger at `~/.local/state/opencode-companion/backup/decisions/`
+(`0700`/`0600`, `<1 ms` `decisions.lock`, strict lock order `run.lock → decisions.lock`,
+`expires_at: null`, shared by `backup.vault` and `opc-delete-guard` — **never toggle
+`opc-delete-guard` to `shadow` or `off`**):
+
+```bash
+# 1. Inspect unrecognized paths with disk witness and live holder evidence
+bash …/oc.sh backup unaccounted [--json] [--all]
+
+# 2. Record a decision: delete (optionally executing immediately via backup.vault), ignore, or allowlist
+bash …/oc.sh backup decide \
+  --action delete --by-role manager --by-ref "[ap:REF]" --reason-file - --apply \
+  /home/daniel347x/.config/some-leftover-dir <<'EOF'
+Reason for removal.
+EOF
+
+# Other actions / verbs (all have zero delete_guard PREFILTER tokens):
+bash …/oc.sh backup decide --action ignore    --by-role manager --by-ref "[ap:REF]" --reason "..." /path
+bash …/oc.sh backup decide --action allowlist --group A --by-role manager --by-ref "[ap:REF]" --reason "..." /path
+bash …/oc.sh backup decide --cancel bd-YYYYMMDDTHHMMSSZ-xxxxxxxx
+bash …/oc.sh backup apply-decisions [DECISION_ID] [--takeover-shell]
+```
+
+- **Product-code door (`--apply` / `apply-decisions`):** `backup.vault.execute_approved_delete`
+  never takes `run.lock`, verifies non-root / non-`MANAGED` / non-vault bidirectional containment,
+  parent realpath, `(st_dev, st_ino, entry_type)`, `-shm`-immune file `max_data_mtime_ns`,
+  `SingletonLock` PID liveness, and `/proc/*/fd` zero open fds; deletes bottom-up via `O_NOFOLLOW`
+  + `dir_fd` + `fstat` inode pinning (zero shell `rm`); records shrink credits (`shrink-credits.json`)
+  for strict backed sources; writes the delete receipt LAST and mirrors it atomically to
+  `E:\WSL-Backup\receipts\deletes\dr-*.json`; then moves the decision `active/ → consumed/`.
+- **Shell door (`opc-delete-guard` step 4):** An active `delete` decision also lets an agent's
+  static shell delete pass `opc-delete-guard` in `enforce` mode with **zero Opus reviewer calls**
+  (`allowed_by_decision`, stamping `admitted_at` and later reconciling to `consumed/` +
+  `shrink-credits.json` on `run_tier`; see `docs/delete-guard.md`). Vault execution skips any
+  shell-admitted target (`admitted_to_shell_pending`) unless explicitly given `--takeover-shell`.
+- **Headless Chrome hygiene (`scripts/headless_chrome.sh`):** All headless Chrome / Playwright
+  screenshot and DOM-dump commands must run through `bash scripts/headless_chrome.sh …`, which
+  allocates `/tmp/oc-chrome-XXXXXX`, sets `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` inside it, passes
+  `--user-data-dir`, enforces a kill-after timeout, and cleans up on `EXIT`/`INT`/`TERM` even if
+  the browser is `SIGKILL`ed — preventing orphaned profiles under `~/.config`.
 
 ## The Library copy (daily, best-effort credential scrub)
 
-`oc.sh backup library` runs in its own unit (`wsl-backup-library.service`, started by `wsl-backup-daily.service`'s
-`OnSuccess=wsl-backup-library.service`, `TimeoutStartSec=10800`) under the same single-flight lock, and builds from
-the newest good local snapshots into **`E:\__daniel347x\__Files\ManagerLibrary\system-backup\`** (marker
-`oc-backup:library`): `daily\YYYYMMDDTHHMMZ-library\` (A whole, B, C the files changed since the Library's newest C
-copy, G, H's settings, I), `exports\…-exports\` (each new pre-delete export once, never rotated: the only copies of
-deleted subtrees), and on the first run of each week (from Sunday) `weekly\…-weekly-transcripts\` (every transcript
-and run folder) and `weekly\…-weekly-host\` (the host database). Rotation: the first set of each of the newest 14
-days and of every month, 4 of each weekly item; deletes only through the guard, and a delete SyncBack refuses is
-retried next run. Each folder is built in `E:\WSL-Backup\.staging-library\`, checked, then moved in by one rename under
-a new name: never an overwrite, never between 08:45 and 09:15 (checked at the start and before each move). A refusal
-there is recorded, not a failure; the hourly unit catches up after 09:15 when today's set is missing.
-The separate `memory\…-daily-memory\` folder carries M from the newest good daily local copy and keeps three good
-copies, with no monthly copies. It uses the same lock, staging, credential check, guarded delete and SyncBack window.
-`nexus-data\…-daily-nexus\K-0.tar.gz` is the separate whole-repository recovery capsule, with its receipt: daily only
-after the 05:15 base, newest **three good copies** (`library_repository.newest`), no monthly copies. It is captured
-live under the same Library lock and checked with offline `git fsck`; Git bytes are preserved intact, not
-credential-masked. Hourly catch-up notices either missing separate item even if the ordinary daily set landed.
-`--dry-run` builds and checks everything and moves nothing; `--weekly` / `--no-weekly` override the day.
+`oc.sh backup library` runs in its own independent scheduled unit (`wsl-backup-library.timer` at
+**05:35**, `wsl-backup-library.service` with `TimeoutStartSec=10800` / 3 h; **no `OnSuccess=` on
+daily**), sharing `run.lock` (`library_lock_wait_seconds: 3600`) so a daily base failure or
+timeout never starves the Library. It builds from the newest good local snapshots into
+**`E:\__daniel347x\__Files\ManagerLibrary\system-backup\`** (marker `oc-backup:library`):
+`daily\YYYYMMDDTHHMMZ-library\` (`A`, `N`, `B`, `C` changed files, `G`, `H` settings, `I`),
+`exports\…-exports\` (never rotated), `memory\…-daily-memory\` (`M`, newest 3),
+`nexus-data\…-daily-nexus\K-0.tar.gz` (newest 3), and weekly (from Sunday)
+`weekly\…-weekly-transcripts\` and `weekly\…-weekly-host\`. Each folder is built in
+`E:\WSL-Backup\.staging-library\`, checked, and moved in atomically outside SyncBack's
+`08:45–09:15` window (a SyncBack-window deferral is recorded, not a failure; `wsl-backup-1h.timer`
+catches up after 09:15).
 
-**Credentials (`library_credentials` in `config/backup.json`, the one switch; `none` now).** With `none`: each group's
-credential files are left out (`library.omit`: the Claude, Codex, gh, OpenCode service, dictation, phone and annual
-logins, `~/.ssh`, `~/.databucket`, `~/.amr`, `broker_token`, the tunnel credential); OpenCode's `credential`,
-`account`, `control_account` and `account_state` tables are emptied (schema kept) on a staged copy with
-`secure_delete`, then `VACUUM INTO` a fresh file; every known secret value (gathered into memory only, never written)
-is masked wherever else it appears (a run folder's `mcp.json` header, a transcript that printed one); then every byte
-of every file is searched for each value (the host database's too, through SQLite and byte by byte). **The scrub is best
-effort:** a value it still finds, or a scrub that cannot run, is noted in the set's receipt and the copy goes in anyway;
-it never fails a run, turns `status` red or shows the App's box. With `clear` the same items go in as they are.
+**Credentials (`library_credentials: "none"`):** Credential files in `library.omit` are left out;
+OpenCode's `credential`, `account`, `control_account`, and `account_state` tables are emptied with
+`secure_delete` + `VACUUM INTO`; known secret values (gathered into memory only) are masked across
+files and verified on staged copies. Best effort: never fails a run or turns `status` red.
 
+## Verify (weekly) and Schedules
 
-## Verify (weekly): the copies read back
+Six system timer+service pairs live in `/etc/systemd/system` (installed dynamically from
+`scripts/systemd/wsl-backup-*.{service,timer}` via `oc.sh backup units --install`, running as
+`daniel347x` at idle I/O priority):
 
-`oc.sh backup verify` (Sunday 05:45, `wsl-backup-weekly.timer`; by hand any time, about 7 minutes) checks every
-packed file's checksum in every local snapshot and Library set, and that every C delta finds its base. Then it
-proves each group's newest copy reads back: ordinary tars streamed (every file read through, every
-`.json` and transcript line parsed, counts and sizes against the receipt and C's manifest); each database unpacked
-into `/var/lib/wsl-backup/stage` (room checked; a refusal is a failure), `quick_check`ed, then removed through the
-guard; G parsed; and the newest archive of each K repository, including any held copy, unpacked one at a time for
-offline `git fsck --full`. K's working files are checked as bytes, not parsed. A named snapshot checks only the
-archives present on that date. If the second disk is enabled, its retained checksums are checked too.
-The Library's newest daily set, daily memory index, nexus-data Git capsule, weekly transcripts and host copy and every export get the same (a
-secret in a copy is never a finding). `verify SNAPSHOT` checks every group of one snapshot. It holds the lock, so
-thinning never removes what it reads. A bad check fails at once; a file another program holds open is skipped once
-and fails the second time. Receipt: `receipts\verify-last-run.json`; `status` shows the last verify and turns red when
-it failed or none has passed for 8 days.
+1. `wsl-backup-15m.timer` (`:00/:15/:30/:45`, `TimeoutStartSec=600`) — `run --tier 15m` (`A`, `N`, `B`, `C` delta, `D`)
+2. `wsl-backup-1h.timer` (`:05`, `TimeoutStartSec=3600`) — `run --tier 1h --library-catch-up` (`G` + Library catch-up)
+3. `wsl-backup-6h.timer` (`00/06/12/18:20`, `TimeoutStartSec=5400`) — `run --tier 6h` (`E`, `F`)
+4. `wsl-backup-daily.timer` (`05:15`, `TimeoutStartSec=3600`) — `run --tier daily` (`A`, `N`, `B`, `C` full, `D`, `H`, `I`, `J`, `K`, `L`, `M`, `S` delta; **no `OnSuccess=`**)
+5. `wsl-backup-library.timer` (`05:35`, `TimeoutStartSec=10800`) — `library` (waits up to 3600 s on `run.lock`)
+6. `wsl-backup-weekly.timer` (**Sunday `09:30`**, `TimeoutStartSec=7200`) — `verify` (waits up to `verify_lock_wait_seconds=3600`, strictly past worst-case daily + Library + SyncBack)
 
-## Schedules and alarms
-
-System units, not user units: `wsl-backup-15m.timer` (every 15 minutes), `wsl-backup-1h.timer` (:05, G, and the
-Library catch-up), `wsl-backup-6h.timer`, `wsl-backup-daily.timer` (05:15, the daily base and K; its service triggers
-`wsl-backup-library.service` via `OnSuccess=wsl-backup-library.service`), `wsl-backup-library.service` (no timer of its
-own; runs `oc.sh backup library` with `TimeoutStartSec=10800`), and `wsl-backup-weekly.timer` (Sunday 05:45, `verify`),
-in `/etc/systemd/system`, running as `daniel347x` at idle I/O priority. No Library item moves to the weekly unit.
-`journalctl -u 'wsl-backup-*'` shows one line per run. A run exits 1 when it failed and 3 when an alarm is latched;
-systemd marks both failed. One lock: a 15-minute run that lands while an hourly, 6-hour, daily, Library or verify run
-works is an expected, recorded skip (it fails only past that holder's limit, `busy_fail_minutes`), and while such a
-run is marked in `receipts\current-run.json` neither `status` nor the watchdog counts the 15-minute copies as stale.
-The hourly, 6-hour, daily, Library and verify runs first wait up to 15 minutes for the lock
-(`daily_lock_wait_seconds`), then skip the same way. A skipped verify exits 0 and is not tried again until the next
-Sunday: `status` shows it as *last attempt … skipped* and turns red only once no verify has passed for 8 days.
-Each unit's `TimeoutStartSec` bounds its whole run (10 minutes for the 15-minute run, 1 hour for the hourly and daily
-runs, 90 minutes for the 6-hour run and verify, and 3 hours — `TimeoutStartSec=10800`, matching
-`busy_fail_minutes.library` of 180 minutes — for `wsl-backup-library.service`). systemd stops a run past it
-(*timeout*), and a Library set it was writing is left without its `receipt.json`.
-`status` reads each `wsl-backup-*` service's last `Result`, start, duration and `MemoryPeak` beside the receipts,
-including `wsl-backup-library.service`. A failed or timed-out unit turns it red that day, until receipts show a newer
-good run of that tier (a newer good Library receipt for `wsl-backup-library.service`); a manual run can clear the older
-failure without `systemctl reset-failed`. An earlier daily base does not clear a failed `wsl-backup-library.service`
-(or a combined daily failure). Missing `MemoryPeak` is unknown, not a failure.
-The census owns the 45-minute daily-run, 500 GB snapshot-set and 1 TiB free-disk lines.
-
-- **Shrink alarm:** a tree with over 30 % fewer files, a database over 30 % smaller, or a required source missing
-  latches `ALARM.json` and stops all thinning. Check the sources, then `oc.sh backup ack`.
-- **Git backup:** a repository missed once is a warning in `oc.sh backup status`, not an alert. The same repository
-  missing on two consecutive K runs turns status red until it gets a good copy. The warning or error names its
-  last good snapshot, if there is one. Other repositories still get their new copies.
-- **Library:** `status` turns red when its daily set, memory index or nexus-data copy is missing or over 26 hours old, a weekly item is over 8 days
-  old, or the last Library run failed.
-- **Watchdog:** the Windows task `wsl-backup-watchdog` (`scripts/windows/wsl_backup_watchdog.ps1`) checks hourly and
-  shows a Windows notification when the newest good run is over 45 minutes old, an alarm is latched, or WSL is down.
-  `-Status` shows the task and its last check; `-Test` shows one notification.
-- **The Manager App** shows an amber *WSL backup needs attention* box (desktop and `/m`) once `status` has been red,
-  or History's capture failed or stale, for five minutes without a break; never from one failed read
-  (`transcription-pane/README.md` § *The backup box*).
+`oc.sh backup verify` checks every packed file's SHA-256 across local snapshots and Library sets,
+C/S delta bases, tar/JSON/SQLite integrity (including Group `N` and inline SQLite without cap),
+offline `git fsck --full` on K and `nexus-data`, and mirrored delete receipts in
+`E:\WSL-Backup\receipts\deletes\` (schema integrity + disk absence unless a new inode replaced
+it). A `15m` run that lands while a long run holds `run.lock` is an expected skip (failing only
+past `busy_fail_minutes`: `default` 40 m, `6h` 120 m, `daily` 60 m, `library` 180 m, `verify` 90 m).
+Runs exit `0` on `ok` or `degraded`, `1` on failure, and `3` when an alarm latches.
 
 ## Restore
 
-Into a new side folder (every group, A–M):
+Into a new side folder (any v1 or v2 group, `A`–`S`, `N`):
 
 ```bash
-bash …/oc.sh backup restore B --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-b   # unpacks and quick_checks
-bash …/oc.sh backup restore C --from 20261124T0430Z-15m --to /mnt/c/tmp/restore-c   # base + changes, torn lines dropped
+bash …/oc.sh backup restore N --from 20261209T1015Z-15m-engine --to /mnt/c/tmp/restore-n
+bash …/oc.sh backup restore B --from 20261209T1015Z-15m --to /mnt/c/tmp/restore-b
+bash …/oc.sh backup restore C --from 20261209T1015Z-15m --to /mnt/c/tmp/restore-c   # base + delta
+bash …/oc.sh backup restore K --from 20261209T0515Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
 ```
 
-G comes back as the daemon's snapshot file (`restore G --from …-1h-nodes`), J from its `…-daily-claude` folder.
-A Library set unpacks the same way by hand (`tar -xzf`, `gunzip`); its logins must be signed in again (plan §6.3).
-Group I's `windows-startup/` holds the five AutoHotkey `.lnk` files in both copies. After reinstalling AutoHotkey v1
-and restoring the scripts to `E:\__daniel347x\__Workspaces\AHK\`, copy those links to `shell:startup` on Windows.
+For the Library's `nexus-data` capsule, verify `K-0.tar.gz` against its receipt, unpack into a new
+empty folder, run `git --git-dir=NEW_FOLDER/git fsck --full`, and reconstruct via
+`checkout-index --all` + overlays/removals. Group `I`'s `windows-startup/` holds the five
+AutoHotkey `.lnk` shortcuts.
 
-**Git recovery (K).** Give the `…-daily-git` name from `status --json` or `snapshots/`:
-
-```bash
-bash …/oc.sh backup restore K --from 20261124T1015Z-daily-git --repo my-repo --to /mnt/c/tmp/recover-repo
-```
-
-For the Library's nexus-data copy, check `K-0.tar.gz` against its `receipt.json` checksum and unpack it into a new
-empty side folder (`tar -xzf K-0.tar.gz -C NEW_FOLDER`). Run `git --git-dir=NEW_FOLDER/git fsck --full`. It has the
-same `git/`, `index.json` and `changes/` format described below: reconstruct from the saved index, then apply the
-working overlays and listed removals. No remote or original checkout is needed.
-
-Use the original absolute path if the name is ambiguous; omit `--repo` for every archive present on that date.
-If a repository was missed, select its last good snapshot from `oc.sh backup status` instead.
-Each numbered side folder contains `git/` (the saved store), `index.json` (original checkout paths, relative Git admin
-directories, overlays and removals), and `changes/` for working overlays. From the side folder, inspect
-`git --git-dir="$PWD/git" branch` or `git --git-dir="$PWD/git" stash list`. To reconstruct working files, make an
-empty side checkout and run `git --git-dir="$PWD/git" --work-tree=/absolute/side/checkout checkout-index --all`.
-For a linked checkout, use `git/<admin>` from the manifest instead of `git`. Remove only the listed `removed`
-paths from that side checkout and copy its listed overlay over the recovered index files. Keep the saved Git store
-for reflogs and staging state; its worktree pointers are the original paths, not registered side checkouts.
-Do not run worktree repair against those pointers. For loss of E: with the second disk enabled, use a companion
-checkout on a surviving disk, set the same `second_root`, get the date from that disk's `snapshots/`, and add
-`--second-disk` to the restore command. No E: snapshot is needed.
-
-**A database back in place** (B, D, E, F): `restore B --from SNAPSHOT --in-place`. It refuses while the owner runs
-(any process holding the file or its `-wal`/`-shm` open, or B's OpenCode on 4096, D's App on 9911, History's lock or
-capture timer, E's three usage timers) and names what to stop; it never stops anything. The copy is checked in
-staging, the current database and its `-wal`/`-shm` are moved aside as `….before-restore-STAMP` (never deleted,
-never onto an existing name), and the checked copy goes in with no old `-wal`/`-shm` beside it. Whenever
-`host.sqlite3` (F) is restored, delete any `rows.sqlite3` and its `-wal`/`-shm` beside it before the host starts:
-the host makes the rows file again from the store, and one left from before the restore can show rows the store no
-longer holds. After closed-stream delta and obsolete-legacy collection, retained event skeletons and local revisions
-in restored `host.sqlite3` plus covering group C raw files rebuild the same rows; missing or short raw files report
-explicit incomplete or unavailable status rather than empty completion. Then start the owner again. Trees (A, C, the rest) go to a side folder: copy back what you need by
-plan §6.1 (transcripts: only missing or shorter files; logins: keep mode 600, which the tar records, not `/mnt/e`).
+**A database back in place (`B`, `D`, `E`, `F`, `N`):** `restore GROUP --from SNAPSHOT --in-place`
+refuses while the owner runs (`owner_running`: open fds, ports, locks, or systemd units) and names
+what to stop; it never stops anything. It verifies `PRAGMA quick_check` in staging, moves the
+current database and `-wal`/`-shm`/`-journal` aside as `….before-restore-STAMP` (never deleting),
+and hard-links the checked copy in without old sidecars.
+- **Group `F` (`host.sqlite3`):** delete any `rows.sqlite3` and its `-wal`/`-shm` beside it before
+  starting the host so it rebuilds cleanly from `host.sqlite3` + Group `C` raw files.
+- **Group `N` (`engine.sqlite3`) L1 restore marker & W2-A gate:** `restore_in_place` atomically
+  writes `~/.local/state/opencode-companion/engine/restore-marker.json` (`0600`) so `Store.open()`
+  freezes non-terminal messages and rearmable reviews to `held (why='restore')`. Group `N` ships
+  with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until Engine Room Destination
+  `[ap:TE5SN4]` `W2-A` lands `Store.open()`'s marker reader and flips `in_place_enabled` to `true`
+  atomically in that same commit. `restore N --to <side_dir>` works immediately.
 
 ## Install (once per machine)
 
 ```bash
 bash …/oc.sh backup init               # marked destinations and /var/lib/wsl-backup (sudo)
-bash …/oc.sh backup units --install    # enable the backup and History capture system units (sudo -n)
+bash …/oc.sh backup units --install    # install/enable all 6 backup timer pairs + History capture (sudo -n)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'E:\__daniel347x\__Dan_Root\__repos\opencode-companion\scripts\windows\wsl_backup_watchdog.ps1' -Install
 ```
 
-Run the WSL commands as the setup user, from the checkout the timers should use. `oc.sh backup units` lists the
-timers without installing them. For the History timer alone, see [Session history](session-history.md#background-operation-and-activation).
-
-The one narrow sudo rule (group I reads the tunnel credential and `90-daniel347x-nopasswd`, both root-only, with
-`sudo -n /usr/bin/cat`) is `scripts/sudoers/91-wsl-backup`: `visudo -cf` a copy, `sudo install -m 0440 -o root -g root`
-it as `/etc/sudoers.d/91-wsl-backup` (no dot in the name, or sudo ignores it), `sudo visudo -c`, `sudo -n -l`.
+`oc.sh backup units` without `--install` lists the timers and service states without changing
+units. The narrow sudo rule for root-only Group `I` reads is `scripts/sudoers/91-wsl-backup`
+installed at `/etc/sudoers.d/91-wsl-backup` (`0440`, `root:root`).
 
 ## The guards
 
-The tool deletes only through `guarded_delete`: inside a root holding its marker (`.oc-backup-root.json`), the
-resolved path directly in `snapshots\`, `.tmp\`, `.staging-library\`, the staging folder or the Library's `daily\`,
-`weekly\` and `memory\`, and a name of its own pattern. Snapshot folders hold only the tool's own flat files; only disposable
-Git workspaces under the marked Linux stage are removed as trees. The Library's `nexus-data\` capsule folders use
-the same guarded delete and their own date pattern. It never deletes symlinks, a root, `/`, the
-home, a drive or Library exports. Nothing it reads from a source is written.
+- **Vault artifacts (`backup.vault.guarded_delete`):** deletes only inside a root carrying its
+  marker (`.oc-backup-root.json`), directly inside `snapshots\`, `.tmp\`, `.staging-library\`,
+  the Linux staging folder, or the Library's `daily\`, `weekly\`, `memory\`, and `nexus-data\`
+  folders matching its own name patterns (`receipt.json` unlinked LAST; never deletes symlinks,
+  roots, `/`, `$HOME`, drives, or Library exports).
+- **Approved user-space deletes (`backup.vault.execute_approved_delete`):** operates strictly on
+  recorded `DecisionRecord v1` targets, re-verifying non-root / non-`MANAGED` / non-vault
+  bidirectional containment, disk witness, live holders, and `O_NOFOLLOW` + `dir_fd`/`fstat` root
+  inode identity, writing and mirroring the delete receipt LAST. Nothing backup capture reads from
+  any source is ever written.
