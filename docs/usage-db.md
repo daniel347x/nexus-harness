@@ -130,25 +130,42 @@ and `--provider neon` now include Neon through the existing subscription registr
 
 ### Neon account quota and the hourly native read
 
-The same module reads the official `agy usage --json` command at most once per
-hour in total, shared by every account and caller. The private
-`api-key-usage/neon-native-quota.json` reserves `last_attempt_at` and `next_read_at`
-before invocation, under the existing file lock. Failures and interrupted reads
-consume that hour too; Refresh never bypasses it. The existing sampler and App
-cache may check more often, but no new polling schedule is installed. Only
-Gemini Models quota fields and public attribution metadata are retained.
+The same module reads the official `agy usage --json` command exclusively through
+the host verb `antigravity quota_read` (under `Runtime.spawn_lock`; CLI scripts
+never spawn `agy` directly), at most once per hour in steady state (`NATIVE_INTERVAL = 3600`),
+shared by every account and caller. The private `api-key-usage/neon-native-quota.json`
+reserves `last_attempt_at` and `next_read_at` before invocation, under the existing
+file lock. Real spawns, failures, `validation_required` responses, and interrupted
+reads still consume that hour so nothing can tight-loop. When the host refuses a
+read because the Neon start gate is closed (`neon_gate_closed`, zero `agy` subprocess
+spawned), the reader restores the prior `next_read_at` and `last_attempt_at` (if
+still matching its reservation) so routine 5-minute sampling during a drain or switch
+never burns an hour. The existing sampler and App cache may check more often, but no
+new background polling schedule is installed. Only Gemini Models quota fields and
+public attribution metadata are retained.
+
+For an on-demand governed refresh of the active signed-in login — for example before
+tightening on a Neon spike or verifying after a switch — run the explicit-only wake:
+`bash scripts/oc.sh usage --wake neon[:<label>]`. Neon's `oc_usage_wake` hook returns
+`None` from `due()` so passive 5-minute sampler reads and ordinary `oc.sh usage` calls
+stay strictly hourly. Explicit `--wake` enforces a 4-minute anti-storm floor
+(`MIN_WAKE_INTERVAL = 240` s), routes 100% through host `antigravity quota_read`,
+refuses cleanly without spawning `agy` on signed-out accounts, `neon:host`,
+`neon:unattributed`, unknown logins, or a closed gate, pushes the next automatic
+hourly tick a full hour past `observed_at` on success, and best-effort persists the
+fresh reading immediately into `usage.sqlite` (`quota_readings`).
 
 The installed native usage help exposes no non-active account selector. The
 reader therefore uses the current native login only, preserving other accounts'
 last observations and original times. It never signs in, copies a credential or
-rotates accounts. Native identity may be unknown; Dan can enroll a label and,
-after signing in himself through the official flow, explicitly declare it:
+rotates accounts. During a manual account switch, open the Neon start gate (which
+performs the governed verification read) **before** checking `oc.sh usage --provider neon`:
 
 ```bash
-bash scripts/oc.sh subscriptions enroll neon:home
+bash scripts/oc.sh subscriptions enroll neon:home --identity person@example.invalid
 # Dan runs this himself at his keyboard, choosing the intended account:
 agy acp --login
-bash scripts/oc.sh subscriptions use neon:home --mode record
+bash scripts/oc.sh neon_switch gate open --account neon:home
 bash scripts/oc.sh usage --provider neon
 ```
 

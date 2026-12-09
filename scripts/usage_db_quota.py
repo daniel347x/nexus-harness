@@ -1198,6 +1198,9 @@ def _balance_points(conn: sqlite3.Connection, provider: str, account: str, balan
     return [(float(row[0]), float(row[1])) for row in rows]
 
 
+WOBBLE_TOLERANCE_POINTS = 5.0  # minor downward reconciliation inside one unchanged billing period
+
+
 def _reset_moved(later: float | None, earlier: float | None) -> bool:
     return (later is not None and earlier is not None and abs(later - earlier) > 21600)
 
@@ -1206,13 +1209,18 @@ def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tupl
     """Split a meter series into periods: a falling reading, a reset anchor that moves by more than
     six hours (a banked reset, or a provider correcting its anchor — sub-second jitter is drift,
     not a new period), or a reset that passed before the reading starts a new period. A rolling
-    window's anchor drifts by minutes inside one period, which is not a new period."""
+    window's anchor drifts by minutes inside one period, which is not a new period. When both
+    points share an unchanged, unexpired reset anchor, a minor downward wobble under
+    WOBBLE_TOLERANCE_POINTS stays in the same period so server-side reconciliation does not wipe burns."""
     segments: list[list[tuple[float, float, float | None]]] = []
     for point in points:
         if segments:
             last = segments[-1][-1]
             expired = last[2] is not None and point[0] > last[2]
-            if point[1] < last[1] or expired or _reset_moved(point[2], last[2]):
+            moved = _reset_moved(point[2], last[2])
+            same_anchor = last[2] is not None and point[2] is not None and not expired and not moved
+            dropped = (last[1] - point[1] >= WOBBLE_TOLERANCE_POINTS) if same_anchor else (point[1] < last[1])
+            if dropped or expired or moved:
                 segments.append([])
         else:
             segments.append([])
@@ -1241,7 +1249,7 @@ def _burns(segment: list[tuple[float, float, float | None]], now: float | None =
             baseline = segment[0]
         hours = (t_now - baseline[0]) / 3600.0
         result[key] = (None if hours <= 0 else
-                       {"rate": round((pct_now - baseline[1]) * unit_scale / hours, 3),
+                       {"rate": round(max(0.0, pct_now - baseline[1]) * unit_scale / hours, 3),
                          "measured_over_hours": round(hours, 2)})
     return result
 
@@ -1250,7 +1258,7 @@ def _burns(segment: list[tuple[float, float, float | None]], now: float | None =
 #   id=usage-db@_pace_from_segment,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Converts stored percentage movement to native burn before rounding and shares that unit with the line and percent landing; lookbacks segmentation and state rules stay unchanged.,
+#   comment=Converts stored percentage movement to native burn before rounding (clamping minor in-period downward wobble to zero burn) and shares that unit with the line and percent landing; lookbacks and state rules stay unchanged.,
 # ]
 def _pace_from_segment(segment, *, now: float, resets_at: float | None, percent_now: float,
                        limit_value: float | None, aim: float, estimated: bool = False) -> dict:
@@ -1407,7 +1415,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon. Stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
+#   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon, skipping live pace attachment for signed-out Neon accounts. Stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1415,6 +1423,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 
     ``pace`` is None per window when the database has no series for it, and the whole
     attachment is skipped quietly when the database is missing or ``OC_USAGE_PACE=0``.
+    Signed-out Neon accounts also keep ``pace`` None so historical series never print live pace tags.
     ``db`` accepts a path or an open connection (tests pass their own). The default
     aim is the provider data's landing aim, converted to percent. Ledger-derived
     pace and pooled Neon pace remain explicitly estimated even when their source database is current.
@@ -1430,6 +1439,8 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
     if os.environ.get(PACE_ENV, "").strip().lower() in {"0", "off", "false"}:
         return reading
     provider = str(reading.get("provider") or "unknown")
+    if provider == "neon" and (reading.get("provider_data") or {}).get("signed_in") is False:
+        return reading
     account_obj = reading.get("account") if isinstance(reading.get("account"), dict) else {}
     account = str(account_obj.get("label") or reading.get("id") or "unknown")
     status = _status_of(reading)

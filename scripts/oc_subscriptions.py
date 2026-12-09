@@ -428,23 +428,34 @@ def _discover_opencode(ctx: Context, provider: str) -> list[Account]:
 #   id=oc-subscriptions@discover_neon,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Discover persisted Neon native_verified or legacy operator-declared account observations through the existing registry merge; listing never reads live quota and explicit identity bindings suppress duplicate aliases.,
+#   comment=Discover persisted Neon native_verified or legacy operator-declared account observations through the existing registry merge; listing never reads live quota, explicit identity bindings suppress duplicate aliases, and legacy unattributed entries are omitted once any enrolled or native_verified account exists.,
 # ]
 def _discover_neon(ctx: Context) -> list[Account]:
     """Discover only persisted public identities; listing accounts never invokes native quota."""
     import oc_usage_neon as neon
     rows = [Account("neon", "host", "neon:host", True, None, ({"kind": "local", "id": None},), {}, "discovered")]
     enrolled_by_id: dict[str, str] = {}
+    has_enrolled = False
     try:
         file_rows, _ = _validate_file(registry_path())
         for item in file_rows:
-            if item.provider == "neon" and item.credentials:
-                hashed = neon.identity_hash((item.credentials[0] or {}).get("id"))
-                if hashed:
-                    enrolled_by_id[hashed] = item.label
+            if item.provider == "neon":
+                if item.enabled and item.label not in ("host", "unattributed"):
+                    has_enrolled = True
+                if item.credentials:
+                    hashed = neon.identity_hash((item.credentials[0] or {}).get("id"))
+                    if hashed:
+                        enrolled_by_id[hashed] = item.label
     except RegistryError:
         pass
-    for identity, reading in (neon.native_state().get("accounts") or {}).items():
+    accounts_map = neon.native_state().get("accounts") or {}
+    has_verified = any(
+        isinstance(entry, dict) and (entry.get("attribution") or {}).get("kind") == "native_verified"
+        for entry in accounts_map.values()
+    )
+    for identity, reading in accounts_map.items():
+        if not isinstance(reading, dict):
+            continue
         attribution = reading.get("attribution") or {}
         kind = attribution.get("kind")
         hashed_key = neon.identity_hash(reading.get("identity") or attribution.get("identity") or identity)
@@ -455,6 +466,8 @@ def _discover_neon(ctx: Context) -> list[Account]:
                 kind in ("native_verified", "operator_declared") and isinstance(raw_label, str) and raw_label):
             label = str(raw_label).removeprefix("neon:")
         elif identity == "unattributed":
+            if has_enrolled or has_verified:
+                continue
             label = "unattributed"
         else:
             label = "login-" + hashlib.sha256(identity.encode()).hexdigest()[:10]
@@ -1246,35 +1259,36 @@ def _read_chatgpt_raw(account: Account, options: ReadOptions, ctx: Context) -> d
 
 def _read_new_raw(provider: str, account: Account, options: ReadOptions, ctx: Context) -> dict:
     """Call the existing provider reader; Neon uses cached public identity, never a credential.
-    An ordinary read hands its result to the declared meter wake; forced reads never wake."""
+    An ordinary read hands its result to the declared meter wake once; renew='never' and forced reads never wake."""
     import oc_usage
     credential_id = account.credentials[0].get("id")
+    allow_wake = options.renew == "auto"
     if provider == "kimi":
-        raw = oc_usage.oc_usage_kimi.kimi_usage(credential_id=credential_id, force=options.force)
+        raw = oc_usage.oc_usage_kimi.kimi_usage(credential_id=credential_id, force=options.force, wake=allow_wake)
     elif provider == "zai":
-        raw = oc_usage.oc_usage_zai.zai_usage(credential_id=credential_id, force=options.force)
+        raw = oc_usage.oc_usage_zai.zai_usage(credential_id=credential_id, force=options.force, wake=allow_wake)
     elif provider == "grok":
         raw = oc_usage.oc_usage_grok.grok_usage(credential_id=credential_id, force=options.force)
     elif provider == "openrouter":
         raw = oc_usage.oc_usage_openrouter.openrouter_usage(
-            credential_id=credential_id, force=options.force,
+            credential_id=credential_id, force=options.force, wake=allow_wake,
             warn_below_usd=account.settings["warn_below_usd"])
     elif provider == "ollama":
-        raw = oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force)
+        raw = oc_usage.oc_usage_ollama.ollama_usage(credential_id=credential_id, force=options.force, wake=allow_wake)
     elif provider == "opendesign":
-        raw = oc_usage.oc_usage_opendesign.opendesign_usage(force=options.force)
+        raw = oc_usage.oc_usage_opendesign.opendesign_usage(force=options.force, wake=allow_wake)
     elif provider == "opencode-go":
-        raw = oc_usage.oc_usage_go.go_usage(credential_id=credential_id, force=options.force)
+        raw = oc_usage.oc_usage_go.go_usage(credential_id=credential_id, force=options.force, wake=allow_wake)
     elif provider == "commandcode":
-        raw = oc_usage.oc_usage_cmdcode.cmdcode_usage(credential_id=credential_id, force=options.force)
+        raw = oc_usage.oc_usage_cmdcode.cmdcode_usage(credential_id=credential_id, force=options.force, wake=allow_wake)
     elif provider == "neon":
         import oc_usage_neon
-        raw = oc_usage_neon.neon_usage(account=account.label, identity=credential_id, now=ctx.now)
+        raw = oc_usage_neon.neon_usage(account=account.label, identity=credential_id, now=ctx.now, wake=allow_wake)
     elif provider == "ledger":
         raw = oc_usage.oc_usage_ledger.ledger_usage(account.label, account.settings)
     else:
         raise RegistryError(f"unknown provider {provider!r}")
-    if options.renew == "auto":
+    if provider in ("grok", "ledger") and allow_wake and not options.force:
         import oc_usage_wake
         raw = oc_usage_wake.after_read(provider, raw, label=account.label, credential_id=credential_id)
     return raw

@@ -623,3 +623,70 @@ def test_calibration_rows_use_typed_precision_and_synthetic_reset_not_provenance
     assert "Synthetic zero" in (rows[0]["raw"]["note"] or "")
     assert rows[1]["raw"]["clock"]["precision_seconds"] == 60
     assert "Synthetic zero" not in (rows[1]["raw"]["note"] or "")
+
+
+def test_attach_pace_skips_signed_out_neon_accounts(tmp_path):
+    """T3(b): signed-out Neon rows keep pace=None even when historical rows exist in usage.sqlite."""
+    conn = connect(tmp_path / "usage.sqlite")
+    resets = NOW + 5 * DAY
+    seed(conn, "neon", "second", "weekly",
+         [(NOW - 12 * HOUR, 10.0), (NOW - 6 * HOUR, 20.0), (NOW - 2 * HOUR, 26.0)], resets=resets)
+    seed(conn, "neon", "personal", "weekly",
+         [(NOW - 12 * HOUR, 10.0), (NOW - 6 * HOUR, 16.0), (NOW - HOUR, 19.0)], resets=resets)
+
+    signed_out = reading(
+        "neon", label="second", status="stale",
+        windows=[window("weekly", percent=None, resets=resets)],
+        observed=NOW - 2 * HOUR,
+        provider_data={"measurement": "native", "signed_in": False},
+    )
+    quota.attach_pace(signed_out, db=conn, now=NOW)
+    assert signed_out["windows"][0]["pace"] is None
+
+    signed_in = reading(
+        "neon", label="personal", status="ok",
+        windows=[window("weekly", percent=20.0, resets=resets)],
+        observed=NOW,
+        provider_data={"measurement": "native", "signed_in": True},
+    )
+    quota.attach_pace(signed_in, db=conn, now=NOW)
+    pace = signed_in["windows"][0]["pace"]
+    assert pace is not None
+    assert pace["burn_per_hour"]["h6"]["rate"] == pytest.approx(4.0 / 6.0, abs=1e-3)
+    conn.close()
+
+
+def test_segments_tolerates_minor_downward_wobble_under_unchanged_reset_and_splits_real_drops():
+    """T3(c): under an unchanged unexpired resets_at, <5 pt downward wobble stays in one period (preserving h6 burn
+    and clamping wobble h1 burn to 0.0), while >=5 pt drops, missing resets_at, or moved/expired resets still split."""
+    resets = NOW + 5 * DAY
+    wobble = [
+        (NOW - 6 * HOUR, 26.63, resets),
+        (NOW - 2 * HOUR, 29.00, resets),
+        (NOW - HOUR, 30.00, resets),
+        (NOW, 29.18, resets),  # 0.82 pt upward remaining reconciliation by Google
+    ]
+    segments = quota._segments(wobble)
+    assert len(segments) == 1
+    pace = quota._pace_from_segment(segments[-1], now=NOW, resets_at=resets,
+                                    percent_now=29.18, limit_value=100.0, aim=quota.PACE_AIM_DEFAULT)
+    assert pace["burn_per_hour"]["h6"]["rate"] == pytest.approx((29.18 - 26.63) / 6.0, abs=1e-3)
+    assert pace["burn_per_hour"]["h1"]["rate"] == 0.0  # clamped to zero, never negative or null
+    assert pace["projected_percent_at_reset"]["h1"] >= 29.18
+
+    # Drop >= 5.0 pts under the same resets_at still starts a new period.
+    big_drop = [(NOW - 6 * HOUR, 26.63, resets), (NOW - HOUR, 30.00, resets), (NOW, 25.00, resets)]
+    assert len(quota._segments(big_drop)) == 2
+
+    # Missing resets_at still splits on any downward drop (even < 5.0 pts).
+    no_reset = [(NOW - 6 * HOUR, 26.63, None), (NOW - HOUR, 30.00, None), (NOW, 29.18, None)]
+    assert len(quota._segments(no_reset)) == 2
+
+    # Moved resets_at (>6h) still splits even on a tiny drop.
+    moved_reset = [(NOW - 6 * HOUR, 30.00, resets), (NOW, 29.50, resets + 7 * DAY)]
+    assert len(quota._segments(moved_reset)) == 2
+
+    # Expired resets_at still splits even on a tiny drop.
+    expired_reset = [(NOW - 6 * HOUR, 30.00, NOW - HOUR), (NOW, 29.50, resets)]
+    assert len(quota._segments(expired_reset)) == 2
+

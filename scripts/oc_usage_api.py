@@ -368,17 +368,17 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read); a forced --refresh-only read never wakes.,
+#   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read) only when wake=True; forced --refresh-only or wake=False reads never wake.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
                   now: float | None = None, cache_dir: Any = _CACHE_DEFAULT,
                   credential_get: Callable[..., Any] | None = None, account: str | None = None,
-                  force: bool = False) -> dict:
+                  force: bool = False, wake: bool = True) -> dict:
     """Use an explicit provider reader, else the existing API-key/cache path; failures are data."""
     reading = _read_provider(name, credential_id=credential_id, fetch=fetch, now=now, cache_dir=cache_dir,
                              credential_get=credential_get, account=account, force=force)
-    if force:
+    if force or not wake:
         return reading
     import oc_usage_wake  # the stale-meter wake; imported here because it imports this module
     return oc_usage_wake.after_read(name, reading, credential_id=credential_id, now=now)

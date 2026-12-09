@@ -972,3 +972,281 @@ def test_live_host_seam_quota_read_drain_open_and_r3_1_on_real_runtime(tmp_path,
             await rig.finish()
 
     asyncio.run(scenario())
+
+
+# ----------------------------------------------------------------------------- T1-T3: gate-skip release, explicit wake, legacy unattributed
+
+def test_gate_closed_skip_restores_next_read_at_and_real_errors_still_consume_hour(tmp_path, monkeypatch):
+    """T1: neon_gate_closed restores next_read_at & last_attempt_at (never clobbering concurrent first_read_for_open),
+    while real spawns, failures, validation_required, and discarded reads still consume the 1-hour slot."""
+    monkeypatch.setattr(neon, "NATIVE_STATE", tmp_path / neon.NATIVE_STATE.name)
+    monkeypatch.setattr(neon, "_native_command", REAL_NATIVE_COMMAND)
+    login_box = {"current": dict(ACCT_A)}
+    monkeypatch.setattr(antigravity, "login_account", lambda: dict(login_box["current"]), raising=False)
+    subs.enroll_neon("neon:personal", EMAIL_A)
+
+    # 1. Seed a reading at NOW - 7200 so next_read_at is NOW - 3600 (due at NOW).
+    host = GateHostDouble(state_cache=tmp_path, login_box=login_box,
+                          payload_fn=lambda: quota_payload(0.8, now=NOW - 7200))
+    seed = neon.refresh_native_quota(now=NOW - 7200, cache_dir=tmp_path, host=host)
+    assert seed["next_read_at"] == NOW - 3600
+    assert host.spawns == 1
+
+    # 2. Close gate: refresh_native_quota hits neon_gate_closed -> 0 spawns AND restores prior next_read_at/last_attempt_at.
+    host.drain(now=NOW - 60)
+    skipped = neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, host=host)
+    assert host.spawns == 1
+    assert skipped["last_read_status"] == "skipped"
+    assert skipped["last_skip_reason"] == "neon_gate_closed"
+    assert skipped["next_read_at"] == NOW - 3600
+    assert skipped["last_attempt_at"] == NOW - 7200
+
+    # 3. Same-account gate reopen (without first_read_for_open): next ordinary read at NOW + 10 runs IMMEDIATELY!
+    host.gate["state"] = "open"
+    host.payload_fn = lambda: quota_payload(0.72, now=NOW + 10)
+    immediate = neon.refresh_native_quota(now=NOW + 10, cache_dir=tmp_path, host=host)
+    assert host.spawns == 2
+    assert immediate["last_read_status"] == "ok"
+    assert immediate["next_read_at"] == NOW + 10 + neon.NATIVE_INTERVAL
+
+    # 4. Concurrent first_read_for_open() during a paused closed-gate refresh is NEVER overwritten by skip restore.
+    host2 = GateHostDouble(state_cache=tmp_path, login_box=login_box,
+                           payload_fn=lambda: quota_payload(0.65, now=NOW + 4005))
+    host2.drain(now=NOW + 3990)
+    entered = threading.Event()
+    resume = threading.Event()
+    real_call = oc_agy.call
+
+    def racing_call(conn, operation, **params):
+        if conn is host2 and operation == "quota_read" and not params.get("token"):
+            entered.set()
+            assert resume.wait(timeout=5)
+        return real_call(conn, operation, **params)
+
+    monkeypatch.setattr(oc_agy, "call", racing_call)
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault(
+        "state", neon.refresh_native_quota(now=NOW + 4000, cache_dir=tmp_path, host=host2)))
+    t.start()
+    assert entered.wait(timeout=5)
+    # While the hourly read is paused before hitting neon_gate_closed, open_gate succeeds at NOW + 4005.
+    host2.open_gate(ACCT_A, now=NOW + 4005)
+    assert neon.native_state(tmp_path)["next_read_at"] == NOW + 4005 + neon.NATIVE_INTERVAL
+    # Re-close gate so the resumed paused thread gets neon_gate_closed and tries to restore.
+    host2.drain(now=NOW + 4006)
+    resume.set()
+    t.join(timeout=5)
+    monkeypatch.setattr(oc_agy, "call", real_call)
+    assert neon.native_state(tmp_path)["next_read_at"] == NOW + 4005 + neon.NATIVE_INTERVAL
+    assert neon.native_state(tmp_path)["last_attempt_at"] == NOW + 4005
+
+    # 5. Real failures, validation_required, and discarded reads STILL consume the full 1-hour cooldown slot.
+    fail_time = NOW + 10000
+    failed = neon.refresh_native_quota(
+        now=fail_time, cache_dir=tmp_path,
+        run=lambda: (_ for _ in ()).throw(RuntimeError("upstream failure")),
+        login_account=lambda: dict(ACCT_A),
+    )
+    assert failed["last_read_status"] == "failed"
+    assert failed["next_read_at"] == fail_time + neon.NATIVE_INTERVAL
+    # Next call 10s later is blocked by cooldown and does NOT run.
+    neon.refresh_native_quota(
+        now=fail_time + 10, cache_dir=tmp_path,
+        run=lambda: pytest.fail("failed read must hold 1-hour cooldown"),
+        login_account=lambda: dict(ACCT_A),
+    )
+
+    vr_time = fail_time + neon.NATIVE_INTERVAL
+    vr = neon.refresh_native_quota(
+        now=vr_time, cache_dir=tmp_path,
+        run=lambda: (_ for _ in ()).throw(neon.ValidationRequiredError(validation_url=VERIFY_URL)),
+        login_account=lambda: dict(ACCT_A),
+    )
+    assert vr["last_read_status"] == "validation_required"
+    assert vr["next_read_at"] == vr_time + neon.NATIVE_INTERVAL
+
+    disc_time = vr_time + neon.NATIVE_INTERVAL
+    disc = neon.refresh_native_quota(
+        now=disc_time, cache_dir=tmp_path,
+        run=lambda: quota_payload(0.5, now=disc_time),
+        login_account=lambda: dict(ACCT_UNKNOWN),
+    )
+    assert disc["last_read_status"] == "discarded"
+    assert disc["next_read_at"] == disc_time + neon.NATIVE_INTERVAL
+
+
+def test_explicit_neon_wake_through_host_quota_read_floor_sync_and_refusals(tmp_path, monkeypatch, capsys):
+    """T2: explicit-only Neon wake routes through host quota_read, enforces MIN_WAKE_INTERVAL, syncs usage.sqlite,
+    keeps wake_due() == None on passive reads, and refuses signed-out / host / unattributed / closed-gate cleanly."""
+    import oc_usage
+    import oc_usage_wake as wake
+
+    subs.enroll_neon("neon:personal", EMAIL_A)
+    subs.enroll_neon("neon:second", EMAIL_B)
+    login_box = {"current": dict(ACCT_A)}
+    db_path = tmp_path / "usage.sqlite"
+    monkeypatch.setenv("OC_USAGE_DB", str(db_path))
+    monkeypatch.setattr(neon, "NATIVE_STATE", tmp_path / neon.NATIVE_STATE.name)
+    monkeypatch.setattr(neon, "_native_command", REAL_NATIVE_COMMAND)
+    monkeypatch.setattr(antigravity, "login_account", lambda: dict(login_box["current"]), raising=False)
+
+    # 1. Hook registration & explicit-only invariant (wake_due always None; capabilities.renew stays "none").
+    hook = wake.hook("neon")
+    assert hook is not None and hook["scope"] == "provider"
+    assert neon.MIN_WAKE_INTERVAL == 240
+    assert neon.wake_due({"status": "stale", "ok": False}, NOW) is None
+    assert wake.trigger("neon", {"status": "stale", "ok": False}, now=NOW) is None
+    assert neon.api.PROVIDERS["neon"]["capabilities"]["renew"] == "none"
+
+    host = GateHostDouble(state_cache=tmp_path, login_box=login_box,
+                          payload_fn=lambda: quota_payload(0.8, now=NOW))
+
+    # 2. Seed an earlier hourly reading at NOW, then wake at NOW + 600 (> 240s floor, < 3600s hourly interval).
+    neon.refresh_native_quota(now=NOW, cache_dir=tmp_path, host=host)
+    assert host.spawns == 1
+
+    # 3. Signed-out account, host, unattributed, and unknown login refuse cleanly with ZERO agy spawns.
+    for bad_label, expected_substr in (
+        ("second", "signed out"),
+        ("host", "pooled token estimate"),
+        ("unattributed", "legacy unattributed"),
+    ):
+        res = neon.wake_run({"provider": "neon", "label": bad_label}, now=NOW + 600,
+                            cache_dir=tmp_path, host=host, db=db_path)
+        assert res["ok"] is False and expected_substr in res["detail"]
+    assert host.spawns == 1
+
+    login_box["current"] = dict(ACCT_UNKNOWN)
+    unk = neon.wake_run({"provider": "neon", "label": "personal"}, now=NOW + 600,
+                        cache_dir=tmp_path, host=host, db=db_path)
+    assert unk["ok"] is False and "unknown" in unk["detail"]
+    assert host.spawns == 1
+    login_box["current"] = dict(ACCT_A)
+
+    # 4. Closed gate refuses cleanly without spawning agy or burning next_read_at.
+    host.drain(now=NOW + 500)
+    closed = neon.wake_run({"provider": "neon", "label": "personal"}, now=NOW + 600,
+                           cache_dir=tmp_path, host=host, db=db_path)
+    assert closed["ok"] is False and "gate is closed" in closed["detail"]
+    assert host.spawns == 1
+    assert neon.native_state(tmp_path)["next_read_at"] == NOW + neon.NATIVE_INTERVAL
+
+    # 5. Reopen gate and run explicit wake at NOW + 600 -> succeeds via host quota_read, pushes next_read_at, syncs DB!
+    host.gate["state"] = "open"
+    host.payload_fn = lambda: quota_payload(0.75, now=NOW + 600)
+    woken = neon.wake_run({"provider": "neon", "label": "personal"}, now=NOW + 600,
+                          cache_dir=tmp_path, host=host, db=db_path)
+    assert woken["ok"] is True and "neon:personal" in woken["detail"]
+    assert host.spawns == 2
+    assert neon.native_state(tmp_path)["next_read_at"] == NOW + 600 + neon.NATIVE_INTERVAL
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT account, window, used_percent, observed_at, source FROM quota_readings "
+            "WHERE provider='neon' ORDER BY window"
+        ).fetchall()
+    assert len(rows) == 2
+    assert [(r[0], r[1], r[2], r[3]) for r in rows] == [
+        ("personal", "5h", 25.0, NOW + 600),
+        ("personal", "weekly", 25.0, NOW + 600),
+    ]
+    assert rows[0][4] == "oc.sh usage --wake neon"
+
+    # 6. Anti-storm floor (<240s): second wake at NOW + 700 spawns ZERO agy and reports already fresh.
+    throttled = neon.wake_run({"provider": "neon", "label": "main"}, now=NOW + 700,
+                              cache_dir=tmp_path, host=host, db=db_path)
+    assert throttled["ok"] is True and "already fresh" in throttled["detail"] and "<4m" in throttled["detail"]
+    assert host.spawns == 2
+
+    # 7. Past anti-storm floor (>=240s): wake with bare label "main" (from --wake neon) succeeds.
+    host.payload_fn = lambda: quota_payload(0.7, now=NOW + 900)
+    woken2 = neon.wake_run({"provider": "neon", "label": "main"}, now=NOW + 900,
+                           cache_dir=tmp_path, host=host, db=db_path)
+    assert woken2["ok"] is True and host.spawns == 3
+
+    # 8. Validation required maps to ok=False without leaking validation_url into wake detail.
+    host.payload_fn = lambda: (_ for _ in ()).throw(
+        coded_host_error("validation_required", "verify", {"error_info": error_info_payload(url=VERIFY_URL)})
+    )
+    vr = neon.wake_run({"provider": "neon", "label": "personal"}, now=NOW + 1200,
+                       cache_dir=tmp_path, host=host, db=db_path)
+    assert vr["ok"] is False and "VALIDATION_REQUIRED" in vr["detail"]
+    assert VERIFY_URL not in vr["detail"]
+    # Throttled retry after a failed/validation_required attempt inside 4m floor returns ok=False (not "already fresh").
+    vr_throttled = neon.wake_run({"provider": "neon", "label": "personal"}, now=NOW + 1260,
+                                 cache_dir=tmp_path, host=host, db=db_path)
+    assert vr_throttled["ok"] is False and "throttled" in vr_throttled["detail"]
+
+    # 9. CLI end-to-end: oc.sh usage --wake neon:second refuses cleanly WITHOUT spawning agy even past hourly expiry,
+    #    and oc.sh usage --wake neon:personal & --wake neon succeed in text and --json without "saved key" wording.
+    live_now = time.time()
+    host.payload_fn = lambda: quota_payload(0.88, now=live_now)
+    monkeypatch.setattr(neon, "_native_command", lambda *, token=None, host=host: REAL_NATIVE_COMMAND(token=token, host=host))
+    # Clear validation_required and expire next_read_at so a stray refresh_native_quota() in --wake neon:second would spawn!
+    st = neon.native_state(tmp_path)
+    st["accounts"][ID_A].pop("validation_required", None)
+    st["next_read_at"] = 0
+    st["last_attempt_at"] = 0
+    neon.api._save(tmp_path / neon.NATIVE_STATE.name, st)
+    spawns_before_second = host.spawns
+
+    assert oc_usage.main(["--wake", "neon:second"]) == 1
+    out_second = capsys.readouterr().out
+    assert "failed" in out_second and "signed out" in out_second
+    assert "saved key" not in out_second
+    assert host.spawns == spawns_before_second  # ZERO agy spawned on signed-out --wake!
+
+    assert oc_usage.main(["--wake", "neon:personal"]) == 0
+    out_personal = capsys.readouterr().out
+    assert out_personal.startswith("⏰ meter wake · neon:personal: done — fresh native quota reading recorded for neon:personal")
+    assert "saved key" not in out_personal
+    assert host.spawns == spawns_before_second + 1
+
+    assert oc_usage.main(["--wake", "neon", "--json"]) == 0
+    payload_bare = json.loads(capsys.readouterr().out)
+    assert payload_bare["wake"]["target"] == "neon"
+    assert payload_bare["wake"]["status"] == "done"
+    assert "already fresh" in payload_bare["wake"]["detail"]
+    assert host.spawns == spawns_before_second + 1  # throttled cleanly by 4-minute floor!
+
+
+def test_discover_neon_suppresses_legacy_unattributed_once_enrolled_or_verified_exists(tmp_path, monkeypatch):
+    """T3(a): _discover_neon keeps legacy unattributed only when no enrolled or native_verified account exists."""
+    monkeypatch.setattr(neon, "NATIVE_STATE", tmp_path / neon.NATIVE_STATE.name)
+    legacy_only = {
+        "schemaVersion": 1,
+        "accounts": {
+            "unattributed": {
+                "identity": None, "observed_at": NOW - 7200,
+                "windows": quota_payload(0.9, now=NOW - 7200)["command"]["data"]["groups"][0]["buckets"],
+                "plan": "Ultra",
+            },
+        },
+    }
+    neon.api._save(tmp_path / neon.NATIVE_STATE.name, legacy_only)
+
+    # 1. No enrolled account and no native_verified entry -> legacy unattributed is still preserved.
+    ids_legacy = [a.id for a in subs.accounts("neon")]
+    assert "neon:unattributed" in ids_legacy
+
+    # 2. Once a native_verified account exists in neon-native-quota.json -> legacy unattributed is omitted.
+    with_verified = dict(legacy_only)
+    with_verified["accounts"] = {
+        **legacy_only["accounts"],
+        ID_A: {
+            "identity": ID_A, "label": "personal", "observed_at": NOW,
+            "attribution": {"kind": "native_verified", "identity": ID_A, "label": "personal"},
+            "windows": [], "plan": "Ultra",
+        },
+    }
+    neon.api._save(tmp_path / neon.NATIVE_STATE.name, with_verified)
+    ids_verified = [a.id for a in subs.accounts("neon")]
+    assert "neon:personal" in ids_verified
+    assert "neon:unattributed" not in ids_verified
+
+    # 3. Restore legacy-only state, then enroll neon:personal -> enrolled account also suppresses legacy unattributed.
+    neon.api._save(tmp_path / neon.NATIVE_STATE.name, legacy_only)
+    subs.enroll_neon("neon:personal", EMAIL_A)
+    ids_enrolled = [a.id for a in subs.accounts("neon")]
+    assert "neon:personal" in ids_enrolled
+    assert "neon:unattributed" not in ids_enrolled
+
