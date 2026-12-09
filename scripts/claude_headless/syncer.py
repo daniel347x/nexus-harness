@@ -1522,7 +1522,8 @@ class Syncer:
         """Clarification 134(2)(ii), ``store.private_dir``'s group variant for ``Host.launch``'s pre-spawn step: the same
         owner-only directory (made, checked and moded on the loop's thread) with no sync there; it and its parent are
         synced by the next log round before that round's log sync (:meth:`_made`), so the barrier before the spawn
-        covers them. Outside a run (starting, fallen back, stopped): ``store.private_dir``, synced now."""
+        covers them. Outside a running worker, ``store.private_dir`` synchronizes the directory
+        directly; this does not change the group mode or repair an unhealthy database barrier."""
         if self.state != 'running':
             return store_private_dir(path)
         path = Path(path)

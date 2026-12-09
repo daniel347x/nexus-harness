@@ -134,13 +134,22 @@ Automatic admission requires a current witness, complete work
 (`assessment.work.settled`), the class grace, no holds, watches or active close.
 An ineligible resident session whose code has a `collection_bound` is projected
 as `collection_blocked:<code>` with that bound, never `stalled:<code>`; a code
-with its own item and an unknown witness are left to their owners. A never-tasked
+with its own item and an unknown witness are left to their owners. A current
+card with unknown work can have no cached lifecycle value on a cold
+index. The bounded candidate page includes those unread lifecycle rows for
+honest collection diagnostics, without inferring settlement or bypassing the
+pure admission gates. A never-tasked
 Claude session whose only blocker is `background_level_unknown` gets one
 `Door.seed_readback` per work revision (at most four per pass), taking no
 termination slot. At 60 seconds a wedged teardown becomes `close_stuck` and
 frees its slot; outstanding release after 300 seconds becomes `release_stuck`.
 Release completes only after witnessed absence, an empty checklist and a
 witnessed `released_at`. Witness `watches` is normalized to stored `syncer_watch`.
+The Claude and Neon card writers publish the optional generation release
+checklist, including `previous` generations, through the existing Catalog and
+Meta card adapters. Close identity and preemption evidence survive card
+construction too. Historical cards without that evidence remain readable;
+absence alone never fabricates an empty checklist or a release time.
 
 `Door.close_session` sends the frozen request; `Host.close_session` routes Neon to
 `Runtime.close` and Claude to `close_task.admit`, and both read any durable

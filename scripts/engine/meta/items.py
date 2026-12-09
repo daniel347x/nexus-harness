@@ -27,10 +27,10 @@ UNAVAILABLE_CARD = frozenset(("card_stale", "card_pending", "card1_missing", "ca
 #   id=engine-meta-items@project_closes,
 #   slice_labels=opc-session-lifecycle,opc-watch-items,opc-engine,
 #   kind=ast,
-#   comment=Project durable close stuck release stuck and collection-blocked facts through the existing program_core watch reconciliation seam. Keep generation keys distinct and clear only this producer's reasons; host durability clears only on an answered healthy witness.,
+#   comment=Project durable close stuck release stuck and collection-blocked facts through the existing program_core watch seam. Preserve diagnostics for current resident cards whose unknown work leaves lifecycle unread, keep generation keys distinct, and clear only this producer's reasons; host durability clears only on an answered healthy witness.,
 # ]
 def project_closes(meta, subjects, *, host_health, now):
-    """No foreign-table write and no second lifecycle oracle; the watch owner retains every queue mutation."""
+    """Reconcile admitted diagnostics even on cold unknown lifecycle rows; never infer settlement or ownership."""
     prepare_intake(meta.store)
     old = [r for r in indexed(meta.store, source="program_core") if
            r["item"]["reason"] in ("close_stuck", "release_stuck") or
@@ -54,7 +54,8 @@ def project_closes(meta, subjects, *, host_health, now):
                                    detail={**detail, "close_id": close["close_id"],
                                            "outstanding": close["release_outstanding"], "last_error": close["last_error"]}))
         blocked = closes._memo(meta.store, "blocked:" + sid, {})
-        if blocked.get("raised_at") is not None and row and row.get("state") == "open":
+        if (blocked.get("raised_at") is not None and row and not row.get("archived")
+                and row.get("state") in ("starting", "open", None)):
             opened.append(item(sid, blocked["generation"], "collection_blocked:" + blocked["code"],
                                raised_at=blocked["raised_at"], detail={**detail, **blocked}))
         reasons = {"close_stuck", "release_stuck"}

@@ -556,12 +556,12 @@ def host_card(host, session):
 
 
 @asynccontextmanager
-async def joined(host, monkeypatch, cards, *, programs=(), tenures=()):
+async def joined(host, monkeypatch, cards, *, programs=(), tenures=(), existing_store=None):
     from engine.door import Door
     from claude_headless.collector import BOOT_ID
     monkeypatch.setenv("OC_ENGINE_SENDS", "on")
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(host.socket_path))
-    store = make_meta_store(sessions=cards, programs=programs, tenures=tenures)
+    store = existing_store or make_meta_store(sessions=cards, programs=programs, tenures=tenures)
     meta = Meta(store, feeds={}, clock=lambda: T0)
     door = Door(store)
     close = Close(store, meta=meta, door=door, clock=lambda: T0)
@@ -651,6 +651,117 @@ def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, 
                 if fault:
                     assert_joined_health(host, room, monkeypatch, stuck=4 if fault == "close_stuck" else 0,
                                          releases=5 if fault == "release_stuck" else 0)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["admitted", "terminating", "process_absent"])
+def test_joined_real_host_and_engine_restart_reconcile_without_replaying_native_close(
+        tmp_path, monkeypatch, mode, phase):
+    """Restart both actual owners across an engine/host publication gap or a retained resource fault."""
+    mode("group")
+    async def scenario():
+        from test_claude_syncer_group import seen
+        path = tmp_path / FILE_NAME
+        restore_readers = None
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "restart boundary")
+            mature(session)
+            card = host_card(host, session)
+            async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
+                if phase == "admitted":
+                    admit(close, card["id"])
+                else:
+                    if phase == "process_absent":
+                        restore_readers = session.process.close_readers
+                        def held_readers():
+                            raise OSError("injected retained reader descriptor")
+                        monkeypatch.setattr(session.process, "close_readers", held_readers)
+                    answer = await asyncio.to_thread(room.close, card["id"], mode="operator",
+                                                     why="restart boundary")
+                    assert answer["ok"] and answer["data"]["state"] == "terminating"
+                    await until(lambda: session.sid not in host.sessions and session.record["owner"] == "gone")
+                    if phase == "process_absent":
+                        await until(lambda: session.record["release"]["outstanding"] == ["readers"])
+                        replace_card(store, host_card(host, session))
+                        await joined_pass(host, close, now=time.time())
+                        row = for_session(store, card["id"])[0]
+                        assert row["state"] == "process_absent" and row["absence_proved"] == 1
+                        assert session.record["release"]["outstanding"] == ["readers"]
+                store.backup(path)
+        if restore_readers is not None:
+            monkeypatch.setattr(session.process, "close_readers", restore_readers)
+            restore_readers()
+        before = [frame for frame in seen(session)
+                  if (frame.get("request") or {}).get("subtype") == "end_session"]
+        async with hosted(tmp_path) as restarted:
+            await until(lambda: restarted.store.get("sessions", session.sid).get("release", {}).get("released_at")
+                        is not None)
+            async with joined(restarted, monkeypatch, [], existing_store=Store.open(path)
+                              ) as (store, meta, close, door, room):
+                replace_card(store, host_card(restarted, session))
+                await joined_pass(restarted, close, now=time.time() + 5)
+                [row] = for_session(store, card["id"])
+                assert row["state"] == "released" and row["absence_proved"] == 1
+                assert row["close_id"] == f"close:{card['id']}:{session.generation}"
+                assert row["release_outstanding"] == [] and not close._pending
+                after = [frame for frame in seen(session)
+                         if (frame.get("request") or {}).get("subtype") == "end_session"]
+                assert after == before
+    asyncio.run(scenario())
+
+
+def test_joined_real_resume_preserves_old_release_without_closing_the_successor(tmp_path, monkeypatch, mode):
+    mode("group")
+    async def scenario():
+        from claude_headless import close_task
+        async with hosted(tmp_path) as host:
+            old = await launch(host, tmp_path)
+            await send(old, "generation one")
+            restore = old.process.close_readers
+            def held_readers():
+                raise OSError("injected generation one descriptor fault")
+            monkeypatch.setattr(old.process, "close_readers", held_readers)
+            try:
+                async with joined(host, monkeypatch, [host_card(host, old)]) as (store, meta, close, door, room):
+                    first = await asyncio.to_thread(room.close, old.record["execution_id"], mode="operator",
+                                                    why="generation one")
+                    assert first["ok"]
+                    await until(lambda: old.record.get("release", {}).get("outstanding") == ["readers"])
+                    replace_card(store, host_card(host, old))
+                    await joined_pass(host, close)
+                    [before] = for_session(store, old.record["execution_id"])
+                    assert before["state"] == "release_stuck" and before["generation"] == 1
+                    await host.launch(native_uuid=old.sid, cwd=str(tmp_path), model="haiku", effort="low",
+                                      system_prompt="fixture", resume=True)
+                    current = host.sessions[old.sid]
+                    await until(lambda: current.record.get("state") == "ready"
+                                and not current.record.get("pending_control_requests") and not current.writer_busy)
+                    assert current.generation == 2 and current.process.returncode is None
+                    replace_card(store, host_card(host, current))
+                    await joined_pass(host, close, now=T0 + 5)
+                    assert for_session(store, old.record["execution_id"])[0]["state"] == "release_stuck"
+                    monkeypatch.setattr(old.process, "close_readers", restore)
+                    close_task.release_tick(host)
+                    replace_card(store, host_card(host, current))
+                    await joined_pass(host, close, now=T0 + 10)
+                    [previous] = for_session(store, old.record["execution_id"])
+                    assert previous["generation"] == 1 and previous["state"] == "released"
+                    assert current.process.returncode is None and current.record["close"]["state"] == "none"
+                    second = await asyncio.to_thread(room.close, current.record["execution_id"], generation=2,
+                                                     mode="operator", why="generation two")
+                    assert second["ok"]
+                    await until(lambda: current.record.get("release", {}).get("released_at") is not None
+                                and current.record["release"]["generation"] == 2)
+                    replace_card(store, host_card(host, current))
+                    await joined_pass(host, close, now=T0 + 15)
+                    rows = for_session(store, current.record["execution_id"])
+                    assert [r["generation"] for r in rows] == [2, 1]
+                    assert all(row["state"] == "released" for row in rows)
+                    assert rows[1]["close_id"] == before["close_id"]
+            finally:
+                monkeypatch.setattr(old.process, "close_readers", restore)
+                close_task.release_tick(host)
     asyncio.run(scenario())
 
 
@@ -892,6 +1003,36 @@ def test_joined_seed_readback_crosses_real_socket_with_four_terminating_rows(tmp
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("fault", ["unreachable", "behind"])
+def test_joined_missing_host_witness_never_guesses_release(tmp_path, monkeypatch, mode, fault):
+    mode("group")
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "missing witness")
+            mature(session)
+            card = host_card(host, session)
+            async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
+                admit(close, card["id"])
+                if fault == "unreachable":
+                    monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(tmp_path / "absent host.sock"))
+                    actual = await asyncio.to_thread(door.lifecycle_health)
+                    assert actual["status"] == "host_unreachable"
+                    with store.write("meta") as tx:
+                        index.set_silent(tx, "claude", "injected absent socket", now=T0)
+                    close.step(now=T0, host_health=actual)
+                else:
+                    card.setdefault("writer", {})["behind"] = True
+                    replace_card(store, card)
+                    await joined_pass(host, close)
+                [row] = for_session(store, card["id"])
+                assert row["state"] == "admitted" and row["absence_proved"] == 0
+                assert row["last_error"] == ("host_unreachable" if fault == "unreachable" else "witness_missing")
+                assert not close._pending and session.process.returncode is None
+                assert_joined_health(host, room, monkeypatch, unhealthy=True)
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("with_stuck_releases", [False, True])
 def test_joined_native_handover_uses_real_runtime_writer_and_cancels_waits(
         tmp_path, monkeypatch, mode, with_stuck_releases):
@@ -962,3 +1103,99 @@ def test_joined_native_handover_uses_real_runtime_writer_and_cancels_waits(
                         getattr(session, name).cancel()
                     await asyncio.gather(session.recovery_task, session.background_wait_task, return_exceptions=True)
     asyncio.run(scenario())
+
+
+def test_joined_opencode_retirement_uses_real_http_delete_and_preserves_calling_shell(monkeypatch):
+    """Only the native HTTP peer is a fixture; Close, Room, Door and oc_client are the actual owners."""
+    import json
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+    import oc_client
+    from engine.door import Door
+    sid, successor = "ses_joined_retired", "ses_joined_current"
+    shells = {
+        "wait-one": {"id": "wait-one", "pid": 900001, "status": "running",
+                     "metadata": {"sessionID": sid}, "command": "oc_seat.sh wait"},
+        "wait-two": {"id": "wait-two", "pid": 900002, "status": "running",
+                     "metadata": {"sessionID": sid}, "command": "oc_seat.sh wait"},
+        "self-resume": {"id": "self-resume", "pid": os.getpid(), "status": "running",
+                        "metadata": {"sessionID": sid}, "command": "bash oc_self_resume.sh"},
+    }
+    deleted, interrupted = [], []
+    class Peer(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+        def reply(self, value):
+            body = json.dumps({"data": value}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            route = urlsplit(self.path)
+            if route.path == "/api/debug/location":
+                self.reply([{"directory": "/joined fixture"}])
+            elif route.path == "/api/shell":
+                assert parse_qs(route.query)["location[directory]"] == ["/joined fixture"]
+                self.reply(list(shells.values()))
+            elif route.path == f"/api/session/{sid}/inbox":
+                self.reply([])
+            elif route.path == "/api/session/active":
+                self.reply({sid: {"type": "busy"}})
+            else:
+                self.send_error(404)
+        def do_DELETE(self):
+            route = urlsplit(self.path)
+            assert parse_qs(route.query)["location[directory]"] == ["/joined fixture"]
+            shell = route.path.removeprefix("/api/shell/")
+            deleted.append(shell)
+            shells.pop(shell)
+            self.reply({})
+        def do_POST(self):
+            assert self.path == f"/api/session/{sid}/interrupt"
+            interrupted.append(sid)
+            self.reply({})
+    peer = ThreadingHTTPServer(("127.0.0.1", 0), Peer)
+    thread = threading.Thread(target=peer.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(oc_client, "OPENCODE_BASE", f"http://127.0.0.1:{peer.server_port}")
+    monkeypatch.setattr(oc_client, "_auth", "Basic fixture")
+    monkeypatch.setenv("OC_ENGINE_SENDS", "on")
+    old = close_card(sid, lifetime_class="conductor", process_state="none", program=P)
+    new = close_card(successor, lifetime_class="conductor", process_state="none", program=P)
+    old["settled_since"] = new["settled_since"] = None
+    store = make_meta_store(sessions=[old, new], programs=[{"handle": P, "kind": "full"}],
+        tenures=[{"program": P, "number": 1, "session": sid, "state": "closed"},
+                 {"program": P, "number": 2, "session": successor, "state": "open"}])
+    meta, door = Meta(store, feeds={}, clock=lambda: T0), Door(store)
+    close = Close(store, meta=meta, door=door, clock=lambda: T0)
+    meta._closes = close
+    close.read_holds = Room.over(store, meta=meta, door=door, clock=lambda: T0).holds
+    async def scenario():
+        step(close)
+        await until(lambda: all(f.done() for f in close._pending.values()))
+        step(close, T0 + 5)
+        assert sorted(deleted) == ["wait-one", "wait-two"]
+        assert list(shells) == ["self-resume"] and interrupted == []
+        assert for_session(store, sid)[0]["state"] == "admitted"
+        await until(lambda: all(f.done() for f in close._pending.values()))
+        shells.pop("self-resume")  # the calling shell exits normally, never through DELETE
+        step(close, T0 + 30)
+        await until(lambda: all(f.done() for f in close._pending.values()))
+        step(close, T0 + 35)
+        [row] = for_session(store, sid)
+        assert row["mode"] == "handover" and row["state"] == "released"
+        assert interrupted and set(interrupted) == {sid} and "self-resume" not in deleted
+        assert not for_session(store, successor)
+    try:
+        asyncio.run(scenario())
+    finally:
+        if door._lifecycle_pool is not None:
+            door._lifecycle_pool.shutdown(wait=True)
+        peer.shutdown()
+        peer.server_close()
+        thread.join()
+        store.close()

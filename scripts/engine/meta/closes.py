@@ -454,8 +454,17 @@ class Close:
         return _memo(self.store, "health")
 
     def _candidate_page(self):
+        """Include cold current cards whose unknown work has not yet yielded a lifecycle value."""
         cursor = _memo(self.store, "candidate_cursor")
-        return index.sessions(self.store, state=("starting", "open"), limit=PAGE, cursor=cursor)
+        where = "(state IN ('starting','open') OR state IS NULL)"
+        args = []
+        if cursor:
+            age, sid = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
+            where += " AND (COALESCE(recency,created,0),id) < (?,?)"
+            args.extend((age, sid))
+        rows = self.store.read("SELECT id FROM meta_sessions WHERE " + where +
+                               " ORDER BY COALESCE(recency,created,0) DESC,id DESC LIMIT ?", (*args, PAGE))
+        return index.sessions(self.store, ids=[row["id"] for row in rows], limit=PAGE)
 
     @staticmethod
     def _opencode_ready(card, retired_at, now, *, shell_witness=None):
@@ -503,7 +512,7 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded 64-row close and candidate pages each keeper pass. Reconcile matching-generation release and preemption witnesses before handover and strict automatic admission; retain pending actuator receipts across intermediate closing publications without rolling absence or timeout backward; seed readbacks and releases hold zero slots under per-runtime cap 4 pacing.,
+    #   comment=Advance bounded 64-row close and candidate pages each keeper pass, including cold current cards with unknown work for honest collection diagnostics. Reconcile generation release and preemption witnesses before strict automatic or handover admission; retain pending receipts across closing publications without rolling absence or timeout backward; seed and release work hold zero slots.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
         """Level-triggered A–E pass; poll final actuator receipts even after an intermediate closing publication."""
