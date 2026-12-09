@@ -33,7 +33,7 @@ STATUS_METHODS = frozenset({
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn. Start builds the host's environment (service_env.service_environment: the user manager, the inventory's declared names, a built PATH) and passes it, running the host on the python3 that PATH resolves; a serve started by any other route replaces itself once with that environment before any lock, fork or socket. Serve forks the Reader parent before Host so children retain that bound commit's modules; failure receipts record startup source.,
+#   comment=Starts or serves the bound published snapshot's host file carrying host.lock through detached spawn, forwarding hidden test-host-only --_test-config-dir (refused on production STATE_ROOT in Host.__init__) so isolated test hosts keep Claude transcripts outside ~/.claude/projects/. Start builds the host's environment (service_env.service_environment) and passes it; serve replaces itself once with that environment before any lock, fork or socket and forks the Reader parent before Host; failure receipts record startup source.,
 # ]
 def main(*, fork_parent=False):
     """``fork_parent``: only the program's own entry (``python claude_host.py serve``) forks the Reader's fork parent;
@@ -52,6 +52,8 @@ def main(*, fork_parent=False):
     parser.add_argument('--env-built', action='store_true', help=argparse.SUPPRESS)
     # Test/measurement-only grace override (P2 §4.13 N3; JSON number or {class: seconds}).
     parser.add_argument('--_grace-override', default=None, help=argparse.SUPPRESS)
+    # Test-host-only isolated Claude config directory (U-Usage B3; refused on production STATE_ROOT).
+    parser.add_argument('--_test-config-dir', type=Path, default=None, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('serve', help='foreground service; stdin/pane are not its lifetime')
     commands.add_parser('start', help='explicit detached start; does not reuse/restart any existing host')
@@ -85,7 +87,8 @@ def main(*, fork_parent=False):
             grace_override = json.loads(args._grace_override) if args._grace_override is not None else None
             asyncio.run(Host(args.state_root, args.socket_path, silence_threshold=args.silence_threshold,
                 grace_override=grace_override,
-                host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token).serve())
+                host_lock_fd=args._host_lock_fd, operation_id=args.operation_id, start_token=args.start_token,
+                test_config_dir=args._test_config_dir).serve())
         elif args.command == 'start':
             root = private_dir(args.state_root)
             with start_admission(root, args.operation_id):
@@ -106,6 +109,7 @@ def main(*, fork_parent=False):
                         '--socket-path', str(args.socket_path), '--state-root', str(root),
                         '--silence-threshold', str(args.silence_threshold),
                         *(['--_grace-override', args._grace_override] if args._grace_override is not None else []),
+                        *(['--_test-config-dir', str(args._test_config_dir)] if args._test_config_dir is not None else []),
                         '--_host-lock-fd', str(lock_fd),
                         *(['--_reader', args._reader] if args._reader else []),
                         *(['--operation-id', args.operation_id] if args.operation_id else []),

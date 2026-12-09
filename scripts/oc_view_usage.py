@@ -16,6 +16,8 @@ import time
 import oc_posture as posture
 from oc_running import program_handle
 from engine.meta.rules import program_of_row
+from usage_db_sources import (birth_lane_owner, lane_display_name, normalize_lane_key,
+                              standing_row_lanes, unique_default_row_lanes)
 
 DEFAULT_WINDOW = "6h"
 FAMILY_NAMES = {
@@ -23,11 +25,13 @@ FAMILY_NAMES = {
     "go": "Go / DeepSeek", "openrouter": "OpenRouter", "ollama": "Ollama", "cmdcode": "Command Code",
     "opendesign": "Open Design", "other": "Unknown provider",
 }
-LANE_NAMES = {
-    "managers": "Manager conversations", "forks": "Forks and forklifts", "inbox": "Inbox agent",
-    "allocator": "Allocator agent", "boom": "Boom seats", "unattributed": "Unattributed",
-}
+# Frozen historical pre-cutover standing-seat sockets (before birth-stamped accounting_owner).
 STANDING_ROOTS = {"[ap:HL3H4P]": "inbox", "[ap:4KTEAO]": "allocator", "[ap:DMSHD5]": "allocator"}
+
+
+def lane_title(key: str) -> str:
+    """Display title for any non-program lane key (compatibility lanes, standing_roles.toml, or birth-stamped owners)."""
+    return lane_display_name(key)
 
 
 def _iso(at):
@@ -44,20 +48,30 @@ def _program(root, stamp, kind):
 
 
 def _lane(call):
-    lane = posture.outside_lane(call["program_root"])
-    if lane == "Managers":
+    root = str(call["program_root"] or "")
+    if root.startswith("manager:"):
         return "managers"
-    if lane == "forks":
+    if root.startswith("job:manager:"):
         return "forks"
-    if lane == "Manager jobs":
-        socket = call["program_root"].split(":", 3)[-1]
+    owner = birth_lane_owner(call.get("accounting_owner"))
+    if owner is None and root.startswith("lane:"):
+        owner = birth_lane_owner(root.removeprefix("lane:"))
+    if owner:
+        return normalize_lane_key(owner)
+    # Pre-cutover legacy fallbacks only when no birth-stamped accounting_owner is present.
+    if root.startswith("job:manager-label:"):
+        socket = root.split(":", 3)[-1]
         if socket in STANDING_ROOTS:
             return STANDING_ROOTS[socket]
     code = (call["row_code"] or "").upper()
-    if code in ("MGR_TOOL.INBOX", "MGR_TOOL.ALLOCATOR"):
-        return code.split(".")[-1].lower()
+    standing = standing_row_lanes()
+    if code in standing:
+        return standing[code]
+    default_rows = unique_default_row_lanes()
+    if code in default_rows:
+        return default_rows[code]
     launcher = call["stamp_launcher"] or ""
-    if code in ("MGR_TOOL.BOOM", "MGR_TOOL.FINDER") or launcher.startswith(("oc_view.", "oc_view_find.")):
+    if launcher.startswith(("oc_view.", "oc_view_find.")):
         return "boom"
     return "unattributed"
 
@@ -220,7 +234,7 @@ def build_usage(conn, start, end, program=None):
     rates = point_rates(conn, end, window)
     entries = [
         {"kind": kind, "program": key if kind == "program" else None, "lane": key if kind == "lane" else None,
-         "title": names[key] if kind == "program" else LANE_NAMES[key], **_project(costs, rates)}
+         "title": names[key] if kind == "program" else lane_title(key), **_project(costs, rates)}
         for (kind, key), costs in rows.items()
     ]
     entries.sort(key=lambda row: (-(row["total"]["points"] or 0.0), -(row["total"]["usd_without_points"] or 0.0),
@@ -317,9 +331,9 @@ def render(report):
 
 # @beacon[
 #   id=oc-view-usage@run_usage,
-#   slice_labels=opc-basic,opc-boom,
+#   slice_labels=opc-basic,opc-boom,opc-data-map,
 #   kind=ast,
-#   comment=Read one local ledger snapshot for a named time window, with Posture's points, recorded forklift links, program titles, Manager lanes, freshness and totals. A program filter adds the role split. Text and JSON use the same report; no model, agent or rebuild.,
+#   comment=Read one local ledger snapshot for a named time window, with Posture's points, recorded forklift links, program titles, birth-stamped non-program lanes (with standing_roles.toml and session_kinds.toml display/fallback names, never re-attributing past rows), freshness and totals. A program filter adds the role split. Text and JSON use the same report; no model, agent or rebuild.,
 # ]
 def run_usage(argv) -> int:
     """Route the usage view without starting or reading live sessions."""
