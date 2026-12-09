@@ -1,0 +1,580 @@
+"""W1-E acceptance T, P2/P3: Room owns membership; native adapters enrich display.
+
+Contract: Q9GZBU Dispositions 2, 4, 5, 7, and 8; MasterSpec T938KJ section 6 W1-E.
+Local transcript controls stay in their existing tests rather than being copied here.
+"""
+import scratch_settings  # noqa: F401
+
+import ast
+from copy import deepcopy
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from test_w1e_guard7_and_cards import (
+    BASE, PROGRAM, ROOT, SOCKET, T0, execution, room_app,
+)
+from engine.meta import index, rules
+import session_card
+from claude_reader import ClaudeReader
+from claude_glance import ClaudeGlance
+from opencode_programs import GLANCE_MESSAGES, OpenCodePrograms, glance_messages
+from test_claude_list import full
+from test_universe_inventory import FakeOpenCode, session as native_session
+from test_view_writer import (
+    Client, NODES, SID as WRITER_SID, chain, message, seat, tool,
+)
+from view_writer import WriterSources, resolve_writer, writing_call
+
+
+def claude_record(sid, *, program=PROGRAM, parent=None, role="worker", age=60, title=None):
+    """Reuse the existing native card fixture with a caller-chosen canonical execution ID."""
+    from test_card_map import claude_record as original
+
+    row = original(1, manager=role == "Manager", label=title or sid)
+    row.update(
+        execution_id=sid, native_uuid=sid[3:], role=role, program=program, parent=parent,
+        first_launched_at=T0 - age, last_activity_at=T0 - age,
+    )
+    row["labels"].update(program=program, parent_seat=parent, kind="manager" if role == "Manager" else role)
+    return row
+
+
+def neon_record(sid, *, program=PROGRAM, parent=None, role="worker", age=60, title=None):
+    from test_card_map import neon_record as original
+
+    row = original(1, label=title or sid)
+    row.update(
+        execution_id=sid, host_uuid=sid[4:], role=role, program=program, parent=parent,
+        first_launched_at=T0 - age, last_activity_at=T0 - age,
+        agent="manager-neon-xhigh" if role == "Manager" else "quick-worker",
+    )
+    row["labels"].update(program=program, parent_seat=parent, kind="manager" if role == "Manager" else role)
+    return row
+
+
+def used(rig, name, explanation):
+    assert rig.calls[name], explanation
+    return rig.calls[name]
+
+
+def evidence_rows(rig):
+    return {row["key"]: row for side in rig.evidence.snapshot() for row in side if "key" in row}
+
+
+def copy_messages(count=3):
+    """Native conversation-copy messages, consumed by the original Room.turns implementation."""
+    return [
+        {
+            "id": f"msg_copy_{n}", "type": "assistant",
+            "time": {"created": (T0 + n) * 1000},
+            "content": [{"type": "text", "text": f"Fixture answer {n}"}],
+        }
+        for n in range(count)
+    ]
+
+
+def install_copy(monkeypatch, messages=None, *, unavailable=False):
+    """Only the outer copy reader is inert; the real Room selection and envelope still run."""
+    import oc_claude_view
+
+    messages = deepcopy(copy_messages() if messages is None else messages)
+    calls = []
+
+    def conversation(sid, **kwargs):
+        calls.append((sid, dict(kwargs)))
+        if unavailable:
+            raise oc_claude_view.CopyUnavailable("Fixture conversation copy is unavailable")
+        return {
+            "sid": sid, "copy": "History", "label": "Fixture recorded copy", "notes": [],
+            "messages": deepcopy(messages), "row": {},
+        }
+
+    monkeypatch.setattr(oc_claude_view, "conversation", conversation)
+    return calls
+
+
+def test_L01_room_inventory_discovers_non_manager_neon_roles_across_every_page(room_app):
+    rig = room_app
+    rig.program()
+    cc = execution("claude", 10)
+    rig.session(cc)
+    native_neon, wanted = [], set()
+    for n in range(26):
+        sid = execution("antigravity", 100 + n)
+        role = ("conductor", "worker", "helper", "standing.watch")[n % 4]
+        rig.session(sid, kind="standing" if role == "standing.watch" else role, role=role)
+        native_neon.append(neon_record(sid, role=role))
+        wanted.add(sid)
+    manager = execution("antigravity", 200)
+    rig.session(manager, program=None, kind="manager", role="Manager")
+    native_neon.append(neon_record(manager, program=None, role="Manager"))
+    facade, _ = rig.facade([claude_record(cc)], native_neon)
+    rig.clear_calls()
+    facade.claude_list.follow()
+    rows, answer = full(facade)
+    calls = used(rig, "sessions", "L01: ClaudeList still bypasses Room.sessions and selects only Neon Managers")
+    neon_pages = [result for _, kw, result in calls if kw.get("backend") == "antigravity"]
+    assert neon_pages and any(page["has_more"] for page in neon_pages)
+    assert wanted <= {row["executionId"] for row in rows}
+    assert cc in {row["executionId"] for row in rows}
+    assert answer["schemaVersion"] == 1
+    assert all(row.get("backend") == "antigravity" for row in rows if row["executionId"] in wanted)
+    managers, _ = full(facade, role="Manager")
+    assert {row["executionId"] for row in managers} == {manager}
+
+
+def test_L02_room_membership_overrides_native_placement_and_closes_old_parent_units(room_app):
+    rig = room_app
+    rig.program()
+    parent, child = execution("claude", 20), execution("antigravity", 21)
+    rig.session(parent, kind="conductor", role="conductor", created=T0 - 200 * 86400)
+    rig.session(child, parent=parent, kind="helper", role="helper", created=T0 - 86400)
+    facade, _ = rig.facade(
+        [claude_record(parent, program="[ap:WRONG1]", role="conductor", age=200 * 86400)],
+        [neon_record(child, program="[ap:WRONG1]", parent=None, role="helper", age=86400)],
+    )
+    rig.clear_calls()
+    facade.claude_list.follow()
+    rows, _ = full(facade)
+    used(rig, "sessions", "L02: membership still comes from native inventory rather than Room")
+    assert {parent, child} <= {row["executionId"] for row in rows}
+    evidence = evidence_rows(rig)
+    assert evidence["claude:" + parent]["program"] == "PROG01"
+    assert evidence["antigravity:" + child]["program"] == "PROG01"
+    assert evidence["antigravity:" + child]["parent_key"] == "claude:" + parent
+
+
+def test_L03_real_room_changes_pages_publish_current_additions_moves_and_removals(room_app):
+    rig = room_app
+    rig.program()
+    rig.program("OTHER1")
+    keep, remove, added = execution("claude", 30), execution("claude", 31), execution("antigravity", 32)
+    rig.session(keep)
+    rig.session(remove)
+    rig.event(keep)
+    facade, _ = rig.facade([claude_record(keep), claude_record(remove)])
+    facade.claude_list.follow()
+    _, first = full(facade)
+    rig.session(keep, program="[ap:OTHER1]", phase="waiting")
+    rig.remove_session(remove)
+    rig.session(added, parent=keep, program="[ap:OTHER1]")
+    for n in range(105):
+        rig.event(keep if n % 2 else added, kind="leg.changed", program="[ap:OTHER1]")
+    rig.event(remove, kind="seat.ended")
+    rig.clear_calls()
+    facade.claude_list.follow()
+    delta = facade.sessions(storeRef=facade.store_ref, since=first["version"])
+    calls = used(rig, "changes", "L03: follow still drains host feeds rather than real Room.changes")
+    assert any(answer["has_more"] for _, _, answer in calls)
+    assert delta["schemaVersion"] == 1 and delta["delta"] is True
+    assert added in {row["executionId"] for row in delta["sessions"]}
+    assert remove in delta["removed"]
+    assert evidence_rows(rig)["claude:" + keep]["program"] == "OTHER1"
+    assert evidence_rows(rig)["antigravity:" + added]["parent_key"] == "claude:" + keep
+
+
+@pytest.mark.parametrize("reset", ["retention", "backward_head", "replacement"])
+def test_L04_room_reset_or_store_replacement_performs_a_clean_inventory_refill(room_app, reset):
+    rig = room_app
+    rig.program()
+    old, new = execution("claude", 40), execution("claude", 41)
+    rig.session(old)
+    for _ in range(4):
+        head = rig.event(old)
+    facade, _ = rig.facade([claude_record(old)])
+    facade.claude_list.follow()
+    before, first = full(facade)
+    assert old in {row["executionId"] for row in before}
+    if reset == "replacement":
+        previous_inode = rig.path.stat().st_ino
+        rig.replace_store(new)
+        assert rig.path.stat().st_ino != previous_inode
+    else:
+        rig.remove_session(old)
+        rig.session(new)
+        if reset == "retention":
+            for _ in range(12):
+                rig.event(new)
+            with rig.writer.write("engine") as tx:
+                tx.execute("DELETE FROM engine_events WHERE id<=?", (head + 2,))
+            assert rig.room().changes(since=head)["data"]["reset"] is True
+        else:
+            with rig.writer.write("engine") as tx:
+                tx.execute("DELETE FROM engine_events")
+                tx.execute(
+                    "INSERT INTO engine_events(id,at,kind,module,session,program,body) VALUES (1,?,?,?,?,?,?)",
+                    (T0, "seat.started", "meta", new, PROGRAM, "{}"),
+                )
+            probe = rig.room().changes(since=head)
+            assert probe["data"]["head"] < head and probe["data"]["reset"] is False
+    rig.clear_calls()
+    facade.claude_list.follow()
+    after = facade.sessions(storeRef=facade.store_ref, since=first["version"])
+    assert rig.calls["sessions"], "L04: the Room reset did not trigger a real inventory refill"
+    assert after["delta"] is False
+    assert new in {row["executionId"] for row in after["sessions"]}
+    assert old not in {row["executionId"] for row in after["sessions"]}
+
+
+def test_L05_exact_lookup_uses_room_session_for_a_host_absent_neon_worker(room_app):
+    rig = room_app
+    rig.program()
+    sid = execution("antigravity", 50)
+    rig.session(sid, kind="worker", role="worker", socket=SOCKET)
+    rig.leg(dispatched=T0 - 100)
+    facade, _ = rig.facade()
+    rig.clear_calls()
+    row = facade.claude_list.lookup(sid)
+    calls = used(rig, "session", "L05: exact lookup still uses only seat_turn.card and never Room.session")
+    assert any(args == (sid,) for args, _, _ in calls)
+    assert row is not None and row["executionId"] == sid and row["backend"] == "antigravity"
+    assert row["role"] == "worker"
+
+
+@pytest.mark.parametrize("fault", ["missing_card", "unknown_card", "silent_backend"])
+def test_L06_unknown_room_lifecycle_stays_visible_but_never_becomes_live_or_idle(room_app, fault):
+    rig = room_app
+    rig.program()
+    sid = execution("claude", 60)
+    rig.session(sid, card=fault != "missing_card", phase="unknown" if fault == "unknown_card" else "running")
+    if fault == "silent_backend":
+        with rig.writer.write("meta") as tx:
+            index.set_silent(tx, "claude", "Fixture source is silent", now=T0)
+    assert rig.room().session(sid, index_only=True)["data"]["state"] == "unknown"
+    facade, _ = rig.facade([claude_record(sid)])
+    facade.claude_list.watch_card(sid)
+    rig.clear_calls()
+    facade.claude_list.follow()
+    rows, _ = full(facade)
+    assert sid in {row["executionId"] for row in rows}, "L06: unknown liveness must not hide a readable inventory row"
+    evidence = evidence_rows(rig)["claude:" + sid]
+    assert evidence["live"] is False, "L06: native enrichment overrode Room's unknown lifecycle"
+    card = facade.claude_list.card_for(sid)
+    assert isinstance(card, dict) and session_card.phase(card) == "unknown"
+
+
+def test_O01_opencode_programs_use_room_membership_and_keep_native_browser_ids(room_app):
+    rig = room_app
+    rig.program()
+    parent = execution("antigravity", 70)
+    rig.session(parent, kind="conductor", role="conductor")
+    rows, wanted = [], set()
+    for n in range(26):
+        sid = execution("opencode", 70 + n)
+        rig.session(sid, parent=parent)
+        native = native_session(n, days=1, core="WRONG1")
+        native["id"] = sid
+        rows.append(native)
+        wanted.add(sid)
+    work = []
+    reader = OpenCodePrograms(
+        request=FakeOpenCode(rows), clock=lambda: rig.now, spawn=work.append, universe_state=rig.evidence,
+    )
+    rig.clear_calls()
+    answer = reader.programs(view="all")
+    while work:
+        work.pop(0)()
+    answer = reader.programs(view="all")
+    used(rig, "sessions", "O01: OpenCodePrograms still uses native enumeration as its inventory authority")
+    assert any(kw.get("sessions") is True for _, kw, _ in rig.calls["program"]), (
+        "O01: program membership did not pass through real Room.program(..., sessions=True)"
+    )
+    assert answer["schemaVersion"] == 1 and answer["backend"] == "opencode" and answer["status"] == "complete"
+    assert {row["id"] for row in answer["sessions"]} == wanted
+    assert all(row["program"] == "PROG01" and row.get("parent") == parent for row in answer["sessions"])
+    assert all(row["id"].startswith("ses_") for row in answer["sessions"])
+    assert all(row["key"].startswith("opencode:ses_") for row in rig.evidence.snapshot()[1])
+
+
+def test_O02_room_inventory_preserves_week_month_all_and_whole_old_program_units(room_app):
+    rig = room_app
+    rig.program()
+    entries = [
+        (execution("opencode", 100), 1, None),
+        (execution("opencode", 101), 20, None),
+        (execution("opencode", 102), 200, None),
+        (execution("opencode", 103), 200, "PROG01"),
+        (execution("opencode", 104), 1, "PROG01"),
+    ]
+    native = []
+    for n, (sid, days, core) in enumerate(entries):
+        rig.session(sid, program=f"[ap:{core}]" if core else None, created=T0 - days * 86400)
+        row = native_session(n, days=days, core=core)
+        row["id"] = sid
+        native.append(row)
+    reader = OpenCodePrograms(
+        request=FakeOpenCode(native), clock=lambda: rig.now, spawn=lambda work: work(), universe_state=rig.evidence,
+    )
+    ids = [entry[0] for entry in entries]
+    expected = {
+        "week": {ids[0], ids[3], ids[4]},
+        "month": {ids[0], ids[1], ids[3], ids[4]},
+        "all": set(ids),
+    }
+    for view, wanted in expected.items():
+        answer = reader.programs(view=view)
+        assert {row["id"] for row in answer["sessions"]} == wanted
+        assert answer["windowDays"] == (
+            rig.settings.view_window_days if view == "week" else
+            rig.settings.view_wide_window_days if view == "month" else None
+        )
+
+
+def writer_index(messages, *, created=10):
+    """Reuse the actual existing native conversation projection for optional writer enrichment."""
+    from opencode_conversation import Message, build_rows
+
+    wrapped = [Message(row, json.dumps(row)) for row in messages]
+    return SimpleNamespace(
+        session={"time": {"created": created * 1000}},
+        messages=wrapped, rows=build_rows(WRITER_SID, wrapped), epoch="w1e-fixture",
+    )
+
+
+@pytest.mark.parametrize("ownership", ["socket", "program", "manager"])
+@pytest.mark.parametrize("lifecycle", ["known", "unknown"])
+def test_W01_real_room_owns_writer_candidates_without_changing_structural_precedence(room_app, monkeypatch, ownership, lifecycle):
+    rig = room_app
+    import oc_client
+    import oc_seat
+
+    monkeypatch.setattr(oc_client, "oc_sessions", lambda: [])
+    monkeypatch.setattr(oc_seat, "socket_rows", lambda *a, **kw: [])
+    sid = WRITER_SID
+    phase = "unknown" if lifecycle == "unknown" else "done"
+    rig.program()
+    if ownership == "socket":
+        rig.session(sid, socket="[ap:G47T06]", created=10, phase=phase)
+        rig.leg("[ap:G47T06]", dispatched=5)
+        client, handle = Client(), "[ap:3OXL1Q]"
+        method = "socket"
+    elif ownership == "program":
+        rig.session(sid, kind="conductor", role="conductor", created=10, phase=phase)
+        with rig.writer.write("meta") as tx:
+            index.put_tenures(tx, PROGRAM, [{"number": 1, "session": sid, "state": "running", "since": 10}])
+        client = Client(chain("Root", "[ap:PROG01] Program #prog-root", "[ap:LEAF01] Report"), created=15)
+        handle, method = "[ap:LEAF01]", "tenures"
+    else:
+        sid = execution("claude", 120)
+        rig.session(sid, program=None, kind="manager", role="Manager", title="Manager-Session-254", created=10, phase=phase)
+        facade, _ = rig.facade([claude_record(sid, program=None, role="Manager", title="Manager-Session-254")])
+        client = Client(chain("Root", "Manager-Session-254 #wfy-ns--local ⚓", "[ap:LEAF01] Note"))
+        handle, method = "[ap:LEAF01]", "sessions"
+    sources = WriterSources(facade if ownership == "manager" else None)
+    # Ownership and resolution stay real; the already-tested native viewer descriptor is an outer boundary here.
+    monkeypatch.setattr(sources, "writing", lambda candidate, node: [])
+    monkeypatch.setattr(
+        sources, "turn",
+        lambda candidate, write: (
+            {"session": {"descriptor": {"identity": candidate["id"]}}, "seq": 0, "readOnly": True},
+            "empty-or-indexing",
+        ),
+    )
+    rig.clear_calls()
+    answer = resolve_writer(handle, client, sources)
+    if ownership == "program":
+        assert rig.calls["tenures"] or any(
+            kw.get("sessions") is True for _, kw, _ in rig.calls["program"]
+        ), "W01: writer ownership still bypasses Room tenures or program membership"
+    else:
+        used(rig, method, "W01: writer ownership still bypasses the indexed Room owner")
+    assert answer["found"] and answer["via"] == ownership and answer["chosen"]["id"] == sid
+    assert answer["ambiguous"] is False and answer["turn"]["readOnly"] is True
+    if ownership != "manager":
+        sources.candidate("opencode", sid)
+        assert any(args == (sid,) for args, _, _ in rig.calls["session"])
+
+
+@pytest.mark.parametrize("native_available", [True, False])
+def test_W02_room_turns_supply_all_proved_writes_even_without_native_http(room_app, monkeypatch, native_available):
+    rig = room_app
+    rig.program()
+    rig.session(WRITER_SID, socket="[ap:G47T06]", created=10)
+    messages = [
+        message(tool(), at=30, mid="msg_early_write"),
+        message(tool("read"), at=31, mid="msg_read"),
+        message(tool(status="error"), at=32, mid="msg_failed"),
+        message(tool(handle="[ap:OTHER1]"), at=33, mid="msg_other"),
+    ]
+    messages += [message({"type": "text", "text": "No write here"}, at=40 + n, mid=f"msg_plain_{n}") for n in range(201)]
+    messages.append(message(tool(), at=300, mid="msg_latest_write"))
+    install_copy(monkeypatch, messages)
+    sources = WriterSources()
+    native = writer_index(messages)
+    if native_available:
+        sources._indexes[WRITER_SID] = native
+    else:
+        def unavailable(candidate):
+            raise OSError("Fixture OpenCode HTTP is unavailable")
+        monkeypatch.setattr(sources, "index", unavailable)
+    rig.clear_calls()
+    try:
+        writes = sources.writing(seat(), NODES[1])
+    except OSError as error:
+        pytest.fail(f"W02: the native-only writer cannot use the readable Room copy: {error}", pytrace=False)
+    calls = used(rig, "turns", "W02: writer inspection still bypasses Room.turns")
+    assert any(kw.get("body") is True and kw.get("include_tool_bodies") is True for _, kw, _ in calls)
+    assert any(answer["has_more"] for _, _, answer in calls)
+    assert [write["key"] for write in writes] == [
+        f"item:opencode:{WRITER_SID}@msg_latest_write/call_1",
+        f"item:opencode:{WRITER_SID}@msg_early_write/call_1",
+    ]
+    if native_available:
+        expected = writing_call(messages, NODES[1], created=10)
+        assert [write["writtenAt"] for write in writes] == [write["writtenAt"] for write in expected]
+        turn, position = sources.turn(seat(), writes[0])
+        assert turn["readOnly"] is True and turn["key"] == writes[0]["key"] and position == "writing-call"
+
+
+def test_W03_copy_unavailable_is_disclosed_in_resolved_writer_warnings(room_app, monkeypatch):
+    rig = room_app
+    import oc_client
+    import oc_seat
+
+    rig.program()
+    rig.session(WRITER_SID, socket="[ap:G47T06]", created=10)
+    rig.leg("[ap:G47T06]", dispatched=5)
+    install_copy(monkeypatch, unavailable=True)
+    monkeypatch.setattr(oc_client, "oc_sessions", lambda: [{"id": WRITER_SID}])
+    monkeypatch.setattr(oc_seat, "socket_rows", lambda *a, **kw: [(10000, WRITER_SID, "?", "seat", WRITER_SID)])
+    sources = WriterSources()
+    sources._indexes[WRITER_SID] = writer_index([])
+    rig.clear_calls()
+    answer = resolve_writer("[ap:3OXL1Q]", Client(), sources)
+    used(rig, "turns", "W03: writer resolution never asks Room for its unavailable copy")
+    assert any("copy_unavailable" in str(warning) for warning in answer["warnings"])
+    assert "unavailable" in answer["candidates"][0]["callsNote"].lower()
+
+
+@pytest.mark.parametrize("copy_state", ["readable", "unknown_liveness", "unavailable", "partial"])
+def test_G02_no_local_transcript_glance_projects_real_room_turns(room_app, monkeypatch, copy_state):
+    rig = room_app
+    sid = execution("claude", 140)
+    rig.session(sid, phase="unknown" if copy_state == "unknown_liveness" else "done")
+    messages = copy_messages(25 if copy_state == "partial" else 3)
+    if copy_state == "partial":
+        for row in messages[:-3]:
+            row["content"] = [{"type": "text", "text": ""}]
+    install_copy(monkeypatch, messages, unavailable=copy_state == "unavailable")
+    glance = ClaudeGlance(ClaudeReader([]), clock=lambda: 100.0)
+    rig.clear_calls()
+    answer = glance.glance(sid[3:])
+    calls = used(rig, "turns", "G02: a missing local transcript never falls through to real Room.turns")
+    assert any(args == (sid,) and kw.get("body") is True for args, kw, _ in calls)
+    if copy_state == "unavailable":
+        assert answer == {
+            "schemaVersion": 1, "backend": "claude", "status": "unavailable", "uuid": sid[3:],
+            "error": "Fixture conversation copy is unavailable",
+        }
+    else:
+        last = len(messages) - 1
+        expected_messages = glance_messages(
+            ("assistant", T0 + n, f"Fixture answer {n}") for n in reversed(range(last - 2, last + 1))
+        )
+        count = min(GLANCE_MESSAGES * 4, len(messages))
+        assert answer == {
+            "schemaVersion": 1, "backend": "claude", "status": "complete", "uuid": sid[3:],
+            "messages": expected_messages, "call": None, "lastAt": T0 + last, "model": None,
+            "partial": copy_state == "partial",
+            "read": {"mode": "room", "bytes": 0, "window": count, "size": count, "ms": 0.0},
+        }
+
+
+@pytest.mark.parametrize("copy_state", ["readable", "unknown_liveness", "unavailable", "paged", "fork"])
+def test_F01_no_local_ledger_turns_route_projects_room_facts_without_inventing_native_calls(room_app, monkeypatch, copy_state):
+    rig = room_app
+    sid = execution("claude", 150)
+    rig.session(sid, phase="unknown" if copy_state == "unknown_liveness" else "done")
+    count = 150 if copy_state == "paged" else 3
+    messages = copy_messages(count)
+    install_copy(monkeypatch, messages, unavailable=copy_state == "unavailable")
+    boundary = None
+    reader = ClaudeReader([])
+    if copy_state == "fork":
+        record = claude_record(sid, age=1)
+        record["labels"]["kind"] = "fork"
+        record["first_launched_at"] = T0 + 1
+        reader, _ = rig.facade([record])
+        reader.claude_list.follow()
+        boundary = rules.fork_boundary_epoch(reader.claude_list.snapshot.records.get(sid))
+        assert boundary == T0 + 1
+    httpd = rig.http(reader)
+    rig.clear_calls()
+    status, answer = rig.get(httpd, "/api/claude/turns?uuid=" + sid[3:])
+    calls = used(rig, "turns", "F01: the explicit turns route still returns only its native ledger")
+    assert status == 200 and set(answer) == {"schemaVersion", "backend", "uuid", "turnFacts"}
+    assert answer["schemaVersion"] == 1 and answer["backend"] == "claude" and answer["uuid"] == sid[3:]
+    assert all(args == (sid,) for args, _, _ in calls)
+    if copy_state == "unavailable":
+        assert answer["turnFacts"] is None
+    else:
+        low = boundary if boundary is not None else T0
+        assert answer["turnFacts"] == {
+            "status": "complete", "records": 0, "models": [], "levels": [],
+            "modelsComplete": False, "levelsComplete": False,
+            "firstAt": low, "lastAt": T0 + count - 1,
+        }
+        if copy_state == "paged":
+            assert any(result["has_more"] for _, _, result in calls)
+            assert any(kw.get("cursor") is not None for _, kw, _ in calls)
+
+
+def function_ast(text, name, owner=None):
+    tree = ast.parse(text)
+    body = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner).body if owner else tree.body
+    return ast.dump(next(node for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name),
+                    include_attributes=False)
+
+
+def test_E01_protected_python_send_projections_and_browser_sources_are_untouched():
+    for path, owner, name in [
+        ("transcription-pane/claude_live.py", "ClaudeFacade", "_live_state"),
+        ("transcription-pane/claude_live.py", "ClaudeFacade", "_activity"),
+        ("transcription-pane/server.py", None, "_project_card_state"),
+    ]:
+        original = subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT, text=True)
+        current = (ROOT / path).read_text(encoding="utf-8")
+        assert function_ast(current, name, owner) == function_ast(original, name, owner), (
+            f"E01: the protected Send projection changed: {name}"
+        )
+    result = subprocess.run(
+        ["git", "diff", "--exit-code", BASE, "--", "transcription-pane/static/app.js", "transcription-pane/static/m.js"],
+        cwd=ROOT, capture_output=True, text=True, timeout=20,
+    )
+    assert result.returncode == 0, "E01: W1-E must leave both browser Send implementations untouched"
+
+
+@pytest.mark.parametrize("phase", ["unknown", "running", "waiting", "closed", "gone"])
+def test_E01_card_state_keeps_native_send_and_activity_facts_without_a_new_busy_gate(room_app, phase):
+    rig = room_app
+    from fixtures.w1_fixtures import make_card1
+    from claude_live import _card_to_record
+    import server
+
+    sid = execution("antigravity", 160)
+    facade, _ = rig.facade()
+    card = make_card1(
+        sid, phase="done" if phase == "closed" else phase, lifetime_class="manager",
+        role="Manager", owner_gone=phase == "closed", close_state="closed" if phase == "closed" else None,
+    )
+    card["generation"] = 1
+    base = neon_record(sid, program=None, role="Manager")
+    card["account"] = deepcopy(base["account"])
+    projected = server._project_card_state(facade, sid, card, base=base)
+    gate = session_card.may_send(card)
+    assert projected["phase"] == session_card.phase(card)
+    assert projected["maySend"] is bool(gate.get("ok"))
+    assert projected["mayResume"] is bool(gate.get("resume"))
+    assert projected["sendCode"] == gate.get("code")
+    assert projected["gone"] is (session_card.phase(card) == "gone")
+    record = _card_to_record(card, base=base)
+    assert projected["liveState"]["activity"] == facade._activity(record)
+    if phase == "closed":
+        assert projected["closedResumable"] is True and projected["gone"] is False
+    if phase == "unknown":
+        assert projected["phase"] == "unknown" and projected["maySend"] is False
+        assert projected["liveState"]["activity"]["state"] == "unknown"
