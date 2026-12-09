@@ -13,6 +13,7 @@ import threading
 
 import pytest
 
+import history_trim as t
 import oc_history as h
 from test_oc_history import (CC, MS, OC, FakeSources, FakeTelemetry, archive_env, body, fake_oc_delete,  # noqa: F401
                              isolated_settings, oc_error, oc_info, record, trim_env)
@@ -85,9 +86,10 @@ def test_capture_writes_no_image_seal_trim_plan_or_last_sweep_at(archive_env, mo
 
     def forbidden(name):
         return lambda *a, **kw: pytest.fail(f'the capture called {name}')
-    for name in ('finish_archive_run', 'export_archive', 'backfill_seals', 'refresh_seals', 'prune', 'trim_plan',
-                 'write_trim_plan', 'write_originals'):
+    for name in ('finish_archive_run', 'export_archive', 'backfill_seals', 'refresh_seals'):
         monkeypatch.setattr(h, name, forbidden(name))
+    for name in ('run', 'plan', '_write_plan', '_write_originals'):
+        monkeypatch.setattr(t, name, forbidden(name))
     monkeypatch.setattr(h.oc_seal_ledger, 'append', forbidden('oc_seal_ledger.append'))
     code, summary = capture(e, monkeypatch, capsys)
     assert code == 0 and summary['archived'] == 2
@@ -311,7 +313,7 @@ def test_a_real_prune_waits_for_the_lock_and_a_dry_run_does_not(trim_env, monkey
 
     def busy(**kw):
         raise h.HistoryBusy({'verb': 'capture', 'pid': 7, 'since': 'now'})
-    monkeypatch.setattr(h, 'prune', busy)
+    monkeypatch.setattr(t, 'run', busy)
     assert h.main(['prune']) == 1
     assert 'nothing was trimmed: run the same command again' in capsys.readouterr().out
 

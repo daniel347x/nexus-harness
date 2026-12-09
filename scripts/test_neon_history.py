@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import history_trim as t
 import oc_history as h
 from claude_headless import agy_reads
 from claude_headless.antigravity import Runtime
@@ -153,15 +154,15 @@ def test_native_rows_are_explicitly_exempt_from_every_trim(native, tmp_path):
     host = SimpleNamespace(call=lambda *a, **k: {'implemented': ['forget'], 'state_root': str(tmp_path / 'host')})
     try:
         h.archive(con, h.Selection(all=True), sources=sources, telemetry=FakeTelemetry(), settings=settings)
-        plan = h.trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins, ledger={},
+        plan = t.plan(con=con, settings=settings, sources=sources, host=host, pins=pins, ledger={},
                            keeps={'conversations': {}, 'targets': [], 'error': None})
         key = 'antigravity:' + native.record['execution_id']
         assert key not in plan['eligible']
         row = next(r for r in plan['freestanding'] if r['key'] == key)
         assert row['rule'] == 'R3' and 'not ended on the host' in row['reason']
-        with pytest.raises(h.OriginalChanged, match='live copy kept'):
-            h.write_originals(con, settings, row, [key], sources=sources, host=host)
-        result = h.prune(con=con, settings=settings, sources=sources, host=host, pins=pins,
+        with pytest.raises(t.OriginalChanged, match='live copy kept'):
+            t._write_originals(con, settings, row, [key], sources=sources, host=host)
+        result = t.run(con=con, settings=settings, sources=sources, host=host, pins=pins,
                          print_report=False, automatic=True)
         assert result['deleted'] == [] and key not in result['plan']['eligible']
     finally:

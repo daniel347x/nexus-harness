@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Permanent, reduced Claude/OpenCode history. Run through ``oc.sh history``.
 
-Archiving sources are read-only; the explicit prune executor alone removes
-verified live copies. This module alone writes the history archive; the pane
-does not import it. A session, its body and its unit are committed together.
+Archiving sources are read-only; history_trim owns the shared trim and restore
+operations. This module writes captured sessions, bodies and units together;
+the trim module records observed pruning and restoration. The pane imports neither.
 Maintenance and captures have separate admission locks on WSL. Per-session
 publication locks keep capture writes out of a trim's verified removal closure;
 a busy key is deferred without blocking the rest of the capture. Relay reference
@@ -85,6 +85,8 @@ UNIT_COLUMNS = ('unit_key', 'kind', 'program_core', 'first_at', 'last_at', 'sess
                 'cost_usd', 'backends_json', 'sealed_at', 'seal', 'telemetry_json', 'archived_at')
 DDL = f"""
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS neon_inventory (
+    execution_id TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions ({','.join(n + ' ' + t for n, t in SESSION_TYPES)},
     UNIQUE(backend,id));
 CREATE INDEX IF NOT EXISTS sessions_unit_last ON sessions(unit_key,last_at);
@@ -947,10 +949,10 @@ class Sources:
     #   id=opc-host-callers@Sources.antigravity_list,
     #   slice_labels=opc-host-callers,opc-history,
     #   kind=ast,
-    #   comment=History native census uses stored select for one role (every page, oc_agy.pages) or drains changes pages of 200 from version zero into memory on each archive run (every capture and sweep and seal) and on each full trim plan; no retained Neon cursor and no ceiling on the walk; no live state observation and no native process wake.,
+    #   comment=History reads at most 50 Neon changes pages from its stored store/version cursor, committing each page with its cards before asking for the next. A changed store resets the cursor and catches up over runs. Role selections remain indexed. The returned inventory is a repeatable SQLite view, not a whole feed held in memory; read-only plans use an in-memory overlay.,
     # ]
     def antigravity_list(self, role=None):
-        """List committed execution cards, optionally by typed role; drain the existing changes pages."""
+        """Read incremental committed cards, or the bounded indexed role selection."""
         if role is not None:
             import oc_agy
             rows = []
@@ -958,13 +960,70 @@ class Sources:
                     'antigravity', operation='select', by='role', value=role, **cursor)):
                 rows.extend(page['rows'])
             return rows
-        rows, since = {}, 0
-        while True:
-            page = self._antigravity_call('antigravity', operation='changes', since=since, limit=200)
-            rows.update((row['execution_id'], row) for row in page['rows'])
-            if not page.get('has_more'):
-                return list(rows.values())
-            since = page['version']
+        con = getattr(self, '_history_con', None)
+        writable = getattr(self, '_history_writable', False)
+        if con is None:
+            settings = oc_history_settings.load()
+            con = open_archive(settings.archive_path)
+            self._neon_owned_con = con
+            writable = True
+        if not writable:
+            overlay = sqlite3.connect(':memory:', isolation_level=None)
+            overlay.row_factory = sqlite3.Row
+            overlay.executescript('CREATE TABLE meta (key TEXT PRIMARY KEY,value TEXT NOT NULL);'
+                                  'CREATE TABLE neon_inventory (execution_id TEXT PRIMARY KEY,version INTEGER,body TEXT);')
+            if con is not None:
+                if con.execute("SELECT 1 FROM sqlite_master WHERE name='neon_inventory'").fetchone():
+                    overlay.executemany('INSERT INTO neon_inventory VALUES (?,?,?)', con.execute('SELECT * FROM neon_inventory'))
+                value = meta_get(con, 'neon_inventory_cursor')
+                if value:
+                    meta_set(overlay, 'neon_inventory_cursor', value)
+            con = self._neon_owned_con = overlay
+        cursor = json.loads(meta_get(con, 'neon_inventory_cursor') or '{"store":null,"version":0}')
+        pages = 0
+        budget = getattr(self, '_neon_inventory_budget', 50)
+        catching_up = getattr(self, '_neon_inventory_catching_up', False)
+        while pages < budget:
+            page = self._antigravity_call('antigravity', operation='changes', since=cursor['version'], limit=200)
+            pages += 1
+            store, version = page.get('store'), page.get('version')
+            if store is None or type(version) is not int or not isinstance(page.get('rows'), list):
+                raise ValueError('malformed Neon changes page')
+            before_version = cursor['version']
+            reset = cursor['store'] is not None and cursor['store'] != store
+            con.execute('BEGIN IMMEDIATE')
+            try:
+                if reset:
+                    con.execute('DELETE FROM neon_inventory')
+                    cursor = {'store': store, 'version': 0}
+                else:
+                    for row in page['rows']:
+                        con.execute('INSERT INTO neon_inventory VALUES (?,?,?) ON CONFLICT(execution_id) '
+                                    'DO UPDATE SET version=excluded.version,body=excluded.body',
+                                    (row['execution_id'], row.get('version', version), compact(row)))
+                    cursor = {'store': store, 'version': version}
+                meta_set(con, 'neon_inventory_cursor', compact(cursor))
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+            catching_up = reset or bool(page.get('has_more'))
+            if not catching_up:
+                break
+            if not reset and version <= before_version:
+                raise ValueError('Neon changes cursor did not advance')
+        if hasattr(self, '_neon_inventory_budget'):
+            self._neon_inventory_budget -= pages
+        self._neon_inventory_catching_up = catching_up
+        self.neon_inventory_status = 'inventory: catching up' if catching_up else 'inventory: current'
+
+        class Inventory:
+            def __iter__(self):
+                for row in con.execute('SELECT body FROM neon_inventory ORDER BY execution_id'):
+                    yield json.loads(row[0])
+
+        self._neon_inventory_view = Inventory()
+        return self._neon_inventory_view
 
     def antigravity_select(self, by, value):
         """Stored Neon execution cards by index (program, execution_id, role, socket, parent), paged via oc_agy.pages."""
@@ -1391,12 +1450,14 @@ def session_times(created_at, last_at, source_file):
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Capture sweep seal and explicit archive runs census Claude OpenCode and Neon through existing source readers; every selected Neon conversation is fully reduced before witness equality or the shared idle cutoff is checked. Publish per-session bodies and units without replacing newer captures and defer publication-locked keys without waiting.,
+#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
     """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""
     settings = settings or oc_history_settings.load()
     sources = sources or Sources()
+    sources._history_con, sources._history_writable = con, not selection.dry_run
+    sources._neon_inventory_budget = 50  # shared with the trim phase of this run, not reset by its replans
     metrics, start = sources.metrics, time.perf_counter()
     owned_telemetry = telemetry is None
     telemetry = telemetry or Telemetry(metrics)
@@ -1914,7 +1975,7 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The daily timer's sweep archives and exports before the one automatic trim executor; its first Keep run starts keep_rule_since and sends one dated plan through the Manager on duty. Maintenance excludes other sweeps but not captures; each conversation's publication locks are released before the next action. Persist last_sweep_at and last_trim_at with counts and publish trim-status.json atomically for the census; remove day-old hidden original temps.,
+#   comment=The daily timer archives and exports before history_trim.run, which owns the shared automatic trim and capability-gated native sweep. The first Keep run starts its activation clock and sends one dated plan. Capture admission stays independent; persist sweep and trim counts and publish trim-status.json atomically, then clean only day-old original temporary files.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then trim by Keep on the daily timer, independently of the App.
@@ -1923,6 +1984,7 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
     own admission and each trim action releases its publication locks before
     the next conversation, so capture continues throughout a long first trim.
     """
+    import history_trim
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     result = None
     try:
@@ -1937,7 +1999,7 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
             if halted:
                 result['trim_skipped'] = halted
             elif settings.trim_enabled:
-                result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
+                result['trim'] = history_trim.run(con, settings, sources=sources, host=host, pins=pins,
                                        workflowy_factory=workflowy_factory, print_report=False, automatic=True)
                 if meta_get(con, 'keep_rule_card_at') is None:
                     try:
@@ -2575,142 +2637,23 @@ def verify_archive(con, settings, *, sources=None, program=None, keys=None):
     return {'sessions': rows, 'reasons': reasons, 'total': len(rows), 'metrics': vars(sources.metrics)}
 
 
-def _trim_descendants(rows, key):
-    """Live removal geometry only, children first; no eligibility rule lives here."""
-    children = {}
-    for row in rows.values():
-        children.setdefault(row.get('parent_key'), []).append(row['key'])
-    order, seen = [], set()
-
-    def visit(current):
-        if current in seen:
-            return
-        seen.add(current)
-        for child in sorted(children.get(current, [])):
-            visit(child)
-        order.append(current)
-
-    visit(key)
-    return order
 
 
-def _trim_program_notes(cores, ledger, workflowy_factory):
-    """R2/R6 evidence: one root read and one seal-note read per old-enough core."""
-    from oc_common import Workflowy, extract_yaml_block, program_short_name, registry_from_note
-    from oc_sessions import PERSIST_RE
-    facts = {}
-
-    async def read():
-        async with (workflowy_factory or Workflowy)() as wf:
-            for core in cores:
-                fact = facts[core] = {'name': core, 'seal': ledger[core].get('seal'), 'sealed': False,
-                                      'persisted': False, 'root_error': None, 'seal_error': None}
-                try:
-                    name, note = await wf.read_note(f'[ap:{core}]')
-                    fact['name'] = program_short_name(name, core)
-                    fact['persisted'] = bool(PERSIST_RE.search(name or ''))
-                    # seal_created_ms takes this same root-registry handle, but its
-                    # creation clock is NOT a trim input (L-16). No third peek.
-                    iface, _ = registry_from_note(html.unescape(note))   # some notes store &quot;
-                    fact['seal'] = fact['seal'] or (iface or {}).get('seal')
-                except Exception as error:
-                    fact['root_error'] = str(error)
-                if fact['seal']:
-                    try:
-                        _name, note = await wf.read_note(fact['seal'])
-                        block = extract_yaml_block(html.unescape(note), 'program_seal') or {}
-                        fact['sealed'] = (block.get('program_seal') or {}).get('state') == 'sealed'
-                    except Exception as error:
-                        fact['seal_error'] = str(error)
-    try:
-        asyncio.run(read())
-    except Exception as error:
-        for core in cores:
-            facts.setdefault(core, {'name': core, 'sealed': False, 'seal_error': str(error)})
-    return facts
 
 
-def _trim_file_bytes(path):
-    if not path:
-        return 0
-    path = Path(path)
-    if path.is_file():
-        return path.stat().st_size
-    return sum(p.stat().st_size for p in path.rglob('*') if p.is_file()) if path.is_dir() else 0
 
 
-def _claude_run_folder(record, state_root, eid):
-    """The host run folder forget removes; the trim estimate and the full original share it."""
-    if record.get('run_dir'):
-        return Path(record['run_dir']).parent
-    return Path(state_root) / eid.removeprefix('cc-') if state_root else None
 
 
-class OriginalChanged(Exception):
-    """The live source no longer matches the verified capture: keep it for the next run."""
 
 
-def _original_json(value):
-    # ASCII escapes keep lone UTF-16 code units from cropped tool output lossless.
-    return json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
 
 
-def _read_unchanged(path, witness=None):
-    """Whole file bytes, refusing a file that moved while read or differs from its stored witness."""
-    try:
-        source = open(path, 'rb')
-    except FileNotFoundError:
-        raise OriginalChanged(f'{path} is gone since it was verified') from None
-    with source:
-        before = os.fstat(source.fileno())
-        data = source.read()
-        after = os.fstat(source.fileno())
-    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != after.st_size:
-        raise OriginalChanged(f'{path} changed while it was read')
-    if witness is not None and (after.st_ino, after.st_size, after.st_mtime_ns) != (
-            witness.get('ino'), witness.get('size'), witness.get('mtime_ns')):
-        raise OriginalChanged(f'{path} changed since it was verified')
-    return data, int(after.st_mtime)
 
 
-def _publish_original(path, members):
-    """Temp file, fsync, atomic replace, then read the published file back member by member."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    expected = {name: hashlib.sha256(data).hexdigest() for name, data, _ in members}
-    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as raw:
-            with tarfile.open(fileobj=raw, mode='w:gz', compresslevel=6) as tar:
-                for name, data, mtime in members:
-                    info = tarfile.TarInfo(name)
-                    info.size, info.mtime, info.mode = len(data), mtime, 0o600
-                    tar.addfile(info, io.BytesIO(data))
-            raw.flush()
-            os.fsync(raw.fileno())
-        os.replace(temp, path)
-    except BaseException:
-        if os.path.exists(temp):
-            os.unlink(temp)
-        raise
-    try:
-        found = {}
-        with tarfile.open(path, 'r:gz') as tar:
-            for member in tar:
-                if not member.isfile() or member.name in found:
-                    raise ValueError(f'{path}: unexpected member {member.name}')
-                found[member.name] = hashlib.sha256(tar.extractfile(member).read()).hexdigest()
-        if found != expected:
-            raise ValueError(f'{path}: read-back does not match what was written')
-    except BaseException:
-        path.unlink(missing_ok=True)  # never leave a file that looks like a good original
-        raise
-    return path.stat().st_size
 
 
-NEON_REINSTATE_PAGE_ROWS = 200
-NEON_REINSTATE_PAGE_BYTES = (1 << 20) - 4096
 # N1's live restore measurement slot (P4 §6.1): None until measured, overridden by host reinstate/health booleans.
-NEON_RESTORE_RESUMABLE = None
 
 
 def _neon_card1(card_or_answer, *, store_identity=None):
@@ -2803,145 +2746,16 @@ def _neon_ended(card_or_answer, *, store_identity=None):
     return _neon_closed_with_proof(card_or_answer, store_identity=store_identity)
 
 
-def _neon_run_folder(record, state_root, eid):
-    """Neon execution root (every generation + workspace): record['run_dir']'s parent, else <state_root>/antigravity/<uuid>."""
-    if isinstance(record, dict) and record.get('run_dir'):
-        return Path(record['run_dir']).parent
-    return Path(state_root) / 'antigravity' / eid.removeprefix('agy-') if state_root else None
 
 
-def _neon_safe_native_id(value):
-    return isinstance(value, str) and bool(value) and '/' not in value and '\\' not in value and value not in ('.', '..')
 
 
-def _neon_native_files(native_root, native_session_id):
-    """Return [(archive_member_name, disk_path), ...] for a Neon native conversation (empty when absent)."""
-    if not native_root or not _neon_safe_native_id(native_session_id):
-        return []
-    root = Path(native_root)
-    cid = native_session_id
-    found = []
-    conv_dir = root / 'conversations'
-    for suffix in ('.db', '.db-wal', '.db-shm'):
-        path = conv_dir / (cid + suffix)
-        if path.exists() and not path.is_symlink() and path.is_file():
-            found.append(('native/conversations/' + path.name, path))
-    brain_dir = root / 'brain' / cid
-    if brain_dir.is_dir() and not brain_dir.is_symlink():
-        for path in sorted(brain_dir.rglob('*')):
-            if path.is_symlink() or not path.is_file():
-                continue
-            found.append(('native/brain/' + cid + '/' + path.relative_to(brain_dir).as_posix(), path))
-    return found
 
 
-def _neon_native_bytes(native_root, native_session_id):
-    return sum(_trim_file_bytes(path) for _, path in _neon_native_files(native_root, native_session_id))
 
 
-def _neon_export_original(host, eid, *, max_attempts=3):
-    """Read every stored agy_records and agy_events page of `eid` under one consistent `cut` (P1 rev 13 §5.3)."""
-    host_uuid = eid.removeprefix('agy-')
-    for _attempt in range(max_attempts):
-        records_rows, events_rows, cut, record = [], [], None, None
-        changed = False
-        after = None
-        while True:
-            params = {'operation': 'export_original', 'execution_id': eid, 'part': 'records', 'limit': 200}
-            if after is not None:
-                params['after'] = after
-            page = host.call('antigravity', wait=False, **params)
-            if page is None:
-                raise OriginalChanged(eid + ' is gone since it was verified')
-            if not isinstance(page, dict) or page.get('execution_id') != eid or page.get('part') != 'records':
-                raise ValueError(f'{eid}: malformed export_original records page')
-            page_cut = page.get('cut')
-            if not isinstance(page_cut, dict) or not isinstance(page.get('rows'), list):
-                raise ValueError(f'{eid}: malformed export_original records page')
-            if cut is None:
-                cut = page_cut
-                record = page.get('record')
-                if not isinstance(record, dict):
-                    raise OriginalChanged(eid + ' export_original returned no execution record')
-                if record.get('forgotten'):
-                    raise OriginalChanged(eid + ' is already forgotten on the host; live copy kept')
-            elif page_cut != cut:
-                changed = True
-                break
-            records_rows.extend(page['rows'])
-            if not page.get('has_more'):
-                break
-            nxt = page.get('next_after')
-            if nxt is None or nxt == after:
-                raise ValueError(f'{eid}: export_original records cursor did not advance')
-            after = nxt
-        if changed:
-            continue
-        after = None
-        while True:
-            params = {'operation': 'export_original', 'execution_id': eid, 'part': 'events', 'limit': 200}
-            if after is not None:
-                params['after'] = after
-            page = host.call('antigravity', wait=False, **params)
-            if page is None:
-                raise OriginalChanged(eid + ' is gone since it was verified')
-            if not isinstance(page, dict) or page.get('execution_id') != eid or page.get('part') != 'events':
-                raise ValueError(f'{eid}: malformed export_original events page')
-            page_cut = page.get('cut')
-            if not isinstance(page_cut, dict) or not isinstance(page.get('rows'), list):
-                raise ValueError(f'{eid}: malformed export_original events page')
-            if page_cut != cut:
-                changed = True
-                break
-            events_rows.extend(page['rows'])
-            if not page.get('has_more'):
-                break
-            nxt = page.get('next_after')
-            if nxt is None or nxt == after:
-                raise ValueError(f'{eid}: export_original events cursor did not advance')
-            after = nxt
-        if changed:
-            continue
-        exec_rows = [r for r in records_rows if isinstance(r, dict)
-                     and r.get('kind') == 'execution' and r.get('record_key') == '']
-        if len(exec_rows) != 1 or exec_rows[0].get('body') != record:
-            raise ValueError(f'{eid}: export_original missing matching execution record row')
-        if record.get('execution_id') != eid or record.get('host_uuid') != host_uuid:
-            raise ValueError(f'{eid}: export_original execution record identity mismatch')
-        return record, records_rows, events_rows, cut
-    raise OriginalChanged(f'{eid} changed while reading export_original; live copy kept')
 
 
-def _neon_original_members(main, *, sources, host, state_root=None):
-    """Build the three-part Neon original file list (run folder, native files, agy_records + agy_events)."""
-    health = host.call('health', wait=False)
-    if not isinstance(health, dict) or 'export_original' not in (health.get('antigravity_operations') or ()):
-        raise OriginalChanged('host does not advertise export_original; live copy kept')
-    eid = main['id']
-    host_uuid = eid.removeprefix('agy-')
-    record, records_rows, events_rows, _cut = _neon_export_original(host, eid)
-    now = int(time.time())
-    files = []
-    run_root = _neon_run_folder(record, state_root or health.get('state_root'), eid)
-    if run_root and run_root.is_dir():
-        prefix = 'run/' + host_uuid + '/'
-        for path in sorted(run_root.rglob('*')):
-            if path.is_symlink() or not path.is_file():
-                continue
-            data, mtime = _read_unchanged(path)
-            files.append((prefix + path.relative_to(run_root).as_posix(), str(path), data, mtime))
-    native_id = record.get('native_session_id')
-    if native_id is not None and native_id != '':
-        if not _neon_safe_native_id(native_id):
-            raise OriginalChanged(f'{eid}: invalid native_session_id {native_id!r}; live copy kept')
-        for member_name, path in _neon_native_files(sources.antigravity_root, native_id):
-            data, mtime = _read_unchanged(path)
-            files.append((member_name, str(path), data, mtime))
-    if sources.live_witness(main) != main['witness']:
-        raise OriginalChanged(main['key'] + ' changed since it was verified')
-    files.append(('agy-records.json', 'host antigravity export_original records ' + eid, _original_json(records_rows), now))
-    files.append(('agy-events.json', 'host antigravity export_original events ' + eid, _original_json(events_rows), now))
-    return files
 
 
 def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
@@ -2976,18 +2790,19 @@ def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
     if record.get('execution_id') != ident or record.get('host_uuid') != host_uuid:
         missing('execution record execution_id/host_uuid equal to manifest id')
     native_id = record.get('native_session_id')
-    if native_id is not None and native_id != '' and not _neon_safe_native_id(native_id):
+    if native_id is not None and native_id != '' and not (isinstance(native_id, str) and native_id and '/' not in native_id and '\\' not in native_id and native_id not in ('.', '..')):
         damaged('invalid native_session_id in execution record')
     conv_allowed = ({native_id + s for s in ('.db', '.db-wal', '.db-shm')} if native_id else set())
     for name in names:
         parts = name.split('/')
         allowed = (
-            name in ('agy-records.json', 'agy-events.json')
+            name in ('agy-records.json', 'agy-events.json', 'agy-cut.json', 'native-index.json')
             or (len(parts) >= 3 and parts[0] == 'run' and parts[1] == host_uuid)
             or (bool(native_id) and parts[0] == 'native' and len(parts) == 3
                 and parts[1] == 'conversations' and parts[2] in conv_allowed)
             or (bool(native_id) and parts[0] == 'native' and len(parts) >= 4
                 and parts[1] == 'brain' and parts[2] == native_id)
+            or (bool(native_id) and parts == ['native', 'annotations', native_id + '.pbtxt'])
         )
         if not allowed:
             damaged('invalid Antigravity member ' + name)
@@ -3002,1388 +2817,56 @@ def _neon_read_original(manifest, members, mtimes, names, damaged, missing):
     }
 
 
-def _neon_reinstate_pages(rows, *, limit=NEON_REINSTATE_PAGE_ROWS, max_bytes=NEON_REINSTATE_PAGE_BYTES):
-    """Yield pages of `rows` in order, each at most `limit` rows and `max_bytes` UTF-8 JSON bytes (at least 1 row)."""
-    batch, size = [], 0
-    for row in rows:
-        encoded = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) + 1
-        if batch and (len(batch) >= limit or size + encoded > max_bytes):
-            yield batch
-            batch, size = [], 0
-        batch.append(row)
-        size += encoded
-    if batch:
-        yield batch
-
-
-def _neon_read_card(host, eid, health, *, wait=False):
-    ops = health.get('antigravity_operations') or () if isinstance(health, dict) else ()
-    if 'card' in ops:
-        return host.call('antigravity', operation='card', execution_id=eid, wait=wait)
-    return host.call('antigravity', operation='state', execution_id=eid, wait=wait)
-
-
-def _restore_antigravity(original, sources, host, item):
-    """Restore a Neon original's files without replacement, then call paged reinstate (P4 §6.1 N1.3); an execution-only original sends one empty records page, with running totals checked before commit."""
-    if host is None:
-        from oc_backend import HostConnection, host_socket
-        host = HostConnection(host_socket())
-    health = host.call('health', wait=True)
-    manifest, record = original['manifest'], original['record']
-    eid = manifest['id']
-    host_uuid = eid.removeprefix('agy-')
-    card_ans = _neon_read_card(host, eid, health, wait=True)
-    forgotten_state = _neon_forgotten(card_ans)
-    if forgotten_state == 'pending':
-        item.update(outcome='forget-pending',
-                    detail="forget is still removing this conversation's files; restore again when it is done")
-        return []
-    already_live = card_ans is not None and forgotten_state is None
-
-    plans = []
-    for name, data in original['members'].items():
-        if name in ('manifest.json', 'agy-records.json', 'agy-events.json'):
-            continue
-        parts = name.split('/')
-        if parts[0] == 'run':
-            target = Path(health['state_root']).joinpath('antigravity', *parts[1:])
-        else:
-            target = Path(sources.antigravity_root).joinpath(*parts[1:])
-        mtime_ns = int(original['mtimes'][name] * 1000000000)
-        plans.append((target, data, mtime_ns))
-    for target, data, _ in plans:
-        if _restore_file_matches(target, data, False) == 'conflict':
-            item.update(outcome='conflict', detail='existing target differs; nothing written: ' + str(target))
-            return []
-    written = []
-    for target, data, mtime_ns in plans:
-        if _restore_file_matches(target, data, False) == 'equal':
-            continue
-        status = _restore_link_file(target, data, mtime_ns, False)
-        if status == 'conflict':
-            item.update(outcome='conflict', detail='a target appeared with differing bytes: ' + str(target),
-                        files_written=written)
-            return []
-        if status == 'written':
-            written.append(str(target))
-    for target, data, _ in plans:
-        if _restore_file_matches(target, data, False) != 'equal':
-            item.update(outcome='conflict', detail='target changed after writing: ' + str(target),
-                        files_written=written)
-            return []
-    item['files_written'] = written
-    item['cwd'] = record.get('cwd')
-
-    implemented = set(health.get('implemented') or ())
-    if not ({'reinstate', 'forget_neon'} <= implemented):
-        item.update(outcome='waiting-for-host-restart', detail=(
-            'files are back; the host needs N1 (forget_neon and Neon reinstate) via the Manager\'s guarded restart; '
-            'then run the same command again'))
-        return []
-
-    answer = None
-    if not already_live:
-        live_early = False
-        non_exec = [r for r in original['records'] if not (r['kind'] == 'execution' and r['record_key'] == '')]
-        sent = {'records': 0, 'events': 0}
-        for part, rows in (('records', non_exec), ('events', original['events'])):
-            pages = _neon_reinstate_pages(rows) if rows or part != 'records' or original['events'] else [[]]
-            for batch in pages:
-                page_ans = host.call('reinstate', execution_id=eid, part=part, rows=batch, wait=True)
-                if isinstance(page_ans, dict) and page_ans.get('reinstated') is False and page_ans.get('from') == 'live':
-                    live_early = True
-                    answer = page_ans
-                    break
-                sent[part] += len(batch)
-                restored = page_ans.get('restored') if isinstance(page_ans, dict) else None
-                got_records = restored.get('records') if isinstance(restored, dict) else None
-                got_events = restored.get('events') if isinstance(restored, dict) else None
-                if (type(got_records) is not int or type(got_events) is not int
-                        or got_records != sent['records'] or got_events != sent['events']):
-                    item.update(
-                        outcome='failed',
-                        host=page_ans,
-                        detail=(
-                            f'files are back; host reinstate running totals mismatch on {part} page '
-                            f'(expected records={sent["records"]}, events={sent["events"]}; '
-                            f'host reported {restored!r}); commit not sent; run the same command again'
-                        ),
-                    )
-                    return []
-            if live_early:
-                break
-        if not live_early:
-            answer = host.call('reinstate', execution_id=eid, commit={'record': record}, wait=True)
-        item['host'] = answer
-
-    after = _neon_read_card(host, eid, health, wait=True)
-    if after is None or _neon_forgotten(after) is not None:
-        item['detail'] = 'files are back; host did not verify the lifted Neon execution; run the same command again'
-        return []
-    reinstated = bool(isinstance(answer, dict) and answer.get('reinstated'))
-    item['outcome'] = 'restored' if written or reinstated else 'already-restored'
-    resumable = (answer.get('resumable') if isinstance(answer, dict) and isinstance(answer.get('resumable'), bool)
-                 else health.get('antigravity_restore_resumable')
-                 if isinstance(health.get('antigravity_restore_resumable'), bool)
-                 else False if (not original.get('run_folder')
-                                or (record.get('native_session_id') and not original.get('native_files')))
-                 else NEON_RESTORE_RESUMABLE)
-    if resumable is True:
-        item['resumability'] = 'resumable'
-        item['detail'] = 'resumable: the next input loads it through session/load'
-    else:
-        item['resumability'] = 'readable, not resumable'
-        item['detail'] = 'readable, not resumable: the conversation reads from History and the original; start a fresh seat for new work'
-    return list(manifest['witnesses'])
-
-
-# @beacon[
-#   id=opc-history@_TrimAdapter,
-#   slice_labels=opc-history,opc-stores,
-#   kind=ast,
-#   comment=The per-backend trim interface with its three implementations in this file (_ClaudeTrimAdapter and _OpenCodeTrimAdapter and _NeonTrimAdapter): live and ended and labels and activity and socket and bytes for the rule's per-row decisions; can_trim and can_forget for the gates; original_members for the full original; observe for a completed forget; restore. members and witness are defined and have no caller because trim_plan enumerates each backend itself. The delete itself is not on the interface: prune branches on the backend and calls OpenCode's DELETE or the host's forget.,
-# ]
-class _TrimAdapter:
-    """Per-backend trim interface (P4 rev 2.7 §6.2): Claude, OpenCode and Neon implement the same surface."""
-    backend = ''
-
-    def __init__(self, *, sources=None, host=None, records=None, by_id=None, status=None,
-                 agy_cards=None, health=None, archived=None):
-        self.sources = sources
-        self.host = host
-        self.records = records if records is not None else {}
-        self.by_id = by_id if by_id is not None else {}
-        self.status = status if status is not None else {}
-        self.agy_cards = agy_cards if agy_cards is not None else {}
-        self.health = health if health is not None else {}
-        self.archived = archived if archived is not None else {}
-
-    def witness(self, row):
-        return self.sources.live_witness(row)
-
-    def can_trim(self, row):
-        return True, None, None, None
-
-
-class _ClaudeTrimAdapter(_TrimAdapter):
-    backend = 'claude'
-
-    def members(self, core):
-        return [r for r in self.sources.host_list(programs=[core]) if list_program(r) == core]
-
-    def live(self, row):
-        from oc_backend import seat_busy
-        record = self.records.get(row['id'])
-        return record is not None and bool(seat_busy(record))
-
-    def ended(self, row):
-        record = self.records.get(row['id'])
-        return record is not None and bool(owner_proved_gone(record))
-
-    def activity(self, row):
-        recency = list_recency(self.records[row['id']]) if row['id'] in self.records else None
-        return recency * 1000 if recency is not None else None
-
-    def socket(self, row):
-        return (self.records.get(row['id']) or {}).get('socket') or None
-
-    def labels(self, row):
-        raw = (self.records.get(row['id']) or {}).get('labels')
-        return raw if isinstance(raw, dict) else {}
-
-    def bytes(self, row):
-        if row.get('kind') == 'subagent':
-            return {}
-        return {
-            'claude_transcripts': _trim_file_bytes(row.get('transcript_path')),
-            'claude_subagents': _trim_file_bytes(Path(row['transcript_path']).with_suffix('')) if row.get('transcript_path') else 0,
-            'claude_runs': _trim_file_bytes(_claude_run_folder(self.records[row['id']], self.health.get('state_root'), row['id'])),
-        }
-
-    def can_forget(self, plan_host):
-        return bool(plan_host.get('forget'))
-
-    def original_members(self, main, row, keys, witnesses, *, state_root=None):
-        now = int(time.time())
-        record = self.host.call('state', execution_id=main['id'], wait=False)
-        transcript = Path(row['transcript_path']) if row.get('transcript_path') else None
-        files, folders, seen = [], [], set()
-        if transcript:
-            prefix = 'projects/' + transcript.parent.name + '/'
-            if transcript.exists() or witnesses[main['key']].get('kind') == 'claude-transcript':
-                if witnesses[main['key']].get('kind') != 'claude-transcript':
-                    raise OriginalChanged(f'{transcript} appeared since {main["key"]} was verified')
-                data, mtime = _read_unchanged(transcript, witnesses[main['key']])
-                files.append((prefix + transcript.name, str(transcript), data, mtime))
-            seen.add(main['key'])
-            folders.append((transcript.with_suffix(''), prefix + transcript.stem + '/'))
-        elif witnesses[main['key']].get('kind') != 'claude-transcript':
-            seen.add(main['key'])
-        run = _claude_run_folder(record, state_root, main['id'])
-        folders += [(run, 'run/' + run.name + '/')] if run else []
-        for folder, name in folders:
-            for path in sorted(folder.rglob('*')) if folder.is_dir() else []:
-                if path.is_symlink() or not path.is_file():
-                    continue
-                key = None
-                if path.parent == folder / 'subagents' and path.suffix == '.jsonl' and name.startswith('projects/'):
-                    key = main['key'] + '/' + path.stem
-                    if key not in witnesses:  # forget would delete a conversation History lacks
-                        raise OriginalChanged(f'{path} appeared since {main["key"]} was verified')
-                    seen.add(key)
-                data, mtime = _read_unchanged(path, witnesses.get(key))
-                files.append((name + path.relative_to(folder).as_posix(), str(path), data, mtime))
-        if set(keys) - seen:
-            raise OriginalChanged('no transcript for ' + ', '.join(sorted(set(keys) - seen)))
-        files.append(('host-record.json', 'host state ' + main['id'], _original_json(record), now))
-        return files
-
-    def observe(self, row):
-        record = self.host.call('state', execution_id=row['id'], wait=False)
-        return bool(record.get('archived') and not record.get('forget_pending'))
-
-    def restore(self, original, sources, host, item):
-        return _restore_claude(original, sources, host, item)
-
-
-class _OpenCodeTrimAdapter(_TrimAdapter):
-    backend = 'opencode'
-
-    def members(self, core):
-        return [info for info in self.by_id.values() if _core((info.get('metadata') or {}).get('program')) == core]
-
-    def live(self, row):
-        return self.status.get(row['id'], 'idle') != 'idle'
-
-    def ended(self, row):
-        return not self.live(row)
-
-    def activity(self, row):
-        updated = ((self.by_id.get(row['id']) or {}).get('time') or {}).get('updated')
-        return updated if type(updated) in (int, float) else None
-
-    def socket(self, row):
-        meta = (self.by_id.get(row['id']) or {}).get('metadata')
-        return (meta.get('socket') or None) if isinstance(meta, dict) else None
-
-    def labels(self, row):
-        meta = (self.by_id.get(row['id']) or {}).get('metadata')
-        return meta if isinstance(meta, dict) else {}
-
-    def bytes(self, row):
-        return {'opencode': self.archived[row['key']]['raw_bytes']}
-
-    def can_forget(self, plan_host):
-        return True
-
-    def original_members(self, main, row, keys, witnesses, *, state_root=None):
-        now = int(time.time())
-        try:
-            info = self.sources.opencode_session(main['id'])  # clocks BEFORE messages, as archived
-            messages = self.sources.opencode_messages(main['id'])
-        except oc_client.OpenCodeError as error:
-            if error.status == 404:
-                raise OriginalChanged(main['key'] + ' is gone since it was verified') from None
-            raise
-        if opencode_witness(info, messages) != main['witness']:
-            raise OriginalChanged(main['key'] + ' changed since it was verified')
-        return [('session.json', 'GET /api/session/' + main['id'], _original_json(info), now),
-                ('messages.json', 'GET /api/session/' + main['id'] + '/message', _original_json(messages), now)]
-
-    def observe(self, row):
-        return True
-
-    def restore(self, original, sources, host, item):
-        return _restore_opencode(original, sources, item)
-
-
-# @beacon[
-#   id=opc-history@_NeonTrimAdapter,
-#   slice_labels=opc-history,opc-stores,
-#   kind=ast,
-#   comment=Self-contained Neon trim adapter (P4 rev 2.7 §6.2): selects stored program members, judges live/ended by seam 1 card/1 closed-with-proof, gates eligibility on host export_original and forget_neon, reads 3-part originals via P1 export_original, observes tombstones via card forgotten without pending, and restores via paged reinstate. The original copies the native conversations/<id>.db and brain/<id>/ under ~/.gemini/antigravity-cli and the restore writes them back without replacing any; nothing here or in the host's forget deletes them or touches Antigravity's shared index.,
-# ]
-class _NeonTrimAdapter(_TrimAdapter):
-    backend = 'antigravity'
-
-    def members(self, core):
-        return [c for c in self.sources.antigravity_select('program', f'[ap:{core}]')
-                if isinstance(c, dict) and c.get('execution_id') and _core(c.get('program')) == core]
-
-    def live(self, row):
-        card = self.agy_cards.get(row['id'])
-        return _neon_live(card)
-
-    def ended(self, row):
-        card = self.agy_cards.get(row['id'])
-        return _neon_ended(card)
-
-    def activity(self, row):
-        card = self.agy_cards.get(row['id']) or {}
-        raw = (card.get('recency') or card.get('last_input_at') or card.get('updated_at')
-               or card.get('created') or card.get('first_launched_at'))
-        return stamp_ms(raw)
-
-    def socket(self, row):
-        card = self.agy_cards.get(row['id']) or {}
-        if card.get('socket'):
-            return card['socket']
-        c1 = card.get('card1') if isinstance(card.get('card1'), dict) else {}
-        return ((c1.get('identity') or {}).get('socket') or None) if isinstance(c1.get('identity'), dict) else None
-
-    def labels(self, row):
-        raw = (self.agy_cards.get(row['id']) or {}).get('labels')
-        return raw if isinstance(raw, dict) else {}
-
-    def bytes(self, row):
-        card = self.agy_cards.get(row['id']) or {}
-        run = _neon_run_folder(card, self.health.get('state_root'), row['id'])
-        return {
-            'antigravity_runs': _trim_file_bytes(run),
-            'antigravity_native': _neon_native_bytes(self.sources.antigravity_root, card.get('native_session_id')),
-        }
-
-    def can_trim(self, row):
-        ops = self.health.get('antigravity_operations') or ()
-        if 'export_original' not in ops:
-            return False, 'R3', 'host does not advertise export_original', row['key']
-        if 'forget_neon' not in (self.health.get('implemented') or ()):
-            return False, 'R3', 'host does not advertise forget_neon', row['key']
-        return True, None, None, None
-
-    def can_forget(self, plan_host):
-        return bool(plan_host.get('forget_neon'))
-
-    def original_members(self, main, row, keys, witnesses, *, state_root=None):
-        return _neon_original_members(main, sources=self.sources, host=self.host, state_root=state_root)
-
-    def observe(self, row):
-        ans = _neon_read_card(self.host, row['id'], self.health, wait=False)
-        return _neon_forgotten(ans) == 'complete'
-
-    def restore(self, original, sources, host, item):
-        return _restore_antigravity(original, sources, host, item)
-
-
-_TRIM_ADAPTERS = {
-    'claude': _ClaudeTrimAdapter,
-    'opencode': _OpenCodeTrimAdapter,
-    'antigravity': _NeonTrimAdapter,
-}
-
-
-def _trim_adapters(**context):
-    return {name: cls(**context) for name, cls in _TRIM_ADAPTERS.items()}
-
-
-# @beacon[
-#   id=opc-history@write_originals,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Write and read back full Claude, OpenCode or Neon originals before deletion through the per-backend trim adapters, preserving exact witnesses and hashes; Neon holds run folder, native conversation files and P1 export_original agy_records/agy_events under one cut. Source changes or original failures keep the conversation live without limiting archival capture or verification.,
-# ]
-def write_originals(con, settings, row, removed, *, sources, host, state_root=None):
-    """Everything one deletion removes, compressed beside the backups; returns the verified files.
-
-    OpenCode: one file per removed session (session.json, messages.json). Claude: one file for
-    the main conversation, holding its transcript, its folder and run folder, and host-record.json.
-    Neon: one file for the execution, holding its run folder, native conversation files
-    (conversations/<id>.db with -wal/-shm and brain/<id>/ when a native_session_id exists), and
-    agy-records.json + agy-events.json from P1's export_original under one cut.
-    Each file carries manifest.json (keys, stored witnesses, sources, sizes, SHA-256).
-    The host-state observation stays fast even on a supplied required connection.
-    """
-    stored = {r['key']: dict(r) for r in con.execute(
-        f"SELECT key,backend,id,program_core,title,created_at,witness,source_json FROM sessions WHERE key IN "
-        f"({','.join('?' for _ in removed)})", tuple(removed))}
-    missing = sorted(set(removed) - set(stored))
-    if missing:
-        raise OriginalChanged('not archived: ' + ', '.join(missing))
-    groups = ([[key] for key in removed] if row['backend'] in ('opencode', 'antigravity')
-              else [[row['key']] + [key for key in removed if key != row['key']]])
-    adapters = _trim_adapters(sources=sources, host=host)
-    written = []
-    for keys in groups:
-        main, now = stored[keys[0]], int(time.time())
-        witnesses = {key: json.loads(stored[key]['witness']) for key in keys}
-        files = adapters[main['backend']].original_members(main, row, keys, witnesses, state_root=state_root)
-        manifest = {'format': 'session-history-original', 'format_version': 1, 'key': main['key'],
-                    'backend': main['backend'], 'id': main['id'], 'program_core': main['program_core'],
-                    'title': main['title'], 'created_at': main['created_at'], 'written_at': now_ms(),
-                    'witnesses': witnesses, 'files': [{'name': name, 'source': source, 'bytes': len(data),
-                    'sha256': hashlib.sha256(data).hexdigest()} for name, source, data, _ in files]}
-        members = [('manifest.json', json.dumps(manifest, ensure_ascii=True, indent=1).encode('ascii'), now)]
-        members += [(name, data, mtime) for name, _source, data, mtime in files]
-        path = Path(settings.originals_dir) / period_for(main['created_at']) / (main['key'].replace(':', '-') + '.tar.gz')
-        written.append({'key': main['key'], 'path': str(path), 'bytes': _publish_original(path, members),
-                        'files': len(files)})
-    return written
-
-
-# @beacon[
-#   id=opc-history@freestanding_keeps,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=What trimming keeps whatever its age: the current primary Manager and every listed sub-session, the watch, the inbox and allocator agents (oc.sh managers' own state), every parked seat base, and every live doorbell waiter's target and holder. Any unreadable source returns an error that holds every freestanding conversation and every Manager.,
-# ]
-def freestanding_keeps():
-    """``{'conversations': {id: (rule, reason)}, 'targets': [wait targets], 'error': str | None}``, read once per plan."""
-    keeps, targets = {}, []
-    try:
-        import oc_managers
-        state = asyncio.run(oc_managers.manager_state())
-        if not state.get('current'):
-            raise ValueError('no current primary Manager found')
-        for entry in state.get('sessions') or []:
-            for conv in [entry.get('conversation') or {}] + list(entry.get('others') or []):
-                if conv.get('id'):
-                    keeps[conv['id']] = ('R5', f"Manager-Session-{entry.get('id')} ({entry.get('kind')}, {entry.get('state')}) is current")
-        for name, conv in (('the watch', (state.get('watch') or {}).get('conversation')),
-                           ("programs' ask target", (state.get('programs_ask') or {}).get('conversation'))):
-            if isinstance(conv, dict) and conv.get('id'):
-                keeps.setdefault(conv['id'], ('R1', f'{name} runs here'))
-        for name in ('inbox_agent', 'allocator'):
-            agent = state.get(name) or {}
-            if agent.get('status') == 'unknown':
-                raise ValueError(f"{name} unreadable: {agent.get('reason')}")
-            if agent.get('session'):
-                keeps.setdefault(agent['session'], ('R1', f"the current {name.replace('_', ' ')}"))
-        import oc_seat
-        for handle, sid in oc_seat.read_map().items():
-            keeps.setdefault(sid, ('R1', f'parked seat base {handle}'))
-        import oc_doorbells
-        from oc_socket_wait import canonical
-        for waiter in oc_doorbells.registered_waiters():
-            if waiter.get('target'):
-                targets.append(canonical(waiter['target']))
-            if waiter.get('conversation'):
-                keeps.setdefault(waiter['conversation'], ('R3', 'holds a live wait'))
-    except BaseException as error:  # noqa: BLE001 — SystemExit from a bad seat map included: nothing is judged
-        if isinstance(error, KeyboardInterrupt):
-            raise
-        return {'conversations': {}, 'targets': [], 'error': f'{type(error).__name__}: {error}'[:300]}
-    return {'conversations': keeps, 'targets': targets, 'error': None}
-
-
-def _waited_on(ident, socket, targets):
-    """A live doorbell waiter names this conversation: its exact id, a unique-looking id prefix, or its socket."""
-    from oc_socket_wait import canonical
-    handle = canonical(socket) if isinstance(socket, str) and socket else None
-    return any(t == ident or t == handle or (len(t) >= 11 and ident.startswith(t)) for t in targets if t)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 # Session ids a program's own state may name: a Claude id whole or by its first 8 hex, a bare native UUID, an OpenCode
 # id whole or by a prefix of at least 8 characters after ses_.
-_NAMED_CC = re.compile(r'(?<![0-9A-Za-z])cc-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
-_NAMED_AGY = re.compile(r'(?<![0-9A-Za-z])agy-([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-f])')
-_NAMED_UUID = re.compile(r'(?<![0-9A-Za-z-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z])')
-_NAMED_SES = re.compile(r'(?<![0-9A-Za-z_])ses_[0-9A-Za-z]{8,}')
 
 
-def _state_names(texts):
-    """Every session id the texts name (whole ids and the short prefixes agents write), for _named."""
-    names = set()
-    for text in texts:
-        text = html.unescape(text or '')
-        names.update('cc-' + m.group(1) for m in _NAMED_CC.finditer(text))
-        names.update('agy-' + m.group(1) for m in _NAMED_AGY.finditer(text))
-        names.update('cc-' + m.group(0) for m in _NAMED_UUID.finditer(text))
-        names.update(m.group(0) for m in _NAMED_SES.finditer(text))
-    return names
 
 
-def _named(ident, names):
-    """The program's state names this session: its exact id, or a short prefix of it (cc- + 8 hex, ses_ + 8)."""
-    return ident in names or any(len(name) >= 11 and ident.startswith(name) for name in names)
 
 
-def _state_handles(texts):
-    """Every Anchor Point handle the texts name, canonical: a baton may name a session by its socket alone."""
-    from oc_socket_wait import canonical
-    return {canonical(f'[ap:{core}]') for text in texts for core in re.findall(r'\[ap:([0-9A-Z]{6})\]', html.unescape(text or ''))}
 
 
-# @beacon[
-#   id=opc-history@relay_named,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Session ids named anywhere in relay state files; a BACK resumes its leg. Each call lists and reads files afresh; a prune-local SHA-256 cache reuses expensive decoding and regex extraction only for identical bytes, even if timestamps did not change. New or changed bytes are extracted, removed files leave the answer, and read failures still hold trimming. No cached eligibility or verification.,
-# ]
-def relay_named(cache=None):
-    """Read relay references, reusing extraction only for identical bytes.
-
-    A BACK resumes a leg's own seat. Scan the same whole texts, not a second
-    interpretation of relay JSON. Every recheck rereads and hashes the bytes:
-    size/mtime/ctime can all stay equal across rapid same-size writes. No error,
-    directory observation, or verification result is cached.
-    """
-    from oc_relay import state_root
-    folder = state_root()
-    cache = {} if cache is None else cache
-    try:
-        paths = sorted(path for path in folder.iterdir() if path.suffix == '.json')
-    except FileNotFoundError:
-        cache.clear()
-        return set()
-    names, present = set(), set(paths)
-    for path in paths:
-        data = path.read_bytes()
-        digest = hashlib.sha256(data).digest()
-        hit = cache.get(path)
-        if hit is None or hit[0] != digest:
-            found = _state_names([data.decode('utf-8')])
-            cache[path] = digest, found
-        else:
-            found = hit[1]
-        names.update(found)
-    for path in set(cache) - present:
-        del cache[path]
-    return names
 
 
-def program_newest(points, days, now):
-    """(newest, woke) for a program that is not sealed: the activity its sessions' idleness is measured against.
-
-    `points` are its sessions' last-activity times (ms). Normally the newest of them (Dan's rule). When the newest run of
-    activity (points at most `days` apart) began less than `days` ago, after a quiet spell longer than `days`, the
-    program is measured as it was before it woke, from the newest activity before that spell: so a question to its
-    Conductor after a holiday never, by itself, makes a session trimmable. `woke` then says when it woke and from what."""
-    points = sorted({p for p in points if type(p) in (int, float)}, reverse=True)
-    if not points:
-        return None, None
-    gap, start = days * 86400000, 0
-    while start + 1 < len(points) and points[start] - points[start + 1] <= gap:
-        start += 1
-    if start + 1 < len(points) and now - points[start] < gap:
-        return points[start + 1], {'woke_at': points[start], 'measured_from': points[start + 1]}
-    return points[0], None
 
 
-# @beacon[
-#   id=opc-history@program_trim_state,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: root and ConductorState references, then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
-# ]
-def program_trim_state(wanted, workflowy_factory):
-    """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
-
-    `wanted` maps each core to [(session id, socket), …], its candidates; a socket is read only for a candidate the
-    program's state names neither by id nor by socket. Failures are per core (a socket failure only for that socket).
-    `names` and `handles` are sorted lists, so the plan file holds them and the executor's recheck reuses them."""
-    from oc_common import Workflowy, extract_yaml_block, note_json, program_short_name
-    from oc_registry import STATE_TITLE, live_registry
-    from oc_archive_inventory import decode_record, title
-    from oc_sessions import PERSIST_RE
-    from oc_socket_wait import canonical
-    from oc_landing import read_landing
-    out = {core: {'name': core, 'persisted': False, 'error': None, 'names': [], 'handles': [], 'sockets': {}}
-           for core in wanted}
-
-    async def read_state(wf, core):
-        fact = out[core]
-        name, note = await wf.read_note(f'[ap:{core}]')
-        note = html.unescape(note or '')
-        fact['name'], fact['persisted'] = program_short_name(name, core), bool(PERSIST_RE.search(name or ''))
-        interface, _ = live_registry(note)
-        if not isinstance(interface, dict):
-            raise ValueError('the root note has no readable program_interface')
-        if interface.get('seal'):
-            _, seal = await wf.read_note(str(interface['seal']))
-            block = extract_yaml_block(html.unescape(seal or ''), 'program_seal') or {}
-            state = (block.get('program_seal') or {}).get('state')
-            if state != 'reopened':
-                raise ValueError(f"its seal note says state {state or 'unreadable'} and the seal ledger has no line")
-        texts = [note]
-        if re.search(r'^\s*quick_state:', note, re.M):
-            if not isinstance((extract_yaml_block(note, 'quick_state') or {}).get('quick_state'), dict):
-                raise ValueError('quick_state does not parse')
-        else:
-            pointer = interface.get('state')
-            if not pointer:
-                reply = note_json(await wf.call('node', 'scry', {'root_handle': f'[ap:{core}]', 'depth': 1,
-                                                                'allow_anchor_dock': True, 'size_limit': 0}))
-                if not isinstance(reply, dict) or reply.get('success') is False or not isinstance(reply.get('root'), dict):
-                    raise ValueError('its children could not be listed: ' + str(reply)[:200])
-                titled = [child for child in reply.get('children') or []
-                          if isinstance(child, dict) and STATE_TITLE.match(title({'name': child.get('name')}))]
-                if len(titled) > 1:
-                    raise ValueError('two root children are titled ⚙️ ConductorState ·')
-                pointer = titled[0].get('id') if titled else None
-            if pointer:
-                _, state_note = await wf.read_note(str(pointer))
-                if decode_record(html.unescape(state_note or ''), 'conductor_state') is None:
-                    raise ValueError(f'its ConductorState {pointer} does not parse')
-                texts.append(state_note)
-        fact['names'], fact['handles'] = sorted(_state_names(texts)), sorted(_state_handles(texts))
-
-    async def read():
-        async with (workflowy_factory or Workflowy)() as wf:
-            for core, candidates in wanted.items():
-                try:
-                    await read_state(wf, core)
-                except Exception as error:
-                    out[core]['error'] = f'{type(error).__name__}: {error}'[:300]
-                    continue
-                for ident, socket in candidates:
-                    sockets = out[core]['sockets']
-                    if (not socket or socket in sockets or _named(ident, out[core]['names'])
-                            or canonical(socket) in out[core]['handles']):
-                        continue
-                    try:
-                        _, body = await wf.read_note(socket)
-                        marker = read_landing(html.unescape(body or ''))
-                        sockets[socket] = 'partial' if marker.state == 'partial' else None
-                    except Exception as error:
-                        sockets[socket] = f'unreadable: {error}'[:200]
-
-    try:
-        asyncio.run(read())
-    except Exception as error:
-        for fact in out.values():
-            fact['error'] = fact['error'] or f'Workflowy unavailable: {error}'[:300]
-    return out
 
 
-# @beacon[
-#   id=opc-history@trim_plan,
-#   slice_labels=opc-history,opc-stores,
-#   kind=ast,
-#   comment=The one R1-R7 trim rule holds sealed programs by Keep or their program star, as Dan ruled, and uses the later of their configured seal-age deadline and the fixed seven-day meta.keep_rule_since grace. New programs are not starred at birth. An unreadable or lineage-less star store still holds everything; session stars retain their unsealed and freestanding holds. Backend decisions route through per-backend trim adapters (Claude, OpenCode, Neon); Neon is judged by R1-R7 behind closed-with-proof (seam 1), host export_original and forget_neon.,
-# ]
-def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
-              pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-              programs=None, automatic=False, keeps=None, program_states=None, relay_cache=None):
-    """Plan R1..R7 without writes across Claude, OpenCode and Neon through per-backend trim adapters.
-
-    A freestanding conversation (no program) is judged here too: ended on its backend, idle at least
-    trim_freestanding_days, not starred, and not one freestanding_keeps names (``keeps`` reuses the
-    plan's own observation in the executor's recheck, as program_facts does).
-
-    A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2), each
-    measured against the program's own newest activity (program_newest), never the clock alone. Every
-    keep is structural and ignores age: the program's state names it (program_trim_state: the root note,
-    quick_state, ConductorState), it is the newest Conductor, a pre-pass or fork base, a relay leg, its
-    socket holds a PARTIAL, a live wait or a session star holds it. A program star does not hold a program
-    that is not sealed. Workflowy is read only for programs with a candidate, and
-    ``program_states`` reuses that observation in the executor's recheck.
-
-    Cheap excluded programs use the archive/OC census: their Claude and Neon members are
-    labelled archive-only, not claimed to be a live enumeration. recheck_key is
-    the executor's projection: R3/R4 still see the whole program, while R7 reads
-    only the conversations that this deletion would remove. program_facts holds
-    only the original two Workflowy observations, never a cached verified result.
-    Host observations explicitly opt out of a supplied connection's required wait.
-    The default star store and WSL lock come together from this plan's settings.
-    Automatic sweeps keep restored_at rows; explicit prune ignores that fact.
-    relay_cache reuses only extraction of identical relay bytes within one prune;
-    every recheck lists, reads and hashes again, propagating unreadable sources.
-    R4 trusts marks only with a fresh ok standing (including lineage); without
-    it every program is held. Keep or a program star holds a sealed program whole.
-    A session star holds its conversation in a program not
-    sealed or of no program, never a sealed program's. Eligibility uses the
-    configured seal-age deadline and a fixed seven-day keep_rule_since grace,
-    written by the first Keep sweep; an age override changes only the seal age.
-    Neon rows follow R1..R7 once closed with proof on seam 1 and while the host
-    advertises both export_original and forget_neon.
-    """
-    from oc_backend import HostConnection, host_socket
-    from oc_socket_wait import canonical
-    start = time.perf_counter()
-    now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
-    days = settings.trim_sealed_days if older_than_days is None else older_than_days
-    ledger = oc_seal_ledger.read() if ledger is None else ledger
-    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
-    standing = pins.standing()
-    pinned = standing['pins']
-    owned = con is None
-    if owned:
-        con = open_archive(settings.archive_path, readonly=True)
-    try:
-        keep_since = int(meta_get(con, 'keep_rule_since') or 0)
-        columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at'
-        # Read-only plans also work before the first writer migrates a V1 archive.
-        if con and 'restored_at' in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
-            columns += ',restored_at'
-        archived = {r['key']: dict(r) for r in con.execute('SELECT ' + columns + ' FROM sessions')} if con else {}
-        rows = {key: {**row, 'evidence': 'archive-only'} for key, row in archived.items()}
-        failures, infos, oc_error = [], [], None
-        try:
-            infos = sources.opencode_sessions()
-        except Exception as error:
-            oc_error = str(error)
-            failures.append({'source': 'opencode', 'reason': oc_error})
-        by_id = {s['id']: s for s in infos}
-        parents = {'opencode:' + sid: 'opencode:' + s['parentID'] if s.get('parentID') else None
-                   for sid, s in by_id.items()}
-        attributed = programs_for_opencode(by_id)
-        cores = {'opencode:' + sid: value[0] for sid, value in attributed.items()}
-        for sid, info in by_id.items():
-            key, (core, fields, unclear) = 'opencode:' + sid, attributed[sid]
-            unit = unit_key(key, core, parents, cores)
-            core = unit.removeprefix('program:') if unit.startswith('program:') else None
-            rows[key] = {**archived.get(key, {}), 'key': key, 'id': sid, 'backend': 'opencode',
-                         'unit_key': unit, 'program_core': core, 'parent_key': parents[key],
-                         'kind': 'subagent' if info.get('parentID') else 'session',
-                         'role': (fields or {}).get('kind'), 'title': info.get('title'),
-                         'manager': bool((fields or {}).get('manager')), 'evidence': 'live',
-                         **({'unclear': unclear} if unclear and not core else {})}
-        all_cores = set(ledger) | {r['program_core'] for r in rows.values() if r.get('program_core')}
-        if programs is not None:
-            all_cores &= {_core(handle) or handle for handle in programs}
-        target = (rows.get(recheck_key) or archived.get(recheck_key) or {}) if recheck_key else {}
-        if recheck_key:
-            all_cores = {target.get('program_core')} - {None}
-        # Conversations of no program are judged in this plan unless it is scoped to programs or rechecks a member.
-        loose = programs is None and not target.get('program_core')
-        free_days, member_days = settings.trim_freestanding_days, settings.trim_program_idle_days
-        eligible_at = {core: max(ledger[core]['sealed_at'] + days * 86400000,
-                                keep_since + 7 * 86400000 if keep_since else 0)
-                       for core in all_cores if core in ledger}
-        old = sorted(core for core, at in eligible_at.items() if at <= now)
-        facts = (program_facts if program_facts is not None else _trim_program_notes(old, ledger, workflowy_factory)) if old else {}
-        viable = [core for core in old if facts.get(core, {}).get('sealed')]
-        # A program with no seal-ledger line is not sealed: its conversations are judged one by one (R2).
-        unsealed = sorted(core for core in all_cores if core not in ledger)
-        records, host_errors, health = {}, {}, {}
-        agy_cards, agy_errors, agy_loose_error, agy_listing = {}, {}, None, None
-        status_ok, status = True, {}
-        loose_error, listing = None, None
-        if loose and (not recheck_key or recheck_key.startswith('claude:')):
-            # Every host record of no program (or the one rechecked), before any program's enumeration. Every record
-            # (all=True) is History's remembered host rows brought current through the host's changes question
-            # (RememberedHostRows: the keys the trim rules read), never a whole-inventory read.
-            selector = {'execution_ids': [recheck_key.removeprefix('claude:')]} if recheck_key else {'all': True}
-            try:
-                listing = sources.host_list(**selector)
-                for record in listing:
-                    if isinstance(record, dict) and record.get('execution_id') and list_program(record) is None:
-                        records[record['execution_id']] = record
-            except Exception as error:
-                loose_error = str(error)
-                failures.append({'source': 'claude', 'core': None, 'reason': str(error)})
-        if loose and (not recheck_key or recheck_key.startswith('antigravity:')):
-            try:
-                if recheck_key:
-                    found = sources.antigravity_select('execution_id', recheck_key.removeprefix('antigravity:'))
-                else:
-                    agy_listing = sources.antigravity_list()
-                    found = agy_listing
-                for card in found:
-                    if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) is None:
-                        agy_cards[card['execution_id']] = card
-            except Exception as error:
-                agy_loose_error = str(error)
-                failures.append({'source': 'antigravity', 'core': None, 'reason': str(error)})
-        loose_live = loose and (bool(records) or bool(agy_cards)
-                                or any(r['evidence'] == 'live' and not r.get('program_core') for r in rows.values()))
-        if unsealed:
-            # Every host record of the programs not sealed, tombstones included: the whole listing when it was read.
-            try:
-                for record in listing if listing is not None and not recheck_key else sources.host_list(programs=unsealed):
-                    if isinstance(record, dict) and record.get('execution_id') and list_program(record) in set(unsealed):
-                        records[record['execution_id']] = record
-            except Exception as error:
-                host_errors.update(dict.fromkeys(unsealed, str(error)))
-                failures.append({'source': 'claude', 'core': None, 'reason': 'programs not sealed: ' + str(error)})
-            if agy_listing is not None and not recheck_key:
-                for card in agy_listing:
-                    if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) in set(unsealed):
-                        agy_cards[card['execution_id']] = card
-            else:
-                for core in unsealed:
-                    try:
-                        for card in sources.antigravity_select('program', f'[ap:{core}]'):
-                            if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) == core:
-                                agy_cards[card['execution_id']] = card
-                    except Exception as error:
-                        agy_errors[core] = str(error)
-                        failures.append({'source': 'antigravity', 'core': core, 'reason': str(error)})
-        unsealed_opencode = any(r['evidence'] == 'live' and r['backend'] == 'opencode' and r.get('program_core') in unsealed
-                                for r in rows.values())
-        if viable or loose_live or unsealed_opencode:
-            status_ok, status = sources.opencode_status() if oc_error is None else (False, {})
-        if viable:
-            for core in viable:
-                try:
-                    for record in sources.host_list(programs=[core]):
-                        if list_program(record) == core:  # old hosts may ignore the selector
-                            records[record['execution_id']] = record
-                except Exception as error:
-                    host_errors[core] = str(error)
-                    failures.append({'source': 'claude', 'core': core, 'reason': str(error)})
-                try:
-                    for card in sources.antigravity_select('program', f'[ap:{core}]'):
-                        if isinstance(card, dict) and card.get('execution_id') and _core(card.get('program')) == core:
-                            agy_cards[card['execution_id']] = card
-                except Exception as error:
-                    agy_errors[core] = str(error)
-                    failures.append({'source': 'antigravity', 'core': core, 'reason': str(error)})
-        if viable or loose_live or bool(agy_cards):
-            try:
-                host = host or HostConnection(host_socket())
-                health = host.call('health', wait=False)
-            except Exception as error:
-                failures.append({'source': 'host-health', 'reason': str(error)})
-        for eid, record in records.items():
-            core, key = list_program(record), 'claude:' + eid
-            unit = 'program:' + core if core else archived.get(key, {}).get('unit_key') or 'session:' + key
-            path = record.get('native_transcript_path_expected')
-            if not path:
-                transcript = sources.transcripts().get(key)
-                path = str(transcript.path) if transcript else None
-            rows[key] = {**archived.get(key, {}), 'key': key, 'id': eid, 'backend': 'claude',
-                         'unit_key': unit, 'program_core': core, 'parent_key': None,
-                         'kind': 'session', 'role': record.get('role'),
-                         'title': (record.get('labels') or {}).get('title') or eid, 'evidence': 'live',
-                         'transcript_path': path, 'already_archived': bool(record.get('archived'))}
-            if path:
-                for child in sorted((Path(path).with_suffix('') / 'subagents').glob('agent-*.jsonl')):
-                    child_key = key + '/' + child.stem
-                    rows[child_key] = {**archived.get(child_key, {}), 'key': child_key,
-                        'id': child_key.removeprefix('claude:'), 'backend': 'claude', 'unit_key': unit,
-                        'program_core': core, 'parent_key': key, 'kind': 'subagent', 'role': 'subagent',
-                        'title': child.stem, 'evidence': 'live', 'delete_with': key, 'transcript_path': str(child)}
-        for eid, card in agy_cards.items():
-            core, key = _core(card.get('program')), 'antigravity:' + eid
-            unit = 'program:' + core if core else archived.get(key, {}).get('unit_key') or 'session:' + key
-            forgotten_state = _neon_forgotten(card)
-            rows[key] = {**archived.get(key, {}), 'key': key, 'id': eid, 'backend': 'antigravity',
-                         'unit_key': unit, 'program_core': core, 'parent_key': None,
-                         'kind': 'session', 'role': card.get('role'),
-                         'title': (card.get('labels') or {}).get('title') or archived.get(key, {}).get('title') or eid,
-                         'evidence': 'live', 'already_archived': forgotten_state is not None,
-                         'forget_pending': forgotten_state == 'pending'}
-        adapters = _trim_adapters(sources=sources, host=host, records=records, by_id=by_id, status=status,
-                                  agy_cards=agy_cards, health=health, archived=archived)
-        live = {key: r for key, r in rows.items() if r['evidence'] == 'live'}
-        selected = set(_trim_descendants(live, recheck_key)) if recheck_key else set(rows)
-        groups = []
-        exports = exports or ExportIndex(settings)
-
-        def exclude(row, rule, reason, blocked_by=None):
-            row.update(eligible=False, rule=rule, reason=reason, blocked_by=blocked_by)
-
-        def is_manager(row):
-            return (row.get('manager') or str(row.get('role') or '').lower() == 'manager'
-                    or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager')
-
-        def kept(ident):
-            """(rule, reason) when freestanding_keeps names this conversation or could not be read; else None."""
-            nonlocal keeps
-            if keeps is None:
-                keeps = freestanding_keeps()
-            if keeps.get('error'):
-                return 'R1', 'current Managers, standing agents and live waits unreadable: ' + keeps['error']
-            return keeps['conversations'].get(ident)
-
-        def tree_root(key):
-            seen = set()
-            while rows.get(key, {}).get('parent_key') in rows and key not in seen:
-                seen.add(key)
-                key = rows[key]['parent_key']
-            return key
-
-        def activity(row):
-            """A conversation's last activity in ms, delegated to its per-backend trim adapter."""
-            return adapters[row['backend']].activity(row)
-
-        def socket_of(row):
-            return adapters[row['backend']].socket(row)
-
-        def verify_and_admit(row):
-            ok_cap, cap_rule, cap_reason, cap_by = adapters[row['backend']].can_trim(row)
-            if not ok_cap:
-                exclude(row, cap_rule, cap_reason, cap_by)
-                return
-            ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
-            row['verification'] = reason
-            if ok:
-                row.update(eligible=True, rule=None, reason='ok', blocked_by=None)
-            else:
-                exclude(row, 'R7', reason)
-
-        # A session some other session was forked from (a pre-pass, a seat or a seat base) can be forked again.
-        fork_bases = set()
-        for record in listing if listing is not None else records.values():
-            labels = record.get('labels') if isinstance(record, dict) and isinstance(record.get('labels'), dict) else {}
-            if labels.get('seat_base'):
-                fork_bases.add(labels['seat_base'])
-        for card in agy_listing if agy_listing is not None else agy_cards.values():
-            labels = card.get('labels') if isinstance(card, dict) and isinstance(card.get('labels'), dict) else {}
-            if labels.get('seat_base'):
-                fork_bases.add(labels['seat_base'])
-        for info in by_id.values():
-            meta = info.get('metadata') if isinstance(info.get('metadata'), dict) else {}
-            fork_bases.update(meta[field] for field in ('seat_base', 'warm_sid') if meta.get(field))
-        pending = {}   # core -> its candidates awaiting the program's own state (R2, not sealed)
-        relay, relay_error = set(), None
-        if unsealed:
-            try:
-                relay = relay_named(relay_cache)
-            except Exception as error:   # a relay series' legs cannot be told apart: no program not sealed is trimmed
-                relay_error = f'{type(error).__name__}: {error}'[:300]
-                failures.append({'source': 'relay', 'reason': relay_error})
-
-        def judge_unsealed(core, group, members):
-            """R2 for a program that is not sealed: whole-program holds (unreadable sources), then each conversation on
-            its own (pass 1). A program ★ is not a hold here; a session ★ is."""
-            group.update(sealed=False, unsealed=True, newest_activity=None, woke=None)
-            mains = [r for r in members if not r.get('delete_with')]
-            opencode = any(r['backend'] == 'opencode' and r['evidence'] == 'live' for r in members)
-            problem = None
-            if core in host_errors:
-                problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
-            elif core in agy_errors:
-                problem = ('R3', 'Neon live membership is unavailable: ' + agy_errors[core], 'antigravity:program:' + core)
-            elif oc_error or (opencode and not status_ok):
-                problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
-            elif relay_error:
-                problem = ('R2', 'relay series state unreadable: ' + relay_error, 'relay')
-            elif standing['state'] != 'ok':   # session stars cannot be told: the whole program stays
-                problem = ('R4', f"★ store {standing['state']}: {standing['path']}"
-                           + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
-            if problem:
-                group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
-                for row in members:
-                    exclude(row, *problem)
-                return
-            points = [list_recency(record) * 1000 for record in records.values()
-                      if list_program(record) == core and list_recency(record) is not None]
-            points += [activity(r) for r in members if r['backend'] != 'claude' and r['evidence'] == 'live']
-            newest, woke = program_newest(points, member_days, now)
-            group.update(newest_activity=newest, woke=woke)
-            cutoff = newest - member_days * 86400000 if newest is not None else None
-            conductors = [r for r in mains if r['evidence'] == 'live' and str(r.get('role') or '').lower() == 'conductor']
-
-            def number(row):
-                fields = adapters[row['backend']].labels(row)
-                value = fields.get('registry_n') if isinstance(fields, dict) else None
-                return value if type(value) is int else -1
-            newest_conductors = ({max(conductors, key=lambda r: (number(r), activity(r) or 0))['id'],
-                                  max(conductors, key=lambda r: activity(r) or 0)['id']} if conductors else set())
-            for row in mains:
-                root = rows[tree_root(row['key'])]
-                adapter, ident = adapters[root['backend']], root['id']
-                fields = adapter.labels(root)
-                hold = None
-                if row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
-                    hold = ('R7', 'source-gone', None)
-                elif adapter.live(root) or (root['backend'] == 'opencode' and adapter.live(row)):
-                    hold = ('R3', 'live or waiting work', root['key'])
-                elif not adapter.ended(root):
-                    hold = ('R3', 'not ended on the host', root['key'])
-                elif current := kept(ident):
-                    hold = ('R5' if is_manager(root) else 'R3' if current[0] == 'R3' else 'R2', current[1], None)
-                elif _waited_on(ident, socket_of(root), keeps['targets']):
-                    hold = ('R3', 'watched by a live wait', None)
-                elif fields.get('kind') == 'warm':
-                    hold = ('R2', 'a parked seat base', None)
-                elif fields.get('pre_pass') or ident in fork_bases:
-                    hold = ('R2', 'a pre-pass or fork base the program can fork again', None)
-                elif ident in newest_conductors:
-                    hold = ('R2', "the program's newest Conductor", None)
-                elif _named(ident, relay):
-                    hold = ('R2', 'a relay series leg (a BACK resumes it)', None)
-                elif 'session:' + root['key'] in pinned:
-                    hold = ('R4', 'conversation is starred', 'session:' + root['key'])
-                elif (last := activity(root)) is None or cutoff is None:
-                    hold = ('R2', 'no activity time', None)
-                elif last > cutoff:
-                    hold = ('R2', f"active within {member_days:g} days of its program's newest activity", None)
-                elif automatic and row.get('restored_at') is not None:
-                    hold = ('R7', 'restored by hand; automatic trimming keeps it live', None)
-                if hold:
-                    exclude(row, *hold)
-                else:
-                    pending.setdefault(core, []).append(row)
-
-        for core in sorted(all_cores):
-            members = [r for r in rows.values() if r.get('program_core') == core]
-            fact, entry = facts.get(core, {}), ledger.get(core)
-            group = {'core': core, 'name': fact.get('name', core), 'sealed_at': (entry or {}).get('sealed_at'),
-                     'eligible_at': eligible_at.get(core),
-                     'seal': fact.get('seal') or (entry or {}).get('seal'), 'sealed': fact.get('sealed', False),
-                     'persisted': fact.get('persisted', False), 'sessions': members, 'exclusion': None}
-            groups.append(group)
-            problem = None
-            if not entry:
-                judge_unsealed(core, group, members)
-                if recheck_key:
-                    group['sessions'] = [r for r in members if r['key'] in selected]
-                continue
-            if core not in old:
-                problem = ('R2', 'Keep rule activated less than 7 days ago'
-                           if keep_since and now < keep_since + 7 * 86400000
-                           else f'program was sealed less than {days:g} days ago', None)
-            elif not fact.get('sealed'):
-                problem = ('R2', 'seal is not in force (state is not sealed)' + (
-                    ': ' + fact['seal_error'] if fact.get('seal_error') else ''), None)
-            elif oc_error or not status_ok:
-                problem = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
-            elif core in host_errors:
-                problem = ('R3', 'Claude live membership is unavailable: ' + host_errors[core], 'claude:program:' + core)
-            elif core in agy_errors:
-                problem = ('R3', 'Neon live membership is unavailable: ' + agy_errors[core], 'antigravity:program:' + core)
-            else:
-                for row in members:
-                    if row['evidence'] != 'live' or row.get('delete_with') or row.get('already_archived'):
-                        continue
-                    adapter = adapters[row['backend']]
-                    if adapter.live(row):
-                        problem = ('R3', 'program has live or waiting work', row['key'])
-                        break
-                    if not adapter.ended(row):
-                        problem = ('R3', 'not ended on the host', row['key'])
-                        break
-            if problem is None:
-                if standing['state'] != 'ok':
-                    reason = f"★ store {standing['state']}: {standing['path']}"
-                    if standing['detail']:
-                        reason += f" ({standing['detail']})"
-                    problem = ('R4', reason, 'star-store')
-                else:
-                    pin = 'program:' + core
-                    if pinned.get(pin, {}).get('mark') == 'keep':
-                        problem = ('R4', 'program is kept', pin)
-                    elif pin in pinned:
-                        problem = ('R4', 'program is starred', pin)
-            if problem:
-                group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
-            for row in members:
-                if problem:
-                    exclude(row, *problem)
-                elif is_manager(row) and (current := kept(row['id'])):
-                    exclude(row, 'R5', current[1])  # only a current Manager (or an unreadable directory) stays
-                elif fact.get('persisted') or fact.get('root_error'):
-                    exclude(row, 'R6', '#oc-persist program' if fact.get('persisted') else 'program root unavailable: ' + fact['root_error'])
-                elif row['evidence'] != 'live' or row.get('already_archived'):
-                    exclude(row, 'R7', 'source-gone' if core in viable else 'live membership not enumerated')
-                elif automatic and row.get('restored_at') is not None:
-                    exclude(row, 'R7', 'restored by hand; automatic trimming keeps it live')
-                elif row['key'] in selected:
-                    verify_and_admit(row)
-            if recheck_key:
-                group['sessions'] = [r for r in members if r['key'] in selected]
-        # R2 pass 2, programs not sealed: only a program with a candidate is read (its state, then candidates' sockets).
-        states = dict(program_states or {})
-        wanted = {core: [(rows[tree_root(r['key'])]['id'], socket_of(rows[tree_root(r['key'])])) for r in candidates]
-                  for core, candidates in pending.items() if core not in states}
-        if wanted:
-            states.update(program_trim_state(wanted, workflowy_factory))
-        for core, candidates in pending.items():
-            state = states.get(core) or {'error': 'program state not read', 'names': [], 'sockets': {}}
-            group = next(g for g in groups if g['core'] == core)
-            group.update(name=state.get('name') or group['name'], persisted=bool(state.get('persisted')))
-            for row in candidates:
-                root = rows[tree_root(row['key'])]
-                socket = socket_of(root)
-                seen = state.get('sockets') or {}
-                if state.get('error'):
-                    exclude(row, 'R2', 'program state unreadable: ' + state['error'], 'program:' + core)
-                elif state.get('persisted'):
-                    exclude(row, 'R6', '#oc-persist program')
-                elif _named(root['id'], state.get('names') or ()):
-                    exclude(row, 'R2', "named by its program's state (root note or ConductorState)")
-                elif socket and canonical(socket) in set(state.get('handles') or ()):
-                    exclude(row, 'R2', "its socket is named by its program's state (root note or ConductorState)", socket)
-                elif socket and socket not in seen:
-                    exclude(row, 'R2', 'its socket was not read', socket)
-                elif socket and seen[socket] == 'partial':
-                    exclude(row, 'R2', 'its socket holds a ## PARTIAL', socket)
-                elif socket and seen[socket]:
-                    exclude(row, 'R2', 'its socket is ' + seen[socket], socket)
-                elif row['key'] in selected:
-                    verify_and_admit(row)
-        for group in groups:
-            # A Claude subagent goes only with its main conversation: verified when the main goes, else kept with it.
-            for row in group['sessions'] if group.get('unsealed') else ():
-                main = rows.get(row.get('delete_with') or '')
-                if not main or row.get('rule') or row.get('eligible'):
-                    continue
-                if not main.get('eligible'):
-                    exclude(row, main.get('rule') or 'R7', main.get('reason') or 'main Claude conversation is kept', main['key'])
-                elif row['evidence'] != 'live':
-                    exclude(row, 'R7', 'source-gone')
-                elif row['key'] in selected:
-                    verify_and_admit(row)
-        freestanding = [r for r in rows.values() if not r.get('program_core') and r['key'] in selected] if loose else []
-
-        for row in freestanding:
-            # A tree (a Claude conversation with its subagents, an OpenCode root with its children, or a Neon execution)
-            # is judged by its root conversation through its per-backend adapter.
-            root = rows[tree_root(row['key'])]
-            adapter, ident = adapters[root['backend']], root['id']
-            fields = adapter.labels(root)
-            hold = None
-            if root['backend'] == 'claude' and loose_error:
-                hold = ('R3', 'Claude live membership is unavailable: ' + loose_error, 'claude:*')
-            elif root['backend'] == 'antigravity' and agy_loose_error:
-                hold = ('R3', 'Neon live membership is unavailable: ' + agy_loose_error, 'antigravity:*')
-            elif root['backend'] == 'opencode' and (oc_error or not status_ok):
-                hold = ('R3', 'OpenCode live status is unavailable' + (': ' + oc_error if oc_error else ''), 'opencode:*')
-            elif row['evidence'] != 'live' or row.get('already_archived') or root['evidence'] != 'live':
-                hold = ('R7', 'source-gone', None)
-            elif unclear := row.get('unclear') or root.get('unclear'):
-                # Meta's ladder could not settle its owner (programs_for_opencode): unclear, never of no program.
-                hold = ('R1', f'its program is unclear ({unclear})', None)
-            elif current := kept(ident):
-                hold = ('R5' if is_manager(root) else current[0], current[1], None)
-            elif _waited_on(ident, socket_of(root), keeps['targets']):
-                hold = ('R3', 'watched by a live wait', None)
-            elif fields.get('kind') == 'warm':
-                hold = ('R1', 'a parked seat base', None)
-            elif adapter.live(root) or (root['backend'] == 'opencode' and adapter.live(row)):
-                hold = ('R3', 'live or waiting work', root['key'])
-            elif not adapter.ended(root):
-                hold = ('R3', 'not ended on the host', root['key'])
-            elif standing['state'] != 'ok':
-                hold = ('R4', f"★ store {standing['state']}: {standing['path']}"
-                        + (f" ({standing['detail']})" if standing['detail'] else ''), 'star-store')
-            elif 'session:' + root['key'] in pinned:
-                hold = ('R4', 'conversation is starred', 'session:' + root['key'])
-            else:
-                last = activity(root)
-                if type(last) not in (int, float):
-                    hold = ('R1', 'no activity time', None)
-                elif last > now - free_days * 86400000:
-                    hold = ('R1', f'active within the last {free_days:g} days', None)
-                elif automatic and row.get('restored_at') is not None:
-                    hold = ('R7', 'restored by hand; automatic trimming keeps it live', None)
-            if hold:
-                exclude(row, *hold)
-                continue
-            verify_and_admit(row)
-        for row in live.values():
-            if row['key'] not in selected or not row.get('eligible'):
-                continue
-            row['removes'] = _trim_descendants(live, row['key'])
-            for key in row['removes']:
-                child = rows[key]
-                if not child.get('eligible'):
-                    exclude(row, 'R7', f"deletion would remove a kept conversation ({child.get('rule')}: {child.get('reason')})", key)
-                    break
-        # A Claude child is removed only by its main conversation's forget, not
-        # through a second file deleter. Do not advertise an undeliverable row.
-        for row in live.values():
-            if row.get('eligible') and row.get('delete_with') and not rows[row['delete_with']].get('eligible'):
-                exclude(row, 'R7', 'main Claude conversation is kept', row['delete_with'])
-        if not health and any(r.get('eligible') for g in groups if g.get('unsealed') for r in g['sessions']):
-            try:  # the forget verb and the run-folder root, asked only once something not sealed can go
-                host = host or HostConnection(host_socket())
-                health = host.call('health', wait=False)
-                for adapter in adapters.values():
-                    adapter.health = health
-            except Exception as error:
-                failures.append({'source': 'host-health', 'reason': str(error)})
-        offered = [r for group in groups for r in group['sessions']] + freestanding
-        totals = dict.fromkeys(('opencode', 'claude_transcripts', 'claude_subagents', 'claude_runs',
-                                'antigravity_runs', 'antigravity_native'), 0)
-        for row in offered:
-            if not row.get('eligible'):
-                continue
-            sizes = dict.fromkeys(totals, 0)
-            try:
-                sizes.update(adapters[row['backend']].bytes(row))
-            except OSError as error:
-                row['bytes_error'] = str(error)  # an estimate failure never prevents a plan
-            row['bytes'] = sizes
-            for store, size in sizes.items():
-                totals[store] += size
-        eligible = [r for r in offered if r.get('eligible')]
-        reasons = Counter(r['rule'] for r in offered if not r.get('eligible'))
-        implemented = health.get('implemented') or []
-        agy_ops = health.get('antigravity_operations') or []
-        forget = 'forget' in implemented
-        forget_neon = 'forget_neon' in implemented
-        hold_advertised = 'hold' in implemented
-        host_caps = {'forget': forget, 'forget_neon': forget_neon, 'hold': hold_advertised,
-                     'export_original': 'export_original' in agy_ops,
-                     'antigravity_operations': list(agy_ops),
-                     'state_root': health.get('state_root')}
-        originals = sum(not r.get('delete_with') and adapters[r['backend']].can_forget(host_caps) for r in eligible)
-        return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
-                'keep_rule_since': keep_since or None,
-                'trim_freestanding_days': free_days, 'trim_program_idle_days': member_days, 'keeps': keeps,
-                'program_states': states,
-                'stars': {'state': standing['state'], 'path': standing['path']},
-                'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
-                'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
-                    'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
-                    'checks': {'managers': sum(bool(is_manager(r)) for r in eligible),
-                               'unsealed_programs': sum(any(r.get('eligible') for r in g['sessions']) and not g['sealed'] for g in groups),
-                               'held_units': sum('program:' + g['core'] in pinned
-                                                 or any('session:' + r['key'] in pinned for r in g['sessions']) for g in groups)
-                                             + len({tree_root(r['key']) for r in freestanding
-                                                    if 'session:' + rows[tree_root(r['key'])]['key'] in pinned}),
-                               'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
-                    'excluded_by_rule': dict(reasons)},
-                'host': host_caps,
-                'originals': {'dir': settings.originals_dir, 'files': originals},
-                'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(compact(vars(sources.metrics))),
-                'duration_seconds': time.perf_counter() - start,
-                'legacy_copies': "not measured by the archiver (OpenCode's database is not read; §5 D9)"}
-    finally:
-        if owned and con is not None:
-            con.close()
 
 
-def print_trim_plan(plan, *, dry_run=True):
-    """One grouped account, with one standalone star-store line while R4 holds all programs."""
-    summary, sizes = plan['summary'], plan['summary']['bytes']
-    loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
-    print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
-          + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
-    print(f"A sealed program's conversations go together {plan['trim_sealed_days']:g} days after its seal and no earlier than 7 days after Keep-rule activation, with nothing live or waiting and no Keep, program ★ or #oc-persist (session stars do not hold a sealed program). New programs are not starred automatically. "
-          f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or session-starred (a program ★ does not hold it); anything unreadable holds the program. "
-          f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
-    print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
-    if plan['stars']['state'] != 'ok':
-        print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")
-    print(f"OpenCode: {summary['backends'].get('opencode', 0)} conversations; estimated {sizes['opencode']:,} bytes of message JSON (archive raw_bytes, not measured database pages).")
-    print(f"Claude: {summary['backends'].get('claude', 0)} conversations; {sizes['claude_transcripts']:,} transcript bytes + {sizes['claude_subagents']:,} subagent-folder bytes + {sizes['claude_runs']:,} run-folder bytes. Host database space is not measured.")
-    print(f"Neon: {summary['backends'].get('antigravity', 0)} conversations; {sizes.get('antigravity_runs', 0):,} run-folder bytes + {sizes.get('antigravity_native', 0):,} native-conversation bytes. Host database space is not measured.")
-    print('Database files do not shrink: deleted pages are reused; no VACUUM.')
-    originals = plan['originals']
-    print(f"Full originals: {originals['files']} compressed files would be written to {originals['dir']}/YYYY-MM/ and read back before their conversations are deleted; a conversation whose original cannot be written stays live.")
-    for group in plan['programs']:
-        counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
-        if group.get('eligible_at') is not None:
-            date = datetime.fromtimestamp(group['eligible_at'] / 1000, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
-            print(f"  Eligibility date — {group['name']} [ap:{group['core']}]: {date}; "
-                  f"{len(group['sessions'])} known conversations"
-                  + (f"; held: {group['exclusion']['reason']}" if group.get('exclusion') else '') + '.')
-        if counts:
-            measured = ''
-            if group.get('unsealed') and group.get('newest_activity'):
-                day = datetime.fromtimestamp(group['newest_activity'] / 1000, timezone.utc).strftime('%Y-%m-%d')
-                woke = group.get('woke')
-                measured = (f" (not sealed; measured from its newest activity, {day}" + (
-                    f", from before it woke on {datetime.fromtimestamp(woke['woke_at'] / 1000, timezone.utc):%Y-%m-%d}"
-                    if woke else '') + ')')
-            print(f"  Would trim {group['name']} [ap:{group['core']}]{measured}: "
-                  + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
-    counts = Counter(r['backend'] for r in plan['freestanding'] if r.get('eligible'))
-    if counts:
-        print('  Would trim conversations of no program: ' + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
-    gone = Counter()
-    for rule in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'):
-        grouped = {}
-        for group in plan['programs'] + [{'name': 'Freestanding', 'core': None, 'sessions': plan['freestanding']}]:
-            for row in group['sessions']:
-                if row.get('rule') == rule:
-                    name = group['name'] + (f" [ap:{group['core']}]" if group['core'] else '')
-                    if (rule, row['reason']) == ('R7', 'source-gone'):
-                        gone[name] += 1  # trimmed earlier (or removed by hand): nothing is kept live
-                        continue
-                    grouped.setdefault(row['reason'], Counter())[name] += 1
-            if not group['sessions'] and (group.get('exclusion') or {}).get('rule') == rule:
-                grouped.setdefault(group['exclusion']['reason'], Counter())[group['name'] + f" [ap:{group['core']}] (no known members)"] += 0
-        for reason, programs in grouped.items():
-            print(f"  Kept — {rule}: {reason}: {sum(programs.values())} known conversations; " + '; '.join(f'{name} ({n})' for name, n in programs.items()))
-    if gone:
-        print(f"  Already gone from the live stores (in 📦 History): {sum(gone.values())} conversations "
-              f"({len(gone)} program{'' if len(gone) == 1 else 's'}).")
-    print('Cheap exclusions use known archive/OpenCode members; a sealed program\'s Claude members are enumerated only after the ledger-age and seal-state checks; Workflowy is read for a program not sealed only when it has a candidate.')
-    print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
-    if not plan['host']['forget']:
-        waiting = [r['key'] for r in _trim_rows(plan).values() if r.get('eligible') and r['backend'] == 'claude']
-        print(f"Claude: {len(waiting)} eligible conversations waiting for the host's `forget` verb.")
-    for failure in plan['source_failures']:
-        print(f"  Source unavailable — {failure['source']}: {failure['reason']}; affected conversations stay.")
-    check = summary['checks']
-    print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['held_units']} held units (Keep, program ★ or session ★, informational) · {check['unverified_sessions']} unverified sessions among the eligible.")
 
 
-# @beacon[
-#   id=opc-history@write_trim_plan,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=The sole unchanged-format plan writer: only after success and with the shipped-off plan switch enabled remove older exact-name plans beyond the newest observed count while protecting this pass's own plan. Cleanup errors append through the permanent receipt owner and never fail the write; overlaps may leave surplus until a quiescent pass.,
-# ]
-def write_trim_plan(plan, settings):
-    """Write unchanged plan bytes/path, then optionally retain newest plan count.
-
-    Only exact-name regular files beside archive_path are candidates. Own P is
-    protected even when superseded; overlap/error surplus is not a completed
-    bound. No diagnostic, permanent receipt or legacy gzip is owned here.
-    """
-    folder = Path(settings.archive_path).parent
-    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    stamp = datetime.fromtimestamp(plan['created_at'] / 1000, timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
-    path = folder / f'prune-plan-{stamp}.json'
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as output:
-        output.write(compact(plan) + '\n')
-    if getattr(settings, 'retention_rules_enabled', False):
-        keep = max(1, int(getattr(settings, 'trim_plans_keep', oc_history_settings.DEFAULTS['trim_plans_keep'])))
-        try:
-            with os.scandir(folder) as entries:
-                plans = sorted((folder / entry.name for entry in entries
-                                if TRIM_PLAN_RE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)),
-                               key=lambda candidate: candidate.name)
-        except OSError as error:
-            history_log(f'trim plan retention: could not list {folder}: {error}', settings)
-        else:
-            for old in plans[:-keep]:
-                if old == path:
-                    continue
-                try:
-                    old.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    history_log(f'trim plan retention: could not remove {old.name}: {error}', settings)
-    return str(path)
 
 
-def _trim_rows(plan):
-    return {r['key']: r for g in plan['programs'] for r in g['sessions']} | {
-        r['key']: r for r in plan['freestanding']}
 
 
-def _mark_pruned(con, keys):
-    """Record an observed completed deletion, advancing the existing export clock."""
-    changed = []
-    con.execute('BEGIN IMMEDIATE')
-    try:
-        latest = con.execute('''SELECT max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0)))
-            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
-        at = max(now_ms(), (latest or 0) + 1)
-        for key in keys:
-            if con.execute('UPDATE sessions SET pruned_at=? WHERE key=? AND pruned_at IS NULL', (at, key)).rowcount:
-                changed.append(key)
-        con.commit()
-    except BaseException:
-        con.rollback()
-        raise
-    return changed
 
 
-# @beacon[
-#   id=opc-history@_mark_restored,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=For verified restored keys, durably record restored_at and clear pruned_at together, advancing archived_at beyond the export clock. Repeated completed restores write nothing; the next export heals interrupted publication.,
-# ]
-def _mark_restored(con, keys):
-    """Record hand restoration only for verified live keys; retain it across explicit re-trims."""
-    changed = []
-    con.execute('BEGIN IMMEDIATE')
-    try:
-        # Keep the clock expression identical to _mark_pruned; lowering through
-        # would otherwise leave an image saying trimmed after a successful restore.
-        latest = con.execute('''SELECT max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0)))
-            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
-        at = max(now_ms(), (latest or 0) + 1)
-        for key in keys:
-            if con.execute('UPDATE sessions SET pruned_at=NULL,restored_at=coalesce(restored_at,?),archived_at=? '
-                           'WHERE key=? AND (pruned_at IS NOT NULL OR restored_at IS NULL)', (at, at, key)).rowcount:
-                changed.append(key)
-        con.commit()
-    except BaseException:
-        con.rollback()
-        raise
-    return changed
 
 
 class OriginalUnusable(ValueError):
@@ -4398,7 +2881,7 @@ class OriginalUnusable(ValueError):
 #   id=opc-history@read_original,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths for OpenCode, Claude and Neon, then the fields/transcripts/prompt/rows needed for native restore; Claude's prompt.md is required only when the original holds its run folder. Damaged and missing stay distinct HALT reasons.,
+#   comment=Read a format-1 full original without extracting: unique regular members, exact manifest sizes and hashes, runtime paths and restore fields. Native-only and aside originals retain their recorded own-file paths and derived index snapshot. Claude requires its prompt only when a run folder was archived. Damaged and missing remain distinct answers.,
 # ]
 def read_original(path):
     """Return manifest, member bytes/mtimes and parsed native data; never extract or write."""
@@ -4426,9 +2909,10 @@ def read_original(path):
                 type(manifest.get('format_version')) is not int or manifest['format_version'] != 1):
             damaged('not a format-1 session-history-original')
         key, backend, ident = (manifest.get(k) for k in ('key', 'backend', 'id'))
-        if backend not in ('opencode', 'claude', 'antigravity') or not isinstance(ident, str) or (
+        native_only = backend in ('antigravity-native', 'antigravity-aside')
+        if backend not in ('opencode', 'claude', 'antigravity', 'antigravity-native', 'antigravity-aside') or not isinstance(ident, str) or (
                 '/' in ident or ident in ('', '.', '..') or key != backend + ':' + ident or
-                path.name != key.replace(':', '-') + '.tar.gz'):
+                (not native_only and path.name != key.replace(':', '-') + '.tar.gz')):
             damaged('key, backend, id and filename disagree')
         if (backend == 'opencode' and not ident.startswith('ses_')
                 or backend == 'claude' and not ident.startswith('cc-')
@@ -4444,6 +2928,27 @@ def read_original(path):
             data = members[f['name']]
             if len(data) != f.get('bytes') or hashlib.sha256(data).hexdigest() != f.get('sha256'):
                 damaged('size or SHA-256 mismatch: ' + f['name'])
+        if native_only:
+            import uuid
+            if str(uuid.UUID(ident)) != ident:
+                damaged('native id is not a canonical UUID')
+            for name in names:
+                parts = name.split('/')
+                allowed = (
+                    backend == 'antigravity-aside' and parts[0] == 'aside' and len(parts) >= 5
+                    and parts[2] == ident
+                ) or (backend == 'antigravity-native' and (
+                    name == 'native-index.json'
+                    or parts == ['native', 'annotations', ident + '.pbtxt']
+                    or len(parts) == 3 and parts[:2] == ['native', 'conversations']
+                       and parts[2] in {ident + suffix for suffix in ('.db', '.db-wal', '.db-shm')}
+                    or len(parts) >= 4 and parts[:3] == ['native', 'brain', ident]))
+                if not allowed:
+                    damaged('invalid native member ' + name)
+            if backend == 'antigravity-native' and 'native-index.json' not in members:
+                missing('native-index.json')
+            return {'manifest': manifest, 'members': members, 'mtimes': mtimes,
+                    'native_files': [name for name in names if name.startswith('native/')]}
         if backend == 'antigravity':
             return _neon_read_original(manifest, members, mtimes, names, damaged, missing)
         if backend == 'opencode':
@@ -4519,299 +3024,97 @@ def _restore_key(key):
         return key
     if key.startswith('antigravity:agy-') and '/' not in key:
         return key
-    raise ValueError('KEY must be opencode:ses_…, claude:cc-… or antigravity:agy-… (native ids also work)')
+    if key.startswith('antigravity-native:'):
+        import uuid
+        native = key.removeprefix('antigravity-native:')
+        if str(uuid.UUID(native)) == native:
+            return key
+    raise ValueError('KEY must be opencode:ses_…, claude:cc-…, antigravity:agy-… or antigravity-native:UUID (native ids also work)')
 
 
-def _restore_rows(con, key, sources):
-    """Missing OpenCode ancestors first, then the selected row and its History descendants."""
-    rows = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
-    if key not in rows:
-        raise ValueError('History has no row for ' + key)
-    if rows[key]['backend'] in ('claude', 'antigravity'):
-        return [rows[key]]
-    ancestors, current = [], rows[key].get('parent_key')
-    while current:
-        row = rows.get(current)
-        if row is None:
-            raise ValueError('History has no row for ' + current)
-        try:
-            sources.opencode_session(row['id'])
-        except oc_client.OpenCodeError as error:
-            if error.status != 404:
-                raise
-            ancestors.append(row)
-        current = row.get('parent_key')
-    ordered = list(reversed(ancestors))
-
-    def visit(parent):
-        ordered.append(rows[parent])
-        for child in sorted(r['key'] for r in rows.values() if r.get('parent_key') == parent):
-            visit(child)
-    visit(key)
-    return ordered
 
 
-def _original_message_settled(message):
-    """OpenCode 2.0.24 transfer.ts isSettled, for reporting omissions, not dropping stored bytes."""
-    if message['type'] == 'assistant':
-        return 'completed' in (message.get('time') or {})
-    return message['type'] not in ('shell', 'compaction') or message.get('status') != 'running'
 
 
-def _restore_json_differences(original, live, path='$'):
-    """All JSON paths, separating live-only fields from changed/missing original material."""
-    if isinstance(original, dict) and isinstance(live, dict):
-        differences = []
-        for key in original.keys() | live.keys():
-            child = path + '.' + key
-            if key not in original:
-                differences.append({'path': child, 'kind': 'live-only', 'live': live[key]})
-            elif key not in live:
-                differences.append({'path': child, 'kind': 'missing', 'original': original[key]})
-            else:
-                differences.extend(_restore_json_differences(original[key], live[key], child))
-        return sorted(differences, key=lambda d: d['path'])
-    if isinstance(original, list) and isinstance(live, list):
-        differences = []
-        if len(original) != len(live):
-            differences.append({'path': path + '.length', 'kind': 'changed', 'original': len(original), 'live': len(live)})
-        for index, (before, after) in enumerate(zip(original, live)):
-            differences.extend(_restore_json_differences(before, after, f'{path}[{index}]'))
-        return differences
-    if type(original) is not type(live) or original != live:
-        return [{'path': path, 'kind': 'changed', 'original': original, 'live': live}]
-    return []
 
 
-def _restore_opencode(original, sources, item):
-    """One import route, then the same field-by-field verification for imports and existing ids."""
-    info, messages = original['info'], original['messages']
-    imported = False
-    try:
-        live = sources.opencode_session(info['id'])
-    except oc_client.OpenCodeError as error:
-        if error.status != 404:
-            raise
-        status, answer = oc_client.oc_import_session(info, messages, info['location']['directory'])
-        if status >= 400 and status != 409:
-            item['detail'] = f'OpenCode import HTTP {status}: ' + json.dumps(answer, ensure_ascii=True, separators=(',', ':'))
-            item['import_error'] = {'status': status, 'body': answer}
-            return []
-        imported = status != 409
-        live = sources.opencode_session(info['id'])
-    live_messages = sources.opencode_messages(info['id'])
-    expected = [m for m in messages if _original_message_settled(m)]
-    item['not_imported'] = [m['id'] for m in messages if not _original_message_settled(m)]
-    differences = _restore_json_differences(info, live, '$.info')
-    item['differences'].extend(differences)
-    conflicts = [{'path': '$.info.' + field, 'kind': 'changed', 'original': info.get(field), 'live': live.get(field)}
-                 for field in ('id', 'parentID') if info.get(field) != live.get(field)]
-    original_ids, live_ids = [m['id'] for m in expected], [m['id'] for m in live_messages]
-    if live_ids[:len(original_ids)] != original_ids:
-        conflicts.append({'path': '$.messages.ids', 'kind': 'changed', 'original': original_ids,
-                          'live': live_ids[:len(original_ids)]})
-    by_id = {m['id']: m for m in live_messages}
-    for index, message in enumerate(expected):
-        if message['id'] in by_id:
-            delta = _restore_json_differences(message, by_id[message['id']], f'$.messages[{index}]')
-            item['differences'].extend(delta)
-            conflicts.extend(d for d in delta if d['kind'] != 'live-only')
-    if conflicts:
-        item['outcome'] = 'conflict'
-        item['detail'] = 'live conversation differs from the original; existing data was not changed'
-        item['conflicts'] = conflicts
-        return []
-    item['outcome'] = 'restored' if imported else 'already-restored'
-    return [item['key']]
 
 
-def _restore_file_matches(path, data, transcript):
-    """Absent, equal/grown or conflict; planning never changes a target."""
-    try:
-        current = path.read_bytes()
-    except FileNotFoundError:
-        return 'absent'
-    except IsADirectoryError:
-        return 'conflict'
-    if hashlib.sha256(current).digest() == hashlib.sha256(data).digest() or transcript and current.startswith(data):
-        return 'equal'
-    return 'conflict'
 
 
-def _restore_private_dirs(folder):
-    """Every newly created directory is 0700; existing directories are never chmodded."""
-    absent, current = [], folder
-    while not current.exists():
-        absent.append(current)
-        current = current.parent
-    for path in reversed(absent):
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            if not path.is_dir():
-                raise
 
 
-def _restore_link_file(path, data, mtime_ns, transcript):
-    """Publish one complete 0600 file by no-replace link; a second run's winner is re-planned."""
-    _restore_private_dirs(path.parent)
-    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as out:
-            out.write(data)
-            out.flush()
-            os.fchmod(out.fileno(), 0o600)
-            os.utime(out.fileno(), ns=(mtime_ns, mtime_ns))
-            os.fsync(out.fileno())
-        try:
-            os.link(temp, path)
-        except FileExistsError:
-            if _restore_file_matches(path, data, transcript) != 'equal':
-                return 'conflict'
-            return 'equal'
-        return 'written'
-    finally:
-        os.unlink(temp)
 
 
-def _restore_claude(original, sources, host, item):
-    """Plan all targets before writing; host reactivation precedes History's trim-guard release. A restore is an
-    explicit control (§10.3): its host reads and `reinstate` wait out a restart, and an uncertain reinstate reply is
-    reported, never retried or replaced.
-
-    An original without its run folder (gone before the trim) restores the transcript and its subagent folder and
-    reinstates the record without a run folder, as the host already holds such records; the outcome says that the
-    host cannot resume or fork it, because its launch prompt went with the folder."""
-    if host is None:
-        from oc_backend import HostConnection, host_socket
-        host = HostConnection(host_socket())
-    health = host.call('health', wait=True)          # the restore's own capability/state-root read: required
-    manifest, record = original['manifest'], original['record']
-    try:
-        state = host.call('state', execution_id=manifest['id'], wait=True)
-    except Exception as error:
-        from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
-        if error_code(error) != EXECUTION_NOT_FOUND or getattr(error, 'lost', False):
-            raise
-        state = None
-    if state and state.get('archived') and state.get('forget_pending'):
-        item.update(outcome='forget-pending', detail="forget is still removing this conversation's files; restore again when it is done")
-        return []
-    plans, transcript_path = [], None
-    for name, data in original['members'].items():
-        if name in ('manifest.json', 'host-record.json'):
-            continue
-        parts = name.split('/')
-        target = (sources.projects.joinpath(*parts[1:]) if parts[0] == 'projects' else
-                  Path(health['state_root']).joinpath(*parts[1:]))
-        witness = original['transcripts'].get(name)
-        transcript = name.startswith('projects/') and name.endswith('.jsonl')
-        mtime = witness['mtime_ns'] if witness is not None else int(original['mtimes'][name] * 1000000000)
-        plans.append((target, data, mtime, transcript))
-        if parts[0] == 'projects' and len(parts) == 3 and parts[2] == record['native_uuid'] + '.jsonl':
-            transcript_path = str(target)
-    for target, data, _, transcript in plans:
-        if _restore_file_matches(target, data, transcript) == 'conflict':
-            item.update(outcome='conflict', detail='existing target differs; nothing written: ' + str(target))
-            return []
-    written = []
-    for target, data, mtime, transcript in plans:
-        if _restore_file_matches(target, data, transcript) == 'equal':
-            continue
-        status = _restore_link_file(target, data, mtime, transcript)
-        if status == 'conflict':
-            item.update(outcome='conflict', detail='a target appeared with differing bytes: ' + str(target), files_written=written)
-            return []
-        if status == 'written':
-            written.append(str(target))
-    for target, data, _, transcript in plans:
-        if _restore_file_matches(target, data, transcript) != 'equal':
-            item.update(outcome='conflict', detail='target changed after writing: ' + str(target), files_written=written)
-            return []
-    item['files_written'] = written
-    item['cwd'] = record['cwd']
-    if 'reinstate' not in health.get('implemented', []):
-        item.update(outcome='waiting-for-host-restart', detail=(
-            f"files are back; claude --resume {record['native_uuid']} from {record['cwd']} works natively now; "
-            "the Claude host needs the Manager's guarded restart; then run the same command again"))
-        return []
-    answer = None
-    if state is None or state.get('archived'):
-        answer = host.call('reinstate', execution_id=manifest['id'], record=record, transcript_path=transcript_path,
-                           wait=True)
-        item['host'] = answer
-    state = host.call('state', execution_id=manifest['id'], wait=True)
-    expected_run = str(Path(health['state_root']) / record['native_uuid'] / Path(record['run_dir']).name) if record.get('run_dir') else None
-    if state.get('archived') or state.get('forget_pending') or state.get('run_dir') != expected_run or (
-            transcript_path is not None and state.get('native_transcript_path_expected') != transcript_path):
-        item['detail'] = 'files are back; host state did not verify the lifted record and restored paths; run the same command again'
-        return []
-    item['outcome'] = 'restored' if written or answer and answer.get('reinstated') else 'already-restored'
-    if not original.get('run_folder', True):
-        item.update(run_folder=False, detail=(
-            f"restored without its run folder (gone before it was trimmed): the transcript is back, readable as live, and "
-            f"there for a native claude --resume {record['native_uuid']} from {record['cwd']}; the Claude host cannot "
-            "resume or fork it, since its launch prompt went with the run folder: start a fresh seat for new work"))
-    return list(manifest['witnesses'])
 
 
-# @beacon[
-#   id=opc-history@restore,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Restore OpenCode, Claude or Neon by permanent History key through per-backend trim adapters, shared original_path and a verified read-only original; Neon puts run and native files back without replacement and calls paged reinstate (N1.3). Native control semantics stay unchanged, host reads/reinstate wait out restarts, and verified keys alone reconcile trim marks and heal exports. Completed no-ops report already-restored; no replacement or rollback.,
-# ]
-def restore(con, settings, key, *, sources=None, host=None):
-    """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
 
-    Publication recovery changes only the outcome label, never the writer rule or native data.
-    """
-    sources = sources or Sources()
-    adapters = _trim_adapters(sources=sources, host=host)
-    result = {'key': key, 'conversations': [], 'history_cleared': [], 'exports': {'exported': [], 'failures': []}}
-    try:
-        key = result['key'] = _restore_key(key)
-        rows = _restore_rows(con, key, sources)
-    except Exception as error:
-        rows = []
-        result['conversations'].append({'key': key, 'backend': key.split(':')[0], 'outcome': 'failed',
-            'original': None, 'detail': str(error), 'differences': [], 'not_imported': []})
-    verified_keys = []
-    for row in rows:
-        path = original_path(settings, row)
-        item = {'key': row['key'], 'backend': row['backend'], 'outcome': 'failed', 'original': str(path),
-                'detail': '', 'differences': [], 'not_imported': []}
-        result['conversations'].append(item)
-        try:
-            original = read_original(path)
-            verified_keys.extend(adapters[row['backend']].restore(original, sources, host, item))
-        except Exception as error:
-            item['detail'] = str(error) + '; any completed native writes remain; run the same command again'
-            if isinstance(error, OriginalUnusable):
-                item['original_verdict'] = error.kind
-        if item['outcome'] not in ('restored', 'already-restored'):
-            break
-    if verified_keys:
-        try:
-            result['history_cleared'] = _mark_restored(con, verified_keys)
-            completed = set(result['history_cleared'])
-            # Also heals H-1, a previous run stopped after reconcile but before export.
-            result['exports'] = export_archive(con, settings)
-            published = {image['period'] for image in result['exports']['exported']}
-            if published:
-                for verified_key in verified_keys:
-                    row = con.execute('SELECT created_at FROM sessions WHERE key=?', (verified_key,)).fetchone()
-                    if row is not None and period_for(row['created_at'], settings.export_grain) in published:
-                        completed.add(verified_key)
-            for item in result['conversations']:
-                if item['outcome'] == 'already-restored' and (item['key'] in completed or (
-                        item['backend'] == 'claude' and any(key.startswith(item['key'] + '/') for key in completed))):
-                    item['outcome'] = 'restored'
-        except Exception as error:
-            result['conversations'][-1].update(outcome='failed', detail='native data is back; History reconcile/publication: ' + str(error))
-    for item in result['conversations']:
-        history_log('restore ' + compact(item), settings)
-    return result
+
+def print_trim_plan(plan, *, dry_run=True):
+    """One grouped account, with one standalone star-store line while R4 holds all programs."""
+    summary, sizes = plan['summary'], plan['summary']['bytes']
+    loose = sum(bool(r.get('eligible')) for r in plan['freestanding'])
+    print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs"
+          + (f" and {loose} of no program" if loose else '') + " would leave the live stores.")
+    print(f"A sealed program's conversations go together {plan['trim_sealed_days']:g} days after its seal and no earlier than 7 days after Keep-rule activation, with nothing live or waiting and no Keep, program ★ or #oc-persist (session stars do not hold a sealed program). New programs are not starred automatically. "
+          f"In a program that is not sealed, a conversation goes once ended and idle {plan.get('trim_program_idle_days', 7):g} days before the program's own newest activity (a program waking after a longer quiet spell is measured as it was before it woke, for its first {plan.get('trim_program_idle_days', 7):g} days), unless the program still needs it: named, or its socket named, by its root note or ConductorState, its newest Conductor, a pre-pass, fork or seat base, a relay series leg, a ## PARTIAL socket, waited on or session-starred (a program ★ does not hold it); anything unreadable holds the program. "
+          f"A conversation of no program goes once ended and idle for {plan.get('trim_freestanding_days', 7):g} days, unless starred, waited on, a parked seat base or a current Manager, sub-session or standing agent (oc.sh managers); older Managers go too. Every removed conversation must be archived, unchanged and backed up.")
+    print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
+    if plan['stars']['state'] != 'ok':
+        print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")
+    for backend, count in summary['backends'].items():
+        print(f"{backend}: {count} conversations.")
+    print('Estimated bytes: ' + ', '.join(f'{name}: {size:,}' for name, size in sizes.items()) + '.')
+    print('OpenCode estimates are archive raw_bytes, not measured database pages.')
+    print('File estimates include transcript, subagent and run-folder bytes.')
+    print('Database files do not shrink: deleted pages are reused; no VACUUM.')
+    originals = plan['originals']
+    print(f"Full originals: {originals['files']} compressed files would be written to {originals['dir']}/YYYY-MM/ and read back before their conversations are deleted; a conversation whose original cannot be written stays live.")
+    for group in plan['programs']:
+        counts = Counter(r['backend'] for r in group['sessions'] if r.get('eligible'))
+        if group.get('eligible_at') is not None:
+            date = datetime.fromtimestamp(group['eligible_at'] / 1000, timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+            print(f"  Eligibility date — {group['name']} [ap:{group['core']}]: {date}; "
+                  f"{len(group['sessions'])} known conversations"
+                  + (f"; held: {group['exclusion']['reason']}" if group.get('exclusion') else '') + '.')
+        if counts:
+            measured = ''
+            if group.get('unsealed') and group.get('newest_activity'):
+                day = datetime.fromtimestamp(group['newest_activity'] / 1000, timezone.utc).strftime('%Y-%m-%d')
+                woke = group.get('woke')
+                measured = (f" (not sealed; measured from its newest activity, {day}" + (
+                    f", from before it woke on {datetime.fromtimestamp(woke['woke_at'] / 1000, timezone.utc):%Y-%m-%d}"
+                    if woke else '') + ')')
+            print(f"  Would trim {group['name']} [ap:{group['core']}]{measured}: "
+                  + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+    counts = Counter(r['backend'] for r in plan['freestanding'] if r.get('eligible'))
+    if counts:
+        print('  Would trim conversations of no program: ' + ', '.join(f'{n} {backend}' for backend, n in sorted(counts.items())))
+    gone = Counter()
+    for rule in ('R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'):
+        grouped = {}
+        for group in plan['programs'] + [{'name': 'Freestanding', 'core': None, 'sessions': plan['freestanding']}]:
+            for row in group['sessions']:
+                if row.get('rule') == rule:
+                    name = group['name'] + (f" [ap:{group['core']}]" if group['core'] else '')
+                    if (rule, row['reason']) == ('R7', 'source-gone'):
+                        gone[name] += 1  # trimmed earlier (or removed by hand): nothing is kept live
+                        continue
+                    grouped.setdefault(row['reason'], Counter())[name] += 1
+            if not group['sessions'] and (group.get('exclusion') or {}).get('rule') == rule:
+                grouped.setdefault(group['exclusion']['reason'], Counter())[group['name'] + f" [ap:{group['core']}] (no known members)"] += 0
+        for reason, programs in grouped.items():
+            print(f"  Kept — {rule}: {reason}: {sum(programs.values())} known conversations; " + '; '.join(f'{name} ({n})' for name, n in programs.items()))
+    if gone:
+        print(f"  Already gone from the live stores (in 📦 History): {sum(gone.values())} conversations "
+              f"({len(gone)} program{'' if len(gone) == 1 else 's'}).")
+    print('Cheap exclusions use known archive/OpenCode members; a sealed program\'s Claude members are enumerated only after the ledger-age and seal-state checks; Workflowy is read for a program not sealed only when it has a candidate.')
+    print('OpenCode legacy copies: ' + plan['legacy_copies'] + '.')
+    for failure in plan['source_failures']:
+        print(f"  Source unavailable — {failure['source']}: {failure['reason']}; affected conversations stay.")
+    check = summary['checks']
+    print(f"Check: {check['managers']} Managers · {check['unsealed_programs']} unsealed programs · {check['held_units']} held units (Keep, program ★ or session ★, informational) · {check['unverified_sessions']} unverified sessions among the eligible.")
+
 
 
 def _print_restore(result):
@@ -4822,255 +3125,8 @@ def _print_restore(result):
     print(compact(result))
 
 
-def _moved_since_verified(con, sources, rows, removed):
-    """The first OpenCode member of ``removed`` whose time.updated, read again now, is no longer the one its stored
-    witness holds (the witness the final verification just matched), else None. Children first and the root last, as
-    ``removed`` runs, so the root's read is the one nearest its DELETE. A read that fails proves no move: the DELETE
-    then reports for itself, as before. Ledger CF-01 as CF-04 corrects it: this narrows the window to the moment
-    between this read and the DELETE; OpenCode's Session.remove deletes unconditionally, so it cannot close it."""
-    for member in removed:
-        row = rows.get(member) or {}
-        stored = con.execute('SELECT witness FROM sessions WHERE key=?', (member,)).fetchone()
-        if row.get('backend') != 'opencode' or not stored or not stored[0]:
-            continue
-        try:
-            judged = json.loads(stored[0]).get('time_updated')
-            info = sources.opencode_session(row['id'])
-        except Exception:  # noqa: BLE001 — unread proves nothing; the DELETE's own answer stands, as before
-            continue
-        if ((info or {}).get('time') or {}).get('updated') != judged:
-            return member
-    return None
 
 
-# @beacon[
-#   id=opc-history@prune,
-#   slice_labels=opc-history,opc-stores,
-#   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions across Claude, OpenCode and Neon: serialize maintenance, not captures. Lock each removal closure through fresh verification, originals, deletion/forget (Claude and Neon route to Host.forget passing History's typed decider('history', 'trim:<plan id>') when hold is advertised; Neon observes tombstone card forgotten without pending) and stamping; reread OpenCode time.updated just before DELETE. The delete is a backend branch here and not an adapter method. Pack a program's bookkeeping after all its conversations are observed trimmed.,
-# ]
-def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
-          older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
-    """Execute the one plan and pack fully trimmed programs, or write only its dry run. No confirmation or cap.
-
-    Claude and Neon completion are observed once after forget (Claude: state shows archived without
-    forget_pending; Neon: card shows forgotten without pending); an unfinished background job stays
-    pending and the next run observes its tombstone again. Accepting a job is never recorded as a
-    completed deletion (L-04). Explicit forget waits before connect; observations do not inherit that
-    required wait.
-    The same Library star store is passed to every per-action recheck, which
-    reads fresh standing and skips if the star list broke after planning.
-    automatic is set only by sweep; explicit commands may trim restored rows.
-    Maintenance admission never excludes captures. Publication locks cover each
-    action's entire planned removal closure, from the fresh recheck through
-    originals and deletion; a closure enlarged since planning is not deleted.
-    Captures try these locks without waiting and continue unrelated keys. The
-    same R7 gate runs again after originals, so a source observed changing by a
-    deferred capture is not deleted under the original's earlier witness.
-    History's locks exclude archive publication, not native source writers.
-    Ended/idle eligibility and fresh witnesses retain the existing live-source
-    race boundary: no History lock can atomically stop a backend resuming after
-    the final witness check.
-    Just before each OpenCode DELETE, every OpenCode session it removes has its
-    time.updated read again (_moved_since_verified); one that moved since the
-    final witness check is kept, skipped, never deleted (Ledger CF-01). This
-    only narrows the window, to the moment between that read and the DELETE:
-    OpenCode's Session.remove takes the id alone and deletes unconditionally,
-    so nothing History does can close it (CF-04). A re-read that fails leaves
-    the DELETE to report for itself, as before.
-    """
-    from oc_backend import HostConnection, host_socket
-    from oc_sessions import _delete
-    settings = settings or oc_history_settings.load()
-    sources, host = sources or Sources(), host or HostConnection(host_socket())
-    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
-    run_lock = ExitStack()   # serialize trim executors; capture has separate admission and per-key publication
-    if not dry_run:
-        run_lock.enter_context(history_lock(settings, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS))
-    owned = con is None
-    try:
-        if owned:
-            if not dry_run:
-                seed_missing(settings)  # history prune and sessions --prune: never trim against an empty new archive
-            con = open_archive(settings.archive_path, readonly=dry_run)
-        exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
-        relay_cache = {}  # only extraction is reused; every recheck rereads every relay state file
-        plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
-                         workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
-                         exports=exports, programs=programs, automatic=automatic, relay_cache=relay_cache)
-        path = write_trim_plan(plan, settings)
-        result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
-                  'waiting': [], 'failures': [], 'originals': [],
-                  'pruned_at_policy': 'OpenCode: DELETE returned; Claude: state by id shows archived and no forget_pending; Neon: card by id shows forgotten without pending (this run or the next)',
-                  'exports': {'exported': [], 'failures': []}}
-        if print_report:
-            print_trim_plan(plan, dry_run=dry_run)
-            print('Every conversation and exclusion: ' + path)
-        if dry_run:
-            return result
-        rows, blocked = _trim_rows(plan), {}
-        adapters = _trim_adapters(sources=sources, host=host, health={
-            'implemented': (['forget'] if plan['host'].get('forget') else [])
-                           + (['forget_neon'] if plan['host'].get('forget_neon') else []),
-            'antigravity_operations': plan['host'].get('antigravity_operations') or [],
-            'state_root': plan['host'].get('state_root'),
-        })
-
-        def skip(key, reason, failing=None):
-            failing = failing or key
-            result['skipped'].append({'key': key, 'reason': reason, 'blocked_by': failing})
-            current, seen = key, set()
-            while current and current not in seen:
-                seen.add(current)
-                blocked[current] = {'reason': reason, 'blocked_by': failing}
-                current = rows.get(current, {}).get('parent_key')
-
-        def observe(row, removed):
-            if not adapters[row['backend']].observe(row):
-                return False
-            result['deleted'].extend(_mark_pruned(con, removed))
-            return True
-
-        # A previous run may have returned while forget was still working.
-        # Only a completed tombstone, freshly observed by exact id, closes it.
-        for row in rows.values():
-            if row['backend'] in ('claude', 'antigravity') and not row.get('delete_with') and row.get('already_archived') and row.get('pruned_at') is None:
-                try:
-                    removed = _trim_descendants({key: dict(r) for key, r in rows.items() if r['backend'] == row['backend']}, row['key'])
-                    with history_session_locks(settings, removed, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
-                        if not observe(row, removed):
-                            result['pending'].append({'key': row['key'], 'reason': 'forget is still pending'})
-                except Exception as error:
-                    result['failures'].append({'key': row['key'], 'reason': str(error)})
-        order, seen = [], set()
-        for key in plan['eligible']:
-            for member in _trim_descendants(rows, key):
-                if member in plan['eligible'] and member not in seen:
-                    seen.add(member)
-                    order.append(member)
-        for key in order:
-            row = rows[key]
-            if row.get('delete_with'):
-                continue
-            if key in blocked:
-                skip(key, **{'reason': blocked[key]['reason'], 'failing': blocked[key]['blocked_by']})
-                continue
-            if not adapters[row['backend']].can_forget(plan['host']):
-                verb = 'forget_neon' if row['backend'] == 'antigravity' else 'forget'
-                result['waiting'].extend({'key': member, 'reason': f"waiting for the host's `{verb}` verb"}
-                    for member in _trim_descendants(rows, key) if member in plan['eligible'])
-                continue
-            try:
-                locked = set(_trim_descendants(rows, key))
-                with history_session_locks(settings, locked, 'prune', wait_seconds=HISTORY_LOCK_WAIT_SECONDS):
-                    fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
-                                      older_than_days=older_than_days, program_facts=plan['program_facts'],
-                                      recheck_key=key, exports=exports, automatic=automatic,
-                                      keeps=plan.get('keeps'), program_states=plan.get('program_states'),
-                                      relay_cache=relay_cache)
-                    current = _trim_rows(fresh)
-                    rows.update(current)
-                    decision = current.get(key, {})
-                    if not decision.get('eligible'):
-                        skip(key, decision.get('reason', 'source-gone'), decision.get('blocked_by'))
-                        continue
-                    removed = decision['removes']
-                    if unlocked := set(removed) - locked:
-                        skip(key, 'removal closure changed since planning', sorted(unlocked)[0])
-                        continue
-                    try:
-                        result['originals'].extend(write_originals(con, settings, decision, removed, sources=sources,
-                                                                   host=host, state_root=plan['host'].get('state_root')))
-                    except OriginalChanged as error:
-                        skip(key, str(error))
-                        continue
-                    except Exception as error:
-                        result['failures'].append({'key': key, 'reason': 'full original not written: ' + str(error)})
-                        skip(key, 'full original not written: ' + str(error))
-                        continue
-                    # A capture can now observe live changes while an original
-                    # is being made. Its publication is deferred, not that live
-                    # observation: re-use R7 immediately before deleting.
-                    changed = False
-                    for member in removed:
-                        ok, reason = verified(member, con=con, settings=settings, sources=sources, exports=exports)
-                        if not ok:
-                            skip(key, reason, member)
-                            changed = True
-                            break
-                    if changed:
-                        continue
-                    if row['backend'] == 'opencode':
-                        if moved := _moved_since_verified(con, sources, rows, removed):
-                            skip(key, 'updated since its final verification (time.updated re-read just before '
-                                      'the DELETE): kept', moved)
-                            continue
-                        done, failed = _delete([row['id']])
-                        if failed or not done:
-                            result['failures'].append({'key': key, 'reason': 'OpenCode DELETE failed'})
-                            skip(key, 'OpenCode DELETE failed')
-                        else:
-                            result['deleted'].extend(_mark_pruned(con, removed))
-                    else:
-                        try:
-                            forget_kwargs = {}
-                            if plan.get('host', {}).get('hold'):
-                                from session_card import decider as card_decider
-                                forget_kwargs['decider'] = card_decider('history', f'trim:{Path(path).stem}')
-                            answer = host.call('forget', execution_ids=[row['id']], wait=True, **forget_kwargs)   # an explicit control
-                        except Exception as error:
-                            from claude_headless.errors import UNKNOWN_METHOD, error_code
-                            if error_code(error) != UNKNOWN_METHOD or getattr(error, 'lost', False):
-                                raise
-                            if row['backend'] == 'antigravity':
-                                plan['host']['forget_neon'] = False
-                                result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget_neon` verb"})
-                            else:
-                                plan['host']['forget'] = False
-                                result['waiting'].append({'key': key, 'reason': "waiting for the host's `forget` verb"})
-                            continue
-                        refusal = next((r for r in answer.get('skipped', []) if r['id'] == row['id']), None)
-                        if refusal:
-                            skip(key, refusal['reason'])  # not-ended/unknown/already-archived are skips, not failures
-                        elif row['id'] in answer.get('accepted', []):
-                            if not observe(row, removed):
-                                result['pending'].append({'key': key, 'job': answer.get('job'), 'reason': 'forget accepted; completion not yet observed'})
-                        else:
-                            skip(key, 'forget did not accept this id')
-            except HistoryBusy as error:
-                skip(key, str(error))
-            except Exception as error:
-                result['failures'].append({'key': key, 'reason': str(error)})
-                skip(key, str(error))
-        # The existing publisher also heals an earlier run interrupted after
-        # pruned_at committed. It owns the format and atomic replacement.
-        if con is not None:
-            result['exports'] = export_archive(con, settings)
-            result['failures'].extend({'source': 'export', **failure} for failure in result['exports']['failures'])
-            from conductor_bookkeeping import pack_finished
-            deleted = set(result['deleted'])
-            for group in plan['programs']:
-                core, members = group['core'], group['sessions']
-                if members and all(row['key'] in deleted or row.get('pruned_at') is not None for row in members) and not con.execute(
-                        'SELECT 1 FROM sessions WHERE program_core=? AND pruned_at IS NULL LIMIT 1', (core,)).fetchone():
-                    try:
-                        packed = pack_finished(program=f'[ap:{core}]', trimmed=True, library_directory=settings.library_dir)
-                        result.setdefault('bookkeeping', {})[core] = packed
-                        if not packed['ok']:
-                            result['failures'].append({'source': 'bookkeeping', 'core': core, 'reason': packed['error']})
-                    except Exception as error:
-                        result['failures'].append({'source': 'bookkeeping', 'core': core, 'reason': str(error)})
-        history_log('prune ' + compact({k: v for k, v in result.items() if k != 'plan'}), settings)
-        if print_report:
-            print(f"Trim result: {len(result['deleted'])} conversations deleted; {len(result['skipped'])} skipped; {len(result['pending'])} forgotten on the host, recorded on the next run; {len(result['waiting'])} waiting for forget; {len(result['failures'])} failures.")
-            print(f"Full originals: {len(result['originals'])} files written and read back ({sum(o['bytes'] for o in result['originals']):,} bytes) in {plan['originals']['dir']}.")
-            for item in result['skipped']:
-                print(f"  Kept {item['key']}: {item['reason']} (because of {item['blocked_by']}).")
-        return result
-    finally:
-        if owned and con is not None:
-            con.close()
-        run_lock.close()
 
 
 # @beacon[
@@ -5275,6 +3331,8 @@ def parser():
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
     trim = verbs.add_parser('prune', help='trim verified sealed-program history (the Manager acts on Dan\'s word)')
     trim.add_argument('--dry-run', action='store_true', help='report only; JSON beside the archive')
+    trim.add_argument('--key', type=_restore_key, help='trim one recorded conversation with the shared rule')
+    trim.add_argument('--now', action='store_true', help='with --key, set aside age only; every other hold remains')
     copies = verbs.add_parser('facts', help='one-off: the compact copy for sessions archived without one')
     copies.add_argument('--backfill', action='store_true', required=True)
     copies.add_argument('--limit', type=int, help='at most this many sessions in this run')
@@ -5287,10 +3345,11 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=History dispatch: install-capture installs the capture, sweep and census pairs without opening History; status separates timer and capture health and shows Keep activation and trim records. Capture has independent admission and defers only publication-locked keys. Sweep/prune serialize maintenance, publish daily trim health and retain full-result exit truth; writers seed missing History from backups.,
+#   comment=History CLI dispatch keeps capture and archive commands here and routes prune, the key/now door and restore through history_trim's four-function interface. Install-capture needs no archive; writers seed from backup images. Capture stays independently admitted and the sweep publishes daily trim health with full-result exit truth.,
 # ]
 def main(argv=None):
     """Dispatch App-independent capture and daily maintenance, with Keep and trim status."""
+    import history_trim
     args = parser().parse_args(argv)
     if args.verb == 'install-capture':
         try:
@@ -5302,10 +3361,17 @@ def main(argv=None):
     if args.verb == 'junk':
         return junk()
     if args.verb == 'prune':
+        if args.now and not args.key:
+            parser().error('--now requires --key')
         try:
-            return int(bool(prune(settings=settings, dry_run=args.dry_run)['failures']))
+            result = (history_trim.trim_one(args.key, now=args.now, settings=settings, dry_run=args.dry_run)
+                      if args.key else history_trim.run(settings=settings, dry_run=args.dry_run))
+            return int(bool(result['failures']) or bool(args.key and result['skipped']))
         except HistoryBusy as busy:
             print(f'history prune: {busy}; nothing was trimmed: run the same command again', flush=True)
+            return 1
+        except Exception as error:
+            print(f'history prune: {error}; the command did not complete', flush=True)
             return 1
     if args.verb == 'status':
         report = status(settings)
@@ -5320,7 +3386,7 @@ def main(argv=None):
         try:
             seed_missing(settings)
             con = open_archive(settings.archive_path)
-            result = restore(con, settings, args.key)
+            result = history_trim.restore(args.key, con=con, settings=settings)
         except Exception as error:
             item = {'key': args.key, 'backend': args.key.split(':')[0], 'outcome': 'failed', 'original': None,
                     'detail': 'History preparation: ' + str(error) + '; run the same command again',

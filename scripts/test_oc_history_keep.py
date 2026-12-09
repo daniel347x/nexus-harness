@@ -10,6 +10,7 @@ import sys
 import pytest
 
 import history_capture_units as units
+import history_trim as t
 import oc_history as h
 from test_oc_history import (CC, MS, OC, SID, archive_env, fake_oc_delete, isolated_settings,  # noqa: F401
                              trim_env, trim_rows)
@@ -35,7 +36,7 @@ def test_keep_clock_uses_the_later_of_the_seal_and_activation(trim_env, sealed_a
     eligible_at = max(sealed_at, since) + 7 * DAY
 
     def plan(at):
-        return h.trim_plan(at, con=e.con, sources=e.sources, host=e.host,
+        return t.plan(at, con=e.con, sources=e.sources, host=e.host,
                            workflowy_factory=lambda: e.wf, pins=e.pins,
                            ledger={'ABC123': {'sealed_at': sealed_at, 'seal': '[ap:SEALED]'}})
 
@@ -53,7 +54,7 @@ def test_activation_grace_is_seven_days_even_when_the_seal_age_is_overridden(tri
     ledger = {'ABC123': {'sealed_at': MS - 40 * DAY, 'seal': '[ap:SEALED]'}}
 
     def plan(at):
-        return h.trim_plan(at, con=e.con, sources=e.sources, host=e.host,
+        return t.plan(at, con=e.con, sources=e.sources, host=e.host,
                            workflowy_factory=lambda: e.wf, pins=e.pins, ledger=ledger,
                            older_than_days=seal_days)
 
@@ -256,8 +257,8 @@ def test_the_timer_command_trims_scratch_history_without_the_app(trim_env, monke
     monkeypatch.setattr(h.oc_history_settings, 'load', lambda: cfg)
     monkeypatch.setattr(h, 'Sources', lambda: e.sources)
     monkeypatch.setattr(h, 'Telemetry', lambda metrics: e.telemetry)
-    actual = h.prune
-    monkeypatch.setattr(h, 'prune', lambda *a, **kw: actual(
+    actual = t.run
+    monkeypatch.setattr(t, 'run', lambda *a, **kw: actual(
         *a, **{**kw, 'host': e.host, 'pins': e.pins, 'workflowy_factory': lambda: e.wf}))
     calls = fake_oc_delete(e, monkeypatch)
     service = (units.HERE / 'systemd/oc-history-sweep.service').read_text()

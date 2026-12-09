@@ -1302,7 +1302,7 @@ class SessionsView(unittest.TestCase):
     def test_prune_plan_guards(self):
         import oc_sessions as S
         self.assertFalse(hasattr(S, 'prune_plan'))  # the second eligibility rule is retired, not wrapped beside it
-        with patch('oc_history.prune', return_value={'deleted': ['opencode:one'], 'failures': []}) as execute:
+        with patch('history_trim.run', return_value={'deleted': ['opencode:one'], 'failures': []}) as execute:
             self.assertEqual(S.run_prune(36 * 3600, True), (1, 0))
         execute.assert_called_once_with(older_than_days=1.5, dry_run=True)
 
