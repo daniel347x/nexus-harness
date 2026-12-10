@@ -160,6 +160,9 @@ def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, *
 # ]
 def retry_arrivals(seats, role: str, *, now: float) -> str | None:
     """Retry any ``new`` queue item queued behind a busy-holder refusal, targeting the role's current holder."""
+    mail = _live_mail(seats)   # W2-B WO-5: pre-cutover nothing is retried and no arrival_retry is cleared
+    if mail is None:
+        return None
     holder = seats.holder(role)
     if holder is None:
         return None
@@ -184,10 +187,10 @@ def retry_arrivals(seats, role: str, *, now: float) -> str | None:
                     cur.pop("arrival_retry", None)
             continue
         key = f"{role}:arrive:{n}@{holder.session}"
-        message = _mail(seats).send(key=key, kind="relay", when="idle", sender="engine",
-                                    recipient=f"role:{role}", body=body, authority="system",
-                                    sender_actor="engine", sender_class="system",
-                                    author_kind="system_notice", wake_landed=False)
+        message = mail.send(key=key, kind="relay", when="idle", sender="engine",
+                            recipient=f"role:{role}", body=body, authority="system",
+                            sender_actor="engine", sender_class="system",
+                            author_kind="system_notice", wake_landed=False)
         with queue.edit(seats.store, role) as d:
             cur = (d.get("items") or {}).get(str(n))
             if not cur or cur.get("state") != "new" or not isinstance(cur.get("arrival_retry"), dict):
@@ -232,9 +235,12 @@ def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
 
 
 def _send(seats, role, name, holder, key, text, *, now, woken: bool, again: int = 0) -> str:
-    message = _mail(seats).send(key=key, kind="wake", when="idle", sender="engine", recipient=f"role:{role}",
-                                body=text, authority="system", sender_actor="engine", sender_class="system",
-                                author_kind="system_notice", wake_landed=False)
+    mail = _live_mail(seats)   # W2-B WO-5: no Mail row and no duty state pre-cutover
+    if mail is None:
+        return f"{role}:{name}: waits: Mail cutover_state is not live"
+    message = mail.send(key=key, kind="wake", when="idle", sender="engine", recipient=f"role:{role}",
+                        body=text, authority="system", sender_actor="engine", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
     with seats.store.write("seats") as tx:
         fields = {"detail": {"sent": key, "again": again, "receipt": message["state"]}}
         if woken:
@@ -248,6 +254,19 @@ def _mail(seats):
     mail = getattr(seats, "mail", None)
     if mail is None:
         raise RuntimeError("Seats.mail is not wired")
+    return mail
+
+
+def _live_mail(seats):
+    """That Mail once ``require_live()`` has passed, else ``None`` pre-cutover (``MailNotLive``, recognised by type
+    name so this package never imports ``engine.msg``): the producer then writes no Mail row and no duty state."""
+    mail = _mail(seats)
+    try:
+        mail.require_live()
+    except Exception as error:  # noqa: BLE001 — the one fail-closed case is MailNotLive; anything else re-raises
+        if type(error).__name__ == "MailNotLive":
+            return None
+        raise
     return mail
 
 

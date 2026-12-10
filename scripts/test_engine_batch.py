@@ -1473,3 +1473,118 @@ def test_the_inbox_agents_prune_hands_the_queue_the_store_transaction_holds(caps
         oc_inbox_agent.prune(doc, T0 + 8 * 86400, store=s.store)
     assert "B0001" in queue.read(s.store, "inbox")["batches"]
     assert "queue.prune: batch B0001 retained" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ W2-B Chain 1 · WO-5 and WO-6 on the real seam
+
+def pre_cutover(store):
+    """The W2-C Step 4 restart window: the Mail is wired and the authority reads (0, 'pre_cutover')."""
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=0, text_value='pre_cutover' WHERE key='cutover_state'")
+
+
+def quiet(*args, **kwargs):
+    """A log that records nothing."""
+    return None
+
+
+def world(store):
+    """Everything a pre-cutover producer must leave exactly as it found it."""
+    doc = queue.read(store, "inbox")
+    return {
+        "messages": [dict(r) for r in store.read("SELECT * FROM msg_messages ORDER BY id")],
+        "batches": doc["batches"], "items": doc["items"],
+        "replies": [dict(r) for r in store.read("SELECT * FROM seats_batch_replies ORDER BY batch_id, item_id")],
+        "duties": [dict(r) for r in store.read("SELECT * FROM seats_duties ORDER BY role, duty")],
+    }
+
+
+def test_wo5_seats_batch_producers_fail_closed_pre_cutover():
+    """W2-B WO-5 (F1's Seats half): with cutover_state (0, 'pre_cutover') every batch producer that would write a Mail
+    row returns its waits line first and writes nothing at all — no msg_messages row, no batch, desk, item or duty
+    state, and the stall notice is never enqueued."""
+    s, backend = seated()
+    n = hold(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page",
+                 "unanswered_asked": 0}, at=T0)[0]
+    assert advance(s, T0 + 900) == "B0001 composed (1 item)"
+    assert advance(s, T0 + 901) == "B0001 sent to Manager-Session-341 (pending)"
+    pre_cutover(s.store)                                   # the restart window: nothing may be written now
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    owed = {"id": "B0002", "items": [n], "state": "sent", "created_at": T0, "conversation": PRIMARY,
+            "desk": {"note": {"state": "owed", "text": "The rest is yours."}}}
+    with queue.edit(s.store, "inbox") as doc:
+        doc["batches"]["B0002"] = owed
+    before = world(s.store)
+
+    assert batch._send(s, "inbox", row, now=T0 + 1_000, primary=lambda seats: seats.holder("primary"),
+                       log=quiet) == "B0001 waits: Mail cutover_state is not live"
+    assert batch._desk_note(s, "inbox", owed, now=T0 + 1_001, log=quiet) == \
+        "B0002: waits: Mail cutover_state is not live"
+    assert batch._read(s, "inbox", row, now=T0 + 1_002, reader=answered("I will answer properly in a moment."),
+                       log=quiet) == "B0001: waits: Mail cutover_state is not live"
+    assert world(s.store) == before                        # not one Mail row, batch, desk note or duty moved
+
+    with queue.edit(s.store, "inbox") as doc:              # one more unanswered ask would stall it and send a notice
+        doc["items"][str(n)]["unanswered_asked"] = batch.MAX_UNANSWERED_REASKS - 1
+    staged = world(s.store)
+    assert batch._carry_over(s, "inbox", row, now=T0 + 1_003) == []
+    assert world(s.store) == staged
+    assert not [m for m in mails(s) if m["key"] == f"inbox-stalled-unanswered:{n}"]
+    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "held"
+
+
+def test_wo6_batch_read_resolves_mail_delivered_to_and_native_message_id_after_handover(monkeypatch):
+    """W2-B WO-6 (F2): the reply is read from what the mailbox recorded about the delivery — the conversation that
+    actually took the batch (a primary handover included) and its native message id, never the integer SQLite row id —
+    and an undelivered batch waits with no read and no expiry against mail that never landed."""
+    import oc_claude
+
+    s, backend = seated()
+    n = hold(s, {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "One page",
+                 "unanswered_asked": 0}, at=T0)[0]
+    assert advance(s, T0 + 900) == "B0001 composed (1 item)"
+    assert advance(s, T0 + 901) == "B0001 sent to Manager-Session-341 (pending)"
+    row = queue.read(s.store, "inbox")["batches"]["B0001"]
+    mid = row["message_id"]
+    assert isinstance(mid, int)                            # what the batch stores: the Mail row's own integer id
+    new_cc = "cc-99999999-8888-7777-6666-555555555555"     # the primary that took it after the handover
+    native = "22222222-3333-4444-5555-666666666666"
+    s.mail.settle(mid, attempt_id=None, state="delivered", delivered_to=new_cc, native_message_id=native)
+
+    seen = []
+
+    def reader(conversation, message_id):
+        seen.append((conversation, message_id))
+        return "not yet", ""
+    with monkeypatch.context() as patcher:                 # the rule, without a host: what the read is handed
+        patcher.setattr(batch, "_reader", reader)
+        assert batch._read(s, "inbox", row, now=T0 + 902, reader=None, log=quiet) is None
+    assert seen == [(new_cc, native)]                      # never (old conversation, integer id)
+
+    queried = []
+
+    class ExactNativeReceipts:
+        def call(self, operation, **params):
+            queried.append(params["message_uuid"])
+            return {}                                      # one fast look, no native turn to read
+
+    monkeypatch.setattr(oc_claude, "connect", lambda **kwargs: ExactNativeReceipts())
+    batch._read(s, "inbox", row, now=T0 + 903, reader=None, log=quiet)
+    assert queried == [native]                             # the host is asked for the native id, exactly once
+
+    pending = s.mail.send(key="batch:B0002", kind="batch", when="idle", sender="role:inbox",
+                          recipient="role:primary", body="One more batch.", authority="system",
+                          sender_actor="engine", sender_class="system", author_kind="system_notice",
+                          wake_landed=False)
+    n2 = queue.admit(s.store, "inbox", {"state": "held", "sender": "Conductor -002 of [ap:PROG02]",
+                                        "program": "[ap:PROG02]", "summary": "Another page",
+                                        "unanswered_asked": 0}, now=T0)
+    with queue.edit(s.store, "inbox") as doc:
+        doc["batches"]["B0002"] = {"id": "B0002", "items": [n2], "state": "sent", "created_at": T0,
+                                   "sent_at": T0, "conversation": PRIMARY, "message_id": pending["id"]}
+    undelivered = queue.read(s.store, "inbox")["batches"]["B0002"]
+    with monkeypatch.context() as patcher:                 # an undelivered batch is never read at all
+        patcher.setattr(batch, "_reader", lambda *args: pytest.fail("an undelivered batch must not be read"))
+        assert batch._read(s, "inbox", undelivered, now=T0 + 901 + 5_000, reader=None, log=quiet) is None
+    assert queue.read(s.store, "inbox")["batches"]["B0002"] == undelivered   # never expired, never touched
+    assert not [m for m in mails(s) if m["key"] == "batch:B0002:ask"]

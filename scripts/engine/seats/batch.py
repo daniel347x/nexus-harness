@@ -350,7 +350,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: migrate the pre-W2-B open cohort first (_migrate_open_cohort: a saved legacy relay answer is enqueued once under batch-migrate:…, else its old failure count resets to 0), then reconcile in-flight detached Desk offers (batch.reconcile_offers), settle replied lines atomically (the Mail enqueue, seats_batch_replies and the answered item in ONE ("seats","msg") write), offer and send composed work for role:primary through the injected Mail (an offer child never blocks the pass), read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends are the Mail worker's own hold, never a Manager re-ask and never a second batch; a replied batch is no longer with the primary, and unanswered work expires by the delivery window into a counted unanswered ask (stalled at MAX_UNANSWERED_REASKS). Preserve Desk-first questions, urgent at-once copies, once-only Mail keys and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: migrate the pre-W2-B open cohort first (_migrate_open_cohort: a saved legacy relay answer is enqueued once under batch-migrate:…, else its old failure count resets to 0), then reconcile in-flight detached Desk offers (batch.reconcile_offers), settle replied lines atomically (the Mail enqueue, seats_batch_replies and the answered item in ONE ("seats","msg") write), offer and send composed work for role:primary through the injected Mail (an offer child never blocks the pass), read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work; a batch whose recorded message is a Mail row resolves (delivered_to, native_message_id, delivered_at) from msg_messages before the read, so the reply comes from the conversation that actually took it and never from an integer row id, while an undelivered one waits without reading or expiring. Busy sends are the Mail worker's own hold, never a Manager re-ask and never a second batch; a replied batch is no longer with the primary, and unanswered work expires by the delivery window into a counted unanswered ask (stalled at MAX_UNANSWERED_REASKS). Before the cutover the resident producers (_send, _desk_note, the follow-up ask, _carry_over, _stall_item) fail closed on MailNotLive with no Mail row and no seats_* write. Preserve Desk-first questions, urgent at-once copies, once-only Mail keys and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None,
@@ -447,6 +447,9 @@ def _compose(seats, role, *, now, force, log) -> str | None:
 
 
 def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, offers_dir=None, **_) -> str | None:
+    mail = _live_mail(seats)   # W2-B WO-5: pre-cutover this returns before the offer, a Mail row or any seats_* write
+    if mail is None:
+        return f"{batch['id']} waits: Mail cutover_state is not live"
     offered = offer_to_desk(seats, role, batch, now=now, log=log, spawn=spawn, launcher=launcher,
                             offers_dir=offers_dir)
     if not isinstance(offered, dict):
@@ -465,10 +468,10 @@ def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, o
     key = f"batch:{batch['id']}"
     if elsewhere(seats.door, key, found.session) is not None:   # it reached an earlier primary before this batch could
         key = f"{key}@{found.number}"                            # say so: the primary now is sent its own copy
-    message = _require_mail(seats).send(key=key, kind="batch", when="now" if batch.get("urgent") else "idle",
-                                        sender="role:inbox", recipient="role:primary", program=None,
-                                        body=batch["text"], authority="system", sender_actor="engine",
-                                        sender_class="system", author_kind="system_notice", wake_landed=False)
+    message = mail.send(key=key, kind="batch", when="now" if batch.get("urgent") else "idle",
+                        sender="role:inbox", recipient="role:primary", program=None,
+                        body=batch["text"], authority="system", sender_actor="engine",
+                        sender_class="system", author_kind="system_notice", wake_landed=False)
     number = _number(found.title)
     with queue.edit(seats.store, role) as doc:
         doc["batches"][batch["id"]].update(state="sent", sent_at=now, conversation=found.session,
@@ -679,11 +682,14 @@ def _desk_note(seats, role: str, batch: dict, *, now: float, log) -> str | None:
     note = (batch.get("desk") or {}).get("note") or {}
     if note.get("state") != "owed":
         return None
-    message = _require_mail(seats).send(key=f"batch:{bid}:desk", kind="batch", when="now",
-                                        sender="role:inbox", recipient=f"session:{batch['conversation']}",
-                                        program=None, body=note["text"], authority="system",
-                                        sender_actor="engine", sender_class="system",
-                                        author_kind="system_notice", wake_landed=False)
+    mail = _live_mail(seats)   # W2-B WO-5: no Mail row and no batch state pre-cutover
+    if mail is None:
+        return f"{bid}: waits: Mail cutover_state is not live"
+    message = mail.send(key=f"batch:{bid}:desk", kind="batch", when="now",
+                        sender="role:inbox", recipient=f"session:{batch['conversation']}",
+                        program=None, body=note["text"], authority="system",
+                        sender_actor="engine", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
         row["desk"]["note"].update(state="sent", at=now, message_id=message["id"], receipt=message["state"])
@@ -1579,22 +1585,68 @@ def _tail(text, k: int = 300) -> str:
     return " ".join(str(text or "").split())[-k:]
 
 
+def _mail_row_id(mid) -> int | None:
+    """The ``msg_messages`` row id a batch recorded, or None: a Mail id is an integer (or its ``M-<n>`` word); any
+    other receipt is a legacy one and is read exactly as it always was."""
+    if isinstance(mid, bool):
+        return None
+    if isinstance(mid, int):
+        return mid
+    if isinstance(mid, str) and mid.startswith("M-") and mid[2:].isdigit():
+        return int(mid[2:])
+    return None
+
+
+def _mail_delivery(seats, mail_id: int) -> dict | None:
+    """What the mailbox recorded about one sent message's delivery (W2-B F2), read from the engine's own
+    ``msg_messages`` with ZERO ``engine.msg`` import: its state, ``delivered_to``, ``native_message_id``,
+    ``delivered_at`` and ``why`` — or None while the mailbox schema, or that row, is not there."""
+    if not seats.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+        return None
+    rows = seats.store.read("SELECT state, delivered_to, native_message_id, delivered_at, why FROM msg_messages "
+                            "WHERE id = ?", (mail_id,))
+    return dict(rows[0]) if rows else None
+
+
 def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
     """One read of a sent batch's reply, without waiting → what it did, or None while it waits. The reply is read from
     the last message the batch sent the primary: its follow-up once asked, else the Desk's note (``reply_to``), else
-    the batch. A verdict other than ``answered`` waits, as it always has, until the batch's reply window (the delivery
-    table's, ``policy.window``) has run from that message's send (``sent_at``; a legacy row without it, from
+    the batch. A Mail-backed message is resolved through what the mailbox recorded about its delivery (W2-B F2): once
+    delivered, the reply is read from the conversation that actually took it (``delivered_to``, a handover included)
+    with the exact native id (``native_message_id``), never the integer SQLite row id; an undelivered one waits with
+    no read and no expiry, and a withdrawn or returned one reads ``attention``. A verdict other than ``answered``
+    waits, as it always has, until the batch's reply window (the delivery table's, ``policy.window``) has run from that
+    message's send (``sent_at``; a delivered Mail row, from ``delivered_at``; a legacy row without either, from
     ``created_at``); the first such read past it expires the batch (``_carry_over``): its open items ride the next
     batch, or, none open, it is answered. A reader that raises is an interrupted read: never an answer, never an
     expiry."""
     asked = batch.get("asked_again") or {}
     mid = asked.get("message_id") or batch.get("reply_to") or batch.get("message_id")   # reply_to: the Desk's note
-    verdict, text = (reader or _reader)(batch.get("conversation"), mid)
+    conv, read_mid, delivered_since = batch.get("conversation"), mid, None
+    verdict = text = None
+    mail_id = _mail_row_id(mid)
+    if mail_id is not None:   # a Mail row id: what the mailbox recorded decides what, and whether, to read
+        row = _mail_delivery(seats, mail_id)
+        if row is not None:
+            if row["state"] == "delivered" and row.get("native_message_id"):
+                conv = row.get("delivered_to") or conv
+                read_mid = row["native_message_id"]
+                delivered_since = row.get("delivered_at")
+            elif reader is None:   # never hand wait_reply an integer id, and never expire against undelivered mail
+                if row["state"] not in ("withdrawn", "returned"):
+                    return None
+                why = f": {row['why']}" if row.get("why") else ""
+                verdict, text = "attention", f"batch message M-{mail_id} {row['state']}{why}"
+        elif reader is None:
+            return None
+    if verdict is None:   # a unit-test reader double is handed the batch's own conversation and id, as before
+        verdict, text = (reader or _reader)(conv, read_mid)
     if verdict != "answered":
         every = policy.window()
         note = (batch.get("desk") or {}).get("note") or {}
         went = asked.get("at") if asked.get("message_id") else note.get("at") if batch.get("reply_to") else None
-        since = float(went or batch.get("sent_at") or batch.get("created_at") or 0)   # a legacy row: when composed
+        since = float(delivered_since if delivered_since is not None
+                      else (went or batch.get("sent_at") or batch.get("created_at") or 0))   # a legacy row: as composed
         if now < since + every:
             return None if verdict == "not yet" else f"{batch['id']}: {verdict}: {text[:120]}"
         why = _tail(text, 300)
@@ -1620,13 +1672,16 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
             doc["batches"][batch["id"]].update(state="answered", answered_at=now, left=[])
         return f"{batch['id']}: nothing in it waits on the primary's answer: settled"
     if not asked:
+        mail = _live_mail(seats)   # W2-B WO-5: no follow-up Mail row and no batch state pre-cutover
+        if mail is None:
+            return f"{batch['id']}: waits: Mail cutover_state is not live"
         follow = (f"{TOKEN} {batch['id']}: your reply had no answer line for it. Answer each item on its own line: "
                   f"`{batch['id']}.N → TARGET: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the target for "
                   f"a ruling), `{batch['id']}.N (noted)`, or `{batch['id']} (hold)`.")
-        message = _require_mail(seats).send(key=f"batch:{batch['id']}:ask", kind="batch", when="idle",
-                                            sender="role:inbox", recipient=f"session:{batch['conversation']}",
-                                            program=None, body=follow, authority="system", sender_actor="engine",
-                                            sender_class="system", author_kind="system_notice", wake_landed=False)
+        message = mail.send(key=f"batch:{batch['id']}:ask", kind="batch", when="idle",
+                            sender="role:inbox", recipient=f"session:{batch['conversation']}",
+                            program=None, body=follow, authority="system", sender_actor="engine",
+                            sender_class="system", author_kind="system_notice", wake_landed=False)
         with queue.edit(seats.store, role) as doc:
             doc["batches"][batch["id"]]["asked_again"] = {"at": now, "message_id": message["id"]}
         log("asked-again", batch=batch["id"], message_id=message["id"])
@@ -1646,6 +1701,8 @@ def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
     expiry that finds none open (each settled, or the Desk's) ends it ``answered`` instead: nothing is owed, nothing
     sent. ONE ``("seats", "msg")`` transaction (the Mail enqueue of a stall notice, the reply rows and the queue
     document commit together) → the items carried."""
+    if _live_mail(seats) is None:   # W2-B WO-5: nothing carried, no reply row and no Mail row pre-cutover
+        return []
     carried: list[int] = []
     with seats.store.write(("seats", "msg")) as tx:
         d = queue._load(lambda sql, args: tx.execute(sql, args).fetchall(), role)
@@ -1771,6 +1828,20 @@ def _require_mail(seats):
     return mail
 
 
+def _live_mail(seats):
+    """The injected Mail once ``require_live()`` has passed, else ``None`` when the mailbox authority is not live yet
+    (``MailNotLive``, recognised by type name so this package never imports ``engine.msg``): the W2-B producers then
+    fail closed, writing neither a Mail row nor any ``seats_*`` state before the cutover."""
+    mail = _require_mail(seats)
+    try:
+        mail.require_live()
+    except Exception as error:  # noqa: BLE001 — the one fail-closed case is MailNotLive; anything else re-raises
+        if type(error).__name__ == "MailNotLive":
+            return None
+        raise
+    return mail
+
+
 def _canonical_recipient(seats, target, item: dict) -> str | None:
     """The Mail address for one answer line: the line's target, else the item's reply address, else its program.
     Canonical prefixes are kept; a bare ``[ap:P]`` becomes ``program:[ap:P]`` and a bare declared role becomes
@@ -1816,11 +1887,13 @@ def _stalled_notice_body(n: int, item: dict) -> str:
 def _stall_item(seats, tx, n: int, item: dict, now: float) -> None:
     """Stall one genuinely unanswered item inside the caller's ``("seats", "msg")`` transaction and enqueue its ONE
     ``inbox-stalled-unanswered:<n>`` notice through the injected Mail."""
+    mail = _require_mail(seats)
+    mail.require_live()   # W2-B WO-5: a direct caller's transaction rolls back; nothing stalls pre-cutover
     item.update(state="stalled_unanswered", stalled_at=now, cleared_at=None)
-    _require_mail(seats).send(key=f"inbox-stalled-unanswered:{n}", kind="notice", when="now",
-                              sender="role:inbox", recipient="manager", program=item.get("program"),
-                              body=_stalled_notice_body(n, item), authority="system", sender_actor="inbox",
-                              sender_class="standing_role", author_kind="system_notice", wake_landed=False, tx=tx)
+    mail.send(key=f"inbox-stalled-unanswered:{n}", kind="notice", when="now",
+              sender="role:inbox", recipient="manager", program=item.get("program"),
+              body=_stalled_notice_body(n, item), authority="system", sender_actor="inbox",
+              sender_class="standing_role", author_kind="system_notice", wake_landed=False, tx=tx)
 
 
 def _migrate_open_cohort(seats, role: str, now: float) -> list[str]:
