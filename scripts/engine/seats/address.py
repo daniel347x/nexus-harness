@@ -367,12 +367,14 @@ def _norm_handle(value: str | None) -> str | None:
 
 
 def _cond_status(status) -> ResolveStatus:
+    # A programme the registry knows but no Conductor holds yet is UNHELD, never a missing row: only NoSuchProgram
+    # (the registry has no such programme) is NO_ROW, and the mailbox returns it to its sender.
     from ..meta.rules import ConductorStatus
     return {
         ConductorStatus.LIVE: ResolveStatus.LIVE,
         ConductorStatus.SEALED: ResolveStatus.SEALED,
         ConductorStatus.NOT_LIVE: ResolveStatus.NOT_LIVE,
-        ConductorStatus.NO_ROW: ResolveStatus.NO_ROW,
+        ConductorStatus.NO_ROW: ResolveStatus.UNHELD,
         ConductorStatus.UNKNOWN: ResolveStatus.UNKNOWN,
     }.get(status, ResolveStatus.UNKNOWN)
 

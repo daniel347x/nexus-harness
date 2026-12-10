@@ -34,7 +34,7 @@ from ..seats import Seats
 from ..seats import address
 from ..seats.address import Resolved, ResolveStatus
 from ..store import Store, Tx
-from .store import Mail, WorkerWitness
+from .store import Mail, WorkerWitness, _should_return_unlive
 from .vocab import InvalidRecipient
 
 RUNTIMES = frozenset({"claude", "opencode", "antigravity"})
@@ -107,7 +107,7 @@ def _next_backoff_s(attempt: Mapping[str, Any], now: float) -> float:
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, a scheduled wait's wake fenced by the program's card flock taken before the write mark and re-read under it (a cleared wait is withdrawn unstamped), the write mark in a fresh BEGIN IMMEDIATE that re-verifies every precondition, typed busy/refusal settlement with per-(session, when) busy-skip, the Desk mirror in the same literal ("msg","desk") outcome transaction, and look-only uncertainty recovery that re-takes an OpenCode id only where the backend proves once-per-id.,
+#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, a scheduled wait's wake fenced by the program's card flock taken before the write mark and re-read under it (a cleared wait is withdrawn unstamped), the write mark in a fresh BEGIN IMMEDIATE that re-resolves the live holder and re-verifies every precondition, typed busy/refusal settlement with per-(session, when) busy-skip, every Desk row's withdrawal, delivery, uncertainty and consumption change mirrored in the same literal ("msg","desk") outcome transaction, and look-only uncertainty recovery that re-takes an OpenCode id only where the backend proves once-per-id.,
 # ]
 class MailWorker:
     """Drain one runtime's mailbox: eligible takes, accepted write marks, prepared sends and look-only recovery."""
@@ -191,7 +191,7 @@ class MailWorker:
         if msg["not_before"] is not None and float(msg["not_before"]) > ts:
             return "not_before", "not_before in future"
         about = msg["about"] or ""
-        checker = self.mail.desk_valid if about.startswith(("DR-", "desk:")) else (
+        checker = self.mail.desk_valid if about.startswith(("DR-", "desk:", "run:")) else (
             self.mail.instruction_valid if about.startswith(("D-", "dk:")) else None)
         if checker is not None:
             try:
@@ -319,24 +319,29 @@ class MailWorker:
         return None
 
     def _dispose_unlive(self, row: Mapping[str, Any], resolved: Resolved, ts: float) -> None:
-        """Maintain a non-LIVE row: typed waiting states, or a clean return to its sender for a landed/sealed socket."""
+        """Maintain a non-LIVE row: a clean return to its sender when the address is gone, typed waiting otherwise."""
+        if _should_return_unlive(resolved):
+            current = self.store.read("SELECT state FROM msg_messages WHERE id = ?", (row["id"],))
+            if not current or current[0]["state"] != "pending":
+                return
+            why = resolved.reason or resolved.status.value
+            if str(row["key"]).startswith("desk:") and self.mail.desk_mirror is not None:
+                extra, mirror = ("desk",), self.mail.desk_mirror
+            elif self.mail.return_mirror is not None:
+                extra, mirror = ("seats",), self.mail.return_mirror
+            else:
+                extra, mirror = (), None
+            self.mail.settle(row["id"], attempt_id=None, state="returned",
+                             extra_modules=extra, mirror_fn=mirror, why=why)
+            return
         status = resolved.status
-        if status in (ResolveStatus.UNKNOWN, ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE,
-                      ResolveStatus.NO_ROW):
+        if status in (ResolveStatus.UNKNOWN, ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE):
             target = "unknown_coverage" if status == ResolveStatus.UNKNOWN else "no_live_holder"
             if row["waiting_for"] != target:
                 with self.store.write("msg") as tx:
                     tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
                                (target, row["id"]))
             return
-        if status in (ResolveStatus.LANDED, ResolveStatus.SEALED):
-            current = self.store.read("SELECT state FROM msg_messages WHERE id = ?", (row["id"],))
-            if not current or current[0]["state"] != "pending":
-                return
-            why = resolved.reason or resolved.status.value
-            rm = getattr(self.mail, "return_mirror", None)
-            self.mail.settle(row["id"], attempt_id=None, state="returned",
-                             extra_modules=("seats",) if rm else (), mirror_fn=rm, why=why)
 
     def _set_waiting(self, message_id: int, target: str) -> None:
         with self.store.write("msg") as tx:
@@ -344,7 +349,8 @@ class MailWorker:
                        (target, message_id))
 
     def _withdraw_row(self, row: Mapping[str, Any], why: str, ts: float) -> None:
-        with self.store.write("msg") as tx:
+        use_desk = self.mail.desk_mirror is not None and str(row["key"]).startswith("desk:")
+        with self._outcome_tx(use_desk) as tx:
             current = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
             if current is None or current["state"] != "pending":
                 return
@@ -353,6 +359,10 @@ class MailWorker:
                 "version = version + 1 WHERE id = ? AND state = 'pending'",
                 (why, ts, row["id"]),
             )
+            if use_desk:
+                updated_msg = dict(tx.execute(
+                    "SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone())
+                self.mail.desk_mirror(tx, updated_msg, None)
             tx.event("mail.withdrawn", at=ts, program=current["program"], subject=f"M-{row['id']}",
                      module="msg", by="engine", why=why, auto=True)
 
@@ -408,7 +418,7 @@ class MailWorker:
     #   id=msg@MailWorker.deliver,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-verifies witness, message delivering state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip, and anything else becomes look-only uncertain.,
+    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-resolves the live holder — so a handover committed just before it abandons with zero sends — and re-verifies witness, message delivering state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip, an invalid Desk identity withdraws and mirrors, and anything else becomes look-only uncertain with its Desk mirror in that same transaction.,
     # ]
     def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
                 busy_skip: set[tuple[str, str]] | None = None) -> dict:
@@ -458,8 +468,8 @@ class MailWorker:
 
         # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE. A scheduled wait's wake is fenced by the
         # program's card flock taken BEFORE this transaction, with its JSON re-read under the flock, and both are
-        # released before Step C's native call.
-        resolved, is_redirect, redirect_header = self._resolve_target(msg)
+        # released before Step C's native call. The live holder is resolved INSIDE this transaction, so a handover
+        # committed just before BEGIN IMMEDIATE abandons the attempt instead of sending to the retired predecessor.
         is_wait_wake = (msg["kind"] == "wake" and isinstance(msg.get("about"), str)
                         and msg["about"].startswith("wait:") and bool(msg.get("program")))
         cards = wait_id = None
@@ -480,7 +490,8 @@ class MailWorker:
                     (item.get("wait_id") or item.get("id")) == wait_id and item.get("ended") is None
                     for item in ((raw_card or {}).get("waits") or []))
 
-        with _wait_fence() as wait_still_active, self.store.write("msg") as tx:
+        use_desk = self.mail.desk_mirror is not None and str(msg["key"]).startswith("desk:")
+        with _wait_fence() as wait_still_active, self._outcome_tx(use_desk) as tx:
             cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
             cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
             if (cur_a is None or cur_a["state"] != "sending"
@@ -511,6 +522,7 @@ class MailWorker:
                 tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
                          module="msg", by="engine", why="wait_cleared", auto=True)
                 return {"outcome": "abandoned", "reason": "wait_cleared"}
+            resolved, is_redirect, redirect_header = self._resolve_target(cur_m)
             scope, cur_tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
             pin = (resolved.status == ResolveStatus.LIVE and resolved.session == cur_a["session"]
                    and cur_tenure == cur_a["tenure"])
@@ -530,8 +542,8 @@ class MailWorker:
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
                            (cur_a["id"],))
                 wf = ("unknown_coverage" if resolved.status == ResolveStatus.UNKNOWN else
-                      "no_live_holder" if resolved.status in (ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE,
-                                                              ResolveStatus.NO_ROW)
+                      "no_live_holder" if (resolved.status in (ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE)
+                                           and not _should_return_unlive(resolved))
                       else None)
                 tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, version = version + 1 "
                            "WHERE id = ? AND state = 'delivering'", (wf, cur_m["id"]))
@@ -544,6 +556,12 @@ class MailWorker:
                 tx.execute("UPDATE msg_messages SET state = 'withdrawn', why = ?, settled_at = ?, "
                            "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'delivering'",
                            (v_why, ts, cur_m["id"]))
+                if use_desk:
+                    updated_msg = dict(tx.execute(
+                        "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
+                    updated_attempt = dict(tx.execute(
+                        "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
+                    self.mail.desk_mirror(tx, updated_msg, updated_attempt)
                 tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
                          module="msg", by="engine", why=v_why, auto=True)
                 return {"outcome": "abandoned", "reason": v_why}
@@ -642,6 +660,12 @@ class MailWorker:
                        (done_ts, done_ts + LOOK_BACKOFF_S[0], ev_json, cur_a["id"]))
             tx.execute("UPDATE msg_messages SET state = 'uncertain', waiting_for = NULL, "
                        "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
+            if use_desk:
+                updated_msg = dict(tx.execute(
+                    "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
+                updated_attempt = dict(tx.execute(
+                    "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
+                self.mail.desk_mirror(tx, updated_msg, updated_attempt)
             return {"outcome": "uncertain"}
 
     def _witness_matches(self, attempt: Mapping[str, Any]) -> bool:
@@ -655,7 +679,7 @@ class MailWorker:
     #   id=msg@MailWorker.look,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended, a Desk row settling its mirror in the same literal ("msg","desk") transaction; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, the same live holder/tenure/leg and a valid message, committing a fresh write mark before resending; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end.,
+    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended, a Desk row mirroring both its first delivery and any later consumption change in the same literal ("msg","desk") transaction; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, the same live holder/tenure/leg and a valid message, committing a fresh write mark before resending; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end.,
     # ]
     def look(self, attempt_row: Mapping[str, Any], now: float | None = None) -> dict:
         """Reconcile one attempt's native record; never resend Claude/Neon on absent evidence."""
@@ -718,11 +742,12 @@ class MailWorker:
                         "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'pending'",
                         (ts, ts, cur_a["session"], scope, cur_a["tenure"], cur_m["id"], int(note_id)))
                 transitioned = cur_m["state"] != "delivered"
+                consumed_changed = cur_m["consumed_state"] != c_state
                 updated_msg = dict(tx.execute(
                     "SELECT * FROM msg_messages WHERE id = ?", (cur_m["id"],)).fetchone())
                 updated_attempt = dict(tx.execute(
                     "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-                if transitioned and use_desk:
+                if (transitioned or consumed_changed) and use_desk:
                     self.mail.desk_mirror(tx, updated_msg, updated_attempt)
                 if transitioned:
                     tx.event("mail.delivered", at=ts, program=cur_m["program"], session=cur_a["session"],

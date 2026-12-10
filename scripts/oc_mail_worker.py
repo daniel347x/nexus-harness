@@ -14,6 +14,7 @@ from engine import desk as engine_desk
 from engine import meta as engine_meta
 from engine.door import Door
 from engine.msg import Mail, MailWorker
+from engine.msg.store import adapt_desk_valid
 from engine.seats import Seats
 from engine.seats import batch as seats_batch
 from engine.store import Store
@@ -23,7 +24,7 @@ from engine.store import Store
 #   id=oc-mail-worker@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox schema ensured, the real Door/Seats/Meta/Mail wired with both companion mirrors through runtime getattr (A1, None when absent), one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
+#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox schema ensured, the real Door/Seats/Meta/Mail wired with the Desk delivery-validity predicate and both companion mirrors through runtime getattr (A1, None when absent), one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
 # ]
 def main(argv=None) -> int:
     """Run one mail worker pass for ``--runtime``; print its summary and exit 0."""
@@ -37,6 +38,7 @@ def main(argv=None) -> int:
         seats = Seats(store, door=door)
         meta_reader = engine_meta.Meta(store)
         mail = Mail(store, seats, meta=meta_reader, door=door,
+                    desk_valid=adapt_desk_valid(store, getattr(engine_desk, "delivery_valid", None)),
                     desk_mirror=getattr(engine_desk, "mirror_mail", None),
                     return_mirror=getattr(seats_batch, "on_mail_returned", None))
         worker = MailWorker(store, args.runtime, door=door, mail=mail, clock=mail.clock)
