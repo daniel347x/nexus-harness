@@ -114,7 +114,7 @@ def test_grouped_index_reads_match_their_per_program_queries():
     tenures_by = index.tenures_by_program(store)
     subset = ("id", "backend", "program", "socket", "parent", "kind", "role", "place", "line", "leg",
               "title", "created", "recency", "phase", "phase_at", "archived", "busy", "facts", "updated_at",
-              "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason")
+              "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "last_input")
     for program in ("[ap:P00001]", "[ap:P00002]", "[ap:P00003]"):
         assert legs_by.get(program, []) == index.legs(store, program)
         full = index.sessions(store, program=program)
