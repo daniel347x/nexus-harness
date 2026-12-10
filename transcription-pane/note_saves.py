@@ -1,25 +1,22 @@
-"""C8 note decisions and exact recovery evidence, called under the owning store's existing locks.
+"""C8 note decisions and the wire result of a save, called by the stores that own the mark tables.
 
-This module does not own a canonical store or a lock. The caller fresh-reads, calls save, publishes its
-ordinary document if current changed, and only then attaches the locked snapshot to the reply. Recovery
-is evidence, never a receipt authorizing a write, and is never read to finish an earlier save.
+This module owns no store and no lock and touches no file: the owning store opens MarkStore and calls
+put_note, which runs the C8 decision under that store's own transaction. Exact versions are read back from
+mark_history; app-marks/recovery/ is retired.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import hashlib
-import json
-from pathlib import Path
-from urllib.parse import quote
 from uuid import uuid4
 
-import mark_files
-
 MISSING = object()
-FIELDS = frozenset({'base', 'text', 'operationId', 'retry', 'note'})
+FIELDS = frozenset({'base', 'text', 'operationId', 'retry', 'note', 'parts'})
 NOTE_LIMIT = 16000
 RESULT_FIELDS = frozenset({'outcome', 'current', 'keptVersionId', 'snapshotRevision', 'noteSaves'})
+# MarkStore's domain outcome -> the C8 wire name the pages have always read.
+OUTCOMES = {'saved': 'applied', 'unchanged': 'applied', 'merged': 'merged', 'displaced': 'keptBoth'}
 
 
 def normalized(text):
@@ -37,20 +34,25 @@ class NoteSave:
     retry: bool
     submitted: str
     submitted_base: object = MISSING
+    parts: list | None = None
 
 
 def request(kind, key, payload, *, normalize=None):
     """Adapt the field-only grammar or legacy {note}; modern text/base remain exact Unicode strings.
 
-    Legacy normalization stays at the adapter boundary. Even there recovery stores the raw submitted
-    note and base, not their normalized current-note spelling. No length bound applies to base/evidence.
+    Legacy normalization stays at the adapter boundary. `parts` is the optional typed note parts list the
+    note-capable kinds pass through; MarkStore validates each part before anything is written. No length
+    bound applies to base/evidence.
     """
     if not isinstance(payload, dict) or set(payload) - FIELDS or len({'text', 'note'} & set(payload)) != 1:
-        raise ValueError('a note save is {base?, text, operationId?, retry?}, or legacy {note}')
+        raise ValueError('a note save is {base?, text, operationId?, retry?, parts?}, or legacy {note}')
     submitted = payload.get('text', payload.get('note'))
     base = payload.get('base', MISSING)
     operation = payload.get('operationId', uuid4().hex)
     retry = payload.get('retry', False)
+    parts = payload.get('parts')
+    if parts is not None and (not isinstance(parts, list) or any(not isinstance(part, dict) for part in parts)):
+        raise ValueError('parts is a list of note-part objects')
     if not isinstance(submitted, str) or (base is not MISSING and not isinstance(base, str)):
         raise ValueError('note text and an optional base are text')
     if not isinstance(operation, str) or not operation or type(retry) is not bool:
@@ -62,54 +64,11 @@ def request(kind, key, payload, *, normalize=None):
             compared_base = normalize(base)
     if len(text) > NOTE_LIMIT:
         raise ValueError(f'a note is at most {NOTE_LIMIT} characters')
-    return NoteSave(kind, key, compared_base, text, operation, retry, submitted, base)
-
-
-def revision(path):
-    """A locked canonical snapshot witness; only an absent file means '0', not a failed stat."""
-    try:
-        stat = Path(path).stat()
-    except FileNotFoundError:
-        return '0'
-    return f'{stat.st_mtime_ns}-{stat.st_size}'
+    return NoteSave(kind, key, compared_base, text, operation, retry, submitted, base, parts)
 
 
 def version_id(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
-
-
-def _folder(root, kind, key):
-    return Path(root) / kind / hashlib.sha256(key.encode('utf-8')).hexdigest()
-
-
-def _read_evidence(path, kind, key):
-    state, data, error = mark_files.read_document(path)
-    if state == 'absent':
-        return None
-    if (state != 'ok' or not isinstance(data, dict) or data.get('kind') != kind
-            or data.get('entityKey') != key or not isinstance(data.get('attempts'), list)
-            or any(not isinstance(a, dict) or not isinstance(a.get('submitted'), str)
-                   or any(not isinstance(a[f], str) for f in ('base', 'displaced') if f in a)
-                   for a in data['attempts'])):
-        raise OSError(f'note recovery cannot be read: {path}: {error or state}')
-    return data
-
-
-def _keep(root, save, *, displaced=MISSING):
-    # Percent encoding keeps opaque operation IDs inside one filename without restricting their alphabet.
-    path = _folder(root, save.kind, save.entityKey) / (quote(save.operationId, safe='') + '.json')
-    data = _read_evidence(path, save.kind, save.entityKey)
-    if data is None:
-        data = {'schemaVersion': 1, 'kind': save.kind, 'entityKey': save.entityKey,
-                'operationId': save.operationId, 'attempts': []}
-    attempt = {'submitted': save.submitted}
-    if save.submitted_base is not MISSING:
-        attempt['base'] = save.submitted_base
-    if displaced is not MISSING:
-        attempt['displaced'] = displaced
-    if attempt not in data['attempts']:
-        data['attempts'].append(attempt)
-        mark_files.publish(path, (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
 
 
 def _edits(base, changed):
@@ -161,32 +120,22 @@ def merge_lines(base, current, incoming):
 
 
 # @beacon[
-#   id=opc-marks@save_note,
+#   id=opc-marks@map_outcome,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The ordered C8 decision under the existing owning store lock: equality then unchanged base then retry then displacement. Durable exact recovery precedes the owner's canonical write; sidecars never authorize replay or an old-ID reapplication.,
+#   comment=Maps one MarkStore NoteSaveOutcome to the C8 wire result the pages have always read: saved and unchanged apply, merged merges, displaced keeps both exact versions. Carries the current text and the locked snapshot revision, never a file witness.,
 # ]
-def save(request, current, recovery_root):
-    """Prepare a note result; the owner must publish changed current before returning a successful ACK.
-
-    No I/O exception is converted to success. In particular the owner's replace/read-back may fail after
-    recovery landed; the result then never escapes as an ACK and retry follows actual current bytes.
-    """
-    if request.text == current:
-        return {'outcome': 'applied', 'current': current}
-    if request.base is not MISSING and request.base == current:
-        return {'outcome': 'applied', 'current': request.text}
-    if request.retry:
-        _keep(recovery_root, request)
-        return {'outcome': 'keptBoth', 'current': current, 'keptVersionId': version_id(request.submitted)}
-    _keep(recovery_root, request, displaced=current)
-    merged = merge_lines(request.base, current, request.text) if request.base is not MISSING else None
-    return {'outcome': 'merged' if merged is not None else 'keptBoth',
-            'current': merged if merged is not None else request.text, 'keptVersionId': version_id(current)}
+def map_outcome(result):
+    """The one C8 wire result for a MarkStore NoteSaveOutcome under the owning store's transaction."""
+    wire = {'outcome': OUTCOMES[result.outcome], 'current': result.current,
+            'snapshotRevision': result.snapshot_revision}
+    if result.kept_version_id:
+        wire['keptVersionId'] = result.kept_version_id
+    return wire
 
 
 def attach(reply, results, snapshot):
-    """Add C8 results only after the owning store's verified publication and locked snapshot."""
+    """Add C8 results to the owning store's committed reply (never before its transaction ends)."""
     if not results:
         return reply
     results = {key: {**result, 'snapshotRevision': result.get('snapshotRevision', snapshot)}
@@ -194,35 +143,3 @@ def attach(reply, results, snapshot):
     if len(results) == 1:
         return {**reply, **next(iter(results.values()))}
     return {**reply, 'noteSaves': results, 'snapshotRevision': snapshot}
-
-
-# @beacon[
-#   id=opc-marks@note_versions,
-#   slice_labels=opc-pane,opc-marks,
-#   kind=ast,
-#   comment=On-demand exact distinct current submitted displaced and base versions plus their evidence; the caller supplies the canonical text and revision under its existing store lock. No loader expiry polling or replay authority.,
-# ]
-def versions(root, kind, key, current, snapshot):
-    """Read exact evidence on demand, including after restart; identical strings count only once."""
-    found = {version_id(current): current}
-    evidence = []
-    folder = _folder(root, kind, key)
-    # iterdir, unlike glob, propagates an unreadable directory rather than claiming there are no versions.
-    try:
-        paths = sorted(folder.iterdir())
-    except FileNotFoundError:
-        paths = []
-    for path in paths:
-        if path.suffix != '.json':
-            continue
-        data = _read_evidence(path, kind, key)
-        if data is None:
-            raise OSError(f'note recovery disappeared while reading: {path}')
-        evidence.append(data)
-        for attempt in data['attempts']:
-            for field in ('submitted', 'displaced', 'base'):
-                if field in attempt:
-                    found[version_id(attempt[field])] = attempt[field]
-    return {'schemaVersion': 1, 'kind': kind, 'entityKey': key, 'current': current,
-            'snapshotRevision': snapshot, 'versionCount': len(found),
-            'versions': [{'id': ident, 'text': text} for ident, text in found.items()], 'evidence': evidence}

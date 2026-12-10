@@ -211,6 +211,7 @@ import dictation  # noqa: E402  (🎙: the phone's own recording turned into tex
 import note_saves  # noqa: E402  (C8 field-only saves and exact recovery queries; stores own locks/publication)
 import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
+from engine.mark import MarkMigrationPendingError  # noqa: E402  (every live mark path fails closed until the import ran)
 from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 import boom_bridge  # noqa: E402  (💥 Boom: oc.sh view --json children off the request thread)
 import pane_tokens  # noqa: E402  (📊 Tokens: the usage ledger read-only, off the request thread)
@@ -272,6 +273,16 @@ _history_archive = HistoryArchive()  # 📦 History: opens the archive read-only
 _read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
 _read_aloud_settings = ReadAloudSettings(config=_read_aloud.config)  # the 🔊 Read Aloud settings section, server side
 _view_roots = ViewRoots()  # View's recent roots (the outer history), one list for the phone and the desktop
+
+
+def _require_mark_migration():
+    """Fail closed until the one-time mark import has run: the App's mark stores now live in the engine."""
+    from engine.mark import MarkStore
+    store = MarkStore.open()
+    try:
+        store.require_migrated()
+    finally:
+        store.close()
 
 
 def _view_root_metadata(factory):
@@ -3209,7 +3220,7 @@ class Handler(BaseHTTPRequestHandler):
     #   comment=The one response writer keeps existing gzip negotiation and exact decoded bodies, and counts the body bytes it writes for _route's per-route timing. Only a timed View route adds its generated scalar X-View-Trace header; conversation event pages other types and the oc relay retain their existing response behavior.,
     # ]
     def _send(self, code: int, body: bytes, ctype: str = "application/json", cors: bool | str = False,
-              cache_control: str = "no-store"):
+              cache_control: str = "no-store", headers: dict | None = None):
         gzipped = self._gzip_accepted(ctype, body)
         if gzipped:
             body = gzip.compress(body, compresslevel=6, mtime=0)
@@ -3226,6 +3237,8 @@ class Handler(BaseHTTPRequestHandler):
         vary = ", ".join(name for name, on in (("Origin", bool(cors) and isinstance(cors, str)), ("Accept-Encoding", gzipped)) if on)
         if vary:
             self.send_header("Vary", vary)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -3254,7 +3267,7 @@ class Handler(BaseHTTPRequestHandler):
     #   kind=ast,
     #   comment=Serialize JSON and selected OpenCode tool envelopes with separate recorded diff and the final 16 MiB wire bound; escape lone surrogates only for OpenCode selections and forward operational state wire verbatim.,
     # ]
-    def _json(self, code: int, obj, cors: bool | str = False):
+    def _json(self, code: int, obj, cors: bool | str = False, headers: dict | None = None):
         """Preserve selected OpenCode UTF-16 strings/state wire and bound its enlarged envelope."""
         if isinstance(obj, WireRecord):
             # One part, not a duplicate escaped copy of its potentially large body.
@@ -3273,7 +3286,12 @@ class Handler(BaseHTTPRequestHandler):
         body = text.encode("utf-8", "backslashreplace" if opencode else "strict")
         if isinstance(obj, WireRecord) and len(body) > TOOL_UPSTREAM_LIMIT:
             raise ToolError(413, "selected tool response exceeds 16 MiB; not cropped")
-        self._send(code, body, cors=cors)
+        self._send(code, body, cors=cors, headers=headers)
+
+    def _mark_pending(self, error):
+        """The one fail-closed answer before the mark import runs: 503 with Retry-After: 5."""
+        return self._json(503, {'schemaVersion': 1, 'status': 'mark_migration_pending', 'error': str(error)},
+                          headers={'Retry-After': '5'})
 
     def _body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
@@ -4114,7 +4132,10 @@ class Handler(BaseHTTPRequestHandler):
                     lbls = rec.get('labels') if isinstance(rec, dict) and isinstance(rec.get('labels'), dict) else {}
                     if lbls.get('manager_session'):
                         stamped.append(lbls['manager_session'])
-            stamped.extend(names.manager_sessions().values())
+            try:
+                stamped.extend(names.manager_sessions().values())
+            except MarkMigrationPendingError:
+                pass  # Before the mark import, launch defaults show the host's stamps only.
             next_num = claude_launch.next_session_number(stamped=stamped)
             return self._json(200, envelope(name=f'Manager-Session-{next_num}',
                 managerSession=str(next_num),
@@ -4135,12 +4156,15 @@ class Handler(BaseHTTPRequestHandler):
                     or set(args) != {'schemaVersion', 'backend', 'uuid', 'name'}
                     or not isinstance(args['uuid'], str) or not isinstance(args['name'], str) or len(args['name']) > 256):
                 raise ReaderError(400, 'schema', 'rename needs exactly schemaVersion, backend, uuid, name')
+            sid = ('agy-' if args['backend'] == 'antigravity' else 'cc-') + args['uuid']
             try:
                 if args['name'].strip():
-                    name = names.set(args['uuid'], args['name'])
+                    name = names.set(sid, args['name'])
                 else:
                     name = None
-                    names.forget(args['uuid'])
+                    names.forget(sid)
+            except MarkMigrationPendingError as error:
+                return self._mark_pending(error)
             except (ValueError, AttributeError) as error:
                 raise ReaderError(400, 'schema', 'a canonical session UUID and a printable name of at most '
                                   f'{claude_launch.NAME_LIMIT} characters are required') from error
@@ -4154,11 +4178,14 @@ class Handler(BaseHTTPRequestHandler):
                 or ('managerSession' in args and args['managerSession'] is not None
                     and (not isinstance(args['managerSession'], str) or len(args['managerSession']) > 32))):
             raise ReaderError(400, 'schema', 'New Manager needs schemaVersion, backend, nativeUuid, name, model, effort (and optional managerSession)')
-        result = claude_launch.launch_manager(native_uuid=args['nativeUuid'], name=args['name'], model=args['model'],
-            effort=args['effort'], manager_session=args.get('managerSession'), backend=args['backend'], names=names,
-            client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
-            start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
-            run_launch=getattr(self.server, 'claude_run_launch', None))
+        try:
+            result = claude_launch.launch_manager(native_uuid=args['nativeUuid'], name=args['name'], model=args['model'],
+                effort=args['effort'], manager_session=args.get('managerSession'), backend=args['backend'], names=names,
+                client=getattr(self.server, 'claude_launch_client', None) or claude_launch.PaneLaunchClient(),
+                start_host=getattr(self.server, 'claude_host_starter', claude_launch.start_host_process),
+                run_launch=getattr(self.server, 'claude_run_launch', None))
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         return self._json(200, envelope(**result))
 
     # @beacon[
@@ -4172,6 +4199,7 @@ class Handler(BaseHTTPRequestHandler):
         store = getattr(self.server, 'session_pins', None) or _session_universe.pins
         try:
             self._claude_origin()
+            _require_mark_migration()
             if self.command == 'GET':
                 if query:
                     raise ReaderError(400, 'schema', 'pins takes no query')
@@ -4196,6 +4224,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {'schemaVersion': 1, 'pins': store.all()})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -4234,6 +4264,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {'schemaVersion': 1, 'showcase': store.all()})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -4272,6 +4304,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {'schemaVersion': 1, 'bookmarks': store.all()})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -4315,6 +4349,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, reply)
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -4464,6 +4500,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -4512,12 +4550,17 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if kind == 'item-favorites':
                     marks.bind_item_capture(None)
-        except (marks.MarkError, ReaderError) as error:
+        except marks.MarkError as error:
             body = {'schemaVersion': 1, 'status': error.status, 'error': str(error)}
             extra = getattr(error, 'payload', None)
             if extra:
                 body.update(extra)
-            return self._json(error.code, body)
+            headers = {'Retry-After': '5'} if error.status == 'mark_migration_pending' else None
+            return self._json(error.code, body, headers=headers)
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
@@ -5372,6 +5415,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, 'schema', str(error)) from error
         except ReaderError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except MarkMigrationPendingError as error:
+            return self._mark_pending(error)
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1,
                                            'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),

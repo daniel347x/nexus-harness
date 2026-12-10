@@ -11,10 +11,9 @@ The browser allocates the native UUID. The host refuses a second launch of a reg
 so a repeated or lost-reply request can never create two conversations; it answers with the
 first launch's record instead.
 
-Names are display-only: the Library's ``session-names.json`` maps a native UUID
-to its chosen name, never identity or authority. Saved first messages live there
-too. The one loader supplies every path; both stores take a WSL flock and use
-strict reads plus verified atomic publication without asserting E: mode bits.
+Names are display-only: the engine store's ``mark_marks(kind='name')`` maps a native UUID
+to its chosen name, never identity or authority. Saved first messages still live in the
+Library's ``first-messages.json``. Both stores are read and published atomically.
 """
 from __future__ import annotations
 
@@ -23,6 +22,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid as uuid_module
@@ -30,6 +30,12 @@ import uuid as uuid_module
 from claude_reader import ReaderError
 import mark_files
 import oc_history_settings
+
+_SCRIPTS_PATH = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS_PATH not in sys.path:
+    sys.path.insert(0, _SCRIPTS_PATH)
+import mark_document  # noqa: E402  (the one lazily opened MarkStore per call)
+from engine.mark.addresses import MarkAddressError, validate_subject  # noqa: E402  (canonical session subjects)
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / 'scripts'
@@ -83,64 +89,104 @@ def valid_manager_session(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=Display-only names and optional typed manager_session numbers in the Library with a WSL flock: set/set_manager_session/forget read strictly, propagate failed damaged-byte preservation and publish atomically with read-back; display and typed-number reads stay mtime-cached. Display names never grant identity or Send authority; renames preserve any existing typed manager_session stamp.,
+#   comment=Display-only names and optional typed manager_session numbers in the engine store as mark_marks(kind='name'): storage is prefixed session:cc-/agy-/ses_, while all()/manager_sessions() answer by native bare UUID and get/set/forget accept both. set/set_manager_session/forget preserve any existing typed manager_session stamp. Display names never grant identity or Send authority.,
 # ]
 class SessionNames:
-    """Durable Library display names and typed manager_session stamps; locked mutations propagate preservation errors."""
+    """Durable display names and typed manager_session stamps in the engine store; prefixed storage, native readers."""
 
     def __init__(self, path=None, lock_path=None):
-        settings = oc_history_settings.load() if path is None or lock_path is None else None
-        self.path = Path(path if path is not None else settings.mark_path('names'))
-        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('names'))
+        self.path = path          # accepted from callers that still pass a Library path; never read
+        self.lock_path = lock_path
         self.lock = threading.Lock()
-        self._cache, self._numbers, self._stamp = {}, {}, None
+
+    # ---- addresses (binding A2: prefixed storage, native bare-UUID readers)
+
+    @staticmethod
+    def _to_native_key(subject):
+        """The bare reader key one stored subject answers by: cc-/agy- prefixes drop, ses_ stays."""
+        sid = subject[len('session:'):]
+        if sid.startswith('cc-'):
+            return sid[3:]
+        if sid.startswith('agy-'):
+            return sid[4:]
+        return sid
+
+    @classmethod
+    def _to_subject(cls, ident):
+        """The canonical `session:` subject one ident names: prefixed sid, or a canonical bare UUID as Claude."""
+        if not isinstance(ident, str) or not ident:
+            raise ValueError('a canonical session UUID or a prefixed session id is required')
+        if ident.startswith('session:'):
+            subject = ident
+        elif ident.startswith(('cc-', 'agy-', 'ses_')):
+            subject = 'session:' + ident
+        else:
+            try:
+                canonical = str(uuid_module.UUID(ident))
+            except (ValueError, AttributeError, TypeError):
+                raise ValueError('a canonical session UUID or a prefixed session id is required') from None
+            if canonical != ident:
+                raise ValueError('a canonical session UUID or a prefixed session id is required')
+            subject = 'session:cc-' + ident
+        try:
+            return validate_subject(subject)
+        except MarkAddressError as error:
+            raise ValueError(str(error)) from None
+
+    @classmethod
+    def _read_row(cls, marks, ident):
+        """One name row: a prefixed sid names its own subject; a bare UUID tries Claude, then Antigravity."""
+        if not isinstance(ident, str) or not ident:
+            raise ValueError('a canonical session UUID or a prefixed session id is required')
+        if ident.startswith(('session:', 'cc-', 'agy-', 'ses_')):
+            return marks.get_mark(cls._to_subject(ident), 'name')
+        canonical = cls._to_subject(ident)[len('session:cc-'):]
+        for subject in ('session:cc-' + canonical, 'session:agy-' + canonical):
+            row = marks.get_mark(subject, 'name')
+            if row is not None:
+                return row
+        return None
+
+    def _rows(self):
+        with mark_document.open_marks() as marks:
+            return marks.list_marks('name')
 
     def _read(self):
-        try:
-            stat = self.path.stat()
-        except OSError:
-            self._cache, self._numbers, self._stamp = {}, {}, None
-            return self._cache
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if stamp != self._stamp:
-            try:
-                data = json.loads(self.path.read_text(encoding='utf-8'))
-                names = data.get('names') if isinstance(data, dict) else None
-                self._cache = {k: v['name'] for k, v in (names or {}).items()
-                               if isinstance(v, dict) and valid_name(v.get('name'))}
-                self._numbers = {k: num for k, v in (names or {}).items()
-                                 if isinstance(v, dict)
-                                 and (num := valid_manager_session(v.get('manager_session')))}
-            except (OSError, ValueError, AttributeError):
-                self._cache, self._numbers = {}, {}
-            self._stamp = stamp
-        return self._cache
+        """Every remembered name, keyed by its native bare UUID (or its own ses_… id), for display readers."""
+        return {self._to_native_key(row.subject): row.value for row in self._rows() if row.value}
+
+    def _numbers(self):
+        return {self._to_native_key(row.subject): str(row.meta['manager_session'])
+                for row in self._rows() if row.meta.get('manager_session')}
 
     def get(self, native_uuid):
-        with self.lock:
-            return self._read().get(native_uuid)
+        """The chosen display name for a session, or None; a display read never raises on an odd ident."""
+        try:
+            with mark_document.open_marks() as marks:
+                row = self._read_row(marks, native_uuid)
+        except ValueError:
+            return None
+        return row.value if row is not None and row.value else None
 
     def all(self):
-        with self.lock:
-            return dict(self._read())
+        return self._read()
 
     def manager_session(self, native_uuid):
         """Typed manager_session number stored for native_uuid, or None (never parsed from display name)."""
-        with self.lock:
-            self._read()
-            return self._numbers.get(native_uuid)
+        with mark_document.open_marks() as marks:
+            row = self._read_row(marks, native_uuid)
+        return str(row.meta['manager_session']) if row is not None and row.meta.get('manager_session') else None
 
     def manager_sessions(self):
         """{native_uuid: manager_session} from the typed manager_session field only (never parsed from names)."""
-        with self.lock:
-            self._read()
-            return dict(self._numbers)
+        return self._numbers()
 
     def set(self, native_uuid, name, *, manager_session=_KEEP):
         """Name a session (New Manager launch or a sidebar rename); preserves any existing typed manager_session."""
         name = valid_name(name)
-        if name is None or str(uuid_module.UUID(native_uuid)) != native_uuid:
-            raise ValueError('a canonical native UUID and a printable name of at most 80 characters are required')
+        if name is None:
+            raise ValueError('a printable name of at most 80 characters is required')
+        subject = self._to_subject(native_uuid)
         stamped = _KEEP
         if manager_session is not _KEEP:
             if manager_session is None:
@@ -149,53 +195,46 @@ class SessionNames:
                 stamped = valid_manager_session(manager_session)
                 if stamped is None:
                     raise ValueError('manager_session must be a Manager-Session number (e.g. 363 or 363-a)')
-        return self._write(native_uuid, name, stamped)
+        with mark_document.open_marks() as marks:
+            existing = marks.get_mark(subject, 'name')
+            kept = stamped
+            if kept is _KEEP:
+                kept = (str(existing.meta['manager_session'])
+                        if existing is not None and existing.meta.get('manager_session') else None)
+            marks.set_mark(subject, 'name', value=name,
+                           meta={'manager_session': kept} if kept else {}, preserve_set_at=False)
+        return name
 
     def set_manager_session(self, native_uuid, manager_session):
         """Stamp (or clear with None) the typed manager_session number for native_uuid without altering its name."""
-        if str(uuid_module.UUID(native_uuid)) != native_uuid:
-            raise ValueError('a canonical native UUID is required')
+        subject = self._to_subject(native_uuid)
         if manager_session is None:
             stamped = None
         else:
             stamped = valid_manager_session(manager_session)
             if stamped is None:
                 raise ValueError('manager_session must be a Manager-Session number (e.g. 363 or 363-a)')
-        return self._write(native_uuid, _KEEP, stamped)
+        with mark_document.open_marks() as marks:
+            existing = marks.get_mark(subject, 'name')
+            kept_name = existing.value if existing is not None and existing.value else ''
+            if not kept_name and stamped is None:
+                marks.clear_mark(subject, 'name', retain=False)
+            else:
+                marks.set_mark(subject, 'name', value=kept_name,
+                               meta={'manager_session': stamped}, preserve_set_at=False)
+        return stamped
 
     def forget(self, native_uuid):
         """Drop a session's chosen display name; preserves any typed manager_session stamp."""
-        if str(uuid_module.UUID(native_uuid)) != native_uuid:
-            raise ValueError('a canonical native UUID is required')
-        self._write(native_uuid, None, _KEEP)
-
-    def _write(self, native_uuid, name, manager_session=_KEEP):
-        with self.lock, mark_files.locked(self.lock_path):
-            state, data, error = mark_files.read_document(self.path)
-            if state == 'unreadable':
-                raise error
-            if state == 'unparseable':
-                mark_files.preserve_unreadable(self.path)
-            names = data.get('names') if isinstance(data, dict) and isinstance(data.get('names'), dict) else {}
-            existing = names.get(native_uuid) if isinstance(names.get(native_uuid), dict) else {}
-            kept_name = valid_name(existing.get('name')) if name is _KEEP else name
-            kept_session = (valid_manager_session(existing.get('manager_session'))
-                            if manager_session is _KEEP else manager_session)
-            if kept_name is None and kept_session is None:
-                names.pop(native_uuid, None)
+        subject = self._to_subject(native_uuid)
+        with mark_document.open_marks() as marks:
+            existing = marks.get_mark(subject, 'name')
+            kept = (str(existing.meta['manager_session'])
+                    if existing is not None and existing.meta.get('manager_session') else None)
+            if kept:
+                marks.set_mark(subject, 'name', value='', meta={'manager_session': kept}, preserve_set_at=False)
             else:
-                entry = {'named_at': existing.get('named_at') or time.time() if name is _KEEP else time.time()}
-                if kept_name is not None:
-                    entry['name'] = kept_name
-                if kept_session is not None:
-                    entry['manager_session'] = kept_session
-                names[native_uuid] = entry
-            while len(names) > NAMES_LIMIT:
-                names.pop(min(names, key=lambda k: names[k].get('named_at') or 0))
-            body = json.dumps({'schemaVersion': 1, 'names': names}, ensure_ascii=False, indent=1).encode('utf-8')
-            mark_files.publish(self.path, body)
-            self._stamp = None
-            return kept_session if name is _KEEP else kept_name
+                marks.clear_mark(subject, 'name', retain=False)
 
 
 FIRST_MESSAGE_LIMIT = 16 * 1024
@@ -441,10 +480,11 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
             raise ReaderError(409, 'busy', 'a New Manager launch is already in progress; wait for it to appear')
         try:
             if not joined:
+                sid = ('agy-' if backend == 'antigravity' else 'cc-') + native_uuid
                 if stamped_session is not None:
-                    names.set(native_uuid, clean, manager_session=stamped_session)
+                    names.set(sid, clean, manager_session=stamped_session)
                 else:
-                    names.set(native_uuid, clean)  # the row shows its name from its very first appearance
+                    names.set(sid, clean)  # the row shows its name from its very first appearance
             reached = _reach_host(client, start_host, clock, sleep)
             result = None
             if reached is not None:
