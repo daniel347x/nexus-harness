@@ -791,7 +791,7 @@ def _pass_rows(clock: dict) -> list[dict]:
 
 # @beacon[
 #   id=oc-optimizer@program_facts,
-#   slice_labels=opc-optimizer-clock,opc-basic,
+#   slice_labels=opc-optimizer-clock,opc-basic,opc-room-api,
 #   kind=ast,
 #   comment=One Room.program(P) call, and every fact from it: accepted work_facts, the single clock_passes projection (Tower flights excluded there), the SQLite allocator (None with its reason when unreadable), Room's coverage and the program's own-record status at open_work=False (declared). There is no private Meta read, no state-file pass scan, no native-pass reclassification and no engine-down fallback: an unreadable answer is `error`, never a guess.,
 # ]

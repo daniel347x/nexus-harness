@@ -133,6 +133,8 @@ flowchart LR
     ROOT -.->|"registry rows"| MPROG
     HOSTDB -.->|"HostClaude / HostAntigravity feeds"| META
     NAT -.->|"ServerOpenCode feed"| META
+    META -.->|"read-only Room / Store.reader (pane_room.py)"| APP
+    MPROG -.->|"read-only Room / engine.meta.index (pane_room.py; zero meta_* SQL)"| APP
     RUL -.-> RCACHE
     RUL -.-> IDX
     HISTDB -.-> IDX
@@ -188,7 +190,7 @@ flowchart TD
         ENG["oc_engage.conductor_card -> live_status<br/>(re-judges A1's answer over a two-backend window)"]
         VIEW["oc_view_now.window_inventory / program_sessions,<br/>oc_running.collect_running (no Neon source)"]
         PEEK["oc_claude_view.conversation (peek, search:<br/>non-cc- read as OpenCode)"]
-        PANE["App ClaudeList._fill / lookup / _membership<br/>(bulk listing: Neon Managers only;<br/>exact, pinned and parent rows: any role)"]
+        PANE["App readers via pane_room.py (read-only Room / Store.reader):<br/>ClaudeList, OpenCodePrograms, SnapshotBuilder/_EnginePauseCache,<br/>view_writer, ClaudeGlance &amp; /api/claude/turns fallbacks<br/>(all three runtimes including non-Manager Neon; zero meta_* SQL)"]
         FRZ["oc_freeze.live_sessions (hosts directly, not Meta)"]
         FORK["launch and fork currency: oc_seat.conductor_of,<br/>start_conductor_fork, oc_manager_fork.start_conductor"]
         SNAP["oc_sessions.programs_from_meta (snapshot)"]
@@ -202,8 +204,9 @@ flowchart TD
     CCREC -.->|"read directly"| VIEW
     CCREC -.-> PEEK
     OCMD -.-> PEEK
-    CCREC -.-> PANE
-    AGYREC -.->|"bulk: role=Manager; exact rows: any"| PANE
+    MS -.->|"read-only Room / engine.meta.index"| PANE
+    CCREC -.->|"card/1 &amp; native enrichment"| PANE
+    AGYREC -.->|"card/1 &amp; native enrichment"| PANE
     CCREC -.-> FRZ
     AGYREC -.-> FRZ
     OCMD -.-> FRZ
@@ -240,7 +243,7 @@ flowchart LR
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection | `Meta.step` |
+| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (Manager App readers access via read-only `Room` / `Store.reader` in `pane_room.py`, zero direct `meta_*` SQL in `pane_program_cards.py`) | `Meta.step` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |

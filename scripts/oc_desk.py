@@ -2494,6 +2494,35 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
             index.close()
 
 
+def cmd_import_legacy(args, cfg, *, caller_details=None):
+    """Additive offline importer, optionally carrying Step 4 Manager transition witnesses keyed by session ID."""
+    from dataclasses import asdict
+    from engine.desk.migrate import import_from_path
+    refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
+    if refused:
+        print("REFUSED: " + refused, file=sys.stderr)
+        return 1
+    # The engine owns connection acquisition; the importer retains its precondition and schema timing.
+    if getattr(args, "manager_transitions_file", None):
+        transitions = read_json(args.manager_transitions_file)
+        if not isinstance(transitions, dict):
+            raise ValueError("Manager transitions must be a JSON mapping keyed by session ID")
+        cfg = {**cfg, "desk_manager_transitions": transitions}
+    result = import_from_path(cfg, flip=args.flip, dry_run=args.dry_run)
+    emit(asdict(result), args)
+    return 0
+
+
+def cmd_sweep(args, cfg):
+    """Additive recovery scheduler, fenced by the exact protocol until D-4."""
+    from dataclasses import asdict
+    from engine.desk import Desk, sweep
+    with Desk.open() as desk:
+        result = sweep(desk.store, cfg)
+    emit(asdict(result), args)
+    return 0
+
+
 def build_parser():
     from oc_common import prose_flag
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2553,6 +2582,12 @@ def build_parser():
     prose_flag(resolve, "--note")
     deliver = commands.add_parser("deliver-request")
     deliver.add_argument("request_id")
+    importer = commands.add_parser("import-legacy")
+    importer.add_argument("--flip", action="store_true")
+    importer.add_argument("--dry-run", action="store_true")
+    importer.add_argument("--manager-transitions-file", metavar="F",
+                          help="Step 4 JSON mapping: session ID to last_input and confirmed canonical launcher")
+    commands.add_parser("sweep")
     for command in ("close", "confirm", "overrule", "wipe"):
         fate = commands.add_parser(command)
         fate.add_argument("ruling")
@@ -2567,18 +2602,26 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches live Desk commands with the shared memory config and explicit exits (0 done, 1 refusal or failure, 2 bad input, 3 seat launch failure, 4 queued with durable request standing). Runs no repair scan of other run folders and takes no nexus-data lock before the command's own work.,
+#   comment=Dispatches unchanged live Desk handlers plus offline import-legacy with optional input-bound Step 4 Manager transition witnesses and protocol-gated sweep. Dry-run import reports writer exclusions without self-blocking. Keeps existing exits and maps CutoverNotLive to 75 and CutoverBlocked to 1; no repair scan or nexus-data lock precedes a command's own work.,
 # ]
 def main(argv=None):
+    from engine.desk import CutoverNotLive, CutoverBlocked
     args = build_parser().parse_args(argv)
     try:
         cfg = config.load()
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
               "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain,
-              "resolve-delivery": cmd_resolve_delivery, "deliver-request": cmd_deliver_request}.get(
+              "resolve-delivery": cmd_resolve_delivery, "deliver-request": cmd_deliver_request,
+              "import-legacy": cmd_import_legacy, "sweep": cmd_sweep}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
+    except CutoverNotLive as error:
+        print("NOT LIVE: " + str(error), file=sys.stderr)
+        return 75
+    except CutoverBlocked as error:
+        print("BLOCKED: " + str(error), file=sys.stderr)
+        return 1
     except Queued as queued:
         print(f"queued · {queued.identity}")
         return 4

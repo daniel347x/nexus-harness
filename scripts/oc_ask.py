@@ -99,7 +99,7 @@ import seat_turn  # noqa: E402
 from oc_backend import EXIT_ATTENTION, EXIT_NO_HOST, EXIT_RUNNING, EXIT_UNKNOWN, SeatBusy, SeatError  # noqa: E402
 from oc_client import (OpenCodeError, model_ref_str, msg_error, msg_text, msg_tokens, msg_tools,  # noqa: E402
                        msg_type, new_message_id, oc_messages, oc_recent_messages, oc_session, prompt_evidence)
-from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile, current_conductor,  # noqa: E402
+from oc_common import (Workflowy, WorkflowyHTTP, confirm_prompt, context_profile,  # noqa: E402
                        find_yaml_key, load_config, normalize_session_id, note_json, oc_prompt, oc_sessions, oc_status,
                        profile_target, read_text_source, run_bounded, today)
 from published_source import stable_entry  # noqa: E402

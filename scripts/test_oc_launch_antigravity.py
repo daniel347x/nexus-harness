@@ -233,10 +233,86 @@ def _clear_registry_cache():
     oc_registry._cache.clear()
 
 
+def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
+    """Supply isolated real Store/Meta/Room evidence over FakeAgyHost and FakeWorkflowy (zero oc_agy.state fallback)."""
+    from engine.meta import Meta
+    from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryOpenCode, MemoryRecords
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def _card_of(rec):
+        eid = rec["execution_id"]
+        labels = rec.get("labels") or {}
+        lclass = "conductor" if labels.get("standing_role") == "conductor" else "job"
+        ph = rec.get("phase") or "done"
+        owner_gone = rec.get("owner") == "gone"
+        return make_card1(
+            eid, phase="done" if (owner_gone and ph == "attention" and rec.get("state") == "closed") else ph,
+            owner_gone=owner_gone, program=rec.get("program") or labels.get("program"),
+            socket=rec.get("socket") or labels.get("socket"),
+            parent=rec.get("parent"), role="conductor" if lclass == "conductor" else rec.get("role"),
+            lifetime_class=lclass, labels=labels, updated_at=T0,
+        )
+
+    def _open_agy_meta(**_kw):
+        rows = []
+        reg = []
+        if wf is not None:
+            _, reg = oc_common.registry_from_note(wf.note, history=False)
+        agy_mem = MemoryAntigravity()
+        agy_feed = HostAntigravity(agy_mem)
+        for eid, rec in host.records.items():
+            c = _card_of(rec)
+            rows.append({
+                "id": eid, "backend": "antigravity",
+                "program": rec.get("program") or (rec.get("labels") or {}).get("program"),
+                "socket": rec.get("socket") or (rec.get("labels") or {}).get("socket"),
+                "parent": rec.get("parent"),
+                "kind": "conductor" if (rec.get("labels") or {}).get("standing_role") == "conductor" else "seat",
+                "role": "conductor" if (rec.get("labels") or {}).get("standing_role") == "conductor" else rec.get("role"),
+                "created": rec.get("first_launched_at") or T0,
+                "recency": rec.get("last_input_at") or rec.get("first_launched_at") or T0,
+                "facts": {**rec, "card1": c},
+            })
+            fields = {k: v for k, v in rec.items() if k not in ("id", "execution_id")}
+            agy_mem.put(eid, **{**fields, "card1": c})
+        if "antigravity" in silent:
+            def _down(*_a, **_k):
+                raise ConnectionError("Antigravity host down")
+            for verb in ("session", "select", "changes", "card"):
+                if hasattr(agy_feed, verb):
+                    setattr(agy_feed, verb, _down)
+        records_feed = MemoryRecords()
+        records_feed.roots[program] = {
+            "id": "11111111-aaaa-4111-8111-111111111111",
+            "name": f"{program} Neon test #prog-root", "note": wf.note if wf is not None else "",
+            "registry": reg, "children": [],
+        }
+        tenures = [
+            {"program": program, "number": int(r.get("number") or 0), "session": oc_binding.row_session_id(r),
+             "state": r.get("state") or "running", "since": T0}
+            for r in reg if oc_binding.row_session_id(r)
+        ]
+        s = make_meta_store(
+            sessions=rows,
+            programs=[{"handle": program, "name": "Neon test", "kind": "full", "registry": reg,
+                       "note": wf.note if wf is not None else "", "status": "running"}],
+            tenures=tenures,
+            silent_feeds=silent,
+            now=T0,
+        )
+        feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(),
+                 "antigravity": agy_feed, "records": records_feed}
+        return Meta(s, Seats(s), feeds=feeds, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open_agy_meta)
+
+
 @pytest.fixture
 def agy_env(tmp_path, monkeypatch):
     host = FakeAgyHost(tmp_path)
     wf = FakeWorkflowy(root_note())
+    _wire_agy_room(monkeypatch, host, wf)
     star_path = tmp_path / "library" / "app-marks" / "session-pins.json"
     config = tmp_path / "history-settings.json"
     config.write_text(json.dumps({"library_dir": str(tmp_path / "library"), "lock_dir": str(tmp_path / "locks")}))
@@ -507,12 +583,6 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
     )
     monkeypatch.setattr(oc_agy, "new_execution_id", lambda: AGY_2)
 
-    # Simulate Meta before Piece D: acting_row returns (None, "no Antigravity feed")
-    async def meta_without_agy(_program):
-        return SimpleNamespace(conductor=None, tenures=[], coverage={"records": "ok"})
-
-    monkeypatch.setattr(oc_meta, "program_now", meta_without_agy)
-
     code, out = run_launch(self_resume=True, resume=True, authority=None, model=None, variant=None, target=None)
     assert code == 0, out
     assert "predecessor row -001 stopped" in out
@@ -532,11 +602,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
 
 def test_b2_self_resume_refuses_when_newest_agy_predecessor_is_gone(agy_env, monkeypatch):
     agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
-    # AGY_1 is absent from the host -> gone
-    async def meta_without_agy(_program):
-        return SimpleNamespace(conductor=None, tenures=[], coverage={"records": "ok"})
-
-    monkeypatch.setattr(oc_meta, "program_now", meta_without_agy)
+    # AGY_1 is absent from the host -> gone in Room/Meta too
     with pytest.raises(SystemExit, match="no live predecessor to resume from"):
         asyncio.run(oc_launch.run(make_args(self_resume=True, resume=True, authority=None, model=None, variant=None)))
     assert not agy_env.wf.writes
@@ -681,7 +747,9 @@ def test_b5_freeze_live_sessions_recognises_live_and_idle_agy_conductors(tmp_pat
                     labels={"program": PROG, "program_core": "PROG01", "registry_n": 2,
                             "standing_role": "conductor", "result_required": "false"})
 
-    # Mock Claude and OpenCode halves cleanly; shared host exposes antigravity_interface
+    # Mock Claude and OpenCode halves cleanly; wire isolated real Store/Meta/Room evidence over FakeAgyHost
+    _wire_agy_room(monkeypatch, host)
+    monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     import oc_claude_view
     monkeypatch.setattr(oc_claude_view, "asked_rows", lambda *a, **k: [])
@@ -705,6 +773,7 @@ def test_b5_freeze_live_sessions_recognises_live_and_idle_agy_conductors(tmp_pat
     assert by_id[AGY_2]["live"] is False
 
     # Unreachable Antigravity host with an agy- registry row marks readable=False (A-3 safe)
+    _wire_agy_room(monkeypatch, host, silent=("antigravity",))
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: (_ for _ in ()).throw(
         oc_backend.SeatError("host down", oc_backend.EXIT_NO_HOST)))
     monkeypatch.setattr(oc_agy, "supported", lambda h: False)
@@ -791,11 +860,6 @@ def _self_resume_with_labelled_successor(agy_env, monkeypatch, *, fresh=AGY_FRES
         AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82,
     )
     monkeypatch.setattr(oc_agy, "new_execution_id", lambda: fresh)
-
-    async def meta_without_agy(_program):
-        return SimpleNamespace(conductor=None, tenures=[], coverage={"records": "ok"})
-
-    monkeypatch.setattr(oc_meta, "program_now", meta_without_agy)
     return make_args(self_resume=True, resume=True, authority=None, model=None, variant=None, target=None)
 
 

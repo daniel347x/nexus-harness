@@ -1907,12 +1907,13 @@ def publish(day: str | None = None, *, state_dir=None) -> str:
     return handle
 
 
-def prune(state: dict, now: float) -> None:
+def prune(state: dict, now: float, *, store=None) -> None:
     """Settled items, finished batches and old findings older than KEEP_DAYS leave the role's queue (log.jsonl and the
     journal keep them): the queue's own rule (engine.seats.queue.prune), which the keeper's housekeeping runs too; the
-    watches are the Switchboard's housekeeping."""
+    watches are the Switchboard's housekeeping. ``store`` is the one whose ``queue.edit`` holds ``state``: its reads
+    keep a batch the Desk may still take."""
     from engine.seats import queue
-    queue.prune(state, now - KEEP_DAYS * 86400)
+    queue.prune(state, now - KEEP_DAYS * 86400, store=store)
 
 
 # ----------------------------------------------------------------------------- the command
@@ -2142,8 +2143,9 @@ def main(argv=None) -> int:
                   "open.")
             return rc
         if args.verb == "tick":
+            s = seats()                    # the Store transaction() opens the queue edit on, passed along to prune
             with transaction() as state:
-                prune(state, time.time())
+                prune(state, time.time(), store=s.store)
             rc = tick(now_flag=args.now)
             return rc
         if args.verb == "watch":

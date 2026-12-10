@@ -28,6 +28,7 @@ import re
 import time
 import uuid
 
+from ..store import OnceCancelled
 from .tenures import Tenure
 
 SCHEMA_NAME = "seats.deliveries"
@@ -246,12 +247,13 @@ def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: 
 #   id=engine-seats@address_deliver,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door. Refuses non-role addresses (including literal manager) and unheld roles.,
+#   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door, forwarding the caller's read-only guard (None: unchanged) to every send. Refuses non-role addresses (including literal manager) and unheld roles. A guard that cancels the intent (OnceCancelled) records the delivery row cancelled against the session and tenure actually addressed — the successor's after a mid-flight handover — and re-raises, leaving the first tenure's own intent for Desk's query-only reconciliation.,
 # ]
 def deliver(seats, address: str, text: str, *, label, key: str | None = None, when: str = "now",
-            sender: str | None = None, kind: str | None = None, now: float | None = None) -> Delivery:
+            sender: str | None = None, kind: str | None = None, now: float | None = None, guard=None) -> Delivery:
     """Send ``text`` to the holder of the role ``address`` names, once per ``key`` (default: a fresh one). Raises
-    ``Unheld`` when nobody holds the role, ``ValueError`` for an address that is not a role's."""
+    ``Unheld`` when nobody holds the role, ``ValueError`` for an address that is not a role's, and ``OnceCancelled``
+    when the caller's read-only ``guard`` refused a send (the delivery row then says ``cancelled``)."""
     if str(address or "").strip().lower() == MANAGER:   # classed by the delivery table where it enters, never here
         raise ValueError("a message to the Manager on duty takes its class from the delivery table (engine.seats.policy) "
                          "where it enters: oc_steer.run_manager (a notice), oc_inbox_agent.ring (a watch's ring), "
@@ -273,12 +275,21 @@ def deliver(seats, address: str, text: str, *, label, key: str | None = None, wh
         detail = (detail + " " if detail else "") + (f"an earlier send of it reached {earlier.session} "
                                                      f"({earlier.state}) before the {resolved.role} changed hands: "
                                                      f"sent to {resolved.holder.title}")
-    receipt = seats.door.send(session, text, key=send_key, label=label, when=when)
+    try:
+        receipt = seats.door.send(session, text, key=send_key, label=label, when=when, guard=guard)
+    except OnceCancelled as exc:
+        _outcome(seats.store, row, "cancelled", session, resolved.holder, f"{detail} {exc}".strip())
+        raise
     after = seats.holder(resolved.role)
     if (receipt.state in ("delivered", "pending") and after is not None and after.number != resolved.holder.number):
         # the role changed hands while the message was in flight: the retired holder's copy is inert (its verbs
         # are refused), so the role's holder now is sent the same message, once
-        receipt = seats.door.send(after.session, text, key=f"{key}@{after.number}", label=label, when=when)
+        try:
+            receipt = seats.door.send(after.session, text, key=f"{key}@{after.number}", label=label, when=when,
+                                      guard=guard)
+        except OnceCancelled as exc:   # the successor's send is cancelled on its own tenure; tenure #1 stays recorded
+            _outcome(seats.store, row, "cancelled", after.session, after, f"{detail} {exc}".strip())
+            raise
         session = after.session
         detail = (detail + " " if detail else "") + (f"the {resolved.role} changed hands during the send: sent again "
                                                      f"to {after.title}")

@@ -319,7 +319,9 @@ class Boom(unittest.TestCase):
         self.assertIn("[asst] Result written to the socket.", out)
 
     def test_running_lists_live_claude_sessions_even_with_no_opencode_activity(self):
+        from test_oc_running import running_meta_opener
         with patch.object(oc_running, "oc_get", return_value={}), patch.object(oc_running, "oc_list", return_value=[]), \
+             patch("oc_meta.open_meta", side_effect=running_meta_opener({}, [], claude=claude_inventory())), \
              patch("oc_client.oc_running_shells", return_value={}), \
              patch("oc_claude_view.inventory", return_value=claude_inventory()), \
              patch("oc_view_now.agy_inventory", return_value={"status": "ok", "sessions": [], "status_map": {}, "note": ""}), \

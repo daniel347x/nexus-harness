@@ -491,14 +491,48 @@ def test_program_inherited_from_opencode_immediate_parent_when_owner_has_no_prog
 
 
 def test_default_resolver_runs_existing_backend_inventory_off_main_loop(monkeypatch):
+    import oc_common
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryOpenCode, MemoryRecords
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
     main_thread = threading.get_ident()
-    stdlib_client = object()
-    async def current(program, *, workflowy):
-        assert threading.get_ident() != main_thread
-        assert program == '[ap:PROG1]' and workflowy is stdlib_client
-        return ('ses_successor', 3)
-    monkeypatch.setitem(__import__('sys').modules, 'oc_common',
-                        types.SimpleNamespace(current_conductor=current, WorkflowyHTTP=stdlib_client))
+
+    class Client:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    stdlib_client = Client()
+
+    class Records(MemoryRecords):
+        _run = None
+
+        def root(self, program):
+            async def read(workflowy):
+                assert threading.get_ident() != main_thread
+                assert program == '[ap:PROG1]' and workflowy is stdlib_client
+                return super(Records, self).root(program)
+            return self._run(read)
+
+    def open_meta(**kwargs):
+        records = Records()
+        records.roots['[ap:PROG1]'] = {'name': '[ap:PROG1] Fixture program #prog-root', 'note': '',
+            'registry': [{'number': 3, 'opencode_session_id': 'ses_successor'}], 'children': []}
+        session = {'id': 'ses_successor', 'metadata': {'program': '[ap:PROG1]', 'kind': 'conductor'},
+                   'time': {'created': T0 * 1000}}
+        evidence = make_meta_store(sessions=[make_card1('ses_successor', program='[ap:PROG1]')])
+        return Meta(evidence, Seats(evidence), feeds={'records': records, 'claude': MemoryClaude(),
+                    'opencode': MemoryOpenCode([session])}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_common, 'WorkflowyHTTP', stdlib_client)
+    monkeypatch.setattr(oc_meta, 'open_meta', open_meta)
     assert asyncio.run(resolve_current_conductor('[ap:PROG1]')) == ('ses_successor', 3)
 
 
@@ -567,10 +601,25 @@ def test_host_default_client_and_resolver_publish_without_fastmcp(store, monkeyp
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv('WORKFLOWY_MCP_URL', f'http://127.0.0.1:{server.server_port}/mcp')
     monkeypatch.setenv('WORKFLOWY_BROKER_TOKEN', 'fixture')
-    # The real default resolver (conftest refuses it), with its OpenCode and Claude-host inventories injected.
+    # The real default resolver with isolated real Meta/Room evidence; publication keeps its HTTP transport.
     monkeypatch.setattr(observer_recovery, 'resolve_current_conductor', resolve_current_conductor)
-    monkeypatch.setattr(oc_common, 'sessions_by_id', lambda sessions=None: {'ses_current': {'id': 'ses_current'}})
-    monkeypatch.setattr(oc_common, 'claude_live_checker', lambda: (lambda sid: False))
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryOpenCode, MemoryRecords
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def open_meta(**kwargs):
+        evidence = make_meta_store(sessions=[make_card1('ses_current', program='[ap:PROG1]')])
+        session = {'id': 'ses_current', 'metadata': {'program': '[ap:PROG1]', 'kind': 'conductor'},
+                   'time': {'created': T0 * 1000}}
+        records = MemoryRecords()
+        records.roots['[ap:PROG1]'] = {'name': '[ap:PROG1] Fixture program #prog-root', 'note': REGISTRY,
+            'registry': [{'number': 4, 'opencode_session_id': 'ses_current'}], 'children': []}
+        return Meta(evidence, Seats(evidence), feeds={'records': records,
+                    'claude': MemoryClaude(), 'opencode': MemoryOpenCode([session])}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, 'open_meta', open_meta)
     try:
         recovery = ObserverRecovery(store)  # exactly the host's construction: default client and resolver
         recovery.stage('switch-1', [observation(status='detached')])

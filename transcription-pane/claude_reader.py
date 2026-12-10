@@ -221,6 +221,33 @@ class TurnLedger:
         return out
 
 
+def turn_facts_from_room_turns(items, *, complete: bool = True, fork_at: float | None = None) -> dict:
+    """Project Room.turns items into honest turnFacts without fabricating native call counts, models, or levels."""
+    fork_at = _norm_fork_at(fork_at)
+    stamped = [
+        float(ts)
+        for it in (items or ())
+        if isinstance(it, dict)
+        and it.get("role") in ("user", "assistant")
+        and isinstance((ts := it.get("ts")), (int, float))
+        and not isinstance(ts, bool)
+        and math.isfinite(ts)
+        and ts > 0
+        and (fork_at is None or ts >= fork_at)
+    ]
+    out = {
+        "status": "complete" if complete else "scanning",
+        "records": 0,
+        "models": [],
+        "levels": [],
+        "modelsComplete": False,
+        "levelsComplete": False,
+    }
+    if complete and stamped:
+        out["firstAt"] = min(stamped)
+    if stamped:
+        out["lastAt"] = max(stamped)
+    return out
 
 
 def envelope(**values):

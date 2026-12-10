@@ -549,9 +549,9 @@ def read_seals(now: float) -> set[str]:
 
 # @beacon[
 #   id=oc-posture@read_view,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-room-api,
 #   kind=ast,
-#   comment=Read Room programs and running session pages for current execution and pause truth; starting recovering and owned waits count while resident done and recent spend do not. Keep unknown turn_live and partial coverage visible.,
+#   comment=Read Room programs and running session pages for current execution and pause truth; starting recovering and owned waits count while resident done recent spend and native process presence do not. Preserve partial coverage concrete observations and unknown turn_live; quota policy remains untouched.,
 # ]
 def read_view() -> tuple[dict[str, dict], str | None]:
     """Project Room's execution bundle without interpreting process residency or spend as work."""

@@ -302,25 +302,48 @@ def is_conductor(session: dict, numbers: dict) -> bool:
 
 # @beacon[
 #   id=oc-engage@conductor_card,
-#   slice_labels=opc-engage,opc-addressing,
+#   slice_labels=opc-engage,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Builds the Conductor section of an engage card strictly from one Meta ProgramView (rules.acting_conductor across Claude, OpenCode, and Antigravity/Neon, with zero caller-owned liveness override): projects LIVE phase from that same ProgramView, reads context room separately as non-liveness metadata, maps NOT_LIVE/SEALED to gone, UNKNOWN to unknown, and NO_ROW to none.,
+#   comment=Project an engage Conductor from the collected Room holder across all three backends, retaining legacy ProgramView inputs. Preserve attention as needs attention, unknown as undecided and closed as current and resumable; context capacity is metadata only.,
 # ]
 def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms, view_error: str | None = None) -> dict:
-    """The card's Conductor, strictly single-authority from one Meta ProgramView (``rules.acting_conductor`` across
-    Claude, OpenCode, and Antigravity/Neon). Never overrides Meta liveness from the NOW window or context room."""
+    """Project a collected Room holder or legacy ProgramView without erasing attention; NOW and context never override it."""
     from engine.meta.rules import ConductorStatus, acting_conductor, backend_of
     from oc_common import row_session_id
     if view is None:
         return {"status": "unknown", "live": None, "number": None, "session": None,
                 "why": f"Meta could not answer ({view_error or 'not read'})"}
-    reading = acting_conductor(view)
-    current, why = reading
-    seat = current or max((t for t in view.tenures if t.get("session")), key=lambda t: int(t.get("number") or 0),
-                          default=None)   # the row the rule examined: the newest bound
+    if isinstance(view, dict):
+        from engine.meta.rules import ConductorReading
+        h = (view.get("data") or {}).get("holder") or {}
+        why = (view.get("error") or {}).get("message") or h.get("why") or ""
+        status = h.get("status")
+        if (view.get("error") or {}).get("code") == "unknown_coverage":
+            status = "unknown"
+        elif (view.get("error") or {}).get("code") == "not_found":
+            status = "not_live"
+        if status == "live" and (not h.get("session") or h.get("state") not in ("starting", "open", "closed")):
+            status = "unknown"
+        current = ({**h, "state": {"running": "busy", "starting": "busy", "recovering": "busy",
+                                  "waiting": "waiting", "done": "idle"}.get(h.get("phase"), h.get("phase"))}
+                   if status == "live" and h.get("session") else None)
+        status = status if status in {s.value for s in ConductorStatus} else "unknown"
+        reading = ConductorReading(current, why, ConductorStatus(status))
+        sid = h.get("session") or next((row_session_id(r) for r in look.get("rows") or ()
+                                        if r.get("number") == h.get("number")), None)
+        seat = {**h, "session": sid} if sid else None
+        tenures = ()
+    else:
+        reading = acting_conductor(view)
+        current, why = reading
+        tenures = view.tenures
+        seat = current or max((t for t in tenures if t.get("session")), key=lambda t: int(t.get("number") or 0),
+                              default=None)
     if seat is None:
         if reading.status == ConductorStatus.UNKNOWN:
             return {"status": "unknown", "live": None, "number": None, "session": None, "why": why}
+        if reading.status in (ConductorStatus.NOT_LIVE, ConductorStatus.SEALED):
+            return {"status": "gone", "live": False, "number": None, "session": None, "why": why}
         return {"status": "none", "live": False, "number": None, "session": None,
                 "why": why + (f" ({look['rows_error']})" if look.get("rows_error") else "")}
     sid, number = seat["session"], int(seat.get("number") or 0)
@@ -340,7 +363,7 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
     else:   # NOT_LIVE or SEALED: Meta's single answer decides
         is_live = False
         status, said = "gone", why or f"no longer on the {backend} backend"
-        state = next((t.get("state") for t in view.tenures if t.get("session") == sid), None)
+        state = next((t.get("state") for t in tenures if t.get("session") == sid), None)
         if str(state or "").strip() not in ("", "stopped"):
             said += f" (its row still says {state})"
     room = room_of(*rooms.reading(session or {"id": sid, "backend": backend})) if is_live else None
@@ -540,14 +563,14 @@ def moves_of(card: dict) -> list[dict]:
 
 # @beacon[
 #   id=oc-engage@build_card,
-#   slice_labels=opc-engage,opc-addressing,
+#   slice_labels=opc-engage,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=One program's engagement card from its Workflowy look, one Meta ProgramView (single 3-backend liveness authority), and the 3-backend NOW inventory (window.claude + window.agy + window.sessions), populating Conductor, 3-backend workers, state, and open moves.,
+#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence and exact-ID NOW metadata. Preserve legacy ProgramView callers, context readings, worker projections, state and open moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None, all_workers: bool = False) -> dict:
     """The card for one resolved look (read_program) → the --json object; `questions(uuid)` → slim records; `view` is
-    Meta's ProgramView of the program (None, with `view_error`, when Meta could not answer)."""
+    a paged Room envelope or legacy ProgramView (None, with `view_error`, when unavailable)."""
     from oc_view_research import company_facing
     rooms = rooms or Rooms()
     # Every session across Claude, Antigravity/Neon, and OpenCode in the NOW inventory; the program's are Meta's members
@@ -555,7 +578,8 @@ def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: 
                                       *(getattr(window, "agy", None) or []),
                                       *(getattr(window, "sessions", None) or [])]
              if isinstance(s, dict) and s.get("id")}
-    members = set(view.members) if view is not None else set()
+    members = ({s["id"] for s in view.get("items") or ()} if isinstance(view, dict) else
+               set(view.members) if view is not None else set())
     sessions = [s for sid, s in every.items() if sid in members]
     conductor = conductor_card(view, look, window, list(every.values()), rooms, view_error)
     if window is None and window_error and conductor.get("status") == "unknown" and not conductor.get("why"):
@@ -748,9 +772,9 @@ def card_lines(card: dict, *, show_all: bool = False, show_launcher: bool = True
 
 # @beacon[
 #   id=oc-engage@main,
-#   slice_labels=opc-engage,
+#   slice_labels=opc-engage,opc-room-api,
 #   kind=ast,
-#   comment=oc.sh engage: one look at each named program, read by code in seconds; one Workflowy read pass, one shared session inventory, then each card; concise text by default (--all lifts worker/asked caps; open moves only in short oc.sh form after one launcher line), --json one object per program unchanged. An unreadable handle prints one line and never sinks the rest (exit 1); bad use exit 2.,
+#   comment=Read named programs and fully paged fresh Room holder and membership evidence before projecting existing engagement cards. Preserve concise text, JSON, per-handle failures, native context metadata and all open-move behavior without writes.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh engage", description="One look at each program before you engage it: "
@@ -768,13 +792,6 @@ def main(argv: list[str] | None = None) -> int:
         looks = [{"handle": h, "error": f"could not be read (Workflowy: {crop(error, 200)})"} for h in handles]
     resolved = [look for look in looks if not look.get("error")]
     window, window_error = inventory([look["ap"] for look in resolved]) if resolved else (None, None)
-    meta, meta_error = None, None
-    if resolved:
-        try:   # Meta's index (the reader contract: engage shows; the commands it prints decide when they run)
-            import oc_meta
-            meta = oc_meta.open_meta()
-        except Exception as error:  # noqa: BLE001 — every card's Conductor then reads unknown, with why
-            meta_error = crop(error, 160)
     rooms = Rooms()
     out, failed = [], 0
     for look in looks:
@@ -782,12 +799,18 @@ def main(argv: list[str] | None = None) -> int:
             failed += 1
             out.append({"handle": look["handle"], "resolved": False, "error": look["error"]})
             continue
-        view, view_error = None, meta_error
-        if meta is not None:
-            try:
-                view = meta.program(look["ap"], fresh=True)
-            except Exception as error:  # noqa: BLE001 — this program's Conductor reads unknown, with why
-                view_error = crop(error, 160)
+        view, view_error = None, None
+        try:
+            import oc_meta
+            with oc_meta.open_room() as room:
+                items, pages = oc_meta._room_pages(lambda cursor: room.program(
+                    look["ap"], sessions=True, fresh=True, index_only=False, cursor=cursor))
+                error = next((p["error"] for p in pages
+                              if (p.get("error") or {}).get("code") == "unknown_coverage"), None)
+                error = error or next((p["error"] for p in pages if p.get("error")), None)
+                view = {**pages[0], "items": items, "error": error}
+        except Exception as error:  # noqa: BLE001 — this program's Conductor reads unknown, with why
+            view_error = crop(error, 160)
         out.append({"resolved": True, **build_card(look, window, rooms=rooms, window_error=window_error, view=view,
                                                    view_error=view_error, all_workers=bool(a.all and not a.json))})
     if a.json:

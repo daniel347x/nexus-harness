@@ -314,7 +314,7 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 
 # @beacon[
 #   id=oc_sessions@programs_from_meta,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
 #   comment=Build snapshot programs from Room's program inventory and one canonical batch-session read, then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; each program's members and tenures are Meta's program view and its state the one reading. Preserve root display reads layout coverage and the return shape.,
 # ]

@@ -17,7 +17,8 @@ from engine.door import Door, Native
 from engine.seats import HandoverConflict, Seats, Unheld, load
 from engine.seats import queue as role_queue
 from engine.seats.roles import ROLES_PATH, DeclarationError, Duty, UnknownRole, parse
-from engine.store import FILE_NAME, Store
+from engine.store import FILE_NAME, OnceCancelled, Store
+from fixtures.w1_fixtures import plant_heartbeat
 
 SCRIPTS = Path(__file__).resolve().parent
 A, B, C = "cc-aaaaaaaa-0000-0000-0000-000000000001", "ses_bbbbbbbbbbbbbbbb", "cc-cccccccc-0000-0000-0000-000000000003"
@@ -405,6 +406,7 @@ def test_a_stand_down_ends_the_tenure_tells_the_holder_and_the_role_reads_stoppe
     assert (ended.ending, s.holder("allocator")) == ("stood_down", None)
     assert backend.sent[-1]["message"].startswith("Standing seats writes: You are stood down: nobody holds the "
                                                   "allocator now.")
+    plant_heartbeat(s.store, at=time.time())
     assert s.health("allocator").state == "stopped" and "stood down" in s.health("allocator").reason
     with pytest.raises(ValueError, match="nothing to stand down"):
         s.stand_down("allocator")
@@ -474,6 +476,7 @@ def test_nothing_is_delivered_to_a_retired_holder_even_when_the_role_changes_han
 def test_manager_is_the_inbox_while_it_covers_or_starts_else_the_primary():
     s, _ = wired()
     s.hand_over("primary", to=C, title="Manager-Session-341")
+    plant_heartbeat(s.store, at=time.time())
     assert (s.resolve("manager").role, s.resolve("manager").holder.title) == ("primary", "Manager-Session-341")
     s.hand_over("inbox", to=A)
     assert s.resolve("manager").role == "inbox"                    # starting, within its grace
@@ -486,18 +489,24 @@ def test_health_reads_starting_then_covering_then_overdue_from_the_role_queue_an
     s, _ = wired()
     t0 = 1_000_000.0
     s.hand_over("inbox", to=A, now=t0)
+    plant_heartbeat(s.store, at=t0 + 60)
     assert s.health("inbox", now=t0 + 60).state == "starting"
+    plant_heartbeat(s.store, at=t0 + 3600)
     assert s.health("inbox", now=t0 + 3600).state == "covering"
     n = role_queue.admit(s.store, "inbox", {"sender": "Conductor -001 of [ap:PROG01]", "state": "new"}, now=t0 + 3600)
+    plant_heartbeat(s.store, at=t0 + 3600 + 21 * 60)
     late = s.health("inbox", now=t0 + 3600 + 21 * 60)
     assert (late.state, late.reason) == ("overdue", f"item {n} from Conductor -001 of [ap:PROG01] waits for its "
                                                     "disposition since 14:46 UTC")
+    plant_heartbeat(s.store, at=t0 + 3600)
     gone = s.health("inbox", now=t0 + 3600, check_host=True, alive=lambda sid: (False, "its OpenCode session is gone"))
     assert (gone.state, gone.facts["alive"]) == ("overdue", False)
     from engine.seats import clock
     s.hand_over("allocator", to=B, now=t0)
     clock.record_done(s.store, "allocator", "wake", next_at=t0 + 7200, now=t0 + 4000)
+    plant_heartbeat(s.store, at=t0 + 7200 + 60)
     assert s.health("allocator", now=t0 + 7200 + 60).state == "covering"
+    plant_heartbeat(s.store, at=t0 + 7200 + 11 * 60)
     assert s.health("allocator", now=t0 + 7200 + 11 * 60).reason == "its wake due 15:46 UTC was missed by 11 minutes"
 
 
@@ -606,3 +615,44 @@ def test_a_stable_holder_retried_after_the_doors_outcome_is_never_sent_the_messa
         s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
     got = s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
     assert [m["session"] for m in backend.sent] == [A] and (got.session, got.receipt.session) == (A, A)
+
+
+# ------------------------------------------------------------------ D-1 §6.2: the caller's read-only guard
+
+def test_a_role_deliverys_guard_cancelled_first_intent_is_recorded_cancelled_and_sends_nothing():
+    from engine.seats import address
+    s, backend = wired()
+    s.hand_over("allocator", to=A, tell=False)
+    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
+        s.deliver("allocator", "Spend check.", label="Seat allocator", key="k", guard=lambda snap: False)
+    assert backend.sent == []
+    row = address.deliveries(s.store, "k")[-1]
+    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", A, 1)
+    assert "k: caller guard refused before intent" in (row["detail"] or "")
+
+
+def test_a_mid_flight_handover_whose_successor_send_the_guard_cancels_names_the_successor():
+    from engine.seats import address
+    s, backend = wired()
+    s.hand_over("allocator", to=A)
+    asked = []
+
+    def guard(snap):
+        asked.append(snap)
+        return len(asked) == 1          # tenure #1's intent is allowed; the successor's is cancelled
+
+    def handover_now(session, message):
+        if session == A:
+            s.hand_over("allocator", to=B, tell=False)
+
+    backend.on_send = handover_now
+    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
+        s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="race", guard=guard)
+    assert [m["session"] for m in backend.sent] == [A] and len(asked) == 2
+    row = address.deliveries(s.store, "race")[-1]
+    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", B, 2)
+    assert "race@2: caller guard refused before intent" in (row["detail"] or "")
+    assert s.door.receipt("race").state == "delivered"   # tenure #1's intent stays for Desk's query-only reconcile
+    assert s.door.receipt("race@2") is None              # the cancelled successor intent wrote no row
+    again = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="again")
+    assert (again.session, again.state) == (B, "delivered") and [m["session"] for m in backend.sent] == [A, B]

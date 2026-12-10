@@ -13,6 +13,8 @@ import uuid
 
 import oc_history_settings
 import oc_seal_ledger
+import pane_room
+from engine.store import Store
 from program_cards import GROUPS, QUIET_GRACE, core_of, group
 
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
@@ -224,23 +226,124 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
 
 
 class _EnginePauseCache:
-    """Memoize canonical Room pause projections, never open or name the engine's private tables."""
+    """Cache canonical Room pauses behind the existing index witness and read-only connection lifecycle."""
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._conn = None
+        self._room = None
+        self._conn_id = None
+        self._data_mark = None
+        self._pause_witness = None
         self._all_paused = MappingProxyType({})
         self._token = 0
 
-    def all_paused(self, db_path: Path | None, seals_stamp):
-        """Return the existing cache shape from Room's own program answer; old path arguments are not read."""
+    def _close_conn(self):
+        if self._room is not None:
+            pane_room.close_room(self._room)
+        elif self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._room = None
+        self._conn = None
+        self._conn_id = None
+
+    def _connection(self, db_path: Path) -> tuple[Store | None, tuple | None]:
+        cid = pane_room.store_identity(db_path)
+        if cid is None:
+            self._close_conn()
+            return None, None
+        if self._conn is None or self._conn_id != cid:
+            self._close_conn()
+            room = pane_room.open_room(db_path)
+            if room is None:
+                return None, None
+            self._room = room
+            self._conn = room.store
+            self._conn_id = cid
+        return self._conn, cid
+
+    def all_paused(self, db_path: Path, seals_stamp):
+        """Return canonical pauses only after the existing cheap pause witness changes."""
         with self._lock:
-            found = {core: row['pause'] for core, row in room_programs().items()
-                     if isinstance(row.get('pause'), dict) and row['pause'].get('in_force')}
-            frozen = _freeze(found)
-            if frozen != self._all_paused:
-                self._all_paused = frozen
-                self._token += 1
-            return self._token, self._all_paused
+            try:
+                store, cid = self._connection(db_path)
+                if store is None:
+                    if self._all_paused:
+                        self._token += 1
+                    self._all_paused = MappingProxyType({})
+                    self._pause_witness = None
+                    self._data_mark = None
+                    return self._token, self._all_paused
+                dv = store.read('PRAGMA data_version')[0][0]
+                data_mark = (cid, dv, seals_stamp)
+                if data_mark == self._data_mark:
+                    return self._token, self._all_paused
+                from engine.meta import index
+                if not index.present(store):
+                    witness = ('no_table', seals_stamp)
+                    candidates = ()
+                else:
+                    rows = index.programs(store)
+                    selected = [r for r in rows if r.get('records') is not None
+                                and (not isinstance(r.get('records'), dict) or r['records'].get('pause') is not None)]
+                    details = []
+                    for r in selected:
+                        handle, core_val, ver, upd = r['handle'], r.get('core'), r.get('version'), r.get('updated_at')
+                        records = r.get('records')
+                        pause_rec = records.get('pause') if isinstance(records, dict) else records
+                        legs = index.legs(store, handle)
+                        leg_m = (
+                            len(legs),
+                            max((l.get('dispatched_at') for l in legs if l.get('dispatched_at') is not None), default=None),
+                            max((l.get('started_at') for l in legs if l.get('started_at') is not None), default=None),
+                            max((l.get('landed_at') for l in legs if l.get('landed_at') is not None), default=None),
+                            max((l.get('read_at') for l in legs if l.get('read_at') is not None), default=None),
+                        )
+                        sess = index.sessions(store, program=handle)
+                        ses_m = (
+                            len(sess),
+                            max((s.get('version') for s in sess if s.get('version') is not None), default=None),
+                            max((s.get('updated_at') for s in sess if s.get('updated_at') is not None), default=None),
+                            sum(int(bool(s.get('busy'))) for s in sess) if sess else None,
+                        )
+                        tens = index.tenures(store, handle)
+                        ten_m = (len(tens), max((t.get('number') for t in tens if t.get('number') is not None), default=None))
+                        details.append((handle, core_val, ver, upd, _freeze(pause_rec), leg_m, ses_m, ten_m))
+                    witness = (tuple(details), seals_stamp)
+                    candidates = tuple((r['handle'], r.get('core')) for r in selected)
+                self._data_mark = data_mark
+                if witness == self._pause_witness:
+                    return self._token, self._all_paused
+                found = {}
+                for handle, _core_val in candidates:
+                    try:
+                        answer = self._room.program(handle, index_only=True)
+                        view = answer.get('data') or {}
+                    except Exception:  # noqa: BLE001
+                        continue
+                    pause = view.get('pause') or {}
+                    if view.get('status') == 'paused' and pause.get('in_force'):
+                        try:
+                            found[core_of(handle)] = pause
+                        except ValueError:
+                            continue
+                frozen = _freeze(found)
+                self._pause_witness = witness
+                if frozen != self._all_paused:
+                    self._all_paused = frozen
+                    self._token += 1
+                return self._token, self._all_paused
+            except Exception:  # noqa: BLE001 — Room unreadable: no pause is guessed
+                self._close_conn()
+                self._data_mark = None
+                self._pause_witness = None
+                if self._all_paused:
+                    self._all_paused = MappingProxyType({})
+                    self._token += 1
+                return self._token, self._all_paused
 
 
 _engine_pause_cache = _EnginePauseCache()
@@ -389,7 +492,8 @@ def room_programs():
                 out[core] = {'turn_live': item.get('turn_live') if isinstance(item.get('turn_live'), bool) else None,
                              'quiet_since': item.get('quiet_since') if type(item.get('quiet_since')) in (int, float) else None,
                              'pause': item.get('pause') if isinstance(item.get('pause'), dict) else None,
-                             'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None}
+                             'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None,
+                             'name': item.get('name'), 'kind': item.get('kind')}
             cursor = page.get('next_cursor')
             if not cursor:
                 break
@@ -436,9 +540,9 @@ class Snapshot:
 
 # @beacon[
 #   id=opc-pane@pane_program_cards.snapshot,
-#   slice_labels=opc-programs,opc-host-callers,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=The builder joins Room.programs' canonical turn_live, quiet_since, pause and lifecycle once by core (never process_kept, so a resident done process is not working) with the local cards, pins, seal ledger and queue, reuses pre-read/cached input stores and unchanged core projections, and records the earliest future quiet-grace crossing so idle laps skip work until an input or grace deadline moves. Never called by an HTTP request.,
+#   comment=The builder joins canonical Room program work pause and lifecycle with local cards pins seals and queue; Room names and kinds fill only missing authored display fields. Reuse cached inputs unchanged core witnesses and quiet-grace deadlines; resident process presence never proves work and HTTP requests never build snapshots.,
 # ]
 def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, programs=None,
              _stored=None, _stars=None, _ledger=None, _programs=None, _seals_norm=None):
@@ -502,7 +606,8 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         seal = ledger.get(identity)
         pause_plain = _plain(room_pause) if room_pause is not None else (
             _plain(pauses.get(identity)) if not wired and pauses.get(identity) is not None else None)
-        witness = _freeze((card, entry, live, quiet_since, sealed, pause_plain, crossed))
+        room_fallback = (answer.get('name'), answer.get('kind'))
+        witness = _freeze((card, entry, live, quiet_since, sealed, pause_plain, crossed, room_fallback))
         witnesses[identity] = witness
         if previous is not None and previous.witnesses.get(identity) == witness:
             programs[identity] = previous.programs[identity]
@@ -512,8 +617,8 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
         key, reason = group(card_plain or None, live=live, quiet_since=quiet_since, sealed=life, mark=mark,
                             pause=pause_plain)
         programs[identity] = _freeze({
-            'core': identity, 'title': card_plain.get('title') or identity,
-            'kind': card_plain.get('kind'), 'group': key, 'reason': reason, 'live': live,
+            'core': identity, 'title': card_plain.get('title') or room_fallback[0] or identity,
+            'kind': card_plain.get('kind') or room_fallback[1], 'group': key, 'reason': reason, 'live': live,
             'sealed': sealed is not None, 'seal_outcome': sealed,
             'sealed_at': (seal or {}).get('sealed_at') if sealed else None,
             'mark': mark, 'starred': entry is not None,
@@ -537,9 +642,9 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 
 # @beacon[
 #   id=opc-pane@SnapshotBuilder,
-#   slice_labels=opc-programs,opc-host-callers,
+#   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seal state and Room program projections, publishing one immutable revision for every tab. Canonical pause and lifecycle never come from private table queries, and unchanged projections retain the existing quiet-grace memo and request-thread separation.,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""

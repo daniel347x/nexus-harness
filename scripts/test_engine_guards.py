@@ -3,7 +3,7 @@ to pass on the repository as it is:
 
 1. a module that writes another module's tables fails: at run time (the store's prefix rule) and in the code (engine
    code opens a write or a schema only as its own module);
-2. Seats importing Meta or the Switchboard fails;
+2. Seats importing Meta, the Switchboard or the Desk fails;
 3. a caller outside ``scripts/engine/`` opening the store's file directly fails.
 
 Unit 2's Meta (spec [ap:VXED27] §9) adds four more, each planted and shown to bite:
@@ -24,9 +24,16 @@ U03, a program's paused state (spec [ap:2UPBBM] §9 P1, §11 DoD 21–22), adds 
 11. a call of ``program_cards.group`` outside tests without ``pause=``: since P3 ``group`` takes its ``pause`` keyword
     and every caller passes it (staged as a strict expected failure from P1 until then; an ordinary test now).
 
+D-1 ([ap:FJZJ5K] §9.2 item 1), the Desk's own module in the engine, adds three more, each planted and shown to bite:
+
+12. the Desk (``engine/desk/``) writes as ``desk`` alone: a cross-module write into ``seats_*`` or ``meta_*`` is
+    refused at run time and found in the code (guard 1 over the new package);
+13. Seats never imports the Desk (``engine.desk``), absolutely or relatively (guard 2);
+14. ``oc_desk.py`` never opens the store's file itself: the Desk enters through ``engine.desk`` (guard 3).
+
 W1-F1 (spec [ap:N1Y42G] §9.2.7) adds one:
 
-12. ``scripts/engine/room.py`` never spells the full live-phase set as a tuple, set or list literal; its running
+15. ``scripts/engine/room.py`` never spells the full live-phase set as a tuple, set or list literal; its running
     filter uses ``session_card.LIVE_PHASES``, the set's one home.
 
 W1-F2.Join activates the same source-of-truth rules over production files repository-wide:
@@ -47,7 +54,7 @@ from engine.store import Store, StoreError, WriteRefused
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
-OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "alloc": "alloc"}   # package → writing module
+OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc"}  # engine/<package>/ → the module its code writes as
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -153,11 +160,17 @@ def foreign_writes(engine: Path) -> list[str]:
     return found
 
 
+SEATS_META_SEAMS = frozenset({"address.py"})   # U06-L2 address resolver imports engine.meta read-only; health.py and all other seats/*.py stay Meta-free
+
+
 def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
-    """Seats' code importing ``engine.meta`` or ``engine.switchboard``, absolutely or relatively."""
+    """Seats' code importing ``engine.meta``, ``engine.switchboard`` or ``engine.desk``, absolutely or relatively;
+    Meta is permitted only in the exact files ``SEATS_META_SEAMS`` names (address.py, the read-only address
+    resolver); the Switchboard and the Desk are nowhere."""
     found = []
     for path in python_files(engine / "seats"):
         package = ["engine", *path.relative_to(engine).parts[:-1]]
+        rel = path.relative_to(engine / "seats").as_posix()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -167,7 +180,9 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 names = [base] + [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            if any(n == m or n.startswith(m + ".") for n in names for m in ("engine.meta", "engine.switchboard")):
+            banned = (("engine.switchboard", "engine.desk") if rel in SEATS_META_SEAMS
+                      else ("engine.meta", "engine.switchboard", "engine.desk"))
+            if any(n == m or n.startswith(m + ".") for n in names for m in banned):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
     return found
 
@@ -253,6 +268,23 @@ def test_seats_never_imports_meta_or_the_switchboard(planted, line):
     assert seats_imports_meta_or_switchboard(engine) == []
     (engine / "seats" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     assert [v.split(" imports ")[0] for v in seats_imports_meta_or_switchboard(engine)] == ["seats/planted.py:1"]
+    assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
+
+
+def test_seats_health_never_imports_meta_and_address_never_imports_switchboard(planted):
+    """The one narrow seam, both ways: seats/address.py may read Meta (U06-L2's function-local imports) and nothing
+    else in seats may; the Switchboard stays banned everywhere in seats, address.py included."""
+    engine = planted / "scripts" / "engine"
+    health = engine / "seats" / "health.py"
+    original = health.read_text(encoding="utf-8")
+    health.write_text(original + "from ..meta import Meta\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(row.startswith("seats/health.py:") for row in found)
+    health.write_text(original, encoding="utf-8")
+    address = engine / "seats" / "address.py"
+    address.write_text(address.read_text(encoding="utf-8") + "from ..switchboard import rules\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(row.startswith("seats/address.py:") for row in found)
     assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
 
 
@@ -755,6 +787,75 @@ def test_meta_never_writes_the_card_record(planted, where, code):
     path.write_text((path.read_text(encoding="utf-8") if path.exists() else "") + code, encoding="utf-8")
     assert sorted({v.split(":")[0] for v in card_record_writes(engine)}) == [where]
     assert card_record_writes(ENGINE) == []   # the repository as it is
+
+
+# ------------------------------------------------------------------ D-1 ([ap:FJZJ5K] §9.2 item 1): the Desk's own module and its guards
+
+def test_d1_the_desk_writes_only_as_its_own_module(planted):
+    """The Desk's package (``engine/desk/``) writes as module ``desk``, the module its tables carry: a planted write
+    into ``seats_*`` or ``meta_*`` is found in the code, while its own ``desk_*`` write passes. Shown planted, then on
+    the repository as it is."""
+    assert OWNERS["desk"] == "desk"
+    engine = planted / "scripts" / "engine"
+    assert foreign_writes(engine) == []
+    desk = engine / "desk"
+    desk.mkdir(exist_ok=True)
+    (desk / "mine.py").write_text(
+        "def keep(store):\n    with store.write('desk') as tx:\n        tx.execute('INSERT INTO desk_planted(v) VALUES (1)')\n",
+        encoding="utf-8")
+    (desk / "planted.py").write_text(
+        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('DELETE FROM seats_items')\n",
+        encoding="utf-8")
+    (desk / "planted_too.py").write_text(
+        "def steal(store):\n    with store.write('meta') as tx:\n        tx.execute('INSERT INTO meta_programs VALUES (1)')\n",
+        encoding="utf-8")
+    assert sorted(foreign_writes(engine)) == ["desk/planted.py:2 desk code writes as 'seats'",
+                                              "desk/planted_too.py:2 desk code writes as 'meta'"]
+    assert [v for v in foreign_writes(ENGINE) if v.startswith("desk/")] == []   # the repository as it is
+
+
+def test_d1_the_desk_cannot_write_seats_or_meta_tables():
+    """The same boundary at run time: the Desk's transaction writes ``desk_*`` tables only, and a planted statement
+    against ``seats_*`` or ``meta_*`` is refused with ``WriteRefused``, writing nothing."""
+    store = Store.memory()
+    store.schema("desk.planted", ["CREATE TABLE desk_planted(v TEXT)"])
+    store.schema("seats.planted", ["CREATE TABLE seats_planted(v TEXT)"])
+    store.schema("meta.planted", ["CREATE TABLE meta_planted(v TEXT)"])
+    with pytest.raises(WriteRefused, match="module 'desk' may write only desk_\\* tables, not seats_planted"):
+        with store.write("desk") as tx:   # the planted violation, at run time
+            tx.execute("INSERT INTO seats_planted(v) VALUES ('not yours')")
+    with pytest.raises(WriteRefused, match="module 'desk' may write only desk_\\* tables, not meta_planted"):
+        with store.write("desk") as tx:
+            tx.execute("DELETE FROM meta_planted")
+    with store.write("desk") as tx:
+        tx.execute("INSERT INTO desk_planted(v) VALUES ('mine')")
+    assert [tuple(r) for r in store.read("SELECT v FROM desk_planted")] == [("mine",)]
+    assert [tuple(r) for r in store.read("SELECT v FROM seats_planted")] == []
+    assert [tuple(r) for r in store.read("SELECT v FROM meta_planted")] == []
+
+
+@pytest.mark.parametrize("line", ["import engine.desk", "import engine.desk as desk", "from engine.desk import Desk",
+                                  "from ..desk import DeliverySeam", "from engine import desk"])
+def test_d1_seats_never_imports_the_desk(planted, line):
+    """Seats reaches a ``desk_*`` table through the Store's read, never through ``engine.desk`` (§6.3: ``queue.prune``
+    carries no such import): a planted Desk import in ``engine/seats/`` is found, absolutely and relatively."""
+    engine = planted / "scripts" / "engine"
+    (engine / "seats" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
+    found = [v for v in seats_imports_meta_or_switchboard(engine) if "engine.desk" in v]
+    assert found and all(v.startswith("seats/planted.py:1 ") for v in found)
+    assert [v for v in seats_imports_meta_or_switchboard(ENGINE) if "engine.desk" in v] == []   # as it is
+
+
+def test_d1_oc_desk_never_opens_the_store_file(planted):
+    """The Desk's one command-line entry point enters the store through ``engine.desk``/``Store``, never by opening the
+    engine's store file itself (Guard 3): a planted direct opener in ``scripts/oc_desk.py`` is found. The live file is
+    checked only for the one thing D-1 owns, that it never names the store's file; the guard's other branch has its own
+    pre-existing findings, which this test neither repairs nor depends on."""
+    scripts = planted / "scripts"
+    engine = scripts / "engine"
+    (scripts / "oc_desk.py").write_text(f"import sqlite3\nDB = sqlite3.connect('/x/{STORE_FILE}')\n", encoding="utf-8")
+    assert store_file_openers(planted, engine) == ["scripts/oc_desk.py names " + STORE_FILE]
+    assert STORE_FILE not in (SCRIPTS / "oc_desk.py").read_text(encoding="utf-8")   # the repository as it is
 
 
 # ------------------------------------------------------------------ W1-F1 ([ap:N1Y42G] §9.2.7): room.py's one live-phase set

@@ -132,6 +132,37 @@ def room_work_for_legacy_render_fixtures(monkeypatch):
     monkeypatch.setattr(oc_view_now, "room_inventory", inventory)
 
 
+def _room_evidence(monkeypatch, records=(), sessions=(), active=()):
+    """Publish isolated real indexed cards beside native task and provenance transports."""
+    import oc_meta
+    from engine.meta import Meta, rules
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+
+    def open_meta(**kwargs):
+        rows = []
+        for rec in records:
+            sid = rec["execution_id"]
+            phase = ("running" if rec.get("native_session_state") == "running" else
+                     "waiting" if rec.get("background_tasks") else "done")
+            labels = rec.get("labels") or {}
+            rows.append({"id": sid, "backend": rules.backend_of(sid), "program": rec.get("program"),
+                "created": rec.get("first_launched_at") or T0, "recency": rec.get("first_launched_at") or T0,
+                "facts": {**rec, "card1": make_card1(sid, phase=phase, program=rec.get("program"),
+                                                   parent=rec.get("parent"), labels=labels)}})
+        for s in sessions:
+            sid = s["id"]
+            md = s.get("metadata") or {}
+            rows.append({"id": sid, "backend": "opencode", "program": md.get("program"),
+                "created": (s.get("time") or {}).get("created", 0) / 1000, "recency": T0,
+                "facts": {**s, "card1": make_card1(sid, phase="running" if sid in active else "done",
+                                                 program=md.get("program"), labels=md)}})
+        store = make_meta_store(sessions=rows)
+        return Meta(store, Seats(store), feeds={}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+
+
 @pytest.mark.parametrize("command,kind,target", [
     ("bash /repo/scripts/oc.sh seat wait ses_quick --max 3000 2>&1 | tail -12", "seat wait", SEAT),
     ("timeout 3600 bash /repo/scripts/oc.sh seat wait --socket '[ap:JOB123]' --max 3000", "seat wait", "[ap:JOB123]"),
@@ -222,6 +253,7 @@ def test_manager_scopes_read_typed_session_numbers_without_parsing_display_names
     from claude_launch import SessionNames
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-363"})
     monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "363"})
+    _room_evidence(monkeypatch, host.rows)
     assert db.main(["--session", "363"], environ={}) == 0
     assert M in capsys.readouterr().out
 
@@ -477,6 +509,7 @@ def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
     sys.path.append(str(db.REPO / "transcription-pane"))
     from claude_launch import SessionNames
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-226"})
+    _room_evidence(monkeypatch, rows, [session(SEAT, kind="seat", quick=True, manager_session="226")], {SEAT})
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output and f"{SEAT} · quick seat · watched" in output
@@ -505,6 +538,7 @@ def test_main_renamed_manager_uses_typed_stamp_and_missing_stamp_is_unknown(monk
     sys.path.append(str(db.REPO / "transcription-pane"))
     from claude_launch import SessionNames
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Renamed conversation"})
+    _room_evidence(monkeypatch, rows, [session(SEAT, kind="seat", quick=True, manager_session="226")], {SEAT})
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     assert f"{SEAT} · quick seat · unwatched" in capsys.readouterr().out
     rows[0]["labels"] = {}
@@ -519,6 +553,7 @@ def test_main_label_fallback_and_old_host_show_known_data_not_a_refusal(monkeypa
     monkeypatch.setattr(db.oc_backend, "connect", lambda *a, **k: host)
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [])
     monkeypatch.setattr(db, "oc_get", lambda *a, **k: {})
+    _room_evidence(monkeypatch, rows)
     assert db.main(["--session", "226"], environ={}) == 1
     output = capsys.readouterr().out
     assert "Doorbell conversation mapping UNKNOWN" in output and f"{FORK} · fork · unwatched" in output
@@ -727,6 +762,7 @@ def test_main_lists_opencode_bells_when_the_claude_host_is_unavailable(monkeypat
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [manager, fork])
     monkeypatch.setattr(db, "oc_get", _server([manager, fork], [shell], {OP_FORK: {}}))
     monkeypatch.setattr(db, "shell_tool_ids", lambda *a, **k: {})
+    _room_evidence(monkeypatch, sessions=[manager, fork], active={OP_FORK})
     assert db.main([], environ={"OPENCODE_SESSION_ID": OP}) == 1
     output = capsys.readouterr().out
     assert "Claude host UNKNOWN" in output and "Claude Managers and their doorbells are not listed" in output
@@ -742,6 +778,7 @@ def test_main_selects_an_opencode_manager_by_handle(monkeypatch, capsys):
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [manager])
     monkeypatch.setattr(db, "oc_get", _server([manager], [shell], {}))
     monkeypatch.setattr(db, "shell_tool_ids", lambda *a, **k: {})
+    _room_evidence(monkeypatch, sessions=[manager])
     assert db.main(["--manager", OP], environ={}) == 0
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output
@@ -780,6 +817,7 @@ def test_main_shows_an_opencode_fork_watched_by_its_background_call(monkeypatch,
     monkeypatch.setattr(db, "oc_list", lambda *a, **k: [manager, fork])
     monkeypatch.setattr(db, "oc_get", _server([manager, fork], [shell], {OP_FORK: {}}))
     monkeypatch.setattr(db, "shell_tool_ids", lambda *a, **k: {"sh_fork": "call_abc"})
+    _room_evidence(monkeypatch, sessions=[manager, fork], active={OP_FORK})
     assert db.main(["--manager", OP], environ={}) == 0
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output
@@ -855,6 +893,7 @@ def test_session_and_manager_modes_collapse_engine_watches_to_one_cap_line(monke
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-375"})
     monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "375"})
+    _room_evidence(monkeypatch, rows)
 
     for argv in (["--session", "375"], ["--manager", M]):
         assert db.main(argv, environ={}) == 0
@@ -905,6 +944,7 @@ def test_bare_doorbells_shows_active_watches_and_collapses_rang_and_idle_watches
     monkeypatch.setattr(oc_inbox_agent, "watch_report", lambda: inbox)
     monkeypatch.setattr(SessionNames, "all", lambda _: {M[3:]: "Manager-Session-376"})
     monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {M[3:]: "376"})
+    _room_evidence(monkeypatch, rows)
 
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     out = capsys.readouterr().out
@@ -938,6 +978,7 @@ def test_all_mode_collapses_quiet_managers_with_cap_line(monkeypatch, capsys):
                                                         OTHER[3:]: "Manager-Session-375",
                                                         third[3:]: "Manager-Session-374"})
     monkeypatch.setattr(SessionNames, "manager_sessions", lambda _: {})
+    _room_evidence(monkeypatch, rows)
 
     assert db.main(["--all"], environ={}) == 0
     out = capsys.readouterr().out

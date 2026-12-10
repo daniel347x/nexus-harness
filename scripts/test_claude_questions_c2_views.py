@@ -133,6 +133,56 @@ def asked(monkeypatch):
     return install
 
 
+@pytest.fixture
+def room(monkeypatch):
+    """One real in-memory Room over these host records, as a display reader's store holds them: each record an indexed
+    Claude session carrying the card its role and phase name, the program's members those named, and a source named
+    silent reading silent. The readers' canonical answer is the fixture's own; the fixture host still answers their
+    native questions, and Room only reads."""
+    from contextlib import contextmanager
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    from engine.room import Room
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+
+    def install(rows, *, program=None, members=(), silent=()):
+        member_ids = {r["execution_id"] for r in members}
+        sessions = []
+        for record in rows:
+            eid = record["execution_id"]
+            labels = dict(record.get("labels") or {})
+            running = (record.get("native_session_state") in ("running", "requires_action")
+                       and record.get("primary_turn_open") is not False)
+            card = make_card1(eid, runtime="claude", phase="running" if running else "done",
+                              lifetime_class="conductor" if record.get("role") == "conductor" else "job",
+                              program=program if eid in member_ids else None, socket=record.get("socket"),
+                              parent=record.get("parent"), role=record.get("role"),
+                              labels={"title": "", **labels}, updated_at=record.get("last_activity_at") or NOW)
+            sessions.append({"id": eid, "backend": "claude", "program": program if eid in member_ids else None,
+                             "socket": record.get("socket"), "parent": record.get("parent"),
+                             "kind": labels.get("kind") or record.get("role"), "role": record.get("role"),
+                             "launched_by": labels.get("launched_by"), "title": labels.get("title") or "",
+                             "created": record.get("first_launched_at"), "recency": record.get("last_activity_at"),
+                             "facts": {**record, "card1": card}})
+        programs = ([{"handle": program, "name": "Fixture program", "kind": "full", "status": "running",
+                      "registry": [], "updated_at": NOW}] if program and program not in silent else [])
+        store = make_meta_store(sessions=sessions, programs=programs, silent_feeds=silent, now=NOW, heartbeat_at=None)
+        seats = Seats(store)
+        meta = Meta(store, seats, feeds={"claude": MemoryClaude(), "opencode": MemoryOpenCode(),
+                                         "journal": MemoryJournal(), "records": MemoryRecords()},
+                    clock=lambda: NOW)
+
+        @contextmanager
+        def open_room(*_args, **_kwargs):
+            yield Room.over(store, meta=meta, seats=seats, clock=meta.clock)
+
+        monkeypatch.setattr(oc_meta, "open_room", open_room)
+        return meta
+    return install
+
+
 def whole_reads(host):
     """List calls that asked for every record without narrowing (today's whole-inventory read)."""
     return [p for m, p in host.calls if m == "list" and p.get("all") and not p.get("role")]
@@ -283,20 +333,21 @@ def test_program_members_equal_the_closure_over_every_record(seed, asked):
 
 
 @pytest.mark.parametrize("seed", range(6))
-def test_the_freezes_claude_sessions_equal_todays(seed, monkeypatch, asked):
+def test_the_freezes_claude_sessions_equal_todays(seed, monkeypatch, asked, room):
     import oc_freeze
     import oc_view_now
     rows = records(seed)
     asked(rows)
     bound = rows[4]["execution_id"]
+    want = old_closure(rows, "PROGAA", {bound})
+    if rows[4].get("role") != "Manager":
+        want[bound] = rows[4]
+    room(rows, program="[ap:PROGAA]", members=list(want.values()))
     host = Host(rows)
     monkeypatch.setattr(oc_claude, "connect", lambda **kw: host)
     monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): oc_view_now.Window(
         sessions=[], status={}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"}))
     got = oc_freeze.live_sessions("[ap:PROGAA]", [{"number": 1, "execution": {"backend": "claude", "id": bound}}])
-    want = old_closure(rows, "PROGAA", {bound})
-    if rows[4].get("role") != "Manager":
-        want[bound] = rows[4]
     assert got["readable"] is True
     assert {s["id"] for s in got["sessions"] if s["backend"] == "claude"} == set(want)
     for s in got["sessions"]:
@@ -304,12 +355,13 @@ def test_the_freezes_claude_sessions_equal_todays(seed, monkeypatch, asked):
     assert not whole_reads(host)
 
 
-def test_a_freeze_never_calls_an_unread_host_idle(monkeypatch):
+def test_a_freeze_never_calls_an_unread_host_idle(monkeypatch, room):
     import oc_freeze
     import oc_view_now
     monkeypatch.setattr(oc_claude, "connect", absent)
     monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): oc_view_now.Window(
         sessions=[], status={}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"}))
+    room([], silent=("claude",))
     got = oc_freeze.live_sessions("[ap:PROGAA]")
     assert got["readable"] is False and "its sessions are unclear" in got["notes"][0]
 
@@ -317,10 +369,11 @@ def test_a_freeze_never_calls_an_unread_host_idle(monkeypatch):
 # ------------------------------------------------------------------------------------ Managers, alerts, artifacts
 
 @pytest.mark.parametrize("seed", range(4))
-def test_the_manager_conversations_equal_todays(seed, monkeypatch, asked):
+def test_the_manager_conversations_equal_todays(seed, monkeypatch, asked, room):
     import oc_client
     import oc_managers
     rows = records(seed)
+    room(rows)
     monkeypatch.setattr(oc_managers, "_pane_readers", lambda notes: ({}, lambda path: None))
     monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
     monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
@@ -441,7 +494,7 @@ def doorbell_rows():
     return rows + [dict(r, role="worker" if r["role"] == "Manager" else r["role"]) for r in records(9)]
 
 
-def test_doorbells_show_todays_listing_from_the_questions_alone(monkeypatch, capsys, asked):
+def test_doorbells_show_todays_listing_from_the_questions_alone(monkeypatch, capsys, asked, room):
     import oc_doorbells as db
     import oc_seat
     import sys
@@ -455,6 +508,7 @@ def test_doorbells_show_todays_listing_from_the_questions_alone(monkeypatch, cap
     outputs = []
     for everything in (True, False):
         rows = doorbell_rows()
+        room(rows)
         if not everything:
             asked(rows)
         host = Host(rows, everything=everything, limit=2)

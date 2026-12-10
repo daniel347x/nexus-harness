@@ -2,12 +2,14 @@
 then parsed back through the one App regex (LABEL_HEAD at the start, LABEL_TAIL at the end) and through History's
 reader (oc_claude_view.queued_message), so the Manager App, History and the senders can never drift apart. Labels written
 with the older non-ruling verb `asks` still parse, as non-ruling messages from the same senders."""
+import time
 import pytest
 from types import SimpleNamespace
 
 import oc_claude_view
 import oc_managers
 import oc_steer
+from fixtures.w1_fixtures import plant_heartbeat
 
 TEXT = "Hold the second wave until the audit lands."
 CID = "cc-1234abcd-0000-4000-8000-000000000001"
@@ -393,7 +395,10 @@ def test_the_inbox_agents_ruling_round_trips_every_parser(text):
 def test_a_primarys_reply_route_names_the_manager_on_duty_while_the_inbox_agent_covers():
     from engine.seats import Seats
     assert program_message(MANAGER, False).endswith("reply with oc.sh steer --manager 261)")
-    Seats.open().hand_over("inbox", to="ses_inbox00000000000000001", page="[ap:INBX01]", tell=False)
+    seed = Seats.open()
+    seed.hand_over("inbox", to="ses_inbox00000000000000001", page="[ap:INBX01]", tell=False)
+    plant_heartbeat(seed.store, at=time.time())   # the keeper ran: the inbox reads starting, never W5's unknown
+    seed.store.close()                             # its own handle closes: never a leaked descriptor
     assert oc_steer.voice(MANAGER, False, "261")["reply"] == "oc.sh steer --manager"
     assert oc_steer.voice(MANAGER, False, "261-a")["reply"] == "oc.sh steer --manager 261-a"   # a sub-session's own
     assert oc_steer.voice(MANAGER, True, "261")["reply"] is None                              # Dan's relay: none

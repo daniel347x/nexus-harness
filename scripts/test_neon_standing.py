@@ -31,6 +31,7 @@ import oc_steer
 from engine.door import AgyAdapter, Door
 from engine.seats import Refused, Seats, batch, clock, handover, load as load_roles, queue, recover
 from engine.store import Store
+from fixtures.w1_fixtures import plant_heartbeat
 
 T0 = 1_800_000_000.0
 M = 60.0
@@ -376,6 +377,7 @@ def test_recurring_wake_delivers_identical_wake_text_twice_and_retries_busy_send
 def test_oc_inbox_agent_target_guard_and_session_of_recognize_antigravity(monkeypatch):
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
+    plant_heartbeat(store, at=T0)   # the keeper ran at this test's clock: the tenure, not W5's unknown, answers
     monkeypatch.setattr(inbox, "seats", lambda: s)
     historical_neon_tenure(s, "inbox", AGY1, page="[ap:INBX01]")
 
@@ -400,6 +402,7 @@ def test_busy_neon_inbox_arrival_queues_for_retry_and_delivers_once_idle_or_afte
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: host)
     store = Store.memory()
     s = Seats(store, load_roles(), door=Door(store, {"antigravity": AgyAdapter()}))
+    plant_heartbeat(store, at=T0)   # the keeper ran at this test's clock: target reads the tenure, not unknown
     monkeypatch.setattr(inbox, "seats", lambda: s)
     monkeypatch.setattr(Seats, "open", classmethod(lambda cls, *a, **k: s))
     historical_neon_tenure(s, "inbox", AGY1, page="[ap:INBX01]")

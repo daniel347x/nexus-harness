@@ -134,14 +134,120 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(R, "observe", observe)
     monkeypatch.setattr(V, "boom_seat_caller", lambda *a, **kw: None)  # no live identity read: not a boom seat
 
-    def meta(**_):
-        """The real Meta (test_engine_meta.meta_over) over the fixture's sessions, read when NOW asks (M3)."""
-        from test_engine_meta import card as claude_card, meta_over
-        cards = [claude_card(s["id"], program=(s.get("metadata") or {}).get("program"), title=s.get("title") or "")
-                 for s in data.claude if data.claude_ok]
-        return meta_over(opencode=copy.deepcopy(data.sessions), claude=cards)
+    def claude_card_of(session):
+        """One fixture Claude session as the host's Catalog card keeps it: its relationship labels, its clocks and the
+        state its fixture status names (busy, or waiting on background work)."""
+        from test_engine_meta import card as claude_card
+        md = session.get("metadata") or {}
+        program = md.get("program")
+        labels = {key: md[key] for key in ("kind", "line", "launched_by", "manager_session", "quick", "quick_program",
+                                           "seat_role", "socket", "lifetime_class") if md.get(key) is not None}
+        core = program[4:-1] if isinstance(program, str) and program.startswith("[ap:") and program.endswith("]") else None
+        if core:
+            labels["program_core"] = core
+        if md.get("conductor_n") is not None:
+            labels["conductor_n"] = md["conductor_n"]
+        labels["title"] = session.get("title") or ""
+        status = data.claude_status.get(session["id"])
+        times = session.get("time") or {}
+        card = claude_card(session["id"], program=program, socket=md.get("socket"), parent=session.get("parentID"),
+                           title=session.get("title") or "", labels=labels, created=(times.get("created") or 0) / 1000,
+                           recency=(times.get("updated") or times.get("created") or 0) / 1000,
+                           role=md.get("kind") or ("worker"), busy=status == "busy", waiting=status == "bg-wait")
+        card["agent"], card["model"] = session.get("agent"), md.get("model") or card["model"]
+        return card
+
+    def build_meta(**_):
+        """The real Meta on in-memory adapters, holding what the keeper's index holds for this world: each fixture
+        session a row with the card its status names, each program its row and tenures, OpenCode's own active set and
+        shells, and the typed source coverage (meta_of's cursors, its world). NOW then reads the canonical answer a
+        display reader on the live store reads, and the fixture host still answers the native questions."""
+        from engine.meta import Meta
+        from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+        from engine.seats import Seats
+        from fixtures.w1_fixtures import make_card1, make_meta_store
+        sessions, programs, tenures = [], {}, []
+        opencode_ids = {s["id"] for s in data.sessions}
+        # The server's busy list is OpenCode's status: unreadable, or naming a session the inventory cannot show,
+        # leaves OpenCode's states UNKNOWN (never an idle claim).
+        opencode_unread = not data.status_ok or any(sid not in opencode_ids for sid in data.status)
+
+        def index_session(s, backend):
+            md, times = s.get("metadata") or {}, s.get("time") or {}
+            token = (data.status if backend == "opencode" else
+                     data.claude_status if backend == "claude" else data.agy_status).get(s["id"])
+            phase = "running" if token == "busy" else (
+                "waiting" if token == "bg-wait" or (backend == "opencode" and s["id"] in data.shells) else "done")
+            program = md.get("program")
+            labels = {key: md[key] for key in ("kind", "line", "launched_by", "manager_session", "quick",
+                                               "quick_program", "seat_role", "socket", "lifetime_class", "row")
+                      if md.get(key) is not None}
+            labels["title"] = s.get("title") or ""
+            if isinstance(program, str) and program.startswith("[ap:") and program.endswith("]"):
+                labels.setdefault("program_core", program[4:-1])
+            number = md.get("conductor_n")
+            if number is not None:
+                labels["conductor_n"] = number
+            card = make_card1(s["id"], runtime={"opencode": "opencode", "claude": "claude", "antigravity": "neon"}[backend],
+                              phase=phase, program=program, socket=md.get("socket"),
+                              parent=s.get("parentID") or md.get("parent_seat"),
+                              role=md.get("seat_role") or md.get("kind"), labels=labels,
+                              lifetime_class="conductor" if md.get("kind") == "conductor" else "job",
+                              updated_at=(times.get("updated") or 0) / 1000)
+            sessions.append({"id": s["id"], "backend": backend, "program": program, "socket": md.get("socket"),
+                             "parent": s.get("parentID") or md.get("parent_seat"), "kind": md.get("kind"),
+                             "role": md.get("seat_role") or md.get("row") or md.get("kind"),
+                             "conductor": md.get("conductor_sid"), "launched_by": md.get("launched_by"),
+                             "title": s.get("title") or "", "created": (times.get("created") or 0) / 1000,
+                             "recency": (times.get("updated") or 0) / 1000, "busy": 1 if token == "busy" else 0,
+                             "facts": {**s, "card1": card}})
+            if program:
+                programs.setdefault(program, {"handle": program, "name": program, "kind": None, "status": "running",
+                                              "registry": [], "updated_at": NOW / 1000})
+                if number is not None and md.get("kind") == "conductor":
+                    tenures.append({"program": program, "number": int(number), "session": s["id"], "state": "running"})
+
+        for s in data.sessions:
+            index_session(s, "opencode")
+        if data.claude_ok:
+            for s in data.claude:
+                index_session(s, "claude")
+        if data.agy_ok:
+            for s in data.agy:
+                index_session(s, "antigravity")
+        store = make_meta_store(sessions=sessions, programs=list(programs.values()), tenures=tenures,
+                                silent_feeds=("opencode",) if opencode_unread else (), now=NOW / 1000, heartbeat_at=None)
+        cards = [claude_card_of(s) for s in data.claude] if data.claude_ok else []
+        host = MemoryAntigravity()
+        for s in data.agy if data.agy_ok else ():
+            md, times = s.get("metadata") or {}, s.get("time") or {}
+            host.put(s["id"], title=s.get("title") or "", program=md.get("program"), socket=md.get("socket"),
+                     parent=s.get("parentID"), labels={**md, "title": s.get("title") or ""},
+                     role=md.get("kind") or "worker", agent=s.get("agent"),
+                     created=(times.get("created") or 0) / 1000, recency=(times.get("updated") or 0) / 1000,
+                     owner="owned", phase="running" if data.agy_status.get(s["id"]) == "busy" else (
+                         "waiting" if data.agy_status.get(s["id"]) == "bg-wait" else "done"))
+        seats = Seats(store)
+        meta = Meta(store, seats, clock=lambda: NOW / 1000,
+                    feeds={"claude": MemoryClaude(cards), "opencode": MemoryOpenCode(copy.deepcopy(data.sessions)),
+                           "journal": MemoryJournal(), "records": MemoryRecords(),
+                           "antigravity": HostAntigravity(host)})
+        meta.feeds["opencode"].busy = {sid for sid, token in data.status.items() if token == "busy"}
+        meta.feeds["opencode"].running_shells = copy.deepcopy(data.shells)
+        return meta
+
+    def open_meta(**_):
+        """A separately owned real reader of the fixture Meta, as oc_meta.open_room opens one (meta_of's
+        ``_owned_meta_readers``): the shared fixture store is never closed by a reader."""
+        from engine.meta import Meta
+        from engine.store import Store
+        meta = build_meta()
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
     import oc_meta
-    monkeypatch.setattr(oc_meta, "open_meta", meta)
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     for twin in TWINS:
         monkeypatch.delenv(twin, raising=False)
     return data
@@ -361,6 +467,7 @@ def test_unavailable_antigravity_reports_antigravity_not_claude_in_reach_note(wo
 
 
 def test_unavailable_liveness_is_not_evidence_of_stuck_or_idle(world):
+    """Unreadable OpenCode liveness reads UNKNOWN, never a made-up idle or stuck."""
     world.sessions = [session("ses_fixture", "[ap:AAAAAA]-001 · PROGRAM · Alpha", NOW - HOUR, program="[ap:AAAAAA]", conductor_n=1, kind="conductor")]
     world.cards = {"AAAAAA": card()}
     world.status_ok = False
@@ -375,6 +482,7 @@ def test_idle_opencode_own_shell_is_bg_wait_in_compact_json_and_verbose_not_stuc
     import oc_client
     world.sessions = [session("ses_wait", "[ap:AAAAAA]-189 · PROGRAM · Alpha", NOW - hours_old * HOUR, program="[ap:AAAAAA]", conductor_n=189, kind="conductor")]
     world.cards = {"AAAAAA": card("running")}
+    world.shells = {"ses_wait": [{"id": "sh_wait"}]}
     reads = []
     monkeypatch.setattr(oc_client, "oc_running_shells", lambda: reads.append("shells") or {"ses_wait": [{"id": "sh_wait"}]})
     snapshot = build(verbose=True, summary=False)

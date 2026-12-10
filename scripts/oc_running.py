@@ -374,9 +374,9 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 
 # @beacon[
 #   id=oc-running@collect_running,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=One 3-backend running observation shared by oc.sh view --running text, JSON, and --records: Room's running page is the sole live verdict (a resident or natively busy process never claims a turn), while OpenCode, Claude, and Antigravity/Neon reads supply the display inventory and per-source coverage independently, so live sessions survive a backend outage (exit 2, partial JSON, explicit note); an unreadable Room inventory returns an explicit UNKNOWN error, never a zero-running result.,
+#   comment=One three-backend running observation shared by text JSON and records: Room's running page alone proves work while exact-ID native metadata enriches Room-owned identity and placement. Preserve independent source coverage partial results and retained live IDs; unreadable canonical inventory is UNKNOWN rather than zero running.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """The 3-backend running observation both projections share; nothing prints here.
@@ -445,6 +445,9 @@ async def collect_running(no_workflowy=False, verify_programs=False):
                 notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
                 result = 2
     sessions = oc_sessions_list + claude["sessions"] + agy["sessions"]
+    import oc_meta
+    sessions = [oc_meta._room_native(room["active"][s["id"]], s) if s.get("id") in room["active"] else s
+                for s in sessions]
     known = {s.get("id") for s in sessions if isinstance(s, dict)}
     sessions += [_session_from_room(item) for sid, item in room["active"].items() if sid not in known]
     roots = {}

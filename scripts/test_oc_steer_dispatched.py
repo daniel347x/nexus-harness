@@ -5,12 +5,14 @@ an idle one refused unless --force, the steers_received reminder added, --record
 its metadata). A Conductor (`kind: conductor`) stays a Conductor steer. OpenCode, Workflowy and the record are faked."""
 import asyncio
 import io
+import time
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 
 import pytest
 
 import oc_steer
+from fixtures.w1_fixtures import plant_heartbeat
 from test_workflowy_invocation import adapter, Peer, serving  # noqa: F401 — parametrized real adapters
 
 REAL_RECORD = oc_steer.record_steer
@@ -103,7 +105,7 @@ def test_an_idle_dispatched_seat_is_refused_unless_force(env):
 def test_a_batch_can_wake_the_registered_inbox_by_its_standings_page(env, monkeypatch):
     """U06 [ap:C7MJ6Y] §6.3 (C5/C6): naming the inbox's standing page routes through run_manager -> run_inbox (never
     bypassing policy/admission via Seats.deliver), while non-Manager standing roles (allocator) deliver via Seats."""
-    from engine.seats import Seats
+    from engine.seats import Seats, health
     from test_engine_seats import wired
 
     inbox_page = "[ap:INBX01]"
@@ -114,6 +116,8 @@ def test_a_batch_can_wake_the_registered_inbox_by_its_standings_page(env, monkey
     s, backend = wired()
     s.hand_over("inbox", to=inbox_seat["id"], page=inbox_page, tell=False)
     s.hand_over("allocator", to=alloc_seat["id"], page=alloc_page, tell=False)
+    plant_heartbeat(s.store, at=time.time())   # the keeper ran: the inbox reads its tenure, never W5's unknown
+    monkeypatch.setattr(health, "_alive", lambda session: (True, "alive (OpenCode)"))   # its dispatched seat is live
     monkeypatch.setattr(Seats, "open", classmethod(lambda cls, roles=None: s))   # the steer's Seats: this store, this Door
 
     # Inbox tenure page routes through run_manager -> run_inbox (admits 📥1, never bypasses policy via Seats.deliver)
@@ -698,7 +702,10 @@ def test_a_message_to_the_manager_on_duty_reaches_the_covering_inbox_through_the
         read_on.append((threading.current_thread() is threading.main_thread(), dict(oc_inbox_agent._SEATS)))
         return real_read()
     monkeypatch.setattr(oc_managers, "read_inbox_agent", read_inbox_agent)
-    Seats.open().hand_over("inbox", to=inbox_id, page="[ap:INBX01]", tell=False)   # through a store of its own
+    seed = Seats.open()
+    seed.hand_over("inbox", to=inbox_id, page="[ap:INBX01]", tell=False)   # through a store of its own
+    plant_heartbeat(seed.store, at=time.time())                           # the keeper ran at this test's clock
+    seed.store.close()                                                     # its own handle closes: never a leaked descriptor
 
     code, out = ask_manager(env, allocator=caller == "allocator")
     assert code == 0, out

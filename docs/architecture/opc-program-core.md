@@ -230,7 +230,7 @@ flowchart LR
     IT --> WQ["watch role: seats_items and seats_item_keys<br/>disposed keys stay indexed until their cause ends"]
     TXB -->|"after tx B: facts per row (class, derived program state, Conductor, holds, boundary)"| JD["watch.judge: the default judged again;<br/>part 2's final-close deadline"]
     JD --> WQ
-    WQ -->|"items nudge, 30 min undisposed"| WS["Existing watch holder"]
+    WQ -->|"items nudge (gates_coverage=false), 30 min undisposed"| WS["Existing watch holder"]
     WS -->|"close / stay / release, typed watch_seat item:N"| HOST
     WS -->|"dan disposition"| DAN["Classed watch-item card: inbox batch to Dan"]
     WS -->|"owner disposition"| OWN["Owner card: terminal act and deadline"]
@@ -281,8 +281,23 @@ missing publication cannot release it early or extend its explicit expiry.
 seven days, except the reasons P3 §4.6 gives no term. A still-indexed cause then
 reopens with a fresh nudge and 24-hour age, keeping its earlier disposition as
 history. The existing watch role has one more `nudge` duty, not a new seat or duty
-kind. Its holder alone disposes items through `oc.sh standing item watch`; host
-refusals leave the item new.
+kind; that duty declares `gates_coverage = false` (Amendment B), so the watch's item
+backlog never gates its coverage reading, while the inbox's `undisposed` nudge keeps
+the default `gates_coverage = true`. Its holder alone disposes items through
+`oc.sh standing item watch`; host refusals leave the item new.
+
+Coverage is the check-in, never the queue. `engine.seats.health` evaluates it
+fail-closed: a keeper heartbeat that never ran or is over five minutes old, a
+`check-in` due time missing past its initial period, or the injected index liveness
+reading ended or unread makes the watch stop covering on that first reading, with no
+debounce and no Meta import or host call inside `seats/health.py`. That liveness is
+`Meta.holder_live`, injected by `Keeper`, `oc.sh managers` (`oc_managers.read_standing`)
+and `oc.sh standing health`; the keeper's coverage step never probes the host.
+`clock.nudge` skips a watch item a rule already ended (`"default" in e` and its `how`
+is `None`) while never skipping an inbox item, which carries no `default`. Guard 2 in
+`test_engine_guards.py` allows `engine.meta` only in the exact seam
+`SEATS_META_SEAMS = frozenset({"address.py"})`: every other `seats/*.py`, `health.py`
+first, stays Meta-free, and the Switchboard stays banned everywhere in `seats/`.
 
 The Switchboard's `owned_watch_counts` is the one count owner. It resolves an
 indexed program's current Conductor through Meta; an unindexed or unreadable

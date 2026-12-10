@@ -361,10 +361,10 @@ AGY_CARD = ("id", "execution_id", "backend", "native_session_id", "generation", 
 #   id=engine-meta@MemoryAntigravity,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The host's stored Antigravity reads in memory, for the antigravity feed's tests (Neon Piece 1): the merged host's exact shapes behind call("antigravity", operation=…) and health (antigravity_feed, or a host that predates it): Runtime.card's AgyCard keys (busy derived from the phase as the host derives it); changes → {store, version, has_more, rows} in (version, execution) order, version complete through the last row while has_more, else the head; select → {store, rows} by program or parent verbatim, socket by its core, execution_id exact; inputs → {complete, inputs} in accepted order strictly after seen through newest, incomplete for an unknown boundary. Every put or receipt advances the version. Read through HostAntigravity, the production adapter; state, receipt and list are refused (the feed reads stored facts only).,
+#   comment=The host's stored Antigravity reads in memory preserve native_session_id in card/1 for resumability. The test feed retains Runtime.card shapes, versioned changes and select envelopes, and ordered input receipts. Every put or receipt advances the version; HostAntigravity reads stored facts only, never state, receipt or list.,
 # ]
 class MemoryAntigravity:
-    """The host's stored Antigravity records in memory, answered in the merged host's shapes (see the beacon)."""
+    """Stored Antigravity records in host shapes, preserving native identity in canonical test cards."""
 
     def __init__(self, *, store: str = "agy-store-1", feed: bool = True):
         self.store, self.head, self.down = store, 0, False
@@ -405,7 +405,7 @@ class MemoryAntigravity:
     def _row(self, card: dict) -> dict:
         """One stored card as part 1's reads answer it (§5.7): its ``card1`` published at its version (the double of
         the host's writer, from the test's fields: archived or gone, the host's phase, its owner and proved absence, a
-        terminal error's category), ``card_version`` equal to ``version``, not pending."""
+        terminal error's category), ``card_version`` equal to ``version``, not pending. Native identity is retained."""
         row = dict(card)
         error = card.get("terminal_error") if isinstance(card.get("terminal_error"), dict) else None
         phase = "gone" if card.get("archived") else card.get("phase") or "unknown"
@@ -415,7 +415,8 @@ class MemoryAntigravity:
                                    absence_proved=card.get("occupied") is False, labels=card.get("labels"),
                                    identity=card, holds=card.get("holds"), close=card.get("close"),
                                    decider=card.get("decider"), items=card.get("items"),
-                                   error=(error or {}).get("message"), generation=card.get("generation"))
+                                   error=(error or {}).get("message"), generation=card.get("generation"),
+                                   native_id=card.get("native_session_id"))
         return {**row, "card_version": card["version"], "card_pending": False}
 
     def _changes(self, since=0, limit=200) -> dict:
@@ -454,11 +455,11 @@ _DOUBLE_IDLE = {"coverage": "complete", "running": 0, "wake": "none", "pending_i
 
 
 def double_card(sid: str, runtime: str, phase: str, *, owner=None, absence_proved=False, labels=None, identity=None,
-                holds=None, close=None, decider=None, items=None, error=None, generation=None) -> dict:
+                holds=None, close=None, decider=None, items=None, error=None, generation=None, native_id=None) -> dict:
     """The in-memory doubles' host writer (tests and budgets, never a production reading): one ``card/1`` whose
     ``session_card.phase`` is ``phase`` (``failed``: an attention card whose episode failed; ``attention``: one
     interrupted), its owner (``gone`` absent, ``unknown`` unknown), holds, close (the test's decider on it, when it
-    types) and items as the test gave them."""
+    types) and items as the test gave them. Native identity stays explicit; None remains unresumable."""
     import session_card
     process = ({"state": "absent", "absence_proved": bool(absence_proved)} if owner == "gone" else
                {"state": "unknown"} if owner == "unknown" else
@@ -469,7 +470,7 @@ def double_card(sid: str, runtime: str, phase: str, *, owner=None, absence_prove
     work = {**_DOUBLE_IDLE, **({"running": 1, "native_idle": False} if phase == "waiting" else {}),
             **({"recovery": True} if phase == "recovering" else {})}
     identity = identity if isinstance(identity, dict) else {}
-    built = dict(id=sid, runtime=runtime, generation=generation if type(generation) is int else None,
+    built = dict(id=sid, runtime=runtime, native_id=native_id, generation=generation if type(generation) is int else None,
                  lifetime_class=session_card.lifetime_class(labels, identity.get("role")),
                  identity={key: identity.get(key) for key in session_card.IDENTITY_KEYS},
                  labels=labels if isinstance(labels, dict) else {}, process=process, turn=turn, episode=episode,

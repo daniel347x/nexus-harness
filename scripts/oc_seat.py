@@ -253,11 +253,19 @@ def manager_session() -> str:
     return str(load_config().get("manager_session") or "?")
 
 
+# @beacon[
+#   id=oc-seat@conductor_of,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Read the fresh canonical Room Conductor holder across all three backends, preserving the optional tuple and the existing lookup-failure note.,
+# ]
 def conductor_of(program: str | None) -> tuple[str, int] | None:
+    """Read the current Room holder with the seat lookup's existing optional-result behavior."""
+    import oc_meta
     if not program:
         return None
     try:
-        return asyncio.run(current_conductor(program))
+        return oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001
         print(f"   (note: conductor lookup for {program} failed: {str(e)[:120]})")
         return None
@@ -4466,9 +4474,9 @@ class EngineConductorFork(ConductorFork):
 
 # @beacon[
 #   id=oc-seat@start_conductor_fork,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Start a genuine Conductor self-fork only after the local Room hold fence, across all three native doors; native call and binding proofs remain separate from authority. Preserve conductor_fork attribution, fork-never-forks policy and adopted returns' serial handling action and packet.,
+#   comment=Start a genuine Conductor self-fork only after the local index-only Room hold fence across all three native doors; native call binding room and capability proofs remain separate from authority. Preserve conductor_fork attribution fork-never-forks policy and adopted returns' serial handling action and packet.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
@@ -4814,13 +4822,13 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 
 # @beacon[
 #   id=oc-seat@_start_conductor_fork_agy,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Fence native Neon Conductor self-forks through index-only Room.holds before any fork or adopted-action mutation, then retain binding, capability, room and level proofs, conductor_fork attribution, result_required=false and one shared-prompt delivery.,
+#   comment=Fence native Neon Conductor self-forks through index-only Room.holds before fork or adopted-action mutation; retain native binding capability room and explicit or inherited level proofs conductor_fork attribution result_required=false choice readback and one shared-prompt delivery.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
-    """Native Conductor self-fork; a supplied variant is explicit, the base effort is only inherited."""
+    """Native Conductor self-fork with fresh Room currency; a supplied variant is explicit."""
     me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     binding = env.get("AGY_CONTEXT_BINDING")
     if not me or not binding:
@@ -4979,8 +4987,14 @@ def _return_forks_of(host, core: str) -> list[dict]:
     return [r for r in (members or {}).values() if oc_backend.conductor_fork(r.get("labels"))]
 
 
+# @beacon[
+#   id=oc-seat@_start_return_conductor_fork_claude,
+#   slice_labels=opc-room-api,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the Claude return arm against its native base and fresh Room holder before adoption or launch. Retain generation and return proofs, receipts, pending turns and the stored common packet.,
+# ]
 def _start_return_conductor_fork_claude(record: dict) -> dict:
-    """The Claude door: the idle base's snapshot, the distinct return proof, registry-stamped return identity, the stored packet
+    """The Claude door: fresh Room currency, the idle base's snapshot, distinct return proof, registry-stamped return identity and stored packet
     as the first message, and the door's retained receipts. See start_return_conductor_fork."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
@@ -5017,7 +5031,8 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
         raise refuse(f"the arm's base generation {record['base']['generation']} is stale: {me} is at generation "
                      f"{base.get('generation')}")
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:
@@ -5109,9 +5124,15 @@ def _start_return_conductor_fork_claude(record: dict) -> dict:
         return {"execution_id": eid}
 
 
+# @beacon[
+#   id=oc-seat@_start_return_conductor_fork_agy,
+#   slice_labels=opc-room-api,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the Neon return arm against its native base and fresh Room holder before adoption or launch. Preserve native generation proofs, conflict and receipt handling, pending busy turns, inherited levels and the common page prompt.,
+# ]
 def _start_return_conductor_fork_agy(record: dict) -> dict:
-    """The Antigravity return door stamps the registry's Conductor-fork class and owner, and validates the arm
-    against the host record and registry, checks adoption/conflict and retained receipts, leaves a busy base pending
+    """The Antigravity return door (idle base, ``oc_agy.fork(..., fork_self_binding=None)``): stamps the registry's
+    Conductor-fork class and owner, validates the arm against the host record and fresh Room holder, checks adoption/conflict and retained receipts, leaves a busy base pending
     (never spending an attempt), resolves explicit versus inherited levels, and delivers the common page prompt."""
     import conductor_fork_return as returns_door
     action, attempt, candidate = record["action"], record["attempt"], record["candidate"]
@@ -5150,7 +5171,8 @@ def _start_return_conductor_fork_agy(record: dict) -> dict:
         raise refuse(f"the arm's base generation {record['base']['generation']} is stale: {me} is at generation "
                      f"{base.get('generation')}")
     try:
-        bound = asyncio.run(current_conductor(program))
+        import oc_meta
+        bound = oc_meta.room_holder(program)
     except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
         raise refuse(f"the registry of {program} could not be read ({_first_line(e)})") from None
     if not bound or bound[0] != me:
@@ -7534,9 +7556,9 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 
 # @beacon[
 #   id=oc-seat@cmd_state,
-#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-room-api,
 #   kind=ast,
-#   comment=Read one stored-card lifecycle verdict through read_state and turn_end and emit seat-state/1 JSON or its canonical line; no backend phase adapter or proxy silence decides it. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
+#   comment=Read one canonical Room-backed lifecycle verdict through seat_turn.read_state and emit seat-state/1 JSON or its canonical line; no backend phase adapter or proxy silence decides it. Known phases including gone return 0, unknown returns 5 and handle errors return 1.,
 # ]
 def cmd_state(a) -> int:
     """Read-only, non-blocking lifecycle state for any Claude, OpenCode, or Antigravity seat."""
@@ -7580,9 +7602,9 @@ def _dedupe_reasons(reasons) -> list[str]:
 # @beacon[
 #   id=oc-seat@cmd_info,
 #   role=cmd_info,
-#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,
+#   slice_labels=opc-basic,opc-seat-lifecycle,opc-opencode-sessions,opc-room-api,
 #   kind=ast,
-#   comment=Publish independent OpenCode proxy facts before the single stored-card read through read_state and turn_end, then print canonical state, deduplicated reasons and concise backend status (last message only with --tail, raw host/session diagnostics only with --diagnostics). Reuse stored session and terminal-message evidence; diagnostic history never decides phase.,
+#   comment=Publish independent OpenCode proxy facts before the single canonical Room-backed read through seat_turn.read_state, then print canonical state, deduplicated reasons and concise backend status (last message only with --tail, raw host/session diagnostics only with --diagnostics). Reuse stored session and terminal-message evidence; diagnostic history never decides phase.,
 # ]
 def cmd_info(a) -> int:
     """Print the canonical lifecycle verdict via seat_turn.read_state, then concise backend status.

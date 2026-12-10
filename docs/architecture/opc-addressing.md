@@ -70,9 +70,9 @@ flowchart TD
 
 ---
 
-## 2. Three-backend holder and liveness reading
+## 2. Three-backend holder, liveness and Room reader boundary
 
-Program Core (`Meta`) is the **sole** authority for both a program's current Conductor and session liveness across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`). `oc_view_now`, `oc_engage`, `oc_common`, `oc_managers`, `oc_optimizer`, `observer_recovery`, `allocator_actuation`, and `oc_registry` delete their 2-backend (`cc-` vs OpenCode) splits and respect Neon forget tombstones (`fd5a15d3`).
+Program Core (`Meta`) is the **sole** lifecycle and holder authority across Claude (`cc-`), OpenCode (`ses_`), and Antigravity/Neon (`agy-`), and `Room` (`engine.room.Room`, opened through `oc_meta.open_room()` / `oc_meta.room_holder()`) is the single read facade behind the CLI and host session/program/turn readers. `Meta` reads standing role names from the configured TOML via stdlib `tomllib` at import and inspects attached `Seats` declarations dynamically in `Meta._holds` without importing `Seats` (H02). The legacy `engine.meta.rules.current_conductor` and `oc_common.current_conductor` shims have zero remaining production callers and stay in place strictly for deferred P6 deletion under the restart-first gate.
 
 ```mermaid
 flowchart TD
@@ -83,18 +83,18 @@ flowchart TD
         F_WF["Workflowy Registry + Seals"]
     end
 
-    subgraph META["Program Core / Meta (Sole 3-Backend Authority)"]
-        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>default fresh=False preserves cold readers (incl. actions._sessions_on);<br/>fresh=True overlays native reads on indexed rows (CLI); index_only=True is strict SQLite-only (keeper)"]
-        M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(2-backend rules.current_conductor DELETED)"]
-        M_ST["card/1 session_card.phase -> rules.session_state<br/>Meta.step alone persists lifecycle and class; Meta.holder_live is index-only<br/>closed is resumable, ended is not, silent or missing card is UNKNOWN"]
-        M_CALL["Meta.calling_session + oc_switchboard._caller<br/>reads CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, OPENCODE_SESSION_ID"]
+    subgraph META["Program Core / Meta + Room Facade (Sole 3-Backend Authority)"]
+        M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only"]
+        M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
+        M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session;<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
     end
 
-    subgraph READERS["3-Backend Readers (Zero cc- vs OpenCode Splits)"]
-        VN["oc_view_now.window_inventory / program_sessions / session_status / program_rows<br/>3-BACKEND Window: opencode + claude + antigravity (Meta index + paged oc_agy.select)<br/>positive BUSY_STATES; executable non-retired-member filter; per-program relevant coverage<br/>(agy- on not_offered host -> UNKNOWN); Meta acting_conductor lead<br/>(Case 4 bare view CLOSED)"]
-        RUN["oc_running.collect_running / lean_row + oc_running_accounts.build_running_json / session_pool<br/>3-BACKEND --running / --json / --records: reads OpenCode, Claude, and Neon independently;<br/>OpenCode down + live Neon/Claude -> shows live sessions (exit 2, JSON status='partial', note);<br/>all sources down or OpenCode down with zero observed -> explicit UNKNOWN error (exit 2);<br/>backend from rules.backend_of(sid) (Case 4 --running routes CLOSED)"]
-        ENG["oc_engage.conductor_card / build_card / workers_of / Rooms.reading<br/>Liveness STRICTLY from one Meta.program(P, fresh=True) acting_conductor (NO caller-owned override;<br/>2-backend live_status DELETED); phase projected from same ProgramView; room read separately<br/>(unreadable room keeps LIVE, room.past=False); OpenCode outage never breaks live Neon Conductor<br/>(Case 3 CLOSED: [ap:HP182G] / [ap:2250HK] show live + Neon workers)"]
-        SIB["Sibling callers unified on rules.backend_of (3-backend):<br/>oc_common.current_conductor (agy- shim DELETED -> Meta)<br/>oc_managers._inbox_entry / inbox_conversation (unlocks agy- inbox)<br/>oc_optimizer.ring_conductor (routes agy- via run_agy / oc_steer)<br/>observer_recovery._route + ConductorNotices (clean agy- handling)<br/>allocator_actuation._steer_receipt + oc_registry.register"]
+    subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
+        HOST["P1 Host & Fork Currency:<br/>observer_recovery.resolve_current_conductor (cold stdlib off-loop) · ConductorNotices.prepare<br/>oc_seat (conductor_of, start_conductor_fork, return forks) · oc_manager_fork · oc_meta.compare"]
+        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage (conductor_card, build_card) · oc_view_now (window_inventory, program_sessions, agy_inventory)<br/>oc_running.collect_running (Room + qualified watch/shell overlay) · oc_preflight · oc_doorbells.render"]
+        P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta (members, on_sockets) · oc_peek.select_sessions · oc_search.of_program<br/>oc_telemetry.Inventory · oc_view_run._members_now · oc_view_sources._liveness<br/>(lossless copies stay on oc_claude_view.conversation — never recursive into Room)"]
+        P4["P4 Seal, Freeze, Launch, Turn, Standing, Managers, Sessions, Optimizer & Relay:<br/>oc_seal.quiescence · oc_freeze.live_sessions · oc_launch.self_resume_predecessor (5c6a11a8 intact)<br/>seat_turn._room_turn/read_state (TurnEnd untouched) · oc_standing.read_session · oc_strands.busy_sessions<br/>oc_managers (read_conversations, caller_identity; read_standing stays on W1-C Seats.health)<br/>oc_sessions · oc_optimizer.program_facts · oc_relay (find_session + Neon multi-candidate receipts)"]
     end
 
     F_CC --> M_PROG
@@ -103,19 +103,13 @@ flowchart TD
     F_WF --> M_PROG
     M_PROG --> M_ACT
     M_PROG --> M_ST
+    M_ACT --> M_ROOM
+    M_ST --> M_ROOM
 
-    F_CC --> VN
-    F_OC --> VN
-    F_AGY --> VN
-    M_PROG --> VN
-    F_CC --> RUN
-    F_OC --> RUN
-    F_AGY --> RUN
-    M_PROG --> RUN
-    M_ACT --> ENG
-    M_ST --> ENG
-    VN --> ENG
-    M_ACT --> SIB
+    M_ROOM --> HOST
+    M_ROOM --> VN
+    M_ROOM --> P3
+    M_ROOM --> P4
 ```
 
 `Room.open` uses `Store.reader()` without migration or a write transaction.
@@ -125,13 +119,26 @@ is visible immediately. `oc.sh room --fresh` refreshes source-backed questions;
 the strictly indexed `sessions`, `tenures` and `changes` verbs reject it with
 `invalid_argument` and exit 2 rather than silently serving stale rows.
 `Room.program`, `sessions`, `tenures`, `socket` and `turns` default to 20 rows and
-accept larger explicit limits with cursors. `Room.changes` follows event IDs with
-default 100 and a retention `reset` flag. Turns use only the existing three-runtime
-`oc_claude_view.conversation` router; unreadable copies produce `copy_unavailable`,
-not an empty transcript, and full bodies require `--body`.
+accept larger explicit limits with cursors; CLI readers drain every cursor page
+and preserve all page envelopes so degraded coverage or `incomplete` floors are
+never masked. `Room.changes` follows event IDs with default 100 and a retention
+`reset` flag. Turns use only the existing three-runtime
+`oc_claude_view.conversation` router in one direction (`Room.turns -> conversation`,
+never recursive); unreadable copies produce `copy_unavailable`, not an empty
+transcript, and full bodies require `--body`. Lossless complete-copy readers
+(`oc_view.history`, `oc_view_reports.report_messages`, `oc_view_story._native_messages`,
+`oc_view_answer.read_conversation`, `oc_view_now.newest_messages`, `oc_peek.run`,
+`oc_search.messages`/`claude_rows`), `Rooms.reading`, `oc_running_accounts.build_running_json`,
+`oc_managers.read_standing` (W1-C single `Seats.health` evaluator), `oc_posture`'s
+H2.6 Neon quota meter, `oc_launch.earlier_conductor`'s `5c6a11a8` no-input-death
+predicates, and specialized maintenance owners (`oc_seal_status.sealed_now`,
+`oc_pause`, `oc_registry`, `oc_unbog`, `oc_uncaptured`, plus untouched legacy
+shims `oc_inbox_agent` / `oc_allocator_agent`) keep their existing owners.
 The existing `oc.sh` auto-dispatch discovers `oc_room.py`; no launcher change is needed.
-These branch changes are not activation evidence and do not migrate existing CLI or App
-callers; K1's `operator_force_closed` card latch reads `ended` / `force_closed`, never a resumable holder until explicit operator reopen clears it.
+K1's `operator_force_closed` card latch reads `ended` / `force_closed`, never a
+resumable holder until explicit operator reopen clears it. Manager App (`transcription-pane`)
+migration and P6 deletion of the two unused `current_conductor` shims remain separate units;
+branch commits are not live until integrated to `origin/main` and loaded by their resident owners.
 
 ---
 
@@ -239,16 +246,25 @@ flowchart LR
 | A completed model turn whose Stop hook was omitted | own turn stays running after planner completion / `PostInvocation`, so `may_send` refuses `own_turn`; a later final reply without Stop may mark unknown, never idle | `Runtime.hook` remains the only hook that sets own-turn idle; no secondary completion transition exists |
 | A socket's newest session has a done turn or landed Result but is not ended | resolver still returns that session as `LIVE`; no landed-socket disposition or done-phase redirect is implemented | `engine.seats.address._resolve_socket`; runtime and caller delivery gates are separate |
 | Remaining 2-backend lookup, parentage, cache & caller-identity splits (`oc_common.children_of`, `oc_telemetry.cache_sources` / `cache_source_removed` / `short_sid`, `oc_seat.cmd_fork` / `fork_claude` / `quick_result` / `own_session_id` / `--then-start`, `oc_doorbells:714`, `AGY_CONTEXT_EXECUTION_ID` in `oc_view_run` / `oc_view_find` / `oc_session` / `oc_tripwire` / `oc_managers:943`) | two-backend (`cc-` / OpenCode only) | P3 E4 (engine `[ap:KAGHVA]`) |
-| Out-of-E4 relay/bookkeeping & profiler sites (`oc_relay`, `conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
+| `oc_relay` (`find_session`, `first_input_witness`) | **migrated to 3-backend Room + Neon durable multi-candidate receipts** (`W1-D` P4) | none (other relay/bookkeeping/profiler sites stay tracked separately) |
+| Out-of-E4 bookkeeping & profiler sites (`conductor_bookkeeping`, `claude_headless/observations.py`) | two-backend | explicitly tracked follow-ups (allowlisted in E4) |
 | A new prefix split elsewhere | nothing forbids it yet: no static parity guard or behavioral parity arrival line | P3 E4 (NP8/NP9 static guard) & Design §11 arrival line 9 |
 
-Sources: `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_rows,newest_messages`;
-`scripts/oc_running.py:collect_running`; `scripts/oc_steer.py:run,agy_queue,claude_queue`; `scripts/seat_turn.py:follow`;
+Sources: `scripts/engine/room.py`; `scripts/engine/meta/__init__.py`; `scripts/oc_meta.py`;
+`scripts/claude_headless/observer_recovery.py`; `scripts/claude_headless/conductor_notice.py`;
+`scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_sessions,agy_inventory,program_rows,newest_messages`;
+`scripts/oc_running.py:collect_running`; `scripts/oc_preflight.py`; `scripts/oc_steer.py:run,agy_queue,claude_queue`;
+`scripts/seat_turn.py:_room_turn,read_state,follow`; `scripts/oc_standing.py:read_session`;
 `scripts/oc_agy.py:events_tail_until,turn_reply,info`; `scripts/oc_claude_view.py:conversation,agy_messages`;
 `scripts/oc_common.py:resolve_session_id,children_of`; `scripts/oc_peek.py:select_sessions,_after_steer`;
-`scripts/oc_search.py:messages`; `scripts/oc_telemetry.py:cache_sources,cache_source_removed,short_sid`;
-`scripts/oc_seat.py:cmd_fork,fork_claude,quick_result,own_session_id`; `scripts/oc_doorbells.py`;
-`scripts/oc_view_run.py`; `scripts/oc_view_find.py`; `scripts/oc_session.py`; `scripts/oc_tripwire.py`;
-`scripts/session_card.py:may_send`; `scripts/engine/seats/address.py:_resolve_socket`;
+`scripts/oc_search.py:of_program,messages`; `scripts/oc_telemetry.py:Inventory,cache_sources,cache_source_removed,short_sid`;
+`scripts/oc_seat.py:conductor_of,start_conductor_fork,cmd_state,cmd_info,cmd_fork,fork_claude,quick_result,own_session_id`;
+`scripts/oc_manager_fork.py`; `scripts/oc_doorbells.py`; `scripts/oc_seal.py:quiescence`;
+`scripts/oc_freeze.py:live_sessions`; `scripts/oc_launch.py:self_resume_predecessor`; `scripts/oc_strands.py:busy_sessions`;
+`scripts/oc_managers.py:read_conversations,caller_identity,read_standing`; `scripts/oc_sessions.py`;
+`scripts/oc_optimizer.py:program_facts`; `scripts/oc_relay.py:find_session,first_input_witness`;
+`scripts/oc_view_run.py`; `scripts/oc_view_sources.py`; `scripts/oc_view_find.py`; `scripts/oc_session.py`;
+`scripts/oc_tripwire.py`; `scripts/session_card.py:may_send`;
+`scripts/engine/seats/address.py:_resolve_socket`;
 `scripts/claude_headless/antigravity.py:Runtime.hook,Native.send,Native.prompt_response`;
 `scripts/oc_agy.py:socket_occupied`.

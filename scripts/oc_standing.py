@@ -98,7 +98,7 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 
 # @beacon[
 #   id=oc-standing@read_session,
-#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,
+#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,
 #   kind=ast,
 #   comment=Read canonical Room session lifecycle and separate holder existence from resumable holder health; alive is a fixed compatibility alias for resumable_holder rather than a caller-dependent process verdict. Missing or unread evidence stays unknown.,
 # ]
@@ -461,8 +461,10 @@ def main(argv=None) -> int:
                     print(f"{args.role}: " + (tenure_line(tenure) if tenure else "nobody holds it"))
                 return 0 if tenure else 5
             if args.verb == "health":
+                from engine.meta import Meta
+                holder_live = Meta(s.store).holder_live
                 names = [args.role] if args.role else list(s.roles.roles)
-                readings = {n: s.health(n, check_host=not args.no_host) for n in names}
+                readings = {n: s.health(n, check_host=not args.no_host, holder_live=holder_live) for n in names}
                 if args.json:
                     print(json.dumps({n: reading_json(r) for n, r in readings.items()}, ensure_ascii=False, indent=1,
                                      default=str))

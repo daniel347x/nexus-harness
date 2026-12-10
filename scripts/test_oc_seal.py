@@ -830,13 +830,27 @@ def opencode_session(sid, parent=None, program=None, kind=None):
             'metadata': {k: v for k, v in (('program', program), ('kind', kind)) if v}}
 
 
+def _owned_meta_readers(monkeypatch, meta):
+    """Return a separately owned real store reader so Room can close its copy without closing the fixture."""
+    import oc_meta
+    from engine.meta import Meta
+    from engine.seats import Seats
+    from engine.store import Store
+
+    def open_meta(**_kw):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, Seats(store), feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, 'open_meta', open_meta)
+
+
 def program_core(monkeypatch, **facts):
     """The real Program Core (Meta) over these facts, indexed as the keeper's step indexes them, handed to the seal
     through oc_meta.open_meta (the conftest fence refuses the live one)."""
-    import oc_meta
     from test_engine_meta import meta_indexed
     meta = meta_indexed(**facts)
-    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    _owned_meta_readers(monkeypatch, meta)
     return meta
 
 
@@ -930,7 +944,7 @@ def test_the_seal_never_seals_blind_through_program_core(monkeypatch):
         assert not clear and blockers and all('not sealing blind' in b for b in blockers), (silent, blockers)
         assert any(b.startswith(word) for b in blockers), (silent, blockers)
     cold = meta_over(roots=roots, claude=claude)                     # no index: its linked sessions unread
-    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: cold)
+    _owned_meta_readers(monkeypatch, cold)
     clear, notes, blockers = oc_seal.quiescence(rows, prog)
     assert not clear and len(blockers) == 1 and "index is not current" in blockers[0]
     assert 'not sealing blind' in blockers[0]
