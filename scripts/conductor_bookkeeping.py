@@ -3938,8 +3938,28 @@ class OperationJournal:
                 self.data["next"] = "The uncertain effect is reconciled; continue the stored operation."
             self.save()
 
+    # @beacon[
+    #   id=conductor-bookkeeping@OperationJournal.summary,
+    #   slice_labels=opc-basic,opc-program-core,
+    #   kind=ast,
+    #   comment=Project citable execution facts with SHA-256 digests and UTF-8 byte counts instead of raw before/after edit witnesses; retain the exact journal path and leave full local recovery evidence untouched.,
+    # ]
     def summary(self):
-        """Expose execution and measurement facts, omitting recursive publication and child output."""
+        """Project receipt facts without raw edit text; the local journal remains the recovery source."""
+        def compact_witness(value):
+            if isinstance(value, list):
+                return [compact_witness(item) for item in value]
+            if not isinstance(value, dict):
+                return copy.deepcopy(value)
+            result = {}
+            for key, item in value.items():
+                if key in ("before", "after") and isinstance(item, str):
+                    result[key + "_sha256"] = _digest(item)
+                    result[key + "_bytes"] = len(item.encode("utf-8"))
+                else:
+                    result[key] = compact_witness(item)
+            return result
+
         effects = []
         for name, effect in self.data["effects"].items():
             if name.startswith("receipt publication"):
@@ -3948,7 +3968,7 @@ class OperationJournal:
                 "name": name, "status": effect["status"], "family": effect["family"], "verb": effect["verb"],
                 "invocation_id": effect["invocation_id"], "target": effect.get("target"),
                 "result": effect.get("result"), "readback": effect.get("readback"), "error": effect.get("error"),
-                "witness": effect.get("witness"),
+                "witness": compact_witness(effect.get("witness")),
             })
         by_name = {effect["name"]: effect for effect in effects}
         value = {
