@@ -25,7 +25,7 @@ flowchart TD
     end
     DOOR["Front door: reader_bound(packet)"]
     READER["Reader query workers; changes from zero uses the bulk worker"]
-    AR["agy_reads.answer: state, card, filtered list, changes, select, inputs, events, tool_step, turn_reply, receipt, resolve, export_original, unbound context; stored rows and ranges only"]
+    AR["agy_reads.answer: state, card, filtered list, changes, select, inputs, events, tool_step, turn_reply, receipt, resolve, delivery, export_original, unbound context; stored rows and ranges only"]
     subgraph CORE["Host core loop"]
         RT["Runtime.dispatch: launch, send, close, fork, resume, load, bound context, _hook, _hook_emitted"]
         RO["Runtime.reconcile_owned(view): the one observe-and-reconcile sequence: the live session at a native boundary; a shadow view for the observer"]
@@ -298,8 +298,11 @@ from §5.5/§5.6. It reads the newest completed current-generation model invocat
 `agy_event_order` (`ORDER BY ord DESC LIMIT 1`, falling back to full decode with
 `health.antigravity.order_fallbacks` counted while `ordered == 0`), off the loop, and
 carries the publication's clock and age. The bound `context` (the generation's own
-helper) still runs `reconcile_owned` and computes its report fresh; the unbound `context`
-answers the card's report, or `card_pending` until this generation's card is published.
+helper) still runs `reconcile_owned` and computes its report fresh on the core loop.
+That includes `Delivery.report(compact=True)`, which reads and JSON-decodes all of the
+execution's result records before projecting the compact answer; compact output does
+not bound this history-sized computation or its proof inventory work. The unbound
+`context` answers the card's report, or `card_pending` until this generation's card is published.
 
 Context occupancy is one completed invocation's input plus cache read, not cumulative
 traffic, ACP prompt aggregate usage, an account quota or a guaranteed native capacity.
@@ -357,10 +360,11 @@ flowchart LR
   step onward through `agy_reads.native_rows_range` and `agy_event_order`; an unknown step starts at the trajectory's
   beginning. The shadow view merges its buffered native increment. A pending kept order uses the old full-row
   fallback until backfill completes. Verification and response ownership are unchanged.
-- **Incremental boundary, attach and start-up (P2 H3.2, H3.3):** the remaining steps of `reconcile_owned`
-  (`Transcript.observe`, `Delivery.reconcile`, `reconcile_receipts`, `reconcile_background_tasks` and
-  `context_report`) run on the increment on both live and observer shadow views, reading at most the 64 KiB
-  committed tail window plus new suffix bytes. Attach verifies the full prefix once in a worker thread, rebuilds
+- **Incremental boundary, attach and start-up (P2 H3.2, H3.3):** `Transcript.observe` reads at most the 64 KiB
+  committed tail window plus new suffix bytes; `Delivery.reconcile`, `reconcile_receipts` and
+  `reconcile_background_tasks` reconcile incremental evidence on both live and observer shadow views.
+  This does not bound `Delivery.report`'s full result-history read and decode in a fresh `context_report`.
+  Attach verifies the full prefix once in a worker thread, rebuilds
   any `order_pending` kept order before admitting input, and seeds no `replayed_history` copies; out-of-order
   executions (`ordered == 0`) fall back to full decode and increment `health.antigravity.order_fallbacks` until
   backfill reorders them. Start-up reconstruction skips already-`gone` records untouched while `backfill_tick`
@@ -369,7 +373,7 @@ flowchart LR
 ## Every Antigravity operation and its cost
 
 The stored reads (`state`, `card`, `list`, `changes`, `select`, `inputs`, `events`, `tool_step`, `turn_reply`, `receipt`,
-`resolve`, `export_original`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
+`resolve`, `delivery`, `export_original`, unbound `context`) run on a Reader worker while the Reader is on, else on the core
 by the same `agy_reads.answer`; every other row enters `Runtime.dispatch` on the core loop. `limit` and the id
 lists are at most 200 (`limit_too_large`); multi-row pages stay under 1 MiB with at least one row; a single
 record is answered whole. Cost classes describe
@@ -391,8 +395,8 @@ retained native history, R its result history, B its batches and U its input rec
 | `card` | One `agy_cards` row and its `agy_versions` row | None | No | O(1): the stored body as published, with `version`, `card_version` (equal means current) and `updated_at`; `card: null, card_pending: true` before its first publication; `None` for an unknown id. Seam 2's `card(session)` (P3), read by `session_card.from_neon_body`. |
 | `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | One host request for an explicit 8–32 hex prefix, else `prefix_ambiguous` or `prefix_not_found`; exact `agy-` IDs need no lookup. `seat_turn.read_state` keeps ambiguous-handle and gone outcomes for those two codes. |
 | `export_original` | One execution's `agy_records` by `(kind, record_key)` and `agy_events` by `seq`, and its `cut` (`records_version`, largest event `seq`) | None | No | O(page): at most 200 rows and under 1 MiB, at least one row, by `next_after`; nothing derived; the pages are one original only when every `cut` is equal; `None` for an unknown id. History's full original (P4 S2), where advertised. |
-| `delivery` | No stored answer yet | None | No | Routed to the Reader but not implemented in `agy_reads.answer` or advertised. C1 reads it only when advertised; its page contract remains a host-side H1 follow-up. |
-| `context` | Bound: incremental `reconcile_owned`, then a fresh `context_report` (newest completed current-generation invocation via kept order). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Bound is an O(increment) native boundary (per-session context MCP); unbound is O(1) (`oc_agy.context_of` / info). |
+| `delivery` | `agy_reads.delivery_page`: one execution's stored result records by primary-key range in result ID order | None | No | Implemented in `agy_reads.answer` and advertised in `agy_reads.OPERATIONS` / `Runtime.health`. O(page): `{results, has_more, next_after, version}` with stored `{result_id, required, state, proof}` rows, at most 100 rows and 1 MiB with at least one whole row; `None` for an unknown execution. Never observes or computes `Delivery.report`. C1 reads it when advertised. |
+| `context` | Bound: incremental `reconcile_owned`, then a fresh `context_report` (newest completed current-generation invocation via kept order, plus `Delivery.report(compact=True)` over all execution results). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Bound combines O(increment) reconciliation with history-sized result read/decode and proof projection on the core loop (per-session context MCP); compact output does not make report computation O(increment). Unbound is O(1) (`oc_agy.context_of` / info). |
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
 | `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
 | `send` | Exact receipt, current owner/generation, optional idle gate | Durable input receipt and execution, then scheduled prompt/control/raw writes | Yes | Durable admission followed by ACP round trip; duplicate input reads its receipt without replay. `oc_agy.deliver`, steer/ask and App Send. |
@@ -500,10 +504,12 @@ forget and retention remain separate work.
 
 ## Scaling and neighboring work
 
-Part 1 R2 removed history-sized work from reads, and P2 H3.1–H3.3 bound native boundary
-reconciliation, attach and start-up reconstruction on the shared loop (with full-prefix
-checks and kept-order rebuilds off the loop). The remaining scaling boundaries are
-state/list reply size, native file and artifact retention, and one process tree plus host
+Part 1 R2 moved delivery/context report computation out of stored reads, and P2 H3.1–H3.3
+made native boundary reconciliation incremental, with full-prefix checks and kept-order
+rebuilds off the loop. Fresh `Delivery.report` still reads and decodes every execution
+result before projection, including for compact bound `context` on the shared loop.
+Its history-sized computation remains alongside state/list reply size, native file and
+artifact retention, and one process tree plus host
 descriptors/tasks per frontend until collection/forget runs. Large output limits do not
 bound these internal costs.
 
