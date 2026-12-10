@@ -386,7 +386,7 @@ def _wake_input_id(me: str, entry: str) -> str | None:
 
 # @beacon[
 #   id=oc-manager-fork@start_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,
+#   slice_labels=opc-basic,opc-claude-seats,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Require fresh Room holder currency before an OpenCode manual Conductor fork and stamp it through vocab as conductor_fork with Conductor class and program owner. Preserve native identity, shell, room and model proofs, adopted serial actions, common packets and transaction receipts.,
 # ]

@@ -1345,7 +1345,7 @@ def evaluate_health(
 #   id=backup@publish_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Publishes receipts/health.json atomically (temp + os.replace) strictly under run.lock, and maintains write-only backward-compatible last-success.json (and library-last-success.json) strictly on ok|degraded states (never on red) so pre-U4 Windows watchdog never cries wolf.,
+#   comment=Publishes receipts/health.json atomically (temp + os.replace) strictly under run.lock, and maintains write-only backward-compatible last-success.json (and library-last-success.json) strictly on ok|degraded states (never on red) so the Windows watchdog never cries wolf.,
 # ]
 def publish_health(
     verdict: HealthVerdict,

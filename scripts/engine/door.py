@@ -432,6 +432,12 @@ class Door:
                 self._adapters = {"claude": ClaudeAdapter(), "opencode": OpenCodeAdapter(), "antigravity": AgyAdapter()}
         return self._adapters[backend]
 
+    # @beacon[
+    #   id=engine@Door._settle,
+    #   slice_labels=opc-engine,opc-data-questions,
+    #   kind=ast,
+    #   comment=Record a backend send outcome on an engine_once intent: frees the key on first-attempt refusal, preserves unknown-outcome intents for later settlement, and marks delivered or pending outcomes via act.done (settled 'pending' rows leave outcome non-NULL).,
+    # ]
     def _settle(self, act, native: Native, *, retry: bool) -> Receipt:
         """Record what the backend said. A refusal frees the key only on its first attempt, its receipt carrying the
         adapter's typed code (``SEND_BUSY``); once an attempt's outcome was unknown, that intent is kept until the

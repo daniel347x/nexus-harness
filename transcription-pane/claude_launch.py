@@ -81,7 +81,7 @@ def valid_manager_session(value):
 
 # @beacon[
 #   id=opc-pane@SessionNames,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
 #   comment=Display-only names and optional typed manager_session numbers in the Library with a WSL flock: set/set_manager_session/forget read strictly, propagate failed damaged-byte preservation and publish atomically with read-back; display and typed-number reads stay mtime-cached. Display names never grant identity or Send authority; renames preserve any existing typed manager_session stamp.,
 # ]

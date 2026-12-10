@@ -4141,7 +4141,7 @@ def _publish_pack(path, sources):
 #   id=conductor-bookkeeping@pack_finished,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=The daily S8 pass cuts finished inputs and abandons sealed unfinished operations, then packs folders after fourteen days or History's completed program trim into one verified Library file per program and month. Serialize on pack.lock and skip held execution locks; keep unsealed resume inputs and whole return projections until the sealed program's last trim pack. Publish the daily census record atomically.,
+#   comment=Daily bookkeeping retention pass: cuts finished inputs, abandons sealed unfinished operations, and packs folders after 14 days or History's completed program trim into one verified Library file per program and month. Serializes on pack.lock, skips held execution locks, keeps unsealed resume inputs and return projections until final trim, and publishes pack-status.json atomically.,
 # ]
 def pack_finished(*, program=None, trimmed=False, directory=None, library_directory=None,
                   now=None, dry_run=False):

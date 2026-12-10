@@ -250,7 +250,7 @@ def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
 #   id=engine-meta-index@session_changes,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=The engine store's feed of session cards (E7O4O0 §2.6): the index identity and the rows written after a version, in version order, at most limit, with the head version; a cursor from another identity (the index was dropped and rebuilt) is a reset that reads from 0. Read-only; never a write.,
+#   comment=Read-only feed of changed session index rows from engine.sqlite3: returns the index identity, rows written after a numeric version cursor in version order (up to limit), and the head version; a mismatched identity after an index drop/rebuild resets and reads from 0.,
 # ]
 def session_changes(store, since: int = 0, *, identity: str | None = None, limit: int = 200) -> dict:
     """The session rows (OpenCode's cards among them) written after version ``since``, oldest first, at most ``limit``:

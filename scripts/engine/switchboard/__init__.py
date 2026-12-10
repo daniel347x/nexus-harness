@@ -862,7 +862,7 @@ class Switchboard:
 
     # @beacon[
     #   id=engine-sb@switchboard_resolve,
-    #   slice_labels=opc-engine,opc-addressing,
+    #   slice_labels=opc-engine,opc-addressing,opc-data-questions,
     #   kind=ast,
     #   comment=Thin delegate to unified engine.seats.address.resolve(..., meta=self.meta, index_only=True) (strict SQLite index only, zero hot-loop I/O; no duplicate resolver ladder or unreadable-session pass-through).,
     # ]

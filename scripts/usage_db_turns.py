@@ -842,7 +842,7 @@ def write_rows(db, session_id, facts, source, signature=None):
 
 # @beacon[
 #   id=usage-db-turns@ingest_turns,
-#   slice_labels=opc-basic,opc-stores,
+#   slice_labels=opc-basic,opc-stores,opc-data-map,
 #   kind=ast,
 #   comment=Fills turns and tool_calls for changed live sources through write_rows, preserving each session's folded prefix and counting skipped replays. Retains stamp and runtime kinds, leg evidence, split OpenCode parts, tool clocks and classes, wait targets and source signatures; a bad session is counted, never fatal.,
 # ]

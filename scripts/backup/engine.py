@@ -1721,7 +1721,7 @@ def previous_by_group(snaps: list[dict[str, Any]]) -> dict[str, Any]:
 #   id=backup@shrink_alarms,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits the scoped missing_required alarm for every group BEFORE any status gate (a failed critical tree is never silenced), compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with unified §5.5 incremental high-water shrink-credits.json deltas.,
+#   comment=Evaluates domain-scoped shrink alarms across strict, floor_only, and off policies: emits the scoped missing_required alarm for every group BEFORE any status gate (a failed critical tree is never silenced), compares only against a clean earlier receipt, emits one-shot baseline_reset when catalog_fingerprint changes, and offsets strict baselines with incremental high-water shrink-credits.json deltas.,
 # ]
 def shrink_alarms(
     current: dict[str, Any],
@@ -3117,6 +3117,12 @@ def _pack_unit(
     return receipt, critical_failures, notices, alarms
 
 
+# @beacon[
+#   id=backup@prune_now,
+#   slice_labels=opc-backup,opc-stores,
+#   kind=ast,
+#   comment=CLI entry behind oc.sh backup prune (--dry-run | --apply): loads latched domain alarms and degraded Last-Good Pins, plans unconditional per-domain thinning via plan_thinning, and when --apply holds run.lock removes only unlatched expired snapshots via guarded_delete.,
+# ]
 def prune_now(
     cat: Catalog,
     ports: BackupPorts | None = None,
@@ -4008,7 +4014,7 @@ def library_build_set(
 
 # @beacon[
 #   id=backup@plan_library_thinning,
-#   slice_labels=opc-backup,
+#   slice_labels=opc-backup,opc-stores,
 #   kind=ast,
 #   comment=Per-domain Library rotation planner: pauses only Library domains whose upstream local domain is alarmed, rotating unalarmed daily, weekly, memory, and nexus-data sets unconditionally while never rotating exports and counting only clean-set memory and nexus-data items as good copies.,
 # ]
@@ -5213,6 +5219,12 @@ def _sudo_cmd(*command: str, input_text: str | None = None) -> str:
     return done.stdout
 
 
+# @beacon[
+#   id=backup@install_or_show_units,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=CLI entry behind oc.sh backup units [--install]: dynamically discovers all wsl-backup-* unit templates, renders them with canonical stable_entry paths, installs them alongside History capture units via sudo -n with daemon-reload and enable --now, and prints timer and service status.,
+# ]
 def install_or_show_units(
     cat_or_cfg: Catalog | dict[str, Any],
     install: bool,

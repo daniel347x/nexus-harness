@@ -374,7 +374,7 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 
 # @beacon[
 #   id=oc-running@collect_running,
-#   slice_labels=opc-basic,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Collect fully paged canonical Room running evidence across all three backends off-loop, joining exact-ID native launch and pool metadata. Preserve honest partial coverage and retained IDs; recorded watches and OpenCode shells only overlay known open done or waiting phases, never unknown or ended.,
 # ]

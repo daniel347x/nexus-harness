@@ -326,9 +326,9 @@ def watch_log(text: str) -> None:
 
 # @beacon[
 #   id=oc-memory-cap@watch,
-#   slice_labels=opc-basic,opc-runtime-code,
+#   slice_labels=opc-basic,opc-runtime-code,opc-stores,
 #   kind=ast,
-#   comment=Runs the long-lived OOM journal watcher outside tool scopes from its startup-bound published snapshot. Skips malformed records, retains database failures for retry and drains the durable outbox through canonical stable_entry oc.sh.,
+#   comment=Runs the long-lived OOM journal watcher outside tool scopes from its startup-bound published snapshot: records kills in memory-cap/events.sqlite3, prunes command rows older than 7 days whose cgroup is gone (prune), skips malformed records, retains database failures for retry, and drains the durable outbox through canonical stable_entry oc.sh.,
 # ]
 def watch(config: cap.Profile, delivery: list[str], *, once: bool = False, test_worker=None) -> int:
     """Keep reading through bad lines and database contention; bound only the notice subprocess."""

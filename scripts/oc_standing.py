@@ -96,7 +96,7 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 
 # @beacon[
 #   id=oc-standing@read_session,
-#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,
+#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Read standing-holder liveness through Room-backed seat_turn.read_state and extract agent/model identity from native evidence; unknown stays undecided, live phases stay alive, and closed/resumable defaults to alive=False with can_resume=True unless resumable=True.,
 # ]

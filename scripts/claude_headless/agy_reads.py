@@ -1146,7 +1146,7 @@ def card_body(store_like, record):
 #   id=opc-neon-host@agy_reads.tombstone_card,
 #   slice_labels=opc-neon-host,opc-stores,
 #   kind=ast,
-#   comment=A forgotten execution's card from its tombstone record alone (P4 N1.2): record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten; reads no row the forget deletes.,
+#   comment=Build a forgotten Neon execution's card from its tombstone record alone: record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten; reads no row the forget deletes.,
 # ]
 def tombstone_card(record):
     """The card of a forgotten execution (P4 rev 2.7 §6.1 N1.2), from the tombstone record only, cheap enough for the
@@ -1219,7 +1219,7 @@ SETTLED_CONTROL = ('responded',)  # an answered ACP request; a request with no r
 #   id=opc-neon-host@agy_reads.closure_bound,
 #   slice_labels=opc-neon-host,opc-rows,opc-stores,
 #   kind=ast,
-#   comment=N1.1's closure point from the stored card only: a current card (published, not owed, not writer.behind or stalled) of the record's generation G gives G when closed_with_proof reads it and G-1 otherwise (a resume or load starts only after checked owner absence); a tombstone or a card not current gives None. Monotone: generations only grow and a closed one stays closed.,
+#   comment=Compute a Neon execution's generation closure bound from its stored card only: a current card (published, not owed, not writer.behind or stalled) of generation G returns G when closed_with_proof holds and G-1 otherwise; a tombstone or non-current card returns None. Monotone as generations grow.,
 # ]
 def closure_bound(conn, host_uuid):
     """The closure point of one execution (P4 rev 2.8 §6.1 N1.1; seam 7 [binding]): ``(bound, record)``, where every

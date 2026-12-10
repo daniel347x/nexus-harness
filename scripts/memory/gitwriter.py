@@ -649,7 +649,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
 
 # @beacon[
 #   id=memory-gitwriter@MemoryWriter,
-#   slice_labels=opc-memory,opc-export,
+#   slice_labels=opc-memory,opc-export,opc-data-map,
 #   kind=ast,
 #   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock) and drain pending requests in sequence order with Request trailer ancestry idempotency. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
 # ]

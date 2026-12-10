@@ -894,7 +894,7 @@ def _typed(decider: dict) -> dict:
 #   id=seat-turn@hold,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=P3 §4.1's hold router (seam 5): asks the session's owner to hold it (class tenure, base or stays; an armed watch is never a hold), routed by the id's grammar to the Claude host's hold method or Neon's antigravity hold. Refused no_holds for OpenCode and not_advertised (no call, no fallback) until the host lists hold.,
+#   comment=Hold router: asks the session's owner (Claude host hold or Neon antigravity hold, routed by ID prefix) to admit a tenure, base, or stays hold (armed watches are never holds). Refuses no_holds for OpenCode and not_advertised with no fallback when a host does not list hold.,
 # ]
 def hold(session: str, cls: str, ref: str, expiry: float | None = None) -> dict:
     """Ask the owner to hold ``session`` for ``cls`` (``HOLD_CLASSES``) on ``ref`` until ``expiry`` (absolute wall time;
@@ -916,7 +916,7 @@ def hold(session: str, cls: str, ref: str, expiry: float | None = None) -> dict:
 #   id=seat-turn@release,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=P3 §4.1's release router (seam 5): asks the session's owner to release the hold named ref, recording the typed decider (holds.decider; the engine's keeper for a claim that ended with a record). Refused no_holds for OpenCode and not_advertised (no call) until the host lists hold.,
+#   comment=Hold-release router: asks the session's owner to release a named hold while recording the typed decider (holds.decider). Refuses no_holds for OpenCode and not_advertised when a host does not list hold.,
 # ]
 def release(session: str, ref: str, decider: dict) -> dict:
     """Ask the owner to release ``session``'s hold ``ref``, decided by ``decider`` (a typed ``holds.decider``). → the
@@ -935,7 +935,7 @@ def release(session: str, ref: str, decider: dict) -> dict:
 #   id=seat-turn@close,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=P3 §4.1's close router (seam 6), the only by-hand close (oc.sh seat close and the watch disposition call it; the engine never does, NP6): the Claude host's close_input (its generation read once) or Neon's antigravity close, with the typed decider, force, and the caller's private binding so the host records {manager | session, its id, attested true} itself. Refused no_process for OpenCode and not_advertised (no fallback to the old close) until the host lists hold.,
+#   comment=Sole by-hand close router (used by oc.sh seat close and watch dispositions; never called by the engine keeper): invokes Claude host close_input or Neon antigravity close with typed decider, force flag, and caller private binding for host-attested attribution. Refuses no_process for OpenCode and not_advertised with no fallback when a host does not list hold.,
 # ]
 def close(session: str, decider: dict, *, force: bool = False, binding: str | None = None) -> dict:
     """Ask the owner to close ``session``, decided by ``decider`` (typed; the host overrides it with its own proof when

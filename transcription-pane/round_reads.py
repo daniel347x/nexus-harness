@@ -91,7 +91,7 @@ def _reads(session, data):
 
 # @beacon[
 #   id=opc-pane@RoundReads,
-#   slice_labels=opc-pane,opc-rounds,opc-marks,
+#   slice_labels=opc-pane,opc-rounds,opc-marks,opc-data-map,
 #   kind=ast,
 #   comment=Explicit read/unread shards in the existing Library with thread + since/shard WSL locks. Damaged shards require verified preservation before replacement; replies capture entries/baseline/revision under those same locks. since recovers last-good or preserved baseline evidence on demand and leaves unknown loss as None, never recreation-now; GET fails on damaged shards without copying them.,
 # ]

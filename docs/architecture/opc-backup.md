@@ -20,10 +20,10 @@ People's guide: `docs/backup.md`.
 ```mermaid
 flowchart TD
     subgraph Timers["6 Clean Systemd Timers (Zero OnSuccess Fragility, Zero Sun Collision)"]
-        T15["wsl-backup-15m.timer (:00/:15/:30/:45)<br/>A (~60MB) + N (engine) + B + C(delta) + D"]
+        T15["wsl-backup-15m.timer (:00/:15/:30/:45)<br/>A (~60MB) + N (engine) + B + C(delta, +.gemini) + D"]
         T1h["wsl-backup-1h.timer (:05)<br/>G + Library catch-up"]
         T6h["wsl-backup-6h.timer (00/06/12/18:20)<br/>E + F"]
-        Tday["wsl-backup-daily.timer (05:15, 1h cap)<br/>A,N,B,C(full+.gemini),D,H,I,J,K,L,M,S(delta)"]
+        Tday["wsl-backup-daily.timer (05:15, 1h cap)<br/>A,N,B,C(full, +.gemini),D,H,I,J,K,L,M,S(delta)"]
         Tlib["wsl-backup-library.timer (05:35, 3h cap)<br/>Waits on run.lock (3600s); never starved by daily"]
         Twk["wsl-backup-weekly.timer (Sun 09:30, 2h cap, 3600s wait)<br/>Verify checksums, quick_check, fsck, Library, delete receipts"]
     end
@@ -87,6 +87,10 @@ flowchart TD
   they emit a typed non-critical notice (`incidental_sqlite_unrecoverable`, `degraded`, exit `0`)
   rather than failing the run or halting thinning. `rows.sqlite3` is deliberately not copied:
   the host rebuilds it from `host.sqlite3`.
+- **Workflowy nodes cache (`backup.engine.pack_nodes_group`, Group `G`):** reads the daemon
+  coherence manifest (`schema_version` strictly `1`) read-only with one manifest retry, decodes
+  the strict NEXUS v1 envelope via `_parse_nexus_snapshot_v1` (`nodes_export.nodes`, zero
+  fallback), gzips into `G.json.gz`, and enforces a `floor_only` shrink floor (`min_nodes: 1000`).
 - **Unconditional per-domain retention, Last-Good Pin, and scoped `alarms.json`:** Each asset
   maps to an explicit `retention_domain` (`ladder`, `engine`, `usage`, `host`, `nodes`, `claude`,
   `git`, `memory`, `state`, and Library domains). `plan_thinning` and `plan_library_thinning` run
@@ -112,11 +116,14 @@ flowchart TD
   (`state == "executing"` vs `admitted_at != null`, overridable only with explicit
   `--takeover-shell`). Delete receipts are written LAST and mirrored atomically to
   `E:\WSL-Backup\receipts\deletes\`, verified weekly by `run_verify`.
-- **Group `N` L1 restore marker:** `restore_in_place` supports `B`, `D`, `E`, `F`, and `N`.
-  Group `N` ships with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until Engine
-  Room Destination `[ap:TE5SN4]` `W2-A` lands `Store.open()`'s reader for
-  `~/.local/state/opencode-companion/engine/restore-marker.json` and flips `in_place_enabled` to
-  `true` atomically in that same commit (`restore N --to <side_dir>` works immediately).
+- **Group `N` L1 restore marker:** `restore_in_place` (`scripts/backup/vault.py`) supports `B`,
+  `D`, `E`, `F`, and `N`: it verifies clean receipts (`is_clean_group_receipt`), runs a pre-link
+  `PRAGMA quick_check` on the staged copy, moves the current database and `-wal/-shm/-journal`
+  aside under unique dated names, hard-links the staged copy in (`os.link`), runs a post-link
+  `PRAGMA quick_check`, and then writes Group `N`'s `restore-marker.json` (`0600`) atomically.
+  Group `N` ships with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until the
+  engine's `Store.open()` reads `~/.local/state/opencode-companion/engine/restore-marker.json`
+  and flips `in_place_enabled` to `true` (`restore N --to <side_dir>` works immediately).
 - **Library credential scrub:** `collect_library_secrets` gathers known secrets in memory only
   and `library_scrub_sqlite` empties credential tables and masks values on staged copies (best
   effort; never blocks the copy). `wsl-backup-library.timer` runs independently at `05:35`
@@ -128,8 +135,8 @@ flowchart TD
 - `E:\WSL-Backup\` and `ManagerLibrary\system-backup\` grow with the stores they copy; per-domain
   keep-ladders bound copy counts unconditionally (with `max_removals_per_run=4` per domain), and
   a shrink alarm latches only its own domain rather than freezing unrelated rotations.
-- `~/.local/state/opencode-companion/backup/decisions/` prunes `consumed/` decisions and applied
-  `shrink-credits.json` entries after 90 days (watched by `oc_census` `store:backup-decisions`
-  at 0.1 GB).
+- `~/.local/state/opencode-companion/backup/decisions/` prunes `consumed/` decisions,
+  `receipts/`, and applied `shrink-credits.json` entries older than 90 days on write under
+  `decisions.lock` (watched by `oc_census` `store:backup-decisions` at 0.1 GB).
 - `scripts/headless_chrome.sh` confines headless Chrome profiles and XDG dirs to `/tmp/oc-chrome-*`
   with a `trap` cleanup so killed browser runs never pollute `~/.config`.
