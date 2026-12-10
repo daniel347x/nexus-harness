@@ -19,7 +19,6 @@ from memory import (
     config,
     edges,
     embed,
-    formats,
     l1_history,
     l2_sessions,
     l3_history,
@@ -31,7 +30,7 @@ from memory import (
     vectors,
 )
 from test_mem_l2 import FakeWF, node, seed_l1
-from test_mem_l3 import commit, fixture_repo, header, ruling_fixture
+from test_mem_l3 import commit, fixture_repo, header, issue_ruling, live_desk
 
 DAY_MS = 86_400_000
 NOW = 1796641200000  # 2026-12-07 11:00:00Z
@@ -246,13 +245,15 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
     assert db.execute("SELECT count(*) FROM docs WHERE key='h:claude:cc-old#u1' AND level=1").fetchone()[0] == 1
     assert db.execute("SELECT count(*) FROM docs WHERE kind='reply-context'").fetchone()[0] == 0
 
-    # L3 Git + L5 rulings: old Git file / ruling skipped when modified_ts past window.
+    # L3 Git + L5 Desk rulings: an old Git file / Desk ruling is skipped past its window.
     repo = fixture_repo(tmp_path)
-    ruling_path = "memory/rulings/2026/12/02/DR-20261202-001--ROOTAP--old.md"
-    commit(repo, {ruling_path: formats.render_ruling(ruling_fixture())})
-    repo_cfg = {**cfg, "nexus_data": str(repo.path)}
+    desk = live_desk(tmp_path)
+    issue_ruling(desk, now_ms=NOW)
+    repo_cfg = {**cfg, "nexus_data": str(repo.path), "engine_store_path": str(desk.store.path)}
     future_now = NOW + 800 * DAY_MS
-    l45_files.ingest_rulings(SimpleNamespace(store=db, full=True, now_ms=future_now), repo_cfg)
+    skipped = l45_files.ingest_rulings(
+        SimpleNamespace(store=db, full=True, now_ms=future_now), repo_cfg, desk=desk)
+    assert skipped["documents"] == 0
     assert db.execute("SELECT count(*) FROM docs WHERE level=5").fetchone()[0] == 0
     # L3 Git with future_now past 180d skips aged files.
     prog_path = "programs/2026/12/01--ROOTAP--old/PROGRAM.md"
@@ -260,6 +261,7 @@ def test_ingest_admission_skips_expired_and_readmits_on_newer_change(tmp_path):
     l3_nexus.ingest(SimpleNamespace(store=db, full=True, now_ms=future_now), repo_cfg, wf=FakeWF([]))
     assert db.execute("SELECT count(*) FROM docs WHERE path=?", (prog_path,)).fetchone()[0] == 0
     db.close()
+    desk.close()
 
 
 def test_app_notes_keeps_l1_and_undated_summary_but_skips_expired_dated_l3_summary(tmp_path):

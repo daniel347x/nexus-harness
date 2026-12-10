@@ -1,6 +1,9 @@
 """Rebuildable SQLite memory index, spec rev 1 §2.6.
 
 open_index(path, cfg=None) returns Index, a sqlite3.Connection with Row results.
+open_reader(cfg=None, path=None) opens an EXISTING index read-only: no DDL, no
+journal_mode write, no commit and no incremental vacuum, and a missing file is
+refused, never created.
 Both index.upsert_doc(doc, chunks, edges) and upsert_doc(index, doc, chunks, edges)
 are supported. Documents and chunks are dictionaries using the SQL column names.
 Chunks may omit seq (source order), norm_sha and retrievable; edges may omit
@@ -94,6 +97,7 @@ def json_text(value) -> str:
 class Index(sqlite3.Connection):
     config: dict
     live_info: dict
+    read_only: bool = False
 
     def upsert_doc(self, doc, chunks, edges=()):
         return upsert_doc(self, doc, chunks, edges)
@@ -117,10 +121,12 @@ class Index(sqlite3.Connection):
     #   id=opc-memory@commit_and_reclaim,
     #   slice_labels=opc-memory,opc-desk-rulings,
     #   kind=ast,
-    #   comment=Commits, then on a converted file (auto_vacuum incremental) returns every freed page at once with PRAGMA incremental_vacuum, a write; open_index calls it, so every reader's open runs it too. An unconverted file reclaims nothing and is never rewritten.,
+    #   comment=Commits, then on a converted file (auto_vacuum incremental) returns every freed page at once with PRAGMA incremental_vacuum, a write. Only a writer's commit reaches it: a read-only open_reader connection has read_only set, so this refuses before writing, and an unconverted file reclaims nothing and is never rewritten.,
     # ]
     def commit(self):
-        """Return committed free pages on converted files, never rewrite old ones."""
+        """Return committed free pages on converted files; never rewrite old ones; refuse on a reader."""
+        if getattr(self, "read_only", False):
+            raise sqlite3.OperationalError("read-only memory index connection cannot commit")
         super().commit()
         if self.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
             self.execute("PRAGMA incremental_vacuum").fetchall()
@@ -130,7 +136,7 @@ class Index(sqlite3.Connection):
 #   id=opc-memory@open_index,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=The one opener for writers and readers alike (mem search, show and walk, the Desk's quotation check, ingest): a read-write connection with a 10 s busy timeout, WAL, the page_sha column added when missing, EMBED_SCHEMA, then Index.commit (which reclaims on a converted file), so a reader's open can wait on an ingest and fail. Creates fresh indexes with incremental reclaim and external-content full-text views over chunks; existing files stay in their current format until the explicit conversion.,
+#   comment=The existing read-write opener for ingest and remaining CLI readers: WAL schema setup and Index.commit can wait on another writer and reclaim converted files. Creates fresh indexes with incremental reclaim and external-content FTS; callers needing a strictly read-only existing index use open_reader instead.,
 # ]
 def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> Index:
     """Open without a bulk migration; only new files get the compact schema."""
@@ -162,6 +168,30 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
         db.execute("ALTER TABLE vec ADD COLUMN page_sha TEXT")
     db.execute(EMBED_SCHEMA)
     db.commit()
+    return db
+
+
+# @beacon[
+#   id=opc-memory@open_reader,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Opens an existing memory index with mode=ro and query_only using the same Index read interface and cfg; no DDL journal_mode change commit or incremental vacuum on open. Missing files are never created and explicit Index.commit refuses before any reclaim. D-2 adopts this interface for Desk quotation reads.,
+# ]
+def open_reader(cfg: dict | None = None, *, path: Path | str | None = None, timeout: float = 10.0) -> Index:
+    """Open an existing index read-only; never creates, migrates, checkpoints or reclaims."""
+    if path is None:
+        path = (cfg or {}).get("index_path")
+        if path is None:
+            from memory.config import load
+            path = load()["index_path"]
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"no memory index at {resolved}")
+    db = sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, factory=Index, timeout=timeout)
+    db.row_factory = sqlite3.Row
+    db.config, db.live_info = cfg or {}, {"on": False, "reason": "not requested"}
+    db.read_only = True
+    db.execute("PRAGMA query_only = ON")
     return db
 
 

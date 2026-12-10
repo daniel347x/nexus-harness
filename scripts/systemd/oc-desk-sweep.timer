@@ -1,0 +1,11 @@
+[Unit]
+Description=Desk recovery sweep tick every minute (oc.sh desk sweep); installed OFF until D-4 Step 6 turns it on
+
+[Timer]
+# Installed with its service and left off; D-4 Step 6 enables it only after the Desk cutover is live.
+OnCalendar=*-*-* *:*:00
+Persistent=false
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
