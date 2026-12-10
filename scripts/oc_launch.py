@@ -86,10 +86,11 @@ from oc_common import (
     IGNITION_ROOT,
     QUICK_PAGE,
     Workflowy,
+    all_tenures,
     ap_core,
     confirm_prompt,
+    extract_yaml_block,
     is_reservation,
-    load_config,
     note_json,
     oc_create_session,
     oc_prompt,
@@ -98,10 +99,10 @@ from oc_common import (
     oc_status,
     oc_update_session,
     parse_model,
+    primary_manager_session,
     program_short_name,
     prose_flag,
     quick_policy,
-    registry_from_note,
     row_backend,
     row_binding,
     row_session_id,
@@ -117,7 +118,7 @@ from conductor_fence import require_conductor_hold  # noqa: E402 — the one ret
 from oc_card import resume_card
 import oc_receipt
 from oc_seal_status import sealed_now
-from oc_registry import move_closed_rows, read_registry, sessions_block, write_state_pointer
+from oc_registry import sessions_block, sync_root_mirror, write_state_pointer
 
 RULE = "=" * 96
 THIN = "-" * 96
@@ -246,6 +247,66 @@ def model_from_binding(line: str) -> tuple[str, str | None] | None:
     """(provider/model, variant or None) from a binding line's comment (`… · model P/M variant V`), else None."""
     m = re.search(r"model (\S+/\S+?)(?: variant (\S+))?(?:\s|$)", line or "")
     return (m.group(1), m.group(2)) if m else None
+
+
+def _compat_row(row: dict) -> dict:
+    """One Room tenure in the registry-row shape oc_launch's existing readers were written for."""
+    value = dict(row)
+    tenure_state = str(value.get("tenure_state") or "").strip().lower()
+    if tenure_state:
+        value["state"] = "running" if tenure_state == "open" else "stopped"
+    value["execution"] = {"backend": value.get("backend"), "id": value.get("session"),
+                          "model": value.get("model"), "variant": value.get("variant")}
+    return value
+
+
+def tenures_for_launch(program: str) -> list[dict]:
+    """The program's seats_tenures rows in the registry-row shape; an unreadable store raises, never falls back."""
+    from engine.room import Room
+    from engine.store import StoreError
+    try:
+        room = Room.open()
+    except (StoreError, OSError) as error:
+        raise RuntimeError(f"the seats_tenures store is unreadable ({error})") from error
+    try:
+        rows = all_tenures(room, program)
+    finally:
+        room.store.close()
+    return [_compat_row(row) for row in rows]
+
+
+def _handover_notice(store, scope: str, program: str) -> str | None:
+    """The open obligations a program handover inherits, or None; the approved Mail body (same as oc_room's bind)."""
+    def has_table(name: str) -> bool:
+        return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+
+    if not has_table("msg_messages"):
+        return None
+    asks = store.read("SELECT id FROM msg_messages WHERE program=? AND kind='ask' "
+                      "AND state IN ('pending','delivering','delivered','held') ORDER BY id", (program,))
+    inherited = []
+    if has_table("msg_handover_obligations"):
+        inherited = [int(r["message"]) for r in store.read(
+            "SELECT message FROM msg_handover_obligations WHERE scope=? AND state='open' ORDER BY message", (scope,))]
+    decisions = []
+    if has_table("dk_decisions"):
+        try:
+            decisions = [str(r["id"]) for r in store.read("SELECT * FROM dk_decisions")
+                         if str(r["state"] if "state" in r.keys() else "").lower()
+                         not in ("paid", "settled", "closed", "done")]
+        except Exception:  # noqa: BLE001 — W3-A's table may not be here yet: skip it cleanly
+            decisions = []
+    if not (asks or inherited or decisions):
+        return None
+    lines = []
+    if asks:
+        lines.append("Open asks: " + ", ".join(f"M-{int(r['id'])}" for r in asks) + ".")
+    if inherited:
+        lines.append("Unconsumed admissions: " + ", ".join(f"M-{mid}" for mid in inherited) + ".")
+    if decisions:
+        lines.append("Open decisions: " + ", ".join(decisions) + ".")
+    lines.append(f'Inspect current state with oc.sh room program "{program}".')
+    return "\n".join(lines)
 
 
 # @beacon[
@@ -541,8 +602,9 @@ def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: s
 def row_bind_state(note: str, n: int, sid: str) -> tuple[str, object]:
     """Row n in a live root note: ("bound", None) to sid · ("other", why) bound elsewhere · ("reserved", (its exact
     null sid line, the row indent)) · ("missing", why) when the row or a unique null sid line is not there."""
-    _, rows = registry_from_note(note, history=False)
-    row = next((r for r in rows if int(r.get("number") or 0) == int(n)), None)
+    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface")
+    rows = interface.get("sessions") if isinstance(interface, dict) else None
+    row = next((r for r in (rows or []) if isinstance(r, dict) and int(r.get("number") or 0) == int(n)), None)
     if row is None:
         return "missing", f"row -{int(n):03d} is not in the registry"
     if row_binding(row):
@@ -572,7 +634,7 @@ BIND_ATTEMPTS = 2
 #   id=oc-launch@bind_row,
 #   slice_labels=opc-basic,opc-claude-seats,opc-program-core,opc-data-map,
 #   kind=ast,
-#   comment=Bind a reserved registry row idempotently on a fresh Workflowy connection and verify its exact session ID by readback; a dropped reply gets one more read-first attempt without overwriting another binding. This proves session attribution rather than result landing or native death.,
+#   comment=Fill one legacy Workflowy mirror reservation row (a row with a null session id) idempotently on a fresh Workflowy connection and verify its exact session ID by readback; used only when a pre-cutover mirror row for the number exists, because seats_tenures is the registry of record and the canonical two-row mirror is rewritten from it after the SQLite bind.,
 # ]
 async def bind_row(program: str, n: int, sid: str, compose: Callable[[str], str], *,
                    attempts: int = BIND_ATTEMPTS) -> tuple[bool, str, str]:
@@ -687,11 +749,22 @@ def conductor_stamp(program: str, launcher: str) -> dict:
 
 def ignition_stamp() -> dict:
     """The ignition's send stamp (contract §1c): kind launch, leg 1, sent by the caller's own session
-    (oc_managers.caller_identity, one read; a terminal is `terminal`); one ⚠️ line for a stamp problem, never a refusal."""
+    (Room.me, one index read; a terminal is `terminal`); one ⚠️ line for a stamp problem, never a refusal."""
     import oc_stamp
     try:
-        from oc_managers import caller_identity
-        sender, sender_kind = oc_stamp.sender_of(caller_identity())
+        from engine.room import Room
+        room = Room.open()
+        try:
+            data = room.me(index_only=True).get("data") or {}
+        finally:
+            room.store.close()
+        role = str(data.get("role") or "")
+        manager = role in ("manager", "primary")
+        sender, sender_kind = oc_stamp.sender_of({
+            "conversation": data.get("session"),
+            "kind": "manager" if manager else role,
+            "manager": manager,
+        })
     except Exception:  # noqa: BLE001 — who sent it is telemetry; it never stops an ignition
         sender, sender_kind = "terminal", "unknown"
     stamp, warnings = oc_stamp.send_stamp(kind="launch", sender=sender, sender_kind=sender_kind, leg=1)
@@ -744,7 +817,7 @@ def conductor_start(program: str, n: int, quick: bool, launcher: str):
     Conductor serves the whole program."""
     from engine.meta import vocab
     return vocab.Start("conductor", conductor_stamp(program, launcher), program=program, conductor=(None, int(n)),
-                       manager_session=str(load_config().get("manager_session") or "?"), launched_by=launched_by(),
+                       manager_session=primary_manager_session() or "?", launched_by=launched_by(),
                        quick_program=bool(quick))
 
 
@@ -772,11 +845,11 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   id=oc-launch@self_resume_predecessor,
 #   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=Resolve the self-resume predecessor through fresh Room holder evidence (oc_meta.room_holder) matched exactly by (session, number) in the authored registry rows. Refuses with nothing written when no live holder exists or holder coverage is unknown; no oc_agy.state liveness fallback remains.,
+#   comment=Resolve the self-resume predecessor from the seats_tenures authority: the program's open tenure row matched through Meta's stored holder evidence, exactly by (session, number) in the tenures read. Refuses with nothing written when no open holder exists or its stored lifecycle is unknown; no live host read and no oc_agy.state liveness fallback.,
 # ]
 async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
-    """The registry row of the Conductor a self-resume replaces: fresh Room holder matched by ``(session, number)`` in
-    ``rows``. Refuses, nothing written, when there is no live predecessor or holder coverage is unknown."""
+    """The tenure row of the Conductor a self-resume replaces: the program's open holder matched by
+    ``(session, number)`` in ``rows``. Refuses, nothing written, when there is no holder or its lifecycle is unknown."""
     import sqlite3
     import oc_meta
     from engine.meta.rules import ConductorUnknown, program_handle
@@ -785,11 +858,17 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
     handle = program_handle(program) or str(program or "").strip()
 
     def _ask_holder():
+        from engine.room import Room
         try:
-            with oc_meta.open_room() as room:
-                answer = room.holder(f"program:{handle}", fresh=True, index_only=False)
+            room = Room.open()
         except (StoreError, sqlite3.Error, OSError) as exc:
             raise ConductorUnknown(f"{program}: {exc}") from exc
+        try:
+            answer = room.holder(f"program:{handle}", index_only=True)
+        except (StoreError, sqlite3.Error, OSError) as exc:
+            raise ConductorUnknown(f"{program}: {exc}") from exc
+        finally:
+            room.store.close()
         return oc_meta._room_holder_verdict(answer, program), answer
 
     try:
@@ -908,7 +987,7 @@ def seed_allocator_policy(program: str) -> None:
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. Fence a Conductor caller against its bound program before reserve or bind, then seed allocator policy once. After successor bind retire predecessor OpenCode shells excluding calling ancestry and admit handover close for every backend, recording best-effort retirement evidence in receipt tools without invalidating the bound receipt.,
+#   comment=Seat any Conductor backend from the seats_tenures registry: read the program's tenures through Room for numbering, inheritance and liveness; create, verify and ignite the session; commit the successor tenure in SQLite (with its handover notice) BEFORE rewriting the root's bounded two-row mirror; then retire the predecessor's OpenCode shells excluding calling ancestry and admit the handover close, recording best-effort retirement evidence in the receipt without invalidating the bound receipt. No Workflowy registry row is reserved or read as authority.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -947,7 +1026,13 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         # create-and-ignite wait; the bind opens its own (bind_row).
         wf = await reading.enter_async_context(Workflowy())
         root_name, root_note = await wf.read_note(program)
-        iface, rows = await read_registry(wf, root_note)
+        iface = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface")
+        try:
+            # seats_tenures is the one registry: read it through Room, never the root note or an archive.
+            rows = await asyncio.to_thread(tenures_for_launch, program)
+        except Exception as error:  # noqa: BLE001 — an unreadable tenure authority stops the launch, never falls back
+            raise SystemExit(f"{program}: the seats_tenures registry is unreadable "
+                             f"({transport_problem(error)}); nothing written") from None
         seed = (iface or {}).get("seed")
         if args.seeded and (not isinstance(seed, dict) or seed.get("kind") not in ("quick", "job")):
             raise SystemExit(f"{program}: --seeded starts a program oc.sh quick created; a full program starts with "
@@ -975,6 +1060,11 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         numbers = [int(r.get("number") or 0) for r in rows]
         reservations = [r for r in rows if is_reservation(r)]
         candidate_n = max(numbers) if reservations else (max(numbers) + 1 if numbers else 1)
+        # The open tenure this launch hands over from (its number is the SQLite compare-and-set expectation);
+        # None for a fresh program.
+        current = next((r for r in rows if str(r.get("tenure_state") or "").strip().lower() == "open"), None)
+        current_number = int(current.get("number") or 0) if current else 0
+        current_session = current.get("session") if current else None
         # ---- SELF-RESUME ([ap:O3EZZY], Manager-Session-031): the caller IS the running conductor of this program,
         # seating its own successor at the context threshold. "Me" = the program's Conductor as Meta answers it now
         # (self_resume_predecessor: the newest bound registry row, if its session is live; never an older row, and
@@ -1140,13 +1230,13 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 ids=[row_session_id(r) for r in rows if row_backend(r) == "antigravity"],
                 program=program,
             )
-        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): a row with NO binding of either kind (no
-        # opencode_session_id, no execution) AND state `registered` is a RESERVATION, not a session. (A legacy row whose
-        # session ID is simply unknown is `stopped` — registered from evidence, never a reservation.) When oc.sh quick
-        # reserves row 001, this command ADOPTS it — same number, no second row — instead of
-        # silently allocating max+1 past it. Two reservations, or a reservation that is not the newest row, is OUT OF
-        # SYNC → refuse loudly.
-        unbound = [r for r in rows if is_reservation(r)]
+        # ---- ONE-WRITER RULE ([ap:9R7T6U], Manager-Session-031): seats_tenures is the one registry, so a fresh
+        # launch no longer reserves a Workflowy row: the SQLite bind below is the reservation. A legacy mirror row
+        # with NO binding of either kind AND state `registered` is still adopted — same number, no second row — when
+        # it carries the next number. Two reservations, or one off the allocated number, is OUT OF SYNC → refuse.
+        mirror_rows = iface.get("sessions") if isinstance(iface, dict) else None
+        mirror_rows = [r for r in (mirror_rows or []) if isinstance(r, dict)]
+        unbound = [r for r in mirror_rows if is_reservation(r)]
         adopt: dict | None = None
         if len(unbound) > 1:
             for r in unbound:
@@ -1155,9 +1245,9 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if unbound:
             r = unbound[0]
             rn = int(r.get("number") or 0)
-            if rn != max(numbers):
-                raise SystemExit(f"row -{rn:03d} is a reservation but is not the newest row (max is {max(numbers):03d}) — "
-                                 "the registry is OUT OF SYNC; settle it by hand; nothing written")
+            if rn != candidate_n:
+                raise SystemExit(f"row -{rn:03d} is a legacy mirror reservation but the seats_tenures authority "
+                                 f"allocates -{candidate_n:03d} — settle it by hand; nothing written")
             row_action = (r.get("entry_action") or "").strip()
             if row_action and row_action != entry_action:
                 raise SystemExit(f"row -{rn:03d} was reserved as entry_action: {row_action}, but you asked for --{entry_action} — "
@@ -1174,9 +1264,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             if row_auth and row_auth != args.authority:
                 raise SystemExit(f"row -{rn:03d} carries authority {row_auth!r} but --authority gave {args.authority!r} — they must agree; nothing written")
             adopt = r
-            n = rn
-        else:
-            n = (max(numbers) + 1) if numbers else 1
+        n = int(adopt.get("number") or 0) if adopt else candidate_n
         rec["row"] = int(n)
         title_prefix = f"[ap:{core}]-{n:03d}"
         short = args.name or program_short_name(root_name, program)
@@ -1261,20 +1349,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         lifetime.enter_context(oc_kimi_seats.launch_gate(
             args.model, variant=args.variant, exclude=[replacing] if replacing else [], dry_run=args.dry_run))
 
-        to_replace, row_indent, existing = _sessions_block(root_note)
-        if adopt is None:
-            new_row = compose_row(n, entry_action, args.human_present, args.authority, briefs, row_indent)
-            if not existing:
-                # `sessions: []` (or bare/null) → the key line loses its inline value and gains the first row
-                head_line = re.sub(r"(sessions\s*:).*$", r"\1", to_replace.splitlines()[0])
-                replacement = head_line + "\n" + new_row.rstrip("\n")
-            else:
-                replacement = to_replace + "\n" + new_row.rstrip("\n")
-            if root_note.count(to_replace) != 1:
-                raise SystemExit("the `sessions:` block could not be located uniquely in the root note — edit the row by hand")
-        else:
-            new_row = ""
-            replacement = to_replace
+        _, row_indent, _existing = _sessions_block(root_note)
 
         if qp:
             if briefs:
@@ -1342,22 +1417,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             rec["outcome"] = "dry_run"
             return 0
 
-        # ---- 2. reserve the row (or adopt the existing reservation)
-        if adopt is None:
-            reply = await wf.call("node", "edit", {"node_handle": program, "note_search": to_replace, "note_replace": replacement})
-            j = note_json(reply)
-            if j and j.get("success") is False:
-                raise SystemExit(f"❌ reserving the registry row failed: {json.dumps(j.get('error'))[:400]}")
-        _, note_after = await wf.read_note(program)
-        _, rows_after = registry_from_note(note_after, history=False)
-        mine = next((r for r in rows_after if int(r.get("number") or 0) == n), None)
-        if not mine:
-            raise SystemExit(f"❌ row {n} not found on readback — inspect the root note before retrying; no session created")
-        if row_binding(mine):
-            raise SystemExit(f"❌ row -{n:03d} is already bound to {row_binding(mine)[1]} — someone else wrote it; no session created")
-        compacted = await move_closed_rows(wf, program)
-        if compacted["moved"]:
-            print(f"✅ archived {len(compacted['moved'])} closed registry row(s) at {compacted['archive']}")
+        # ---- 2. no Workflowy reservation: seats_tenures is the one registry, and the tenure is bound after the
+        # session exists (the SQLite commit); the root mirror is rewritten from it immediately afterwards.
         if not qp:
             # MasterSpec §9.2: the root points at its one ConductorState; one line when changed or refused.
             state_line = await write_state_pointer(wf, program)
@@ -1606,31 +1667,54 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                     f"{(' variant ' + args.variant) if args.variant else ''}\n"
                     f"{row_indent}  execution: {{backend: opencode, id: {json.dumps(sid)}, "
                     f"model: {json.dumps(provider + '/' + model_id)}, variant: {json.dumps(args.variant)}}}")
-        bound, note_final, why = await bind_row(program, n, sid, compose)
-        bind_field = (f"execution {{backend: {backend}}}" if backend in ("claude", "antigravity")
-                      else "opencode_session_id")
-        if not bound:
-            state = row_bind_state(note_final, n, sid)[0] if note_final else "unknown"
-            rec.update(outcome="failed", bound=None if state == "unknown" else False,
-                       error=oc_receipt.make_error("operation_failed", f"bind failed: {why}"))
-            print(f"❌ bind FAILED: row -{n:03d}.{bind_field} is not {sid}: {why}")
-            if state == "other":
-                print("   inspect the root note: nothing more is written")
-            elif state == "missing":
-                print(f"   bind {sid} into row -{n:03d} by hand")
-            elif backend in ("claude", "antigravity"):
-                print(f"   {sid} is created and ignited. The one way to finish, once Workflowy answers: run this same "
-                      "command again; it binds this Conductor (checked on the host) and never starts a second one:\n"
-                      f"   {rerun_command(args)}")
-            else:
-                reserved = row_bind_state(note_after, n, sid)
-                line = reserved[1][0].split("\n", 1)[-1].strip() if reserved[0] == "reserved" else "opencode_session_id: null"
-                print(f"   {sid} is created and ignited. The one way to finish: bind it by hand, one node.edit of "
-                      f"{program}'s root note, row -{n:03d}: replace\n     {line}\n   with\n"
-                      f"     {compose('').split(chr(10), 1)[-1].strip()}\n"
-                      "   (a re-run refuses as OUT OF SYNC: this session already carries the row's title)")
+        def bind_tenure():
+            from engine.msg import Mail
+            from engine.room import Room
+            from engine.seats import tenures as tenure_crud
+            room = Room.open_commands()
+            try:
+                canon = tenure_crud._canon_scope(f"program:{program}")
+                notice = _handover_notice(room.store, canon, program)
+                mail = Mail(room.store, room.seats, meta=room.meta, clock=room.clock)
+                tenure = tenure_crud.bind(
+                    room.store, room.seats.roles, scope=canon, role="conductor", to=sid,
+                    expect=current_number, expect_session=current_session,
+                    ending="handed_over", source="launch",
+                    authority=args.authority, briefs=tuple(briefs or ()),
+                    entry_action=entry_action, human_present=bool(args.human_present),
+                    model=f"{provider}/{model_id}", variant=args.variant,
+                    mail_send=mail.send, handover_notice=notice)
+                return tenure, all_tenures(room, program)
+            finally:
+                room.store.close()
+
+        # SQLite FIRST: seats_tenures commits the successor (and its handover notice) before any mirror write.
+        try:
+            _bound_tenure, sqlite_rows = await asyncio.to_thread(bind_tenure)
+        except Exception as error:  # noqa: BLE001 — a refused or failed bind is reported, never papered over
+            rec.update(outcome="failed", bound=False,
+                       error=oc_receipt.make_error("operation_failed",
+                                                   f"tenure bind failed: {transport_problem(error)}"))
+            print(f"❌ bind FAILED: seats_tenures refused row -{n:03d} for {sid}: {transport_problem(error)}")
+            print(f"   {sid} is created and ignited. The one way to finish, once the store answers: run this same "
+                  "command again; it binds this Conductor (checked on the host) and never starts a second one:\n"
+                  f"   {rerun_command(args)}")
             return 1
+        bound = True
         rec["bound"] = True
+        if adopt is not None:
+            filled, _note_final, why = await bind_row(program, n, sid, compose)
+            if not filled:
+                print(f"⚠️ legacy mirror row -{n:03d} was not filled ({why}); the canonical rewrite below replaces it")
+        try:
+            async with Workflowy() as wf_mark:
+                await sync_root_mirror(wf_mark, program, sqlite_rows)
+        except Exception as error:  # noqa: BLE001 — the tenure is bound; a mirror rewrite waits for the keeper
+            handoff_incomplete = True
+            rec["error"] = oc_receipt.make_error(
+                "operation_failed", f"root mirror rewrite is incomplete: {transport_problem(error)}")
+            print(f"⚠️ successor {sid} is bound; the root mirror rewrite waits for the keeper: "
+                  f"{transport_problem(error)}")
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
         seed_allocator_policy(f'[ap:{core.upper()}]')   # once per program; an existing policy is never overwritten
@@ -1675,24 +1759,10 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 print(f"⚠️ successor {sid} is bound; predecessor retirement waits for the keeper: "
                       f"{transport_problem(error)}")
 
-        # Self-resume also closes and moves the predecessor registry row.
-        if me is not None and bound:
-            me_n = int(me.get("number") or 0)
-            try:
-                async with Workflowy() as wf_mark:
-                    moved = await move_closed_rows(
-                        wf_mark, program, close_numbers=[me_n],
-                        reason=f"handed off to -{n:03d} by self-resume {today()} (context threshold)")
-                print(f"✅ predecessor row -{me_n:03d} stopped · handed off to -{n:03d} · archived at {moved['archive']}")
-            except Exception as error:
-                handoff_incomplete = True
-                rec["error"] = oc_receipt.make_error(
-                    "operation_failed",
-                    f"predecessor row -{me_n:03d} archival is incomplete: {transport_problem(error)}",
-                )
-                print(f"⚠️ successor {sid} is bound, but predecessor row -{me_n:03d} archival is incomplete: "
-                      f"{transport_problem(error)}; finish with oc.sh registry close {shlex.quote(program)} "
-                      f"--number {me_n}; do not launch another successor")
+        # The successor's bind already ended the predecessor tenure (ending='handed_over'), and the mirror rewrite
+        # above is its human row; nothing is moved into a retired archive.
+        if me is not None:
+            print(f"✅ predecessor tenure -{int(me.get('number') or 0):03d} ended · handed off to -{n:03d}")
 
     backend_label = ("Claude Code on Max" if backend == "claude" else
                      "Antigravity" if backend == "antigravity" else "OpenCode")
