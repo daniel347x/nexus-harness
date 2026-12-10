@@ -257,7 +257,7 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
         rows = []
         reg = []
         if wf is not None:
-            _, reg = oc_common.registry_from_note(wf.note, history=False)
+            _, reg = registry_from_note(wf.note, history=False)
         agy_mem = MemoryAntigravity()
         agy_feed = HostAntigravity(agy_mem)
         for eid, rec in host.records.items():
@@ -341,6 +341,15 @@ def agy_env(tmp_path, monkeypatch):
         monkeypatch.setattr(oc_launch, name, refuse)
 
     return SimpleNamespace(host=host, wf=wf, pins=SessionPins(star_path), tmp_path=tmp_path)
+
+
+def registry_from_note(note, history=None):
+    """Parse a root note's raw ``program_interface`` block (W4-A retired the compat reader; same return shape)."""
+    from oc_view import extract_yaml_block
+    block = extract_yaml_block(note, "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else {}
+    interface = interface if isinstance(interface, dict) else {}
+    return interface, list(interface.get("sessions") or [])
 
 
 def make_args(**kw) -> SimpleNamespace:
@@ -468,7 +477,7 @@ def test_b2_agy_binding_replaces_null_sid_and_parses_through_row_binding():
         line,
         1,
     )
-    _, rows = oc_common.registry_from_note(note, history=False)
+    _, rows = registry_from_note(note, history=False)
     row2 = next(r for r in rows if r["number"] == 2)
     assert oc_binding.row_binding(row2) == ("antigravity", AGY_2)
     assert oc_launch.model_from_binding(oc_launch.binding_line(note, 2)) == (MODEL, VARIANT)
@@ -526,7 +535,7 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
     assert "harness: Antigravity." in send_calls[0]["original"]
 
     # Verify registry row bound as execution: {backend: antigravity, id: AGY_2} with NO opencode_session_id
-    _, rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
+    _, rows = registry_from_note(agy_env.wf.note, history=False)
     assert len(rows) == 1
     assert oc_binding.row_binding(rows[0]) == ("antigravity", AGY_2)
     assert "opencode_session_id" not in rows[0]
@@ -583,7 +592,7 @@ def test_b2_adopts_earlier_unbound_agy_conductor_and_refuses_bad_one(agy_env):
     assert code == 0, out
     assert "adopted session" in out and f"sid: {AGY_2}" in out
     assert not any(op in ("launch", "send") for op, _ in agy_env.host.calls)
-    _, rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
+    _, rows = registry_from_note(agy_env.wf.note, history=False)
     row2 = next(r for r in rows if r["number"] == 2)
     assert oc_binding.row_binding(row2) == ("antigravity", AGY_2)
 
@@ -624,7 +633,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
     assert "kind" not in launch_call["labels"]
     assert launch_call["labels"]["standing_role"] == "conductor"
     # Predecessor row -001 was closed/archived, row -002 bound to AGY_2
-    _, live_rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
+    _, live_rows = registry_from_note(agy_env.wf.note, history=False)
     assert len(live_rows) == 1 and live_rows[0]["number"] == 2
     assert oc_binding.row_binding(live_rows[0]) == ("antigravity", AGY_2)
     assert oc_launch.model_from_binding(oc_launch.binding_line(agy_env.wf.note, 2)) == (MODEL, expected)

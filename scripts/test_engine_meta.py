@@ -306,6 +306,48 @@ def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
     return meta, feeds, clock
 
 
+@pytest.fixture(autouse=True)
+def _registry_rows_are_the_authority(monkeypatch):
+    """W4-A retired the registry reader: a case's records registry rows ARE the tenure authority's rows here.
+
+    The Meta projection reads ``seats_tenures``; these cases describe a pre-cutover program by its records feed, so
+    the store's own rows win and the feed's registry stands in only where the case seeded no tenure."""
+    real = Meta._read_seats_tenures
+
+    def read(self, *, scope=None, session=None, role=None):
+        rows = real(self, scope=scope, session=session, role=role)
+        if rows:
+            return rows
+        out = []
+        records = (getattr(self, "feeds", None) or {}).get("records")
+        for handle, root in (getattr(records, "roots", {}) or {}).items():
+            if not isinstance(root, dict):
+                continue
+            for row in root.get("registry") or []:
+                execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+                sid = execution.get("id") or row.get("opencode_session_id")
+                if not row.get("number") or not sid:
+                    continue
+                if scope is not None and f"program:{handle}" != scope:
+                    continue
+                if session is not None and sid != session:
+                    continue
+                state = "open" if row.get("state") not in ("stopped", "ended") else "ended"
+                out.append({"scope": f"program:{handle}", "role": "conductor", "number": row.get("number"),
+                            "sub_ordinal": row.get("sub_ordinal") or "", "session": sid,
+                            "backend": execution.get("backend") or rules.backend_of(sid), "state": state,
+                            "tenure_state": state, "ending": None if state == "open" else "unknown_backfill",
+                            "title": f"Conductor -{row.get('number'):03d}", "page": None, "dock_ap": None,
+                            "record_dock_uuid": None, "source": "backfill", "version": 1,
+                            "report_ap": row.get("report"), "briefs": row.get("briefs") or [],
+                            "authority": row.get("authority"), "entry_action": row.get("entry_action"),
+                            "human_present": row.get("human_present"), "model": execution.get("model"),
+                            "variant": execution.get("variant")})
+        return [row for row in out if role is None or row["role"] == role]
+
+    monkeypatch.setattr(Meta, "_read_seats_tenures", read)
+
+
 def kinds(meta, since=0):
     return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
 

@@ -86,7 +86,9 @@ def reg_row(number, sid, *, backend="claude", state="running"):
 
 def seed_registry_tenures(store, program, rows):
     """W4-A: the registry rows a case seeds are the tenure authority's rows."""
+    from engine.seats import tenures as seated
     from fixtures.w1_fixtures import put_tenures
+    seated.ensure(store)
     converted = [{"number": row.get("number"),
                   "session": (row.get("execution") or {}).get("id") or row.get("opencode_session_id"),
                   "state": row.get("state"),
