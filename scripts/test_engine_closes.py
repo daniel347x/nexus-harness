@@ -4,6 +4,12 @@ from __future__ import annotations
 import copy
 from concurrent.futures import Future
 import asyncio
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -14,7 +20,7 @@ from engine.meta import Meta, index
 from engine.meta.closes import Close, card_close_mode, for_session, health_summary
 from engine.meta.holds import decider
 from engine.room import Room
-from engine.store import FILE_NAME, Store
+from engine.store import FILE_NAME, Store, patience
 from fixtures.w1_fixtures import T0, make_card1, make_meta_store
 from test_claude_syncer_group import hosted, launch, send, mode  # noqa: F401
 from test_claude_headless_host import until
@@ -174,7 +180,7 @@ def test_database_mode_normalization_is_only_at_the_card_boundary(mode, expected
     assert card_close_mode(mode) == expected
 
 
-def test_schema_identity_cas_and_explicit_cancelled_readmission():
+def test_schema_identity_cas_and_automatic_cancelled_readmission():
     from engine.meta.closes import _cas
     store, meta, close, door = closer([close_card("cc-one")])
     original = admit(close, "cc-one")
@@ -183,8 +189,9 @@ def test_schema_identity_cas_and_explicit_cancelled_readmission():
     assert health_summary(store)["closes_in_flight"] == {"claude": 0, "neon": 0, "opencode": 0}
     cancelled = _cas(store, original, state="cancelled")
     assert _cas(store, original, state="released") is None
-    assert admit(close, "cc-one", mode="automatic") == cancelled
-    assert admit(close, "cc-one", mode="handover")["version"] > cancelled["version"]
+    retried = admit(close, "cc-one", mode="automatic")
+    assert retried["state"] == "admitted" and retried["version"] > cancelled["version"]
+    assert admit(close, "cc-one", mode="handover")["version"] == retried["version"]
     assert admit(close, "cc-one", generation=2)["close_id"] == "close:cc-one:2"
     assert len(for_session(store, "cc-one")) == 2
     assert store.read("SELECT version FROM engine_schema WHERE name='meta.index'")[0][0] == 6
@@ -654,7 +661,7 @@ def test_joined_room_close_real_claude_socket_and_group_watch_release(tmp_path, 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("phase", ["admitted", "terminating", "process_absent"])
+@pytest.mark.parametrize("phase", ["admitted", "unpublished_exit", "process_absent"])
 def test_joined_real_host_and_engine_restart_reconcile_without_replaying_native_close(
         tmp_path, monkeypatch, mode, phase):
     """Restart both actual owners across an engine/host publication gap or a retained resource fault."""
@@ -709,6 +716,443 @@ def test_joined_real_host_and_engine_restart_reconcile_without_replaying_native_
                          if (frame.get("request") or {}).get("subtype") == "end_session"]
                 assert after == before
     asyncio.run(scenario())
+
+
+# The peer uses the actual FIFO/files and inherited owner lock. It acknowledges
+# end_session/session/close but deliberately stays alive, and records real SIGTERM.
+CLOSE_PEER = r'''
+import json, os, pathlib, signal, sys
+root = pathlib.Path(sys.argv[1])
+def emit(frame):
+    print(json.dumps(frame), flush=True)
+def term(sig, frame):
+    with (root / "signals.jsonl").open("a") as out:
+        out.write(json.dumps(sig) + "\n")
+signal.signal(signal.SIGTERM, term)
+(root / "peer_ready").touch()
+for line in sys.stdin:
+    frame = json.loads(line)
+    with (root / "seen.jsonl").open("a") as out:
+        out.write(json.dumps(frame) + "\n")
+    if frame.get("jsonrpc"):
+        emit({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+    elif frame["type"] == "control_request":
+        subtype = frame["request"]["subtype"]
+        body = ({"account": {"subscriptionType": "Claude Max"}, "session_state": "idle"}
+                if subtype == "initialize" else
+                {"applied": {"model": "claude-haiku-5-5", "effort": "low"},
+                 "effective": {"effortLevel": "low"}} if subtype == "get_settings" else {})
+        emit({"type": "control_response", "response": {
+            "subtype": "success", "request_id": frame["request_id"], "response": body}})
+        if subtype == "initialize":
+            emit({"type": "system", "subtype": "session_state_changed", "state": "idle"})
+    elif frame["type"] == "user":
+        mid = frame["uuid"]
+        emit({"type": "user", "uuid": mid, "isReplay": True, "message": frame["message"]})
+        emit({"type": "result", "uuid": mid + "-result", "subtype": "success",
+              "is_error": False, "terminal_reason": "completed", "user_message_uuid": mid,
+              "user_message_uuids": [mid], "result_index": 0, "result": "done"})
+        emit({"type": "system", "subtype": "session_state_changed", "state": "idle"})
+'''
+
+
+def stubborn_builder(run_dir, **kwargs):
+    """Reuse launch preparation, changing only the native peer's close/TERM behavior."""
+    from test_claude_syncer_group import builder
+    plan = builder(run_dir, **kwargs)
+    plan["argv"] = [sys.executable, "-u", "-c", CLOSE_PEER, str(run_dir)]
+    return plan
+
+
+@asynccontextmanager
+async def stubborn_host(root):
+    """Own and reap the exact inert peer even when a negative-control assertion fails."""
+    async with hosted(root) as host:
+        host.launch_builder = stubborn_builder
+        try:
+            yield host
+        finally:
+            owners = [host, host.antigravity]
+            for owner in owners:
+                for session in list(owner.sessions.values()):
+                    if session.process is not None and session.process.returncode is None:
+                        os.kill(session.process.pid, signal.SIGKILL)
+                        await asyncio.wait_for(session.process.wait(), 2)
+                tasks = list(getattr(owner, "close_tasks", {}).values())
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def detach_live_generation(owner, session):
+    """Simulate host loss: cancel local observers and close local fds without any native effect or exit."""
+    from claude_headless.host import witness
+    tasks = [*session.tasks, *getattr(session, "control_tasks", ()),
+             *getattr(session, "prompt_tasks", {}).values(), *getattr(owner, "close_tasks", {}).values()]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    effect = getattr(session, "_close_effect", None)
+    if effect is not None and not effect.done():
+        effect.cancel()
+    host = getattr(owner, "host", owner)
+    if host.syncer is not None:
+        result = host.syncer.release_session_watches(
+            session.sid, session.record["generation"],
+            reader_ids={id(session.process.stdout), id(session.process.stderr)}, timeout_s=.5)
+        assert result["remaining"] == 0
+    process = session.process
+    process.stdin.close()
+    process.close_readers()
+    if process.pidfd is not None:
+        process.loop.remove_reader(process.pidfd)
+        os.close(process.pidfd)
+        process.pidfd = None
+    if session.lock_fd is not None:
+        os.close(session.lock_fd)
+        session.lock_fd = None
+    owner.sessions.pop(session.sid)
+    assert process.returncode is None and witness(process.pid) == session.record["process_witness"]
+
+
+@pytest.mark.parametrize("eof_written", [False, True], ids=["pre_stdin_closed", "post_stdin_closed"])
+def test_joined_live_claude_terminating_restart_preserves_exact_eof(tmp_path, monkeypatch, mode, eof_written):
+    """Both owners restart while the actual child is alive, not after an unpublished natural exit."""
+    from claude_headless import close_task
+    from claude_headless.host import witness
+    from test_claude_syncer_group import seen
+    from test_host_close_protocol import request
+    mode("group")
+    monkeypatch.setattr(close_task, "RPC_S", .15)
+    monkeypatch.setattr(close_task, "TERM_S", .15)
+    monkeypatch.setattr(close_task, "KILL_S", .5)
+    async def scenario():
+        path = tmp_path / FILE_NAME
+        async with stubborn_host(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "live restart boundary")
+            mature(session)
+            card = host_card(host, session)
+            async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
+                admit(close, card["id"])
+                entered, leave = asyncio.Event(), asyncio.Event()
+                original_fence, original_wait = host.syncer.durable, close_task._wait_exit
+                async def held_fence(*args, **kwargs):
+                    if (not eof_written and kwargs.get("session") is session
+                            and session.record.get("close", {}).get("close_id")):
+                        entered.set()
+                        await leave.wait()
+                    return await original_fence(*args, **kwargs)
+                async def held_wait(owner, value, seconds):
+                    if eof_written and value is session:
+                        entered.set()
+                        await leave.wait()
+                    return await original_wait(owner, value, seconds)
+                monkeypatch.setattr(host.syncer, "durable", held_fence)
+                monkeypatch.setattr(close_task, "_wait_exit", held_wait)
+                asked = asyncio.create_task(host.close_session(**request(session.record)))
+                await asyncio.wait_for(entered.wait(), 3)
+                assert session.input_ended.is_set() is eof_written
+                assert bool(host.store.db.execute(
+                    "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()) is eof_written
+                assert set(host.close_tasks) == {(session.sid, session.generation)}
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close)
+                assert for_session(store, card["id"])[0]["state"] == "terminating"
+                store.backup(path)
+                asked.cancel()
+                await asyncio.gather(asked, return_exceptions=True)
+                await detach_live_generation(host, session)
+                monkeypatch.setattr(host.syncer, "durable", original_fence)
+                monkeypatch.setattr(close_task, "_wait_exit", original_wait)
+        assert witness(session.process.pid) == session.record["process_witness"]
+        before = [frame for frame in seen(session) if (frame.get("request") or {}).get("subtype") == "end_session"]
+        assert len(before) == int(eof_written)
+        async with stubborn_host(tmp_path) as restarted:
+            active = restarted.sessions[session.sid]
+            assert active.process.pid == session.process.pid and active.generation == session.generation
+            assert active.process.returncode is None
+            assert set(restarted.close_tasks) == {(active.sid, active.generation)}
+            retained = restarted.close_tasks[(active.sid, active.generation)]
+            assert close_task.start(restarted, active) is retained
+            assert active.input_ended.is_set() if eof_written else not active.input_ended.is_set() or (
+                active.record["close"].get("effect_started") is True)
+            await asyncio.wait_for(asyncio.shield(retained), 5)
+            assert active.process.returncode == -signal.SIGKILL
+            async with joined(restarted, monkeypatch, [], existing_store=Store.open(path)
+                              ) as (store, meta, close, door, room):
+                replace_card(store, host_card(restarted, active))
+                await joined_pass(restarted, close, now=T0 + 5)
+                [row] = for_session(store, card["id"])
+                assert row["state"] == "released" and row["release_outstanding"] == []
+                assert not close._pending
+            ends = [frame for frame in seen(active) if (frame.get("request") or {}).get("subtype") == "end_session"]
+            assert len(ends) == 1
+            assert len(list(restarted.store.db.execute(
+                "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (active.sid,)))) == 1
+            assert not restarted.store.db.execute(
+                "SELECT 1 FROM events WHERE sid=? AND kind='close_task_failed'", (active.sid,)).fetchone()
+            assert not restarted.close_tasks and not restarted.releasing
+        session.process.popen.returncode = -signal.SIGKILL
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("blocker", ["hold", "activity"])
+def test_joined_live_post_eof_blocker_cannot_cancel_escalation(tmp_path, monkeypatch, mode, blocker):
+    from claude_headless import close_task
+    mode("group")
+    monkeypatch.setattr(close_task, "RPC_S", .15)
+    monkeypatch.setattr(close_task, "TERM_S", .15)
+    monkeypatch.setattr(close_task, "KILL_S", .5)
+    async def scenario():
+        async with stubborn_host(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "post-effect boundary")
+            mature(session)
+            original = close_task._wait_exit
+            entered, leave = asyncio.Event(), asyncio.Event()
+            async def held_wait(owner, value, seconds):
+                if value is session and seconds == close_task.RPC_S and not entered.is_set():
+                    entered.set()
+                    await leave.wait()
+                return await original(owner, value, seconds)
+            monkeypatch.setattr(close_task, "_wait_exit", held_wait)
+            async with joined(host, monkeypatch, [host_card(host, session)]) as (store, meta, close, door, room):
+                await joined_pass(host, close)
+                await asyncio.wait_for(entered.wait(), 3)
+                await settle_transport(host, close)
+                assert session.input_ended.is_set() and session.record["close"]["effect_started"]
+                if blocker == "hold":
+                    await host.hold({"execution_id": session.record["execution_id"], "class": "stays",
+                                     "ref": "post-effect hold", "decider": decider("dan", "fixture")})
+                else:
+                    session.record["last_activity_at"] = time.time()
+                    session.record["settled_since"] = None
+                    session.update()
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 1)
+                assert for_session(store, session.record["execution_id"])[0]["state"] == "terminating"
+                leave.set()
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                assert session.process.returncode == -signal.SIGKILL
+                assert not session.record["close"].get("preempted")
+                assert json.loads((Path(session.record["run_dir"]) / "signals.jsonl").read_text()) == signal.SIGTERM
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 5)
+                assert for_session(store, session.record["execution_id"])[0]["state"] == "released"
+    asyncio.run(scenario())
+
+
+def test_joined_live_neon_restart_after_close_rpc_finishes_escalation(tmp_path, monkeypatch, mode):
+    """A real ACP channel process survives the host gap; reconstruction clears settlement, not close intent."""
+    from claude_headless import channels, close_task
+    from claude_headless.antigravity import Native, owner_evidence
+    from claude_headless.card_writer import neon_card
+    from claude_headless.collector import BOOT_ID
+    from claude_headless.host import owner_lock, witness
+    from test_agy_feed import execution
+    from test_claude_syncer_group import lines
+    mode("group")
+    monkeypatch.setattr(close_task, "TERM_S", .15)
+    monkeypatch.setattr(close_task, "KILL_S", .5)
+    async def scenario():
+        path = tmp_path / FILE_NAME
+        async with stubborn_host(tmp_path) as host:
+            runtime = host.antigravity
+            run = host.root / "native" / "neon peer"
+            run.mkdir(parents=True)
+            fd = owner_lock(run / "owner.lock")
+            process = channels.spawn([sys.executable, "-u", "-c", CLOSE_PEER, str(run)],
+                                     run_dir=run, cwd=tmp_path, env=dict(os.environ), lock_fd=fd)
+            record = execution(
+                run_dir=str(run), pid=process.pid, process_witness=process.proof, channels=1,
+                channel_identity=process.channel_identity, acp_offsets={"stdout": 0, "stderr": 0},
+                labels={"kind": "seat"}, schedule_scan={"requests": {}, "prefix_through": -1},
+                schedule_denied=[], turned_generation=1,
+                settled_since={"mono": time.monotonic() - 20000, "boot_id": BOOT_ID})
+            record["owner_evidence"] = owner_evidence(record)
+            host.store.agy_put("execution", record["host_uuid"], record)
+            session = Native(runtime, record, None, fd)
+            session.process, session.on_channels = process, True
+            runtime.sessions[session.sid] = session
+            await session.start_io()
+            await until(lambda: (run / "peer_ready").exists())
+            gate = close_task.close_gate(session, "automatic")
+            assert gate["ok"], (gate, neon_card(record, source=session.transcript.source()))
+            entered, leave = asyncio.Event(), asyncio.Event()
+            original = close_task._close_rpc
+            async def held_rpc(value):
+                result = await original(value)
+                if value is session:
+                    entered.set()
+                    await leave.wait()
+                return result
+            monkeypatch.setattr(close_task, "_close_rpc", held_rpc)
+            async with joined(host, monkeypatch, [neon_card(record, source=session.transcript.source())]
+                              ) as (store, meta, close, door, room):
+                report = await joined_pass(host, close)
+                assert report["admitted"] == 1 and report["dispatched"] == 1, (
+                    report, room.session(record["execution_id"], index_only=True), session.record)
+                await asyncio.wait_for(entered.wait(), 3)
+                await settle_transport(host, close)
+                assert record["close"]["effect_started"] and process.returncode is None
+                assert for_session(store, record["execution_id"])[0]["state"] == "terminating"
+                store.backup(path)
+                await detach_live_generation(runtime, session)
+                monkeypatch.setattr(close_task, "_close_rpc", original)
+        assert witness(process.pid) == record["process_witness"]
+        with (run / "stdout.bin").open("ab") as output:
+            output.write(b"\n")  # Native bytes across the gap invalidate any saved settlement frontier.
+        async with stubborn_host(tmp_path) as restarted:
+            active = restarted.antigravity.sessions[session.sid]
+            assert active.process.pid == process.pid and active.record["settled_since"] is None
+            assert active.record["close"]["effect_started"] and not active.record["close"].get("preempted")
+            task = restarted.antigravity.close_tasks[(active.sid, active.record["generation"])]
+            await asyncio.wait_for(asyncio.shield(task), 5)
+            assert active.process.returncode == -signal.SIGKILL
+            assert not active.record["close"].get("preempted")
+            assert [frame["method"] for frame in lines(run / "seen.jsonl")] == ["session/close"]
+            assert lines(run / "signals.jsonl") == [signal.SIGTERM]
+            assert not restarted.store.db.execute(
+                "SELECT 1 FROM agy_events WHERE host_uuid=? AND kind='close_task_failed'", (active.sid,)).fetchone()
+            async with joined(restarted, monkeypatch, [], existing_store=Store.open(path)
+                              ) as (store, meta, close, door, room):
+                replace_card(store, neon_card(active.record, source=active.transcript.source()))
+                await joined_pass(restarted, close, now=T0 + 5)
+                assert for_session(store, record["execution_id"])[0]["state"] == "released"
+        process.popen.returncode = -signal.SIGKILL
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("effect,host_state,cancelled", [
+    (False, "none", True), (False, "closing", False), (True, "none", False), (True, "closing", False),
+])
+def test_reconcile_accepts_only_pre_effect_nonclosing_preemption(effect, host_state, cancelled):
+    from engine.meta.closes import _cas
+    card = close_card("cc-preemption-evidence")
+    store, meta, close, door = closer([card])
+    row = _cas(store, admit(close, card["id"]), state="terminating", terminate_started_at=T0)
+    card["close"] = {"state": host_state, "generation": 1, "close_id": row["close_id"],
+                     "preempted": "close_preempted:held", "effect_started": effect}
+    replace_card(store, card)
+    result = close._reconcile(row, meta._coverage(), T0 + 1)
+    assert result["state"] == ("cancelled" if cancelled else "terminating")
+
+
+@pytest.mark.parametrize("unknown_work", [False, True])
+def test_joined_cancelled_generation_reenters_automatic_close_after_new_turn(
+        tmp_path, monkeypatch, mode, unknown_work):
+    mode("group")
+    async def scenario():
+        from engine.seats.watch import indexed
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "first settled turn")
+            mature(session)
+            original = host.syncer.durable
+            entered, leave = asyncio.Event(), asyncio.Event()
+            async def fence(*args, **kwargs):
+                if kwargs.get("session") is session and session.record.get("close", {}).get("close_id"):
+                    entered.set()
+                    await leave.wait()
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(host.syncer, "durable", fence)
+            async with joined(host, monkeypatch, [host_card(host, session)]) as (store, meta, close, door, room):
+                generation = session.generation
+                await joined_pass(host, close)
+                await asyncio.wait_for(entered.wait(), 3)
+                session.record["holds"] = [sc.hold("stays", "pre-effect hold", admitted_at=T0,
+                                                   admitted_by=decider("dan", "fixture"))]
+                leave.set()
+                await until(lambda: session.record.get("close", {}).get("preempted") is not None)
+                replace_card(store, host_card(host, session))
+                await settle_transport(host, close)
+                [cancelled] = for_session(store, session.record["execution_id"])
+                assert cancelled["state"] == "cancelled" and cancelled["finished_by"] == "preempted"
+                assert session.record["close"]["preempted"] == "close_preempted:held"
+                monkeypatch.setattr(host.syncer, "durable", original)
+                session.record["holds"] = []
+                session.update()
+                await send(session, "new live turn on the same generation")
+                assert session.generation == generation and session.process.returncode is None
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 1)
+                assert for_session(store, session.record["execution_id"])[0]["state"] == "cancelled"
+                if unknown_work:
+                    session.record["background_unsettled"] = True
+                mature(session)
+                current = host_card(host, session)
+                grace = sc.GRACE[current["class"]]
+                replace_card(store, current)
+                await joined_pass(host, close, now=T0 + 2)
+                if unknown_work:
+                    await joined_pass(host, close, now=T0 + 2 + grace)
+                    assert any(row["item"]["reason"] == "collection_blocked:work_unknown" for row in indexed(store))
+                    assert for_session(store, session.record["execution_id"])[0]["state"] == "cancelled"
+                    session.record["background_unsettled"] = False
+                    replace_card(store, host_card(host, session))
+                    await joined_pass(host, close, now=T0 + 3 + grace)
+                await settle_transport(host, close, now=T0 + 4 + grace)
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 5 + grace)
+                [released] = for_session(store, session.record["execution_id"])
+                assert released["generation"] == generation and released["mode"] == "automatic"
+                assert released["state"] == "released" and released["version"] > cancelled["version"]
+                assert not indexed(store)
+    asyncio.run(scenario())
+
+
+def test_cancelled_generation_keeps_its_zero_slot_seed_readback():
+    from engine.meta.closes import _cas
+    card = close_card("cc-cancelled-seed")
+    card["episode"]["state"] = "none"
+    card["work"]["advisories"] = ["background_level_unknown"]
+    card["work_revision"] = 7
+    store, meta, close, door = closer([card])
+    _cas(store, admit(close, card["id"]), state="cancelled", finished_by="preempted")
+    assert step(close)["seed_readbacks"] == 1
+    assert door.seeds == [(card["id"], {"generation": 1})]
+    assert for_session(store, card["id"])[0]["state"] == "cancelled"
+    assert health_summary(store)["closes_in_flight"]["claude"] == 0
+
+
+def test_close_admission_rpc_holds_no_store_transaction_or_global_write_lock(tmp_path):
+    """A blocked native RPC must not lock an independent engine writer out for its patience budget."""
+    path = tmp_path / FILE_NAME
+    memory, meta, close, door = closer([close_card("cc-blocked-rpc")])
+    memory.backup(path)
+    memory.close()
+    entered, release = threading.Event(), threading.Event()
+    outcomes, failures = [], []
+    with Store.open(path) as store:
+        store, meta, close, door = closer(store=store)
+        def blocked(sid, params):
+            assert not store.db.in_transaction
+            entered.set()
+            assert release.wait(5), "The independent writer did not release the RPC"
+            return {"status": "admitted", "close_id": params["close_id"], "generation": params["generation"]}
+        door.before_close = blocked
+        def command():
+            try:
+                outcomes.append(admit(close, "cc-blocked-rpc", dispatch=True))
+            except Exception as error:
+                failures.append(error)
+                entered.set()
+        worker = threading.Thread(target=command)
+        worker.start()
+        try:
+            assert entered.wait(3)
+            with Store.open(path) as independent, patience(1.0):
+                with independent.write("meta") as tx:
+                    index.set_cursor(tx, "independent writer", "completed during RPC", now=T0)
+            assert worker.is_alive() and not outcomes and not failures
+        finally:
+            release.set()
+            worker.join(timeout=5)
+        assert not worker.is_alive() and not failures
+        assert outcomes[0]["state"] == "terminating"
+        assert health_summary(store)["closes_in_flight"]["claude"] == 1
 
 
 def test_joined_real_resume_preserves_old_release_without_closing_the_successor(tmp_path, monkeypatch, mode):
@@ -881,6 +1325,7 @@ def test_joined_engine_to_host_pre_kill_race_cancels_without_signal(tmp_path, mo
                     session.record["holds"] = [sc.hold("stays", "fresh hold", admitted_at=T0,
                                                        admitted_by=decider("dan", "joined race"))]
                 session.command_lock.release()
+                replace_card(store, host_card(host, session))
                 await settle_transport(host, close)
                 [row] = for_session(store, card["id"])
                 assert row["state"] == "cancelled" and row["finished_by"] == "preempted"
@@ -920,6 +1365,7 @@ def test_joined_preempted_receipt_survives_an_intermediate_closing_publication(t
                                                    admitted_by=decider("dan", "late race"))]
                 leave.set()
                 await until(lambda: (session.record.get("close") or {}).get("preempted") is not None)
+                replace_card(store, host_card(host, session))
                 await settle_transport(host, close, now=T0 + 2)
                 replace_card(store, host_card(host, session))
                 await joined_pass(host, close, now=T0 + 3)

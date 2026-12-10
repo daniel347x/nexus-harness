@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 import signal
+import time
 
 import pytest
 
@@ -10,7 +11,8 @@ from claude_headless import close_task
 from session_card import hold
 from claude_headless.collector import BOOT_ID
 from test_neon_close_task import native, feed  # noqa: F401
-from test_claude_syncer_group import hosted, launch, send
+from test_claude_syncer_group import hosted, launch, send, seen, mode  # noqa: F401
+from test_claude_headless_host import until
 
 
 @pytest.fixture
@@ -219,4 +221,108 @@ def test_retained_signal_identity_is_not_reissued_after_host_restart(feed, monke
         assert signals == [signal.SIGKILL]
         assert record['close']['signal_intents'] == ['terminate', 'kill']
         assert record['release']['outstanding'] == []
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('witness', ['effect_started', 'signal_intents', 'claude_eof'])
+@pytest.mark.parametrize('blocker', ['hold', 'activity'])
+def test_preflight_never_preempts_an_irreversible_close(feed, monkeypatch, tmp_path, witness, blocker):
+    async def scenario():
+        session, _ = native(feed, monkeypatch, tmp_path)
+        closing = {'state': 'closing', 'generation': 1, 'close_id': request(session.record)['close_id'],
+                   'mode': 'automatic', 'prior_state': 'ready', 'boundary_at': None,
+                   'settled_since': {'mono': 0, 'boot_id': BOOT_ID}}
+        session.record.update(close=closing, state='closing', settled_since=None)
+        if witness == 'claude_eof':
+            session.record.pop('host_uuid')
+            session.input_ended = asyncio.Event()
+            session.input_ended.set()
+        else:
+            closing[witness] = True if witness == 'effect_started' else ['terminate']
+        if blocker == 'hold':
+            session.record['holds'] = [hold('stays', 'post-effect hold', admitted_at=1,
+                admitted_by={'kind': 'dan', 'ref': 'fixture', 'attested': False})]
+        else:
+            session.record['boundary_at'] = {'mono': time.monotonic(), 'boot_id': BOOT_ID}
+        before = copy.deepcopy(session.record)
+        assert close_task.preflight(session) is True
+        assert session.record == before and 'preempted' not in closing
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('close_mode', ['force', 'final', 'setup_cleanup', 'operator'])
+@pytest.mark.parametrize('fault', ['infrastructure', 'close_fence', 'end_fence'])
+def test_claude_writer_failure_resolves_engine_close_boundedly(tmp_path, monkeypatch, mode, close_mode, fault):
+    """Actual channel writer and process: a storage failure never leaves the close effect future pending."""
+    mode('group')
+    monkeypatch.setattr(close_task, 'TERM_S', .1)
+    monkeypatch.setattr(close_task, 'KILL_S', .1)
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, 'writer failure boundary')
+            original = host.syncer.durable
+            failures = []
+            async def failed_fence(*args, **kwargs):
+                if kwargs.get('session') is session and session.record.get('close', {}).get('close_id'):
+                    is_end = kwargs.get('intent') is not None
+                    if (fault == 'close_fence' and not is_end) or (fault == 'end_fence' and is_end):
+                        failures.append(fault)
+                        raise OSError('host_durability_unhealthy: injected writer fence failure')
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(host.syncer, 'durable', failed_fence)
+            if fault == 'infrastructure':
+                session.failed_storage(OSError('injected existing storage error'))
+            answer = await asyncio.wait_for(host.close_session(**request(session.record, close_mode)), 2)
+            forced = close_mode in ('force', 'final', 'setup_cleanup')
+            if not forced:
+                assert answer['status'] == 'preempted' and answer['code'].startswith('close_preempted:')
+                assert session.record['close']['state'] == 'none'
+                assert session.process.returncode is None and not session.input_ended.is_set()
+            else:
+                assert answer['status'] == 'admitted'
+            effect = getattr(session, '_close_effect', None)
+            if fault != 'infrastructure' or forced:
+                assert effect is not None and effect.done()
+                assert effect.result() == ('fallback_terminate' if forced else 'preempted')
+            assert failures or fault == 'infrastructure'
+            assert not [frame for frame in seen(session)
+                        if (frame.get('request') or {}).get('subtype') == 'end_session']
+            monkeypatch.setattr(host.syncer, 'durable', original)
+            if forced:
+                await until(lambda: session.process.returncode is not None)
+            if session.infrastructure_error:
+                session.clear_infrastructure_error('isolated writer fault repaired')
+            if forced:
+                await until(lambda: session.record.get('release', {}).get('released_at') is not None)
+            await until(lambda: not getattr(host, 'close_tasks', {}))
+            assert not host.store.db.execute(
+                "SELECT 1 FROM events WHERE sid=? AND kind='close_task_failed'", (session.sid,)).fetchone()
+    asyncio.run(scenario())
+
+
+def test_claude_post_write_failure_resolves_without_fabricating_journaled_eof(tmp_path, monkeypatch, mode):
+    mode('group')
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, 'post-write failure boundary')
+            original = session.process.stdin.drain
+            async def failed_drain():
+                if (session.record.get('close') or {}).get('effect_started'):
+                    raise OSError('injected post-effect drain failure')
+                await original()
+            monkeypatch.setattr(session.process.stdin, 'drain', failed_drain)
+            answer = await asyncio.wait_for(host.close_session(**request(session.record)), 2)
+            assert answer['status'] == 'admitted'
+            assert session._close_effect.done() and session._close_effect.result() == 'fallback_terminate'
+            assert session.record['close']['effect_started']
+            assert not session.record['close'].get('preempted') and not session.input_ended.is_set()
+            assert not host.store.db.execute(
+                "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()
+            monkeypatch.setattr(session.process.stdin, 'drain', original)
+            await until(lambda: session.process.returncode is not None)
+            session.clear_infrastructure_error('isolated drain repaired')
+            await until(lambda: session.record.get('release', {}).get('released_at') is not None)
+            await until(lambda: not host.close_tasks)
     asyncio.run(scenario())

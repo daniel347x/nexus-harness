@@ -1099,7 +1099,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One FIFO stdin writer retaining storage and permission fences. Engine closes hold command_lock through durability and recheck the pure close gate synchronously at actual EOF or end_session write; legacy close revocation and uncertain input recovery remain unchanged.,
+    #   comment=One FIFO stdin writer retaining storage and permission fences. Engine closes resolve every withheld or failed effect: pre-effect non-force work returns typed preemption, while forced or irreversible closes escalate without fabricating EOF or bypassing durability for native writes. Legacy recovery stays unchanged.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -1130,7 +1130,12 @@ class NativeSession:
         withheld, or failed before its ``stdin_closed`` commit counted) returns the session to the readiness its facts
         warrant by adoption's rule, :func:`adoption.restored_state` with the storage error set aside (clarification
         147): its state at once, or the release target. A launch-blocked session (its route unconfirmed) stays blocked;
-        a session whose facts warrant ready gets today's record update, the same call, fields and order."""
+        a session whose facts warrant ready gets today's record update, the same call, fields and order.
+
+        Engine close futures always resolve on withheld or failed input. Before any effect, non-force admission
+        returns typed durability preemption and restores readiness as its storage-release target. Forced or already
+        irreversible closes retain their identity and escalate directly; no native write bypasses the storage fence,
+        and a failed write never fabricates the journaled EOF event."""
         channel = getattr(self, 'on_channels', False)
         if channel:
             try:
@@ -1148,12 +1153,38 @@ class NativeSession:
             if channel:
                 self.process.end_request = None  # its end_session, if queued, is withheld: never written
 
+        def failed_engine_close(closing=None):
+            from . import close_task
+            future = getattr(self, '_close_effect', None)
+            if future is None or future.done():
+                return
+            closing = copy.deepcopy(closing or self.record.get('close') or {})
+            irreversible = closing.get('effect_started') or closing.get('signal_intents') or self.input_ended.is_set()
+            if irreversible or closing.get('mode') in ('force', 'final', 'setup_cleanup'):
+                self.record['close'] = closing
+                future.set_result('fallback_terminate')
+            else:
+                closing.update(state='none', step=None, preempted='close_preempted:durability_unavailable')
+                self.record.update(close=closing, close_reason=None,
+                                   state_before_infrastructure_error=readiness())
+                if not self.infrastructure_error:
+                    self.record['state'] = readiness()
+                if channel:
+                    self.process.end_request = None
+                future.set_result('preempted')
+            # Resolve before any persistence: even a store that cannot write must not strand the waiter.
+            try:
+                close_task._save(self)
+            except Exception:
+                self.record['incident_unpersisted'] = True
+
         def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
             self.event('stdin_closed')
             from . import close_task
             if not hasattr(self, 'input_ended'):
                 self.input_ended = asyncio.Event()
             self.input_ended.set()
+            close_task.effect_started(self)
             close_task.start(self.host, self)
             if self.record.get('close_reason') == 'collected':
                 age = (max(0, self.host.monotonic() - self.close_settled_since)
@@ -1172,12 +1203,16 @@ class NativeSession:
             closes = item == 'close_input' or (end is not None and item[2] == 'control'  # H1: on channels, its EOF
                                               and item[3].get('request_id') == end.get('request_id'))
             engine_lock = None
+            engine_close = False
             try:
                 engine_close = bool(closes and (self.record.get('close') or {}).get('close_id'))
                 if engine_close:
                     from . import close_task
                     engine_lock = self.command_lock
                     await engine_lock.acquire()
+                    if self.infrastructure_error:
+                        failed_engine_close()
+                        continue
                 if item == 'close_input':
                     close_reason = self.record.get('close_reason')
                     if engine_close:
@@ -1197,7 +1232,7 @@ class NativeSession:
                     self.process.end_input()
                     if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
                         if engine_close:
-                            close_task.effect_started(self)
+                            close_task.effect_started(self, acknowledge=False)
                         ending = self.store.commit_seq
                         closed()
                     elif engine_close:
@@ -1207,6 +1242,8 @@ class NativeSession:
                 retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
                 if retired and cursor in retired:
                     retired.discard(cursor)  # C1: its intent rolled back with its read; the request has its recovery
+                    if engine_close:
+                        failed_engine_close()
                     continue
                 if self.infrastructure_error:
                     if kind == 'user':
@@ -1249,7 +1286,7 @@ class NativeSession:
                                 return 'withheld'
                             self.process.stdin.write(data)
                             if engine_close:
-                                close_task.effect_started(self)
+                                close_task.effect_started(self, acknowledge=False)
                             return 'written'
                         try:
                             outcome = await barrier.durable(session=self, intent=cursor, write=write)
@@ -1264,6 +1301,8 @@ class NativeSession:
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
                         elif closes and not engine_close:
                             unended()  # H1: held back at its write, as one found before the wait
+                        if engine_close:
+                            failed_engine_close()
                         continue  # no input with false durable acceptance, as above
                     if isinstance(outcome, BaseException):
                         raise outcome  # the release's write failed as this one would have: stdin_uncertain below
@@ -1272,7 +1311,7 @@ class NativeSession:
                             continue
                         self.process.stdin.write(data)
                         if engine_close:
-                            close_task.effect_started(self)
+                            close_task.effect_started(self, acknowledge=False)
                     await self.process.stdin.drain()  # no control/send deadline
                     with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
                         self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
@@ -1289,6 +1328,8 @@ class NativeSession:
                         closed()
                 except (BrokenPipeError, ConnectionResetError):
                     self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                    if engine_close:
+                        failed_engine_close()
                     if kind == 'user':
                         receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
                         receipt['status'] = 'uncertain'
@@ -1296,9 +1337,12 @@ class NativeSession:
             except Exception as error:
                 # The writer's one failure handling, for every item (P1: a close's writes and stdin_uncertain's too).
                 ended = ending is not None and self.store.commit_seq > ending  # read before this handling's own writes
+                engine_closing = copy.deepcopy(self.record.get('close')) if engine_close else None
                 self.restore_committed()
                 self.failed_storage(error)
-                if closes and not ended:
+                if engine_close:
+                    failed_engine_close(engine_closing)
+                elif closes and not ended:
                     # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
                     # restore it; the release returns the session to the readiness its facts warrant (147). An
                     # end_session of it still queued meets the storage guard, never written.
@@ -4654,10 +4698,10 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Reconstruct native ownership without replay; retain admitted engine close identity across pre-EOF adoption while shared release restoration keeps exited generations visible independently. Unknown owners remain unknown and never become an empty conversation.,
+    #   comment=Reconstruct ownership without replay, restoring the exact engine close step and identity after adoption. Only adoption's stdin_closed journal witness sets input_ended; pre-EOF engine work continues once after serve, independently of exited-generation release restoration.,
     # ]
     def reconstruct(self, record):
-        """Route native ownership explicitly; ACP never enters Claude adoption or recovery."""
+        """Restore exact engine close intent separately from adoption's journal-proved EOF; ACP routes explicitly."""
         if record.get('backend') == 'antigravity':
             self.antigravity.reconstruct(record)
             return
@@ -6003,10 +6047,10 @@ class Host:
     #   id=opc@Host.close_session,
     #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Route exact generation engine closes to idempotent actuators. Witnessed absence durably ends obsolete collector causes; explicit readmission after preemption rechecks the live gate instead of latching a refusal forever. No host cap or private scheduling.,
+    #   comment=Route exact generation engine closes to idempotent actuators. Witnessed absence ends obsolete collector causes; automatic and explicit retries after preemption recheck the live gate instead of latching refusal. Writer failures return bounded typed preemption or retain forced escalation; no private scheduling.,
     # ]
     async def close_session(self, *, execution_id, generation, close_id, mode, decider):
-        """Own bounded effects and witnessed cause retirement; explicit retries recheck rather than latch preemption."""
+        """Own bounded effects and cause retirement; automatic and explicit retries always recheck fresh eligibility."""
         from . import close_task
         from .card_writer import claude_card
         from types import SimpleNamespace
@@ -7159,9 +7203,10 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Start durability and adopted catch-up before binding the listener, then resume retained engine close identities and independent release work. Readiness, rows and shutdown keep their existing owners; no collector schedules native closes.,
+    #   comment=Start durability and adopted catch-up before binding, then resume one engine close task per exact generation. Queue input close only for a pre-EOF rpc step without an existing effect future; journaled EOF and retained signal steps never send another EOF. No collector schedules closes.,
     # ]
     async def serve(self):
+        """Bind after adoption and resume engine close work once, preserving its actual EOF boundary."""
         from . import close_task
         self.core_page = reader.CorePage()
         self.core_page.write()
@@ -7188,10 +7233,12 @@ class Host:
         for session in list(self.sessions.values()):
             closing = session.record.get('close') or {}
             if closing.get('close_id') and closing.get('state') == 'closing':
-                if not session.input_ended.is_set():
+                first_step = closing.get('step') or 'rpc'
+                if (first_step == 'rpc' and not session.input_ended.is_set()
+                        and getattr(session, '_close_effect', None) is None):
                     session._close_effect = asyncio.get_running_loop().create_future()
                     session.writes.put_nowait('close_input')
-                close_task.start(self, session, first_step=closing.get('step') or 'rpc')
+                close_task.start(self, session, first_step=first_step)
         self.collector.ensure_epoch()
         getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)

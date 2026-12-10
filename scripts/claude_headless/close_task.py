@@ -24,7 +24,7 @@ KILL_S = 10
 RELEASE_STUCK_S = 300
 ENTRIES = ('registry', 'tasks', 'readers', 'syncer_watch', 'owner_lock')
 CLOSE_MODES = frozenset(('automatic', 'handover', 'operator', 'force', 'final', 'setup_cleanup'))
-READMISSION_MODES = frozenset(('operator', 'handover', 'force'))  # the engine's explicit cancelled-row retries
+READMISSION_MODES = frozenset(('automatic', 'operator', 'handover', 'force'))  # every retry still takes the fresh gate
 
 
 def validate_request(execution_id, generation, close_id, mode, decided):
@@ -123,12 +123,16 @@ def close_gate(session, mode, *, admitted=False):
 #   id=opc@close_task.preflight,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=At the actual native effect boundary recheck the fresh card with the canonical mode mapping and pure oracle; preempt before any signal, keeping the admitted request identifiable for readback.,
+#   comment=Before the first native effect recheck the fresh card with the canonical mode mapping and pure oracle. An effect, retained signal intent or Claude EOF makes escalation irrevocable; only a pre-effect refusal restores readiness and stamps preemption.,
 # ]
 def preflight(session):
-    """Synchronous actual-effect gate: the caller holds command_lock and performs no await before its effect."""
+    """Gate only the first effect under command_lock; an irreversible close must finish escalating."""
     closing = session.record.get('close') or {}
     if not closing.get('close_id'):
+        return True
+    if (closing.get('effect_started') or closing.get('signal_intents')
+            or (not _neon(session) and getattr(session, 'input_ended', None) is not None
+                and session.input_ended.is_set())):
         return True
     gate = close_gate(session, closing['mode'], admitted=True)
     if gate['ok'] or closing['mode'] in ('force', 'final', 'setup_cleanup'):
@@ -145,12 +149,13 @@ def preflight(session):
     return False
 
 
-def effect_started(session):
+def effect_started(session, *, acknowledge=True):
+    """Latch an irreversible effect; Claude's writer acknowledges only after its completion or failure."""
     closing = session.record.get('close') or {}
     if closing.get('close_id'):
         closing['effect_started'] = True
         future = getattr(session, '_close_effect', None)
-        if future is not None and not future.done():
+        if acknowledge and future is not None and not future.done():
             future.set_result('admitted')
 
 
@@ -907,12 +912,16 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
 #   id=opc@close_task.run,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Finish one admitted generation after serve: use the native writer then bounded witnessed escalation and shared terminal release. Engine requests recheck the exact pure gate under command_lock after durability and at each actual signal; a caller never cancels an admitted task.,
+#   comment=Finish one admitted generation after serve with one native input close then bounded witnessed escalation and shared release. A restored Claude EOF needs no future or second write; writer failures resolve before escalation, and only the first irreversible effect can be preempted under command_lock.,
 # ]
 async def run(owner, session, first_step='rpc'):
-    """Finish one admitted generation; rpc is Neon session/close or Claude's already queued end of input."""
+    """Finish one generation, preserving restored EOF and irrevocable effects rather than replaying input."""
     await _after_serve(owner, session)
     record = session.record
+    closing = record.get('close') or {}
+    if (closing.get('close_id') and closing.get('preempted') and closing.get('state') != 'closing'
+            and not closing.get('effect_started')):
+        return
     changes = {'step': first_step}
     if record.get('close_pending') in ('setup_failed', 'abandoned'):
         changes['decider'] = decider('collector', record['close_pending'], attested=True)
@@ -935,11 +944,16 @@ async def run(owner, session, first_step='rpc'):
             except Exception:
                 finished_by = 'rpc_bound'
         elif first_step == 'rpc':
-            if engine_close:
-                if await asyncio.shield(session._close_effect) == 'preempted':
+            fallback_terminate = False
+            if engine_close and not session.input_ended.is_set():
+                effect = getattr(session, '_close_effect', None)
+                status = await asyncio.shield(effect) if effect is not None else None
+                if status == 'preempted':
                     return
-            await session.input_ended.wait()  # writer's stdin_closed, never the admission or a queued end_session
-            if await _wait_exit(owner, session, RPC_S):
+                fallback_terminate = status == 'fallback_terminate'
+            if not fallback_terminate:
+                await session.input_ended.wait()  # only the writer's journaled stdin_closed
+            if not fallback_terminate and await _wait_exit(owner, session, RPC_S):
                 alive = False
         if process is not None and process.returncode is not None:
             alive, finished_by = False, 'natural_exit'

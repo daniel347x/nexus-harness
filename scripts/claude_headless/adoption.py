@@ -210,7 +210,7 @@ def resolve_unwritten(store, sid, generation, *, exiting=()):
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span; stdin_closed keeps its close for the shared task, while an authorization with no EOF restores readiness and records close_not_written.,
+#   comment=Rebuild the exact channels generation without replay and retain a valid same-boot settled span. Only journaled stdin_closed sets input_ended; admitted engine closes survive before EOF for post-serve continuation, while unwritten legacy authorizations restore readiness.,
 # ]
 def build(host, record, alive):
     """Rebuild the one NativeSession on channels.attach: what the record holds stays, every other in-memory field
@@ -221,9 +221,8 @@ def build(host, record, alive):
     else's process, so a dead generation is attached with none. A live generation's inputs its dead writer never
     journaled as written are resolved in their receipts, never sent (:func:`resolve_unwritten`). A dead one's pending
     inputs become uncertain through its exit, as before, and its inputs in no pending set are resolved the same way.
-    A close stays only if its ``stdin_closed`` is journaled (on channels, written once its end_session was: H1); one
-    that is not is restored to the readiness its facts warrant, the release target of a storage failure that
-    interrupted it included, and never reissued."""
+    Only journaled ``stdin_closed`` proves input ended. An admitted engine close survives before that journal and
+    resumes once the host serves; an unwritten legacy authorization restores readiness and is never reissued."""
     from .host import NativeSession
     from .rows import SqliteRows
     store, sid, generation = host.store, record['native_uuid'], record['generation']
@@ -249,14 +248,17 @@ def build(host, record, alive):
                 process.pause()  # its reader waits for the release; nothing unread is dropped as lost
             closing = alive and store.db.execute("SELECT 1 FROM events WHERE sid=? AND generation=? "
                 "AND kind='stdin_closed' LIMIT 1", (sid, generation)).fetchone() is not None
-            values = {'owner': 'host', 'state': restored_state(record, closing)}
+            engine_close = ((record.get('close') or {}).get('close_id')
+                            and (record.get('close') or {}).get('state') == 'closing')
+            values = {'owner': 'host', 'state': restored_state(record, closing or engine_close)}
             if closing:
+                session.input_ended.set()
                 from session_card import _close
                 values['close'] = {**_close(record.get('close'), generation), 'state': 'closing',
                                    'step': 'rpc', 'generation': generation}
             if alive:
                 values['observation_transition'] = None
-                if not closing:
+                if not closing and not engine_close:
                     values.update(close_reason=None, collected_settled_age_seconds=None, collection_proof=None)
                     if ((record.get('close') or {}).get('state') == 'closing'
                             or record.get('state') == 'input_closing'
@@ -298,9 +300,10 @@ def build(host, record, alive):
 #   id=opc@adoption.start,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Start the adopted generation's catch-up then ordinary I/O; a journaled stdin_closed re-enters the shared close task's wait without another end of input.,
+#   comment=Start adopted catch-up and ordinary I/O. Only journal-proved legacy EOF resumes here; retained engine closes resume once in Host.serve under their exact generation key, without inventing input_ended or a second EOF.,
 # ]
 def start(host):
+    """Start I/O without treating an admitted pre-EOF engine close as journaled EOF."""
     starting, host.adopted_starts = host.adopted_starts, []
     for session, pending, controls in starting:
         if session.process.returncode is None:
@@ -308,9 +311,9 @@ def start(host):
             session.control_tasks.add(task)
             task.add_done_callback(session.control_tasks.discard)
         session.start()
-        if (session.record.get('close') or {}).get('state') == 'closing':
+        closing = session.record.get('close') or {}
+        if closing.get('state') == 'closing' and not closing.get('close_id'):
             from . import close_task
-            session.input_ended.set()  # build proved this generation's stdin_closed; never a second EOF
             close_task.start(host, session)
 
 

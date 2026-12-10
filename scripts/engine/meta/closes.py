@@ -274,7 +274,7 @@ def project_assessment(assessment, rows):
 #   id=engine-meta-closes@Close,
 #   slice_labels=opc-session-lifecycle,opc-engine,
 #   kind=ast,
-#   comment=Own per-generation durable close admission reconciliation and release receipts. Inject native actuators; queued admissions and release work hold zero teardown slots. Read paths never ensure a schema.,
+#   comment=Own per-generation close admission reconciliation and release receipts. Re-admit cancelled automatic work through the fresh host gate, keep synchronous actuator RPCs outside write transactions, and count only terminating generations toward each runtime cap. Reads never ensure a schema.,
 # ]
 class Close:
     """One durable authority; transport pacing lives only in this instance, never in another DB state."""
@@ -295,7 +295,7 @@ class Close:
         self.read_holds = None        # Keeper injects Room.holds, retaining its real envelope.
 
     def admit(self, sid, *, generation, mode, decider, now=None, dispatch=True):
-        """Insert a zero-slot queued admission; explicit modes may CAS re-admit a cancelled generation."""
+        """CAS a zero-slot admission, then dispatch within the runtime cap without holding a write transaction."""
         card_close_mode(mode)
         if not isinstance(generation, int) or isinstance(generation, bool) or generation < 0:
             raise ValueError("generation must be a non-negative integer")
@@ -310,7 +310,7 @@ class Close:
                        "VALUES (?,?,?,?,?,?,'admitted') ON CONFLICT(session_id,generation) DO NOTHING",
                        (sid, generation, f"close:{sid}:{generation}", mode, _dump(decider), now))
         row = _one(self.store, sid, generation)
-        if row["state"] == "cancelled" and mode in ("operator", "handover", "force"):
+        if row["state"] == "cancelled" and mode in ("automatic", "operator", "handover", "force"):
             row = _cas(self.store, row, state="admitted", mode=mode, decider=decider, admitted_at=now,
                        terminate_started_at=None, finished_by=None, last_error=None) or _one(self.store, sid, generation)
         if dispatch and row["state"] == "admitted" and self.door is not None:
@@ -319,13 +319,12 @@ class Close:
                 card = ((source or {}).get("facts") or {}).get("card1") or {}
                 if not self._opencode_ready(card, now, now):
                     return row
-            # Commands use a bounded admission RPC, not a process-exit wait. Serializing
-            # the count and receipt transaction also covers concurrent command callers.
-            with self.store.write("meta"):
-                if _runtime(sid) == "opencode" or _counts(self.store)[_runtime(sid)] < MAX_TERMINATING_PER_RUNTIME:
-                    result = self.door.close_session(sid, generation=generation, close_id=row["close_id"],
-                                                     mode=row["mode"], decider=row["decider"])
-                    row = self._response(row, result, now) or _one(self.store, sid, generation)
+            # Native I/O never holds the Store's global write lock. _response performs
+            # its own short versioned CAS after the bounded admission RPC returns.
+            if _runtime(sid) == "opencode" or _counts(self.store)[_runtime(sid)] < MAX_TERMINATING_PER_RUNTIME:
+                result = self.door.close_session(sid, generation=generation, close_id=row["close_id"],
+                                                 mode=row["mode"], decider=row["decider"])
+                row = self._response(row, result, now) or _one(self.store, sid, generation)
         return row
 
     def _response(self, row, response, now):
@@ -387,7 +386,8 @@ class Close:
             same = _generation(card) == generation
             closing = card.get("close") or {}
             if (same and not row["absence_proved"] and closing.get("close_id") == row["close_id"]
-                    and closing.get("preempted")):
+                    and closing.get("preempted") and not closing.get("effect_started")
+                    and closing.get("state") != "closing"):
                 return _cas(self.store, row, state="cancelled", finished_by="preempted",
                             last_witness_at=now, last_error=closing["preempted"]) or row
             release = _release(card, facts, generation)
@@ -512,10 +512,10 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded 64-row close and candidate pages each keeper pass, including cold current cards with unknown work for honest collection diagnostics. Reconcile generation release and preemption witnesses before strict automatic or handover admission; retain pending receipts across closing publications without rolling absence or timeout backward; seed and release work hold zero slots.,
+    #   comment=Advance bounded close and candidate pages, including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Reconcile only pre-effect cancellation and exact release witnesses; pending receipts survive closing publications without rolling absence or timeout backward.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
-        """Level-triggered A–E pass; poll final actuator receipts even after an intermediate closing publication."""
+        """Level-triggered A–E pass; cancelled generations re-enter selection, not a permanent exemption."""
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         index.ensure(self.store)
@@ -613,7 +613,7 @@ class Close:
                                decider=make_decider("keeper", f"handover:{row['program']}", attested=True))
                     report["handover_admitted"] += 1
                 continue
-            if current is not None:
+            if current is not None and current["state"] != "cancelled":
                 if _memo(self.store, "blocked:" + sid, {}):
                     _remember(self.store, "blocked:" + sid, {}, now)
                 continue
