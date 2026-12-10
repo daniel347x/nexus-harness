@@ -583,7 +583,7 @@ def generated_controls(reasons):
     beta_raw = (b"BETA RESULT BEGIN\n" + alpha_frames[0].encode("utf-8") + b"\nBETA padding line\n" * 400
                 + b"BETA RESULT END\n")
     beta = constructed_origin(beta_raw, result_id="p3-constructed-beta")
-    beta_chunks = partition_utf8(beta_raw)
+    beta_chunks = partition_utf8(beta_raw, budget=6000)  # This historical two-range control stays fixed.
     beta_frames = render_chunks(beta, beta_chunks)
     assert any(alpha_frames[0] in frame for frame in beta_frames) and len(beta_frames) == 2
     rows = plain_rows("nested", beta_frames + alpha_frames[1:])
@@ -666,6 +666,25 @@ def test_complete_native_boundary_and_bad_controls():
         bad_controls(case, reasons)
     generated_controls(reasons)
     assert reasons == set(REASONS), reasons ^ set(REASONS)
+
+
+@pytest.mark.parametrize("budget", [6000, 24000])
+@pytest.mark.parametrize("version", [1, 2])
+def test_old_and_new_budgets_prove_exact_wrapped_ranges_and_reject_changed_bytes(budget, version):
+    """Constructed native rows, not a live probe: both budgets and frame versions retain exact proof."""
+    raw = (b"x" * 23999 + "😀é\r\n".encode("utf-8")) * 2 + b"tail"
+    chunks = partition_utf8(raw) if budget == 24000 else partition_utf8(raw, budget=budget)
+    assert max(chunk["end"] - chunk["start"] for chunk in chunks) <= budget
+    assert len(chunks) == (3 if budget == 24000 else 9)
+    origin = constructed_origin(raw)
+    frames = render_chunks(origin, chunks, version=version)
+    rows = plain_rows("budget compatibility", [wrap(frame, "constructed time") for frame in frames])
+    proof = expect(verify_native_delivery(origin, chunks, rows, 0, version=version),
+                   "delivered", "delivered", True, True)
+    assert proof["reconstructed_bytes"] == len(raw) and proof["reconstructed_sha256"] == sha256(raw)
+    changed = with_text(rows, 1, rows[1]["content_texts"][0].replace("xxxxx", "yxxxx", 1))
+    expect(verify_native_delivery(origin, chunks, changed, 0, version=version),
+           "incomplete", "incomplete_missing_range")
 
 
 def test_typed_payload_texts_decides_without_wrapper_parsing_and_stays_authoritative():

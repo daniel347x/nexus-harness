@@ -1264,6 +1264,8 @@ def test_small_sources_and_code_point_boundaries_are_exact():
     # A source exactly the budget's length is one range; one byte more is two.
     assert [chunk["end"] for chunk in partition_utf8(b"x" * 6000, budget=6000)] == [6000]
     assert [chunk["end"] for chunk in partition_utf8(b"x" * 6001, budget=6000)] == [6000, 6001]
+    assert [chunk["end"] for chunk in partition_utf8(b"x" * 24000)] == [24000]
+    assert [chunk["end"] for chunk in partition_utf8(b"x" * 24001)] == [24000, 24001]
 
 
 def test_partition_refuses_what_it_cannot_split_exactly():
@@ -1357,8 +1359,8 @@ def test_render_refuses_malformed_or_unsafe_origin_fields():
 
 @pytest.mark.parametrize("name", list(ACCEPTED))
 def test_selected_default_and_both_frame_versions_rebuild_accepted_originals(name):
-    # The build receipt selects this compile-time value; no environment mode or native ceiling claim.
-    assert DEFAULT_BUDGET == 6000  # Unit 2 probe outcome: unavailable; no raised budget is certified.
+    # Dan approved the retained 24,000 B proof for Unit 7; historical 6,000 B pins stay above.
+    assert DEFAULT_BUDGET == 24000  # A new-result budget, not a universal native ceiling.
     assert FRAME_VERSION == 2 and SUPPORTED_FRAME_VERSIONS == (1, 2)
     raw = accepted_original(name)
     chunks = partition_utf8(raw)

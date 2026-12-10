@@ -22,6 +22,11 @@ import native_check as nc  # noqa: E402
 import native_surface  # noqa: E402
 
 STARTERS = ("CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_STARTER_SAVES_NOTHING")
+# Independent contract oracle, not imported from the check under test.
+DELIVERY_LITERALS = (
+    "The tool's output was truncated due to being too long. You can find the full output in a file at %s",
+    "overwriteResult", "injectSteps", "userMessage", "transcript_full.jsonl", "<USER_REQUEST>",
+)
 
 
 class FixtureInventory:
@@ -303,6 +308,44 @@ def test_cli_flags_is_required_from_v4(tmp_path):
                      inventory=FixtureInventory())
     entry = verdict["checks"][0]
     assert entry["required"] is True
+
+
+@pytest.mark.parametrize("missing", [None, *DELIVERY_LITERALS],
+                         ids=["all present", "banner", "overwriteResult", "injectSteps",
+                              "userMessage", "transcript", "wrapper"])
+def test_antigravity_delivery_literals_use_default_checks_and_name_each_missing_literal(tmp_path, monkeypatch, missing):
+    """The ordinary binary verdict carries each absent literal to existing readers; nothing is spawned."""
+    import oc_native
+    assert native_surface.names("antigravity", "delivery_literal", "consumed") == frozenset(DELIVERY_LITERALS)
+    data = (b"\x7fELF ANTIGRAVITY_AGENT " +
+            b" ".join(flag.encode() for flag in native_surface.names("antigravity", "cli_flag")) +
+            b"\x00" + b"".join(literal.encode() for literal in DELIVERY_LITERALS if literal != missing))
+    path = bin_file(tmp_path / "agy", data)
+    state = tmp_path / "state"
+    monkeypatch.setattr(nc, "check_login_shape", lambda path: {"state": "ok", "found": [], "coverage": "fixture"})
+
+    def no_spawn(*args, **kwargs):
+        pytest.fail("a static Antigravity check tried to spawn a process")
+
+    monkeypatch.setattr(nc.subprocess, "run", no_spawn)
+    verdict = nc.run("antigravity", path, mode="post-install", state_root=state,
+                     inventory=FixtureInventory(), companion_commit="fixture commit")
+    check = next(entry for entry in verdict["checks"] if entry["id"] == "delivery_literals")
+    assert check["required"] is True and check["coverage"] == "6 delivery literal(s) checked as byte literals"
+    assert check["state"] == ("found" if missing else "ok")
+    expected = [] if missing is None else [
+        {"surface": "delivery_literal", "name": missing, "change": "missing", "evidence": "embedded"}]
+    assert check["found"] == expected
+    assert verdict["items"] == [{**{k: v for k, v in item.items() if k != "evidence"},
+                                  "check": "delivery_literals"} for item in expected]
+    assert verdict["state"] == ("items" if missing else "clean")
+    assert verdict == nc.read_verdict("antigravity", sha12(path), state_root=state)
+    # A bare verdict is not enough: missing names must survive the existing inventory filter
+    # shared by the engine's native-surface reading and the App's native-status route.
+    forwarded = oc_native._verdict_items("antigravity", verdict, native_surface, 0)
+    assert [item["name"] for item in forwarded] == ([] if missing is None else [missing])
+    assert all(item["kind"] == "missing" and item["surface"] == "delivery_literal"
+               and item["source"] == "verdict" and item["effect"] == "review" for item in forwarded)
 
 
 def test_login_shape_found_is_one_item_and_an_exception_is_unavailable(tmp_path, monkeypatch):

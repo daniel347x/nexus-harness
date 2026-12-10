@@ -446,6 +446,15 @@ stop_task = { status = "consumed" }
 "--log-file" = { status = "consumed" }
 "--json" = { status = "consumed" }
 
+# Exact delivery strings consumed by the bridge; missing items reach the existing native warning path.
+[surface.antigravity.delivery_literal]
+"The tool's output was truncated due to being too long. You can find the full output in a file at %s" = { status = "consumed", consumer = "claude_headless/agy_delivery.py::_banner_uri_fallback" }
+overwriteResult = { status = "consumed", consumer = "claude_headless/agy_delivery.py::Delivery.retain" }
+injectSteps = { status = "consumed", consumer = "claude_headless/agy_delivery.py::Delivery.prepare" }
+userMessage = { status = "consumed", consumer = "claude_headless/agy_delivery.py::Delivery.prepare" }
+"transcript_full.jsonl" = { status = "consumed", consumer = "claude_headless/agy_context.py::Transcript.observe" }
+"<USER_REQUEST>" = { status = "consumed", consumer = "claude_headless/agy_delivery_evidence.py::_payload_candidates" }
+
 # ACP methods the host sends or answers.
 [surface.antigravity.acp_method]
 initialize = { status = "consumed" }

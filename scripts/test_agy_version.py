@@ -31,9 +31,11 @@ def home(tmp_path, monkeypatch):
 
 
 def fixture_binary(path: Path, extra: bytes = b"") -> Path:
+    from test_native_check import DELIVERY_LITERALS
     # The four launch flags the V4 cli_flags check requires as byte literals (P5 §6.3).
     data = (b'#!/bin/sh\nANTIGRAVITY_AGENT=1\nAGY_ACCOUNT=fixture\n'
-            b'--process-per-session\n--dangerously-skip-permissions\n--log-file\n--json\n') + extra + b'exit 0\n'
+            b'--process-per-session\n--dangerously-skip-permissions\n--log-file\n--json\n')
+    data += b'\n'.join(literal.encode() for literal in DELIVERY_LITERALS) + b'\n' + extra + b'exit 0\n'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     path.chmod(0o755)
@@ -82,12 +84,23 @@ def test_check_writes_a_post_install_verdict_and_never_starts_agy(home, tmp_path
     assert verdict["mode"] == "post-install" and verdict["runtime"] == "antigravity"
     checks = {entry["id"]: entry for entry in verdict["checks"]}
     assert checks["namespace_literals"]["state"] == "ok"
+    assert checks["delivery_literals"]["state"] == "ok" and checks["delivery_literals"]["found"] == []
     assert "AGY_ACCOUNT" in checks["namespace_literals"]["coverage"] or "names recorded" in \
         checks["namespace_literals"]["coverage"]
     assert verdict["state"] == "items" and [item["name"] for item in verdict["items"]] == ["login_shape"]
     sentinel = "NP8-SENTINEL-VALUE-never-printed"
     written = verdict_path.read_text() + "".join(p.read_text() for p in state.glob("names-*.txt"))
     assert sentinel not in written
+    binary.write_bytes(binary.read_bytes().replace(b"overwriteResult", b"renamedResult"))
+    done = run(home, "check", "--binary", str(binary), extra_env={
+        "PATH": f"{trap}:{os.environ['PATH']}", "OC_NEON_LOGIN_PATH": str(login)}, bound=bound)
+    assert done.returncode == 0 and not marker.exists(), done.stdout + done.stderr
+    assert "overwriteResult" in done.stdout  # Existing wrapper remains advisory and names the failure.
+    import hashlib
+    missing_sha12 = hashlib.sha256(binary.read_bytes()).hexdigest()[:12]
+    verdict = json.loads((state / f"check-antigravity-{missing_sha12}.json").read_text())
+    assert {"surface": "delivery_literal", "name": "overwriteResult", "change": "missing",
+            "check": "delivery_literals"} in verdict["items"]
 
 
 def test_mark_good_keeps_two_copies_and_rollback_restores_the_bytes(home, tmp_path):
