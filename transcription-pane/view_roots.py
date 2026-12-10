@@ -152,7 +152,7 @@ class ViewRoots:
 
     def _listed(self, marks, key=None):
         """The list, most recently used first, at most `limit` plus every older root that carries a note."""
-        notes = {row.subject_id: row for row in marks.list_notes() if row.subject_kind == 'view_recent'}
+        notes = {row.subject_id: row for row in marks.list_notes('view_recent')}
         limit = self._limit(marks)
         views = marks.list_views(recent=True)
         kept = views[:limit] + [view for view in views[limit:] if view.view_id in notes]

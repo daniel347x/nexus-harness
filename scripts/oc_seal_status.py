@@ -396,6 +396,41 @@ async def pause_hold(core: str, note: str | None) -> dict | None:
     return {'since': None, 'by': None, 'confirmed': False, 'why': 'paused as far as can be told: ' + why}
 
 
+# @beacon[
+#   id=oc-seal-status@known_cores,
+#   slice_labels=opc-history,opc-stores,
+#   kind=ast,
+#   comment=Every program core the Library already knows: History's program units, program stars and local cards, each source failing soft. The unsealed scan reads Room instead; Archive's batch, carry-forward, dev-artifact and export callers still ask this helper for the known-core set.,
+# ]
+def known_cores() -> set[str]:
+    """Every program core the Library knows: History's program units, program ★ and cards."""
+    import re
+    import oc_history_settings
+    cores: set[str] = set()
+    settings = oc_history_settings.load()
+    try:
+        import oc_history
+        con = oc_history.open_archive(settings.archive_path, readonly=True)
+        try:
+            cores |= {row[0] for row in con.execute(
+                "SELECT DISTINCT program_core FROM units WHERE kind='program' AND program_core IS NOT NULL")}
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — an absent archive leaves stars and cards
+        pass
+    try:
+        from oc_pins import SessionPins
+        cores |= {key.split(':', 1)[1] for key in SessionPins().all() if key.startswith('program:')}
+    except Exception:  # noqa: BLE001 — stars are one source, never the answer
+        pass
+    try:
+        from program_cards import ProgramCards
+        cores |= set(ProgramCards().all())
+    except Exception:  # noqa: BLE001
+        pass
+    return {core for core in cores if isinstance(core, str) and re.fullmatch(r'[A-Z0-9]{6}', core)}
+
+
 def session_star_counts(cores) -> dict[str, int]:
     """{core: how many of its conversations carry a session ★} from the star store and History's session keys.
     A session ★ does not hold trimming, so Seal all's preview names these (gap 2)."""

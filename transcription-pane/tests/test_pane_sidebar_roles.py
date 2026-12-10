@@ -30,6 +30,19 @@ PROBE = 'ffffffff-6666-4666-8666-666666666666'
 MANAGERS, QUICKS, HOME = '/fixture/manager-sessions', '/fixture/quick-worker', '/home/fixture'
 
 
+def seed_marks():
+    """A private migrated engine mark store for this test (W5-A): SessionNames now answers from it,
+    never from a Library JSON file. Standalone runs get their own folder, never the live one."""
+    import os
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    if not os.environ.get('OC_ENGINE_DIR'):
+        os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
+    with Store.open() as store:
+        schema.ensure(store)
+        MarkStore(store).mark_migrated_for_test(ts=0)
+
+
 def labelled(record, **labels):
     record['labels'] = labels
     return record
@@ -37,6 +50,7 @@ def labelled(record, **labels):
 
 class SidebarRoles(unittest.TestCase):
     def setUp(self):
+        seed_marks()
         self.temp = tempfile.TemporaryDirectory()
         self.host = FleetHost([
             labelled(host_record(MANAGER, cwd=MANAGERS, started_at=3000.0), manager_session='183'),
@@ -45,7 +59,7 @@ class SidebarRoles(unittest.TestCase):
             labelled(host_record(CONDUCTOR, role='conductor', cwd=HOME, started_at=2800.0),
                      title='[ap:X]-001 · ⚡ program', kind='conductor', manager_session='183'),
             labelled(host_record(HELPER, role='helper', cwd=QUICKS, started_at=2700.0), kind='helper', quick=True)])
-        self.names = SessionNames(Path(self.temp.name) / 'names.json')
+        self.names = SessionNames()
         self.reader = ClaudeReader([{'id': 'fixture', 'root': self.temp.name, 'native': True}])
         self.facade = ClaudeFacade(self.reader, self.host, names=self.names)
         # Every first message mentions a Manager Session, as workers' and Conductors' prompts do.
@@ -120,8 +134,9 @@ class SidebarRoles(unittest.TestCase):
 
 class RenameRoute(unittest.TestCase):
     def setUp(self):
+        seed_marks()
         self.temp = tempfile.TemporaryDirectory()
-        self.names = SessionNames(Path(self.temp.name) / 'names.json')
+        self.names = SessionNames()
         self.host = FleetHost([host_record(MANAGER, cwd=MANAGERS)])
         self.reader = ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.temp.name}]), self.host, names=self.names)
         self.reader.claude_list.autostart = False

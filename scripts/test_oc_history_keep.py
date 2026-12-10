@@ -13,7 +13,7 @@ import history_capture_units as units
 import history_trim as t
 import oc_history as h
 from test_oc_history import (CC, MS, OC, SID, archive_env, fake_oc_delete, isolated_settings,  # noqa: F401
-                             trim_env, trim_rows)
+                             mark_snapshot, trim_env, trim_rows, unmigrate_mark_store)
 
 DAY = 86_400_000
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,32 +66,33 @@ def test_activation_grace_is_seven_days_even_when_the_seal_age_is_overridden(tri
 def test_keep_or_a_program_star_holds_the_program_and_the_marks_are_unchanged(trim_env):
     e = trim_env
     e.pins.set('program:ABC123')
-    before = e.pins.path.read_bytes()
+    before = mark_snapshot()
     plan = e.plan()
     assert plan['eligible'] == []
     assert plan['programs'][0]['exclusion'] == {
         'rule': 'R4', 'reason': 'program is starred', 'blocked_by': 'program:ABC123'}
     assert plan['summary']['checks']['held_units'] == 1
-    assert e.pins.path.read_bytes() == before
+    assert mark_snapshot() == before
     e.pins.mark('program:ABC123', 'keep')
-    before = e.pins.path.read_bytes()
+    before = mark_snapshot()
     plan = e.plan()
     assert plan['eligible'] == []
     assert plan['programs'][0]['exclusion'] == {
         'rule': 'R4', 'reason': 'program is kept', 'blocked_by': 'program:ABC123'}
     assert plan['summary']['checks']['held_units'] == 1
-    assert e.pins.path.read_bytes() == before
+    assert mark_snapshot() == before
     e.pins.set('program:ABC123', False)
     assert set(e.plan()['eligible']) == {CC, OC}
-    e.pins.path.write_bytes(b'{unreadable')
-    plan = e.plan()
-    assert not plan['eligible'] and all(r['blocked_by'] == 'star-store' for r in trim_rows(plan).values())
+    from engine.mark import MarkMigrationPendingError
+    unmigrate_mark_store()   # the store stops being readable: the plan fails closed, never trims
+    with pytest.raises(MarkMigrationPendingError):
+        e.plan()
 
 
 def test_first_sweep_starts_the_clock_not_the_capture_or_a_dry_run(trim_env, monkeypatch):
     e = trim_env
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
-    before = e.pins.path.read_bytes()
+    before = mark_snapshot()
     e.run(dry_run=True)
     h.capture(e.con, sources=e.sources, telemetry=e.telemetry)
     assert h.meta_get(e.con, 'keep_rule_since') is None
@@ -109,7 +110,7 @@ def test_first_sweep_starts_the_clock_not_the_capture_or_a_dry_run(trim_env, mon
                      workflowy_factory=lambda: e.wf, host=e.host, pins=e.pins)
     assert result['trim']['deleted'] == [OC] and calls == [SID]
     assert h.meta_get(e.con, 'keep_rule_since') == str(MS)
-    assert e.pins.path.read_bytes() == before
+    assert mark_snapshot() == before
 
 
 def test_first_keep_plan_is_sent_once_and_a_failed_delivery_is_not_marked(trim_env, monkeypatch):

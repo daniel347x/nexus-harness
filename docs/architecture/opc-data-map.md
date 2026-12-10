@@ -85,9 +85,8 @@ flowchart LR
         RULARC[("nexus-data memory/archive/rulings-pre-db/ ·<br/>desk-modes-pre-db.yaml (read-only pre-D-4)")]
     end
 
-    subgraph MRK["Dan's marks, notes and views"]
-        MARKS[("Library app-marks/: session-pins, session-notes,<br/>session-names, view-roots, view-saved, item-tags,<br/>round-reads/ · item-favorites/ (turn notes, stars)")]
-        BROWSER[("browser localStorage: unsent composer words,<br/>Send journals, View history (per device)")]
+    subgraph MRK["Browser-local drafts and trails (per device)"]
+        BROWSER[("browser localStorage: unsent composer words,<br/>Send journals, View trail and drafts (per device)")]
     end
 
     subgraph MEM["Dan's memory"]
@@ -140,7 +139,6 @@ flowchart LR
     DESK --> RUL
     DESK --> RUNS
     DESK --> CLAIMS
-    APP --> MARKS
     APP --> CARDS
     APP --> SEALS
     APP --> BROWSER
@@ -158,6 +156,48 @@ flowchart LR
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
+```
+
+### 1a. Marks, notes and views: one engine store, no JSON fallback (W5-A)
+
+Every star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session
+name, note and saved/recent view lives in `engine.sqlite3` `mark_*` through ONE `MarkStore`
+(writes) and `Room` (reads). The Library `app-marks/` documents, `round-reads/`,
+`item-favorites/` and `app-marks/recovery/` are one-time import inputs only
+(`oc.sh room mark import-legacy` → `parity` → `--archive-legacy`); the four co-residents
+(`program-cards/`, `program-seals.jsonl`, `seal-queue.json`, `first-messages.json`) are not part
+of this cutover. Until the import records `mark_meta.migrated_at`, every live mark path fails
+closed (CLI exit 75, App HTTP 503). W2–W4 tables are not claimed live here.
+
+```mermaid
+flowchart LR
+    subgraph CLI["CLI & Memory Consumers (Zero JSON Fallback)"]
+        HT["history_trim.py (plan/trim_one)<br/>oc_carry_forward.py"]
+        MN["memory/app_notes.py<br/>(L1 dan / L3 summary,overview)"]
+        PINS["oc_pins.SessionPins (13 callers)<br/>SessionNames (4 callers)"]
+    end
+    subgraph APP["Manager App :9911 (Desktop & /m)"]
+        JS["static/marks.js · view-history.js · item-tags.js · note-editor.js<br/>(opaque view_id · structured note_parts ·<br/>per-device localStorage view_trail wrapper)"]
+        MK["marks.py Registry (10 *Kind adapters)<br/>ItemStars · RoundReads · SessionNames · ViewRoots<br/>Showcase · Bookmarks · SessionNotes · MarkDocument · note_saves"]
+        JS -->|"/api/marks/* & /api/claude/rename"| MK
+    end
+    subgraph ENG["engine.sqlite3 · scripts/engine/mark/ (Group N 15m+daily)"]
+        MS["MarkStore (Store.write('mark') · CAS version · migrated_at gate)"]
+        T1["mark_marks (star|keep|showcase|bookmark|tag|read|name|model)<br/>prefixed cc-/agy-/ses_ (F16 gone) · B-tree read range"]
+        T2["mark_tag_defs (8-color vocab · atomic delete cascade)"]
+        T3["mark_notes + mark_note_parts (dan|summary|overview · captured)"]
+        T4["mark_views (opaque view_id · root_kind/root_ref/render_spec_json)"]
+        T5["mark_history (absorbs app-marks/recovery/ & C8 versions)"]
+        T6["mark_meta (migrated_at · round_reads_since · view_roots_limit · rev:*)"]
+        RM["Room.marks / notes / note / views / view / mark_history<br/>(Store.reader() · narrow limit=20 · oc.sh room)"]
+        MS --> T1 & T2 & T3 & T4 & T5 & T6
+        T1 & T2 & T3 & T4 & T5 & T6 --> RM
+    end
+    MIG["One-Time Idempotent Import<br/>oc.sh room mark import-legacy → parity → --archive-legacy<br/>(excludes program-cards/, program-seals.jsonl, seal-queue.json, first-messages.json)"]
+    MK --> MS
+    PINS --> MS
+    RM --> HT & MN & PINS
+    MIG -. "single tx version=1" .-> MS
 ```
 
 ## 2. Program and session: the copies, and who answers "which session is live"
@@ -294,7 +334,7 @@ flowchart LR
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
-| Marks | `ManagerLibrary/app-marks/*.json`, `round-reads/`, `item-favorites/` | one star, pin, note, name, view, tag or read mark | truth | Manager App (`SessionPins`, `ItemStars`, `RoundReads`, `SessionNames`) |
+| Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` | one standing-role tenure / duty / coverage / waited-on mark | truth | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |

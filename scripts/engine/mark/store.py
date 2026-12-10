@@ -766,7 +766,7 @@ class MarkStore:
         if not include_deleted:
             where.append("state='live'")
         sql = "SELECT * FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
-        rows = self._store.read(sql + " ORDER BY updated_at DESC, id")
+        rows = self._store.read(sql + " ORDER BY updated_at DESC, id", tuple(args))
         notes = []
         for row in rows:
             parts = (self._store.read("SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq",

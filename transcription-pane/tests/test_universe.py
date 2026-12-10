@@ -16,6 +16,19 @@ DAY = 86_400_000
 NOW = 1_800_000_000_000
 
 
+def seed_marks():
+    """A private migrated engine mark store for this test (W5-A): the pins and showcase now live
+    there, never in a Library JSON file. Standalone runs get their own folder, never the live one."""
+    import os
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    if not os.environ.get('OC_ENGINE_DIR'):
+        os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
+    with Store.open() as store:
+        schema.ensure(store)
+        MarkStore(store).mark_migrated_for_test(ts=0)
+
+
 def row(key, *, days=200, program=None, parent=None, live=False, manager=False, idle=False):
     value = {'key': key, 'last_at': NOW - days * DAY, 'live': live, 'manager': manager}
     if program:
@@ -29,6 +42,7 @@ def row(key, *, days=200, program=None, parent=None, live=False, manager=False, 
 
 class UniverseTests(unittest.TestCase):
     def setUp(self):
+        seed_marks()
         self.settings = load()
 
     def select(self, cc=(), oc=(), *, view='week', ledger=None, pins=None, now=NOW):
@@ -114,8 +128,9 @@ class UniverseTests(unittest.TestCase):
 
     def test_visual_pins_keep_old_done_units_without_creating_or_changing_stars(self):
         with tempfile.TemporaryDirectory() as scratch:
+            seed_marks()
             path = Path(scratch)
-            stars, pins = SessionPins(path / 'stars.json'), Showcase(path / 'showcase.json')
+            stars, pins = SessionPins(), Showcase()
             state = UniverseEvidence(settings=self.settings, pins=stars, showcase=pins, ledger=lambda: {'OLD001': {}})
             state.publish('claude', [row('claude:cc-old', program='OLD001'), row('claude:cc-peer', program='OLD001')])
             free = 'ses_12345678'
@@ -127,21 +142,22 @@ class UniverseTests(unittest.TestCase):
             self.assertEqual(selected, {'program:OLD001', 'session:opencode:' + free})
             self.assertIn(assignment['claude:cc-peer'], selected)
             self.assertEqual(stars.all(), {})
-            self.assertFalse(stars.path.exists())
+            self.assertEqual(stars.retained(), {})
             pins.set('program:OLD001', False)
             self.assertEqual(state.project('week', NOW)[0], {'session:opencode:' + free})
 
     def test_retained_program_metadata_has_no_star_inclusion(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            stars = SessionPins(Path(scratch) / 'stars.json')
-            state = UniverseEvidence(settings=self.settings, pins=stars, showcase=Showcase(Path(scratch) / 'showcase.json'),
+        with tempfile.TemporaryDirectory():
+            seed_marks()
+            stars = SessionPins()
+            state = UniverseEvidence(settings=self.settings, pins=stars, showcase=Showcase(),
                                      ledger=lambda: {'OLD001': {}})
             state.publish('claude', [row('claude:cc-old', program='OLD001')])
             stars.set('program:OLD001')
             stars.mark('program:OLD001', 'keep')
             self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})
             stars.set('program:OLD001', False)
-            self.assertIn('retained', stars.path.read_text())
+            self.assertEqual(stars.retained()['program:OLD001']['mark'], 'keep')
             self.assertEqual(state.project('week', NOW)[0], set())
             stars.set('program:OLD001')
             self.assertEqual(state.project('week', NOW)[0], {'program:OLD001'})

@@ -28,6 +28,17 @@ RECENT_SEC = (MS - 1 * 86400000) / 1000.0
 MIB2 = 2 * 1024 * 1024
 
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the stars, keeps and notes these
+    readers now answer from. Fixture admission records migrated_at through the engine's own
+    test hook; production still admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
 def closed_proof(record):
     """Stamp owner absence proof so card_writer.neon_card produces closed-with-proof card/1."""
     witness = {'pid': 999999, 'start_ticks': 12345, 'boot_id': 'boot-1'}
@@ -299,6 +310,7 @@ class FakeWF:
 
 
 def archive_neon(tmp_path, neon_host, *, sealed=True):
+    seed_mark_store()
     settings = h.oc_history_settings.load()
     sources = NeonSources(tmp_path, neon_host)
     con = h.open_archive(settings.archive_path)
@@ -306,9 +318,7 @@ def archive_neon(tmp_path, neon_host, *, sealed=True):
     assert res['written'] == ['antigravity:' + neon_host.eid] and not res['failures']
     exp = h.export_archive(con, settings)
     assert exp['exported'] and not exp['failures']
-    pins = h.SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'))
-    pins.path.parent.mkdir(parents=True, exist_ok=True)
-    pins.path.write_text(json.dumps({'schemaVersion': 1, 'lineage': {'from': 'cutover', 'at': 0}, 'pins': {}}), encoding='utf-8')
+    pins = h.SessionPins()
     if sealed:
         h.oc_seal_ledger.append('ABC123', MS - 10 * 86400000, '[ap:SEALED]', 'oc_seal')
     wf_notes = {
@@ -813,15 +823,14 @@ def test_neon_unsealed_program_eligibility_and_state_name_hold(tmp_path):
     neon.store.db.execute('UPDATE agy_versions SET updated_at=? WHERE host_uuid=?', (OLD_SEC, neon.host_uuid))
     neon.store.db.commit()
 
+    seed_mark_store()
     settings = h.oc_history_settings.load()
     sources = NeonSources(tmp_path, neon)
     con = h.open_archive(settings.archive_path)
     try:
         h.archive(con, h.Selection(all=True), sources=sources, telemetry=FakeTelemetry(), settings=settings)
         h.export_archive(con, settings)
-        pins = h.SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'))
-        pins.path.parent.mkdir(parents=True, exist_ok=True)
-        pins.path.write_text(json.dumps({'schemaVersion': 1, 'lineage': {'from': 'cutover', 'at': 0}, 'pins': {}}), encoding='utf-8')
+        pins = h.SessionPins()
         key = 'antigravity:' + neon.eid
         root_unreferenced = ('```yaml\nprogram_interface:\n  id: "[ap:ABC123]"\n  kind: quick\n```\n'
                              '```yaml\nquick_state:\n  status: active\n```\n')

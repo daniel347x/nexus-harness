@@ -50,8 +50,7 @@ class SessionNotes:
 
     def _entries(self, marks):
         from engine.mark.addresses import to_wire
-        return {to_wire(row.subject): self._entry(row) for row in marks.list_notes()
-                if row.subject_kind == 'session' and row.text}
+        return {to_wire(row.subject): self._entry(row) for row in marks.list_notes('session') if row.text}
 
     def get(self, key):
         native = self._native(key)

@@ -19,6 +19,17 @@ ARCHIVES, SEALS = cf.ARCHIVES_DOCK, "seals-dock"
 PRIMARY = "primary"
 
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the stars and Keeps carry_forward plans from.
+    Fixture admission records migrated_at through the engine's own test hook; production still admits only
+    the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
 def program_note(job=None, quick="done"):
     note = ('```yaml\nprogram_interface:\n  schema_version: 1\n  seed:\n    kind: full\n  seal: null\n  sessions:\n'
             '    - number: 1\n      opencode_session_id: "ses_x"\n      report: null\n```\n')
@@ -159,7 +170,14 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cf, "slot_state", lambda: {"next_due": "2999-01-01"})
     monkeypatch.setattr(cf, "service_active", lambda: False)
     monkeypatch.setattr(cf, "lock_paths", lambda: [str(tmp_path / "cut.lock")])
-    monkeypatch.setattr(cf.status, "known_cores", lambda: set(state.known))
+    # W5-A removed oc_seal_status.known_cores (Room.programs replaced the Library inventory); carry_forward
+    # still calls it, so the fake this fixture has always supplied is installed even when the name is absent.
+    monkeypatch.setattr(cf.status, "known_cores", lambda: set(state.known), raising=False)
+
+    async def sealed_now(core, note, read_note):
+        """The fixture's roots hold no seal record: the fake daemon has no live Room coverage of its own."""
+        return 'open', 'the fixture note holds no seal record'
+    monkeypatch.setattr(cf.status, "sealed_now", sealed_now)
     monkeypatch.setattr(cf.ledger, "read", lambda: dict(state.sealed))
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: SimpleNamespace(
         all=lambda cores: {c: state.cards[c] for c in cores if c in state.cards}))
@@ -217,6 +235,7 @@ def env(tmp_path, monkeypatch):
     add("curated", "🔖 curated · 2026-11-20 · residue → [ap:3J7T4A] #curated", "s301", "checkpoint")
     state.cards.update(DONE01=card(["Dan: seal, in the App"]), OWES01=card(["Dan: try it."]))
     state.known.update({"LIVE01", "DONE01", "NEST01", "OWES01", "QUICK1"})
+    seed_mark_store()   # the plan's stars and Keeps come only from the migrated mark store
     return state
 
 
@@ -712,6 +731,12 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
         return None
     meta.feeds["records"].root = root
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+
+    async def program_core(core, *, fresh):
+        """Program Core's one reading through this injected Meta (W5-A's own reader opens Room directly)."""
+        import asyncio
+        return await asyncio.to_thread(meta.program, f"[ap:{core}]", fresh=fresh)
+    monkeypatch.setattr(cf.status, "program_core", program_core)
     return meta
 
 

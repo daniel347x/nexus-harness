@@ -33,6 +33,28 @@ def _clear_registry_cache():
     oc_registry._cache.clear()
 
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the stars these seal paths now answer from.
+    Fixture admission records migrated_at through the engine's own test hook; production still
+    admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
+def mark_snapshot():
+    """The exact mark rows a read-only run must leave untouched."""
+    import sqlite3
+    from engine.store import default_path
+    with sqlite3.connect(default_path()) as db:
+        db.row_factory = sqlite3.Row
+        return {table: [dict(row) for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid')]
+                for table in ('mark_marks', 'mark_tag_defs', 'mark_notes', 'mark_note_parts',
+                              'mark_views', 'mark_history')}
+
+
 def root_note(seal=None, quick='done', escaped=False):
     q = '&quot;' if escaped else '"'
     note = ('```yaml\nprogram_interface:\n  schema_version: 1\n  seed:\n    kind: quick\n'
@@ -188,6 +210,7 @@ class FakeDaemon:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
+    seed_mark_store()                    # the seal's ★ read and clear answer from the engine mark store (W5-A)
     monkeypatch.setenv('OC_ARCHIVE_CUT_SCRY_DIR', str(tmp_path / 'scry'))
     monkeypatch.setenv('OC_ARCHIVE_CUT_KEYSTONE_DIR', str(tmp_path / 'keystones'))
     (tmp_path / 'keystones').mkdir()
@@ -705,7 +728,7 @@ def test_dry_run_writes_nothing_on_existing_records(env, capsys):
     from oc_pins import SessionPins
 
     def snapshot():
-        return (list(env.wf.writes), Path(oc_history_settings.load().mark_path('seals')).read_bytes(),
+        return (list(env.wf.writes), mark_snapshot(),
                 SessionPins().all(), list(env.state['archives']), {h: n['note'] for h, n in env.wf.nodes.items()})
     assert env.run() == 0
     seal = reply(capsys)['seal']

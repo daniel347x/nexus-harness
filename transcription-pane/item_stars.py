@@ -153,7 +153,7 @@ class ItemStars:
 
     def _index(self, marks):
         """(active entries, retained entries) keyed by wire item key, notes included."""
-        notes = {row.subject_id: row for row in marks.list_notes() if row.subject_kind == 'turn'}
+        notes = {row.subject_id: row for row in marks.list_notes('turn')}
         active, retained = {}, {}
         for row in marks.list_marks('star', include_cleared=True):
             key = _wire(row.subject)

@@ -62,7 +62,7 @@ class MarkDocument:
 
     def _entries(self, marks):
         if self.kind == 'view-saved':
-            notes = {row.subject_id: row for row in marks.list_notes() if row.subject_kind == 'view_saved'}
+            notes = {row.subject_id: row for row in marks.list_notes('view_saved')}
             entries = {}
             for view in marks.list_views(saved=True):
                 note = notes.get(view.view_id)

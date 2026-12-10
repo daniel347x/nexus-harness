@@ -217,6 +217,10 @@ class Block:
     """The export's records of --from, indexed: parents, children, sizes, session Docks and roots."""
 
     def __init__(self, records, from_id):
+        # The export reader answers a mapping (sealed.records_of); a plain list of records is
+        # indexed here too, so one entry point serves both shapes.
+        if not isinstance(records, dict):
+            records = {row['id']: row for row in records}
         self.records, self.from_id = records, from_id
         self.children = defaultdict(list)
         for ident, row in records.items():
@@ -350,14 +354,16 @@ class Planner:
         note = status.unescape(row.get("note"))
         parsed = status.parse_root(note)
         card = self.cards.get(core)
+        # Dan's Keep holds a program: it moves forward even with its seal in force (A3/§6.3).
+        kept = (self.marks.get(f"program:{core}") or {}).get("mark") == "keep"
         if core in self.sealed_cores:
-            return "archive", ["sealed"]
+            return ("forward", ["a Keep mark"]) if kept else ("archive", ["sealed"])
         try:
             state, why = await status.sealed_now(core, note, self.wf.read_note)
         except Exception as error:  # noqa: BLE001
             return "forward", [f"unsure: its seal could not be read ({sealed.error_line(error)[:160]})"]
         if state == "sealed":
-            return "archive", [f"sealed ({why})"]
+            return ("forward", ["a Keep mark"]) if kept else ("archive", [f"sealed ({why})"])
         if state == "unknown":
             return "forward", [f"unsure: {why}"]
         # Dan's pause (U03 §6.5): never archived as finished; like a Keep it moves forward. A root holding a pause block
@@ -937,15 +943,16 @@ async def archive_states(wf):
 # ----------------------------------------------------------------------------- the run
 
 def _mark_page_rows(page):
-    """The rows of one Room mark page, in whichever container the read returns them."""
-    data = page.get("data", page) if isinstance(page, dict) else page
-    if isinstance(data, dict):
-        for name in ("rows", "marks", "notes", "items", "results"):
-            if isinstance(data.get(name), list):
-                return data[name]
-        items = page.get("items") if isinstance(page, dict) else None
-        return items if isinstance(items, list) else []
-    return data if isinstance(data, list) else []
+    """The rows of one Room mark page: Room answers `items=[...]` at the top level, `data` is null or carries the same list."""
+    holders = [page.get("data"), page] if isinstance(page, dict) else [page]
+    for holder in holders:
+        if isinstance(holder, list):
+            return holder
+        if isinstance(holder, dict):
+            for name in ("rows", "marks", "notes", "items", "results"):
+                if isinstance(holder.get(name), list):
+                    return holder[name]
+    return []
 
 
 def _page_more(page):

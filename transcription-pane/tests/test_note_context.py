@@ -41,6 +41,19 @@ def tearDownModule():
     shutil.rmtree(_SCRATCH, ignore_errors=True)
 
 
+def seed_marks():
+    """A private migrated engine mark store for this test (W5-A): ItemStars now answers from it,
+    never from a Library JSON file. Standalone runs get their own folder, never the live one."""
+    import os
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    if not os.environ.get('OC_ENGINE_DIR'):
+        os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
+    with Store.open() as store:
+        schema.ensure(store)
+        MarkStore(store).mark_migrated_for_test(ts=0)
+
+
 SID = 'ses_notectx12345'
 OC = 'opencode:' + SID
 KB = 1024
@@ -151,9 +164,10 @@ class Route(unittest.TestCase):
     """The route over a fake OpenCode conversation (live) and a fake 📦 History copy."""
 
     def setUp(self):
+        seed_marks()
         self.root = Path(tempfile.mkdtemp(prefix='note-context-route-'))
         self.addCleanup(shutil.rmtree, self.root, True)
-        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock')
+        self.store = ItemStars()
         self.rows, self.history_rows, self.reads, test = [], None, [], self
         self.indexing, self.asks = set(), 0  # which reads answer as a native transcript still indexing (no rows yet)
         self.validating_left, self.source_progress = 0, None  # N empty validating answers, one constant sourceProgress

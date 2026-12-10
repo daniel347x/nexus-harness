@@ -358,8 +358,8 @@ test('the notes badge: noted entries by place (the page, the outline, the ★ st
   const button={hidden:true,textContent:'',title:'',attrs:{},setAttribute(k,v){this.attrs[k]=v;}};
   ctx.opcSeenLatest.paintNotes(button,{above:5,here:1,below:0,total:6});
   assert.equal(button.hidden,false);assert.equal(button.textContent,'📝 ↑5 ●1');
-  assert.equal(button.attrs['aria-label'],'5 noted entries above, 1 noted entry on screen: open ★ Starred for this conversation');
-  assert.match(button.title,/^5 noted entries above, 1 noted entry on screen\. Tap for ★ Starred/);
+  assert.equal(button.attrs['aria-label'],'5 noted entries above, 1 noted entry on screen: open starred Rounds at the first note');
+  assert.match(button.title,/^5 noted entries above, 1 noted entry on screen\. Tap for starred Rounds at the first note$/);
   ctx.opcSeenLatest.paintNotes(button,{above:0,here:0,below:0,total:0});assert.equal(button.hidden,true);
   ctx.opcSeenLatest.paintNotes(button,null);assert.equal(button.hidden,true);
 });

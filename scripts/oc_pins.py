@@ -112,8 +112,11 @@ class SessionPins:
         subject = self._subject(key)
         if pinned:
             existing = ms.get_mark(subject, 'star', include_cleared=True)
+            # A re-star restores the exact entry it had: an active star, a retained program entry, or
+            # any cleared program star (cleared with no Keep, it still keeps its original timestamp).
             preserve = (existing is None or existing.cleared_at is None
-                        or existing.meta.get('retained_keep') is not None)
+                        or existing.meta.get('retained_keep') is not None
+                        or subject.startswith('program:'))
             ms.set_mark(subject, 'star', preserve_set_at=preserve)
             return
         ms.clear_mark(subject, 'star', retain=subject.startswith('program:'))

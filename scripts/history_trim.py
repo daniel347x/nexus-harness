@@ -1790,15 +1790,16 @@ def _program_trim_state(wanted, workflowy_factory):
 
 
 def _mark_page_rows(page):
-    """The rows of one Room mark page, in whichever container the read returns them."""
-    data = page.get("data", page) if isinstance(page, dict) else page
-    if isinstance(data, dict):
-        for name in ("rows", "marks", "notes", "items", "results"):
-            if isinstance(data.get(name), list):
-                return data[name]
-        items = page.get("items") if isinstance(page, dict) else None
-        return items if isinstance(items, list) else []
-    return data if isinstance(data, list) else []
+    """The rows of one Room mark page: Room answers `items=[...]` at the top level, `data` is null or carries the same list."""
+    holders = [page.get("data"), page] if isinstance(page, dict) else [page]
+    for holder in holders:
+        if isinstance(holder, list):
+            return holder
+        if isinstance(holder, dict):
+            for name in ("rows", "marks", "notes", "items", "results"):
+                if isinstance(holder.get(name), list):
+                    return holder[name]
+    return []
 
 
 def _page_more(page):

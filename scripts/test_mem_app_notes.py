@@ -246,26 +246,51 @@ def test_changed_summary_never_verifies_against_removed_own_words(db):
     assert not db.execute("SELECT * FROM edges WHERE rel='quotes'").fetchall()
 
 
-def test_source_reader_all_four_stores_and_keeps_independent_view_copies(tmp_path):
-    favorites = tmp_path / "item-favorites"
-    favorites.mkdir()
-    marks = tmp_path / "app-marks"
-    marks.mkdir()
-    (favorites / "index.json").write_text(json.dumps({"stars": {}, "retained": {
-        ITEM: {"note": "My retained note.", "noted": 12}}}))
-    (marks / "view_saved.json").write_text(json.dumps({"entries": {
-        "view:node:ap:ABCD": {"note": "Saved note.", "entries": [{"handle": "[ap:ABCD]"}]}}}))
-    (marks / "view_roots.json").write_text(json.dumps({"roots": [
-        {"key": "node:ap:ABCD", "note": "Recent note.", "entries": [{"handle": "[ap:ABCD]"}]}]}))
-    (marks / "session_notes.json").write_text(json.dumps({"notes": {
-        "session:claude:cc-example": {"note": "Session note."}}}))
-    settings = SimpleNamespace(item_favorites_dir=str(favorites), mark_path=lambda n: str(marks / (n + ".json")))
-    before = {p: p.read_bytes() for p in tmp_path.rglob("*.json")}
-    found = notes.read_sources(settings)
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): every App note source is read only from the marks.
+    Fixture admission records migrated_at through the engine's own test hook; production still admits only
+    the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
+def mark_snapshot():
+    """The exact mark rows a read-only App-note read must leave untouched."""
+    import sqlite3
+    from engine.store import default_path
+    with sqlite3.connect(default_path()) as db:
+        db.row_factory = sqlite3.Row
+        return {table: [dict(row) for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid')]
+                for table in ('mark_marks', 'mark_tag_defs', 'mark_notes', 'mark_note_parts',
+                              'mark_views', 'mark_history')}
+
+
+def test_source_reader_all_four_stores_and_keeps_independent_view_copies():
+    from engine.mark import MarkStore
+    from engine.store import Store
+    seed_mark_store()
+    sid = "cc-12345678-1234-1234-1234-123456789abc"
+    with Store.open() as engine:
+        MarkStore(engine, clock=lambda: 12).put_note(          # one retained turn note, noted at 12 s
+            "turn", f"{sid}@msg_source", text="My retained note.")
+        marks = MarkStore(engine, clock=lambda: 0)
+        marks.put_note("session", sid, text="Session note.")
+        spec = {"kind": "node", "ref": "[ap:ABCD]"}
+        saved = marks.save_view(root_kind="node", root_ref="[ap:ABCD]", render_spec=spec)
+        marks.put_note("view_saved", saved.view_id, text="Saved note.")
+        recent = marks.open_view(root_kind="node", root_ref="[ap:ABCD]", render_spec=spec)
+        marks.put_note("view_recent", recent.view_id, text="Recent note.")
+    before = mark_snapshot()
+    found = notes.read_sources()
     assert len(found) == 4 and len({n.key for n in found}) == 4
     assert found[0].target.endswith("#msg_source")
     assert {n.date for n in found} == {0, 12000}
-    assert all(p.read_bytes() == b for p, b in before.items())
+    assert {n.path for n in found} == {"engine:mark_notes"}
+    assert {n.root_handle for n in found if n.root_handle} == {"[ap:ABCD]"}
+    assert mark_snapshot() == before
 
 
 def test_view_resolver_is_cache_only_and_session_target_stays_opaque(db):

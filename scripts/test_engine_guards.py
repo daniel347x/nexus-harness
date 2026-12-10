@@ -1133,3 +1133,178 @@ def test_no_collector_autonomous_close_or_stalled_promotion():
     host = (SCRIPTS / "claude_headless" / "host.py").read_text(encoding="utf-8")
     collector = (SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")
     assert collector_autonomous_sites(host, collector) == []
+
+
+# ------------------------------------------------------------------ W5-A marks, notes and views (spec [ap:P91EIJ] §8 P6)
+
+MARK_RETIRED_FILES = ("session-pins.json", "sidebar-showcase.json", "program-bookmarks.json",
+                      "session-notes.json", "session-names.json", "item-tags.json",
+                      "model-choices.json", "view-saved.json", "view-roots.json")
+MARK_RETIRED_FOLDERS = ("round-reads/", "item-favorites/", "app-marks/recovery")
+MARK_JSON_ALLOWED = {"scripts/engine/mark/migrate.py", "scripts/oc_marks.py",
+                     "scripts/oc_history_settings.py"}
+MARK_A4_FILES = ("scripts/history_trim.py", "scripts/oc_carry_forward.py", "scripts/memory/app_notes.py")
+MARK_A4_ROOM_CALLERS = ("scripts/oc_carry_forward.py:_room_marks", "scripts/memory/app_notes.py:read_sources")
+
+
+def _prose_values(tree):
+    """Every module/class/function docstring value: a docstring may NAME a retired store, never read one."""
+    prose = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                prose.add(id(body[0].value))
+    return prose
+
+
+def retired_mark_json_readers(root: Path) -> list[str]:
+    """Production Python naming a retired W5-A mark document or folder as a live string literal.
+
+    Docstrings may describe the retired stores (migrate.py and the settings map read them); a real
+    literal is a path being built and belongs only in the allowlist."""
+    found = []
+    for path in python_files(root):
+        rel = path.relative_to(root).as_posix()
+        if rel in MARK_JSON_ALLOWED or _is_test(rel):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:
+            continue
+        prose = _prose_values(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)) or id(node) in prose:
+                continue
+            value = node.value
+            if any(name in value for name in MARK_RETIRED_FILES) or any(folder in value for folder in MARK_RETIRED_FOLDERS):
+                found.append(f"{rel}:{node.lineno} names {value[:70]!r}")
+    return found
+
+
+def room_mark_json_extract(path: Path) -> list[int]:
+    """Lines where Room.marks/notes/views read a JSON expression in SQL (the marks are columns)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in ("marks", "notes", "views"):
+            for inner in ast.walk(node):
+                if (isinstance(inner, ast.Constant) and isinstance(inner.value, str)
+                        and "json_extract" in inner.value.lower()):
+                    found.append(inner.lineno)
+    return found
+
+
+def mark_writes_validate(path: Path) -> list[str]:
+    """The public mark writers whose subject never passed the canonical address codec."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    required = {"set_mark": "validate_subject", "clear_mark": "validate_subject",
+                "put_note": "subject_for_note", "delete_note": "subject_for_note"}
+    missing = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in required:
+            calls = {inner.func.id for inner in ast.walk(node)
+                     if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)}
+            if required[node.name] not in calls:
+                missing.append(node.name)
+    return missing
+
+
+def markstore_mentions(path: Path) -> list[int]:
+    """Lines that name the MarkStore symbol or import it (a beacon comment may describe it)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "MarkStore":
+            found.append(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr == "MarkStore":
+            found.append(node.lineno)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(alias.name == "MarkStore" or alias.name.endswith(".MarkStore") for alias in node.names):
+                found.append(node.lineno)
+    return found
+
+
+def json_pin_literals(path: Path) -> list[int]:
+    """Lines holding a real `session-pins.json` string literal (never a docstring or a comment)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    prose = _prose_values(tree)
+    return [node.lineno for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and "session-pins.json" in node.value and id(node) not in prose]
+
+
+def mark_writer_callsites(path: Path, functions) -> list[str]:
+    """The A4 call sites that must reach the mark store through Room, never MarkStore or a JSON path."""
+    text = path.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in functions:
+            body = ast.get_source_segment(text, node) or ""
+            names_markstore = any(isinstance(inner, ast.Name) and inner.id == "MarkStore"
+                                  for inner in ast.walk(node))
+            pool_literal = any(isinstance(inner, ast.Constant) and isinstance(inner.value, str)
+                               and "session-pins.json" in inner.value for inner in ast.walk(node))
+            if names_markstore:
+                found.append(f"{path.name}:{node.lineno} {node.name} names MarkStore")
+            if pool_literal:
+                found.append(f"{path.name}:{node.lineno} {node.name} names session-pins.json")
+            if "Room." not in body and node.name in ("_room_marks", "read_sources"):
+                found.append(f"{path.name}:{node.lineno} {node.name} does not read through Room")
+    return found
+
+
+def test_w5a_no_live_reader_of_a_retired_mark_json_store(tmp_path):
+    planted = tmp_path / "scripts"
+    planted.mkdir()
+    (planted / "oc_planted.py").write_text("PATH = 'library/app-marks/session-pins.json'\n", encoding="utf-8")
+    (planted / "prose.py").write_text('"""session-pins.json is retired."""\n', encoding="utf-8")
+    assert retired_mark_json_readers(planted) == [
+        "oc_planted.py:1 names 'library/app-marks/session-pins.json'"]
+    assert retired_mark_json_readers(REPO) == []
+
+
+def test_w5a_room_mark_reads_use_columns_not_json_extract(tmp_path):
+    planted = tmp_path / "room.py"
+    planted.write_text("class Room:\n    def marks(self):\n        return self.store.read('SELECT json_extract(m.meta_json)')\n",
+                       encoding="utf-8")
+    assert room_mark_json_extract(planted) == [3]
+    room = ENGINE / "room.py"
+    assert room_mark_json_extract(room) == []
+    assert "json_extract" not in room.read_text(encoding="utf-8").lower()
+
+
+def test_w5a_every_mark_write_validates_its_subject(tmp_path):
+    from engine.mark import MarkAddressError, MarkStore
+    from engine.mark import schema
+    planted = tmp_path / "store.py"
+    planted.write_text("class S:\n    def set_mark(self, subject):\n        pass\n"
+                       "    def put_note(self, kind, ident):\n        return subject_for_note(kind, ident)\n",
+                       encoding="utf-8")
+    assert mark_writes_validate(planted) == ["set_mark"]
+    assert mark_writes_validate(ENGINE / "mark" / "store.py") == []
+    with Store.open(tmp_path / "engine.sqlite3") as store:
+        schema.ensure(store)
+        marks = MarkStore(store)
+        marks.mark_migrated_for_test()
+        for subject in ("11111111-2222-4333-8444-555555555555", "session:11111111-2222-4333-8444-555555555555"):
+            with pytest.raises(MarkAddressError):
+                marks.set_mark(subject, "star")
+        with pytest.raises(MarkAddressError):
+            marks.put_note("session", "11111111-2222-4333-8444-555555555555")
+
+
+def test_w5a_the_four_a4_call_sites_read_only_through_room(tmp_path):
+    planted = tmp_path / "trim.py"
+    planted.write_text("def plan():\n    return MarkStore.open()\n", encoding="utf-8")
+    assert mark_writer_callsites(planted, ("plan",)) == ["trim.py:1 plan names MarkStore"]
+    assert mark_writer_callsites(REPO / "scripts" / "history_trim.py", ("plan", "trim_one")) == []
+    for rel in MARK_A4_FILES:
+        path = REPO / rel
+        assert markstore_mentions(path) == [], rel          # beacon prose may describe it; code never names it
+        assert json_pin_literals(path) == [], rel
+    for spec in MARK_A4_ROOM_CALLERS:
+        rel, name = spec.split(":")
+        assert mark_writer_callsites(REPO / rel, (name,)) == [], spec
