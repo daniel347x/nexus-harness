@@ -2861,9 +2861,9 @@ def _project_card_state(facade, sid, card, base=None):
         if isinstance(record, dict):
             out["state"] = record.get("state", "unknown")
             out["liveState"] = facade._live_state(record)
-            out["lifecycle"] = facade._lifecycle(record)
+            out["lifecycle"] = facade._lifecycle_word(record)
             out["capabilities"] = facade._capabilities(record)
-            out["archived"] = bool(facade._ended(record))
+            out["archived"] = bool(facade._terminal(record))
             out["role"] = record.get("role", "unknown")
             out["openIncidents"] = facade._open_incidents(record) if backend == "claude" else []
     return out

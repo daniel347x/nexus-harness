@@ -35,7 +35,7 @@ def store_identity(path: str | os.PathLike | None = None) -> tuple[str, int, int
 def open_room(db_path: str | os.PathLike | None = None) -> Room | None:
     """Open only an existing readable Room, without schema admission or writes."""
     try:
-        return Room.open(db_path)
+        return Room.open() if db_path is None else Room.open(db_path)
     except ROOM_READ_ERRORS:
         return None
 
