@@ -4611,10 +4611,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._boom_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns fixed CLI routes for snapshots, question history, exact answers and asynchronous rebuild or ask operations; dictated questions go on stdin. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
+    #   comment=POST /api/boom behind the shared loopback/Serve origin guard. The bridge owns the cutover gate, the in-process Engine Room reads and the fixed CLI routes: before prog_boom_meta's migrated_v2_at every mode answers HTTP 503 with Retry-After: 5 and code boom_migration_pending; after it, program, operation, questions and answer come from read-only Room with no child, while list and the deliberate rebuild/ask run one fixed-argv child under PaneActivity. Bounded same-origin JSON goes in and the existing final-wire convention goes out, including 202 operation acknowledgements. A gone page stops waiting without cancelling its child.,
     # ]
     def _boom_route(self, query):
-        """💥 Boom: the browser's body only; argv, checkout and children belong to boom_bridge."""
+        """💥 Boom: the browser's body only; argv, checkout, Room reads and children belong to boom_bridge."""
         try:
             self._claude_origin()
             if self.command != 'POST':
@@ -4626,6 +4626,20 @@ class Handler(BaseHTTPRequestHandler):
             if reply is None:
                 return None  # nobody is listening any more; the child keeps its payload for the next ask
             return self._glimpse_json(*reply)
+        except boom_bridge.BoomMigrationPending as error:
+            # The one answer with a header, so write it directly: Retry-After tells the page to come back after the
+            # cutover instead of treating the refusal as a lost operation.
+            body = json.dumps({'schemaVersion': 1, 'status': 'error', 'code': error.detail_code,
+                               'error': str(error)}, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            self.send_response(503)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Retry-After', '5')
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(body)
+            return None
         except boom_bridge.BoomError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'error', 'error': str(error)})
         except (ReaderError, ToolError) as error:

@@ -196,3 +196,49 @@ test('a cast question carries its agents only when chosen, and the cast list has
   assert.deepEqual(bodies[2],{schemaVersion:1,mode:'ask',handle:'[ap:ABC123]',operationId:'op-b',question:'Same words',
     answerAgent:'quick-alpha-xhigh',researchAgent:'quick-grok-xhigh'});
 });
+
+// A mounted detail pane whose program payload carries one summary: enough for the standing-account block.
+async function summaryHost(summary) {
+  const boom = load(), {host} = domHost(), transport = async body => {
+    if (body.mode === 'list') return {status: 200, data: env('list')};
+    if (body.mode === 'questions') return {status: 200, data: {schemaVersion: 1, status: 'ok', questions: []}};
+    return {status: 200, data: {schemaVersion: 1, mode: 'program', status: 'ok', asOf: 1800000000000,
+      entries: [{handle: '[ap:ABC123]', title: 'Example', detail: {summary}}]}};
+  };
+  const ui = boom.mount(host, {transport, clock: () => 1800000000000});
+  ui.model.loadList(); await flush();
+  await ui.select('[ap:ABC123]'); await flush();
+  return ui;
+}
+
+test('a failed build names its stage and typed error code; an unknown stage falls back to the generic line', async () => {
+  const cases = [['gatherer', 'Gatherer failed'], ['writer', 'Writer failed'], ['publication', 'Publication failed'],
+    ['owner', 'Background owner stopped'], ['render', 'Render failed'], ['mystery', 'Account build failed']];
+  for (const [failedStage, label] of cases) {
+    const ui = await summaryHost({status: 'ready', text: 'The earlier account.', at: 1799999700000, cached: true,
+      update: {runId: 'run-1', state: 'failed', failedStage, errorCode: 'opencode_http_502',
+        error: 'The writer refused the text.'},
+      retryEligibility: {automaticEligible: false, retryEligibleAt: 1800003600000, failedCooldownActive: true,
+        explicitRefreshAllowed: true}});
+    const said = ui.element.querySelectorAll('.boom-error').map(n => n.textContent).join('\n');
+    assert.match(said, new RegExp(label.split(' ').join('\\s+')), failedStage);
+    assert.match(said, /opencode_http_502/, failedStage);
+    assert.match(said, /The writer refused the text\./, failedStage);
+    assert.match(said, /This is the earlier account\./, failedStage);
+  }
+});
+
+test('the cooldown copy separates automatic Fetch the latest from immediately eligible Run a new standing account', async () => {
+  const ui = await summaryHost({status: 'ready', text: 'The earlier account.', at: 1799999700000, cached: true,
+    update: {runId: 'run-1', state: 'failed', failedStage: 'writer', errorCode: 'opencode_http_502'},
+    retryEligibility: {automaticEligible: false, retryEligibleAt: 1800003600000, failedCooldownActive: true,
+      explicitRefreshAllowed: true}});
+  const notes = ui.element.querySelectorAll('.boom-note').map(n => n.textContent).join('\n');
+  assert.match(notes, /Fetch the latest waits for its failed-build cooldown until/);
+  assert.match(notes, /Run a new standing account is available immediately/);
+  const items = ui.element.querySelectorAll('.boom-menu-item');
+  const fetch = items.find(n => n.dataset.boomAct === 'fetch-program');
+  const rebuild = items.find(n => n.dataset.boomAct === 'rebuild-program');
+  assert.match(fetch.title, /cooldown/, 'Fetch the latest honours the cooldown');
+  assert.match(rebuild.title, /immediately/, 'Run a new standing account bypasses it');
+});
