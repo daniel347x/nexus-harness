@@ -54,7 +54,7 @@ def cli_world(tmp_path, monkeypatch):
     with mailbox(tmp_path, monkeypatch) as w:
         live(w)
         w.seats.hand_over("primary", to=MANAGER, title="Manager-Session-111", now=T0 - 100, tell=False)
-        w.seats.hand_over("inbox", to=INBOX, title="Inbox-001", now=T0 - 90, tell=False)
+        w.seats.hand_over("inbox", to=INBOX, now=T0 - 90, tell=False)
         monkeypatch.setattr(engine_meta, "Meta", lambda *args, **kwargs: w.facts)
         monkeypatch.setattr(oc_ask, "_open_resolver", lambda: (w.seats, w.facts, lambda: None))
         monkeypatch.setattr(oc_steer, "identify", lambda: dict(w.identity))
