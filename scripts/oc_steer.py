@@ -1780,7 +1780,7 @@ async def _enqueue_program_target(args, recipient: str, text: str, *, who: dict 
 #   id=oc_steer@run_standing,
 #   slice_labels=opc-basic,opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=A steer to a standing role (its page or session of any tenure, role:<r>, or --manager allocator) delivered by Seats to the role's holder NOW through the engine's Door, once, under the sender's own label (voice): never to a retired holder, prints both redirection line and reusable canonical role:<r> address alongside receipt. Dry run: the preview only.,
+#   comment=A steer to a standing role (its page or session of any tenure, role:<r>, or --manager allocator) composed under the sender's own label (voice) and committed once to the role's Mail address behind require_live; a held role must have a holder for the preview and receipt, the redirection line and reusable canonical role:<r> address print, and the receipt is the committed Mail row. Dry run: the preview only.,
 # ]
 async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str | None, *, who: dict | None,
                        allocator: bool = False, relay: dict | None = None) -> int:
@@ -1811,12 +1811,12 @@ async def run_standing(args: argparse.Namespace, resolved, text: str, nnn: str |
 #   role=run,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Unified steer routing with the caller's local Room hold checked before host identity lookup or Desk and engine label overrides. Preserve logical target re-resolution, Manager and standing-role routing, queue custody and existing message labels without letting a retired Conductor relabel away its birth authority.,
+#   comment=Unified steer routing: the caller's Conductor hold is checked from its already-read identity (never a second Room read), Desk and engine label overrides apply, then one canonical target resolves through Seats; --note and standing roles keep their routes, and every program/socket/session target is composed once and committed to Mail behind require_live (when=now default, --queue/--when idle opt-in) with no native send or CLI queue loop.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
-    Record failures never redeliver, and only confirmed Conductors stamp a resume. A Conductor caller must still hold
-    its own program before any send or record; Managers, workers, the Desk and scripts are unaffected."""
+    """Commit one labelled message to Mail; --allocator never relays Dan or needs a Manager stamp.
+    A Conductor caller must still hold its own program before any send or record (read from its already-known
+    identity); Managers, workers, the Desk and scripts are unaffected."""
     allocator = getattr(args, "allocator", False)
     relay = getattr(args, "relay", None)
     if allocator and args.rules:
@@ -2046,14 +2046,13 @@ async def run_note(args: argparse.Namespace, text: str, nnn: str | None, *, who:
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,opc-manager,opc-addressing,
 #   kind=ast,
-#   comment=Route Manager steers through the existing runtime sender with unchanged policy labels records and dispatch hooks; native Managers always use the existing queue and typed busy retry until idle, including direct primary and at-once notices, with same-execution resume and unchanged Desk and Inbox caps.,
+#   comment=Route Manager steers to one Mail commitment behind require_live after the unchanged policy, label, cap, record and logged_only logic: role:primary / role:inbox / manager for the on-duty routes and session:<conversation> for an explicit Manager, with the caller's dispatch and delivered hooks on the Mail identity and no native send or CLI queue.,
 # ]
 async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
                       stamp: tuple[str, str] | None = None, state: dict | None = None) -> int:
-    """One session steering a Manager: shared policy and status note, then its existing runtime send path.
+    """One session steering a Manager: shared policy and status note, then one committed Mail row.
     `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source).
     `state`: reuse an automated caller's duty directory instead of reading it again.
-    Native Manager routes always wait through the existing --queue owner: ACP has no mid-turn steer.
     --allocator is automation, not the calling Manager: use the existing
     non-Manager target rights without a Manager sender stamp. Keep the actual
     caller for record placement. Manager sessions may message older or closed targets; non-Manager rights stay unchanged.
