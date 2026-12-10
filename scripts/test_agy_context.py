@@ -277,6 +277,11 @@ def test_bound_context_and_delivery_visibility(tmp_path):
         before = context_report(store, a, delivery, now=1000)
         assert before['occupancy'] is None and not before['ok']
         assert before['delivery']['results'] == []
+        assert before['delivery']['latest_batch_count'] == 0
+        coverage = a.pop('hook_coverage')
+        unknown = context_report(store, a, delivery, now=1000)['delivery']
+        assert unknown['results'] == [] and not unknown['complete']
+        a['hook_coverage'] = coverage
         payload = source_at(tmp_path, a, [model_row()])
         source = Transcript(store, a).observe(payload, arrival=900)
         assert source['ok']
@@ -300,6 +305,16 @@ def test_bound_context_and_delivery_visibility(tmp_path):
         assert not pending['delivery']['complete']
         assert pending['delivery']['results'][0]['state'] == 'incomplete'
         assert pending['delivery']['required_incomplete']
+        assert set(pending['delivery']['results'][0]) == {
+            'result_id', 'tool_call_id', 'tool_name', 'state', 'reason',
+            'source_bytes', 'observation_pending'}
+        failed = delivery.results()[0]
+        failed.update(state='delivered', proof={'delivered': True, 'range_occurrences': []})
+        delivery.put(failed)
+        settled = context_report(store, a, delivery)['delivery']
+        assert settled['results'] == [] and settled['complete']
+        assert settled['latest_batch_count'] == 1 and settled['total_results'] == 1
+        assert delivery.report()['results'][0]['proof']['delivered']
         a.pop('reported_window')
         assert context_report(store, a, delivery)['reported_window'] is None
     finally:

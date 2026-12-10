@@ -144,7 +144,7 @@ def test_commit_boundaries_and_multiple_results(tmp_path, recording_pure):
         store.db.close()
 
 
-def test_compact_agent_report_keeps_all_incomplete_and_latest_batch(tmp_path, recording_pure):
+def test_compact_agent_report_keeps_all_incomplete_without_proofs_or_delivered_batch(tmp_path, recording_pure):
     store = Store(tmp_path / 'store')
     record = record_at(tmp_path)
     try:
@@ -167,11 +167,51 @@ def test_compact_agent_report_keeps_all_incomplete_and_latest_batch(tmp_path, re
         assert report['required_incomplete'] is True
         assert report['incomplete_result_ids'] == [second['result_id']]
         assert not report['complete']
-        assert report['results'][0]['proof']['range_count'] == 1000
-        assert 'range_occurrences' not in report['results'][0]['proof']
-        assert len(json.dumps(report).encode()) < 6000  # A fixture observation, not a production output limit.
+        slim_keys = {'result_id', 'tool_call_id', 'tool_name', 'state', 'reason',
+                     'source_bytes', 'observation_pending'}
+        assert set(report['results'][0]) == slim_keys
+        assert report['latest_batch_count'] == 1
         assert len(owner.report()['results']) == 2
         assert len(owner.report()['results'][0]['proof']['range_occurrences']) == 1000
+        assert 'latest_batch_count' not in owner.report()
+        assert owner.report()['view'] == 'complete operator inventory'
+        # The whole delivered batch disappears, not just its nested proof arrays.
+        for result in owner.results():
+            result.update(state='delivered', batch_id='latest batch')
+            owner.put(result)
+        healthy = owner.report(compact=True)
+        assert healthy['results'] == [] and healthy['complete']
+        assert healthy['latest_batch_count'] == 2 and healthy['total_results'] == 2
+        assert len(json.dumps(healthy)) < 600  # Fixture size, never a production cap.
+        # All 20 incomplete rows survive in order; healthy history is not included.
+        for i in range(20):
+            result = copy.deepcopy(second)
+            result.update(result_id=f'incomplete-{i}', tool_call_id=f'call {i}',
+                          completion_cursor=10 + i, batch_id='incomplete batch')
+            owner.put(result)
+        many = owner.report(compact=True)
+        assert len(many['results']) == 20 and len(many['incomplete_result_ids']) == 20
+        assert many['incomplete_result_ids'] == [f'incomplete-{i}' for i in range(20)]
+        assert all(set(row) == slim_keys for row in many['results'])
+        assert len(json.dumps(many)) < 7000
+        assert len(owner.report()['results']) == 22
+        # A non-required or earlier-turn pending result can be filtered, but must
+        # not erase the full inventory's observation qualification.
+        first.update(required=False, observation_pending=True, observation_reason='whole observation reason')
+        owner.put(first)
+        assert owner.report(compact=True)['observation_reason'] == 'whole observation reason'
+        store.agy_put('source', record['host_uuid'], {'reason': 'source reason'}, record['generation'])
+        assert owner.report(compact=True)['observation_reason'] == 'source reason'
+        # Long identities/reasons/error details stay whole, and null keys remain.
+        special = store.agy_get('result', record['host_uuid'], 'incomplete-19')
+        special.update(reason='long reason ' * 2000, tool_name=None, source_bytes=None,
+                       observation_pending=True, observation_reason='pending detail ' * 100,
+                       original_error={'state': 'error', 'native_error': 'full error ' * 100})
+        owner.put(special)
+        row = next(r for r in owner.report(compact=True)['results'] if r['result_id'] == special['result_id'])
+        assert row['reason'] == special['reason'] and row['tool_name'] is None and row['source_bytes'] is None
+        assert row['original_error'] == special['original_error']
+        assert row['observation_reason'] == special['observation_reason'] and 'proof' not in row
     finally:
         store.db.close()
 
@@ -424,7 +464,9 @@ def test_pending_native_frontier_keeps_queue_and_historical_proofs_separate(tmp_
         report = owner.report(compact=True)
         assert report['required_incomplete'] and not report['complete'] and report['observation_pending']
         assert report['results'][0]['observation_pending']
-        assert report['results'][0]['proof']['delivered']
+        assert report['results'][0]['state'] == 'delivered'
+        assert 'proof' not in report['results'][0]
+        assert owner.report()['results'][0]['proof']['delivered']
         # Once complete observation returns, current residency can be proved again.
         owner.reconcile([], {'ok': True})
         assert not owner.report()['observation_pending'] and owner.report()['complete']
