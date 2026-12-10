@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
 import time
 
@@ -26,6 +25,7 @@ class Note:
     target: str | None
     session: str | None = None
     root_handle: str | None = None
+    parts: list[dict] | None = None
 
     @property
     def sha(self):
@@ -41,74 +41,107 @@ class Note:
         return int(value * 1000) if type(value) in (int, float) and value > 0 else 0
 
 
-def read_json(path):
-    """A missing unused store is empty; a damaged store is never a deletion."""
-    try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"the App note store is not an object: {path}")
-    return value
+def _mark_page_rows(page):
+    """The rows of one Room note page, in whichever container the read returns them."""
+    data = page.get("data", page) if isinstance(page, dict) else page
+    if isinstance(data, dict):
+        for name in ("rows", "marks", "notes", "items", "results"):
+            if isinstance(data.get(name), list):
+                return data[name]
+        items = page.get("items") if isinstance(page, dict) else None
+        return items if isinstance(items, list) else []
+    return data if isinstance(data, list) else []
 
 
-def root_handle(entry):
-    rows = entry.get("entries") or []
-    root = rows[0] if rows else {}
-    selection = root.get("selection") or {}
-    value = selection.get("value")
-    if isinstance(value, dict):
-        for kind in ("node", "subtree", "dock"):
-            if isinstance(value.get(kind), str):
-                return value[kind]
-    return root.get("handle")
+def _page_more(page):
+    """Whether one Room note page names another page after it."""
+    data = page.get("data") if isinstance(page, dict) else None
+    marker = page.get("has_more", page.get("more")) if isinstance(page, dict) else None
+    if marker is None and isinstance(data, dict):
+        marker = data.get("has_more", data.get("more"))
+    return bool(marker)
+
+
+def _page_cursor(page):
+    """The cursor one Room note page names for the next page."""
+    data = page.get("data") if isinstance(page, dict) else None
+    for holder in (page, data):
+        if isinstance(holder, dict):
+            for name in ("next_cursor", "cursor"):
+                if holder.get(name) is not None:
+                    return holder[name]
+    return None
+
+
+def _raise_mark_page(page):
+    """Fail closed on one refused Room note page; a pending migration keeps its own error."""
+    from engine.mark import MarkMigrationPendingError
+    error = page.get("error") if isinstance(page, dict) else None
+    code = error.get("code") if isinstance(error, dict) else error
+    message = error.get("message") if isinstance(error, dict) else page.get("message")
+    if code == "mark_migration_pending" or message == "mark_migration_pending":
+        raise MarkMigrationPendingError(message or "mark_migration_pending")
+    raise RuntimeError(message or code or "the mark store could not be read")
 
 
 # @beacon[
 #   id=opc-memory@app_notes.read_sources,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads all nonempty App notes from the settings-derived active and retained item stores saved views Recent roots and sessions without changing their files or inventing dates from stars.,
+#   comment=Reads every live nonempty App note only through Room.notes(state="live", include_parts=True), paged to the last page, with zero JSON or MarkStore read: turn, session, saved-view, recent-root and program notes keep their existing sources, targets and native sessions, structured mark_note_parts ride along on Note.parts, and each saved/recent view resolves its root_handle from Room.view once per view. An unmigrated store raises MarkMigrationPendingError instead of an empty note list.,
 # ]
-def read_sources(settings=None) -> list[Note]:
-    if settings is None:
-        from oc_history_settings import load
-        settings = load()
-    result = []
-    path = Path(settings.item_favorites_dir) / "index.json"
-    data = read_json(path)
-    # An active entry wins if a damaged/legacy document repeats a retained key.
-    entries = {**data.get("retained", {}), **data.get("stars", {})}
-    for key, entry in entries.items():
-        if not isinstance(entry, dict) or not isinstance(entry.get("note"), str) or not entry["note"].strip():
-            continue
-        identity = refs.item_target(key)
-        target = identity["ref"]
-        label = entry.get("label") if isinstance(entry.get("label"), dict) else {}
-        session = label.get("title") or identity["history_key"]
-        result.append(Note(key, entry["note"], entry, str(path), target, session))
-    path = Path(settings.mark_path("view_saved"))
-    for key, entry in read_json(path).get("entries", {}).items():
-        if isinstance(entry, dict) and isinstance(entry.get("note"), str) and entry["note"].strip():
-            source = key if key.startswith("view:") else "view:" + key
-            result.append(Note(source, entry["note"], entry, str(path), None,
-                               root_handle=root_handle(entry)))
-    path = Path(settings.mark_path("view_roots"))
-    roots = read_json(path).get("roots", [])
-    roots = roots.values() if isinstance(roots, dict) else roots
-    for entry in roots:
-        if isinstance(entry, dict) and isinstance(entry.get("note"), str) and entry["note"].strip():
-            # Saved and Recent copies are independent notes even at the same root.
-            source = "view:recent:" + entry["key"]
-            result.append(Note(source, entry["note"], entry, str(path), None,
-                               root_handle=root_handle(entry)))
-    path = Path(settings.mark_path("session_notes"))
-    for key, entry in read_json(path).get("notes", {}).items():
-        if isinstance(entry, dict) and isinstance(entry.get("note"), str) and entry["note"].strip():
-            source = key if key.startswith("session:") else "session:" + key
-            result.append(Note(source, entry["note"], entry, str(path), source,
-                               source.removeprefix("session:")))
-    return result
+def read_sources(settings=None, *, room=None) -> list[Note]:
+    owned = room is None
+    if owned:
+        from engine.room import Room
+        room = Room.open()
+    try:
+        rows, cursor = [], None
+        while True:
+            page = room.notes(state="live", include_parts=True, limit=100, cursor=cursor)
+            if page.get("ok") is False or page.get("error"):
+                _raise_mark_page(page)
+            rows.extend(_mark_page_rows(page))
+            if not _page_more(page):
+                break
+            cursor = _page_cursor(page)
+        from engine.mark import addresses
+        result, view_roots = [], {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            text = row.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            kind, subject, ident = row.get("subject_kind"), row.get("subject"), row.get("subject_id") or ""
+            target = session = handle = None
+            if kind == "turn":
+                source = addresses.to_wire(subject)
+                identity = refs.item_target(source)
+                target = identity["ref"]
+                session = identity["history_key"]
+            elif kind == "session":
+                source = addresses.to_wire(subject)
+                target = source
+                session = source.removeprefix("session:")
+            elif kind in ("view_saved", "view_recent"):
+                source = ("view:" if kind == "view_saved" else "view:recent:") + ident
+                if ident not in view_roots:
+                    response = room.view(ident)
+                    data = (response.get("data") if isinstance(response, dict) else None) or {}
+                    view_roots[ident] = data.get("root_ref")
+                handle = view_roots[ident]
+            elif kind == "program":
+                source = addresses.to_wire(subject)
+            else:
+                continue
+            result.append(Note(source=source, text=text, entry={"noted": row.get("noted_at")},
+                               path="engine:mark_notes", target=target, session=session,
+                               root_handle=handle, parts=list(row.get("parts") or [])))
+        return result
+    finally:
+        if owned:
+            room.store.close()
 
 
 def view_target(db, handle) -> str | None:
@@ -282,11 +315,45 @@ def inventory(db):
             "l3_docs": sum(row["level"] == 3 for row in rows)}
 
 
+def _structured_partition(note):
+    """Typed mark_note_parts as one exact partition, or None when the note carries no usable parts.
+
+    The parts already carry their authorship, so no label scraping, model classification or
+    independent verification call is needed; `note_verification.admitted` still re-checks the
+    exact covering, the digest and every Dan decision before any L1 word is admitted.
+    """
+    parts = note.parts
+    if not isinstance(parts, list) or not parts:
+        return None
+    spans, cursor = [], 0
+    for part in parts:
+        if not isinstance(part, dict):
+            return None
+        kind, source, text = part.get("kind"), part.get("authorship_source"), part.get("text")
+        if kind not in ("dan", "summary", "overview"):
+            return None
+        if source not in ("human_typed", "writer_structured", "model_verified"):
+            return None
+        if not isinstance(text, str) or not text:
+            return None
+        spans.append({"kind": kind, "start": cursor, "end": cursor + len(text), "text": text,
+                      "typed_kind": kind,
+                      "authorship": {"version": note_verification.VERSION,
+                                     "decision": "confirmed" if kind == "dan" else "not nominated",
+                                     "reason": f"Structured mark_note_parts ({source})."}})
+        cursor += len(text)
+    if cursor != len(note.text) or "".join(p["text"] for p in parts) != note.text:
+        return None
+    return {"spans": spans, "method": "structured_parts", "flagged": False,
+            "verification": {"version": note_verification.VERSION, "sha": note.sha,
+                             "method": "structured_parts", "failure": None}}
+
+
 # @beacon[
 #   id=opc-memory@app_notes.ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Ingests App notes with exact typing and an independent authorship check; keeps all L1 spans and undated L3 summaries while skipping dated L3 summaries past L3's retention window; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
+#   comment=Ingests App notes with exact typing and an independent authorship check; a note carrying structured mark_note_parts is partitioned from those parts directly, never from label/divider scraping or a model classification, while legacy notes keep that path. Keeps all L1 spans and undated L3 summaries while skipping dated L3 summaries past L3's retention window; strictly migrates L1 quotation edges before summaries and reports before and after counts decisions and revoked edges without writing App stores.,
 # ]
 def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=None) -> dict:
     """The CLI's ingest lock covers typing, independent verification and index writes."""
@@ -347,6 +414,10 @@ def ingest(args, cfg, *, notes=None, classifier=None, verifier=None, resolver=No
             if spans:
                 partitions[note.source] = {**previous["partition"], "spans": spans}
                 continue
+        structured = _structured_partition(note)
+        if structured is not None:
+            partitions[note.source] = structured
+            continue
         spans = note_parts.labelled(note.text)
         if spans:
             partitions[note.source] = {"spans": spans, "method": "labels", "flagged": False}
