@@ -161,7 +161,7 @@ def skeleton(case, payloads):
 def fixture(case):
     """Captured skeleton with REGENERATED production framing: the lab-returned positive fixture."""
     raw, origin = accepted_original(case), captured_origin(case)
-    chunks = partition_utf8(raw)
+    chunks = partition_utf8(raw, budget=6000)
     frames = render_chunks(origin, chunks)
     return raw, chunks, origin, frames, skeleton(case, frames)
 
@@ -252,7 +252,7 @@ def captured_pins_hold(case):
     """The unchanged originals, manifests and captured row skeleton agree with their retained pins."""
     spec = CAPTURED[case]
     raw = accepted_original(case)
-    chunks = partition_utf8(raw)
+    chunks = partition_utf8(raw, budget=6000)
     assert manifest_pin(chunks) == ACCEPTED[case][3]
     runs = [run for run in spec["skeleton"] if run[2:] == ("USER_INPUT", "SYSTEM_SDK")]
     assert len(runs) == 1 and runs[0][1] - runs[0][0] + 1 == len(chunks)
