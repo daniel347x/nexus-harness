@@ -69,6 +69,7 @@ import time
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
 from .meta import Meta
+from .msg import Mail
 from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
@@ -185,9 +186,9 @@ class _PieceSlot:
 
 # @beacon[
 #   id=engine@Keeper,
-#   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
+#   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard and standing duties. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes and stepped Meta writes. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -215,6 +216,11 @@ class Keeper:
         from proc_witness import boot_id
         self.closes.boot_id = boot_id()   # startup I/O only; Close.step never reads /proc
         self.clock = clock
+        # The durable mailbox consumer (W2-A §6.7): `meta` and `door` are this keeper's own readers. The mailbox's
+        # tables are admitted at the first pass (`_mail_step`), never here: constructing a keeper only reads, and
+        # `oc.sh engine status` builds one over whatever store it was handed.
+        self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock)
+        self._mail_ready = False
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
         self.number = int(beat["pass"]) if beat else 0
@@ -266,6 +272,7 @@ class Keeper:
             self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at,
                                                                 recover_=recover and not detached,
                                                                 world=seats_world))
+            self._step(report, "mail", lambda: self._mail_step(now))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
             if self._housekeeping_due(now):
@@ -368,6 +375,32 @@ class Keeper:
                         else f"{pending.key}: {receipt.state}")
         return said
 
+    def _mail_step(self, now: float) -> dict:
+        """One bounded mailbox pass in the keeper loop: index-only reads, zero native I/O, launches only.
+
+        ``Keeper._step`` reads ``did``/``errors`` from a mapping, while ``Mail.step`` answers its own four counters,
+        so they are turned into step lines here (and the step is absent from ``report["steps"]`` when nothing moved).
+        """
+        if not self._mail_ready:
+            Mail.ensure(self.store)   # the mailbox's tables, once, at the first pass that steps it
+            self._mail_ready = True
+        summary = self.mail.step(now, world=self.world.get("mail"))
+        if not isinstance(summary, dict):
+            return {"did": [str(summary)] if summary else [], "errors": []}
+        if "did" in summary or "errors" in summary:
+            return summary
+        did: list[str] = []
+        if summary.get("dead_classified"):
+            did.append(f"{summary['dead_classified']} dead attempt(s) classified")
+        if summary.get("overdue_notices"):
+            did.append(f"{summary['overdue_notices']} overdue notice(s)")
+        if summary.get("handover_scanned"):
+            did.append(f"{summary['handover_scanned']} handover review(s) scanned")
+        launched = summary.get("launched") or []
+        if launched:
+            did.append("launched " + ", ".join(str(r) for r in launched))
+        return {"did": did, "errors": []}
+
     def _is_ready(self, now: float) -> bool:
         """Before the first recovery: OpenCode, the Claude host and a Workflowy tab answer (asked every 30 s)."""
         if self.ready:
@@ -460,6 +493,8 @@ class Keeper:
                            "settled once-only record(s) older than 7 days"),
             _RetentionSlot("engine:events", lambda now, after: self._prune_events_step(now, after),
                            f"journal event(s) older than {JOURNAL_DAYS} days"),
+            _RetentionSlot("mail:retention", lambda now, after: self.mail.prune_step(now, after),
+                           "settled mail message(s)"),
         ]
         for role in self.seats.queue_roles():
             slots.append(_PieceSlot(f"seats:queue:{role}", lambda now, r=role: self.seats.prune_queue(r, now)))
