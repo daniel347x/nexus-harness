@@ -6,7 +6,6 @@ predicate is replaced: Room and Meta must supply every asserted field themselves
 from __future__ import annotations
 
 import ast
-from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -176,13 +175,18 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
     with closing(make_meta_store(
         sessions=rows, programs=[{"handle": p, "kind": "full"} for p in programs], tenures=tenures,
     )) as store:
-        real_tenures, calls = index.tenures, []
+        real_tenures, real_grouped, calls, grouped = index.tenures, index.tenures_by_program, [], []
 
         def counted(given_store, program):
             calls.append(program)
             return real_tenures(given_store, program)
 
+        def counted_grouped(given_store):
+            grouped.append(None)
+            return real_grouped(given_store)
+
         monkeypatch.setattr(index, "tenures", counted)
+        monkeypatch.setattr(index, "tenures_by_program", counted_grouped)
         room = room_over(store)
         errors = []
         for boundary, read in (
@@ -190,9 +194,14 @@ def test_batch_sessions_reads_program_tenures_once_no_n_plus_one(monkeypatch):
             ("Room.sessions", lambda: {item["id"]: item for item in room.sessions(limit=20)["items"]}),
         ):
             calls.clear()
+            grouped.clear()
             actual = read()
-            assert Counter(calls) == Counter({program: 1 for program in programs}), (
-                f"{boundary} must read tenures exactly once per distinct program; got {calls!r}"
+            # No N+1 across either generation: a batch spanning several programs takes ONE grouped read of every
+            # program's tenures (P0 #3) and never falls back to per-program reads; a batch of one program reads its
+            # own tenures exactly once (W1-F2b).
+            assert grouped == [None] and not calls, (
+                f"{boundary} must read a multi-program batch's tenures in one grouped read, never per program; "
+                f"got grouped={len(grouped)} per-program={calls!r}"
             )
             assert set(actual) == set(expected)
             for sid, wanted in expected.items():

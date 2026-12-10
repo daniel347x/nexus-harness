@@ -2788,6 +2788,56 @@ def _default_reaping_queue():
         return None
 
 
+class _RoomHealthReading:
+    """Room.health for the reaping line: the last reading, refreshed in the background after TTL_SECONDS.
+
+    ``/api/cards`` and the Claude list ask for it on every poll, and Room.health walks standing roles, close
+    receipts and the watch backlog. A request is answered from the published reading at once (the very first
+    call reads once for that request); a stale reading starts ONE background refresh (P0 #3, 2026-12-10)."""
+    TTL_SECONDS = 5.0
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.at, self.value, self.refreshing = -math.inf, {}, False
+
+    @staticmethod
+    def _read():
+        try:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                return room.health()
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
+            return {}
+
+    def _fill(self):
+        try:
+            value = self._read()
+        except Exception:  # noqa: BLE001 — a refresh never takes the pane down
+            value = {}
+        with self.lock:
+            self.at, self.value, self.refreshing = time.time(), value if isinstance(value, dict) else {}, False
+
+    def get(self):
+        with self.lock:
+            first = self.at == -math.inf
+            start = not self.refreshing and (first or time.time() - self.at >= self.TTL_SECONDS)
+            if start:
+                self.refreshing = True
+        if start and first:
+            self._fill()
+        elif start:
+            try:
+                threading.Thread(target=self._fill, name="reaping-room-health", daemon=True).start()
+            except Exception:  # noqa: BLE001 — a thread that cannot start leaves the last reading standing
+                with self.lock:
+                    self.refreshing = False
+        with self.lock:
+            return self.value
+
+
 def _reaping_status(server_obj, facade):
     """Project Room's close lists to browser counts beside existing resident and watch facts.
 
@@ -2810,10 +2860,15 @@ def _reaping_status(server_obj, facade):
         room_reader = getattr(server_obj, "reaping_health_reader", None)
         if callable(room_reader):
             room_health = room_reader()
-        elif _reaping_reader is not None:
-            from engine.room import Room
-            with Room.open() as room:
-                room_health = room.health()
+        else:
+            reading = getattr(server_obj, "_room_health_reading", None)
+            if reading is None:
+                reading = _RoomHealthReading()
+                try:
+                    server_obj._room_health_reading = reading
+                except (AttributeError, TypeError):
+                    pass
+            room_health = reading.get()
     except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
         pass
     import oc_managers

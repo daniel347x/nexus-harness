@@ -196,7 +196,7 @@ Sources: `scripts/oc_binding.py:row_binding`;
 flowchart LR
     K["Keeper: nominal five-second pass"] --> A["Meta.step part A: OpenCode updated list, active set and bounded backfill"]
     A --> PA["_plan of A's sessions: inputs, turn ends through observe, CF-06 inbox reads; all through the OpenCode server"]
-    PA --> TXA["meta tx A: OpenCode rows and events, meta_cursors.opencode.at and the history's records<br/>committed before any host call"]
+    PA --> TXA["meta tx A: OpenCode rows and events, meta_cursors.opencode.at, the session listing witness<br/>and the history's records, committed before any host call"]
     K --> B["Meta.step part B: Claude Catalog changes, Neon stored changes (never state), NEXUS activity journal"]
     TXA -.->|"A's sessions and events, in memory"| PB
     B --> PB["_plan of B's sessions: inputs and assignments, turn ends, session.closed with _close_fact's decider"]
@@ -205,7 +205,7 @@ flowchart LR
     READ --> KINDS["_read_children: a child is a leg when its stored kind, else this pass's judgment, is socket"]
     READ --> JUDGE["_read_socket and _judge_landing: marker plus attributed episode, against the episodes A committed"]
     PB --> REATTR["_rebind and _reattribute: A's and B's sessions in the same pass"]
-    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor"]
+    PB --> TXB["meta tx B: Claude and Neon rows and events, legs with attributed landings,<br/>programs (A's touched ones bumped), tenures, kinds, every other cursor,<br/>the listing witnesses (listing.programs / listing.sessions)"]
     KINDS --> TXB
     JUDGE --> TXB
     REATTR --> TXB

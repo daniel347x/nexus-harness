@@ -55,6 +55,24 @@ def close_room(room: Room | None) -> None:
             pass
 
 
+# @beacon[
+#   id=opc-pane@listing_revision,
+#   slice_labels=opc-pane,opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Room's O(1) listing revision ({programs_rev, sessions_rev, pauses_rev, combined}) for an App follower to gate its full drains and rebuilds on: two primary-key reads, never PRAGMA data_version, which ticks on the engine heartbeat. None when Room cannot answer or the index is absent, so the caller reads as it always did.,
+# ]
+def listing_revision(room) -> dict | None:
+    """The store's O(1) listing revision, or None when Room cannot answer it (the caller then reads as before)."""
+    if room is None:
+        return None
+    try:
+        answer = room.listing_revision()
+    except ROOM_READ_ERRORS:
+        return None
+    data = answer.get('data') if isinstance(answer, dict) and answer.get('ok') else None
+    return data if isinstance(data, dict) and data.get('present') else None
+
+
 def drain_ok(ans: object) -> bool:
     """Distinguish a clean list, including an empty one, from unavailable coverage."""
     return isinstance(ans, dict) and bool(ans.get("ok")) and isinstance(ans.get("items"), list)

@@ -20,7 +20,10 @@ other rules, still answers by program and by kind (kind_of, computed) and says t
 
 One worker thread does every read, one at a time, off the request thread. An answer is kept by (the newest completed
 build's `until`, the per-session fold marks' derived revision, the normalized request); identical requests in flight
-share one read. No poller here, no store, no
+share one read, and while no other connection has committed since that read (the worker connection's own
+`PRAGMA data_version`, read without blocking) a kept answer is served on the request thread, so steady polls cost the
+worker nothing. A POST waits at most `DEADLINE_SECONDS` before it says the read is still running; the read itself goes
+on and its answer is kept for the next check (P0 #3, 2026-12-10). No poller here, no store, no
 write: a page that follows the ledger (static/tokens.js, while it shows) asks its smallest question again, which is a
 kept answer until the next build, and every answer carries the frontier (`asOf`, `builtAt`) and the builds' measured
 pace (`buildSeconds`), so the page knows when the next one is due.
@@ -63,6 +66,7 @@ ROW_LIMIT = 400              # rows a breakdown lists; the rest fold into "other
 LONG_TRIP = 900              # a round trip over 15 minutes is flagged, never smeared
 MIN_SPAN, MAX_SPAN = 60.0, 3 * 366 * 86400.0
 KEPT_ANSWERS = 64
+DEADLINE_SECONDS = 12.0      # a POST never waits past this behind a fold: it says the read is still running
 NAMES_SECONDS = 3600.0       # a program title read from the boom's index is kept this long
 PACE_BUILDS = 9              # the newest completed builds whose gaps give the ledger's measured pace
 PIVOT_COLUMNS = 24           # columns a pivot keeps; the rest fold into "other (N more)"
@@ -2020,7 +2024,7 @@ class _Job:
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
+#   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. A kept answer is served on the request thread while that connection's data_version says no other writer committed since it was read (the check never blocks behind the worker); a POST never waits past its deadline behind a queued fold. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
 # ]
 class PaneTokens:
     def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
@@ -2034,7 +2038,9 @@ class PaneTokens:
         self.cache = Cache()                             # worker thread only
         self.worker = False
         self.reads = 0                                   # ledger reads done (tests)
-        self._conn = None                                # worker thread only: mode=ro, isolation_level=None
+        self.deadline = DEADLINE_SECONDS
+        self._conn_lock = threading.RLock()              # the worker's connection: its read and the request-thread check
+        self._conn = None                                # mode=ro, isolation_level=None
         self._conn_id = None
         self._data_version = None
         self._last_revision = None
@@ -2045,10 +2051,42 @@ class PaneTokens:
             self._lib = _Lib()
         return self._lib
 
+    def _kept(self, revision, key):
+        """The kept answer for ``key`` at ``revision``, moved to the end under the one lock; None when absent."""
+        with self.lock:
+            answer = self.kept.get((revision, key))
+            if answer is not None:
+                self.kept.move_to_end((revision, key))
+            return answer
+
+    def _unchanged(self):
+        """Whether no other connection has committed since the worker's last read.
+
+        Reads the worker connection's own ``PRAGMA data_version`` (per connection, so the one valid comparison) under
+        a non-blocking acquire: while a fold holds the connection this answers False at once instead of waiting."""
+        if not self._conn_lock.acquire(blocking=False):
+            return False
+        try:
+            return (self._conn is not None and self._data_version is not None
+                    and self._conn.execute('PRAGMA data_version').fetchone()[0] == self._data_version)
+        except sqlite3.Error:
+            return False
+        finally:
+            self._conn_lock.release()
+
     def answer(self, body, gone=None, wait=0.5):
         """One request → (HTTP code, payload), or None when the page went away while it waited (the read goes on)."""
         plan_ = plan(body)
         key = plan_['key'] + ('|refresh' if plan_['refresh'] else '')
+        if not plan_['refresh'] and self._unchanged():
+            # The ledger has not changed since the worker's last read: the kept answer is exact, and it is served
+            # on the request thread, never behind the worker or a fold (P0 #3, 2026-12-10).
+            with self.lock:
+                revision = self._last_revision
+            if revision is not None:
+                kept = self._kept(revision, plan_['key'])
+                if kept is not None:
+                    return 200, {**kept, 'servedAt': int(self.clock() * 1000), 'cacheHit': True}
         with self.lock:
             job = self.jobs.get(key)
             if job is None:
@@ -2058,9 +2096,15 @@ class PaneTokens:
             if not self.worker:
                 self.worker = True
                 self.start(self._run)
+        deadline = time.monotonic() + self.deadline
         while not job.done.wait(wait):
             if gone is not None and gone():
                 return None
+            if time.monotonic() >= deadline:
+                # The read goes on and its answer is kept for the next check; this request does not hold a POST
+                # behind a fold (the 78 s and 216 s waits of 2026-12-10).
+                return 503, {'schemaVersion': SCHEMA, 'status': 'working', 'cacheHit': False,
+                             'error': 'the Tokens read is still running; the next check will answer it'}
         code, payload, hit = job.reply
         return code, {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
 
@@ -2071,7 +2115,8 @@ class PaneTokens:
                     self.ready.wait(timeout=3600)
                 key, job = self.queue.popleft()
             try:
-                reply = self._read(job.plan)
+                with self._conn_lock:      # the one connection: a fold holds it; a request-thread check never waits
+                    reply = self._read(job.plan)
             except TokensError as error:
                 reply = (error.code, self._failure(str(error)), False)
             except sqlite3.Error as error:
@@ -2086,14 +2131,15 @@ class PaneTokens:
             job.done.set()
 
     def _close_conn(self):
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._conn = None
-            self._conn_id = None
-            self._data_version = None
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._conn = None
+                self._conn_id = None
+                self._data_version = None
 
     def _connection(self, path):
         resolved = path.resolve()
@@ -2116,22 +2162,23 @@ class PaneTokens:
         conn = self._connection(path)
         dv = conn.execute('PRAGMA data_version').fetchone()[0]
         if not plan_['refresh'] and dv == self._data_version and self._last_revision is not None:
-            kept_key = (self._last_revision, plan_['key'])
-            if kept_key in self.kept:
-                self.kept.move_to_end(kept_key)
-                return 200, self.kept[kept_key], True
+            kept = self._kept(self._last_revision, plan_['key'])
+            if kept is not None:
+                return 200, kept, True
         conn.execute('BEGIN')
         try:
             dv_in_tx = conn.execute('PRAGMA data_version').fetchone()[0]
             frontier = _frontier(conn)
             retention = _retention_key(conn)
             revision = (frontier[0], retention)
-            self._data_version = dv_in_tx
-            self._last_revision = revision
+            with self.lock:
+                self._data_version = dv_in_tx
+                self._last_revision = revision
             kept_key = (revision, plan_['key'])
-            if not plan_['refresh'] and kept_key in self.kept:
-                self.kept.move_to_end(kept_key)
-                return 200, self.kept[kept_key], True
+            if not plan_['refresh']:
+                kept = self._kept(revision, plan_['key'])
+                if kept is not None:
+                    return 200, kept, True
             started = time.monotonic()
             answer = compute(conn, plan_, self.cache, self.lib, self.clock, frontier=frontier, retention=retention)
             answer['readSeconds'] = round(time.monotonic() - started, 3)
@@ -2142,11 +2189,12 @@ class PaneTokens:
                     conn.execute('ROLLBACK')
             except sqlite3.Error:
                 self._close_conn()
-        for old in [k for k in self.kept if k[0] != revision]:
-            del self.kept[old]
-        self.kept[kept_key] = answer
-        while len(self.kept) > KEPT_ANSWERS:
-            self.kept.popitem(last=False)
+        with self.lock:
+            for old in [k for k in self.kept if k[0] != revision]:
+                del self.kept[old]
+            self.kept[kept_key] = answer
+            while len(self.kept) > KEPT_ANSWERS:
+                self.kept.popitem(last=False)
         return 200, answer, False
 
     @staticmethod

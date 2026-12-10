@@ -136,7 +136,7 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence and Store.reader never migrates.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence and Store.reader never migrates.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -1014,3 +1014,14 @@ class Room:
                                   "reset": bool(since > 0 and floor is not None and since < floor - 1)},
                             items=items, coverage={"store": "ok"}, more=more,
                             cursor=str(items[-1]["id"] if more else head))
+
+    # @beacon[
+    #   id=engine-room@Room.listing_revision,
+    #   slice_labels=opc-room-api,opc-engine,opc-programs,
+    #   kind=ast,
+    #   comment=The program and session listings' O(1) change witness (index.listing_revision): two index counters that move only when a write a listing can show lands, never on the engine heartbeat or desk, seat and allocator writes. The App's followers gate full drains and rebuilds on it, so an idle store costs one primary-key read.,
+    # ]
+    @_query
+    def listing_revision(self) -> dict:
+        """What a program or session listing can show: counters that move only when that changes (never a heartbeat)."""
+        return self._answer(data=index.listing_revision(self.store), coverage={"store": "ok"})
