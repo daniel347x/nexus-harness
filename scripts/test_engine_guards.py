@@ -61,8 +61,9 @@ ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
           "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
 # W2-A P1's closed cross-module outbox allowlist: the Strand's own loss record with its notice, and no other pair.
-# Later units add their own pair when they land; nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg")})
+# W4-A P8 adds the tenure authority's own handover notice pair: seats_tenures bind + its notice in one transaction.
+# Nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg"), ("seats", "msg")})
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -414,7 +415,7 @@ WRITE_VERBS = {"edit", "etch", "capture", "point.capture", "append_note", "prepe
                "interrupt", "resume", "fork", "start", "stop", "archive", "forget", "tag.batch", "add", "remove"}
 WRITERS_BY_NAME = {"record_steer", "WorkflowyHTTP", "edit_note", "write_note", "oc_prompt", "oc_create_session",
                    "oc_delete", "oc_fork", "oc_interrupt"}
-META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures",
+META_TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs",
                "meta_records", "meta_retypes", "meta_session_closes")
 
 
@@ -1205,9 +1206,9 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1: the mailbox and the Strand own their code, and ("strand", "msg") is W2-A's only cross-module pair."""
+    """§6.1: the mailbox and the Strand own their code; W2-A's pair and W4-A's tenure pair are the only crossings."""
     assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
-    assert OUTBOX_WRITES == frozenset({("strand", "msg")})
+    assert OUTBOX_WRITES == frozenset({("strand", "msg"), ("seats", "msg")})
 
 
 @pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",
@@ -1220,3 +1221,154 @@ def test_w2a_seats_never_imports_the_mailbox_or_the_strand(tmp_path, line):
     (seats / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     found = seats_imports_meta_or_switchboard(engine)
     assert found and all(item.startswith("seats/planted.py:1 ") for item in found)
+
+
+# ---------------------------------------------------------------- W4-A P8: retired storage must be unreachable
+
+RETIRED_REGISTRY_NAMES = frozenset({
+    "sessions_archive", "sessions_archive_version", "close_part", "move_closed_rows", "cached_registry",
+    "registry_from_note", "registry_rows", "read_registry", "live_registry",
+})
+W4A_EXEMPT_FILES = ("scripts/engine/seats/tenures_backfill.py",)   # Tier 3(a): the one-time migration reader
+
+
+def _w4a_production_files(root: Path):
+    """Every production Python file beneath the repository's ``scripts/`` and ``transcription-pane/`` trees."""
+    for folder in (root / "scripts", root / "transcription-pane"):
+        for path in python_files(folder):
+            relative = path.relative_to(root).as_posix()
+            if path.name.startswith("test_") or "fixtures" in path.parts or relative in W4A_EXEMPT_FILES:
+                continue
+            yield path, relative
+
+
+def _inside_a_classifier(node, parents, relative: str):
+    """Whether ``node`` sits inside a pure non-authority node-skip classifier (Tier 3(b))."""
+    while node in parents:
+        node = parents[node]
+        if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and relative == "scripts/oc_view_story.py" and node.name == "_registry_fixture"):
+            return True
+    return False
+
+
+def retired_registry_or_archive_readers(root: Path) -> list[str]:
+    """W4A-1: no production file names a retired registry/archive reader or an archive authority key."""
+    found = []
+    for path, relative in _w4a_production_files(root):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        for node in ast.walk(tree):
+            if _inside_a_classifier(node, parents, relative):
+                continue
+            word = (node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute)
+                    else node.name if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else None)
+            if word in RETIRED_REGISTRY_NAMES:
+                found.append(f"{relative}:{node.lineno} {word}")
+            if isinstance(node, ast.ImportFrom):
+                found.extend(f"{relative}:{node.lineno} imports {alias.name}"
+                             for alias in node.names if alias.name in RETIRED_REGISTRY_NAMES)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in (
+                    "sessions_archive", "sessions_archive_version"):
+                found.append(f"{relative}:{node.lineno} archive authority key")
+    return found
+
+
+def meta_tenures_outside(root: Path) -> list[str]:
+    """W4A-2: the retired Meta tenure table is named only by its own migration history."""
+    found = []
+    for path, relative in _w4a_production_files(root):
+        if relative == "scripts/engine/meta/index.py":
+            continue   # Tier 3(d): SCHEMA step 1's CREATE and the DROP that retires it
+        if "meta_tenures" in path.read_text(encoding="utf-8", errors="replace"):
+            found.append(f"{relative} names meta_tenures")
+    return found
+
+
+def manager_session_config_readers(root: Path) -> list[str]:
+    """W4A-3: no production file pairs the shared JSON config loader with the retired manager_session key."""
+    found = []
+    for path, relative in _w4a_production_files(root):
+        if relative in ("scripts/oc_common.py", "scripts/oc_backend.py"):
+            continue   # Tier 3(c): the loader, CONFIG_PATH, and the preserved Claude settings
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        loader = key = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "oc_common":
+                loader = loader or any(alias.name in ("load_config", "save_config") for alias in node.names)
+            if isinstance(node, ast.Call):
+                name = (node.func.attr if isinstance(node.func, ast.Attribute)
+                        else node.func.id if isinstance(node.func, ast.Name) else None)
+                owner = (getattr(node.func.value, "id", None)
+                         if isinstance(node.func, ast.Attribute) else None)
+                if name in ("load_config", "save_config") and owner in (None, "oc_common"):
+                    loader = True       # a bare call is this file's own or oc_common's, never another loader
+            if isinstance(node, ast.Constant) and node.value == "manager_session":
+                key = True
+        if loader and key:
+            found.append(f"{relative} pairs the shared config loader with manager_session")
+    return found
+
+
+def outbox_and_isolation_intact(engine: Path) -> list[str]:
+    """W4A-4: the tenure handover outbox pair is admitted and Guards #1–#7 still hold on this tree."""
+    found = []
+    if ("seats", "msg") not in OUTBOX_WRITES:
+        found.append("OUTBOX_WRITES lacks ('seats', 'msg')")
+    found.extend(foreign_writes(engine))
+    found.extend(meta_imports_control(engine))
+    found.extend(meta_writes_workflowy(engine))
+    found.extend(seats_imports_meta_or_switchboard(engine))
+    return found
+
+
+def test_w4a_retired_registry_readers_absent_and_planted_bite(tmp_path):
+    """P8.1/P8.2 W4A-1: the joined repository is clean and a planted reader is named."""
+    assert retired_registry_or_archive_readers(REPO) == []
+    sample = tmp_path / "scripts"
+    (sample / "engine" / "seats").mkdir(parents=True)
+    (tmp_path / "transcription-pane").mkdir()
+    (sample / "planted.py").write_text(
+        "sessions_archive = None\n"
+        "from oc_common import registry_from_note\n"
+        "move_closed_rows = lambda *a: None\n"
+        "def f():\n    return cached_registry(None, '')\n", encoding="utf-8")
+    found = retired_registry_or_archive_readers(tmp_path)
+    assert found and all(item.startswith("scripts/planted.py:") for item in found), found
+    assert any("sessions_archive" in item for item in found)
+    assert any("registry_from_note" in item for item in found)
+
+
+def test_w4a_meta_tenures_retired_and_planted_bites(tmp_path):
+    """P8.1/P8.2 W4A-2: the joined repository is clean and a planted literal is named."""
+    assert meta_tenures_outside(REPO) == []
+    sample = tmp_path / "scripts"
+    sample.mkdir()
+    (tmp_path / "transcription-pane").mkdir()
+    (sample / "planted.py").write_text("SQL = 'DROP TABLE meta_tenures'\n", encoding="utf-8")
+    assert meta_tenures_outside(tmp_path) == ["scripts/planted.py names meta_tenures"]
+
+
+def test_w4a_manager_session_config_readers_absent_and_planted_bite(tmp_path):
+    """P8.1/P8.2 W4A-3: no live config read/write of manager_session; a planted pairing is named."""
+    assert manager_session_config_readers(REPO) == []
+    sample = tmp_path / "scripts"
+    sample.mkdir()
+    (tmp_path / "transcription-pane").mkdir()
+    (sample / "planted.py").write_text(
+        "from oc_common import save_config\n"
+        "def stamp():\n    save_config({'manager_session': '381'})\n", encoding="utf-8")
+    assert manager_session_config_readers(tmp_path) == [
+        "scripts/planted.py pairs the shared config loader with manager_session"]
+
+
+def test_w4a_outbox_pair_admitted_and_planted_foreign_write_bites(planted):
+    """P8.1/P8.2 W4A-4: the tenure pair is admitted, the repository holds, and a planted crossing is named."""
+    assert ("seats", "msg") in OUTBOX_WRITES
+    assert outbox_and_isolation_intact(ENGINE) == []
+    engine = planted / "scripts" / "engine"
+    (engine / "meta" / "planted.py").write_text(
+        "def steal(store):\n    with store.write('seats') as tx:\n        tx.execute('INSERT INTO seats_x VALUES (1)')\n",
+        encoding="utf-8")
+    found = foreign_writes(engine)
+    assert any("planted.py" in item for item in found), found

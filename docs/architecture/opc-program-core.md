@@ -158,8 +158,8 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | Native session ID and backend | Existing runtime launch owner | `row_binding`, backend adapters, `seat_turn` | Typed identity and ID grammar | Which runtime owns the execution, not that its output landed |
 | Program, socket, parent and Conductor launch relationships | `vocab.opencode`, `claude`, `antigravity`; native metadata or host records | `RunningOwners`, `session_socket`, Meta feeds | Typed fields | Attribution and assigned destination; unstamped sockets remain unknown |
 | Lifetime class and accounting owner | `session_kinds` registry resolved by `vocab` at every managed start | `vocab.class_of`, `metadata_of`, `SessionView.lifetime_class`, `Meta.claims`; usage readers consume birth attribution | Typed birth facts | Intended lifetime and accounting attribution; unstamped class reads `unknown` |
-| Numbered Conductor binding | `oc_launch.bind_row`; `program_interface.sessions` in the root | `oc_registry.read_registry`, `conductor_now` | YAML fields; backend-specific binding validation | Which session holds a tenure; `closed` is not native death |
-| Archived Conductor rows | `oc_registry.move_closed_rows`; chained archive parts | Shared full registry reader | YAML rows and revision-keyed history | Historical identity; copy/readback precedes root removal |
+| Numbered Conductor binding | `tenures.bind` into `seats_tenures`; the root's `program_interface.sessions` is only the bounded one-way human mirror | `Room.tenures`, `conductor_now` | Typed row (`scope`, `role`, `number`, `sub_ordinal`, `version`) plus a raw mirror row | Which session holds a tenure; `state='open'` is the authority and `closed` is not native death |
+| Archived Conductor rows | `tenures_backfill` (one-time, idempotent) into `seats_tenures`; frozen pre-cutover archive parts stay history | `Room.tenures` | Typed rows; frozen YAML/Dock parts | Historical identity; the backfill is parity-checked and never revives a retired holder |
 | Canonical ConductorState | Root `program_interface.state`, else exact direct-child title | `oc_registry.state_record`, bookkeeping and legacy readers | Typed pointer; title fallback; parsed YAML | Which authored state page to read |
 | `in_flight` socket, `session_id`, status | Conductor or bookkeeping state phases | `project_state`, start reconciliation; legacy steer placement | Structured authored YAML; steer uses regex and agent matching | Assignment and accepted start evidence, not present runtime activity |
 | `DISPATCHED`, `RESULT`, `PARTIAL` in a title | Socket author and result author | Historical kind classifier and bookkeeping row classifier | Anchored text fallback | Legacy artifact classification; not Meta's landing test |
@@ -182,7 +182,9 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
-`scripts/oc_registry.py:read_registry,state_record,move_closed_rows`;
+`scripts/engine/seats/tenures.py:bind,end,holder,history`; `scripts/engine/room.py:tenures`;
+`scripts/engine/seats/mirror.py:reconcile_mirror`; `scripts/engine/seats/tenures_backfill.py:plan_backfill,apply_backfill`;
+`scripts/oc_registry.py:state_record`;
 `scripts/engine/meta/vocab.py:Start,lifetime_class,class_of,opencode,claude,antigravity`;
 `scripts/engine/meta/rules.py:RunningOwners,session_socket,conductor_now,leg_status,socket_marks,landing_attribution,landing_counts`;
 `scripts/engine/meta/holds.py:decider,claims_of`; `scripts/engine/meta/opencode.py:observe`;
@@ -195,6 +197,7 @@ Sources: `scripts/oc_binding.py:row_binding`;
 ```mermaid
 flowchart LR
     K["Keeper: nominal five-second pass"] --> A["Meta.step part A: OpenCode updated list, active set and bounded backfill"]
+    A --> MIR["seats/mirror.reconcile_mirror (W4-A): adopt forward root rows, repair the ≤2-row human mirror"]
     A --> PA["_plan of A's sessions: inputs, turn ends through observe, CF-06 inbox reads; all through the OpenCode server"]
     PA --> TXA["meta tx A: OpenCode rows and events, meta_cursors.opencode.at and the history's records<br/>committed before any host call"]
     K --> B["Meta.step part B: Claude Catalog changes, Neon stored changes (never state), NEXUS activity journal"]
@@ -380,7 +383,7 @@ have no automatic retention deletion here; Meta's hourly kinds-and-carriers writ
 in 500-row `ap`-ordered steps over one hourly snapshot's compact carrier map. Per-program
 diary and shape files are rebuildable exports, not decision inputs.
 
-Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping`;
+Sources: `scripts/engine/keeper.py:Keeper.run_pass,run,_housekeeping,_mirror_step`;
 `scripts/engine/meta/__init__.py:Meta.step,_plan,_parked,_forgotten_outside_history,_history_facts,_records,_read_children,_read_socket,_judge_landing,_reattribute,_rebind,_rehydrate,_fresh_program,claims,admit_holds,housekeeping,_close_fact,_socket_legs`;
 `scripts/engine/meta/feeds.py:read_journal,WorkflowyRecords,ServerOpenCode,HostHolds`;
 `scripts/engine/meta/index.py:SCHEMA,session_changes,drop,prune`;
@@ -509,7 +512,7 @@ default; `_step_sockets` forwards optional `next.record_kind` defaulting to
 leg preparation; `Runtime.create_dock` stamps `note`), `oc_seal.capture` (`log`
 default), `WorkflowyDoor.create` (`log`), `ObserverRecovery._publish_page`
 (`log` on program recovery pages; the master recovery index outside programs
-remains untyped), `oc_registry._archive` and `close_part` (`log`),
+remains untyped),
 `oc_html.open_report` (`human`), `oc_seat.fork_receipt` (`socket`) and
 `cmd_report` (`human`), `oc_archive_cut.apply_cut` (`scope` and `note`),
 `oc_optimizer._capture` (`socket`), `oc_view_research._capture_socket`

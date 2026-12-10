@@ -32,7 +32,11 @@ from zoneinfo import ZoneInfo
 import oc_history_settings
 from oc_archive_inventory import DOCK_TAGS, WORKING, decode_record, inventory_row, leading_ap, title, unix_time
 from oc_common import cap_line, cap_list, prose_flag
-from oc_registry import ARCHIVE_KEY
+
+# W4-A P8: the typed child record key of the pre-cutover Conductor sessions archive. Its rows now live in
+# seats_tenures, and the node stays a frozen history fixture, so the freeze planner must still recognise it; the
+# key lives here because oc_registry no longer owns an archive reader.
+ARCHIVE_KEY = "conductor_sessions_archive"
 
 UNKNOWN_VERB = "unknown_operation"  # NEXUS mcp_api_registry: a verb the running daemon does not know
 UNKNOWN_PARAMETER = "forbidden_parameter"  # NEXUS validate_params: a parameter the running daemon does not know

@@ -72,10 +72,14 @@ import time
 
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
-from .meta import Meta
+import oc_binding
+
+from .meta import Meta, index
+from .meta.holds import decider as _decider
 from .msg import Mail
 from .room import Room
-from .seats import KEEP_DAYS, Seats, health, policy
+from .seats import KEEP_DAYS, Seats, health, policy, tenures
+from .seats import mirror as _seats_mirror
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
                     RetentionStep, Store, step_retention_delete)
 from .switchboard import Switchboard, actions, commitments, return_actions, watches, owned_watch_counts
@@ -118,6 +122,43 @@ def _gone(session: str) -> bool:
 def _ready() -> str | None:
     from oc_standing import readiness
     return readiness()
+
+
+class _LiveWorkflowy:
+    """The mirror step's production Workflowy port: one daemon call at a time, opened per call.
+
+    The keeper's pass is synchronous, so this is the same bridge as ``engine/switchboard/mirror.py:WorkflowyDoor._call``:
+    a private loop runs the daemon's async client under a bound, and the pass's ``PassDeadline`` still bounds the step.
+    Tests never reach it: a ``world`` handed to the keeper names its own doubles."""
+
+    def _call(self, operation):
+        import asyncio
+
+        async def go():
+            from oc_common import WorkflowyHTTP
+            async with WorkflowyHTTP() as wf:
+                return await operation(wf)
+        return asyncio.run(asyncio.wait_for(go(), 90))
+
+    def read_note(self, handle: str):
+        return self._call(lambda wf: wf.read_note(handle))
+
+    def call(self, family: str, verb: str, params: dict | None = None):
+        return self._call(lambda wf: wf.call(family, verb, params))
+
+
+def _claims_open(row: dict) -> bool:
+    """A raw mirror row's own claim; a row with no state is the open one (the root's historical shape)."""
+    state = row.get("state")
+    return state is None or str(state).strip().lower() in ("running", "open")
+
+
+def _program_scope(value) -> str:
+    """An observation's key (``[ap:P]``) as the canonical program scope; an existing scope is kept."""
+    text = str(value or "").strip()
+    if text.lower().startswith("program:"):
+        return text
+    return f"program:{text}"
 
 
 @dataclass
@@ -192,7 +233,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. After Meta's read-only look, adopt forward Workflowy root rows and repair the bounded two-row human mirror one way through engine.seats.mirror.reconcile_mirror, then admit the handover close a committed retired Conductor's immediate teardown missed. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -263,6 +304,8 @@ class Keeper:
         with pass_deadline(reach):
             self._step(report, "intents", lambda: self._settle(now))
             self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
+            # W4-A P8 (§6.2): the one place the human mirror is adopted/revised, immediately after Meta's look.
+            self._step(report, "mirror", lambda: self._mirror_step(now))
             self._step(report, "holds", lambda: self.meta.admit_holds(now))   # P3 E1.5: inert until the host lists hold
             self._step(report, "closes", lambda: self._close_pass(now))
             self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
@@ -302,6 +345,92 @@ class Keeper:
         result = self.closes.step(now=now, read_watches=lambda: owned_watch_counts(store=self.store))
         return {"did": [f"{name.replace('_', ' ')} {count}" for name, count in result.items()
                         if name != "errors" and count], "errors": result["errors"]}
+
+    def _mirror_step(self, now: float) -> dict:
+        """Adopt/repair the one-way human mirror after Meta's look, then admit retired handovers' teardown."""
+        observations = dict(getattr(self.meta, "last_mirror_observations", None) or {})
+        wf, _ = self._mirror_port()
+        result = _seats_mirror.reconcile_mirror(
+            self.store, self.seats.roles, self.meta, wf, observations=observations,
+            mail_send=self.mail.send, now=now)
+        did = []
+        if result.adopted:
+            did.append(f"adopted {result.adopted} unmirrored tenure(s) from a Workflowy root")
+        if result.repaired:
+            did.append(f"repaired {result.repaired} root mirror(s)")
+        did.extend(result.conflicts)
+        errors = list(result.errors)
+        did.extend(self._mirror_lost_open(observations))
+        did.extend(self._mirror_handover_backstop(now, errors))
+        return {"did": did, "errors": errors}
+
+    def _mirror_port(self):
+        """The pass's Workflowy port: the world's double, else the live daemon outside a test world."""
+        wf = self.world.get("wf") or self.world.get("workflowy")
+        if wf is not None:
+            return wf, None
+        if self.world:          # a world handed to this keeper names its own doubles: never live I/O in tests
+            return None, None
+        return _LiveWorkflowy(), None
+
+    def _mirror_lost_open(self, observations: dict) -> list[str]:
+        """Say when a root lost its open tenure's row while a retired row still claims to run it (P8.5/F4)."""
+        said = []
+        for handle, rows in (observations or {}).items():
+            observed = [row for row in (rows or ()) if isinstance(row, dict)]
+            if not observed:
+                continue
+            holder = tenures.holder(self.store, self.seats.roles, "conductor", scope=_program_scope(handle))
+            if holder is None:
+                continue
+            if any(str(row.get("number")) == str(holder.number)
+                   and oc_binding.row_session_id(row) == holder.session for row in observed):
+                continue
+            stale = next((row for row in observed
+                          if _claims_open(row) and str(row.get("number")) != str(holder.number)), None)
+            if stale is None:
+                continue
+            said.append(f"mirror_conflict: {handle} root mirror omits open tenure -{holder.number:03d} "
+                        f"({holder.session}) while -{int(stale.get('number') or 0):03d} claims open; "
+                        "repaired one-way")
+        return said
+
+    def _mirror_handover_backstop(self, now: float, errors: list) -> list[str]:
+        """Admit the teardown a committed handover's immediate close may never have reached (level-triggered)."""
+        try:
+            self.closes.ensure(self.store)
+            rows = self.store.read(
+                "SELECT scope, number, session FROM seats_tenures "
+                "WHERE scope LIKE 'program:%' AND state='ended' AND ending='handed_over'")
+        except Exception as error:  # noqa: BLE001 — an unreadable store is said, never fatal to the pass
+            errors.append(f"handover backstop: {type(error).__name__}: {' '.join(str(error).split())[:160]}")
+            return []
+        said = []
+        for row in rows:
+            sid = row["session"]
+            try:
+                if index.session(self.store, sid) is None:
+                    continue    # not indexed: no card generation, and nothing proved about its teardown
+                closed, _more, _cursor = self.closes.list(self.store, session_id=sid, limit=1)
+                if closed:
+                    continue    # a close of any mode already covers this session
+                view = self.meta.session(sid, index_only=True)
+                generation = view.generation
+                if generation is None:
+                    generation = ((view.assessment or {}).get("identity") or {}).get("generation")
+                if generation is None and sid.startswith("ses_"):
+                    generation = 0
+                if not isinstance(generation, int) or isinstance(generation, bool) or generation < 0:
+                    said.append(f"handover backstop: {sid} has no resolvable generation; left for a later pass")
+                    continue
+                self.closes.admit(sid, generation=generation, mode="handover",
+                                  decider=_decider("dan", f"retired Conductor -{int(row['number']):03d}"),
+                                  now=now, dispatch=False)
+                said.append(f"handover close admitted for {sid} (retired Conductor -{int(row['number']):03d})")
+            except Exception as error:  # noqa: BLE001 — one unreachable session never stops the step
+                errors.append(f"handover backstop {sid}: {type(error).__name__}: "
+                              f"{' '.join(str(error).split())[:160]}")
+        return said
 
     def run(self, *, passes: int | None = None, sleep=time.sleep, out=None) -> None:
         """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``)."""
@@ -550,7 +679,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, the Meta session index, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""
