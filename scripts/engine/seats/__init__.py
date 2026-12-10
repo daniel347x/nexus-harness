@@ -208,7 +208,7 @@ class Seats:
     #   id=engine-seats@housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
+    #   comment=Seats retention: prunes each role queue (prune_queue inside queue.edit), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece one per pass.,
     # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old

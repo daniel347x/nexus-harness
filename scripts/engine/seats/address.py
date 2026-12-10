@@ -152,7 +152,7 @@ def tenure_of(store, handle: str) -> Tenure | None:
 
 # @beacon[
 #   id=engine-seats@address_resolve,
-#   slice_labels=opc-engine,opc-addressing,
+#   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance. Closed holders stay LIVE and resumable, ended newest holders never revive predecessors, silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None.,
 # ]
@@ -244,7 +244,7 @@ def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: 
 
 # @beacon[
 #   id=engine-seats@address_deliver,
-#   slice_labels=opc-engine,opc-addressing,
+#   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door. Refuses non-role addresses (including literal manager) and unheld roles.,
 # ]

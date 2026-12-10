@@ -122,6 +122,12 @@ def lost_jobs(get: Callable, now_ms: float, grace_s: float = GRACE_S) -> list[Lo
     return losses
 
 
+# @beacon[
+#   id=oc-strands@held_notices,
+#   slice_labels=opc-basic,opc-data-questions,
+#   kind=ast,
+#   comment=Read OpenCode background-shell notices queued in opencode.db session_inbox with resume:false so oc_strands.sweep can detect sessions waiting on lost shell completions.,
+# ]
 def held_notices(db: Path, now_ms: float, grace_s: float = GRACE_S) -> list[Loss]:
     """Background-shell notices OpenCode admitted to a session's inbox with resume:false (its boot recovery after a
     restart) and no run has taken yet. Read-only on OpenCode's database; a missing table or column is Unreadable."""
@@ -330,6 +336,12 @@ class Report:
     first_run: bool = False
 
 
+# @beacon[
+#   id=oc-strands@sweep,
+#   slice_labels=opc-basic,opc-data-map,
+#   kind=ast,
+#   comment=Run one oc-strands pass over OpenCode sessions: settles earlier wake ledger entries, detects lost-shell sessions from Room and held_notices, records wake messages in strands/ledger.json before sending, reconciles by exact message id, and writes strands/last.json (report-only when wake=False).,
+# ]
 def sweep(*, wake: bool = True, quiet: bool = False, out: Callable[[str], None] = print,
           opencode: OpenCode | None = None, now: Callable[[], float] = time.time, state: Path = STATE,
           grace_s: float = GRACE_S, baseline_all: bool = False) -> Report:

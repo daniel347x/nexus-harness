@@ -629,7 +629,7 @@ def agy_in_flight(record):
 
 # @beacon[
 #   id=oc-freeze@live_sessions,
-#   slice_labels=opc-basic,opc-archive,opc-room-api,
+#   slice_labels=opc-basic,opc-archive,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Acquire canonical program members and lifecycle through Room (paged room.program plus room.session for extra bound registry IDs), then join exact-SID native durability, incident and pending-work diagnostics (claude_in_flight, agy_in_flight, OpenCode running shells). Unknown Room state or silent coverage preserves the conservative cut-hold Boolean (live=True with unclear/unknown why and readable=False) so cuts never proceed blind.,
 # ]

@@ -808,7 +808,7 @@ def _episode(card):
 
 # @beacon[
 #   id=program-cards@ProgramCards,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-data-map,
 #   kind=ast,
 #   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict raw previous-card reads and verified atomic publication; failed preservation propagates even for a missing copy source. Cache-only healing never overwrites newer data, resume stamps remain exact and say how they came (resumed_how), and cheap display_card reads show old finished cards as done without persisting that view. The one writer of the record's local-only typed sections (U04: stop, typed_wait, milestone), which every write, sync and resume carries and the note never renders. No polling or liveness fetching.,
 # ]

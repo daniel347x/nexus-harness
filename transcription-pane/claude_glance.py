@@ -175,7 +175,7 @@ class _Transcript:
 
 # @beacon[
 #   id=opc-pane@glance_from_room_turns,
-#   slice_labels=opc-pane,opc-room-api,
+#   slice_labels=opc-pane,
 #   kind=ast,
 #   comment=Project a read-only Room.turns answer into the Claude glance schema (messages, normalized tool previewData, room read mode) when no local JSONL transcript exists; unavailable copies disclose their error cleanly.,
 # ]

@@ -123,7 +123,7 @@ def _refresh_level_caches(db, cfg: dict | None, levels: list[int]) -> list[int]:
 
 # @beacon[
 #   id=opc-memory@prune_expired,
-#   slice_labels=opc-memory,opc-memory-time,opc-desk-rulings,
+#   slice_labels=opc-memory,opc-memory-time,opc-desk-rulings,opc-stores,
 #   kind=ast,
 #   comment=Deletes whole aged-out documents above level 1 across docs, chunks, vec, external FTS5, edges and embedding_docs under the configured per-level retention_days windows (default L2 730d, L3 180d, L5 730d), bumps vec_generation and refreshes pruned levels' vectors/ caches so aged-out rows leave the search cache too.,
 # ]

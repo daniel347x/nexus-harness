@@ -268,9 +268,9 @@ def _dump(value: Any) -> str:
 
 # @beacon[
 #   id=engine@Store,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); close() (or dropping the store: its authorizer holds it weakly) closes the file at once; schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy. Any thread may use it, whichever opened it: one connection (check_same_thread=False) under one re-entrant lock around each statement and its rows, each transaction, the authorizer's mode, the schema versions, once()'s reads and records (never the act), backup and close; a thread waits up to LOCK_SECONDS, then StoreError, never a hang.,
+#   comment=The engine's sole SQLite store (engine.sqlite3): open() on the WSL disk (never /mnt/) or memory(), read-only reader() with mode=ro and no migrations, write(module) transactions enforcing per-module table-prefix authorization via SQLite set_authorizer, schema versioning, engine_once keyed intents, and engine_events.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,

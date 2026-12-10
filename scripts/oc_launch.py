@@ -569,7 +569,7 @@ BIND_ATTEMPTS = 2
 
 # @beacon[
 #   id=oc-launch@bind_row,
-#   slice_labels=opc-basic,opc-claude-seats,opc-program-core,
+#   slice_labels=opc-basic,opc-claude-seats,opc-program-core,opc-data-map,
 #   kind=ast,
 #   comment=Bind a reserved registry row idempotently on a fresh Workflowy connection and verify its exact session ID by readback; a dropped reply gets one more read-first attempt without overwriting another binding. This proves session attribution rather than result landing or native death.,
 # ]

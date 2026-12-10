@@ -389,7 +389,7 @@ async def write_state_pointer(wf, program):
 
 # @beacon[
 #   id=oc-registry@read_registry,
-#   slice_labels=opc-basic,opc-boom,opc-claude-seats,opc-program-core,
+#   slice_labels=opc-basic,opc-boom,opc-claude-seats,opc-program-core,opc-data-map,
 #   kind=ast,
 #   comment=Read live Conductor bindings or merge every archived part in numeric order using exact inventory then revision-cached history; root copies remain authoritative and an unreadable part never becomes a shorter registry.,
 # ]

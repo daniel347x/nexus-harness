@@ -830,7 +830,7 @@ class ServerOpenCode:
     #   id=engine-meta@ServerOpenCode.card,
     #   slice_labels=opc-engine,opc-program-core,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=The OpenCode card writer's one fresh observation (P3 Y1I5DT E2.1, E7O4O0 §2.5): engine.meta.opencode.observe over the server's reads (its record as listed or read now, a 404 gone; the active set; its inbox; its newest messages, never the whole history; its own location's shells, or the pass's shared location reads, a failed location unknown; the Switchboard watches it owns) → its card/1, which the step stores as the row's facts.card1 and a fresh read answers. Reads are made lazily, in observe's order.,
+    #   comment=Produce one fresh OpenCode card/1 via engine.meta.opencode.observe over lazy server reads (session record or 404 gone, active set, inbox, newest messages without full history, location shells with failed location reading unknown, and owned Switchboard watches), stored as facts.card1 on Meta.step and returned on fresh reads.,
     # ]
     def card(self, sid: str, *, session: dict | None = None, active=None, shells: dict | None = None,
              failed=(), watched=None, now: float | None = None) -> dict | None:
@@ -1086,7 +1086,7 @@ class LibraryHistory:
 #   id=engine-meta@HostHolds,
 #   slice_labels=opc-program-core,opc-host-callers,
 #   kind=ast,
-#   comment=The hold step's explicit named seat_turn router seam (P3 E1.5): hold and release ask the owner, and advertised reads the routers' existing host lists from one health answer. Cache once a pass while either lists hold, at most once a minute while neither does or no host answers (TELNDI 4). Import only those named operations; nothing here decides or closes a session.,
+#   comment=Named seat_turn router seam for Meta.admit_holds: forwards hold and release to the session owner and reads advertised host capabilities from one health answer (cached once per pass while hold is listed, at most once a minute while unlisted or unreachable). Imports only those named operations; never decides or closes sessions.,
 # ]
 class HostHolds:
     """The hold step's owner verbs (P3 [ap:Y1I5DT] E1.5), through ``seat_turn``'s routers: ``advertised(backend)``

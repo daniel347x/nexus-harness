@@ -313,7 +313,7 @@ def _agy_index_status(row: dict) -> str | None:
 
 # @beacon[
 #   id=oc-view-now@_agy_card_status,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-addressing,
 #   kind=ast,
 #   comment=Read one Neon compatibility status through canonical Room session evidence, retaining only known-done recorded-watch waits. Tombstones remain quiet, unknown remains explicit, and no raw-record turn RPC is made.,
 # ]
@@ -457,7 +457,7 @@ def display_status(window: Window) -> dict:
 
 # @beacon[
 #   id=oc-view-now@program_sessions,
-#   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Drain Room program member pages including History before exact-ID native metadata joins across all three backends. Preserve OpenCode SQL batching, parent and socket links, lower-bound failure handles and per-backend UNKNOWN coverage without title-based membership.,
 # ]
@@ -563,7 +563,7 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
 
 # @beacon[
 #   id=oc-view-now@_room_window_rows,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-addressing,
 #   kind=ast,
 #   comment=Drain canonical Room session pages and verify exact cold native candidates before NOW joins metadata. Keep all page coverage, explicit unknown and ended states, and only known-open shell or recorded-watch waiting overlays.,
 # ]
@@ -596,7 +596,7 @@ def _room_window_rows(candidates, shells):
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
-#   slice_labels=opc-basic,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Build the three-backend NOW window from fully paged Room identity and phase evidence with exact-ID SQLite, API and host metadata joins. Preserve independent typed coverage, named-program all-age members and API fallback; OpenCode shell waits apply only to canonical open done or waiting sessions.,
 # ]
@@ -767,7 +767,7 @@ def launchers(sessions) -> set:
 
 # @beacon[
 #   id=oc-view-now@_indexed_program_conductors,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-addressing,
 #   kind=ast,
 #   comment=Read indexed Room program holders and fully paged tenures, then adapt them to the existing NOW ConductorReading projection. Keep registry state separate from canonical lifecycle and retain typed lower-bound coverage without native I/O.,
 # ]

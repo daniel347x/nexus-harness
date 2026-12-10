@@ -1185,9 +1185,9 @@ def load_active(decisions_dir: Path | str | None = None) -> ActiveDecisions:
 
 # @beacon[
 #   id=backup.decisions@create_decision,
-#   slice_labels=opc-backup,opc-delete-guard,
+#   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest against danger_hit, P4 MANAGED, and vault/state bidirectional containment, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, and writes Decision-Record v1 atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest against danger_hit, protected managed paths (MANAGED), and vault/state bidirectional containment, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes Decision-Record v1 atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,
@@ -2003,7 +2003,7 @@ def _inode_is_gone_or_replaced(canonical_path: str, witness: Witness) -> bool:
 #   id=backup.decisions@reconcile_admitted,
 #   slice_labels=opc-backup,opc-delete-guard,
 #   kind=ast,
-#   comment=Reconciles shell-admitted delete targets whose approved inode is absent or replaced: writes witnessed ShrinkCredits under the §5.5 strict predicate, writes/mirrors completion receipts (deleted_by_shell), stamps consumed_at, and moves completed decisions active/ -> consumed/ under <1 ms decisions.lock.,
+#   comment=Reconciles shell-admitted delete targets whose approved inode is absent or replaced: writes witnessed ShrinkCredits under the strict witnessed-removal predicate, writes/mirrors completion receipts (deleted_by_shell), stamps consumed_at, and moves completed decisions active/ -> consumed/ under <1 ms decisions.lock.,
 # ]
 def reconcile_admitted(
     cat: Catalog | None,

@@ -123,7 +123,7 @@ def _program_data(view):
 
 # @beacon[
 #   id=engine-room@Room,
-#   slice_labels=opc-room-api,opc-engine,
+#   slice_labels=opc-room-api,opc-engine,opc-data-questions,
 #   kind=ast,
 #   comment=Thirteen read-only questions over canonical Meta facts, declaration-driven standing SQL and the sole conversation reader. Session filters use live lifecycle projections, health uses pure queue readings to separate holder loss from late duties, and Store.reader never writes or migrates.,
 # ]
@@ -203,6 +203,12 @@ class Room:
             raise ValueError(f"no standing role {name!r} is declared")
         return name
 
+    # @beacon[
+    #   id=engine-room@Room.me,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read the calling process's canonical session, address, role, program, socket, lifetime class, and lifecycle from the index (or source with fresh=True); returns not_found when no calling session env var is set.,
+    # ]
     @_query
     def me(self, *, env=None, fresh: bool = False, index_only: bool | None = None) -> dict:
         """Read the caller from the index by default, or from its source when fresh is explicitly requested."""
@@ -225,6 +231,12 @@ class Room:
                           "role": held["role"] if held else s["role"]}
         return answer
 
+    # @beacon[
+    #   id=engine-room@Room.resolve,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Resolve any logical or concrete address (manager, role:*, program:*, conductor:*, socket:*, session:*, or AP/UUID handle) into canonical status, holder, lifecycle, and coverage without writes.,
+    # ]
     @_query
     def resolve(self, address: str, *, fresh: bool = False, index_only: bool = False,
                 fallback_program: str | None = None) -> dict:
@@ -286,6 +298,12 @@ class Room:
             return self._answer(data=data, coverage=coverage, error=("not_found", resolved.reason))
         return self._answer(data=data, coverage=coverage)
 
+    # @beacon[
+    #   id=engine-room@Room.program,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons.,
+    # ]
     @_query
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
                 state: str | None = None, limit: int = 20,
@@ -375,6 +393,12 @@ class Room:
                             cursor=_cursor("programs", [items[-1]["status"] != "running", items[-1]["program"]])
                             if more else None)
 
+    # @beacon[
+    #   id=engine-room@Room.holder,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read the current holder of a program or standing role through a single program read or Room.resolve, returning canonical status, session, tenure number, backend, lifecycle, and reason.,
+    # ]
     @_query
     def holder(self, target: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         # A qualified program holder needs only one program read, not resolution followed by a second fresh walk.
@@ -405,6 +429,12 @@ class Room:
         answer["data"]["reason"] = d.get("reason") or d.get("why") or ""
         return answer
 
+    # @beacon[
+    #   id=engine-room@Room.tenures,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Page tenure history in descending number order for a standing role (seats_tenures joined with Meta lifecycle) or a program (live plus archived registry tenures with canonical lifecycle).,
+    # ]
     @_query
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
@@ -436,6 +466,12 @@ class Room:
         return self._answer(items=items, coverage=coverage, more=more,
                             cursor=_cursor(key_kind, items[-1]["number"]) if more else None)
 
+    # @beacon[
+    #   id=engine-room@Room.session,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read one prefixed session (cc-, ses_, agy-) from Meta (indexed, cold, or fresh=True) with canonical lifecycle, phase, assessment, and unknown_coverage error when lifecycle or card is unknown.,
+    # ]
     @_query
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)
@@ -450,7 +486,7 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through the live Meta lifecycle projection; ended scans stored closed and ended rows for A1 reclassification, archived and fresh socket loss stay concrete, and filtered keyset pages retain exact order.,
+    #   comment=Page indexed sessions through the live Meta lifecycle projection; ended scans stored closed and ended rows for failed-launch reclassification, archived and fresh socket loss stay concrete, and filtered keyset pages retain exact order.,
     # ]
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
@@ -663,7 +699,7 @@ class Room:
     #   id=engine-room@Room.health,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read keeper standing duty and separate watch-backlog health through existing SQL and Meta only; missing heartbeats or unread holders never read healthy. Distinguish holder_gone from duty_late and reserve close release and durability slots for W1-G.,
+    #   comment=Read keeper, standing-duty, and watch-backlog health through existing SQL and Meta only; missing heartbeats or unread holders never read healthy. Distinguishes holder_gone from duty_late and reserves close, release, and durability slots (currently null).,
     # ]
     @_query
     def health(self) -> dict:
@@ -687,6 +723,12 @@ class Room:
                 "keeper": keeper, "roles": roles, "watch_backlog": self.meta.reaping(now=now), "closes": closes}
         return self._answer(data=data)
 
+    # @beacon[
+    #   id=engine-room@Room.socket,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read one Workflowy socket's program, leg status, and keyset-paged attributed sessions (newest first) from Meta (indexed, cold, or fresh=True).,
+    # ]
     @_query
     def socket(self, handle: str, *, limit: int = 20, cursor: str | None = None,
                fresh: bool = False, index_only: bool = False) -> dict:
@@ -707,6 +749,12 @@ class Room:
                             items=items, coverage=view.coverage, more=more,
                             cursor=_cursor(kind, [selected[-1].started or 0, selected[-1].id]) if more else None)
 
+    # @beacon[
+    #   id=engine-room@Room.turns,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Page one session's conversation turns through the sole oc_claude_view.conversation reader (supporting last, around, grep, cursor, original, and opt-in body/tool_bodies); returns copy_unavailable on missing copies.,
+    # ]
     @_query
     def turns(self, sid: str, *, last: int = 20, around: str | None = None, grep: str | None = None,
               body: bool = False, include_tool_bodies: bool = False, tool_name_filter: str | None = None,
@@ -757,6 +805,12 @@ class Room:
                             items=items, coverage=coverage, stale=copy.get("notes") or (), more=start > 0,
                             cursor=_cursor(f"turns:{sid}", start) if start > 0 else None)
 
+    # @beacon[
+    #   id=engine-room@Room.changes,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Page engine_events strictly after a numeric event ID (default limit 100, optional kind filter) with head/floor retention-reset detection.,
+    # ]
     @_query
     def changes(self, *, since: int = 0, limit: int = 100, kinds: tuple[str, ...] | None = None) -> dict:
         _limit(limit)

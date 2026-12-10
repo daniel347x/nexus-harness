@@ -378,7 +378,7 @@ def deadline(entry: dict) -> float:
 #   id=engine-watch@judge,
 #   slice_labels=opc-engine,opc-watch-items,opc-program-core,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5 (L4): Meta hands its facts for each row (session class, program state and version, Conductor and its liveness, holds, last native boundary, a stays release, the host's owner evidence); the owner judges the default again and computes part 2 §4.1's deadline, written only when the facts changed, at a reopen, at the 24-hour step or past a stored deadline, in one seats transaction. So an item filed while its program ran becomes close once the program is done.,
+#   comment=Re-evaluate each session watch row's default disposition and final-close deadline from Meta's facts (session class, derived program state and version, Conductor liveness, holds, last native boundary, stays release, owner evidence), writing in one seats transaction only when facts changed, at reopen, at the 24-hour step, or past a stored deadline.,
 # ]
 def judge(store, facts: dict, *, at: float) -> list[int]:
     """``facts``: {n: Meta's facts for that row} → the rows judged again (their ``judged`` and ``default`` written)."""

@@ -438,7 +438,7 @@ def handed_line(target: str, to_label: str | None, to_conversation: str | None, 
 
 # @beacon[
 #   id=oc-doorbell@arm,
-#   slice_labels=opc-claude-seats,
+#   slice_labels=opc-claude-seats,opc-data-map,
 #   kind=ast,
 #   comment=Register one Manager waiter under the flock or record its handover to a newer claim unless force or keep-others applies; otherwise hand over earlier waiters and take the claim. Raw waits retain code 9 while the Manager CLI reports the handover cleanly with exit 0.,
 # ]

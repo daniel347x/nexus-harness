@@ -380,7 +380,7 @@ from engine.meta.rules import current_conductor as _meta_current_conductor  # no
 
 # @beacon[
 #   id=oc-common@current_conductor,
-#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
+#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Resolve a program's current Conductor across OpenCode, Claude, and Antigravity (R9) by delegating directly to engine.meta.rules.current_conductor (Meta acting_conductor); inline agy- shim deleted.,
 # ]
