@@ -36,15 +36,16 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert).,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert). W2-B P5 injects the mailbox as seats.mail (None by default) for the migrated Seats senders; Seats.deliver itself stays defined for W2-C.,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
 
-    def __init__(self, store: Store, roles: Roles | None = None, door: Door | None = None):
+    def __init__(self, store: Store, roles: Roles | None = None, door: Door | None = None, *, mail=None):
         self.store = store
         self.roles = roles if roles is not None else load()
         self.door = door if door is not None else Door(store)
+        self.mail = mail
 
     @classmethod
     def open(cls, roles: Roles | None = None) -> "Seats":
