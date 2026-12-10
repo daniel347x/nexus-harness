@@ -48,11 +48,11 @@ WORKDIR = Path.home() / '.local/state/opencode-companion/transcription-pane/note
 
 
 class WriterError(Exception):
-    """A plain refusal or failure: the HTTP code, a status word and words the page shows as they are."""
+    """A plain refusal or failure: the HTTP code, a status word, a stable detail code and words the page shows as they are."""
 
-    def __init__(self, code, status, message):
+    def __init__(self, code, status, message, *, detail_code: str | None = None):
         super().__init__(message)
-        self.code, self.status = code, status
+        self.code, self.status, self.detail_code = code, status, detail_code
 
 
 # @beacon[
@@ -123,9 +123,9 @@ def capture_route(*, model=None, select=None, cli=None, base_env=None, gate=None
     try:
         account = capture_selection(for_launch=True) if select is None else select()
     except RuntimeError:
-        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
+        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles', detail_code='claude_account_switching') from None
     except (OSError, ValueError, TypeError, AttributeError):
-        raise WriterError(503, 'account', 'the Claude account selected for new work could not be read') from None
+        raise WriterError(503, 'account', 'the Claude account selected for new work could not be read', detail_code='claude_account_unreadable') from None
     try:
         captured = MappingProxyType({key: account.get(key) for key in ('label', 'config_dir', 'identity',
                                                                        'login_at', 'epoch')})
@@ -142,13 +142,13 @@ def capture_route(*, model=None, select=None, cli=None, base_env=None, gate=None
                 or not isinstance(email, str) or email.casefold() != unavailable.expected_email
                 or subscription_problems(auth)
                 or login_health(captured, raw)['usable_for_new_work'] is False):
-            raise WriterError(502, 'route', 'Claude Code did not verify the same account on the monthly fallback') from None
+            raise WriterError(502, 'route', 'Claude Code did not verify the same account on the monthly fallback', detail_code='writer_route_mismatch') from None
         logging.getLogger(__name__).warning(
             'Claude %s: annual credential could not be captured; using the verified monthly login for this call.',
             captured['label'])
         return WriterRoute(captured, monthly_identity=_annual_native_identity(email))
     except (OSError, ValueError, TypeError, AttributeError):
-        raise WriterError(503, 'account', 'the selected Claude credential could not be read') from None
+        raise WriterError(503, 'account', 'the selected Claude credential could not be read', detail_code='claude_account_unreadable') from None
     return WriterRoute(captured, annual)
 
 
@@ -193,9 +193,9 @@ def _native_status(env, cli, gate, gone, deadline, clock):
                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        start_new_session=True)
     except RuntimeError:
-        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
+        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles', detail_code='claude_account_switching') from None
     except (OSError, ValueError):
-        raise WriterError(503, 'cli', 'Claude Code could not check the selected authentication route') from None
+        raise WriterError(503, 'cli', 'Claude Code could not check the selected authentication route', detail_code='claude_cli_failed') from None
     try:
         while True:
             try:
@@ -203,15 +203,15 @@ def _native_status(env, cli, gate, gone, deadline, clock):
                 break
             except subprocess.TimeoutExpired:
                 if gone is not None and gone():
-                    raise WriterError(499, 'gone', 'the page went away; stopped') from None
+                    raise WriterError(499, 'gone', 'the page went away; stopped', detail_code='writer_cancelled_gone') from None
                 if clock() > deadline:
-                    raise WriterError(504, 'timeout', 'Claude did not finish checking the selected route; stopped') from None
+                    raise WriterError(504, 'timeout', 'Claude did not finish checking the selected route; stopped', detail_code='claude_writer_timeout') from None
         try:
             raw = json.loads(out)
         except (ValueError, UnicodeError):
             raw = None
         if not isinstance(raw, dict):
-            raise WriterError(502, 'route', 'Claude Code did not provide usable authentication route evidence')
+            raise WriterError(502, 'route', 'Claude Code did not provide usable authentication route evidence', detail_code='writer_route_mismatch')
         return raw, process.returncode
     finally:
         stop(process)
@@ -246,21 +246,21 @@ def _unsealed(init, *, annual_auth=None, monthly_identity=None):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Dispatch through the captured Claude print route or the crunch-gated public OpenCode stateless text route. The latter combines instructions and material without tools MCP or session history and reports unavailable usage and cancellation honestly; never substitute a tool-enabled turn.,
+#   comment=Dispatch through the captured Claude print route or the crunch-gated public OpenCode stateless text route. The latter combines instructions and material without tools MCP or session history and reports unavailable usage and cancellation honestly; never substitute a tool-enabled turn. Every refusal carries a stable WriterError.detail_code beside its HTTP code and status.,
 # ]
 def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None, workdir=None, select=None,
           gate=None, base_env=None, clock=time.monotonic, route=None):
     """Run on the selected route and return truthful route evidence or a safe WriterError."""
     if effort not in EFFORTS:
-        raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(EFFORTS))
+        raise WriterError(400, 'schema', 'thinking must be one of ' + ', '.join(EFFORTS), detail_code='writer_invalid_request')
     try:
         model, effort = parse_choice(f'{model}:{effort}')
     except (ValueError, TypeError):
-        raise WriterError(400, 'schema', 'model must be a Claude model id or an enabled OpenCode provider/model') from None
+        raise WriterError(400, 'schema', 'model must be a Claude model id or an enabled OpenCode provider/model', detail_code='writer_invalid_request') from None
     if not isinstance(system, str) or not system.strip() or len(system.encode('utf-8')) > SYSTEM_LIMIT or '\0' in system:
-        raise WriterError(400, 'schema', 'the system prompt must be text up to 64 KiB')
+        raise WriterError(400, 'schema', 'the system prompt must be text up to 64 KiB', detail_code='writer_invalid_request')
     if not isinstance(user, str) or not user.strip():
-        raise WriterError(400, 'schema', 'the prompt is empty')
+        raise WriterError(400, 'schema', 'the prompt is empty', detail_code='writer_invalid_request')
     if '/' in model:
         return _write_opencode(system, user, model, effort, gone=gone, limit=limit, clock=clock, route=route)
     cli, gate = cli or CLI, gate or transition_lock
@@ -273,11 +273,11 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
     try:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
-        raise WriterError(503, 'cli', 'the note writer has no scratch folder') from None
+        raise WriterError(503, 'cli', 'the note writer has no scratch folder', detail_code='claude_cli_failed') from None
     try:
         env = environment(account, base_env)
     except (TypeError, ValueError):
-        raise WriterError(503, 'cli', 'Claude Code could not prepare the selected route') from None
+        raise WriterError(503, 'cli', 'Claude Code could not prepare the selected route', detail_code='claude_cli_failed') from None
     command = argv(model, effort, system, cli)
     annual_auth = None
     if route.annual is not None:
@@ -288,24 +288,24 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
         try:
             annual_auth = _annual_auth(raw, code, route.annual)
         except RuntimeError:
-            raise WriterError(502, 'route', 'Claude Code did not verify the enrolled first-party annual route') from None
+            raise WriterError(502, 'route', 'Claude Code did not verify the enrolled first-party annual route', detail_code='writer_route_mismatch') from None
         finally:
             del raw
     if annual_auth is not None or route.monthly_identity is not None:
         command.insert(1, '--debug-to-stderr')
         if gone is not None and gone():
-            raise WriterError(499, 'gone', 'the page went away; stopped')
+            raise WriterError(499, 'gone', 'the page went away; stopped', detail_code='writer_cancelled_gone')
         if clock() - started > limit:
-            raise WriterError(504, 'timeout', f'Claude did not finish within {limit} s; stopped')
+            raise WriterError(504, 'timeout', f'Claude did not finish within {limit} s; stopped', detail_code='claude_writer_timeout')
     try:
         with gate(shared=True):
             process = subprocess.Popen(command, cwd=str(folder), env=env,
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                        start_new_session=True)
     except RuntimeError:
-        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles') from None
+        raise WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles', detail_code='claude_account_switching') from None
     except (OSError, ValueError):
-        raise WriterError(503, 'cli', 'Claude Code could not be started') from None
+        raise WriterError(503, 'cli', 'Claude Code could not be started', detail_code='claude_cli_failed') from None
     finally:
         del env
     seen = {'init': None, 'result': None, 'text': []}
@@ -353,11 +353,11 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
             why = (_unsealed(seen['init'], annual_auth=annual_auth, monthly_identity=route.monthly_identity)
                    if seen['init'] is not None else None)
             if why:
-                stopped = WriterError(502, 'route', why)
+                stopped = WriterError(502, 'route', why, detail_code='writer_route_mismatch')
             elif clock() - started > limit:
-                stopped = WriterError(504, 'timeout', f'Claude did not finish within {limit} s; stopped')
+                stopped = WriterError(504, 'timeout', f'Claude did not finish within {limit} s; stopped', detail_code='claude_writer_timeout')
             elif gone is not None and gone():
-                stopped = WriterError(499, 'gone', 'the page went away; stopped')
+                stopped = WriterError(499, 'gone', 'the page went away; stopped', detail_code='writer_cancelled_gone')
             if stopped:
                 break
     finally:
@@ -373,19 +373,19 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
         raise stopped
     init, result = seen['init'], seen['result']
     if init is None:
-        raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without starting the call')
+        raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without starting the call', detail_code='claude_cli_failed')
     why = _unsealed(init, annual_auth=annual_auth, monthly_identity=route.monthly_identity)
     if why:
-        raise WriterError(502, 'route', why)
+        raise WriterError(502, 'route', why, detail_code='writer_route_mismatch')
     if result is None:
-        raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without a reply')
+        raise WriterError(502, 'cli', f'Claude Code ended (exit {process.returncode}) without a reply', detail_code='claude_cli_failed')
     if process.returncode != 0 or result.get('is_error') or result.get('subtype') != 'success':
-        raise WriterError(502, 'claude', 'Claude Code did not complete the call')
+        raise WriterError(502, 'claude', 'Claude Code did not complete the call', detail_code='claude_writer_failed')
     text = result.get('result') if isinstance(result.get('result'), str) else ''.join(seen['text'])
     if route.annual is not None and route.annual.token in text:
-        raise WriterError(502, 'claude', 'Claude Code did not return a usable reply')
+        raise WriterError(502, 'claude', 'Claude Code did not return a usable reply', detail_code='claude_writer_failed')
     if not text.strip():
-        raise WriterError(502, 'claude', 'Claude answered with no text')
+        raise WriterError(502, 'claude', 'Claude answered with no text', detail_code='claude_empty_text')
     usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
     actual_model = init.get('model')
     return {'text': text, 'model': actual_model if isinstance(actual_model, str) and MODEL.fullmatch(actual_model) else model,
@@ -403,7 +403,7 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable.,
+#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable. Every refusal carries a closed detail_code (empty text, post-replay 404, HTTP code, transport, budget, catalog or cancellation) while the cold-404 catalog wait and its single replay are unchanged.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     """One stateless call, plus one catalog-confirmed cold-model replay; no session or agent turn."""
@@ -415,9 +415,9 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     check_launch(model=ref, launcher='oc_view.sealed')
     gpt62_launch_guard.check_launch(ref)
     if route is not None and (not isinstance(route, OpenCodeRoute) or route.model != model):
-        raise WriterError(502, 'route', 'the writer route does not match its requested OpenCode model')
+        raise WriterError(502, 'route', 'the writer route does not match its requested OpenCode model', detail_code='writer_route_mismatch')
     if gone is not None and gone():
-        raise WriterError(499, 'gone', 'the page went away; no call started')
+        raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
     started = clock()
     deadline = started + limit
     prompt = system + '\n\n--- User material ---\n\n' + user
@@ -425,17 +425,17 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     for attempt in range(2):
         remaining = deadline - clock()
         if remaining <= 0:
-            raise WriterError(502, 'opencode', f'{failure}; the original {limit:g} s call budget was exhausted')
+            raise WriterError(502, 'opencode', f'{failure}; the original {limit:g} s call budget was exhausted', detail_code='opencode_budget_exhausted')
         if gone is not None and gone():
-            raise WriterError(499, 'gone', 'the page went away; no generation started')
+            raise WriterError(499, 'gone', 'the page went away; no generation started', detail_code='writer_cancelled_gone')
         try:
             code, answer = oc_request('POST', '/api/experimental/generate/text',
                                       {'model': ref, 'prompt': prompt}, timeout=remaining)
         except Exception as error:
             raise WriterError(502, 'opencode', f'The OpenCode call for {model}#{effort} could not be read '
-                              f'({type(error).__name__}: {error}); server completion is unknown') from None
+                              f'({type(error).__name__}: {error}); server completion is unknown', detail_code='opencode_transport_error') from None
         if gone is not None and gone():
-            raise WriterError(499, 'gone', 'the page went away; the stateless call has no native cancellation receipt')
+            raise WriterError(499, 'gone', 'the page went away; the stateless call has no native cancellation receipt', detail_code='writer_cancelled_gone')
         text = answer.get('text') if isinstance(answer, dict) else None
         if code == 200 and isinstance(text, str) and text.strip():
             break
@@ -444,7 +444,18 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
             failure += ': ' + json.dumps(answer, ensure_ascii=False)
         if (attempt or code != 404 or not isinstance(answer, dict) or answer.get('_tag') != 'ModelNotFoundError'
                 or answer.get('providerID') != ref['providerID'] or answer.get('modelID') != ref['id']):
-            raise WriterError(502, 'opencode', failure)
+            raise WriterError(
+                502, 'opencode', failure,
+                detail_code=(
+                    'opencode_empty_text' if code == 200
+                    else 'opencode_model_not_ready_404'
+                    if (attempt and code == 404 and isinstance(answer, dict)
+                        and answer.get('_tag') == 'ModelNotFoundError'
+                        and answer.get('providerID') == ref['providerID']
+                        and answer.get('modelID') == ref['id'])
+                    else f'opencode_http_{code}'
+                ),
+            )
 
         # Generate.text uses Global.config, not the caller's working Location. These are the native XDG defaults.
         directory = os.environ.get('OPENCODE_CONFIG_DIR') or str(
@@ -452,18 +463,18 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
         while True:
             remaining = deadline - clock()
             if remaining <= 0:
-                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget')
+                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget', detail_code='opencode_budget_exhausted')
             if gone is not None and gone():
-                raise WriterError(499, 'gone', 'the page went away while waiting for model readiness; no generation started')
+                raise WriterError(499, 'gone', 'the page went away while waiting for model readiness; no generation started', detail_code='writer_cancelled_gone')
             try:
                 catalog = oc_models(directory, timeout=remaining)
             except Exception as error:
                 raise WriterError(502, 'opencode', f'{failure}; the base-config model catalog could not be read '
-                                  f'({type(error).__name__}: {error})') from None
+                                  f'({type(error).__name__}: {error})', detail_code='opencode_catalog_unreadable') from None
             if not isinstance(catalog, list):
-                raise WriterError(502, 'opencode', f'{failure}; the base-config model catalog was not a model list')
+                raise WriterError(502, 'opencode', f'{failure}; the base-config model catalog was not a model list', detail_code='opencode_catalog_unreadable')
             if clock() >= deadline:
-                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget')
+                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget', detail_code='opencode_budget_exhausted')
             if any(isinstance(row, dict) and row.get('providerID') == ref['providerID'] and row.get('id') == ref['id']
                    and row.get('enabled') is True for row in catalog):
                 break

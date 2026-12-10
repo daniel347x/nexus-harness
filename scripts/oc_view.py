@@ -257,6 +257,7 @@ from workflowy_invocation import (  # noqa: E402
 )
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
+OPERATION_ID = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 CLOSE_GRACE = 12.0   # seconds a keeper pass's client may take to close its session (FastMCP bounds its own at about 5 s
                      # and then cancels; a clean SDK close takes well under one); past it the close is cancelled
 RULE = "=" * 96
@@ -2169,11 +2170,30 @@ def _sealed_model(ap, value, twin, parse, default):
         ap.error(f"{twin}={raw!r}: {error}")
 
 
+def _boom_not_migrated(error) -> bool:
+    """Whether error is the typed pre-cutover Boom refusal (engine is imported lazily by this view)."""
+    try:
+        from engine.prog.boom import BoomNotMigrated
+    except ImportError:
+        return False
+    return isinstance(error, BoomNotMigrated)
+
+
+def _boom_migration_exit(error, *, json_mode: bool) -> None:
+    """Fail closed before migration: a typed machine envelope under --json, plain words otherwise, exit 75."""
+    if json_mode:
+        print(json.dumps({"schemaVersion": 1, "status": "error", "code": "boom_migration_pending",
+                          "error": str(error)}, ensure_ascii=False))
+    else:
+        print(f"boom_migration_pending: {error}", file=sys.stderr)
+    sys.exit(75)
+
+
 # @beacon[
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Route usage before summary options and otherwise retain history selectors standing accounts and tool questions; explicit sealed-model flags and environment values precede reversible crunch choices. Keep question normalization and wait-on receipt restoration without resending.,
+#   comment=Route usage before summary options and otherwise retain history selectors standing accounts and tool questions; explicit sealed-model flags and environment values precede reversible crunch choices. Keep question normalization and wait-on receipt restoration without resending; a durable --operation-id is validated before any run, and a pre-cutover BoomNotMigrated refusal exits 75 with boom_migration_pending on every dispatch path.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, selectors and accounts; load literal prose through the shared funnel."""
@@ -2222,6 +2242,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="wait for build (pending: 0 Manager, 2 others/JSON)")
     ap.add_argument("--wait-on", metavar="RUN", action="append", default=None,
                     help="resume waiting on RUN and show account (default 540s)")
+    ap.add_argument("--operation-id", metavar="ID", default=None,
+                    help="stable operation id for Boom rebuild/ask dedup")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help=f"-v standing writer (default {DEFAULT_MODEL})")
     prose_flag(ap, "--find", metavar="QUESTION", default=None, strip=False,
@@ -2283,6 +2305,8 @@ def main(argv: list[str] | None = None) -> None:
     if any(arg == "--research" for arg in argv):
         ap.error("unrecognized arguments: --research")
     args = ap.parse_args(argv)
+    if args.operation_id is not None and not OPERATION_ID.fullmatch(args.operation_id):
+        ap.error(f"--operation-id {args.operation_id!r}: expected 8..128 of [A-Za-z0-9._-]")
     if args.standalone:
         # Dan: "no standalone mode". Accepted and ignored, never refused (a legacy receipt's mark, on --wait-on, below).
         print("--standalone is ignored: every question joins the program's shared history.", file=sys.stderr)
@@ -2383,7 +2407,13 @@ def main(argv: list[str] | None = None) -> None:
         if pages:
             if len(pages) != len(args.program):
                 ap.error("a fork's result page is viewed on its own: name it without programs beside it")
-            sys.exit(asyncio.run(run_result_pages(args, pages)))
+            try:
+                code = asyncio.run(run_result_pages(args, pages))
+            except Exception as error:
+                if not _boom_not_migrated(error):
+                    raise
+                _boom_migration_exit(error, json_mode=args.json)
+            sys.exit(code)
     if args.json:
         if args.program and not args.verbose:
             ap.error("--json with a named program requires -v")
@@ -2416,7 +2446,13 @@ def main(argv: list[str] | None = None) -> None:
                 ap.error(f"this session is the boom's own seat ({seat}): it never starts a summary build (-v without "
                          "--no-summary, --hint, --tools, --refresh); look with -v --no-summary")
         from oc_view_now import run_now
-        sys.exit(asyncio.run(run_now(args)))
+        try:
+            code = asyncio.run(run_now(args))
+        except Exception as error:
+            if not _boom_not_migrated(error):
+                raise
+            _boom_migration_exit(error, json_mode=args.json)
+        sys.exit(code)
     if now_flags:
         ap.error(f"{now_flags[0]} belongs to the NOW view (bare oc.sh view, or a named program with -v)")
     selected = bool(args.program or args.title or args.sid or args.recent)
@@ -2436,7 +2472,13 @@ def main(argv: list[str] | None = None) -> None:
         allowed_flags = {"--running", "--verify-programs", "--no-workflowy", "--no-modal", "--records", "--json"}
         if any(arg not in allowed_flags for arg in argv):
             ap.error("running mode has no detail/modal options; give an explicit program/title/sid/recent selector for those")
-    sys.exit(asyncio.run(run(args)))
+    try:
+        code = asyncio.run(run(args))
+    except Exception as error:
+        if not _boom_not_migrated(error):
+            raise
+        _boom_migration_exit(error, json_mode=args.json)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
