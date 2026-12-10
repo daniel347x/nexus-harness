@@ -292,16 +292,38 @@ def notice_text(notice, path):
     return head + "".join(shown) + extra + tail
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
+        return None
+    try:
+        ans = room.holder("primary", index_only=True)
+        data = ans.get("data") if ans.get("ok") else None
+        if not isinstance(data, dict) or not data.get("session"):
+            return None
+        num = data.get("number")
+        sub = str(data.get("sub_ordinal") or "").strip()
+        if num is not None:
+            return f"{int(num)}-{sub}" if sub else str(int(num))
+        return None
+    except Exception:  # noqa: BLE001 - the same degradation
+        return None
+    finally:
+        room.store.close()
+
+
 def local_duty(state):
-    """When Workflowy is unreadable, use the primary's existing startup stamp only if runtime labels agree."""
+    """When Workflowy is unreadable, use Room's primary stamp only if runtime labels agree."""
     import oc_managers
-    from oc_common import load_config
 
     if state["current"] is not None or state["programs_ask"]["id"] is not None:
         return state
     if not any(line.startswith("Workflowy UNKNOWN") for line in state["notes"]):
         return state
-    number = oc_managers.norm(load_config().get("manager_session"))
+    number = oc_managers.norm(_primary_manager_stamp())
     primary_labels = {label for conv in state["conversations"].values() for label in conv["numbers"] if label.isdigit()}
     if not primary_labels or number != max(primary_labels, key=int):
         return state

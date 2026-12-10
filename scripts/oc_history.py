@@ -1762,7 +1762,7 @@ def source_programs(sources):
 #   id=opc-history@backfill_seals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one-time seals --backfill path: discovered/archive cores without a ledger line, root registry then oc_sessions.seal_created_ms; reopened roots stay unsealed and zero creation time uses logged last activity. Source-census failures from the archive run or this census keep the completion marker pending; complete reads alone close it. The existing ledger module writes the index; Workflowy is read only.,
+#   comment=The one-time seals --backfill path: discovered/archive cores without a ledger line, the root's pure raw program_interface block then oc_sessions.seal_created_ms; reopened roots stay unsealed and zero creation time uses logged last activity. Source-census failures from the archive run or this census keep the completion marker pending; complete reads alone close it. The existing ledger module writes the index; Workflowy is read only.,
 # ]
 def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, settings=None, source_failures=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
@@ -1779,7 +1779,7 @@ def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, 
     report = {'cores': len(cores), 'sealed': 0, 'workflowy_reads': 0, 'workflowy_seconds': 0.0,
               'fallbacks': [], 'failures': failures}
     if cores:
-        from oc_common import Workflowy, registry_from_note
+        from oc_common import Workflowy, extract_yaml_block
         from oc_sessions import READ_CONCURRENCY, seal_created_ms
 
         async def work():
@@ -1794,7 +1794,7 @@ def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, 
                                 _name, note = await wf.read_note(f'[ap:{core}]')
                             finally:
                                 report['workflowy_seconds'] += time.perf_counter() - before
-                        iface, _registry = registry_from_note(note)
+                        iface = (extract_yaml_block(note, 'program_interface') or {}).get('program_interface')
                         if not iface or not iface.get('seal') or ('state' in iface and iface['state'] != 'sealed'):
                             return
                         seal = str(iface['seal'])

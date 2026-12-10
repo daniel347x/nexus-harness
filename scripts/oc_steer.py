@@ -152,7 +152,6 @@ from oc_common import (
     cached_children,
     find_yaml_key,
     row_session_id,
-    load_config,
     newest_session_row,
     note_json,
     confirm_prompt,
@@ -161,9 +160,7 @@ from oc_common import (
     oc_status,
     program_short_name,
     read_text_source,
-    registry_rows,
     resolve_sid_prefix,
-    save_config,
     sessions_by_id,
     today,
     verify_manager_session,
@@ -295,8 +292,31 @@ def _record_by_default(args: argparse.Namespace, message: str, manager: dict | N
     return " · recorded (Dan's words always are)" if dan else " · recorded (Manager steers always are)"
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
+        return None
+    try:
+        ans = room.holder("primary", index_only=True)
+        data = ans.get("data") if ans.get("ok") else None
+        if not isinstance(data, dict) or not data.get("session"):
+            return None
+        num = data.get("number")
+        sub = str(data.get("sub_ordinal") or "").strip()
+        if num is not None:
+            return f"{int(num)}-{sub}" if sub else str(int(num))
+        return None
+    except Exception:  # noqa: BLE001 - the same degradation
+        return None
+    finally:
+        room.store.close()
+
+
 def manager_session_number(args: argparse.Namespace) -> str:
-    """--session → config file → prompt. Zero-padded to three digits. Never guessed."""
+    """--session → Room's primary holder → prompt. Zero-padded to three digits. Never guessed."""
     return manager_session_and_source(args)[0]
 
 
@@ -305,20 +325,24 @@ def manager_session_number(args: argparse.Namespace) -> str:
 #   role=manager_session_and_source,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Reads the default Manager stamp from Room's primary holder and marks it CONFIG_SOURCE so verification keeps its established treatment (sub-session guard included); an explicit --session is normalized and preserved, and --remember is retired without any .oc_config.json write.,
 # ]
 def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
-    """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). The source decides how a
-    disagreement with the newest Manager session Dock is treated (config → refuse; deliberate → warn)."""
-    raw = args.session
+    """(NNN, where it came from: '--session' · CONFIG_SOURCE · 'prompt'). CONFIG_SOURCE marks the default stamp
+    read from Room's primary holder (not a deliberate --session), which is how verification still tells the two
+    apart and keeps its sub-session guard; nothing here reads or writes .oc_config.json."""
+    if getattr(args, "remember", False):
+        raise SystemExit("manager_session is absorbed into Room.holder('primary'); --remember is retired (pass "
+                         "--session NNN to override for one command).")
+    raw = getattr(args, "session", None)
     source = "--session"
     if raw is None:
-        cfg = load_config()
-        raw = cfg.get("manager_session")
+        raw = _primary_manager_stamp()
         source = CONFIG_SOURCE
     if raw is None:
         if not sys.stdin.isatty():
-            raise SystemExit("Manager session number unknown: give --session NNN (or write it once with --remember); "
-                             "stdin is not a terminal so I will not prompt")
+            raise SystemExit("Manager session number unknown: give --session NNN; stdin is not a terminal so I "
+                             "will not prompt")
         raw = input("Manager-Session number (e.g. 029): ").strip()
         source = "prompt"
         if not raw:
@@ -327,14 +351,6 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
         nnn = normalize_session_id(raw)   # '084' · a sub-session '084-b' (never rewritten; see oc_common)
     except ValueError:
         raise SystemExit(f"Manager session number '{raw}' ({source}) is not NNN or NNN-x (e.g. 084, 084-b)")
-    if args.remember:
-        if "-" in nnn:
-            raise SystemExit("--remember refuses a sub-session number: .oc_config.json belongs to the primary session; "
-                             "a sub-session passes --session NNN-x on every call")
-        cfg = load_config()
-        cfg["manager_session"] = nnn
-        save_config(cfg)
-        print(f"remembered manager_session={nnn} in scripts/.oc_config.json")
     return nnn, source
 
 
@@ -677,6 +693,35 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
         return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
 
 
+def _all_room_tenures(scope: str) -> list[dict]:
+    """Every seats_tenures row for one program, drained through every cursor page and shaped for the registry
+    readers ('execution' included, so rules.row_session_id and r['session'] both answer)."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - an absent store has no tenures, never a crash
+        return []
+    try:
+        rows, cursor, seen = [], None, set()
+        while True:
+            answer = room.tenures(scope, cursor=cursor, index_only=True)
+            if not answer.get("ok"):
+                break
+            rows.extend(answer.get("items") or [])
+            if not answer.get("has_more"):
+                break
+            cursor = answer.get("next_cursor")
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+                for row in rows]
+    except Exception:  # noqa: BLE001 - the same degradation
+        return []
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=auto-beacon@resolve_conductor-0hda,
 #   role=resolve_conductor,
@@ -711,7 +756,7 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         try:
             async with Workflowy() as wf:
                 root_name, root_note = await wf.read_note(program)
-                s = {**s, '_program_conductor': any(row_session_id(r) == s['id'] for r in registry_rows(root_note))}
+                s = {**s, '_program_conductor': any(t.get("session") == s['id'] for t in _all_room_tenures(program))}
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
         return s, root_name, program_short_name(root_name, program), None
@@ -2427,7 +2472,7 @@ async def run(args: argparse.Namespace) -> int:
         if kind == "session" and args.session is None and who.get("stamp"):
             args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
         nnn, source = manager_session_and_source(args)
-        _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
+        _, nnn = await verify_manager_session(nnn, source)   # the stamp is verified before anything is resolved or sent
     else:
         nnn = None
         if args.session is not None:
@@ -2723,7 +2768,7 @@ async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: 
     else:
         nnn, source = stamp or manager_session_and_source(args)
         if not stamp:
-            _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
+            _, nnn = await verify_manager_session(nnn, source)   # the stamp is verified before anything is sent
         sender, note = oc_managers.sender_identity(state, nnn, source)
         if args.rules and not under and (warning := unquoted_rules_warning(text)):
             print(warning)
@@ -3299,8 +3344,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--desk", metavar="NNN", help="speak as Desk-NNN (--rules needs --under)")
     ap.add_argument("--under", metavar="AP", help="with --rules: Manager/inbox delegation [ap:X]")
     ap.add_argument("--sid", help="explicit session id (ses_… / cc-… / agy-…)")
-    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default .oc_config.json)")
-    ap.add_argument("--remember", action="store_true", help="save --session into scripts/.oc_config.json")
+    ap.add_argument("--session", metavar="NNN", help="Manager stamp NNN[-x] (default: Room's primary holder)")
+    ap.add_argument("--remember", action="store_true", help="retired: manager_session lives in Room; pass --session NNN instead")
     ap.add_argument("--record", action="store_true", help="capture steer AP in Working notes / socket / Dock")
     ap.add_argument("--socket", metavar="AP", help="worker steers: socket AP for --record")
     ap.add_argument("--fallback-program", metavar="AP",
