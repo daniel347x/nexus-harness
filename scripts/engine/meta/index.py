@@ -70,10 +70,12 @@ SCHEMA = (
      "WHERE socket IS NOT NULL AND socket != '' AND socket NOT LIKE '[ap:%]'"),
     # 7 · F2-B: the accepted assignment's clock; closes uses its own meta.closes namespace.
     ("ALTER TABLE meta_sessions ADD COLUMN assignment_at REAL",),
+    # 8 · W4-A: Meta keeps no tenure copy of its own; seats_tenures is the one tenure authority.
+    ("DROP TABLE IF EXISTS meta_tenures",),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
-TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
+TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
@@ -273,7 +275,7 @@ def session_changes(store, since: int = 0, *, identity: str | None = None, limit
             "rows": rows}
 
 
-# ------------------------------------------------------------------ programs, legs, tenures
+# ------------------------------------------------------------------ programs, legs
 
 def program(store, handle: str) -> dict | None:
     rows = _read(store, "SELECT * FROM meta_programs WHERE handle=?", (handle,))
@@ -326,17 +328,6 @@ def put_leg(tx, row: dict) -> None:
     cols = ",".join(LEG_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
                tuple(row.get(c) for c in LEG_COLUMNS))
-
-
-def tenures(store, program: str) -> list[dict]:
-    return [dict(r) for r in _read(store, "SELECT * FROM meta_tenures WHERE program=? ORDER BY number", (program,))]
-
-
-def put_tenures(tx, program: str, rows: list[dict]) -> None:
-    tx.execute("DELETE FROM meta_tenures WHERE program=?", (program,))
-    tx.executemany("INSERT INTO meta_tenures(program, number, session, state, since, until) VALUES (?,?,?,?,?,?)",
-                   [(program, r["number"], r.get("session"), r.get("state"), r.get("since"), r.get("until"))
-                    for r in rows])
 
 
 # ------------------------------------------------------------------ rebuild and housekeeping

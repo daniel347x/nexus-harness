@@ -222,6 +222,15 @@ class SessionView:
     accounting_owner: str | None = None
     watched_count: int = 0
     assessment: dict | None = None
+    # W4-A P3: the session's conductor tenure and the inherited launch facts, projected from seats_tenures and card1.
+    tenure: dict | None = None
+    is_conductor: bool = False
+    generation: int | None = None
+    account: str | None = None
+    manager_session: str | None = None
+    display: dict | None = None
+    prompt_drift: dict | None = None
+    context: dict | None = None
 
 
 @dataclass(frozen=True)
