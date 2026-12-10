@@ -113,6 +113,28 @@ def _program_tenure_number(meta, program: str | None, session: str | None) -> in
     return None
 
 
+def _call_validity_checker(checker, tx, msg_dict: dict) -> tuple[bool, str | None]:
+    """Call a source-validity checker inside its accepting transaction.
+
+    A checker that takes ``(tx, message)`` runs with the transaction; a W2-A checker that takes one ``message`` row
+    still runs one-arg, so the older boolean predicates stay green. A ``(ok, reason)`` pair keeps its reason; any
+    other truthiness is one boolean.
+    """
+    try:
+        parameters = list(inspect.signature(checker).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    positional = [item for item in parameters
+                  if item.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    if any(item.kind is inspect.Parameter.VAR_POSITIONAL for item in parameters) or len(positional) >= 2:
+        result = checker(tx, msg_dict)
+    else:
+        result = checker(msg_dict)
+    if isinstance(result, tuple) and len(result) == 2:
+        return bool(result[0]), None if result[1] is None else str(result[1])
+    return bool(result), None
+
+
 # @beacon[
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
@@ -700,7 +722,7 @@ class Mail:
                 allowed = True
                 if checker is not None:
                     try:
-                        allowed = bool(checker(dict(message)))
+                        allowed, _reason = _call_validity_checker(checker, tx, dict(message))
                     except Exception:  # noqa: BLE001 — a failed validity check fails closed, zero carry
                         allowed = False
                 if not allowed:

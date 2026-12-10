@@ -50,6 +50,7 @@ __all__ = [
     "CLOSINGS",
     "DECIDERS",
     "DK_SCHEMA",
+    "Docket",
     "STATES",
     "SCHEMA_NAME",
     "DecisionConflict",
@@ -62,3 +63,5 @@ __all__ = [
     "present",
     "validate_refs",
 ]
+
+from .store import Docket  # noqa: E402 — the one re-export, after the names it reads are defined
