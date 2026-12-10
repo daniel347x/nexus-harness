@@ -34,10 +34,10 @@ from .. import meta as engine_meta
 from ..door import RESUME_FAILED, SEND_BUSY, Door, Native
 from ..room import Room
 from ..seats import Seats
-from ..seats import address, tenures
+from ..seats import address
 from ..seats.address import Resolved, ResolveStatus
 from ..store import Store
-from .store import Mail, WorkerWitness
+from .store import Mail, WorkerWitness, ensure_seats_read_schemas
 from .vocab import InvalidRecipient
 
 RUNTIMES = frozenset({"claude", "opencode", "antigravity"})
@@ -113,7 +113,7 @@ def _next_backoff_s(attempt: Mapping[str, Any], now: float) -> float:
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, the write mark in a fresh BEGIN IMMEDIATE that re-resolves the holder and re-verifies every precondition including the custodied message version and an ask's unanswered state, typed busy/refusal settlement with per-(session, when) busy-skip, keyset-paged due rows so foreign, unheld or busy rows never hide a deliverable one, and look-only uncertainty recovery that re-takes an OpenCode id in one transaction with its fresh write mark already stamped.,
+#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, the write mark in a fresh BEGIN IMMEDIATE that re-resolves the holder and re-verifies every precondition including the custodied message version and an ask's unanswered state, typed busy/refusal settlement with per-(session, when) busy-skip, keyset-paged due rows so foreign, unheld or busy rows never hide a deliverable one, and look-only uncertainty recovery that re-takes an OpenCode id in one transaction with its fresh write mark already stamped; its constructor applies the Seats read-path schemas outside every transaction first, so the write mark and the retake resolve the holder inside BEGIN IMMEDIATE without a widening seats write.,
 # ]
 class MailWorker:
     """Drain one runtime's mailbox: eligible takes, accepted write marks, prepared sends and look-only recovery."""
@@ -135,11 +135,6 @@ class MailWorker:
         self.runtime = runtime
         self.clock = clock
         self.unit = unit or f"oc-mail-{runtime}.service"
-        if not getattr(store, "read_only", False):
-            # The accepted write mark resolves the holder INSIDE BEGIN IMMEDIATE; its standing-tenure lookup lazily
-            # applies the seats schema, so that one-time schema write must land before any mailbox transaction opens
-            # (a widening write inside one is refused).
-            tenures.ensure(store)
         if mail is not None:
             self.mail = mail
             self.door = door if door is not None else (getattr(mail, "door", None) or Door(store))
@@ -148,6 +143,10 @@ class MailWorker:
             seats = Seats(store, door=self.door)
             meta_reader = engine_meta.Meta(store)
             self.mail = Mail(store, seats, meta=meta_reader, door=self.door, clock=clock)
+        # The accepted write mark (deliver's Step B) and the OpenCode retake re-resolve the holder INSIDE BEGIN
+        # IMMEDIATE; address.resolve reads the Seats read-path schemas lazily, so those one-time schema writes must
+        # land here, before any mailbox transaction opens (a widening write inside one is refused).
+        ensure_seats_read_schemas(store, self.mail.seats)
         self.witness = witness if witness is not None else _current_witness(self.unit)
         self._busy_skip: set[tuple[str, str]] = set()
 

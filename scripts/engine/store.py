@@ -394,7 +394,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -413,6 +413,10 @@ class Store:
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
+        # Hydrate every applied schema's version, as Store.reader() does: a fresh Store.open() must recognize the
+        # schemas already on disk, so a lazy schema() check made inside an open "msg" transaction is an O(1)
+        # no-op instead of a widening "seats" write that would be refused (W2-A Chain 1 r2, WO-2).
+        self._versions = {row["name"]: row["version"] for row in self._run("SELECT name, version FROM engine_schema")}
         self._mode = _READ_ONLY
         self.schema("engine", ENGINE_SCHEMA)
 

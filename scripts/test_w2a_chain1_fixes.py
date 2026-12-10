@@ -1,4 +1,5 @@
-"""Chain 1 closure regressions: the six blocking W2-A findings (WO-1..WO-6) on the real production objects.
+"""Chain 1 closure regressions: the six blocking W2-A findings (WO-1..WO-6) on the real production objects, plus the
+r2 repairs (WO-1's Phase 2 wrap-cursor reset and WO-2's Seats read-schema pre-ensure) driven the same way.
 
 Each test drives the real ``Store``/``Mail``/``MailWorker``/``Room``/``oc_room``; no Mail operation is replaced and
 no native endpoint is simulated beyond the exact-ID receipt fixture the immutable acceptance tests already use.
@@ -8,14 +9,17 @@ the engine database filename is never spelled here and no test opens one with a 
 from __future__ import annotations
 
 from contextlib import contextmanager
+import time
 
 import pytest
 
-from engine.msg import MailWorker
+from engine.msg import Mail, MailWorker
+from engine.msg.store import ACTIVE_PAGE
 from engine.seats import Seats, load
-from engine.store import Store
-from test_w2a_keeper_room import _room
+from engine.store import FILE_NAME, Store
+from test_w2a_keeper_room import ADMIN, _room
 from test_w2a_msg_core import (
+    A,
     B,
     C,
     SessionFacts,
@@ -26,7 +30,7 @@ from test_w2a_msg_core import (
     _send as core_send,
     _steps,
 )
-from test_w2a_worker_crash import RuntimeReceipts, _send, _worker
+from test_w2a_worker_crash import SESSIONS, RuntimeReceipts, _send, _worker
 
 
 def _attempt(store, attempt_id):
@@ -322,3 +326,193 @@ def test_answering_a_multi_hop_carry_walks_the_whole_chain_first_settlement_wins
         )
         for message_id in (original["id"], carried["id"]):
             assert _message(store, message_id)["answered_by"] == answer["id"]
+
+
+# ------------------------------------------------------------------ r2 · WO-1 · the Phase 2 wrap cursor never freezes
+
+
+def test_phase_two_empty_due_page_resets_the_wrap_and_sees_the_next_message(tmp_path):
+    with _mailbox(tmp_path) as (mail, store, seats, clock, launches):
+        _bind(seats, B)
+        settled = core_send(mail, "A settled message before the quiet pass", recipient=f"session:{B}")
+        _admission(store, settled["id"], session=B, scope=f"session:{B}")
+        assert mail.step()["launched"] == [], "The settled row leaves the due page empty"
+        assert (mail._active_cursor, mail._active_high) == (0, 0), (
+            "An empty due page must reset BOTH wrap hints; a cursor left below a rising high freezes discovery")
+        fresh = core_send(mail, "The message sent after the quiet pass", recipient="role:primary")
+        assert mail.step()["launched"] == ["claude"], (
+            "The very next pass must re-read MAX(id) and discover the message sent after the quiet pass")
+        assert _message(store, fresh["id"])["waiting_for"] is None
+        assert (mail._active_cursor, mail._active_high) == (0, 0)
+
+
+def test_phase_two_wrap_at_the_high_end_finds_a_message_sent_after_it(tmp_path):
+    with _mailbox(tmp_path) as (mail, store, seats, clock, launches):
+        _bind(seats, SESSIONS["opencode"])
+        for number in range(ACTIVE_PAGE):
+            core_send(mail, f"A pending row not yet due {number}", recipient="role:allocator",
+                      not_before=clock.now + 500)
+        settled = core_send(mail, "The settled row at the high end",
+                            recipient=f"session:{SESSIONS['opencode']}")
+        _admission(store, settled["id"], session=SESSIONS["opencode"],
+                   scope=f"session:{SESSIONS['opencode']}")
+        assert settled["id"] == ACTIVE_PAGE + 1
+        for _ in range(2):
+            mail.step()
+        assert (mail._active_cursor, mail._active_high) == (0, 0), (
+            "Reaching the high end must reset both wrap hints, exactly as the handover scan does")
+        later = core_send(mail, "A message beyond the high end", recipient="role:primary")
+        assert later["id"] == ACTIVE_PAGE + 2
+        assert mail.step()["launched"] == ["opencode"], (
+            "A message past a high that a quiet pass reached must be discovered on the next pass, never stalled")
+
+
+# ------------------------------------------------------------------ r2 · WO-2 · Seats read schemas before any msg transaction
+
+
+def _beat(store, at=None):
+    """A fresh keeper heartbeat, so ``manager`` reads a live inbox instead of unknown coverage."""
+    at = time.time() if at is None else at
+    with store.write("engine") as tx:
+        tx.execute(
+            "INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "
+            "VALUES (1, 1, ?, ?, NULL, '{}', '{}') "
+            "ON CONFLICT(id) DO UPDATE SET pass=pass+1, started_at=excluded.started_at, "
+            "ended_at=excluded.ended_at", (at, at))
+
+
+def _open_review(store, message_id):
+    """Seed one delivered, unconsumed message with its open handover review (the CLI needs the review row)."""
+    with store.write("msg") as tx:
+        tx.execute(
+            "UPDATE msg_messages SET state='delivered', delivered_to=?, delivered_scope='role:primary', "
+            "delivered_tenure=1, delivered_at=?, settled_at=?, consumed_state='not_consumed', "
+            "version=version+1 WHERE id=?", (A, 1000.0, 1000.0, message_id))
+        tx.execute(
+            "INSERT INTO msg_handover_obligations(message, scope, owner_scope, owner_tenure, owner_session, "
+            "state, opened_at, version) VALUES (?, 'role:primary', 'role:primary', 1, ?, 'open', 1000.0, 1)",
+            (message_id, A))
+
+
+def test_fresh_worker_retakes_an_opencode_attempt_to_manager_without_a_widening_write(tmp_path):
+    """F2/1 · an OpenCode retake resolves ``manager`` inside BEGIN IMMEDIATE on a brand-new Store.open()."""
+    with _worker(tmp_path, "opencode") as (worker, mail, store, facts, native):
+        _beat(store)
+        mail.seats.hand_over("inbox", to=facts.sid, now=1000.0, tell=False)
+        _send(mail, facts, "A message to the Manager on duty", recipient="manager")
+        attempt = _uncertain(store, worker.take())
+        assert attempt["session"] == facts.sid and attempt["state"] == "uncertain"
+        other = _send(mail, facts, "Another OpenCode row taken after the retake")
+
+        with Store.open(store.path) as fresh:
+            Mail.ensure(fresh)
+            fresh_native = RuntimeReceipts(fresh, "opencode", tmp_path / "fresh-native.json")
+            fresh_mail = Mail(
+                fresh, Seats(fresh, load(), door=fresh_native), meta=facts, door=fresh_native,
+                clock=lambda: 1000.0, spawn=lambda *args, **kwargs: None,
+            )
+            fresh_worker = MailWorker(fresh, "opencode", door=fresh_native, mail=fresh_mail,
+                                      clock=lambda: 1000.0)
+            result = fresh_worker.run_once()
+            retaken = _message(fresh, attempt["message"])
+            assert retaken["state"] == "delivered"
+            assert retaken["native_message_id"] == attempt["native_message_id"], (
+                "The retake on a fresh Store.open() must re-use the SAME native id")
+            assert _attempt(fresh, attempt["id"])["state"] == "admitted"
+            assert _message(fresh, other["id"])["state"] == "delivered", (
+                "The pass must proceed to take any other pending OpenCode row")
+            assert result["looked"] == 1 and result["delivered"] == 1
+
+
+def test_write_mark_race_to_a_new_inbox_abandons_instead_of_widening(tmp_path, monkeypatch):
+    """F2/2 · the write mark re-resolves ``manager`` inside BEGIN IMMEDIATE after a fresh inbox bind."""
+    with _worker(tmp_path, "claude") as (worker, mail, store, facts, native):
+        _beat(store)
+        _bind(mail.seats, A)   # the inbox holds nobody: Step A routes the Manager address to the primary
+        row = _send(mail, facts, "A message to the Manager on duty", recipient="manager")
+        attempt = worker.take()
+        assert attempt["session"] == A
+        original_write = store.write
+        switched = []
+
+        @contextmanager
+        def racing_write(module):
+            if module == "msg" and not switched:
+                switched.append(True)
+                with Store.open(store.path) as other:
+                    Seats(other, load()).hand_over("inbox", to=C, now=1001.0, tell=False)
+            with original_write(module) as tx:
+                yield tx
+
+        monkeypatch.setattr(store, "write", racing_write)
+        assert worker.deliver(attempt) == {"outcome": "abandoned", "reason": "pin_or_holder_changed"}
+        assert switched, "The inbox must take the Manager address right before Step B BEGIN IMMEDIATE"
+        assert native.calls == [], "The superseded primary must never receive the native call"
+        assert _attempt(store, attempt["id"])["state"] == "abandoned"
+        assert _message(store, row["id"])["state"] == "pending"
+
+
+@pytest.mark.parametrize("address_value", ("role:primary", "manager"))
+def test_room_cli_resolves_a_handover_review_through_a_fresh_store(tmp_path, monkeypatch, address_value):
+    """F2/3 · ``oc.sh room mail resolve-handover`` on a fresh Store.open() inside ``_mailbox``."""
+    import oc_room
+
+    with _room(tmp_path) as (room, mail, store, seats, facts):
+        _beat(store)
+        seats.hand_over("inbox", to=C, now=1000.0, tell=False)
+        caller = ADMIN if address_value == "role:primary" else C
+        monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", caller)
+        source = core_send(mail, f"A review addressed to {address_value}", recipient=address_value)
+        _open_review(store, source["id"])
+        evidence = tmp_path / "handover-evidence.txt"
+        evidence.write_text("The current holder inspected the native record", encoding="utf-8")
+        args = oc_room.parser().parse_args(
+            ["mail", "resolve-handover", f"M-{source['id']}", "--as", "handled",
+             "--evidence-file", str(evidence)])
+        answer = oc_room.dispatch(room, args)
+        assert answer["data"]["state"] == "resolved"
+        assert answer["data"]["resolution"] == "handled"
+
+
+@pytest.mark.parametrize("address_value", ("role:primary", "manager"))
+@pytest.mark.parametrize("variant", ("initialized", "brand-new"))
+def test_fresh_mail_step_phase_four_opens_the_review(tmp_path, address_value, variant):
+    """F2/4 · a fresh Store.open()'s Phase 4 creates the obligation and its keyed presentation notice."""
+    db = tmp_path / "phase4" / FILE_NAME
+    with Store.open(db) as seed:
+        seats = Seats(seed, load())
+        Mail.ensure(seed)
+        mail = Mail(seed, seats, clock=lambda: 1000.0, spawn=lambda *args, **kwargs: None)
+        source = core_send(mail, f"A delivered review for {address_value}", recipient=address_value)
+        with seed.write("msg") as tx:
+            tx.execute(
+                "UPDATE msg_messages SET state='delivered', delivered_to=?, delivered_scope='role:primary', "
+                "delivered_tenure=1, delivered_at=?, settled_at=?, consumed_state='not_consumed', "
+                "version=version+1 WHERE id=?", (A, 1000.0, 1000.0, source["id"]))
+        _beat(seed)
+        if variant == "initialized":
+            _bind(seats, A, now=1000.0)
+            _bind(seats, B, now=1001.0)
+            if address_value == "manager":
+                seats.hand_over("inbox", to=C, now=1002.0, tell=False)
+
+    with Store.open(db) as fresh:
+        if variant == "brand-new":
+            # The seats tables appear only now, through another handle, after this handle's own open: its hydrated
+            # version cache cannot know them, so the lazy write must land outside every "msg" transaction.
+            with Store.open(db) as other:
+                other_seats = Seats(other, load())
+                _bind(other_seats, A, now=1000.0)
+                _bind(other_seats, B, now=1001.0)
+                if address_value == "manager":
+                    other_seats.hand_over("inbox", to=C, now=1002.0, tell=False)
+        Mail.ensure(fresh)
+        mail = Mail(fresh, Seats(fresh, load()), clock=lambda: 1000.0,
+                    spawn=lambda *args, **kwargs: None)
+        assert mail.step()["handover_scanned"] == 1
+        obligation = fresh.read("SELECT * FROM msg_handover_obligations WHERE message=?", (source["id"],))
+        assert len(obligation) == 1 and obligation[0]["state"] == "open"
+        notice = fresh.read("SELECT * FROM msg_messages WHERE about=? AND state='pending'",
+                            (f"handover:M-{source['id']}",))
+        assert len(notice) == 1, (
+            "Phase 4 must open the review and its keyed presentation notice, never swallow a widening StoreError")

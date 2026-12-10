@@ -41,7 +41,7 @@ import uuid
 import proc_witness
 
 from ..meta.views import source_silent
-from ..seats import address
+from ..seats import address, clock, queue, tenures
 from ..store import (
     RETENTION_DELETE_LIMIT,
     RETENTION_EXAMINE_LIMIT,
@@ -113,11 +113,27 @@ def _program_tenure_number(meta, program: str | None, session: str | None) -> in
     return None
 
 
+def ensure_seats_read_schemas(store: Store, seats) -> None:
+    """Apply the Seats read-path schemas (``tenures``, ``queue``, ``clock``) OUTSIDE any open ``"msg"`` transaction.
+
+    ``address.resolve`` reads all three lazily (the tenure behind ``seats.holder``, the queue document and the duty
+    rows) and each first ``schema()`` opens a one-time ``"seats"`` write; inside the ``BEGIN IMMEDIATE`` on ``"msg"``
+    that a Mail or MailWorker entry point holds, that widening write is refused (``StoreError: cannot widen open msg
+    transaction to seats``). Called before every such entry point resolves an address inside the transaction: on a
+    brand-new store the three tables are created once, cleanly, before any mailbox transaction opens; on an
+    initialized store ``Store``'s hydrated schema versions make each check an O(1) in-memory no-op."""
+    if seats is None or getattr(store, "read_only", False):
+        return
+    tenures.ensure(store)
+    queue.ensure(store)   # queue.ensure also applies clock's schema
+    clock.ensure(store)
+
+
 # @beacon[
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement mirror, the bounded Mail.step keeper pass (dead custody, due pending, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones.,
+#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement mirror, the bounded Mail.step keeper pass (dead custody, due pending, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
@@ -372,7 +388,7 @@ class Mail:
     #   id=msg@Mail.resolve_handover,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Settles one open handover review as handled or moot inside BEGIN IMMEDIATE: re-resolves the live holder through engine.seats.address (never trusting stored owner columns), accepts the current holder only, and accepts Manager only with positive in-transaction proof of an unheld address; the reviewed message's admission facts are never touched.,
+    #   comment=Settles one open handover review as handled or moot inside BEGIN IMMEDIATE after applying the Seats read-path schemas outside it: re-resolves the live holder through engine.seats.address (never trusting stored owner columns), accepts the current holder only, and accepts Manager only with positive in-transaction proof of an unheld address; the reviewed message's admission facts are never touched.,
     # ]
     def resolve_handover(self, message_id: int, *, resolution: str, caller_session: str | None,
                          caller_role: str | None, evidence: str, tx: Tx | None = None) -> dict:
@@ -381,6 +397,8 @@ class Mail:
             raise InvalidEnvelope(f"resolution {resolution!r} is not one of handled, moot")
         if not (isinstance(evidence, str) and evidence):
             raise InvalidEnvelope("evidence is a non-empty string")
+        # The in-transaction re-resolution reads the Seats read-path schemas: them applied outside the "msg" write.
+        ensure_seats_read_schemas(self.store, self.seats)
         with self._tx_ctx(tx) as cur_tx:
             obligation = cur_tx.execute(
                 "SELECT * FROM msg_handover_obligations WHERE message = ?", (message_id,)).fetchone()
@@ -492,7 +510,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric wrap cursor so every due row is eventually reached and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
@@ -580,11 +598,14 @@ class Mail:
                 for message_id, target in waiting_updates.items():
                     tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
                                (target, message_id))
-        if active_page and len(active_page) < ACTIVE_PAGE:
+        if len(active_page) == ACTIVE_PAGE and int(active_page[-1]["id"]) < self._active_high:
+            self._active_cursor = int(active_page[-1]["id"])
+        else:
+            # An empty page, a short page, or a page that reached the high end all end this wrap: reset BOTH hints to
+            # 0 (as Phase 4 does) so the next pass re-reads MAX(id) and a cursor is never left frozen below a high
+            # that a later message rises past — an empty due page must never hide a newly sent message.
             self._active_cursor = 0
             self._active_high = 0
-        elif active_page:
-            self._active_cursor = int(active_page[-1]["id"])
         # Phase 3 — 15-minute when='now' overdue surfacing (idempotent key, never a manager self-loop). Rows that
         # already carry their notice are excluded in SQL, so the bounded page always advances past them, and the
         # page's notices commit together in ONE transaction instead of one commit per notice.
@@ -610,7 +631,10 @@ class Mail:
                     except sqlite3.IntegrityError:
                         continue
                     overdue_notices += 1
-        # Phase 4 — finite (cursor, H] wrap scan for handover reviews, carry and notice-only rearm
+        # Phase 4 — finite (cursor, H] wrap scan for handover reviews, carry and notice-only rearm. Each row's scan
+        # re-resolves the holder inside its own "msg" transaction, so the Seats read-path schemas are applied here,
+        # outside every transaction, before the first one opens.
+        ensure_seats_read_schemas(self.store, self.seats)
         if self._handover_high == 0 or self._handover_cursor >= self._handover_high:
             self._handover_high = int(self.store.read("SELECT COALESCE(MAX(id), 0) FROM msg_messages")[0][0])
             self._handover_cursor = 0
