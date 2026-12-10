@@ -382,6 +382,116 @@ def test_retired_self_forks_exit_five_via_room_before_any_host_fork(
     assert mutations == []
 
 
+def _self_fork_backend(backend):
+    """One valid native calling identity for the two host-verified self-fork doors."""
+    if backend == "claude":
+        return "CC_CONTEXT_EXECUTION_ID", C
+    return "AGY_CONTEXT_EXECUTION_ID", "agy-00000000-0000-4000-8000-000000000004"
+
+
+def _self_fork_engine(tmp_path, monkeypatch, backend, *, holder):
+    """A healthy store with ``holder`` live; a successor scenario keeps the caller out of meta_sessions."""
+    _, me = _self_fork_backend(backend)
+    folder = tmp_path / f"{backend}-engine"
+    folder.mkdir(parents=True)
+    store = Store.open(folder / FILE_NAME)
+    try:
+        index.ensure(store)
+        from engine.seats import tenures as standing
+        standing.ensure(store)
+        cards = [make_card1(holder, phase="done", lifetime_class="conductor", program=P, role="conductor"),
+                 make_card1(W, phase="running", lifetime_class="job")]
+        tenures = [{"program": P, "number": 2, "session": holder, "state": "closed", "since": T0}]
+        if holder == N:
+            tenures.insert(0, {"program": P, "number": 2, "session": me, "state": "closed", "since": T0})
+            tenures[1]["number"] = 3
+        _plant(store, cards=cards, programmes=[{"handle": P, "name": "Demo", "kind": "full"}],
+               tenures=tenures)
+    finally:
+        store.close()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(folder))
+
+
+def _stub_self_fork_host(monkeypatch, backend):
+    """Verified host reads plus spies: crossing the fence raises a marker before any launch machinery."""
+    from types import SimpleNamespace
+    import oc_seat
+    key, me = _self_fork_backend(backend)
+    env = {key: me, "CC_CONTEXT_BINDING": "fixture", "AGY_CONTEXT_BINDING": "fixture"}
+    record = {"execution_id": me, "role": "conductor", "model": "fixture-model",
+              "labels": {"program_core": "PROG01", "registry_n": 2}}
+    host = SimpleNamespace(call=lambda *a, **kw: record)
+    mutations = []
+    monkeypatch.setattr(oc_seat.oc_doorbell, "nearest_runtime", lambda env: backend)
+    monkeypatch.setattr(oc_seat.oc_claude, "connect", lambda *a, **kw: host)
+    monkeypatch.setattr(oc_seat.oc_claude, "host_manager_forks", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_claude, "host_conductor_forks", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda *a, **kw: host)
+    monkeypatch.setattr(oc_seat.oc_agy, "supports_fork", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_agy, "state", lambda *a: record)
+    monkeypatch.setattr(oc_seat.oc_claude, "start", lambda *a, **kw: mutations.append("Claude fork"))
+    monkeypatch.setattr(oc_seat.oc_agy, "fork", lambda *a, **kw: mutations.append("Neon fork"))
+    monkeypatch.setattr(oc_common, "current_conductor", lambda *a: pytest.fail("No Workflowy authority fallback"))
+    crossed = RuntimeError("host-proven Conductor passed the hold fence")
+
+    def after_fence(*args, **kwargs):
+        raise crossed
+
+    if backend == "claude":
+        monkeypatch.setattr(oc_seat.oc_claude, "current_settings", after_fence)
+    else:
+        monkeypatch.setattr(oc_seat.oc_backend, "agy_launch_choice", after_fence)
+    return env, crossed, mutations
+
+
+def _call_self_fork(backend, env):
+    import oc_seat
+    if backend == "antigravity":
+        return oc_seat._start_conductor_fork_agy(returns=[], note=None, env=env)
+    return oc_seat.start_conductor_fork(returns=[], note=None, environ=env)
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_proven_conductor_self_fork_fails_closed_without_an_engine_store(
+        backend, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing"))
+    env, _, mutations = _stub_self_fork_host(monkeypatch, backend)
+    with pytest.raises(SystemExit) as stop:
+        _call_self_fork(backend, env)
+    assert stop.value.code == 5
+    error = capsys.readouterr().err.strip()
+    assert error.startswith(f"Cannot verify Conductor hold for {P}:")
+    assert error.endswith("; refusing write.")
+    assert not (tmp_path / "missing").exists()
+    assert mutations == []
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_proven_conductor_self_fork_refuses_an_unindexed_retired_caller(
+        backend, tmp_path, monkeypatch, capsys):
+    _self_fork_engine(tmp_path, monkeypatch, backend, holder=N)
+    env, _, mutations = _stub_self_fork_host(monkeypatch, backend)
+    with pytest.raises(SystemExit) as stop:
+        _call_self_fork(backend, env)
+    assert stop.value.code == 5
+    assert capsys.readouterr().err.strip() == f"You are retired: Conductor -003 holds {P}; end your turn."
+    assert mutations == []
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity"])
+def test_proven_conductor_self_fork_holder_passes_without_an_identity_reread(
+        backend, tmp_path, monkeypatch):
+    from engine.room import Room
+    _, me = _self_fork_backend(backend)
+    _self_fork_engine(tmp_path, monkeypatch, backend, holder=me)
+    env, crossed, mutations = _stub_self_fork_host(monkeypatch, backend)
+    monkeypatch.setattr(Room, "session", lambda *a, **kw: pytest.fail("redundant Room.session identity read"))
+    with pytest.raises(RuntimeError) as stop:
+        _call_self_fork(backend, env)
+    assert stop.value is crossed
+    assert mutations == []
+
+
 def test_conductor_wait_superseded_reports_only_a_definitive_handover(engine_dir):
     assert conductor_wait_superseded(P, N)() is False
     assert conductor_wait_superseded(P, C)() is True

@@ -4476,15 +4476,15 @@ class EngineConductorFork(ConductorFork):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Start a genuine Conductor self-fork only after the local index-only Room hold fence across all three native doors; native call binding room and capability proofs remain separate from authority. Preserve conductor_fork attribution fork-never-forks policy and adopted returns' serial handling action and packet.,
+#   comment=Start a genuine Conductor self-fork only after passing the host-proven Conductor caller identity into the fail-closed index-only Room hold fence across all three native doors; native call binding room and capability proofs remain separate from authority. Preserve conductor_fork attribution fork-never-forks policy and adopted returns' serial handling action and packet.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
     """Fork the calling Conductor where it stands, printed as soon as the host has registered the fork. The Conductor
     is found from this process's environment (CC_CONTEXT_EXECUTION_ID / AGY_CONTEXT_EXECUTION_ID with its private
     binding proving the call comes from inside it, or OPENCODE_SESSION_ID); it must be its program's live bound
-    Conductor (index-only Room.holds). Its program and number come from its own labels (program_core,
-    registry_n), the first message's variant from the root's policy.profile. No socket, no job text, no Workflowy
+    Conductor (index-only Room.holds, using its host-proven caller identity). Its program and number come from its own
+    labels (program_core, registry_n), the first message's variant from the root's policy.profile. No socket, no job text, no Workflowy
     write. On any backend whose current wake delivered returns of an adopted program (spec [ap:1AJIEE] §6.3), the same
     validated call transfers them into the engine's serial handling action and launches its attempt 1 when that
     action's turn comes (_manual_transfer, _wait_manual_turn); otherwise today's fork, unchanged. Returns
@@ -4536,7 +4536,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
     from conductor_fence import require_conductor_hold
-    require_conductor_hold(program, session=me)
+    require_conductor_hold(program, session=me,
+                           caller={"session": me, "role": "conductor", "program": program, "labels": own})
     now = oc_claude.current_settings(record)
     try:
         choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=variant or now["effort"])
@@ -4824,11 +4825,12 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 #   id=oc-seat@_start_conductor_fork_agy,
 #   slice_labels=opc-claude-seats,opc-room-api,
 #   kind=ast,
-#   comment=Fence native Neon Conductor self-forks through index-only Room.holds before fork or adopted-action mutation; retain native binding capability room and explicit or inherited level proofs conductor_fork attribution result_required=false choice readback and one shared-prompt delivery.,
+#   comment=Fence native Neon Conductor self-forks through index-only Room.holds with the host-proven caller identity before fork or adopted-action mutation; retain native binding capability room and explicit or inherited level proofs conductor_fork attribution result_required=false choice readback and one shared-prompt delivery.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
-    """Native Conductor self-fork with fresh Room currency; a supplied variant is explicit."""
+    """Native Conductor self-fork with fresh Room currency, fencing with the host-proven caller identity;
+    a supplied variant is explicit."""
     me = oc_agy.exact_id(env.get("AGY_CONTEXT_EXECUTION_ID") or "")
     binding = env.get("AGY_CONTEXT_BINDING")
     if not me or not binding:
@@ -4859,7 +4861,8 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
     from conductor_fence import require_conductor_hold
-    require_conductor_hold(program, session=me)
+    require_conductor_hold(program, session=me,
+                           caller={"session": me, "role": "conductor", "program": program, "labels": own})
     try:
         choice = oc_backend.agy_launch_choice(f"antigravity/{record['model']}", variant,
                                               inherited_variant=record.get("effort"))
