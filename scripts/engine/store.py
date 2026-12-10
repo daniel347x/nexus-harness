@@ -55,7 +55,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark")  # each writes only tables named "<module>_…"
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
@@ -110,12 +110,15 @@ _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, s
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
                  "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
                  "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
+_TABLE_READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
+                       "foreign_key_list"}   # these name a table and have no write form
 # action → which callback arguments name what it writes (each must carry the module's prefix)
 _WRITES = {
     sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),
     sqlite3.SQLITE_CREATE_TABLE: (0,), sqlite3.SQLITE_CREATE_VIEW: (0,),
     sqlite3.SQLITE_CREATE_INDEX: (0, 1), sqlite3.SQLITE_CREATE_TRIGGER: (0, 1),
     sqlite3.SQLITE_REINDEX: (0,),   # SQLite asks it of every index a CREATE INDEX builds
+    sqlite3.SQLITE_DROP_TRIGGER: (0, 1),   # a module drops only a trigger whose name and table carry its prefix
     sqlite3.SQLITE_ALTER_TABLE: (1,),
 }
 
@@ -278,7 +281,7 @@ def _dump(value: Any) -> str:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store including module desk: additive schemas and prefix-authorized BEGIN IMMEDIATE writes; read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). Nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store including modules desk and mark: additive schemas and prefix-authorized BEGIN IMMEDIATE writes (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix); read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). Nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -575,7 +578,7 @@ class Store:
         if mode is _TRUSTED or action in _READS:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_PRAGMA:
-            if arg1 in _READ_PRAGMAS and arg2 is None:
+            if arg1 in _READ_PRAGMAS and (arg2 is None or arg1 in _TABLE_READ_PRAGMAS):
                 return sqlite3.SQLITE_OK
             return self._deny(f"PRAGMA {arg1} belongs to the store")
         if mode is _READ_ONLY:
