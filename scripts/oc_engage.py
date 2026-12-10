@@ -447,7 +447,10 @@ def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None
     word = None
     if look["kind"] == "quick" and quick.get("state"):
         word = {"halted": "waiting", "done": "done", "running": "running", "seeded": "running"}.get(quick["state"])
-        question = quick.get("question") or owed_question(card, decisions=decisions)
+        if decisions:
+            question = owed_question(card, decisions=decisions)
+        else:
+            question = quick.get("question") or owed_question(card, decisions=decisions)
     else:
         word = {"halted": "waiting", "done": "done"}.get(result, "running")
         question = owed_question(card, decisions=decisions)
@@ -582,13 +585,38 @@ def moves_of(card: dict) -> list[dict]:
     return out
 
 
+def _linked_card_summary(reader, decision: dict) -> str | None:
+    """The linked Desk card's question (else its title) for one decision, read-only; None when there is none.
+
+    WO-10: the leading decision's summary is what makes a halt readable as a question rather than a bare D-N. It is
+    read from the same Room; any failure leaves the decision unenriched and never turns a good docket into unknown.
+    """
+    read = getattr(reader, "decision", None)
+    if read is None or not isinstance(decision.get("id"), str):
+        return None
+    try:
+        answer = read(decision["id"]) or {}
+    except Exception:  # noqa: BLE001 — a summary never fails a docket that answered
+        return None
+    data = answer.get("data") or {}
+    cards = [card for card in data.get("rulings") or [] if isinstance(card, dict)]
+    cards.sort(key=lambda card: (card.get("state") != "active",
+                                 card.get("outcome") not in ("to-dan", "to-manager")))
+    for card in cards:
+        text = card.get("question") or card.get("title")
+        if isinstance(text, str) and text.strip():
+            return crop(text, 160)
+    return None
+
+
 def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
     """The program's open formal decisions (W3-A §6.3), read-only: ``(decisions, error)``.
 
     A NOW window that already carries one opened reader (``window.room["room"]``) is used as is and never closed;
-    otherwise one strict reader is opened for this look and closed here. A missing engine store is the only silent
-    case (an offline ``oc.sh engage`` has no docket and keeps the card's prose); an envelope error is said, never
-    taken as an empty docket.
+    otherwise one strict reader is opened for this look and closed here. Any failure to open that reader — a
+    missing, corrupt or unreadable engine store — is said as ``unknown_coverage`` and never taken as an empty
+    docket or as licence to repeat stale prose; only an injected fake reader without docket questions is silent,
+    and an envelope error is said too.
     """
     reader = ((getattr(window, "room", None) or {}).get("room") if window is not None else None)
     opened = None
@@ -598,8 +626,8 @@ def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
             from engine.store import StoreError
             try:
                 opened = reader = Room.open()
-            except (StoreError, OSError, sqlite3.Error):
-                return None, None
+            except (StoreError, OSError, sqlite3.Error) as error:
+                return None, f"unknown_coverage: {crop(str(error), 160)}"
         if not hasattr(reader, "decisions"):
             return None, None
         answer = reader.decisions(program=look.get("ap"), open_only=True)
@@ -614,14 +642,19 @@ def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
     error = (answer or {}).get("error") or {}
     if error:
         return None, f"{error.get('code') or 'unknown_coverage'}: {error.get('message') or 'docket unread'}"
-    return list(answer.get("items") or []), None
+    items = list(answer.get("items") or [])
+    if items:
+        summary = _linked_card_summary(reader, items[0])
+        if summary:
+            items[0]["summary"] = summary
+    return items, None
 
 
 # @beacon[
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence, exact-ID NOW metadata and the program's open formal docket (Room.decisions read-only, ahead of card prose; an unread docket is unknown, never prose). Preserve legacy ProgramView callers, context readings, worker projections, the exact 17-key card, state and open moves.,
+#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence, exact-ID NOW metadata and the program's open formal docket (Room.decisions read-only, ahead of card prose; the leading decision carries its linked Desk card's question as summary; an unread docket is unknown, never prose). Preserve legacy ProgramView callers, context readings, worker projections, the exact 17-key card, state and open moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None, all_workers: bool = False) -> dict:

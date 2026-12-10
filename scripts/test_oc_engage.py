@@ -73,6 +73,18 @@ def session(sid, title="", socket=None, kind=None, updated=1, program=PROG):
     return {"id": sid, "title": title, "metadata": md, "time": {"updated": updated}}
 
 
+class _OpenRoom:
+    """An already-opened Room stand-in for the offline fixture: no docket questions, and each worker's room row is
+    the window's own session record (the real reader's worker-status inputs)."""
+
+    def __init__(self, sessions):
+        self._sessions = list(sessions)
+
+    def session(self, sid, *, index_only=False):
+        found = next((s for s in self._sessions if s["id"] == sid), None)
+        return {"data": {**found, "phase": found.get("phase") or "idle"}} if found else {}
+
+
 def window(*sessions, status=None, ok=True):
     claude = [s for s in sessions if s["id"].startswith("cc-")]
     canonical = {}
@@ -83,7 +95,8 @@ def window(*sessions, status=None, ok=True):
             "bg-wait" if rec.get("background_tasks") else "idle")
     return SimpleNamespace(sessions=[s for s in sessions if not s["id"].startswith("cc-")], claude=claude,
                            status={**canonical, **dict(status or {})},
-                           room={"ok": ok, "tokens": {**canonical, **dict(status or {})}}, notes=[],
+                           room={"ok": ok, "tokens": {**canonical, **dict(status or {})},
+                                 "room": _OpenRoom(sessions)}, notes=[],
                            source_status={"opencode": "ok" if ok else "unavailable", "claude": "ok" if ok else "unavailable"})
 
 

@@ -46,6 +46,8 @@ from . import schema
 
 _AP_RE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")
 _RESUME_WINDOW_S = 1800.0
+_DEBT_PASS_LIMIT = 100
+_HANDOVER_PASS_LIMIT = 100
 _OPEN_MSG_STATES = ("delivering", "delivered", "uncertain", "held")
 
 
@@ -240,6 +242,8 @@ class Docket:
         self.clock = clock
         self.holds_fn = holds_fn
         self.sync_and_lock = sync_and_lock
+        self._debt_after: tuple[float, int] | None = None
+        self._handover_after_handle: str | None = None
 
     # @beacon[
     #   id=dk@Docket.ensure,
@@ -442,7 +446,7 @@ class Docket:
     #   id=dk@Docket.answer,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Write one Manager/Dan instruction and its fence in one declared outbox transaction: compute the next revision, send the instruction header body, withdraw a fenced copy why=fenced, close the card, withdraw superseded pending revisions and reopen an applied decision.,
+    #   comment=Write one Manager/Dan instruction and its fence in one declared outbox transaction: a keyed answer replays the stored message with zero writes; otherwise the next revision is computed, the card set resolved and validated inside the transaction, the instruction header body sent, a fenced copy withdrawn why=fenced, the card closed, superseded pending revisions withdrawn and an applied decision reopened; a fresh effective instruction is returned.,
     # ]
     def answer(self, decision_id, *, authority, body, actor_ref=None, by_turn=None, card_ruling_id=None,
                when="now", key=None, refs=(), now=None) -> dict:
@@ -457,32 +461,42 @@ class Docket:
         ts = float(self.clock()) if now is None else float(now)
         if self.mail is None:
             raise DocketError("a Mail is required to answer a decision")
-        rids, answering_card = self._open_card_rids(did, card_ruling_id)
-        if answering_card and self.desk is None:
-            raise DocketError("a Desk is required to answer a Desk card")
-
-        def _run(tx):
-            return self._answer_inside(tx, did, authority, body, actor_ref, by_turn, rids, when, key, new_refs, ts)
-
-        if answering_card:
+        # The card set is resolved and validated inside the answer transaction, never by a pre-transaction read.
+        if card_ruling_id is not None or (self.desk is not None and _has_table(self.store, "desk_rulings")):
             with self.store.write(("dk", "desk", "msg")) as tx:
-                return _run(tx)
+                return self._answer_inside(tx, did, authority, body, actor_ref, by_turn, card_ruling_id, when, key,
+                                           new_refs, ts)
         with self.store.write(("dk", "msg")) as tx:
-            return _run(tx)
+            return self._answer_inside(tx, did, authority, body, actor_ref, by_turn, card_ruling_id, when, key,
+                                       new_refs, ts)
 
-    def _open_card_rids(self, did: str, card_ruling_id) -> tuple[list[str], bool]:
+    def _answer_card_rids(self, tx: Tx, did: str, card_ruling_id) -> list[str]:
+        """The cards this answer closes, resolved and validated against the answer transaction's snapshot."""
         if card_ruling_id is not None:
-            return [card_ruling_id], True
-        if not _has_table(self.store, "desk_rulings"):
-            return [], False
-        rows = self.store.read(
-            "SELECT ruling_id FROM desk_rulings WHERE decision_id = ? AND outcome IN ('to-dan', 'to-manager') "
-            "AND state = 'active' ORDER BY written_at_ms",
-            (did,),
-        )
-        return [row["ruling_id"] for row in rows], bool(rows)
+            if self.desk is None:
+                raise DocketError("a Desk is required to answer a Desk card")
+            card = tx.execute(
+                "SELECT ruling_id, decision_id, outcome, state FROM desk_rulings WHERE ruling_id = ?",
+                (card_ruling_id,),
+            ).fetchone()
+            if card is None:
+                raise DecisionNotFound(card_ruling_id)
+            if card["decision_id"] != did or card["outcome"] not in ("to-dan", "to-manager"):
+                raise DecisionConflict(f"card {card_ruling_id!r} is not an open {did} card")
+            return [card_ruling_id]
+        if _has_table(tx, "desk_rulings"):
+            rows = tx.execute(
+                "SELECT ruling_id FROM desk_rulings WHERE decision_id = ? AND outcome IN ('to-dan', 'to-manager') "
+                "AND state = 'active' ORDER BY written_at_ms",
+                (did,),
+            ).fetchall()
+            if rows and self.desk is None:
+                raise DocketError("a Desk is required to answer a Desk card")
+            return [row["ruling_id"] for row in rows]
+        return []
 
-    def _answer_inside(self, tx, did, authority, body, actor_ref, by_turn, rids, when, key, new_refs, ts) -> dict:
+    def _answer_inside(self, tx, did, authority, body, actor_ref, by_turn, card_ruling_id, when, key, new_refs,
+                       ts) -> dict:
         row = tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone()
         if row is None:
             raise DecisionNotFound(did)
@@ -490,6 +504,16 @@ class Docket:
         if row["state"] == "withdrawn" or row["closing"] == "program_sealed":
             raise DecisionConflict(f"decision {did} is {row['closing'] or row['state']}")
         current_eff = compute_effective(tx, did)
+        if key is not None:
+            existing = tx.execute("SELECT * FROM msg_messages WHERE key = ?", (key,)).fetchone()
+            if existing is not None:
+                existing = dict(existing)
+                if existing["about"] != did:
+                    raise DecisionConflict(f"answer key {key!r} belongs to {existing['about']}, not {did}")
+                return {"decision": row, "message": existing, "about_rev": existing["about_rev"],
+                        "fenced": (existing["state"] == "withdrawn" and existing["why"] == "fenced"),
+                        "effective": compute_effective(tx, did), "supersedes_message": None}
+        rids = self._answer_card_rids(tx, did, card_ruling_id)
         next_rev = _next_about_rev(tx, did)
         fenced = current_eff is not None and AUTHORITY_RANK[authority] < AUTHORITY_RANK[current_eff["authority"]]
         if authority == "dan":
@@ -544,8 +568,8 @@ class Docket:
         tx.event("decision.answered", at=ts, program=row["program"], subject=did, module="dk", authority=authority,
                  about_rev=next_rev, message_id=message["id"])
         return {"decision": dict(tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone()),
-                "message": message, "about_rev": next_rev, "fenced": False, "effective": current_eff,
-                "supersedes_message": notice}
+                "message": message, "about_rev": next_rev, "fenced": False,
+                "effective": compute_effective(tx, did), "supersedes_message": notice}
 
     # ------------------------------------------------------------------ application
 
@@ -553,7 +577,7 @@ class Docket:
     #   id=dk@Docket.applied,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Record one effective revision applied: fresh holder and revision checks outside the write lock, TX 1 before every lock, the card typed wait ended, then the seal lock, card sync, §6.11 four tests and a read-back-verified resume payment in TX 2.,
+    #   comment=Record one effective revision applied: fresh holder and revision checks outside the write lock, standalone session:/role: askers matched to their canonical address, TX 1 before every lock, the card typed wait ended, then the seal lock, card sync, §6.11 four tests and a read-back-verified resume payment in TX 2; a closed/applied restatement writes nothing and heals an interrupted card wait.,
     # ]
     def applied(self, decision_id, *, rev, caller_session=None, now=None) -> dict:
         if isinstance(rev, bool) or not isinstance(rev, int) or rev < 1:
@@ -579,12 +603,26 @@ class Docket:
                 raise StaleHolderOrRevError(hold.get("refusal") or "caller does not hold open tenure",
                                             effective_rev=eff_rev, effective=effective)
             tenure_n = hold.get("holder_number")
-        elif caller != row["asker"]:
-            raise StaleHolderOrRevError("caller is not the decision's asker", effective_rev=eff_rev,
-                                        effective=effective)
+        else:
+            asker = row["asker"] or ""
+            if asker.startswith("session:"):
+                if caller not in (asker[len("session:"):], asker):
+                    raise StaleHolderOrRevError("caller is not the decision's asker", effective_rev=eff_rev,
+                                                effective=effective)
+            elif asker == "manager" or asker.startswith("role:"):
+                hold = self._holds(asker, caller)
+                if hold.get("ok") is None:
+                    raise UnknownAuthorityError(hold.get("refusal") or "holder authority unknown")
+                if hold.get("ok") is not True:
+                    raise StaleHolderOrRevError(hold.get("refusal") or "caller does not hold that standing role",
+                                                effective_rev=eff_rev, effective=effective)
+            elif caller != asker:
+                raise StaleHolderOrRevError("caller is not the decision's asker", effective_rev=eff_rev,
+                                            effective=effective)
         t = float(self.clock()) if now is None else float(now)
         owes_resume = False
         restatement = False
+        closed_restatement = False
         with self.store.write("dk") as tx:
             current = tx.execute("SELECT * FROM dk_decisions WHERE id = ?", (did,)).fetchone()
             if current is None:
@@ -601,9 +639,8 @@ class Docket:
                     f"{effective['about_rev'] if effective else 'none'})",
                     effective_rev=eff_rev, effective=effective)
             if row["state"] == "closed" and row["closing"] == "applied" and row["applied_rev"] == rev:
-                return {"decision": row, "restatement": True, "resume_owed": bool(row["resume_owed"]),
-                        "resume_paid": bool(row["resume_paid_at"])}
-            if row["state"] == "applied" and row["applied_rev"] == rev:
+                closed_restatement = True
+            elif row["state"] == "applied" and row["applied_rev"] == rev:
                 t = float(row["applied_at"])
                 owes_resume = bool(row["resume_owed"] and row["resume_paid_at"] is None)
                 restatement = True
@@ -612,6 +649,12 @@ class Docket:
                 tx.event("decision.applied", at=t, program=row["program"], subject=did, module="dk", rev=rev,
                          session=caller, tenure=tenure_n, resume_owed=int(owes_resume))
         program = row["program"]
+        if closed_restatement:
+            # A restatement writes nothing; it only heals an application interrupted between TX 1 and the card wait.
+            if program:
+                self._end_card_wait(program, did, float(row["applied_at"]), caller)
+            return {"decision": row, "restatement": True, "resume_owed": bool(row["resume_owed"]),
+                    "resume_paid": bool(row["resume_paid_at"])}
         if program:
             self._end_card_wait(program, did, t, caller)
         paid = False
@@ -621,8 +664,27 @@ class Docket:
         return {"decision": dict(self.store.read("SELECT * FROM dk_decisions WHERE id = ?", (did,))[0]),
                 "restatement": restatement, "resume_owed": owes_resume, "resume_paid": paid, "why": why}
 
+    @staticmethod
+    def _decision_wait_ids(conn, did: str, row: Mapping) -> set[str]:
+        """Every wait id one decision owns: its own D-N, every ruling id bound to it and every ruling ref it carries."""
+        wait_ids = {_normal(did)}
+        try:
+            refs = json.loads(row.get("refs_json") or "[]")
+        except (TypeError, ValueError):
+            refs = []
+        if isinstance(refs, list):
+            for item in refs:
+                if (isinstance(item, Mapping) and item.get("kind") == "ruling"
+                        and isinstance(item.get("ref"), str) and item["ref"].strip()):
+                    wait_ids.add(item["ref"])
+        if _has_table(conn, "desk_rulings"):
+            for item in _fetchall(conn, "SELECT ruling_id FROM desk_rulings WHERE decision_id = ?", (did,)):
+                wait_ids.add(item["ruling_id"])
+        return wait_ids
+
     def _first_application(self, tx: Tx, did: str, row: Mapping, rev: int, t: float, caller: str, tenure_n) -> bool:
         from ..meta import rules
+        wait_ids = self._decision_wait_ids(tx, did, row)
         waiting_on_this = False
         other_open_waits = False
         other_open_decisions = False
@@ -630,11 +692,11 @@ class Docket:
             card = self._cards().load(row["program"], strict=True)
             card_open_waits = [wait for wait in ((card or {}).get("waits") or [])
                                if isinstance(wait, Mapping) and wait.get("ended") is None]
-            waiting_on_this = any(wait.get("decision") == did for wait in card_open_waits)
+            waiting_on_this = any(wait.get("decision") in wait_ids for wait in card_open_waits)
             if not waiting_on_this and self.meta is not None:
                 view = self.meta.program(row["program"], index_only=True)
-                waiting_on_this = did in (rules.open_waits(getattr(view, "records", None)) or ())
-            other_open_waits = any(wait.get("decision") != did for wait in card_open_waits)
+                waiting_on_this = bool(wait_ids.intersection(rules.open_waits(getattr(view, "records", None)) or ()))
+            other_open_waits = any(wait.get("decision") not in wait_ids for wait in card_open_waits)
             other_open_decisions = bool(tx.execute(
                 "SELECT 1 FROM dk_decisions WHERE program = ? AND state = 'open' AND id != ? LIMIT 1",
                 (row["program"], did),
@@ -659,14 +721,20 @@ class Docket:
     def _end_card_wait(self, program: str, did: str, t: float, caller: str) -> None:
         cards = self._cards()
         card = cards.load(program, strict=True)
-        wait = next((item for item in ((card or {}).get("waits") or [])
-                     if isinstance(item, Mapping) and item.get("ended") is None and item.get("decision") == did), None)
-        if wait is None:
-            return
-        if not isinstance(wait.get("ref"), str) or not wait["ref"].strip():
-            return
-        cards.typed_wait(program, decision=did, ref=wait["ref"], since=wait.get("since"), by=caller,
-                         ended={"at": t, "why": "applied", "ref": program})
+        rows = self.store.read("SELECT * FROM dk_decisions WHERE id = ?", (did,))
+        wait_ids = self._decision_wait_ids(self.store, did, dict(rows[0]) if rows else {"refs_json": "[]"})
+        for wait in ((card or {}).get("waits") or []):
+            if not isinstance(wait, Mapping) or wait.get("ended") is not None:
+                continue
+            decision = wait.get("decision")
+            if decision not in wait_ids and wait.get("id") not in wait_ids:
+                continue
+            if not isinstance(decision, str) or not decision.strip():
+                continue
+            if not isinstance(wait.get("ref"), str) or not wait["ref"].strip():
+                continue
+            cards.typed_wait(program, decision=decision, ref=wait["ref"], since=wait.get("since"), by=caller,
+                             ended={"at": t, "why": "applied", "ref": program})
 
     def _pay_resume(self, program: str, did: str, t: float, caller: str) -> tuple[bool, str | None]:
         cards = self._cards()
@@ -728,14 +796,16 @@ class Docket:
         with self.store.read_snapshot() as snap:
             if snap.read("SELECT 1 FROM dk_decisions WHERE program = ? AND state = 'open' LIMIT 1", (program,)):
                 return False
+            current = snap.read("SELECT * FROM dk_decisions WHERE id = ?", (did,))
+            wait_ids = self._decision_wait_ids(snap, did, dict(current[0])) if current else {_normal(did)}
         if rules.open_waits(getattr(view, "records", None)) is None:
             return False
         items = ((getattr(view, "records", None) or {}).get("waits") or {}).get("items") or []
-        converted = {item.get("from") for item in waits if item.get("decision") == did and item.get("from")}
+        converted = {item.get("from") for item in waits if item.get("from")}
         for item in items:
             if not isinstance(item, dict) or item.get("ended") is not None:
                 continue
-            if item.get("decision") != did and item.get("id") not in converted:
+            if item.get("decision") not in wait_ids and item.get("id") not in converted:
                 return False
             since = item.get("since")
             if since is not None and float(since) > t:
@@ -871,7 +941,7 @@ class Docket:
     #   id=dk@Docket.on_desk_fate,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=Apply a Desk fate on a decision inside Desk's transaction: a wipe closes an open decision with no standing instruction and no other active card; an overrule withdraws the ruling's pending message and clears an application it made.,
+    #   comment=Apply a Desk fate on a decision inside Desk's transaction: a wipe closes an open decision with no standing instruction and no other active card; an overrule withdraws the ruling's pending message and clears application only when it overrules the applied revision and the decision is not program_sealed.,
     # ]
     def on_desk_fate(self, tx: Tx, decision_id, *, ruling_id, command, new_state, actor_kind, now=None) -> dict | None:
         did = _normal(decision_id)
@@ -904,7 +974,7 @@ class Docket:
                 ruling_rev = int(found["about_rev"])
             clears = (row["applied_rev"] is not None and ruling_rev is not None
                       and int(row["applied_rev"]) == ruling_rev)
-            if clears or row["state"] in ("applied", "closed"):
+            if clears and row["closing"] != "program_sealed":
                 tx.execute(
                     "UPDATE dk_decisions SET state = 'open', closing = NULL, closed_at = NULL, applied_rev = NULL, "
                     "applied_at = NULL, applied_by = NULL, applied_tenure = NULL, resume_owed = 0, "
@@ -917,7 +987,7 @@ class Docket:
     #   id=dk@Docket.step,
     #   slice_labels=opc-decisions,opc-engine,
     #   kind=ast,
-    #   comment=One bounded keeper pass with zero Workflowy source reads and zero resume or sync: settle paid, moot and sealed resume debts, send each keyed 30 m reminder and 60 m Manager review once (suppressed while paused), and emit one handover snapshot per new conductor tenure behind dk_handover_watermarks.,
+    #   comment=One bounded keeper pass with zero Workflowy source reads and zero resume or sync: settle paid, moot and sealed resume debts, send each keyed 30 m reminder and 60 m Manager review once (suppressed while paused), and emit one handover snapshot per new conductor tenure behind dk_handover_watermarks; both scans filter sealed rows before their cap and advance a per-instance cursor so rows 101+ are never starved.,
     # ]
     def step(self, now=None, *, world=None) -> dict:
         from ..meta import rules
@@ -926,9 +996,18 @@ class Docket:
                    "watermarks_seeded": 0, "handovers_sent": 0}
         if self.meta is None:
             return summary
-        debts = self.store.read(
-            "SELECT * FROM dk_decisions WHERE resume_owed = 1 AND resume_paid_at IS NULL AND state = 'applied' "
-            "ORDER BY resume_owed_at, seq LIMIT 100")
+        after = self._debt_after
+        clauses = ["resume_owed = 1", "resume_paid_at IS NULL", "state = 'applied'"]
+        args: list = []
+        if after is not None:
+            clauses.append("(resume_owed_at > ? OR (resume_owed_at = ? AND seq > ?))")
+            args.extend([after[0], after[0], after[1]])
+        rows = self.store.read(
+            "SELECT * FROM dk_decisions WHERE " + " AND ".join(clauses)
+            + " ORDER BY resume_owed_at, seq LIMIT 101", args)
+        debts = rows[:_DEBT_PASS_LIMIT]
+        self._debt_after = ((float(debts[-1]["resume_owed_at"]), int(debts[-1]["seq"]))
+                            if len(rows) > _DEBT_PASS_LIMIT else None)
         for debt in debts:
             summary["debts_checked"] += 1
             program = debt["program"]
@@ -1022,8 +1101,8 @@ class Docket:
 
     def _handover_pass(self, ts: float) -> tuple[int, int]:
         seeded = sent = 0
-        for view in self.meta.programs()[:100]:
-            program = view.handle
+        live: list[tuple[str, int]] = []
+        for view in self.meta.programs():
             lifecycle = getattr(view, "lifecycle", None) or {}
             if getattr(view, "status", None) == "sealed" or lifecycle.get("sealed"):
                 continue
@@ -1031,6 +1110,15 @@ class Docket:
             number = conductor.get("number")
             if isinstance(number, bool) or not isinstance(number, int) or number < 1:
                 continue
+            live.append((str(view.handle), number))
+        live.sort()
+        after = self._handover_after_handle
+        remaining = [entry for entry in live if after is None or entry[0] > after]
+        if not remaining and after is not None:
+            remaining = live
+        batch = remaining[:_HANDOVER_PASS_LIMIT]
+        self._handover_after_handle = batch[-1][0] if len(remaining) > _HANDOVER_PASS_LIMIT else None
+        for program, number in batch:
             watermark = self.store.read(
                 "SELECT last_conductor_n FROM dk_handover_watermarks WHERE program = ?", (program,))
             if not watermark:
