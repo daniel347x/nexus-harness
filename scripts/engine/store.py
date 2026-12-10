@@ -87,10 +87,12 @@ RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in o
 # record changed ({now, before}), never at a program's first sight.
 # session.closed, session.captured, session.forgotten (U05, [ap:E7O4O0] §3.3): the coarse lifecycle facts the state
 # machine reads, each close and forget with its typed decider (engine.meta.holds.decider) beside its proof; records only,
-# never rung and never in the inbox's log. hold.admitted, hold.released, hold.refused, hold.orphaned (P3 [ap:Y1I5DT]
-# E1.5): the hold step's acts and its orphan, records only likewise.
+# never rung and never in the inbox's log. session.context (P3b, [ap:CTTBDO] §6.6.3): the session's projected
+# card/1.context figures changed, one coalesced record per Meta pass, likewise never rung and never logged.
+# hold.admitted, hold.released, hold.refused, hold.orphaned (P3 [ap:Y1I5DT] E1.5): the hold step's acts and its
+# orphan, records only likewise.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
-                     "pause.changed", "session.closed", "session.captured", "session.forgotten",
+                     "pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
                      "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
@@ -110,6 +112,9 @@ _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, s
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
                  "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
                  "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
+# The six introspection pragmas always carry the table/index name in SQLite's arg2; they never write. Every other
+# readable pragma above is a value-bearing one (journal_mode, busy_timeout, …) and stays argument-free here.
+_INTROSPECTION_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
 # action → which callback arguments name what it writes (each must carry the module's prefix)
 _WRITES = {
     sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),
@@ -575,7 +580,7 @@ class Store:
         if mode is _TRUSTED or action in _READS:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_PRAGMA:
-            if arg1 in _READ_PRAGMAS and arg2 is None:
+            if arg1 in _READ_PRAGMAS and (arg2 is None or arg1 in _INTROSPECTION_PRAGMAS):
                 return sqlite3.SQLITE_OK
             return self._deny(f"PRAGMA {arg1} belongs to the store")
         if mode is _READ_ONLY:

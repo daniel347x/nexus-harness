@@ -689,65 +689,108 @@ def checked_answer(check: dict | None, read_window, opened_turn: bool | None, *,
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds the existing question guard reading from measured usage and session identity across OpenCode, Claude and Antigravity (Neon 498,303-token planning reference, preparing at context_target/90%, strong landing at 95%, no 65% cutoff); Conductors use their own target and launch overrides remain authoritative.,
+#   comment=Builds the existing question guard reading from measured usage and session identity across a stored card/1.context for BOTH Claude and Neon, the legacy host-fresh reports, and OpenCode (Neon 498,303-token planning reference, preparing at context_target/90%, strong landing at 95%, no 65% cutoff); Conductors use their own target and launch overrides remain authoritative.,
 # ]
 def context_reading(*, report: dict | None = None, messages: list[dict] | None = None,
                     model: dict | None = None, session: dict | None = None) -> dict | None:
     """The target's measured context, the measure context_status uses → {"used", "window", "handoff", "land_by"}, or
-    None when unknown. Claude: the host's context report (oc_claude.context_report). Antigravity: the host's context
-    report (occupancy against Neon's 498,303-token planning_reference, preparing at context_target/90%, strong
-    landing at 95% — no 65% cutoff). OpenCode: its last completed assistant message's tokens (oc_seat.seat_context)
-    against oc_common.context_profile, the window from the catalog.
+    None when unknown. A stored card/1.context (``source`` ``claude_host`` or ``neon_host``): its measured
+    ``occupancy_tokens`` against its positive ``window_tokens`` (Neon without one falls back to its planning reference,
+    never a Claude window), an unknown state or a bad used count reading None. Claude: the host's context report
+    (oc_claude.context_report). Antigravity: the host's context report (occupancy against Neon's 498,303-token
+    planning_reference, preparing at context_target/90%, strong landing at 95% — no 65% cutoff). OpenCode: its last
+    completed assistant message's tokens (oc_seat.seat_context) against oc_common.context_profile, the window from the
+    catalog.
     Conductors use their effective role target for both existing guard lines, never a lower worker land-by.
     Primary and worker defaults retain the handoff/land-by pair; a launch target takes precedence."""
     from oc_common import context_role
-    is_agy = (report is not None and (
-        report.get("backend") == "antigravity"
-        or "planning_reference" in report
-        or oc_backend.is_agy_handle((session or {}).get("execution_id"))
-    ))
-    if is_agy:
-        if not report.get("ok"):
+    if isinstance(report, dict) and report.get("source") in ("claude_host", "neon_host"):
+        # P3b §6.6.3 / rev 3 A1: the ONE stored card/1.context, for BOTH host runtimes, tested before the legacy
+        # host-fresh forms. No ``ok`` or ``occupancy`` is required; an unknown state or a bad used count is unread.
+        if report.get("state") != "measured":
             return None
-        used = report.get("occupancy")
+        used = report.get("occupancy_tokens")
         if type(used) is not int or used < 0:
             return None
-        ref = report.get("planning_reference")
-        window = ref.get("tokens") if isinstance(ref, dict) else (ref if type(ref) is int else None)
-        if type(window) is not int or window <= 0:
-            window = 498303
-        advisory = report.get("advisory") if isinstance(report.get("advisory"), dict) else {}
-        prep = advisory.get("preparation_fraction")
-        if type(prep) not in (int, float) or not 0 < float(prep) <= 1:
-            prep = 0.90
-        strong = advisory.get("strong_landing_fraction")
-        if type(strong) not in (int, float) or not 0 < float(strong) <= 1:
-            strong = 0.95
-        raw_target = advisory.get("target_fraction")
-        if raw_target is None:
-            raw_target = (session or {}).get("context_target")
-        try:
-            target = float(raw_target) if raw_target is not None else float(prep)
-            if not 0 < target <= 1:
+        if report["source"] == "neon_host":
+            raw_window = report.get("window_tokens")
+            if type(raw_window) is int and raw_window > 0:
+                window = raw_window
+            else:
+                ref = report.get("planning_reference")
+                window = ref.get("tokens") if isinstance(ref, dict) else (ref if type(ref) is int else None)
+                if type(window) is not int or window <= 0:
+                    window = 498303
+            advisory = report.get("advisory") if isinstance(report.get("advisory"), dict) else {}
+            prep = advisory.get("preparation_fraction")
+            if type(prep) not in (int, float) or isinstance(prep, bool) or not 0 < float(prep) <= 1:
+                prep = 0.90
+            strong = advisory.get("strong_landing_fraction")
+            if type(strong) not in (int, float) or isinstance(strong, bool) or not 0 < float(strong) <= 1:
+                strong = 0.95
+            raw_target = advisory.get("target_fraction")
+            if raw_target is None:
+                raw_target = (session or {}).get("context_target")
+            try:
+                target = float(raw_target) if raw_target is not None else float(prep)
+                if not 0 < target <= 1:
+                    target = float(prep)
+            except (TypeError, ValueError):
                 target = float(prep)
-        except (TypeError, ValueError):
-            target = float(prep)
-        return {"used": used, "window": window, "handoff": target, "land_by": max(target, float(strong))}
-    role = (report or {}).get("profile_role") or context_role(session or report or {})
-    if report is not None:
-        window, used = report.get("window_tokens"), report.get("occupancy_tokens")
-        if not report.get("ok") or type(window) is not int or window <= 0 or type(used) is not int:
+            return {"used": used, "window": window, "handoff": target, "land_by": max(target, float(strong))}
+        window = report.get("window_tokens")
+        if type(window) is not int or window <= 0:      # a Claude card without a positive window is unread
             return None
+        role = report.get("profile_role") or context_role(session or report or {})
         profile = report.get("profile") or context_profile(str(report.get("model") or ""))
     else:
-        import oc_seat
-        mid, provider = (model or {}).get("id"), (model or {}).get("providerID")
-        if not mid:
-            return None
-        used, window, _ = oc_seat.seat_context(messages or [], mid, provider_id=provider)
-        if not used:
-            return None
-        profile = context_profile(mid)
+        is_agy = (report is not None and (
+            report.get("backend") == "antigravity"
+            or "planning_reference" in report
+            or oc_backend.is_agy_handle((session or {}).get("execution_id"))
+        ))
+        if is_agy:
+            if not report.get("ok"):
+                return None
+            used = report.get("occupancy")
+            if type(used) is not int or used < 0:
+                return None
+            ref = report.get("planning_reference")
+            window = ref.get("tokens") if isinstance(ref, dict) else (ref if type(ref) is int else None)
+            if type(window) is not int or window <= 0:
+                window = 498303
+            advisory = report.get("advisory") if isinstance(report.get("advisory"), dict) else {}
+            prep = advisory.get("preparation_fraction")
+            if type(prep) not in (int, float) or not 0 < float(prep) <= 1:
+                prep = 0.90
+            strong = advisory.get("strong_landing_fraction")
+            if type(strong) not in (int, float) or not 0 < float(strong) <= 1:
+                strong = 0.95
+            raw_target = advisory.get("target_fraction")
+            if raw_target is None:
+                raw_target = (session or {}).get("context_target")
+            try:
+                target = float(raw_target) if raw_target is not None else float(prep)
+                if not 0 < target <= 1:
+                    target = float(prep)
+            except (TypeError, ValueError):
+                target = float(prep)
+            return {"used": used, "window": window, "handoff": target, "land_by": max(target, float(strong))}
+        role = (report or {}).get("profile_role") or context_role(session or report or {})
+        if report is not None:
+            window, used = report.get("window_tokens"), report.get("occupancy_tokens")
+            if not report.get("ok") or type(window) is not int or window <= 0 or type(used) is not int:
+                return None
+            profile = report.get("profile") or context_profile(str(report.get("model") or ""))
+        else:
+            import oc_seat
+            mid, provider = (model or {}).get("id"), (model or {}).get("providerID")
+            if not mid:
+                return None
+            used, window, _ = oc_seat.seat_context(messages or [], mid, provider_id=provider)
+            if not used:
+                return None
+            profile = context_profile(mid)
     raw_target = ((report or {}).get("target") or {}).get("fraction")
     if raw_target is None:
         raw_target = (session or {}).get("context_target", ((session or {}).get("metadata") or {}).get("context_target"))
