@@ -53,7 +53,7 @@ def _trim_descendants(rows, key):
 
 def _trim_program_notes(cores, ledger, workflowy_factory):
     """R2/R6 evidence: one root read and one seal-note read per old-enough core."""
-    from oc_common import Workflowy, extract_yaml_block, program_short_name, registry_from_note
+    from oc_common import Workflowy, extract_yaml_block, program_short_name
     from oc_sessions import PERSIST_RE
     facts = {}
 
@@ -68,7 +68,7 @@ def _trim_program_notes(cores, ledger, workflowy_factory):
                     fact['persisted'] = bool(PERSIST_RE.search(name or ''))
                     # seal_created_ms takes this same root-registry handle, but its
                     # creation clock is NOT a trim input (L-16). No third peek.
-                    iface, _ = registry_from_note(html.unescape(note))   # some notes store &quot;
+                    iface = (extract_yaml_block(html.unescape(note), "program_interface") or {}).get("program_interface")   # some notes store &quot;
                     fact['seal'] = fact['seal'] or (iface or {}).get('seal')
                 except Exception as error:
                     fact['root_error'] = str(error)
@@ -1707,7 +1707,7 @@ def _program_newest(points, days, now):
 #   id=opc-history@_program_trim_state,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: root and ConductorState references, then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
+#   comment=What trimming inside a program that is not sealed reads from Workflowy, once per program with a candidate: the root's pure raw program_interface, its seal and ConductorState references (the ConductorState title regex is local, no registry authority), then each remaining socket's newest landing from read_landing; a current PARTIAL holds its conversation. A seal not reopened, or anything unreadable or unparseable, holds the program.,
 # ]
 def _program_trim_state(wanted, workflowy_factory):
     """{core: {'name', 'persisted', 'error', 'names', 'handles', 'sockets': {handle: None | 'partial' | 'unreadable: …'}}}.
@@ -1716,11 +1716,11 @@ def _program_trim_state(wanted, workflowy_factory):
     program's state names neither by id nor by socket. Failures are per core (a socket failure only for that socket).
     `names` and `handles` are sorted lists, so the plan file holds them and the executor's recheck reuses them."""
     from oc_common import Workflowy, extract_yaml_block, note_json, program_short_name
-    from oc_registry import STATE_TITLE, live_registry
     from oc_archive_inventory import decode_record, title
     from oc_sessions import PERSIST_RE
     from oc_socket_wait import canonical
     from oc_landing import read_landing
+    STATE_TITLE = re.compile(r"^\W*ConductorState(?:\s*·|\s*$)")   # `⚙️ ConductorState · …`; the emoji is optional
     out = {core: {'name': core, 'persisted': False, 'error': None, 'names': [], 'handles': [], 'sockets': {}}
            for core in wanted}
 
@@ -1729,7 +1729,7 @@ def _program_trim_state(wanted, workflowy_factory):
         name, note = await wf.read_note(f'[ap:{core}]')
         note = html.unescape(note or '')
         fact['name'], fact['persisted'] = program_short_name(name, core), bool(PERSIST_RE.search(name or ''))
-        interface, _ = live_registry(note)
+        interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface")
         if not isinstance(interface, dict):
             raise ValueError('the root note has no readable program_interface')
         if interface.get('seal'):

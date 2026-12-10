@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
@@ -244,13 +244,36 @@ def level_label(explicit: str | None, agent: str | None) -> str:
 
 
 VARIANTS = ("low", "medium", "high", "xhigh", "max")   # OpenCode thinking levels; not every model offers all
-_SESSION_OVERRIDE: str | None = None   # `oc_seat.py --session 084-b …` (a sub-session; never written to the config)
+_SESSION_OVERRIDE: str | None = None   # `oc_seat.py --session 084-b …` (a sub-session; never stored anywhere)
+
+
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
+        return None
+    try:
+        ans = room.holder("primary", index_only=True)
+        data = ans.get("data") if ans.get("ok") else None
+        if not isinstance(data, dict) or not data.get("session"):
+            return None
+        num = data.get("number")
+        sub = str(data.get("sub_ordinal") or "").strip()
+        if num is not None:
+            return f"{int(num)}-{sub}" if sub else str(int(num))
+        return None
+    except Exception:  # noqa: BLE001 - the same degradation
+        return None
+    finally:
+        room.store.close()
 
 
 def manager_session() -> str:
     if _SESSION_OVERRIDE:
         return _SESSION_OVERRIDE
-    return str(load_config().get("manager_session") or "?")
+    return _primary_manager_stamp() or "?"
 
 
 # @beacon[

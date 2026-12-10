@@ -66,7 +66,6 @@ from oc_common import (  # noqa: E402
     WorkflowyHTTP,
     cached_children,
     cached_note,
-    load_config,
     normalize_session_id,
     note_json,
     parse_session_id,
@@ -729,18 +728,41 @@ async def cmd_ledgers(ctx: Ctx, a: argparse.Namespace) -> int:
     return 0
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
+        return None
+    try:
+        ans = room.holder("primary", index_only=True)
+        data = ans.get("data") if ans.get("ok") else None
+        if not isinstance(data, dict) or not data.get("session"):
+            return None
+        num = data.get("number")
+        sub = str(data.get("sub_ordinal") or "").strip()
+        if num is not None:
+            return f"{int(num)}-{sub}" if sub else str(int(num))
+        return None
+    except Exception:  # noqa: BLE001 - the same degradation
+        return None
+    finally:
+        room.store.close()
+
+
 async def _ledger_actor(wf: Workflowy, a: argparse.Namespace) -> str | None:
     """--actor verbatim; else Manager-Session-NNN, the number taken exactly as oc_seal.run takes it: --session, else
-    the config's number, checked by verify_manager_session first (a stale config number is synced; with no --session
-    while a sub-session is live, it stops and says what to type). None when there is no number at all."""
+    Room's primary holder, checked by verify_manager_session first (with no --session while a sub-session is live,
+    it stops and says what to type). None when there is no number at all."""
     if a.actor is not None:
         return a.actor
     raw, source = ((a.session, "--session") if a.session is not None
-                   else (load_config().get("manager_session"), CONFIG_SOURCE))
+                   else (_primary_manager_stamp(), CONFIG_SOURCE))
     if raw is None:
         return None
     await verify_manager_session(str(raw), source, wf=wf)
-    raw = a.session if a.session is not None else load_config().get("manager_session")   # read AFTER the check
+    raw = a.session if a.session is not None else _primary_manager_stamp()   # read AFTER the check
     return f"Manager-Session-{normalize_session_id(raw)}"
 
 

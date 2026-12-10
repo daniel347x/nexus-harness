@@ -565,9 +565,31 @@ def _workflowy_statuses(inventory):
     return result
 
 
+def _primary_manager_stamp() -> str | None:
+    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
+        return None
+    try:
+        ans = room.holder("primary", index_only=True)
+        data = ans.get("data") if ans.get("ok") else None
+        if not isinstance(data, dict) or not data.get("session"):
+            return None
+        num = data.get("number")
+        sub = str(data.get("sub_ordinal") or "").strip()
+        if num is not None:
+            return f"{int(num)}-{sub}" if sub else str(int(num))
+        return None
+    except Exception:  # noqa: BLE001 - the same degradation
+        return None
+    finally:
+        room.store.close()
+
+
 def _workflowy_primary():
-    from oc_common import load_config
-    return load_config().get("manager_session")
+    return _primary_manager_stamp()
 
 
 # @beacon[
