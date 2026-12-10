@@ -466,7 +466,8 @@ def test_room_prog_queries_and_cli_seal_reopen_preview(isolated, monkeypatch, ca
                                         record="[ap:PROOF1]", by="Manager", revision=number)
                 owner.record_seal_entry(f"[ap:C{number:05d}]", sealed_at_ms=int(T * 1000),
                                         seal_ap=None, by="backfill")
-            support.seed_queue(owner, *(support.queue_entry(number=number + 2) for number in range(25)))
+            support.seed_queue(owner, *(support.queue_entry(core=f"C{number:05d}", number=number + 2)
+                                        for number in range(25)))
         with Store.reader(isolated.path) as reader:
             room = Room.over(reader, clock=lambda: T)
             before = support.snapshot(store)
@@ -486,7 +487,7 @@ def test_room_prog_queries_and_cli_seal_reopen_preview(isolated, monkeypatch, ca
             assert reader.db.total_changes == total and support.snapshot(store) == before
             assert getattr(reader, "read_only", False)
             if case == "read-only queries":
-                for read, expected_count in ((lambda **page: room.prog_records(P, **page), 27),
+                for read, expected_count in ((lambda **page: room.prog_records(P, **page), 28),
                                              (room.seals, 25), (room.seal_queue, 26)):
                     first = read()
                     first_rows = first["items"] if first["items"] is not None else first["data"]["entries"]
