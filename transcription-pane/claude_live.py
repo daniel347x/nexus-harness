@@ -359,9 +359,7 @@ def _card_to_record(card, base=None, *, now=None):
         for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
             if card['display'].get(key) is not None:
                 out[key] = card['display'][key]
-    drift_of = getattr(session_card, 'prompt_drift_of', None)
-    if drift_of is not None:
-        out['prompt_drift'] = drift_of(card)
+    out['prompt_drift'] = session_card.prompt_drift_of(card)
     out['context'] = deepcopy(card['context']) if isinstance(card.get('context'), dict) else None
 
     identity = card.get('identity') if isinstance(card.get('identity'), dict) else {}

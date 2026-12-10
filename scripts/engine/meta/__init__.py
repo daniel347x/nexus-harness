@@ -2482,7 +2482,7 @@ class Meta:
         manager_session = (raw_manager_session.strip() if isinstance(raw_manager_session, str)
                            and raw_manager_session.strip() else None)
         display = dict(shown["display"]) if isinstance(shown.get("display"), dict) else None
-        prompt_drift = _prompt_drift(shown)
+        prompt_drift = session_card.prompt_drift_of(shown)
         context = copy.deepcopy(shown["context"]) if isinstance(shown.get("context"), dict) else None
         assessment = session_card.assess(card, context={
             "watched_count": watched, "coverage_state": coverage_state(evidence.get(_backend(row))),
@@ -3246,27 +3246,6 @@ def _card_context_fingerprint(card: dict | None) -> tuple | None:
     return (ctx.get("state"), ctx.get("generation"), ctx.get("occupancy_tokens"), ctx.get("window_tokens"),
             ctx.get("measured_at"), ctx.get("model"), ctx.get("message_id"), ctx.get("source"), ctx.get("reason"),
             ref.get("tokens"), adv.get("target_fraction"), adv.get("fraction_used"))
-
-
-def _prompt_drift(card: dict | None) -> list[str] | None:
-    """A card's declared prompt-drift markers, normalized (P3b, [ap:CTTBDO] §6.6.3): ``session_card.prompt_drift_of``
-    once P1 lands, else the card's ``labels['prompt_drift']`` (a comma-separated string or a list of strings), each
-    stripped and deduplicated in order; None when the card declares none."""
-    if not isinstance(card, dict):
-        return None
-    reader = getattr(session_card, "prompt_drift_of", None)
-    if callable(reader):
-        return reader(card)
-    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
-    raw = labels.get("prompt_drift")
-    if isinstance(raw, str):
-        values = raw.split(",")
-    elif isinstance(raw, (list, tuple)):
-        values = list(raw)
-    else:
-        return None
-    marks = [value.strip() for value in values if isinstance(value, str) and value.strip()]
-    return list(dict.fromkeys(marks)) or None
 
 
 def _stored(card: dict) -> dict:
