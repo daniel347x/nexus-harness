@@ -36,6 +36,8 @@ from memory import config, desk_records as records, formats, gitwriter, l45_file
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
 import claude_crunch
 from oc_export_git import Repo
+from engine.desk import DeliverySeam, Desk
+from engine.desk.delivery import process_alive
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
@@ -322,6 +324,25 @@ def caller_allowed(run=None, *, caller_details=None, categories=("desk", "manage
     return None
 
 
+@contextlib.contextmanager
+def _open_live_desk(cfg, *, read_only: bool = False, desk=None):
+    """Open the one Desk a live command may use, refusing before the cutover flip (exit 75).
+
+    A caller-supplied Desk is checked and left open; otherwise a read-only or writable Desk is opened from
+    cfg["engine_store_path"] and closed here. A missing store file is a plain StoreError, never a second gate.
+    """
+    if desk is not None:
+        desk.require_live()
+        yield desk
+        return
+    d = Desk.reader(cfg.get("engine_store_path")) if read_only else Desk.open(cfg.get("engine_store_path"))
+    try:
+        d.require_live()
+        yield d
+    finally:
+        d.close()
+
+
 def _offer_spec(args) -> dict | None:
     """Validate and return the engine offer triple from CLI args, or None for a hand-started run."""
     token = getattr(args, "offer_token", None)
@@ -360,6 +381,8 @@ def _with_engine_store(engine_store, fn):
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None):
+    with _open_live_desk(cfg, read_only=True):
+        pass
     if reason := caller_allowed(caller_details=caller_details, categories=("terminal", "manager", "desk", "other")):
         print("REFUSED: " + reason)
         return 1
@@ -493,17 +516,39 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
     return 0
 
 
-def cmd_status(args, cfg):
-    reqs = gitwriter.list_requests(Path(cfg["state_dir"]))
-    try:
-        _, record = read_run(cfg, args.run)
-    except ValueError:
-        if args.run is None and (reqs["active"] or reqs["failed"]):
-            emit({"run": None, "requests": reqs}, args)
+def cmd_status(args, cfg, *, desk=None):
+    """Read one Desk run and its indexed deliveries from the Desk database (or the legacy-open delivery list)."""
+    with _open_live_desk(cfg, read_only=True, desk=desk) as d:
+        if getattr(args, "legacy_open", False):
+            rows = d.legacy_open_deliveries()
+            emit({"count": len(rows), "legacy_open": rows}, args)
             return 0
-        raise
-    emit({**record, "requests": reqs}, args)
-    return 0
+        with d.store.read_snapshot() as snap:
+            if args.run is not None:
+                rows = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (args.run,))
+                if not rows:
+                    raise ValueError(f"Desk run not found: {args.run}")
+                run_row = rows[0]
+            else:
+                rows = snap.read("SELECT * FROM desk_runs ORDER BY started_at_ms DESC, run_id DESC LIMIT 1")
+                if not rows:
+                    emit({"run": None, "items": [], "deliveries": [], "active_work": 0,
+                          "legacy_open": d.legacy_open_deliveries()}, args)
+                    return 0
+                run_row = rows[0]
+            run_id = run_row["run_id"]
+            items = snap.read("SELECT * FROM desk_run_items WHERE run_id=? ORDER BY item_ref", (run_id,))
+            deliveries = snap.read("SELECT * FROM desk_deliveries WHERE run_id=? ORDER BY delivery_key", (run_id,))
+            active_work = snap.read(
+                "SELECT COUNT(*) FROM desk_deliveries WHERE state IN ('pending','claimed','dispatched','uncertain')"
+                " AND legacy_imported = 0")[0][0]
+            legacy_open_count = snap.read(
+                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported = 1"
+                " AND state IN ('pending','claimed','dispatched','uncertain','failed')")[0][0]
+        emit({"run": dict(run_row), "items": [dict(r) for r in items],
+              "deliveries": [dict(r) for r in deliveries], "active_work": active_work,
+              "legacy_open_count": legacy_open_count}, args)
+        return 0
 
 
 # @beacon[
@@ -776,6 +821,8 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
 def cmd_rule(args, cfg, *, caller_details=None, writer=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, lock_wait_s: float = 900.0, adapter_for=None, standing_fn=None):
     """Persist one durable request per (run, item) before any wait, commit, deliver, and spawn detached L5 ingest."""
+    with _open_live_desk(cfg, read_only=True):
+        pass
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -1469,6 +1516,8 @@ def sync_receipts(cfg, path, run, *, writer=None, lock_wait_s: float = 900.0):
 def cmd_finish(args, cfg, *, caller_details=None, writer=None, steer_fn=None, spawn=None, engine_store=None,
                lock_wait_s: float = 900.0):
     """Finish once every accepted item has settled: drain pending requests, project under run.lock, send card notice."""
+    with _open_live_desk(cfg, read_only=True):
+        pass
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -1634,25 +1683,17 @@ def _finish_line(run, *, cards=0, shown=0, paused=False):
 #   id=opc-memory@desk_cards,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only desk cards [--open]: --open reads memory/rulings/open-cards.json at HEAD and fetches only its named active card rulings in one cat-file --batch (falling back to read_rulings when open-cards.json is absent); without --open reads all non-wiped cards through read_rulings.,
+#   comment=Read-only desk cards on the live Desk database, entered only through the exact live protocol gate: --open reads the indexed active cards (waiting on Dan or passed to the Manager), without it reads every card in a non-wiped state; --json prints the ruling records and text prints the same cards.,
 # ]
-def cmd_cards(args, cfg):
-    if args.open:
-        open_ids = l45_files.read_open_cards(cfg["nexus_data"], git_fn=git)
-        if open_ids is not None:
-            cards = ([r for _, r in read_rulings(cfg, ruling_ids=open_ids, outcomes=records.CARDS,
-                                                 states=("active",), exclude_states=("wiped",))]
-                     if open_ids else [])
-        else:
-            cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS, states=("active",),
-                                                exclude_states=("wiped",))]
-    else:
-        cards = [r for _, r in read_rulings(cfg, outcomes=records.CARDS, exclude_states=("wiped",))]
+def cmd_cards(args, cfg, *, desk=None):
+    with _open_live_desk(cfg, read_only=True, desk=desk) as d:
+        cards = d.open_cards(include_all_cards=not args.open)
     if args.json:
         emit(cards, args)
+    elif args.open:
+        print("\n\n".join(records.card_text(r) for r in cards) or "No open cards.")
     else:
-        print("\n\n".join(records.card_text(r) for r in cards) or "No open cards." if args.open else
-              "\n\n".join(records.card_text(r) for r in cards) or "No cards.")
+        print("\n\n".join(records.card_text(r) for r in cards) or "No cards.")
     return 0
 
 
@@ -1678,13 +1719,12 @@ def written_ms(ruling):
 #   id=opc-memory@desk_settled,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only desk settled [--since]: queries read_rulings with since_day floor (listing only those day folders on uncached reads and reading in one cat-file --batch) and outcome in WITHOUT_DAN (settled, going-ahead, decided), excluding wiped, then filters written.at at or after cutoff in Python.,
+#   comment=Read-only desk settled [--since] straight from the live Desk database: rulings the Desk settled, went ahead or decided without Dan, excluding wiped ones, at or after the cutoff; text and --json carry the same records.,
 # ]
-def cmd_settled(args, cfg):
-    cutoff = since_cutoff(args.since)
-    rulings = [r for _, r in read_rulings(cfg, since_day=_since_day(cutoff),
-                                          outcomes=records.WITHOUT_DAN, exclude_states=("wiped",))
-               if records.millis(r["written"]["at"]) >= cutoff]
+def cmd_settled(args, cfg, *, desk=None):
+    cutoff = int(since_cutoff(args.since))
+    with _open_live_desk(cfg, read_only=True, desk=desk) as d:
+        rulings = d.settled_since(cutoff)
     if args.json:
         emit(rulings, args)
     else:
@@ -1704,24 +1744,22 @@ def cmd_settled(args, cfg):
 #   id=opc-memory@desk_history,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only history by window or exact committed id; lists unreadable rulings and enriches only mapping report fields on copies with three-state sidecar status lead and nullable address through the same helper as explain. No report-free ruling or text output changes and no ruling is written.,
+#   comment=Read-only history by window or exact id from the live Desk database, newest first; --json emits the Manager App's exact schemaVersion 1 envelope with unreadable always empty and enriches only mapping report fields on copies through the shared report view. No report-free ruling or text output changes and no ruling is written.,
 # ]
-def cmd_history(args, cfg):
+def cmd_history(args, cfg, *, desk=None):
     ruling_id = getattr(args, "id", None)
     if ruling_id is not None:
         ruling_id = ruling_id.strip().upper()
     cutoff = None if ruling_id is not None else since_cutoff(args.since, everything=True)
-    since_day = _since_day(cutoff)
-    unreadable = []
-    rulings = [r for _, r in read_rulings(cfg, errors=unreadable, since_day=since_day, ruling_id=ruling_id)
-               if cutoff is None or (written_ms(r) or 0) >= cutoff]
+    with _open_live_desk(cfg, read_only=True, desk=desk) as d:
+        rulings = d.history(since_ms=None if cutoff is None else int(cutoff), ruling_id=ruling_id)
     rulings.sort(key=lambda r: (written_ms(r) or 0, str(r.get("id") or "")), reverse=True)
     if args.json:
         rulings = [{**r, "report": _report_view(cfg, r["report"])} if isinstance(r.get("report"), Mapping) else r
                    for r in rulings]
         emit({"schemaVersion": 1, "since": "one" if ruling_id is not None else args.since,
               **({"id": ruling_id} if ruling_id is not None else {}), "count": len(rulings), "rulings": rulings,
-              "unreadable": unreadable}, args)
+              "unreadable": []}, args)
         return 0
     lines = []
     for r in rulings:
@@ -1730,7 +1768,6 @@ def cmd_history(args, cfg):
                      f"{r.get('question') or r.get('title') or ''}")
         if r.get("outcome") != "returned" and r.get("state") not in ("overruled", "wiped"):
             lines.append(f"  overrule: oc.sh desk overrule {r.get('id')}")
-    lines += [f"unreadable: {e['path']}: {e['error']}" for e in unreadable]
     print("\n".join(lines) or "No Desk rulings in this window.")
     return 0
 
@@ -2051,6 +2088,8 @@ class _ExplainCard:
 # ]
 def cmd_explain(args, cfg, *, caller_details=None, writer=None, door=None, start=None, dock_pages=None,
                 socket_sessions=None, first_input=None) -> int:
+    with _open_live_desk(cfg, read_only=True):
+        pass
     ids = list(dict.fromkeys(rid.strip().upper() for rid in args.rulings))
     if args.again and not ids:
         raise ValueError("--again requires explicit ruling ids")
@@ -2153,50 +2192,26 @@ def cmd_conversation(args, cfg, *, select=None):
 #   id=opc-memory@cmd_mode,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Shows or updates per-program Desk level bar and Grill Me mode in memory/desk-modes.yaml: --show reads the working-tree modes file; writes submit a durable mode request through MemoryWriter and wait via Repo.foreground() (exit 4 queued on wait expiry).,
+#   comment=Shows or updates per-program Desk level bar and Grill Me mode in the live Desk database, entered only through the exact live protocol gate: --show reads every mode; a Manager or terminal caller updates one program (or default), merging partial flags against the current selection.,
 # ]
-def cmd_mode(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float = 900.0):
-    modes = records.load_modes(cfg["nexus_data"])
-    if args.show:
-        print(json.dumps(modes, ensure_ascii=False) if args.json else formats.write_modes(modes), end="\n")
+def cmd_mode(args, cfg, *, caller_details=None, desk=None):
+    with _open_live_desk(cfg, read_only=bool(args.show and not args.bar and not args.grill), desk=desk) as d:
+        if args.show:
+            modes = d.get_modes()
+            print(json.dumps(modes, ensure_ascii=False) if args.json else formats.write_modes(modes), end="\n")
+            return 0
+        if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
+            print("REFUSED: " + reason)
+            return 1
+        if not args.program or not (args.bar or args.grill):
+            raise ValueError('mode requires a program and --bar or --grill; use --show to read')
+        selected = records.mode_for(d.get_modes(), None if args.program == "default" else args.program)
+        bar = parse_bar(args.bar) if args.bar else selected["bar"]
+        grill = args.grill or selected["grill"]
+        set_by = (caller_details or seats.caller_details)()["identity"].get("label") or "terminal"
+        res = d.set_mode(args.program, bar=bar, grill_mode=grill, set_by=set_by)
+        emit(res, args)
         return 0
-    if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
-        print("REFUSED: " + reason)
-        return 1
-    if not args.program or not (args.bar or args.grill):
-        raise ValueError('mode requires a program and --bar or --grill; use --show to read')
-    parsed_bar = parse_bar(args.bar) if args.bar else None
-    selected = records.mode_for(modes, args.program)
-    if parsed_bar is not None:
-        selected["bar"] = parsed_bar
-    if args.grill:
-        selected["grill"] = args.grill
-    set_by = (caller_details or seats.caller_details)()["identity"].get("label") or "terminal"
-    at_iso = records.iso()
-    selected.update(set_by=set_by, at=at_iso)
-    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
-    req = mw.submit(
-        "mode",
-        f"mode:{args.program}",
-        {
-            "program": args.program,
-            "bar": parsed_bar,
-            "grill": args.grill,
-            "set_by": set_by,
-            "at": at_iso,
-            "message": commit_message(
-                f"desk-modes · {args.program} bar {','.join(map(str, selected['bar']))} · grill {selected['grill']}",
-                "oc.sh desk mode", set_by, "-",
-            ),
-        },
-    )
-    try:
-        done = mw.complete(req["id"], wait_s=lock_wait_s)
-    except Queued as queued:
-        print(f"queued · {queued.identity}")
-        return 4
-    emit(done.get("result") or selected, args)
-    return 0
 
 
 # @beacon[
@@ -2207,6 +2222,8 @@ def cmd_mode(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float 
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float = 900.0):
     """Change only this command's fate fields through a durable fate request."""
+    with _open_live_desk(cfg, read_only=True):
+        pass
     if reason := caller_allowed(caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -2258,46 +2275,57 @@ def cmd_fate(args, cfg, *, caller_details=None, writer=None, lock_wait_s: float 
 #   id=opc-memory@cmd_resolve_delivery,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Operator resolution for an uncertain Desk rule delivery in requests/active/ (manager or terminal callers): delegates to gitwriter.resolve_delivery (--confirmed marks delivered, submits receipts and drains pending requests; --resend-to pins a target session and returns the request to committed).,
+#   comment=Operator resolution for an imported ambiguity in the live Desk database (manager or terminal callers only, checked inside the live gate): delegates to Desk.resolve_legacy_delivery with --reconcile (query-only exact-id check), --confirm or --supersede and an optional note.,
 # ]
-def cmd_resolve_delivery(args, cfg, *, caller_details=None, writer=None, standing_fn=None, lock_wait_s: float = 900.0):
-    """Operator resolution of an uncertain delivery (--confirmed or --resend-to <sid>)."""
-    if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
-        print("REFUSED: " + reason)
-        return 1
-    res = gitwriter.resolve_delivery(
-        Path(cfg["nexus_data"]), Path(cfg["state_dir"]), args.request_id,
-        confirmed=bool(args.confirmed),
-        resend_to=args.resend_to,
-        note=getattr(args, "note", None),
-        standing_fn=standing_fn,
-    )
-    if args.confirmed:
-        mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
-        try:
-            mw.drain_now(wait_s=lock_wait_s)
-        except Queued:
-            pass
-    emit({
-        "request_id": res.get("id"),
-        "state": res.get("state"),
-        "ruling": (res.get("payload") or {}).get("ruling_id"),
-        "argv": ((res.get("delivery") or {}).get("argv") if args.resend_to else None),
-    }, args)
-    return 0
+def cmd_resolve_delivery(args, cfg, *, caller_details=None, look_fn=None, standing_fn=None, desk=None):
+    """Operator resolution of an imported ambiguous delivery (--reconcile, --confirm or --supersede)."""
+    with _open_live_desk(cfg, read_only=False, desk=desk) as d:
+        if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
+            print("REFUSED: " + reason)
+            return 1
+        action = "reconcile" if args.reconcile else "confirm" if args.confirm else "supersede"
+        res = d.resolve_legacy_delivery(
+            args.delivery_key, action=action, note=getattr(args, "note", None),
+            look_fn=look_fn, standing_fn=standing_fn,
+        )
+        emit(res, args)
+        return 0
 
 
-def cmd_deliver_request(args, cfg, *, steer_fn=None, adapter_for=None, standing_fn=None):
-    """Detached oc-desk-deliver-<id> entry point: claim exclusively and deliver or reconcile once."""
-    state, rec = deliver_rule_request(
-        cfg, args.request_id,
-        steer_fn=steer_fn,
-        unit=f"{gitwriter.DELIVER_UNIT_PREFIX}{args.request_id}",
-        adapter_for=adapter_for,
-        standing_fn=standing_fn,
-    )
-    emit({"request_id": args.request_id, "state": state, "request_state": (rec or {}).get("state")}, args)
-    return 0
+# @beacon[
+#   id=opc-memory@cmd_deliver,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
+#   kind=ast,
+#   comment=Blocker B2's `oc.sh desk deliver <delivery_key>`, entered only through the exact live protocol gate: a missing, imported, terminal or superseded delivery is a quiet noop; a live claim is left alone; pending or failed work is delivered, a dead standing claim recovered and dispatched or uncertain work reconciled query-only, all through DeliverySeam.,
+# ]
+def cmd_deliver(args, cfg, *, desk=None, seats=None, steer_fn=None, look_fn=None, standing_fn=None) -> int:
+    """Advance one Desk delivery exactly by its durable state, never sending twice."""
+    key = args.delivery_key
+    with _open_live_desk(cfg, read_only=False, desk=desk) as d:
+        with d.store.read_snapshot() as snap:
+            rows = snap.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,))
+            row = dict(rows[0]) if rows else None
+        if (row is None or row["legacy_imported"] == 1
+                or row["state"] in ("delivered", "logged", "queued", "superseded", "resolved_legacy")):
+            emit({"delivery_key": key, "state": row["state"] if row else "absent", "noop": True}, args)
+            return 0
+        seam = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
+        if row["state"] in ("pending", "failed"):
+            outcome = seam.deliver(key)
+        elif row["state"] == "claimed":
+            if process_alive(row["claim_pid"], row["claim_start_ticks"]) is True:
+                emit({"delivery_key": key, "state": "claimed", "noop": True, "detail": "claim still alive"}, args)
+                return 0
+            if row["route_kind"] == "standing_role":
+                outcome = seam.recover_standing_claim(key)
+            else:
+                outcome = seam.deliver(key)
+        elif row["state"] in ("dispatched", "uncertain"):
+            outcome = seam.reconcile(key)
+        else:
+            outcome = seam.reconcile(key)
+        emit({"delivery_key": key, "state": outcome.state, "detail": outcome.detail, "noop": False}, args)
+        return 0
 
 
 def parse_bar(text):
@@ -2423,6 +2451,8 @@ def proxy_answers(reply, round_, db, *, fresh_days=30, now_ms=None):
 # ]
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None):
+    with _open_live_desk(cfg, read_only=True):
+        pass
     if reason := caller_allowed(args.run, caller_details=caller_details):
         print("REFUSED: " + reason)
         return 1
@@ -2540,6 +2570,8 @@ def build_parser():
     run.add_argument("--dry-run", action="store_true")
     status = commands.add_parser("status")
     status.add_argument("--run")
+    status.add_argument("--legacy-open", action="store_true",
+                        help="list imported deliveries that still need an explicit resolution")
     rule = commands.add_parser("rule")
     rule.add_argument("--run", required=True)
     rule.add_argument("--file", required=True)
@@ -2575,13 +2607,17 @@ def build_parser():
     mode.add_argument("--bar")
     mode.add_argument("--grill", choices=("off", "auto", "required"))
     resolve = commands.add_parser("resolve-delivery")
-    resolve.add_argument("request_id")
+    resolve.add_argument("delivery_key")
     resolve_how = resolve.add_mutually_exclusive_group(required=True)
-    resolve_how.add_argument("--confirmed", action="store_true")
-    resolve_how.add_argument("--resend-to", metavar="SID")
+    resolve_how.add_argument("--reconcile", action="store_true",
+                             help="query the bound native message only; no resend")
+    resolve_how.add_argument("--confirm", action="store_true",
+                             help="record the imported delivery as delivered")
+    resolve_how.add_argument("--supersede", action="store_true",
+                             help="record the imported delivery as superseded")
     prose_flag(resolve, "--note")
-    deliver = commands.add_parser("deliver-request")
-    deliver.add_argument("request_id")
+    deliver = commands.add_parser("deliver")
+    deliver.add_argument("delivery_key")
     importer = commands.add_parser("import-legacy")
     importer.add_argument("--flip", action="store_true")
     importer.add_argument("--dry-run", action="store_true")
@@ -2612,7 +2648,7 @@ def main(argv=None):
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
               "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain,
-              "resolve-delivery": cmd_resolve_delivery, "deliver-request": cmd_deliver_request,
+              "resolve-delivery": cmd_resolve_delivery, "deliver": cmd_deliver,
               "import-legacy": cmd_import_legacy, "sweep": cmd_sweep}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)

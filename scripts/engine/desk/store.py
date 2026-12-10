@@ -156,6 +156,8 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
     for raw in evidence:
         e = dict(raw)
         piece = {k: v for k, v in e.items() if k not in ("ruling_id", "seq") and v is not None}
+        if e.get("said_at") is not None and "climbs_to" not in piece:
+            piece["climbs_to"] = None
         for key in ("current", "verified"):
             if key in piece:
                 piece[key] = bool(piece[key])

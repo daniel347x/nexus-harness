@@ -111,7 +111,7 @@ def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=Fa
 #   id=engine-desk@DeliverySeam,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback; Manager pass-ups and notices always ask the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
+#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends invoke oc_steer without legacy Desk helpers and bind exact identity and hash through an attempt-fenced callback; a program ruling's direct send passes --record (LG-38) while Manager pass-ups and notices never do, both always asking the primary, and nullable labels never become invalid desk numbers. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
 # ]
 class DeliverySeam:
     """Own delivery effects and steer receipts, not ruling authority or the retiring legacy CLI helpers."""
@@ -251,6 +251,8 @@ class DeliverySeam:
             if label["nnn"] is not None:
                 argv += ["--desk", label["nnn"]]
             argv += ["--queue", "--file", str(path)]
+            if row["kind"] == "ruling_to_program":
+                argv += ["--record"]
             argv += ["--rules", "--under", oc_steer.DESK_PERMISSION] if label["rules"] else ["--asks"]
             if row["fallback_program"]:
                 argv += ["--fallback-program", row["fallback_program"]]
