@@ -113,6 +113,7 @@ from pathlib import Path
 import oc_seal_ledger
 import oc_seal_status
 import oc_history_settings
+from engine.store import Store
 from session_card import LIVE_PHASES
 from oc_common import (
     find_yaml_key,
@@ -1150,11 +1151,53 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
     return await after_writes(wf, args, reply, core, handle, outcome, parsed, "finished", recheck=False, index=index)
 
 
+def _open_prog_records(store):
+    """The program records one seal writes through: schemas ensured, the live Mail, the W3-A Docket and the roles.
+
+    ``engine.dk`` is W3-A's package; when it is not joined this raises and the caller turns that into its existing
+    transient refusal, never a seal that silently leaves an open Docket decision behind."""
+    import engine.prog as prog
+    from engine.dk import Docket
+    from engine.msg import Mail
+    from engine.seats import load as load_roles, tenures
+    mail = Mail(store)
+    prog.ensure(store)
+    Mail.ensure(store)
+    tenures.ensure(store)
+    Docket.ensure(store)
+    return prog.ProgRecords(store, mail=mail, docket=Docket(store, mail=mail), roles=load_roles())
+
+
+def _say_seal_preview(core: str, reply: Reply) -> None:
+    """Best-effort, read-only: what sealing would settle. A store pending its cutover is simply not previewed."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+        try:
+            answer = room.seal_preview(f"[ap:{core}]")
+        finally:
+            room.store.close()
+    except Exception as error:  # noqa: BLE001 — a preview never blocks the dry run
+        reply.say(f"Seal preview unavailable ({type(error).__name__}: {str(error)[:120]}).")
+        return
+    if not answer.get("ok"):
+        problem = answer.get("error") or {}
+        reply.say(f"Seal preview unavailable ({problem.get('code')}: {problem.get('message')}).")
+        return
+    data = answer.get("data") or {}
+    counts = (("open_tenures", "open tenure(s)"), ("pending_messages", "pending message(s)"),
+              ("pending_wakes", "pending wake(s)"), ("in_flight_messages", "in-flight message(s)"),
+              ("open_decisions", "open decision(s)"), ("open_desk_cards", "open Desk card(s)"),
+              ("open_waits", "open wait(s)"))
+    reply.say("Seal preview — " + ", ".join(f"{len(data.get(key) or [])} {label}" for key, label in counts)
+              + ("; already sealed." if data.get("already_sealed") else "."))
+
+
 # @beacon[
 #   id=oc-seal@after_writes,
 #   slice_labels=opc-basic,opc-allocator-agent,
 #   kind=ast,
-#   comment=Finalize an acknowledged seal across CLI App and daily callers: remove its queue entry best effort before fallible index/registry cleanup, then retain existing archive stars quiescence development cleanup and reply behavior. Dry runs write nothing.,
+#   comment=Finalize an acknowledged seal across CLI App and daily callers: remove its queue entry best effort, write the seal through ProgRecords.seal's atomic four-module transaction (seal record, open waits, tenure, mailbox return and Docket decisions) in the engine store, then retain existing archive stars quiescence development cleanup and reply behavior. Dry runs write nothing and print a read-only Seal preview.,
 # ]
 async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=(), recheck=True,
                        index=True, registry=True) -> int:
@@ -1163,17 +1206,21 @@ async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, n
     registry=False is a root in no store: there are no rows to read or move."""
     if args.dry_run or result == "already_sealed":
         index, recheck = False, False
+    if args.dry_run:
+        _say_seal_preview(core, reply)
     if not args.dry_run:
         from oc_allocator_queue import event
         await event(f"[ap:{core}]", remove=True, fact="removed on seal")
     try:
         if index:
-            oc_seal_ledger.append(core, int(time.time() * 1000), handle, "oc_seal", via=args.via, outcome=outcome)
+            with Store.open() as store:
+                _open_prog_records(store).seal(f"[ap:{core}]", outcome=outcome, seal_ap=handle, by="oc_seal",
+                                               via=args.via)
             reply.wrote("index")
-    except Exception as error:  # noqa: BLE001 — the Workflowy seal stands; a press again adds the line
+    except Exception as error:  # noqa: BLE001 — the Workflowy seal stands; a press again finishes the record
         detail = str(error).replace("\n", " ").replace("\r", " ")
-        reply.warn(f"seal ledger append failed: {detail}; the seal stands.")
-        raise Refusal("transient", f"Sealed in Workflowy ({handle}), but the seal index couldn't be written "
+        reply.warn(f"seal record write failed: {detail}; the seal stands.")
+        raise Refusal("transient", f"Sealed in Workflowy ({handle}), but the seal record couldn't be written "
                                    f"({detail[:120]}). Press again to finish.")
     # The sealed root keeps no session rows: closed rows go whole into the writable archive. A repeat press reaches
     # this too, so an interrupted move finishes there instead of leaving the root growing (or the rows lost).
@@ -1264,7 +1311,7 @@ async def seal_root_missing(wf, args, reply: Reply) -> int:
 #   id=oc_seal@run_reopen,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Unseal through the existing note transition and index line keeping sealed_at. After a quick program reopens, lift only a resume-released queue hold unless keep-hold; overlay errors never change the Unseal. Existing archive checks and dry-run behavior remain.,
+#   comment=Unseal through the existing note transition and one ProgRecords.reopen in the engine store (the current seal flips to reopened, the original sealed_at preserved and the transition appended to history). After a quick program reopens, lift only a resume-released queue hold unless keep-hold; overlay errors never change the Unseal. Existing archive checks and dry-run behavior remain.,
 # ]
 async def run_reopen(args, reply: Reply) -> int:
     """Unseal the record; a reopened quick program releases its resume hold unless keep-hold."""
@@ -1312,10 +1359,12 @@ async def run_reopen(args, reply: Reply) -> int:
                                     if cls == "archived" else f"The Unseal edit was refused ({error[:160]}). Nothing written."))
             reply.wrote("note_edit")
         try:
-            oc_seal_ledger.append(core, line["sealed_at"], handle, "oc_seal", via=args.via, state="reopened")
+            from engine.prog import ProgRecords
+            with Store.open() as store:
+                ProgRecords(store).reopen(program, by="oc_seal", via=args.via)
             reply.wrote("index")
         except Exception as error:  # noqa: BLE001
-            raise Refusal("transient", f"The seal note says reopened, but the index line couldn't be written "
+            raise Refusal("transient", f"The seal note says reopened, but the seal record couldn't be written "
                                        f"({str(error)[:120]}). Press Unseal again to finish.")
         root = await read_node(wf, program)
         archived_root = root.get("archived")

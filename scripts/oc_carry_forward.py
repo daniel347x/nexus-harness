@@ -149,25 +149,33 @@ def cut_locks(paths, probe=False):
             handle.close()
 
 
-def seal_queue_path():
-    return Path(cut.oc_history_settings.load().app_marks_dir) / "seal-queue.json"
-
-
 def seal_all_busy():
-    """Entries queued or running in the Manager App's seal queue (Seal all and single presses alike); a queue file
-    that exists but cannot be read is a Stop, never 'idle'."""
-    path = seal_queue_path()
+    """Entries queued or running in the engine's Seal Queue (Seal all and single presses alike); an unmigrated or
+    unreadable store is a Stop, never 'idle'."""
+    import sqlite3
+    from engine.room import Room
+    from engine.store import StoreError
+    room = None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as error:
-        raise Stop(f"the Manager App's seal queue {path} cannot be read ({error}): cannot tell whether a Seal all is "
-                   f"running. {WHO_FIXES}") from None
-    entries = data.get("entries") if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        raise Stop(f"the Manager App's seal queue {path} has no entry list: cannot tell whether a Seal all is running")
-    return [e for e in entries if isinstance(e, dict) and e.get("state") in ("queued", "running")]
+        try:
+            room = Room.open()
+        except (StoreError, sqlite3.Error, OSError) as error:
+            raise Stop(f"the engine seal queue cannot be read ({error}): cannot tell whether a Seal all is "
+                       f"running. {WHO_FIXES}") from None
+        entries, cursor = [], None
+        while True:
+            answer = room.seal_queue(active_only=True, cursor=cursor)
+            if not answer.get("ok"):
+                problem = answer.get("error") or {}
+                raise Stop(f"the engine seal queue is unavailable ({problem.get('code')}: "
+                           f"{problem.get('message')}): cannot tell whether a Seal all is running. {WHO_FIXES}")
+            entries.extend(answer.get("items") or [])
+            if not answer.get("has_more") or not answer.get("next_cursor"):
+                return entries
+            cursor = answer["next_cursor"]
+    finally:
+        if room is not None:
+            room.store.close()
 
 
 def slot_state():

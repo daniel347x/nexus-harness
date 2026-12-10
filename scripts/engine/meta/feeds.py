@@ -955,7 +955,7 @@ class LibraryJournal:
 #   id=engine-meta@WorkflowyRecords,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
+#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with the local card cache and the engine store's seal records supplying cached records (one O(1) primary-key query for one program, one query for the whole listing). A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
 # ]
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
@@ -971,11 +971,18 @@ class WorkflowyRecords:
             self._cards = ProgramCards()
         return self._cards.load(handle)
 
-    def seal(self, handle: str) -> dict | None:
-        """The program's latest line in the Library's seal index (``oc_seal_ledger.latest()``: a reopen line kept; the
-        file is mtime-cached and never touches Workflowy); None when it has none."""
+    def seal(self, handle: str, *, store=None) -> dict | None:
+        """The program's seal record in the engine store (``oc_seal_ledger.get``: one O(1) primary-key query, never
+        all of them; a reopen kept and no Workflowy read); None when it has none, and ProgNotMigrated before the
+        cutover gate is set."""
         import oc_seal_ledger
-        return oc_seal_ledger.latest().get(_core(handle))
+        return oc_seal_ledger.get(_core(handle), store=store)
+
+    def seals(self, *, store=None) -> dict[str, dict]:
+        """Every program's seal record, keyed by core, in ONE query: the batch a listing loads once and hands to
+        each program view (``seal(handle)`` is the single-program form)."""
+        import oc_seal_ledger
+        return oc_seal_ledger.latest(store=store)
 
     def _run(self, work):
         import asyncio

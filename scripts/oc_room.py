@@ -15,9 +15,10 @@ import uuid
 from engine.alloc import ConflictError
 from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, UnauthorizedAction
+from engine.prog import ProgConflict, ProgNotFound, ProgRecords
 from engine.room import Room, _mail_summary, _parse_mail_id
 from engine.seats import Seats
-from engine.store import Store, StoreError
+from engine.store import ProgNotMigrated, Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -155,6 +156,28 @@ def parser():
     answer.add_argument("--sender-class", dest="sender_class")
     answer.add_argument("--author-kind", dest="author_kind")
     answer.add_argument("--key")
+    seal = verbs.add_parser("seal", parents=[common])
+    seal.add_argument("target")
+    seal.add_argument("--outcome", choices=("completed", "stopped"), default="completed")
+    seal.add_argument("--seal-ap", dest="seal_ap")
+    seal.add_argument("--by", default="oc_room")
+    seal.add_argument("--via")
+    seal.add_argument("--preview", action="store_true")
+    reopen = verbs.add_parser("reopen", parents=[common])
+    reopen.add_argument("target")
+    reopen.add_argument("--by", default="oc_room")
+    reopen.add_argument("--via")
+    reopen.add_argument("--strict", action="store_true")
+    prog = verbs.add_parser("prog", parents=[common])
+    prog.add_argument("sub", choices=("records", "seals", "seal-queue", "migrate"))
+    prog.add_argument("target", nargs="?")
+    prog.add_argument("--kind")
+    prog.add_argument("--open", action="store_true")
+    prog.add_argument("--include-reopened", action="store_true", dest="include_reopened")
+    prog.add_argument("--active", action="store_true")
+    mode = prog.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
     return root
 
 
@@ -291,8 +314,99 @@ def dispatch(room, args):
         return _mail_withdraw(room, a)
     if verb == "answer":
         return _mail_answer(room, a)
+    if verb == "seal":
+        if a.get("preview"):
+            return room.seal_preview(a["target"])
+        return _seal_program(room, a)
+    if verb == "reopen":
+        return _reopen_program(room, a)
+    if verb == "prog":
+        return _prog_command(room, a, page)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
+
+
+def _program_handle(value):
+    """A program handle from ``[ap:CORE]`` or a bare core; ProgInvalidRecord owns the final validation."""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("expected a program handle like [ap:ABC123]")
+    return text if text.startswith("[ap:") else f"[ap:{text}]"
+
+
+def _prog_records(store, clock):
+    """The one ProgRecords a command seals through: schemas ensured, the live Mail, the W3-A Docket and roles.
+
+    ``engine.dk`` is W3-A's package: its absence is a loud refusal (the caller reports it), never a seal that
+    silently leaves an open Docket decision behind.
+    """
+    import engine.prog as prog
+    from engine.dk import Docket
+    from engine.seats import load as load_roles, tenures
+    mail = Mail(store)
+    prog.ensure(store)
+    Mail.ensure(store)
+    tenures.ensure(store)
+    Docket.ensure(store)
+    return ProgRecords(store, mail=mail, docket=Docket(store, mail=mail), roles=load_roles(), clock=clock)
+
+
+def _seal_program(room, args):
+    """Seal one program through the atomic four-module transaction, after the cutover gate and the hold guard."""
+    p = _program_handle(args["target"])
+    ProgRecords.require_migrated(room.store)   # exit 75 before any write or the W3-A import below
+    sid = calling_session()
+    if sid:
+        held = room.holds(f"program:{p}", session=sid, role="conductor")
+        if (held.get("data") or {}).get("ok") is False:
+            raise ValueError(f"{p}: this session holds no active Conductor tenure; only the acting Conductor "
+                             "seals a program through the CLI")
+    summary = _prog_records(room.store, room.clock).seal(
+        p, outcome=args.get("outcome") or "completed", seal_ap=args.get("seal_ap"),
+        by=args.get("by") or "oc_room", via=args.get("via"))
+    return room._answer(data=summary.to_dict())
+
+
+def _reopen_program(room, args):
+    """Unseal one program in one prog transaction; a raise is reported for the CLI's exit code."""
+    p = _program_handle(args["target"])
+    result = ProgRecords(room.store, clock=room.clock).reopen(
+        p, by=args.get("by") or "oc_room", via=args.get("via"), strict=bool(args.get("strict")))
+    return room._answer(data=result)
+
+
+def _prog_command(room, args, page):
+    """``room prog records|seals|seal-queue|migrate``: the read-only queries and the one-time cutover importer."""
+    sub = args.get("sub")
+    if sub == "records":
+        if not args.get("target"):
+            raise ValueError("room prog records needs a program handle")
+        return room.prog_records(args["target"], kind=args.get("kind"), open_only=bool(args.get("open")),
+                                 limit=page["limit"], cursor=page["cursor"])
+    if sub == "seals":
+        return room.seals(include_reopened=bool(args.get("include_reopened")), limit=page["limit"],
+                          cursor=page["cursor"])
+    if sub == "seal-queue":
+        return room.seal_queue(active_only=bool(args.get("active")), limit=page["limit"], cursor=page["cursor"])
+    import oc_history_settings
+    from engine.prog import migrate
+    settings = oc_history_settings.load()
+    if args.get("apply"):
+        import engine.prog as prog
+        prog.ensure(room.store)
+        return room._answer(data=migrate.apply_migration(room.store, settings))
+    return room._answer(data=migrate.plan_migration(room.store, settings))
+
+
+def _command_verb(args):
+    """Only an explicit command selects a writable store; every question stays on Room's reader."""
+    if args.verb in ("close", "hold", "release-hold", "reopen"):
+        return True
+    if args.verb == "seal":
+        return not getattr(args, "preview", False)
+    if args.verb == "prog":
+        return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
+    return False
 
 
 def _mail_send(room, args):
@@ -465,11 +579,15 @@ def _allocator_import(room, args):
                         error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
-def exit_code(answer):
+def exit_code(answer, verb=None):
     code = (answer.get("error") or {}).get("code")
+    if code == "prog_migration_pending":
+        return 75
     if code == "invalid_argument":
         return 2
-    if code in ("unknown_coverage", "unauthorized") or \
+    if code == "not_found" and verb in (None, "tenure", "seal", "reopen", "prog"):
+        return 4
+    if code in ("unknown_coverage", "conflict", "unauthorized") or \
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
     if code == "copy_unavailable":
@@ -608,9 +726,9 @@ def present(answer, verb):
     return "\n".join(lines)
 
 
-def _failure(code, message):
+def _failure(code, message, coverage=None):
     return {"ok": code == "unknown_coverage", "as_of": time.time(),
-            "coverage": {"store": "silent" if code == "unknown_coverage" else "unknown"},
+            "coverage": coverage or {"store": "silent" if code == "unknown_coverage" else "unknown"},
             "stale": [message] if code == "unknown_coverage" else [], "data": None, "items": None,
             "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
 
@@ -619,7 +737,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate) and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, not_found exits 4 for the program verbs only, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -628,8 +746,14 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
+        room = Room.open_commands() if _command_verb(args) else Room.open()
         answer = dispatch(room, args)
+    except ProgNotMigrated as error:
+        answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
+    except ProgNotFound as error:
+        answer = _failure("not_found", str(error))
+    except ProgConflict as error:
+        answer = _failure("conflict", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:
@@ -642,7 +766,7 @@ def main(argv=None):
         if room is not None:
             room.store.close()
     print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
-    return exit_code(answer)
+    return exit_code(answer, verb)
 
 
 if __name__ == "__main__":

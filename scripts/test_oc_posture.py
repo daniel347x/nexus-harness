@@ -55,6 +55,16 @@ def state_dir(tmp_path, monkeypatch):
     return state
 
 
+def isolated_engine(root, monkeypatch):
+    """The posture command reads the seal records from the engine store: keep it off the live one, past the gate."""
+    monkeypatch.setenv("OC_ENGINE_DIR", str(root / "engine"))
+    from engine.store import Store
+    import engine.prog as prog
+    with Store.open() as store:
+        prog.ensure(store)
+        prog.ProgRecords(store).mark_migrated()
+
+
 def seed_meter(conn, provider, account, window, points, *, resets, unit="percent", limit=100.0):
     """points: (observed_at, percent); resets: a number, or a function of observed_at (rolling)."""
     for observed, percent in points:
@@ -654,7 +664,8 @@ def test_actual_provider_rejection_is_not_a_usable_annual_proposal_target():
     assert proposal["proposal"] == "switch" and proposal["to"] == "third"
 
 
-def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
+def test_the_command_replays_a_moment_as_json(tmp_path, capsys, monkeypatch):
+    isolated_engine(tmp_path, monkeypatch)
     f3_ledger(tmp_path / "usage.sqlite").close()
     queue = tmp_path / "queue.md"
     queue.write_text(QUEUE, encoding="utf-8")
@@ -667,7 +678,8 @@ def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
     assert report["liveness"].startswith("calls before --at")
 
 
-def test_the_command_refuses_a_future_moment(capsys):
+def test_the_command_refuses_a_future_moment(capsys, tmp_path, monkeypatch):
+    isolated_engine(tmp_path, monkeypatch)
     assert posture.main(["--at", "2099-01-01T00:00:00Z", "--no-queue", "--no-view"]) == 2
     assert "past moment" in capsys.readouterr().err
 
@@ -715,7 +727,8 @@ def test_render_caps_quiet_and_low_burn_programs_but_keeps_active_held_and_top_b
     assert "done, dormant · done, dormant" not in full
 
 
-def test_main_all_flag_expands_program_list_and_json_stays_unchanged(tmp_path, capsys):
+def test_main_all_flag_expands_program_list_and_json_stays_unchanged(tmp_path, capsys, monkeypatch):
+    isolated_engine(tmp_path, monkeypatch)
     conn = f3_ledger(tmp_path / "usage.sqlite")
     for i in range(20):
         handle = f"[ap:DORM{i:02d}]"
