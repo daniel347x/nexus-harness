@@ -624,7 +624,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.activity,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/opencode/activity: independent busy facts plus owned running shells from currently loaded OpenCode locations, including idle owners absent from inventory. The debug location list never boots an evicted directory; no inventory/default fallback. Location-shell and foreground-call reads share one fanout/deadline; failures remain unknown by source. One-second single-flight cache retains real observation timestamps and stale disclosure; no outputs or execution changes.,
+    #   comment=GET /api/opencode/activity: native busy calls and owned shells retain independent source clocks and failures; a fresh local Room projection map updates canonical work state without waiting for the slow inventory. One-second single-flight caching preserves stale disclosure, never substitutes native busy for unknown Room truth and never boots evicted locations.,
     # ]
     def activity(self) -> dict:
         """Busy turns and owned running shells (idle owners included), single-flight cached ~1 s."""
@@ -848,14 +848,31 @@ class OpenCodePrograms:
                 scopes[source['directory']] = source
         return {'sessions': list(sessions.values()), 'shellLocations': list(scopes.values())}
 
+    # @beacon[
+    #   id=opc-pane@OpenCodePrograms._activity_read,
+    #   slice_labels=opc-pane,opc-programs,
+    #   kind=ast,
+    #   comment=Join the fast native activity observation to index-only Room facts for active, shell-owning and cached inventory ids; publish canonical projections separately from native evidence so idle and unknown transitions reach the sidebar without a native fallback.,
+    # ]
     def _activity_read(self, limit: float) -> dict:
         deadline = time.monotonic() + limit
         try:
             active = self._active_map(min(ACTIVITY_ACTIVE_TIMEOUT, limit))
             ids = sorted(active)
+            activity = self._activity_sessions(ids, deadline)
+            with self.lock:
+                cached_ids = [r['id'] for r in (self.cached[1].get('sessions', []) if self.cached else [])]
+            wanted = sorted(set(ids) | set(cached_ids) | {r['id'] for r in activity['sessions']})
+            try:
+                views = self.room(wanted) if self.room is not None else room_live_envelopes(wanted)
+            except Exception:  # noqa: BLE001 — absent Room truth is projected unknown, never native busy
+                views = {}
+            wanted = sorted(set(wanted) | {sid for sid in (views or {}) if sid.startswith('ses_')})
+            projections = project_turn_truth([{'id': sid} for sid in wanted], views or {})
             return {"schemaVersion": 1, "backend": "opencode", "status": "complete",
                     "observedAt": self.clock(), "active": ids,
-                    **self._activity_sessions(ids, deadline)}
+                    **activity, "projections": {r['id']: {key: r[key] for key in
+                        ('projected', 'phase', 'turn_live', 'settled', 'process_kept')} for r in projections}}
         except Unavailable as error:
             return self._activity_failure(str(error))
 

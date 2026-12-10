@@ -350,7 +350,7 @@ class Room:
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
-    #   comment=Read effective allocator policy as policy plus global and program look closures plus Neon validation, retaining exact provenance and versions. Missing tables, unreadable rows or validation failure return unknown coverage with no migration or YAML read.,
+    #   comment=Read policy plus global and program look closures through posture's shared meter mapping including OpenRouter cash caps, retaining exact provenance and versions. Unknown meters, unreadable storage or validation failure return unknown coverage without a fallback.,
     # ]
     def allocator(self, program: str | None) -> dict:
         """Read policy and look closures only from admitted storage; programless work uses the global look."""

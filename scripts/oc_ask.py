@@ -1694,9 +1694,11 @@ def _compact_context(raw: str) -> str:
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Send one question once across Claude, Antigravity (only_if_idle + oc_agy.turn_reply + Neon context guard) and OpenCode via unified Seats.resolve: checks --wait-on BEFORE resolve so receipt re-attach never redirects retired owners, prints compact sent/header/footer receipts without duplicating re-attach commands, revalidates targets before --when-idle admission across handover, and preserves Manager-conversation refusal, digest attachment, Q&A records and History rules.,
+#   comment=Check the caller's local Room hold independently of host asker metadata before resolving or sending a question. Preserve exact receipt re-attachment before resolve, three-runtime send admission, logical retargeting, digest custody, Q&A records and History rules; other caller roles pass through.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold()
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
     deadline = t0 + a.max
     question = None
@@ -1720,9 +1722,6 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
         if resolved.redirect:
             print(f"↪️  {resolved.redirect}", flush=True)
     asking = asker() if asking is None else asking
-    if asking.get("program"):   # a Conductor asks only while it still holds its own program; other kinds pass
-        from conductor_fence import require_conductor_hold
-        require_conductor_hold(asking["program"])
     manager = asking.get("kind") == "manager" and not asking.get("fork")
     notes: list[str] = []
     copy = 'live'

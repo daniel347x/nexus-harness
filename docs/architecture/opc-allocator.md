@@ -83,6 +83,8 @@ Policy and look tables are initialized only by writers. A read uses `Store.reade
 and checks table presence; absent storage or failed validation returns explicit
 `unknown_coverage` (CLI exit 5), never an empty closure. An absent policy row on
 admitted tables uses active defaults and still includes the global look.
+Look accounts use posture's shared meter-to-family mapping, including `openrouter`
+cash caps; an unknown meter fails closed rather than closing unrelated families.
 `oc.sh room allocator set PROGRAM` patches a policy with optional version CAS.
 `allocator import-legacy --dry-run|--apply` is a one-time idempotent cutover, loud
 on malformed active YAML; steady-state readers never call it. See

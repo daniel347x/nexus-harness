@@ -31,7 +31,7 @@ flowchart LR
     subgraph Server["App server (one process, every tab)"]
         CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(snapshot + 10-min change log + reaping + card flags)"]
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
-        OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache)"]
+         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
@@ -98,7 +98,8 @@ flowchart TD
     Fill["_fill on a store change or a host 'questions' signal:<br/>list(role=Manager) · antigravity select role=Manager ·<br/>one list per view (_load_view: week, month, all, live)"]
     Members["_membership: universe() per view over all evidence;<br/>list(programs=[…]) / list(execution_ids=[…]) /<br/>antigravity select per missing id, until no new edge"]
     Activity["program_activity every universe_idle_scan_minutes"]
-    Build["_build: changed rows only (ClaudeFacade._list_row),<br/>labels, publish one immutable snapshot + seq log + cards/card_rev"]
+     Project["_refresh_projections: every held row each lap,<br/>Room.session(index_only=True), no host fallback;<br/>canonical changes dirty rows even when host bytes stay identical"]
+     Build["_build: projected records for live membership, order and successors;<br/>changed display rows, immutable snapshot + seq log + cards/card_rev"]
     Lane["ClaudeList.lookup (P3 W2.6 + W2.1), on the asking request:<br/>seat_turn.card(id, fresh_if_stale=False) (Claude session(fields=card),<br/>Neon antigravity(operation=card), OpenCode engine index);<br/>integer card/1 versions; one read per id at a time, at most 4 in flight"]
     Table["lookup table (locked): read by exact-row and card answers;<br/>a row leaves once a published snapshot holds its id at its card/1 version or later"]
     Client["PaneHostClient.call: one method per fresh Unix socket,<br/>12 s budget, caller: app (R0, f8305a07)"]
@@ -109,7 +110,7 @@ flowchart TD
     Lap --> Health & Changes & Neon & Cards & Fill & Members & Activity
     Health & Changes & Neon & Cards & Fill & Members & Activity --> Client --> Host
     Cards --> Engine
-    Lap --> Build
+     Lap --> Project --> Build
     Lane --> Client
     Lane --> Engine
     Lane --> Table
@@ -131,6 +132,9 @@ rule applies to both: the locked table is drained at each lap's start only where
 follower's held card/row is older, and a table row retires only once a published snapshot
 holds that id at its version or later. A lap can stretch from about a second to minutes
 when the App is saturated; a lap of 30 s or more logs its wall and CPU time.
+Room projection refreshes do not advance the host observation timestamp. Closed collected
+Managers display as sleeping; other closed or ended Managers display as ended, with
+same-workspace live successor metadata drawn from projected records.
 
 ## OpenCode rows, cards and seals
 
@@ -171,6 +175,9 @@ The pane keeps only MARK and the final status rows; the seal child owns the root
 - `/api/opencode/programs`: walks OpenCode sessions in pages of 500 until an unchanged
   member for display evidence and joins Room inventory, retaining live sessions outside
   the selected age window. Native activity never overrides canonical work truth.
+- `/api/opencode/activity` separately refreshes Room projections for live, shell-owning
+  and cached inventory sessions from the local index. Canonical idle parents may show
+  best-effort waiting over active descendants; unknown projections never borrow native busy.
 - `SealScan`: every 30 minutes, one local version read and all local status inputs; Workflowy root reads only for
   moved versions, missing entries or unindexed programs. A full scan reads every unsealed root at start, daily,
   or when Program Core or the root file cannot be read.

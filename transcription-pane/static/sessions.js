@@ -768,11 +768,18 @@
     //   id=opc-pane@liveOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The host-record merge: strictly newer same-generation activity overrides inventory, then selected/watched-parent polls may win. Observation time is the read's start, never the completion of an older history scan; equal-time inventory rows remain authoritative.,
+    //   comment=Merge canonical observations by source clock: OpenCode's fast Room projection may supersede its slow inventory, never its native busy facts. Host same-generation activity and selected or watched-parent reads keep their existing precedence; older reads cannot relight work.,
     // ]
     function liveOf(row) {
       if(!row)return {};
       let listed={...row,...(row.liveState && typeof row.liveState==='object' ? row.liveState : {})},at=state.inventoryAt||0;
+      if(isOpenCode(row) || typeof row.id==='string' && row.id.startsWith('ses_')) {
+        const activity=state.ocActivity,projection=activity?.projections?.[row.id];
+        if(projection?.projected===true && !activity.error && Number.isFinite(activity.observedAt) &&
+            Date.now()-activity.observedAt<=OC_EVIDENCE_MS &&
+            activity.observedAt>=(state.oc.observedAt || 0))listed={...listed,...projection};
+        return listed;
+      }
       const observed=state.hostActivity.get(row.executionId),fresh=observed?.row;
       if(row.source==='host' && fresh && fresh.generation===row.generation && observed.at>at){listed={...listed,...fresh.liveState};at=observed.at;}
       if(state.session?.sessionRef===row.sessionRef && state.liveState && (state.liveStateAt||0)>=at)return {...listed,...state.liveState};
@@ -803,7 +810,7 @@
       const live=liveOf(row);
       // Room is the only authority: a row with no projection (or a canonical unknown) stays
       // unknown, never a guess from raw primary_turn_open / pending_message_uuids.
-      return live.projected===true && live.turn_live===true && live.phase!=='waiting';
+      return live.projected===true && live.turn_live===true && live.phase!=='unknown' && live.phase!=='waiting';
     }
     // Background tasks still open, from the same newest host evidence as the busy primitive.
     function backgroundCount(row) {
@@ -821,7 +828,7 @@
       if(row?.source!=='host' || ended(row) || activeNow(row))return false;
       const live=liveOf(row);
       // The projected phase is the only authority; no background_tasks recomputation stands in.
-      return live.projected===true && live.phase==='waiting';
+      return live.projected===true && live.turn_live===true && live.phase==='waiting';
     }
 
     // @beacon[
@@ -899,8 +906,8 @@
         fact={busy:state.ocBusyFact,at:state.ocObservedAt,error:state.observationError,calls:state.ocRunningCalls || []};
       if(!fact){const error=ocSelected(row.id) && state.observationError || state.oc.error;
         const at=state.oc.observedAt,stale=state.oc.stale || error || !Number.isFinite(at) || now-at>OC_EVIDENCE_MS;
-        fact={busy:stale?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at,error};}
-      const stale=!!fact.error || !Number.isFinite(fact.at) || now-fact.at>OC_EVIDENCE_MS;
+        fact={busy:stale?null:typeof row.busy==='boolean'?row.busy:null,calls:[],at,error,stale:!!stale};}
+      const stale=!!fact.stale || !!fact.error || !Number.isFinite(fact.at) || now-fact.at>OC_EVIDENCE_MS;
       // Shells have their OWN source clock. A newer conversation busy read must
       // not erase an idle owner's independently observed long-lived shell.
       const detail=a?.sessions.get(row.id),scope=a?.shellLocations?.get(row.directory ?? null);
@@ -950,7 +957,7 @@
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One per-render activity map drives badges counts Running now and minimal paths: each session's server-projected turn_live/phase is the verdict when the reader supplies it (Claude and OpenCode alike, so a live row outside the view's window stays busy and a resident done process stays quiet), while native OpenCode busy facts, owned shells and a known-idle ancestor's child guess remain evidence beside it, never over it. Each session's subagent rows come from one index of state.inventory built per call in one pass (list order; never kept past the call).,
+    //   comment=One activity map drives badges, counts and Running now from canonical Room projections; stale OpenCode evidence stays disclosed and quiet. A known-idle projected OpenCode parent with active descendants is explicitly waiting by best effort, never quiet with an inferred flag; raw busy cannot revive unknown work.,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -975,13 +982,12 @@
       const visit=it=>{
         for(const child of it.children)visit(child);
         const fact=it.backend==='opencode'?ocEvidence(it.row):null;
-        const inferred=fact?.busy===false && !fact.shells.length && it.children.some(c=>map.get(c.key).any);
-        // OpenCode: Room's projected turn_live is the verdict when present (a live row outside
-        // view=week stays busy); the native busy fact, owned shells and the descendant guess are
-        // evidence for a row the projection cannot place, never an override of it.
         const ocLive=it.backend==='opencode'?liveOf(it.row):null;
-        const ocOwn=!fact?null:(ocLive.projected===true
-          ? (ocLive.turn_live===true ? (ocLive.phase==='waiting'?'waiting':'busy') : 'quiet')
+        const inferred=!!fact && !fact.stale && ocLive.projected===true && ocLive.phase!=='unknown' &&
+          ocLive.turn_live===false && it.children.some(c=>map.get(c.key).any);
+        // The descendant guess applies only to a canonically idle parent. Unknown is not idle.
+        const ocOwn=!fact?null:(!fact.stale && ocLive.projected===true && ocLive.phase!=='unknown'
+          ? (ocLive.turn_live===true ? (ocLive.phase==='waiting'?'waiting':'busy') : inferred?'waiting':'quiet')
           : 'quiet');   // no projection: unknown, never the native busy fact
         const own=fact ? ocOwn :
           activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
@@ -3844,12 +3850,12 @@
     //   id=opc-pane@pollOpenCodeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Two-second independent busy foreground-call and owned-shell observations while Programs is visible or the editor's Running strip reads this list: separate source clocks retain idle-owner waits through selected-history reads, shell-only changes redraw the shared tree, failures/staleness stay unknown, and explicit Refresh remains available with an in-flight click replayed once.,
+    //   comment=Poll independent native activity and canonical Room projections every two seconds while Programs or Running is visible; projection-only changes redraw the tree without a slow inventory read. Separate shell clocks, stale and failure disclosures and one replay of an in-flight Refresh remain intact.,
     // ]
     async function pollOpenCodeActivity(force=false) {
       if(state.ocActivityBusy){if(force)state.ocActivityAgain=true;return;}
       state.ocActivityBusy=true;
-      const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r);return [r.id,f.busy,f.calls,f.toolStatus,f.error || null,f.shells,f.shellError];}));
+      const signature=()=>JSON.stringify(state.oc.rows.map(r=>{const f=ocEvidence(r),live=liveOf(r);return [r.id,live.projected,live.phase,live.turn_live,f.busy,f.calls,f.toolStatus,f.error || null,f.shells,f.shellError];}));
       const before=state.ocActivityShown ?? signature(),source=state.sourceGeneration;
       try {
         const data=await json('/api/opencode/activity');
@@ -3859,6 +3865,7 @@
         const at=data.observedAt*1000;
         if(!state.ocActivity || at>=state.ocActivity.observedAt)state.ocActivity={active:new Set(data.active),
           sessions:new Map(data.sessions.filter(r=>typeof r?.id==='string').map(r=>[r.id,r])),
+          projections:data.projections && typeof data.projections==='object'?data.projections:null,
           shellLocations:Array.isArray(data.shellLocations)?new Map(data.shellLocations.map(r=>[r.directory,r])):null,
           observedAt:at,error:data.stale?(data.error || 'OpenCode activity refresh failed'):null};
       } catch(e) {

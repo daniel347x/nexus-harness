@@ -56,9 +56,10 @@ COLD_BELOW, HOT_OVER = 0.7, 1.3
 WALL_MARGIN = 3.0                # every login within 3 points of its switch line: wall
 REFILL_WITHIN_H = 3.0            # a login this close to its reset counts as refilled
 BANDS = ("cold", "on line", "hot", "wall")
+# Shared by posture and Room.allocator, including the look engine's daily cash meter.
 METER_FAMILIES = {"claude": "claude", "chatgpt": "chatgpt", "grok": "grok", "kimi": "kimi", "zai": "glm",
                   "ollama": "ollama", "opencode-go": "go", "commandcode": "cmdcode", "opendesign": "opendesign",
-                  "neon": "neon"}
+                  "neon": "neon", "openrouter": "openrouter"}
 CALL_FAMILIES = {"anthropic": "claude", "openai": "chatgpt", "xai": "grok", "kimi-code-plan-global": "kimi",
                  "zai-coding-plan": "glm", "opencode-go": "go", "openrouter": "openrouter",
                  "ollama-cloud": "ollama", "commandcode": "cmdcode", "opendesign": "opendesign"}

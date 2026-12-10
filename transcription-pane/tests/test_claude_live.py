@@ -1358,6 +1358,143 @@ class ConsumerParityTests(unittest.TestCase):
         self.assertIs(row['live'], None)
         self.assertIs(row['projected'], True)
 
+    def test_collected_manager_card_sleeps_and_build_resolves_projected_live_successor(self):
+        old = {'execution_id': EX, 'native_uuid': UUID, 'generation': 1, 'role': 'Manager',
+               'cwd': '/fixture', 'owner': 'gone', 'state': 'collected', 'close_reason': 'collected',
+               'resumable': True, 'first_launched_at': 100, 'last_activity_at': 100}
+        new = {**old, 'execution_id': self.DONE, 'native_uuid': self.DONE[3:],
+               'owner': 'host', 'state': 'ready', 'initialized': True, 'close_reason': None,
+               'first_launched_at': 200, 'last_activity_at': 200, 'primary_turn_open': False,
+               'native_session_state': 'idle', 'pending_message_uuids': []}
+        envelopes = {r['execution_id']: self._envelope(card_writer.claude_card(
+            r, live=(int(r['owner'] == 'host'), None))) for r in (old, new)}
+        self.assertEqual(envelopes[EX]['state'], 'closed')
+        self.assertIs(envelopes[EX]['process_kept'], False)
+        self.facade.room = lambda ids: {sid: envelopes[sid] for sid in ids}
+        held, touched = self.facade.claude_list, set()
+        held._hold([old, new], touched)
+        held._build(touched, {'Manager': frozenset((EX, self.DONE))}, complete=True)
+        row = held.snapshot.rows.get(EX)
+        self.assertEqual(row['lifecycle'], 'sleeping')
+        self.assertEqual(row['successor']['executionId'], self.DONE)
+        self.assertEqual(held.snapshot.records.get(EX)['lifecycle']['state'], 'closed')
+        message = self.facade._ended_message(held.snapshot.records.get(EX))
+        self.assertIn('sleeping', message)
+        self.assertIn('The live Manager is', message)
+        # The live view consumes Room, not the raw host row's kept/terminal guesses.
+        members = held._membership({'Manager', 'live'}, touched, True)
+        self.assertEqual(members['live'], frozenset((self.DONE,)))
+
+    def test_resumable_exited_manager_card_is_ended_not_pending(self):
+        record = {'execution_id': EX, 'native_uuid': UUID, 'generation': 1, 'role': 'Manager',
+                  'owner': 'gone', 'state': 'exited', 'resumable': True, 'close_reason': 'process_exit'}
+        envelope = self._envelope(card_writer.claude_card(record, live=(0, None)))
+        self.assertEqual(envelope['state'], 'closed')
+        self.facade.room = lambda ids: {sid: envelope for sid in ids}
+        held, touched = self.facade.claude_list, set()
+        held._hold([record], touched)
+        held._build(touched, {'Manager': frozenset((EX,))}, complete=True)
+        self.assertEqual(held.snapshot.rows.get(EX)['lifecycle'], 'ended')
+        self.assertIn('has ended', self.facade._ended_message(held.snapshot.records.get(EX)))
+        for state, kept in (('closed', True), ('ended', True), ('ready', False)):
+            self.assertEqual(self.facade._lifecycle_word(
+                {**record, 'lifecycle': {'state': state}, 'process_kept': kept}), 'ended')
+        self.assertEqual(self.facade._lifecycle_word(
+            {**record, 'close_reason': 'collected', 'lifecycle': {'state': 'closed'},
+             'process_kept': False, 'archived': True}), 'ended')
+
+    def test_follow_refreshes_room_projection_when_host_summary_bytes_do_not_change(self):
+        host = InertHost()
+        host.record = {'execution_id': EX, 'native_uuid': UUID, 'generation': 1, 'role': 'Manager',
+                       'cwd': '/fixture', 'owner': 'host', 'state': 'ready', 'initialized': True,
+                       'first_launched_at': 1800000000, 'last_activity_at': 1800000000,
+                       'primary_turn_open': True, 'pending_message_uuids': []}
+        call = host.call
+        def read(method, **params):
+            if method == 'health':
+                host.calls.append((method, params))
+                return {'questions': 1, 'host_pid': 42, 'implemented': []}
+            return call(method, **params)
+        host.call = read
+        current = [self._envelope(self._card(EX, runtime='claude', native_id=UUID))]
+        now = [1800000000.0]
+        self.facade.client = host
+        self.facade.room = lambda ids: {sid: copy.deepcopy(current[0]) for sid in ids}
+        self.facade.clock = self.facade.claude_list.clock = lambda: now[0]
+        held = self.facade.claude_list
+        held.follow()
+        self.assertIsNone(held.last_error)
+        before = held.snapshot
+        self.assertEqual(before.rows.get(EX)['liveState']['phase'], 'running')
+        raw = held._bytes(held.rows[EX])
+        observed = held.observed[EX]
+        current[0] = self._envelope(self._card(EX, runtime='claude', native_id=UUID,
+                                             turn='idle', native_idle=True))
+        now[0] += 1
+        host.calls.clear()
+        held.follow()
+        self.assertIsNone(held.last_error)
+        self.assertEqual(held._bytes(held.rows[EX]), raw)
+        self.assertEqual(held.observed[EX], observed)
+        self.assertFalse(any(method in ('list', 'state', 'session') for method, _ in host.calls))
+        after = held.snapshot
+        self.assertGreater(after.seq, before.seq)
+        self.assertEqual(after.rows.get(EX)['liveState']['phase'], 'done')
+        self.assertIs(after.rows.get(EX)['liveState']['turn_live'], False)
+        self.assertEqual(held.evidence[EX]['phase'], 'done')
+        self.assertEqual(self.facade.universe._rows['claude'][0]['phase'], 'done')
+        self.assertEqual(before.rows.get(EX)['liveState']['phase'], 'running')
+        # The _hold path also notices a changed projection on an identical host summary.
+        current[0]['assessment']['lifecycle']['state'] = 'ended'
+        current[0]['process_kept'] = False
+        touched = set()
+        held._hold([copy.deepcopy(host.record)], touched)
+        self.assertIn(EX, touched)
+        self.assertEqual(held.evidence[EX]['lifecycle']['state'], 'ended')
+
+    def test_room_sessions_reads_only_the_local_index(self):
+        from engine.room import Room
+        from types import SimpleNamespace
+        calls = []
+        closed = []
+        def session(sid, **kwargs):
+            calls.append((sid, kwargs))
+            self.assertEqual(kwargs, {'index_only': True})
+            return {'data': {'phase': 'unknown'}}
+        room = SimpleNamespace(session=session, store=SimpleNamespace(close=lambda: closed.append(True)))
+        with patch.object(Room, 'open', return_value=room):
+            self.assertEqual(claude_live.room_sessions([EX, EX]), {EX: {'phase': 'unknown'}})
+        self.assertEqual(calls, [(EX, {'index_only': True})])
+        self.assertEqual(closed, [True])
+
+    def test_snapshot_order_uses_projected_turns_not_raw_busy_fields(self):
+        stale = {'execution_id': EX, 'generation': 1, 'role': 'worker', 'owner': 'gone',
+                 'primary_turn_open': True, 'first_launched_at': 1000, 'projected': True,
+                 'turn_live': False, 'process_kept': False, 'lifecycle': {'state': 'closed'}}
+        live = {'execution_id': self.LEAD, 'generation': 1, 'role': 'worker', 'owner': 'owned',
+                'first_launched_at': 1, 'projected': True, 'turn_live': True,
+                'phase': 'waiting', 'process_kept': True, 'lifecycle': {'state': 'ready'}}
+        ordered = self.facade._order_records([stale, live])
+        self.assertEqual([r['execution_id'] for r in ordered], [self.LEAD, EX])
+
+    def test_opencode_fast_activity_carries_current_room_truth_for_cached_idle_rows(self):
+        from opencode_programs import OpenCodePrograms
+        sid = 'ses_fastroom001'
+        current = [self._envelope(self._card(sid, runtime='opencode', native_id=sid))]
+        reader = OpenCodePrograms(clock=lambda: 100, room=lambda ids: {sid: current[0]})
+        reader.cached = (99, {'sessions': [{'id': sid}]})
+        reader._active_map = lambda timeout: {}
+        reader._activity_sessions = lambda ids, deadline: {'sessions': [], 'shellLocations': []}
+        answer = reader._activity_read(2)
+        self.assertEqual(answer['active'], [])  # native idle is independent, not the work verdict
+        self.assertEqual(answer['projections'][sid]['phase'], 'running')
+        self.assertIs(answer['projections'][sid]['turn_live'], True)
+        current[0] = self._envelope(self._card(sid, runtime='opencode', native_id=sid,
+                                             turn='idle', native_idle=True))
+        self.assertEqual(reader._activity_read(2)['projections'][sid]['phase'], 'done')
+        reader.room = lambda ids: {}
+        self.assertEqual(reader._activity_read(2)['projections'][sid]['phase'], 'unknown')
+
     def test_sessions_js_running_functions_consume_only_the_projected_envelope(self):
         source = (Path(claude_live.__file__).resolve().parent / 'static' / 'sessions.js').read_text()
         active = source[source.index('function activeNow(row)'):source.index('function backgroundCount(row)')]

@@ -552,7 +552,7 @@ def projected_activity(record, projection):
 def room_sessions(ids):
     """Room's canonical session envelopes for these ids, or {} when Room cannot answer.
 
-    The one accepted source (Lead correction): ``Room.session(id)`` per id, read-only. No direct
+    The one accepted source (Lead correction): ``Room.session(id, index_only=True)`` per id, read-only. No direct
     Meta, Store or default_path access and no fallback of any kind; an unreadable Room is unknown
     evidence, never a guessed state."""
     wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
@@ -567,7 +567,7 @@ def room_sessions(ids):
     try:
         for sid in wanted:
             try:
-                data = (room.session(sid) or {}).get('data')
+                data = (room.session(sid, index_only=True) or {}).get('data')
             except Exception:  # noqa: BLE001 — one unread id is unknown, never a failed page
                 data = None
             if isinstance(data, dict):
@@ -626,7 +626,7 @@ class _LapCardClient:
 #   id=opc-pane@ClaudeList,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=One pane-server list and card-map mirror shared by every tab; only its follower drains host changes, updates watched card/1 sessions through seat_turn.changes/card and builds rows closing membership over program and parent selectors. Immutable snapshots publish rows alongside the watched card map so warm list and server session-state answers make zero host polls; Manager fill publishes before the week and warm refills preserve the App instance.,
+    #   comment=One shared list and card-map owner: the follower drains host changes and reconciles index-only Room projections even on quiet laps. Projected records govern membership, ordering and Manager successors; immutable snapshots and watched cards serve every tab without request-side host polls.,
 # ]
 class ClaudeList:
     """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
@@ -856,7 +856,6 @@ class ClaudeList:
         values = [normalize_agy_record(raw) for raw in records]
         values = [value for value in values if isinstance(value, dict)
                   and isinstance(value.get('execution_id'), str)]
-        envelopes = self.facade._room_envelopes([value['execution_id'] for value in values]) if values else {}
         for value in values:
             execution = value['execution_id']
             old = self.rows.get(execution)
@@ -868,8 +867,30 @@ class ClaudeList:
                 self.manager_ids.discard(execution)
             self.observed[execution] = self.clock()
             if changed:
-                self.evidence[execution] = self.facade._universe_rows([value], envelopes=envelopes)[0]
                 touched.add(execution)
+        self._refresh_projections(values, touched)
+
+    # @beacon[
+    #   id=opc-programs@ClaudeList._refresh_projections,
+    #   slice_labels=opc-programs,opc-host-callers,
+    #   kind=ast,
+    #   comment=Reconcile held rows with the local Room index independently of host summary changes; changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
+    # ]
+    def _refresh_projections(self, records, touched):
+        values = list(records)
+        envelopes = self.facade._room_envelopes([r['execution_id'] for r in values]) if values else {}
+        for record, projection in zip(values, self.facade._universe_rows(values, envelopes=envelopes)):
+            execution = record['execution_id']
+            old = self.evidence.get(execution)
+            if old is None or self._bytes(old) != self._bytes(projection):
+                self.evidence[execution] = projection
+                touched.add(execution)
+
+    def _project_record(self, record):
+        """Join a held host record to its current canonical Room facts in one place."""
+        projection = self.evidence.get(record.get('execution_id')) or {}
+        return {**record, **{key: projection.get(key) for key in
+                            ('phase', 'turn_live', 'settled', 'process_kept', 'lifecycle', 'projected')}}
 
     # @beacon[
     #   id=opc-programs@ClaudeList._drain_lookups,
@@ -1005,7 +1026,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._membership,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Which units each view shows: when pins, the seal ledger, OpenCode's published rows, the window or a touched row's signature changed, re-runs universe() per week and month view over all held evidence and asks the host for every program core and parent id it newly names (list programs=[…] / execution_ids=[…], one Neon select per missing id), until no new edge appears. The cost grows with programs and sessions held, not with browser tabs.,
+    #   comment=Close each view over held Room-projected evidence and newly named program or parent selectors; canonical lifecycle and process retention govern the live view. Recompute on membership signatures, pins, seals or window changes; cost is shared across tabs.,
     # ]
     def _membership(self, views, touched, force):
         f, now = self.facade, self.clock()
@@ -1035,10 +1056,12 @@ class ClaudeList:
             signature = (r['program'], r['parent_key'], r['manager'], r['live'],
                          r['last_at'] >= (now - settings.view_window_days * 86400) * 1000,
                          r['last_at'] >= (now - settings.view_wide_window_days * 86400) * 1000,
-                         self._manager(self.rows[execution]))
+                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])))
             changed |= signature != self.signatures.get(execution)
             self.signatures[execution] = signature
         if not changed:
+            if touched:
+                f.universe.publish('claude', self.evidence.values())
             return self.members
         self.inputs = inputs
         pinned_ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
@@ -1101,7 +1124,9 @@ class ClaudeList:
             if view == 'Manager':
                 members[view] = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
             elif view == 'live':
-                members[view] = frozenset(k for k, r in self.rows.items() if host_is_kept(r) and not f._terminal(r))
+                members[view] = frozenset(k for k, r in self.rows.items()
+                                          if self.evidence[k].get('process_kept') is True
+                                          and not f._terminal(self._project_record(r)))
             elif view == 'all':
                 members[view] = frozenset(self.rows)
             else:
@@ -1149,7 +1174,7 @@ class ClaudeList:
         admitted = (previous_admitted if same_members and not self.one_rows else
                     frozenset().union(*members.values(), self.one_rows))
         todo = (set(touched) if same_members else set(touched) | (admitted - previous_admitted)) & admitted
-        managers = [dict(self.rows[k]) for k in self.manager_ids]
+        managers = [self._project_record(self.rows[k]) for k in self.manager_ids]
         for record in managers:
             if self.names.get(record.get('native_uuid')) and not record.get('label'):
                 record['label'] = self.names[record['native_uuid']]
@@ -1176,7 +1201,7 @@ class ClaudeList:
         changed = set()
         for row in built:
             execution = row['executionId']
-            records = records.put(execution, dict(self.rows[execution]))
+            records = records.put(execution, self._project_record(self.rows[execution]))
             data = self._bytes(row)
             if self.encoded.get(execution) != data or root.get(execution) is None:
                 root = root.put(execution, row)
@@ -1249,13 +1274,7 @@ class ClaudeList:
         for record in records:
             execution = record.get('execution_id')
             try:
-                record = dict(record)
-                projection = self.evidence.get(execution) if isinstance(execution, str) else None
-                if isinstance(projection, dict):
-                    # Room's five facts ride to the served row (W1-F2 A2); its activity is display-only here,
-                    # because the row builder re-projects the stream with this index when it has one.
-                    record.update({key: projection.get(key) for key in
-                                   ('phase', 'turn_live', 'settled', 'process_kept', 'lifecycle', 'projected')})
+                record = self._project_record(record)
                 if self.names.get(record.get('native_uuid')) and not record.get('label'):
                     record['label'] = self.names[record['native_uuid']]
                 row = f._list_row(record, successors.get(execution), places.get(execution))
@@ -1424,7 +1443,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,
     #   kind=ast,
-    #   comment=The sole list and card-map writer drains Claude changes and Neon changes once per follower lap with health every 10 s, then syncs watched card/1 sessions via _sync_cards (reusing drained Neon and quiet Claude changes, so an ordinary quiet lap remains one changes request per backend). It serves no exact-row lookup: the lookup lane answers those on the asking request via seat_turn.card, and the lap's start drains the lane's table into a build (_drain_lookups). Rebuild admitted dirty rows once, publish the card map with the immutable snapshot, resolve new view/exact membership and retain the last list and time on failure; a lap over 30 s logs its wall and own CPU time; clock Meta and idle evidence keep their own cadences.,
+    #   comment=Drain host changes and watched cards once per lap, then reconcile every held Room projection from the local index even when host bytes are unchanged. Publish changed rows, membership and cards together; retain the last snapshot on host failure and keep lookup, health and idle evidence on their existing lanes.,
     # ]
     def follow(self):
         with self.follow_lock:
@@ -1561,6 +1580,7 @@ class ClaudeList:
                         agy_changed = {r.get('execution_id') for r in lap_feed['agy']['rows'] if isinstance(r, dict)}
                         wanted_cards.update(in_flight & agy_changed)
                 self._sync_cards(wanted_cards, lap_feed)
+                self._refresh_projections(self.rows.values(), touched)
                 if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
                     if 'program_activity' in self.health.get('implemented', ()):
                         try:
@@ -3571,7 +3591,7 @@ class ClaudeFacade:
             return False
         lifecycle = record.get('lifecycle')
         lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
-        if lifecycle.get('state') == 'ended':
+        if lifecycle.get('state') in ('closed', 'ended'):
             return True
         return record.get('process_kept') is False
 
@@ -3642,8 +3662,9 @@ class ClaudeFacade:
         busy, waiting or working verdict (W1-F2 A2, Lead correction)."""
         lifecycle = record.get('lifecycle') if isinstance(record.get('lifecycle'), dict) else {}
         state = lifecycle.get('state')
-        if state == 'ended':
+        if state in ('closed', 'ended') or record.get('process_kept') is False:
             collected = (lifecycle.get('end_reason') == 'collected'
+                         or lifecycle.get('close_reason') == 'collected'
                          or record.get('close_reason') == 'collected')
             return 'sleeping' if collected and record.get('role') == 'Manager' and not record.get('archived') else 'ended'
         if state == 'starting':
@@ -3708,7 +3729,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._order_records,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Lazy full-snapshot order only: writable Managers then busy or waiting work and its launch ancestors before historical rows. Creation comes from host launch stamps; no transcript scan and no order pass on a delta or follow.,
+    #   comment=Order projected snapshot records lazily: writable Managers then canonical live turns and their launch ancestors before history. Raw native busy fields cannot revive ended or unknown work; no transcript scan or order pass on a delta.,
     # ]
     def _order_records(self, records):
         """Current work and its launch ancestors before history; Managers keep their first-page place.
@@ -3722,11 +3743,7 @@ class ClaudeFacade:
         by_id = {r.get('execution_id'): r for r in records}
         active, ancestors = set(), set()
         for r in records:
-            tasks = r.get('background_tasks')
-            agy_active = (execution_backend(r.get('execution_id'), r) == 'antigravity'
-                          and (r.get('own_turn') == 'running' or r.get('busy') is True or r.get('phase') == 'running'))
-            if not self._terminal(r) and (agy_active or r.get('primary_turn_open') is True or
-                    r.get('pending_message_uuids') or isinstance(tasks, dict) and tasks and not tasks.get('status')):
+            if not self._terminal(r) and r.get('projected') is True and r.get('turn_live') is True:
                 active.add(r.get('execution_id'))
         for execution in active:
             seen, current = set(), by_id.get(execution)

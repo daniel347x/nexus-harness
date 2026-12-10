@@ -253,6 +253,134 @@ def test_launch_and_quick_check_the_callers_bound_program_before_new_root_or_suc
         require_conductor_hold(target, session=sid)
 
 
+def _caller_identity(engine_dir, monkeypatch, key, sid, *, role="conductor"):
+    for name in ("CC_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_EXECUTION_ID", "OPENCODE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    if key is not None:
+        monkeypatch.setenv(key, sid)
+    lifetime = "conductor" if role == "conductor" else "manager" if role == "Manager" else "job"
+    with Store.open(engine_dir / FILE_NAME) as store:
+        _plant(store, cards=[*_cards(), make_card1(sid, phase="done", role=role,
+                                                  lifetime_class=lifetime, program=P)],
+               programmes=[{"handle": P, "name": "Demo", "kind": "full"}],
+               tenures=[{"program": P, "number": 2, "session": sid, "state": "closed", "since": T0},
+                        {"program": P, "number": 3, "session": N, "state": "closed", "since": T0}])
+
+
+def _offline_question(monkeypatch):
+    """Actual ask control flow with inert send, receipt, ledger and target adapters."""
+    from types import SimpleNamespace
+    import oc_ask
+    import oc_claude
+    import oc_managers
+    from engine.seats import ResolveStatus, address
+    mutations = []
+    monkeypatch.setattr(oc_managers, "read_own", lambda *a, **kw: None)
+    monkeypatch.setattr(oc_ask, "read_text_source", lambda *a: "Report the fixture result.")
+    monkeypatch.setattr(oc_ask, "_resolve_target", lambda target: address.Resolved(
+        target, "session", target=W, status=ResolveStatus.LIVE, session=W, canonical="session:" + W))
+    host = SimpleNamespace(health={"implemented": []})
+    monkeypatch.setattr(oc_claude, "connect", lambda **kw: host)
+    monkeypatch.setattr(oc_ask.oc_backend, "resolve_claude_id", lambda sid, *a, **kw: sid)
+    def send(*args, **kw):
+        mutations.append("host send")
+        return "fixture-message", "asked in its own turn", {"role": "worker", "labels": {}}, []
+    monkeypatch.setattr(oc_ask, "send_claude", send)
+    monkeypatch.setattr(oc_ask, "wait_claude", lambda *a, **kw: ("answered", "The fixture is complete."))
+    monkeypatch.setattr(oc_claude, "context_of", lambda *a, **kw: {"line": ""})
+    monkeypatch.setattr(oc_ask, "ledger_save", lambda entry: mutations.append("question receipt"))
+    monkeypatch.setattr(oc_ask, "QuestionDigest", lambda *a: SimpleNamespace(
+        record=lambda: None, prepare=lambda *a, **kw: None))
+    return mutations
+
+
+@pytest.mark.parametrize("key,sid", [
+    ("CC_CONTEXT_EXECUTION_ID", C),
+    ("AGY_CONTEXT_EXECUTION_ID", "agy-00000000-0000-4000-8000-000000000004"),
+    ("OPENCODE_SESSION_ID", "ses_retired0001"),
+])
+@pytest.mark.parametrize("command", ["steer", "steer desk", "steer engine", "ask"])
+def test_retired_cli_caller_is_fenced_without_host_identity_or_after_label_override(
+        engine_dir, monkeypatch, key, sid, command):
+    import asyncio
+    import oc_ask
+    import oc_steer
+    _caller_identity(engine_dir, monkeypatch, key, sid)
+    mutations = _offline_question(monkeypatch)
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *a: "Report the fixture result.")
+    async def send(*a, **kw):
+        mutations.append("manager send")
+        return 0
+    monkeypatch.setattr(oc_steer, "run_manager", send)
+    args = ["--manager", "primary", "--asks", "--file", "fixture"]
+    args += ["--desk", "014"] if command == "steer desk" else []
+    parsed = oc_steer.build_parser().parse_args(args)
+    if command == "steer engine":
+        parsed.engine = "Engine fixture"  # The existing code-only owner path, not a public parser flag.
+    with pytest.raises(SystemExit) as stop:
+        if command == "ask":
+            oc_ask.main([W, "--file", "fixture", "--no-record", "--max", "1"])
+        else:
+            asyncio.run(oc_steer.run(parsed))
+    assert stop.value.code == 5
+    assert mutations == []
+
+
+@pytest.mark.parametrize("role", ["worker", "Manager", "desk", "operator"])
+def test_non_conductor_cli_callers_still_send_and_receive_normally(engine_dir, monkeypatch, role):
+    import asyncio
+    import oc_ask
+    import oc_steer
+    _caller_identity(engine_dir, monkeypatch, None if role == "operator" else "CC_CONTEXT_EXECUTION_ID",
+                     W, role=role)
+    mutations = _offline_question(monkeypatch)
+    monkeypatch.setattr(oc_steer, "read_text_source", lambda *a: "Report the fixture result.")
+    async def send(*a, **kw):
+        mutations.append("manager send")
+        return 0
+    monkeypatch.setattr(oc_steer, "run_manager", send)
+    args = ["--manager", "primary", "--asks", "--file", "fixture"]
+    if role == "desk":
+        args += ["--desk", "014"]
+    assert asyncio.run(oc_steer.run(oc_steer.build_parser().parse_args(args))) == 0
+    assert oc_ask.main([W, "--file", "fixture", "--no-record", "--max", "1"]) == 0
+    assert "manager send" in mutations and "host send" in mutations
+
+
+@pytest.mark.parametrize("backend", ["claude", "antigravity", "opencode"])
+def test_retired_self_forks_exit_five_via_room_before_any_host_fork(
+        engine_dir, monkeypatch, backend):
+    from types import SimpleNamespace
+    import oc_seat
+    key, sid = {
+        "claude": ("CC_CONTEXT_EXECUTION_ID", C),
+        "antigravity": ("AGY_CONTEXT_EXECUTION_ID", "agy-00000000-0000-4000-8000-000000000004"),
+        "opencode": ("OPENCODE_SESSION_ID", "ses_retired0001"),
+    }[backend]
+    _caller_identity(engine_dir, monkeypatch, key, sid)
+    env = {key: sid, "CC_CONTEXT_BINDING": "fixture", "AGY_CONTEXT_BINDING": "fixture"}
+    record = {"execution_id": sid, "role": "conductor", "labels": {"program_core": "PROG01", "registry_n": 2}}
+    mutations = []
+    host = SimpleNamespace(call=lambda *a, **kw: record)
+    monkeypatch.setattr(oc_seat.oc_doorbell, "nearest_runtime", lambda env: backend)
+    monkeypatch.setattr(oc_seat.oc_claude, "connect", lambda *a, **kw: host)
+    monkeypatch.setattr(oc_seat.oc_claude, "host_manager_forks", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_claude, "host_conductor_forks", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda *a, **kw: host)
+    monkeypatch.setattr(oc_seat.oc_agy, "supports_fork", lambda h: True)
+    monkeypatch.setattr(oc_seat.oc_agy, "state", lambda *a: record)
+    monkeypatch.setattr(oc_seat.oc_claude, "start", lambda *a, **kw: mutations.append("Claude fork"))
+    monkeypatch.setattr(oc_seat.oc_agy, "fork", lambda *a, **kw: mutations.append("Neon fork"))
+    monkeypatch.setattr(oc_seat, "current_conductor", lambda *a: pytest.fail("No Workflowy authority fallback"))
+    with pytest.raises(SystemExit) as stop:
+        if backend == "antigravity":
+            oc_seat._start_conductor_fork_agy(returns=[], note=None, env=env)
+        else:
+            oc_seat.start_conductor_fork(returns=[], note=None, environ=env)
+    assert stop.value.code == 5
+    assert mutations == []
+
+
 def test_conductor_wait_superseded_reports_only_a_definitive_handover(engine_dir):
     assert conductor_wait_superseded(P, N)() is False
     assert conductor_wait_superseded(P, C)() is True

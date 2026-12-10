@@ -4468,14 +4468,14 @@ class EngineConductorFork(ConductorFork):
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Start a Conductor's genuine self-fork through the existing three-runtime proofs and native owners with kind conductor_fork and registry Conductor class and program owner. Registered and legacy forks retain the existing fork-never-forks policy; adopted returns keep their engine-owned serial action and common packet.,
+#   comment=Start a genuine Conductor self-fork only after the local Room hold fence, across all three native doors; native call and binding proofs remain separate from authority. Preserve conductor_fork attribution, fork-never-forks policy and adopted returns' serial handling action and packet.,
 # ]
 def start_conductor_fork(*, returns: list[str], note: str | None, variant: str | None = None,
                          allow_high_context: bool = False, environ: dict | None = None) -> ConductorFork:
     """Fork the calling Conductor where it stands, printed as soon as the host has registered the fork. The Conductor
     is found from this process's environment (CC_CONTEXT_EXECUTION_ID / AGY_CONTEXT_EXECUTION_ID with its private
     binding proving the call comes from inside it, or OPENCODE_SESSION_ID); it must be its program's live bound
-    Conductor (oc_common.current_conductor). Its program and number come from its own labels (program_core,
+    Conductor (index-only Room.holds). Its program and number come from its own labels (program_core,
     registry_n), the first message's variant from the root's policy.profile. No socket, no job text, no Workflowy
     write. On any backend whose current wake delivered returns of an adopted program (spec [ap:1AJIEE] §6.3), the same
     validated call transfers them into the engine's serial handling action and launches its attempt 1 when that
@@ -4488,6 +4488,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
         return _start_conductor_fork_agy(returns=returns, note=note, variant=variant,
                                          allow_high_context=allow_high_context, env=env)
     if env.get("OPENCODE_SESSION_ID") and (not env.get("CC_CONTEXT_EXECUTION_ID") or nearest == "opencode"):
+        from conductor_fence import require_conductor_hold
+        require_conductor_hold(session=env["OPENCODE_SESSION_ID"])
         if not CONDUCTOR_FORK_OPENCODE_RELEASED:    # R3: refused here, nothing in oc_manager_fork is called
             raise SystemExit("❌ fork --self: the Conductor fork is not released on OpenCode yet; read the return "
                              "yourself, as before. Nothing started.")
@@ -4525,15 +4527,8 @@ def start_conductor_fork(*, returns: list[str], note: str | None, variant: str |
     if not (isinstance(core, str) and core and type(n) is int and 1 <= n <= 999):
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
-    try:
-        bound = asyncio.run(current_conductor(program))
-    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
-        raise conductor_fork_refusal(f"the registry of {program} could not be read "
-                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
-    if not bound or bound[0] != me:
-        raise conductor_fork_refusal(f"{me} is not the live Conductor {program}'s registry binds ("
-                                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else
-                                        "it has no live row") + ")")
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(program, session=me)
     now = oc_claude.current_settings(record)
     try:
         choice = oc_backend.claude_launch_choice(model=f"anthropic/{now['model']}", variant=variant or now["effort"])
@@ -4821,7 +4816,7 @@ def _start_adopted_manual_fork_agy(adopted: dict, *, host, me: str, binding: str
 #   id=oc-seat@_start_conductor_fork_agy,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Stamp native Neon self-forks as conductor_fork with registry Conductor class and program attribution; retain binding registry capability room and level proofs adopted-action transfer result_required=false choice readback and one shared-prompt delivery.,
+#   comment=Fence native Neon Conductor self-forks through index-only Room.holds before any fork or adopted-action mutation, then retain binding, capability, room and level proofs, conductor_fork attribution, result_required=false and one shared-prompt delivery.,
 # ]
 def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: str | None = None,
                               allow_high_context: bool = False, env: dict) -> ConductorFork:
@@ -4855,15 +4850,8 @@ def _start_conductor_fork_agy(*, returns: list[str], note: str | None, variant: 
     if not (isinstance(core, str) and core and type(n) is int and 1 <= n <= 999):
         raise conductor_fork_refusal(f"{me}'s host record carries no program_core and registry_n labels")
     program = f"[ap:{core}]"
-    try:
-        bound = asyncio.run(current_conductor(program))
-    except Exception as e:  # noqa: BLE001 — an unreadable registry proves nothing
-        raise conductor_fork_refusal(f"the registry of {program} could not be read "
-                                     f"({(str(e) or type(e).__name__).splitlines()[0][:160]})") from None
-    if not bound or bound[0] != me:
-        raise conductor_fork_refusal(f"{me} is not the live Conductor {program}'s registry binds ("
-                                     + (f"its live row is {bound[0]}, -{int(bound[1]):03d}" if bound else
-                                        "it has no live row") + ")")
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(program, session=me)
     try:
         choice = oc_backend.agy_launch_choice(f"antigravity/{record['model']}", variant,
                                               inherited_variant=record.get("effort"))

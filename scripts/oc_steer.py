@@ -2357,7 +2357,7 @@ _DEFAULT_RESOLVE_CONDUCTOR = resolve_conductor
 #   role=run,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Unified oc_steer entry point: routes positional manager/role:primary/role:inbox and primary/inbox tenure pages/sessions into run_manager (preserving policy.py and caps), non-Manager standing roles into run_standing, and program:/socket:/session:/--sid/bare targets through Seats.resolve(..., meta=meta, fresh=True, fallback_program=...) with Desk-408 logical-address --queue re-resolution across handovers and reusable canonical address printing; preserves --note, --desk, --allocator, --engine, and legacy resolve_conductor fallback when Meta is unavailable in isolated tests.,
+#   comment=Unified steer routing with the caller's local Room hold checked before host identity lookup or Desk and engine label overrides. Preserve logical target re-resolution, Manager and standing-role routing, queue custody and existing message labels without letting a retired Conductor relabel away its birth authority.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on OpenCode, Claude, or Antigravity; --allocator never relays Dan or needs a Manager stamp.
@@ -2386,6 +2386,8 @@ async def run(args: argparse.Namespace) -> int:
         return 1
     text = read_text_source(args.file)
     args.adds = read_text_source(adds_file) if adds_file else None
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(args.program)
     who = identify()
     if getattr(args, "desk", None):
         if args.rules and getattr(args, "under", None) != DESK_PERMISSION:
@@ -2397,9 +2399,6 @@ async def run(args: argparse.Namespace) -> int:
     if getattr(args, "engine", None):   # the engine's own card (code only: P3 §4.6's owner path), never the caller's
         who = {**who, "kind": "engine", "label": args.engine, "reply": None, "manager": False, "fork": False,
                "stamp": None, "program": None, "socket": None}
-    if who.get("program"):   # a Conductor steers only while it still holds its own program; every other kind passes
-        from conductor_fence import require_conductor_hold
-        require_conductor_hold(who["program"])
     if getattr(args, "manager", None):
         return await run_manager(args, text, args.manager)
     if not args.sid and (mgr_handle := _manager_positional_handle(args.program)):

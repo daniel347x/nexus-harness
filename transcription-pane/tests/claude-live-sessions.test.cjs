@@ -15,6 +15,10 @@ const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf
 const shimSource=fs.readFileSync(path.join(__dirname,'marks-legacy-shim.js'),'utf8');
 const {makeBindingReply}=require('./conversation-harness.cjs');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
+// Canonical server fields are explicit fixture inputs, independent of the raw native evidence beside them.
+const runningProjection={projected:true,phase:'running',turn_live:true};
+const waitingProjection={projected:true,phase:'waiting',turn_live:true};
+const doneProjection={projected:true,phase:'done',turn_live:false};
 const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,role:'manager',source:'host',title:'Manager',cwd:'fixture',state:{owner:'owned',retry:{active:true}},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
 const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(value).length,jsonCharacters:Array.from(JSON.stringify(value)).length,head:Array.from(value).slice(0,128).join(''),tail:Array.from(value).slice(-128).join('')}});
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
@@ -92,7 +96,9 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
-  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+(selectionSource?selectionSource+'\n':'')+presenterSource+'\n'+source,context);
+  // Expose the actual private predicates for executing contract witnesses, without replacing their bodies.
+  const observedSource=source.replace('wire();return {list,','wire();return {activeNow,sidebarActivity,list,');
+  vm.runInNewContext(__u13Reader+'\n'+conversation+'\n'+shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+(selectionSource?selectionSource+'\n':'')+presenterSource+'\n'+observedSource,context);
   context.document=doc;
   const api=context.opcClaudeHistory.create(doc,{limits});
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
@@ -809,10 +815,10 @@ test('Dan: turns are told apart and tool-result carrier records fold away',async
 test('guard sweep: a stale live-state snapshot never freezes the sidebar spinner on an idle Manager',async()=>{
   // 182's false yellow spinner: the selected view stopped refreshing (paused on an older page)
   // while its last snapshot said 'permission'; the host meanwhile had the Manager idle.
-  const live={...host,capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',primary_turn_open:false,pending_message_uuids:[]};
+  const live={...host,capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',...doneProjection,primary_turn_open:false,pending_message_uuids:[]};
   const f=fixture(url=>{
     if(url.startsWith('/api/claude/sessions'))return env({sessions:[live],status:'complete',hasMore:false});
-    if(url.startsWith('/api/claude/events'))return page([tool(1)],{liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[],activity:{state:'permission'}}});
+    if(url.startsWith('/api/claude/events'))return page([tool(1)],{liveState:{state:'ready',...doneProjection,primary_turn_open:false,pending_message_uuids:[],activity:{state:'permission'}}});
   });
   f.setNow(1_000_000);await f.api.list();await f.api.browse(live);await f.flush();
   const item=()=>sidebarItems(f)[0];
@@ -827,11 +833,11 @@ test("183: the Manager's spinner is its own turn only, the same selected or not,
   // the selected row spun and the listed row did not.
   const bg={a1:{task_id:'a1',task_type:'local_agent',subagent_type:'manager-quick-xhigh'}};
   let turn=false;
-  const hostState=()=>({state:'ready',native_session_state:'running',primary_turn_open:turn,pending_message_uuids:[],background_tasks:bg});
+  const hostState=()=>({...(turn?runningProjection:waitingProjection),state:'ready',native_session_state:'running',primary_turn_open:turn,pending_message_uuids:[],background_tasks:bg});
   // Separate host executions, as in the real inventory: activity keys use execution identity.
   const manager=()=>({...host,sessionRef:'m183',uuid:'uuid-183',executionId:'cc-uuid-183',sessionLabel:'Manager-Session-183',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:2,liveState:hostState()});
   const other={...host,sessionRef:'m182',uuid:'uuid-182',executionId:'cc-uuid-182',sessionLabel:'Manager-Session-182',capabilities:{nativeInput:true,controls:true},lifecycle:'live',state:'ready',createdAt:1,
-    liveState:{state:'ready',primary_turn_open:false,pending_message_uuids:[]}};
+    liveState:{state:'ready',...doneProjection,primary_turn_open:false,pending_message_uuids:[]}};
   const f=fixture(url=>{
     if(url.startsWith('/api/claude/sessions'))return env({sessions:[manager(),other],status:'complete',hasMore:false});
     if(url.startsWith('/api/claude/events'))return page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef'),
@@ -938,13 +944,63 @@ const seat=(n,lineage,over={})=>({...host,sessionRef:'h'+n,uuid:U(100+n),executi
 const cond=(n,core,number,{lineage:extra={},...over}={})=>seat(n,{program:core,kind:'conductor',conductorN:number,quickProgram:true,managerSession:'184',
   title:`[ap:${core}]-${String(number).padStart(3,'0')} · ⚡ Pane round 7: programs`,...extra},{role:'conductor',displayRole:'conductor',cwd:'/home/dan',...over});
 const ocRow=(id,over)=>edged({id:'ses_'+id.padEnd(10,'x'),program:'UHZREM',kind:'helper',title:'[ap:UHZREM]-001 ▸ ⚡ quick helper · [ap:WB93JF]',busy:false,outcome:'succeeded',
-  model:'openrouter/deepseek/deepseek-v4.1-flash#max',cost:0.0012,createdAt:1500,...over});
+  model:'openrouter/deepseek/deepseek-v4.1-flash#max',cost:0.0012,createdAt:1500,
+  ...(over?.busy?runningProjection:over?.waiting?waitingProjection:doneProjection),...over});
 const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',sessions});
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+for(const [name,projection,busy,waiting] of [
+  ['running',runningProjection,true,false],
+  ['waiting',waitingProjection,false,true],
+  ['resident done',{...doneProjection,process_kept:true},false,false],
+  ['unprojected',{},false,false],
+  ['unknown',{projected:true,phase:'unknown',turn_live:null},false,false],
+])test('WO-3 Neon witness: '+name+' executes activity predicates, sidebar map and runningItems',()=>{
+  const f=fixture(),row=seat(6000,{program:'NEON01',kind:'seat',seatRole:'lead',conductorN:1},{
+    backend:'antigravity',executionId:'agy-'+U(6000),uuid:U(6000),lifecycle:'live',state:'ready',
+    liveState:{...projection,pending_message_uuids:[],...(name==='unknown'||name==='unprojected'?{primary_turn_open:true}:{})}});
+  f.setNow(100000);f.api.state.inventory=[row];f.api.state.inventoryAt=100000;
+  f.api.inventory();
+  assert.equal(f.api.activeNow(row),busy);
+  assert.equal(f.api.waitingNow(row),waiting);
+  const activity=f.api.sidebarActivity(f.api.state.tree,f.api.state.sidebarRoots || []);
+  assert.equal(activity.get('s:'+row.executionId).own,busy?'busy':waiting?'waiting':'quiet');
+  const items=f.api.runningItems().items;
+  assert.equal(items.some(item=>item.sessions.some(s=>s.key==='s:'+row.executionId)),busy||waiting);
+  if(busy||waiting)assert.equal(Object.hasOwn(row.liveState,'primary_turn_open'),false);
+});
+
+test('WO-3 OpenCode idle parent waits by inference only with a known Room projection',()=>{
+  const f=fixture(),parent=ocRow('wo3parent',{program:'WO3OCC',kind:'seat',busy:true,...doneProjection}),
+    child=ocRow('wo3child',{program:'WO3OCC',kind:'subagent',parentId:parent.id,busy:true});
+  f.setNow(100000);f.api.state.oc={rows:[parent,child],status:'complete',stale:false,observedAt:100000};
+  f.api.inventory();
+  let entry=f.api.state.activity.get('s:'+parent.id);
+  assert.equal(entry.own,'waiting');assert.equal(entry.inferred,true);
+  parent.phase='unknown';parent.turn_live=null;f.api.inventory();
+  entry=f.api.state.activity.get('s:'+parent.id);
+  assert.equal(entry.own,'quiet');assert.equal(entry.inferred,false);
+});
+
+test('WO-3 fast OpenCode activity publishes Room changes without an inventory or native busy fallback',async()=>{
+  let projection=runningProjection;
+  const row=ocRow('wo3fast',{program:'FAST01',kind:'seat',conductorN:1,...doneProjection});
+  const f=fixture(null,{opencode:url=>url==='/api/opencode/activity'?{
+    schemaVersion:1,backend:'opencode',status:'complete',observedAt:101,
+    active:[row.id],sessions:[],projections:{[row.id]:projection}}:undefined});
+  f.setNow(101000);f.api.state.oc={rows:[row],status:'complete',stale:false,observedAt:100000};
+  await f.api.pollOpenCodeActivity();
+  assert.equal(f.api.state.activity.get('s:'+row.id).own,'busy');
+  projection=doneProjection;await f.api.pollOpenCodeActivity();
+  assert.equal(f.api.state.activity.get('s:'+row.id).own,'quiet','raw active cannot override Room done');
+  projection={projected:true,phase:'unknown',turn_live:null};await f.api.pollOpenCodeActivity();
+  assert.equal(f.api.state.activity.get('s:'+row.id).own,'quiet','raw active cannot replace unknown coverage');
+  assert.ok(f.ocRequests.every(url=>url==='/api/opencode/activity'));
+});
+
 for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged arrivals, short flip and ten-minute reset on '+(sidebarOnly?'phone':'desktop'),()=>{
-  const c=cond(980,'AWAY01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true}}),
+  const c=cond(980,'AWAY01',1,{state:'ready',lifecycle:'live',liveState:{...runningProjection,primary_turn_open:true}}),
     lead=seat(981,{program:'AWAY01',kind:'seat',conductorN:1,title:'lead'}),
     child=seat(982,{program:'AWAY01',kind:'helper',parentSeat:lead.executionId,title:'child'});
   const saved=new Map([['pane_lineage_open',JSON.stringify([['p:AWAY01',true],['s:'+c.executionId,false],['heading:p:AWAY01',true]])],
@@ -961,7 +1017,7 @@ for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged a
   assert.ok(s.auto.has('p:AWAY01'));assert.equal(s.pinnedOpen,sidebarOnly);
   if(sidebarOnly)assert.equal(f.el('sessions-cycle').textContent,'Show running');
   head().onclick();draw();assert.equal(head().getAttribute('aria-expanded'),'true');
-  const late=cond(983,'LATE01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true}});
+  const late=cond(983,'LATE01',1,{state:'ready',lifecycle:'live',liveState:{...runningProjection,primary_turn_open:true}});
   s.inventory.push(late);draw();
   assert.equal(head().getAttribute('aria-expanded'),'true','a later inventory page cannot reclose an opened root');
   assert.equal(find(programOf(f,'LATE01'),'program-head')[0].getAttribute('aria-expanded'),'false','newly arriving root starts collapsed');
@@ -981,13 +1037,13 @@ for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged a
 });
 
 test('Programs return: auto ignores hidden transitions and first return baseline, but later on-screen transitions still act',()=>{
-  const c=cond(990,'AUTO01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
+  const c=cond(990,'AUTO01',1,{state:'ready',lifecycle:'live',liveState:{...doneProjection,primary_turn_open:false}}),
     worker=ocRow('awayautoworker',{program:'AUTO01',kind:'seat',conductorN:1,busy:false});
   let now=5000000;const f=fixture(undefined,{fresh:true}),s=f.api.state,draw=()=>{f.setNow(now);s.inventoryAt=now;s.oc.observedAt=now;f.api.inventory(true);};
   f.setNow(now);s.inventory=[c];s.oc={rows:[worker],status:'complete',observedAt:now};s.auto.add('p:AUTO01');draw();
-  f.api.programsShown(false);worker.busy=true;draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'hidden activity does not open it');
+  f.api.programsShown(false);Object.assign(worker,runningProjection,{busy:true});draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'hidden activity does not open it');
   now=5030000;f.setNow(now);f.api.programsShown(true);draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'return is a baseline, not an auto opening');
-  worker.busy=false;draw();worker.busy=true;draw();assert.equal(s.foldOpen.get('p:AUTO01'),true,'later visible activity transition opens it');
+  Object.assign(worker,doneProjection,{busy:false});draw();Object.assign(worker,runningProjection,{busy:true});draw();assert.equal(s.foldOpen.get('p:AUTO01'),true,'later visible activity transition opens it');
   // Browser background and a hidden pane form ONE continuous absence, not two timers.
   s.programsPaneShown=true;f.doc.hidden=true;f.api.programsShown();f.setNow(5330000);f.api.programsShown(false);
   f.doc.hidden=false;f.api.programsShown();assert.equal(s.programsVisible,false);
@@ -996,7 +1052,7 @@ test('Programs return: auto ignores hidden transitions and first return baseline
 });
 
 test('Programs return: late OpenCode inventory is still the first auto baseline, and new roots do not reopen hand-folded sections',()=>{
-  const c=cond(995,'LOAD01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
+  const c=cond(995,'LOAD01',1,{state:'ready',lifecycle:'live',liveState:{...doneProjection,primary_turn_open:false}}),
     worker=ocRow('loadingautoworker',{program:'LOAD01',kind:'seat',conductorN:1,busy:true});
   const f=fixture(undefined,{fresh:true}),s=f.api.state;f.setNow(6000000);s.inventory=[c];s.inventoryAt=6000000;s.auto.add('p:LOAD01');f.api.inventory(true);
   assert.equal(s.autoSeen.size,0,'host list alone cannot baseline the still-loading mixed-backend tree');
@@ -1250,7 +1306,7 @@ test('U2.2 overlapping star toggles preserve the last intent in the one server s
 
 for(const sidebarOnly of [false,true])test(`Favorite programs placement, order, stubs and unstarring on ${sidebarOnly?'phone':'desktop'}`,async()=>{
   const row=(n,core,created,quick=false,live=false,busy=false)=>cond(n,core,1,{createdAt:created,lineage:{quickProgram:quick},
-    ...(live?{state:'ready',lifecycle:'live',liveState:{primary_turn_open:busy,pending_message_uuids:[]}}:{})});
+    ...(live?{state:'ready',lifecycle:'live',liveState:{...(busy?runningProjection:doneProjection),primary_turn_open:busy,pending_message_uuids:[]}}:{})});
   const rows=[row(801,'FAVNEW',4000),row(802,'FAVOLD',1000,false,true),row(803,'FAVRUN',500,false,true,true),
     row(804,'PLAIN1',6000),row(805,'PLAIN2',100,false,true),row(806,'FAVQN1',9000,true),row(807,'FAVQO1',8000,true),row(808,'FAVQRN',10000,true,true,true)];
   let pins=Object.fromEntries(['FAVNEW','FAVOLD','FAVRUN','FAVQN1','FAVQO1','FAVQRN'].map(core=>['program:'+core,{pinned_at:1}]));
@@ -1291,7 +1347,7 @@ for(const sidebarOnly of [false,true])test(`Favorite programs order by activity 
   const hostAt=atIso('2026-11-19T20:57:00Z'),tied=atIso('2026-11-19T18:00:00Z'),oldAt=atIso('2026-11-01T16:00:00Z'),runAt=atIso('2026-10-01T16:00:00Z'),start=atIso('2026-11-19T15:00:00Z');
   const oldFull=cond(901,'OLDFL1',1,{lineage:{quickProgram:false},createdAt:9000,lifecycle:'ended',turnFacts:turn(1000,oldAt)});
   const newQuick=cond(902,'NEWQK1',1,{createdAt:1000,lifecycle:'ended',turnFacts:turn(1100,tied)});
-  const oldRun=cond(903,'OLDRUN',1,{lineage:{quickProgram:false},createdAt:10000,lifecycle:'live',state:'ready',liveState:{primary_turn_open:true,last_activity_at:runAt},turnFacts:turn(1200,runAt)});
+  const oldRun=cond(903,'OLDRUN',1,{lineage:{quickProgram:false},createdAt:10000,lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true,last_activity_at:runAt},turnFacts:turn(1200,runAt)});
   const hostOnly=cond(904,'HOST01',1,{createdAt:start,lifecycle:'ended',liveState:{last_activity_at:hostAt}});
   const unknown=cond(905,'UNKN01',1,{lineage:{quickProgram:false},createdAt:9500,lifecycle:'ended'});
   const tieNew=cond(906,'TIE002',1,{createdAt:7000,lifecycle:'ended',turnFacts:turn(1000,tied)});
@@ -1366,9 +1422,9 @@ for(const sidebarOnly of [false,true])test(`Favorite programs unpaged, section p
   favorite().children[0].onclick();
   const active=()=>find(favorite(),'section-active')[0];active().onclick({stopPropagation(){}});
   assert.equal(find(favorite(),'program').length,0,'active-only initially hides quiet favorites');
-  const activated=f.api.state.inventory.find(r=>r.uuid===rows[0].uuid);activated.state='ready';activated.lifecycle='live';activated.liveState={primary_turn_open:true};f.api.inventory();
+  const activated=f.api.state.inventory.find(r=>r.uuid===rows[0].uuid);activated.state='ready';activated.lifecycle='live';activated.liveState={...runningProjection,primary_turn_open:true};f.api.inventory();
   assert.equal(find(favorite(),'session-stub').length,1,'an active favorite is admitted as its Running now stub');
-  activated.liveState.primary_turn_open=false;f.api.inventory();
+  Object.assign(activated.liveState,doneProjection,{primary_turn_open:false});f.api.inventory();
   assert.equal(find(favorite(),'program').length,1,'active-only keeps an admitted favorite after it settles');
   active().onclick({stopPropagation(){}});assert.equal(find(favorite(),'program').length,16);
 });
@@ -1387,7 +1443,7 @@ test('Favorite programs preserves OpenCode running hover holds and restores plac
   await f.api.list();await f.api.ocList();await f.api.loadStars();
   const favorite=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='programs:favorite');
   assert.equal(f.api.state.placed.get('p:FAVOC1'),'running');assert.equal(find(favorite(),'session-stub').length,1);
-  f.api.setSidebarHover(true);f.api.state.oc.rows[0].busy=false;f.api.inventory();
+  f.api.setSidebarHover(true);Object.assign(f.api.state.oc.rows[0],doneProjection,{busy:false});f.api.inventory();
   assert.equal(f.api.state.placed.get('p:FAVOC1'),'running','settled work stays under the pointer like any other program');
   f.api.setSidebarHover(false);assert.equal(f.api.state.placed.get('p:FAVOC1'),'favorite');
   assert.equal(find(favorite(),'program').length,1);
@@ -1398,7 +1454,7 @@ test('Favorite programs preserves OpenCode running hover holds and restores plac
 
 for(const sidebarOnly of [false,true])test(`Pinned showcase section and only filter keep full top-level entries, independent of stars on ${sidebarOnly?'phone':'desktop'}`,async()=>{
   const manager={...host,uuid:U(600),executionId:cc(600),sessionRef:'pin-manager',role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-233'},
-    full=cond(601,'PINFL1',1,{lineage:{quickProgram:false},lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),
+    full=cond(601,'PINFL1',1,{lineage:{quickProgram:false},lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}}),
     quick=cond(602,'PINQK1',1),lead=seat(603,{kind:'seat',quick:true,title:'freestanding lead'}),
     child=seat(604,{kind:'helper',quick:true,parentSeat:cc(603),title:'nested helper'}),
     flat={...host,uuid:U(605),executionId:cc(605),sessionRef:'pin-flat',role:'worker',displayRole:'worker',title:'Manager direct job'},
@@ -1492,9 +1548,9 @@ test('U12.10 roots: the top-painted rectangle follows p.active, collapsed/expand
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   // DOM activity already existed: the regression is its painter being covered by the head.
   assert.match(css,/\.program\.active-program::after \{[^}]*z-index:2;[^}]*pointer-events:none;/,'the root rectangle must paint above the sticky head');
-  const busy=cond(701,'U12BUS',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true,pending_message_uuids:[]}}),
-    waiting=cond(702,'U12WAI',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false,pending_message_uuids:[],background_tasks:{work:{task_type:'local_bash'}}}}),
-    idle=cond(703,'U12IDL',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false,pending_message_uuids:[]}}),
+  const busy=cond(701,'U12BUS',1,{state:'ready',lifecycle:'live',liveState:{...runningProjection,primary_turn_open:true,pending_message_uuids:[]}}),
+    waiting=cond(702,'U12WAI',1,{state:'ready',lifecycle:'live',liveState:{...waitingProjection,primary_turn_open:false,pending_message_uuids:[],background_tasks:{work:{task_type:'local_bash'}}}}),
+    idle=cond(703,'U12IDL',1,{state:'ready',lifecycle:'live',liveState:{...doneProjection,primary_turn_open:false,pending_message_uuids:[]}}),
     oc=ocRow('u12active',{program:'U12OCC',kind:'conductor',conductorN:1,busy:true});
   const f=fixture(sessionsOf(busy,waiting,idle),{opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
   const root=core=>find(f.el('sessions-list'),'program').find(p=>p.children[0].title.includes('[ap:'+core+']'));
@@ -1513,15 +1569,15 @@ test('U12.10 roots: the top-painted rectangle follows p.active, collapsed/expand
   }
   assert.match(source,/box\.classList\.toggle\('active-program',p\.active\)/);
   assert.equal(find(f.el('sessions-list'),'session-stub').length,3,'lifted roots still leave unmarked home stubs, not duplicate programs');
-  f.api.state.oc.stale=true;for(const row of f.api.state.inventory)row.liveState={primary_turn_open:false,pending_message_uuids:[],background_tasks:{}};f.api.inventory();
+  f.api.state.oc.stale=true;for(const row of f.api.state.inventory)row.liveState={...doneProjection,primary_turn_open:false,pending_message_uuids:[],background_tasks:{}};f.api.inventory();
   assert.ok(find(f.el('sessions-list'),'program').every(p=>!p.classList.contains('active-program')),'quiet home roots have no running rectangle');
   assert.ok(sidebarItems(f).every(row=>!row.classList.contains('active')));
 });
 test('U12.13 sections: only top-level h3s receive the new heading style; whole-header clicks, active-only and collapse-all keep their meanings',async()=>{
   const css=fs.readFileSync(path.join(__dirname,'../static/sessions.css'),'utf8');
   assert.match(css,/#sessions-list > \.session-group > h3 \{[^}]*font-size:var\(--section-heading-fs\)/);
-  const running=cond(711,'U12HDR',1,{liveState:{primary_turn_open:true},state:'ready',lifecycle:'live'}),quiet=cond(712,'U12HDQ',1),
-    manager={...host,sessionRef:'heading-manager',liveState:{primary_turn_open:false}};
+  const running=cond(711,'U12HDR',1,{liveState:{...runningProjection,primary_turn_open:true},state:'ready',lifecycle:'live'}),quiet=cond(712,'U12HDQ',1),
+    manager={...host,sessionRef:'heading-manager',liveState:{...doneProjection,primary_turn_open:false}};
   const f=fixture(sessionsOf(running,quiet,manager));await f.api.list();
   const groups=()=>f.el('sessions-list').children,headers=()=>groups().map(g=>g.children[0]),allH3=[];
   const walk=n=>{if(n.tag==='h3')allH3.push(n);for(const child of n.children || [])walk(child);};walk(f.el('sessions-list'));
@@ -1852,12 +1908,12 @@ test('home program sections stay Full then Quick; within a group, running progra
 
 // ---------------------------------------------------------------- round 9b: activity at a glance, Reconnect
 test('one definition of active: a turn open or waiting (turn closed, a background task open) puts the whole program in Running now, outlined; Managers get the waiting flag too',async()=>{
-  const live={lifecycle:'live',state:'ready'},waiting={liveState:{primary_turn_open:false,background_tasks:{bnm0n7xml:{task_type:'local_bash'}}}};
+  const live={lifecycle:'live',state:'ready'},waiting={liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bnm0n7xml:{task_type:'local_bash'}}}};
   const manager={...host,sessionRef:'m',uuid:U(1),executionId:'cc-'+U(1),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-184',cwd:'/r/manager-sessions',createdAt:50,...live,...waiting};
   const idleC=cond(1,'AAAAAA',1,live);                                              // alive, idle: not active
   const waitingC=cond(2,'BBBBBB',1,{...live,...waiting});                            // a Conductor waiting on its worker
   const busyC=cond(3,'CCCCCC',1,live),busySeat=seat(4,{program:'CCCCCC',kind:'seat',quick:true,conductorN:1,title:'[ap:CCCCCC]-001 ▸ ⚡ quick worker · busy'},
-    {...live,liveState:{primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
+    {...live,liveState:{...runningProjection,primary_turn_open:true}});                                   // only its worker is busy: the whole program is active
   const f=fixture(sessionsOf(manager,idleC,waitingC,busyC,busySeat));await f.api.list();
   const heads=f.el('sessions-list').children.map(g=>headingText(g.children[0]));
   assert.deepEqual(heads,['Running now · 2 programs','Favorite programs · 0','Manager Sessions · 1','Quick programs · 3 programs']);
@@ -1896,7 +1952,7 @@ test('OpenCode waiting is best effort: an idle parent with a busy session under 
 const u4Task=(command,over={})=>({task_type:'local_bash',description:'native task description',
   tool_input:{name:'Bash',command,description:'tool input description'},...over});
 const u4Waiting=(tasks,over={})=>cond(401,'CORE04',1,{lifecycle:'live',state:'ready',
-  liveState:{primary_turn_open:false,background_tasks:tasks},...over});
+  liveState:{...waitingProjection,primary_turn_open:false,background_tasks:tasks},...over});
 test('T4.6: a recorded doorbell names the listed target, role, program and socket without a hover read',async()=>{
   const target=seat(402,{program:'CORE04',kind:'seat',seatRole:'lead',conductorN:1,title:'Build the interface'},
     {executionId:'cc-abc',sessionLabel:'Build the interface',displayRole:'lead-seat',socket:'[ap:SOCK04]'});
@@ -1955,13 +2011,13 @@ test('T4.10: the same mixed tree gives Claude its recorded Doorbell while OpenCo
 test('U4 waiting details use liveOf on every render, while the shared activity entry alone decides whether to flag',async()=>{
   const c=u4Waiting({bell:u4Task('oc_seat.sh wait cc-absent')}),f=fixture(sessionsOf(c));await f.api.list();
   const row=f.api.state.inventory[0];f.api.state.session=row;
-  f.api.state.liveState={primary_turn_open:false,background_tasks:{map:u4Task('oc_map_refresh.sh 25a49a99')}};
+  f.api.state.liveState={...waitingProjection,primary_turn_open:false,background_tasks:{map:u4Task('oc_map_refresh.sh 25a49a99')}};
   f.api.state.liveStateAt=f.api.state.inventoryAt+1;const before=f.requests.length;f.api.inventory();
   const flag=()=>find(f.el('sessions-pinned'),'waiting-flag')[0];
   // This is a Conductor, not a pinnable Manager: it remains in its program's Running now tree.
   assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🗺️ Map refresh');
   assert.equal(flag(),undefined);assert.match(sidebarItems(f)[0].textContent,/◌ 1 in background/);
-  f.api.state.liveState.primary_turn_open=true;f.api.inventory();
+  Object.assign(f.api.state.liveState,runningProjection,{primary_turn_open:true});f.api.inventory();
   assert.equal(find(f.el('sessions-list'),'waiting-flag').length,0);assert.ok(sidebarItems(f)[0].classList.contains('active'));
   f.api.state.liveStateAt=f.api.state.inventoryAt-1;f.api.inventory();
   assert.equal(find(f.el('sessions-list'),'waiting-flag')[0].textContent,'🔔 Doorbell','a stale poll never leaves a cached command label');
@@ -2369,7 +2425,7 @@ test('U9.unknown edges: missing, invalid and inverted member stamps stay unknown
   p=f.api.lineageTree([cond(300,'U9UNKN',1,{createdAt:2000000100,turnFacts:u9Facts(2000000100,2000000200)})]).programs[0];assert.equal(p.facts.ageDays,null);assert.equal(p.facts.ageLabel,'—');
 });
 test('U9.placement: Running now and reopened home roots keep aligned cells after collapse-all; stubs, live dot space and folds stay independent',async()=>{
-  const start=at('2026-10-17T12:00:00Z'),quick=cond(300,'U9QUCK',1,{createdAt:start,turnFacts:u9Facts(start,start+120),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const start=at('2026-10-17T12:00:00Z'),quick=cond(300,'U9QUCK',1,{createdAt:start,turnFacts:u9Facts(start,start+120),lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   const full=cond(301,'U9FULL',1,{lineage:{quickProgram:false},createdAt:start-3*86400,turnFacts:u9Facts(start-3*86400,start-86400)});
   const f=fixture(sessionsOf(quick,full));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();f.el('sessions-collapse').onclick();
   const group=label=>f.el('sessions-list').children.find(n=>n.children[0]?.tag==='h3' && headingLabel(n.children[0])===label);
@@ -2383,7 +2439,7 @@ test('U9.placement: Running now and reopened home roots keep aligned cells after
   const stub=find(group('Quick programs'),'session-stub')[0];assert.ok(stub);assert.equal(stub.onclick,undefined);assert.equal(find(stub,'program-meters').length,0);assert.equal(stub.textContent,'↑ Pane round 7: programs · shown at top');
   find(running(),'program-fold')[0].onclick({stopPropagation(){}});assert.equal(running().getAttribute('aria-expanded'),'true');assert.equal(sidebarItems(f).length,1);assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
   running().onclick({stopPropagation(){}});assert.equal(running().getAttribute('aria-expanded'),'false');assert.equal(find(running(),'rollup-badge')[0].textContent,'1 busy');
-  f.api.setSidebarHover(true);quick.liveState={primary_turn_open:false};f.api.state.inventory=[quick,full];f.api.inventory();assert.ok(group('Running now'));assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
+  f.api.setSidebarHover(true);quick.liveState={...doneProjection,primary_turn_open:false};f.api.state.inventory=[quick,full];f.api.inventory();assert.ok(group('Running now'));assert.equal(find(running(),'program-meter-duration')[0].textContent,'2m');
   f.api.setSidebarHover(false);assert.equal(group('Running now'),undefined);assert.equal(find(group('Quick programs'),'program-head').length,1);assert.equal(find(group('Quick programs'),'session-stub').length,0);
 });
 
@@ -2426,7 +2482,7 @@ test('U10.fade clock: host activity counts before any transcript is read, and a 
   let f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quiet],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
   assert.equal(f.api.state.tree.programs[0].facts.nameFade,1/14);assert.equal(f.api.state.tree.programs[0].facts.ageDays,10);
   // Busy now: its name is today's colour whatever its stored last turn says; the aggregate keeps its own clock.
-  const busy=cond(401,'U10BSY',1,{createdAt:start,turnFacts:u9Facts(start,start+60),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const busy=cond(401,'U10BSY',1,{createdAt:start,turnFacts:u9Facts(start,start+60),lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[busy],status:'complete',hasMore:false,listWindowDays:14}):undefined);f.setNow(now*1000);await f.api.list();
   assert.equal(f.api.state.tree.programs[0].facts.nameFade,10/14);assert.equal(f.api.state.tree.programs[0].active,true);
   const titles=find(f.el('sessions-list'),'program-title');assert.equal(titles.length,1);assert.equal(titles[0].children[0].getAttribute('style'),'--program-name-fade:0%');
@@ -2443,7 +2499,7 @@ test('U10.fade unknown: no time at all keeps the inherited colour; an unknown me
   assert.equal(facts.nameFade,0);assert.equal(facts.activeAt,now);assert.equal(name.getAttribute('style'),'--program-name-fade:0%');assert.equal(age,'—');
 });
 test('U10.fade scope: only Running-now and home root names fade on both backends, never member rows or stubs',async()=>{
-  const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,quick=cond(400,'U10RUN',1,{createdAt:start,turnFacts:u9Facts(start,start+300),lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const now=at('2026-10-17T16:00:00Z'),start=now-7*86400,quick=cond(400,'U10RUN',1,{createdAt:start,turnFacts:u9Facts(start,start+300),lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   const oc=ocRow('u10home',{program:'U10HOM',kind:'conductor',conductorN:1,quickProgram:false,createdAt:start,updatedAt:start+14.1*3600,idleAt:start+14.1*3600});
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[quick,host],status:'complete',hasMore:false,listWindowDays:14}):undefined,{opencode:()=>({...ocEnv([oc]),windowDays:45})});f.setNow(now*1000);await f.api.list();await f.api.ocList();
   // The OpenCode root's last activity (its update, 6 Eastern days ago) over the host setting, not its separate 45-day filter;
@@ -2481,10 +2537,10 @@ test('U10.bar: 5 minutes is visible, 14.1 hours and 2.5 days have clear gaps, fo
 });
 
 test('T1.1: a busy helper rolls up through its lead and Conductor only when their tree is hidden',async()=>{
-  const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{}}};
+  const live={lifecycle:'live',state:'ready',liveState:{...doneProjection,primary_turn_open:false,background_tasks:{}}};
   const c=cond(101,'U1TEST',1,live),lead=seat(102,{program:'U1TEST',kind:'seat',seatRole:'lead',conductorN:1,title:'lead'},live);
   const helper=seat(103,{program:'U1TEST',kind:'helper',parentSeat:lead.executionId,title:'busy helper'},
-    {...live,displayRole:'helper',liveState:{primary_turn_open:true}});
+    {...live,displayRole:'helper',liveState:{...runningProjection,primary_turn_open:true}});
   const f=fixture(sessionsOf(c,lead,helper));await f.api.list();
   const program=()=>find(f.el('sessions-list'),'program')[0],head=()=>program().children[0];
   assert.equal(find(head(),'rollup-badge').length,0,'expanded program: nothing hidden there');
@@ -2503,10 +2559,10 @@ test('T1.1: a busy helper rolls up through its lead and Conductor only when thei
   assert.equal(sidebarItems(f).length,1);
 });
 test('T1.2: a collapsed node counts busy and waiting descendants separately, with waiting winning and self excluded',async()=>{
-  const live={lifecycle:'live',state:'ready'},c=cond(111,'U1BOTH',1,{...live,liveState:{primary_turn_open:true}});
-  const busy=seat(112,{program:'U1BOTH',kind:'seat',conductorN:1,title:'busy'}, {...live,liveState:{primary_turn_open:true}});
+  const live={lifecycle:'live',state:'ready'},c=cond(111,'U1BOTH',1,{...live,liveState:{...runningProjection,primary_turn_open:true}});
+  const busy=seat(112,{program:'U1BOTH',kind:'seat',conductorN:1,title:'busy'}, {...live,liveState:{...runningProjection,primary_turn_open:true}});
   const waiting=seat(113,{program:'U1BOTH',kind:'seat',conductorN:1,title:'waiting'},
-    {...live,liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}});
+    {...live,liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}});
   const f=fixture(sessionsOf(c,busy,waiting));await f.api.list();
   f.api.state.lineageOpen.set('s:'+c.executionId,false);f.api.inventory();
   const row=sidebarItems(f)[0],badge=find(row,'rollup-badge')[0];
@@ -2535,7 +2591,7 @@ test('T1.3: OpenCode waiting uses the same rollup as its flag; stale OpenCode ro
 });
 test('T1.4: a non-watched Manager counts and spins its own native subagents from its listed host record',async()=>{
   const manager={...host,sessionRef:'u1-manager',uuid:U(131),executionId:cc(131),sessionLabel:'Manager-Session-131',
-    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}};
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}};
   const other={...host,sessionRef:'u1-other',uuid:U(132),executionId:cc(132),sessionLabel:'Manager-Session-132',lifecycle:'live',state:'ready'};
   const child={...host,source:'native',role:'subagent',sessionRef:'u1-child',parentUuid:manager.uuid,agentId:'a1',
     title:'Manager-Session-131 ▸ manager-quick-high · native job',scopes:[{scopeRef:'u1-child-scope',label:'agent:a1'}]};
@@ -2555,9 +2611,9 @@ test('T1.4: a non-watched Manager counts and spins its own native subagents from
 });
 test('T1.5: a newer listed host record wins over an older selected poll for both waiting and background count',async()=>{
   const manager={...host,sessionRef:'u1-newest',uuid:U(141),executionId:cc(141),sessionLabel:'Manager-Session-141',
-    lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
+    lifecycle:'live',state:'ready',liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
   const f=fixture(url=>url.startsWith('/api/claude/events')?page([event(1)],{sessionRef:manager.sessionRef,
-    liveState:{primary_turn_open:false,background_tasks:{}}}):sessionsOf(manager)(url));
+    liveState:{...doneProjection,primary_turn_open:false,background_tasks:{}}}):sessionsOf(manager)(url));
   f.setNow(1000);await f.api.list();await f.api.browse(manager);
   f.setNow(2000);await f.api.list();
   assert.ok(f.api.state.liveStateAt<f.api.state.inventoryAt);
@@ -2569,11 +2625,11 @@ test('T1.5: a newer listed host record wins over an older selected poll for both
 test('U1 map entries have the stable keys and shape, count native agents once, and rebuild without touching conversation events',async()=>{
   const live={lifecycle:'live',state:'ready'},c=cond(151,'U1SHAP',1,live);
   const lead=seat(152,{program:'U1SHAP',kind:'seat',conductorN:1,title:'native lead'},
-    {...live,capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'},a2:{},bash:{task_type:'local_bash'}}}});
-  const helper=seat(153,{program:'U1SHAP',kind:'helper',parentSeat:lead.executionId,title:'tree helper'}, {...live,liveState:{primary_turn_open:true}});
+    {...live,capabilities:{subagents:true},liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'},a2:{},bash:{task_type:'local_bash'}}}});
+  const helper=seat(153,{program:'U1SHAP',kind:'helper',parentSeat:lead.executionId,title:'tree helper'}, {...live,liveState:{...runningProjection,primary_turn_open:true}});
   const manager={...host,sessionRef:'u1-root',uuid:U(154),executionId:cc(154),sessionLabel:'Manager-Session-154',...live,
-    liveState:{primary_turn_open:false,background_tasks:{r1:{task_type:'local_agent'}}}};
-  const history={...host,sessionRef:'u1-history',uuid:U(155),source:'native',role:'history',primary_turn_open:true};
+    liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{r1:{task_type:'local_agent'}}}};
+  const history={...host,sessionRef:'u1-history',uuid:U(155),source:'native',role:'history',...runningProjection,primary_turn_open:true};
   const child=id=>({...host,sessionRef:'u1-agent-'+id,source:'native',role:'subagent',parentUuid:lead.uuid,agentId:id,title:'agent '+id});
   const f=fixture(sessionsOf(c,lead,helper,manager,history,child('a1'),child('quiet')));await f.api.list();
   const plain=value=>JSON.parse(JSON.stringify(value)),
@@ -2594,7 +2650,7 @@ test('U1 map entries have the stable keys and shape, count native agents once, a
   assert.equal(find(leadRow(),'rollup-badge').length,0,'desktop expansion shows both immediate launch children and native subagents');
   f.api.state.lineageOpen.set('s:'+lead.executionId,false);f.api.inventory();
   assert.equal(find(leadRow(),'rollup-badge')[0].textContent,'3 busy','combines disjoint tree and native hidden parts, never self');
-  for(const row of f.api.state.inventory)row.liveState={primary_turn_open:false,background_tasks:{}};
+  for(const row of f.api.state.inventory)row.liveState={...doneProjection,primary_turn_open:false,background_tasks:{}};
   const conversation=f.api.state.subagentActivity,marker={key:'conversation-only',agent:'a1',ordinal:1};conversation.set(marker.key,marker);
   f.api.inventory();
   assert.notEqual(f.api.state.activity,map);assert.equal(map.get('p:U1SHAP').any,true,'the prior render is not mutated');
@@ -2604,13 +2660,13 @@ test('U1 map entries have the stable keys and shape, count native agents once, a
 });
 test('U1 watched-parent evidence is timestamped, separate from the selected child, and never leaks to another Manager',async()=>{
   const parent={...host,sessionRef:'u1-parent',uuid:U(161),executionId:cc(161),sessionLabel:'Manager-Session-161',
-    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{}}};
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{...doneProjection,primary_turn_open:false,background_tasks:{}}};
   const child={...host,source:'native',role:'subagent',sessionRef:'u1-watched-child',parentUuid:parent.uuid,agentId:'a1',title:'native child'};
   const other={...parent,sessionRef:'u1-next',uuid:U(162),executionId:cc(162),sessionLabel:'Manager-Session-162'};
   const f=fixture(sessionsOf(parent,other));f.setNow(4000);await f.api.list();f.api.state.hostActivity.clear();
   Object.assign(f.api.state,{session:child,childParent:parent,children:[child],inventoryAt:2000,
-    parentLiveAt:3000,parentLive:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}},
-    liveStateAt:4000,liveState:{primary_turn_open:true,background_tasks:{different:{task_type:'local_agent'}}}});
+    parentLiveAt:3000,parentLive:{...waitingProjection,primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}},
+    liveStateAt:4000,liveState:{...runningProjection,primary_turn_open:true,background_tasks:{different:{task_type:'local_agent'}}}});
   f.api.inventory();
   const parentRow=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='Manager-Session-161');
   assert.equal(find(parentRow(),'waiting-flag').length,1);assert.match(parentRow().textContent,/◌ 1 in background/);
@@ -2641,13 +2697,13 @@ test('U1 an equal-size replacement native-child page rebuilds entries before ren
 const sidebarGroup=(f,label)=>f.el('sessions-list').children.find(g=>headingLabel(g.children[0])===label);
 test('host deltas keep running while a ten-minute native scan is pending, whose late answer never replaces live host rows',async()=>{
   for(const sidebarOnly of [false,true]) {
-    const storeRef='host-store',newStoreRef='new-host-store',busy={primary_turn_open:true,pending_message_uuids:[],background_tasks:{}},idle={...busy,primary_turn_open:false};
+    const storeRef='host-store',newStoreRef='new-host-store',busy={...runningProjection,primary_turn_open:true,pending_message_uuids:[],background_tasks:{}},idle={...busy,...doneProjection,primary_turn_open:false};
     const quick=seat(900,{}, {storeRef,lineage:undefined,title:'finished quick',state:'ready',lifecycle:'pending',liveState:busy}),
       conductor=cond(901,'STATUS',1,{storeRef,state:'ready',lifecycle:'pending',liveState:busy}),
       manager={...host,storeRef,sessionRef:'settled-manager',title:'finished Manager',state:'ready',lifecycle:'live',liveState:busy},
       running=seat(902,{}, {storeRef,lineage:undefined,title:'still running',state:'ready',lifecycle:'pending',liveState:busy}),
-      pending=seat(906,{}, {storeRef,lineage:undefined,title:'Send unanswered',state:'ready',lifecycle:'pending',liveState:{...idle,pending_message_uuids:['input']}}),
-      waiting=seat(903,{}, {storeRef,lineage:undefined,title:'still waiting',state:'ready',lifecycle:'pending',liveState:{...idle,background_tasks:{bell:{task_type:'local_bash'}}}});
+      pending=seat(906,{}, {storeRef,lineage:undefined,title:'Send unanswered',state:'ready',lifecycle:'pending',liveState:{...idle,...runningProjection,pending_message_uuids:['input']}}),
+      waiting=seat(903,{}, {storeRef,lineage:undefined,title:'still waiting',state:'ready',lifecycle:'pending',liveState:{...idle,...waitingProjection,background_tasks:{bell:{task_type:'local_bash'}}}});
     const rows=[quick,conductor,manager,running,pending,waiting],native={...quick,source:'linux-history',executionId:null,sessionRef:'native-old',uuid:'native-old',liveState:null};
     let release,hostReads=0;
     const f=fixture(url=>{
@@ -2682,12 +2738,12 @@ test('host deltas keep running while a ten-minute native scan is pending, whose 
   }
 });
 test('the since lane makes failed, not-answering, filling and stalled observations unknown, pauses hidden and never overlaps',async()=>{
-  const storeRef='host-store',quick=seat(904,{}, {storeRef,lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:false}});
+  const storeRef='host-store',quick=seat(904,{}, {storeRef,lineage:undefined,state:'ready',lifecycle:'pending',liveState:{...doneProjection,primary_turn_open:false}});
   let mode='busy',release,reads=0;
   const f=fixture(url=>{
     const q=new URLSearchParams(url.split('?')[1]);
     reads++;if(mode==='fail')throw new Error('offline');
-    const answer=()=>env({sessions:[{...quick,liveState:{primary_turn_open:true}}],hasMore:false,status:'complete',
+    const answer=()=>env({sessions:[{...quick,liveState:{...runningProjection,primary_turn_open:true}}],hasMore:false,status:'complete',
       delta:q.has('since'),removed:[],version:'fixture.'+reads,host:{state:mode==='busy' || mode==='hold'?'ok':mode,rowsAsOf:f.api.state.inventoryNextPoll/1000,since:100}});
     if(mode==='hold')return new Promise(resolve=>release=()=>resolve(answer()));
     return answer();
@@ -2700,13 +2756,13 @@ test('the since lane makes failed, not-answering, filling and stalled observatio
   assert.ok(sidebarGroup(f,'Running now'));
 });
 test('host activity uses the same generation and does not override a newer listed or selected observation',async()=>{
-  const quick=seat(905,{}, {lineage:undefined,state:'ready',lifecycle:'pending',liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(quick));
+  const quick=seat(905,{}, {lineage:undefined,state:'ready',lifecycle:'pending',liveState:{...runningProjection,primary_turn_open:true}}),f=fixture(sessionsOf(quick));
   f.setNow(100000);await f.api.list();
-  const observed=(at,generation=quick.generation)=>f.api.state.hostActivity.set(quick.executionId,{at,row:{...quick,generation,liveState:{primary_turn_open:false}}});
+  const observed=(at,generation=quick.generation)=>f.api.state.hostActivity.set(quick.executionId,{at,row:{...quick,generation,liveState:{...doneProjection,primary_turn_open:false}}});
   observed(99999);f.api.inventory();assert.ok(sidebarGroup(f,'Running now'),'newer listed turn wins');
   observed(100001,quick.generation+1);f.api.inventory();assert.ok(sidebarGroup(f,'Running now'),'another generation cannot settle this turn');
   observed(100001);f.api.inventory();assert.equal(sidebarGroup(f,'Running now'),undefined);
-  Object.assign(f.api.state,{session:quick,liveState:{primary_turn_open:true},liveStateAt:100002});f.api.inventory();
+  Object.assign(f.api.state,{session:quick,liveState:{...runningProjection,primary_turn_open:true},liveStateAt:100002});f.api.inventory();
   assert.ok(sidebarGroup(f,'Running now'),'a newer selected-session observation still wins');
 });
 const assertStub=(group,text)=>{
@@ -2718,7 +2774,7 @@ const assertStub=(group,text)=>{
 };
 test('T2.1: the selected live Manager is pinned once with its watched children and an inert home stub; a Conductor keeps the remembered pin',async()=>{
   const manager={...host,sessionRef:'u2-manager',uuid:U(201),executionId:cc(201),sessionLabel:'Manager-Session-201',
-    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{primary_turn_open:true}},c=cond(202,'U2PINS',1);
+    lifecycle:'live',state:'ready',capabilities:{subagents:true},liveState:{...runningProjection,primary_turn_open:true}},c=cond(202,'U2PINS',1);
   const child={...host,source:'native',role:'subagent',sessionRef:'u2-native',parentUuid:manager.uuid,agentId:'a1',title:'native task',scopes:[{scopeRef:'child-scope',label:'agent:a1'}]};
   const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[child],status:'complete',hasMore:false}):
     url.startsWith('/api/claude/events')?page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef')}):sessionsOf(manager,c)(url));
@@ -2749,7 +2805,7 @@ test('T2.1: the selected live Manager is pinned once with its watched children a
 });
 test('T2.2: a non-selected Manager waiting on one background task lifts into Running now and keeps its home stub',async()=>{
   const manager={...host,sessionRef:'u2-wait',uuid:U(211),executionId:cc(211),sessionLabel:'Manager-Session-211',
-    lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
+    lifecycle:'live',state:'ready',liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash'}}}};
   // An explicit Manager choice elsewhere keeps this waiting Manager non-selected; the no-choice fallback
   // would instead pin the only Manager and lift nothing.
   const chosen={...host,sessionRef:'u2-chosen',uuid:U(209),executionId:cc(209),sessionLabel:'Manager-Session-209',createdAt:1,lifecycle:'sleeping',state:'collected'};
@@ -2765,7 +2821,7 @@ test('T2.2: a non-selected Manager waiting on one background task lifts into Run
   assert.ok(stubs.includes('↑ Manager-Session-209 · pinned at top'),'the chosen pin keeps its home stub');
 });
 test('T2.3: an active host quick worker without program lineage lifts from its folder into Running now',async()=>{
-  const quick=seat(221,{}, {lineage:undefined,title:'unowned quick job',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const quick=seat(221,{}, {lineage:undefined,title:'unowned quick job',lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   const f=fixture(sessionsOf(quick));await f.api.list();
   const running=sidebarGroup(f,'Running now');assert.ok(running,'active standalone quick workers must be lifted');
   assert.equal(headingText(running.children[0]),'Running now · 1 session');
@@ -2776,8 +2832,8 @@ test('T2.4: lifted Full and Quick programs leave one stub each and their home co
   const live={lifecycle:'live',state:'ready'},full=cond(231,'U2FULL',1,{...live,lineage:{quickProgram:false}}),other=cond(232,'U2HOME',1,{...live,lineage:{quickProgram:false}}),quick=cond(233,'U2QUIC',1,live);
   const f=fixture(sessionsOf(full,other,quick));await f.api.list();
   const counts=()=>['Full programs','Quick programs'].map(label=>headingText(sidebarGroup(f,label).children[0])),before=counts();
-  f.api.state.inventory.find(r=>r.executionId===full.executionId).liveState={primary_turn_open:true};
-  f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={primary_turn_open:true};f.api.inventory();
+  f.api.state.inventory.find(r=>r.executionId===full.executionId).liveState={...runningProjection,primary_turn_open:true};
+  f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={...runningProjection,primary_turn_open:true};f.api.inventory();
   const running=sidebarGroup(f,'Running now');assert.equal(find(running,'program').length,2);
   assert.ok(sidebarGroup(f,'Quick programs'),'a fully lifted home group must remain, with its program stub and count');
   assert.equal(headingText(running.children[0]),'Running now · 2 programs');assert.deepEqual(counts(),before);
@@ -2787,12 +2843,12 @@ test('T2.4: lifted Full and Quick programs leave one stub each and their home co
   assert.equal(sidebarItems(f).length,3,'each open program session is drawn once');
 });
 test('T2.5: the pointer hold keeps a now-quiet quick worker and its stub until leave, without hiding new activity',async()=>{
-  const quick=seat(241,{}, {lineage:undefined,title:'held quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}),late=seat(242,{}, {lineage:undefined,displayRole:'worker',title:'new activity',cwd:'/r/other',lifecycle:'live',state:'ready'});
+  const quick=seat(241,{}, {lineage:undefined,title:'held quick',lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}}),late=seat(242,{}, {lineage:undefined,displayRole:'worker',title:'new activity',cwd:'/r/other',lifecycle:'live',state:'ready'});
   const f=fixture(sessionsOf(quick,late));await f.api.list();const initial=f.api.state.placed,key='r:'+f.api.identityOf(quick);
-  f.api.setSidebarHover(true);f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={primary_turn_open:false};f.api.inventory();
+  f.api.setSidebarHover(true);f.api.state.inventory.find(r=>r.executionId===quick.executionId).liveState={...doneProjection,primary_turn_open:false};f.api.inventory();
   assert.equal(f.api.state.activity.get(key).any,false);assert.equal(f.api.state.placed.get(key),'running');assert.notEqual(f.api.state.placed,initial);
   assert.match(sidebarGroup(f,'Running now').textContent,/held quick/);assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ held quick · shown at top');
-  f.api.state.inventory.find(r=>r.executionId===late.executionId).liveState={primary_turn_open:true};f.api.inventory();
+  f.api.state.inventory.find(r=>r.executionId===late.executionId).liveState={...runningProjection,primary_turn_open:true};f.api.inventory();
   assert.equal(find(sidebarGroup(f,'Running now'),'session-item').length,2,'new activity can enter while old work is held');
   f.api.setSidebarHover(false);
   assert.equal(f.api.state.sidebarHover,false);assert.equal(f.api.state.placed.get(key),'home');
@@ -2802,7 +2858,7 @@ test('T2.5: the pointer hold keeps a now-quiet quick worker and its stub until l
   f.api.state.inventory=[];f.api.inventory();assert.equal(f.api.state.placed.size,0,'complete renders replace, never merge, prior placements');
 });
 test('T2.6: the first and only complete cold-start list already lifts an active quick worker',async()=>{
-  const quick=seat(251,{}, {lineage:undefined,title:'cold quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const quick=seat(251,{}, {lineage:undefined,title:'cold quick',lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   const f=fixture(sessionsOf(quick));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
   // The list cadence's unwindowed Manager summary read pair lives in its own lane, never in the inventory count.
@@ -2812,19 +2868,19 @@ test('T2.6: the first and only complete cold-start list already lifts an active 
   assertStub(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'↑ cold quick · shown at top');
 });
 test('U2 partial first scans cannot seed the hold, and filtered grouping ignores pinning, stubs and the hold',async()=>{
-  const quick=seat(261,{}, {lineage:undefined,title:'partial quick',lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}});
+  const quick=seat(261,{}, {lineage:undefined,title:'partial quick',lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}});
   const f=fixture();const initial=f.api.state.placed;f.api.setSidebarHover(true);
   f.api.state.inventory=[quick];f.api.state.inventoryAt=Date.now();f.api.state.listPartial=true;f.api.inventory();
   assert.equal(f.api.state.placed,initial);assert.equal(initial.size,0);assert.ok(sidebarGroup(f,'Running now'));
-  quick.liveState={primary_turn_open:false};f.api.state.listPartial=false;f.api.inventory();
+  quick.liveState={...doneProjection,primary_turn_open:false};f.api.state.listPartial=false;f.api.inventory();
   assert.equal(sidebarGroup(f,'Running now'),undefined,'a transient partial-list lift cannot hold into the first complete render');
-  quick.liveState={primary_turn_open:true};f.api.inventory();quick.liveState={primary_turn_open:false};
+  quick.liveState={...runningProjection,primary_turn_open:true};f.api.inventory();quick.liveState={...doneProjection,primary_turn_open:false};
   f.el('sessions-role').value='quick-worker';f.el('sessions-role').onchange();
   assert.equal(sidebarGroup(f,'Running now'),undefined);assert.equal(find(f.el('sessions-list'),'session-stub').length,0);
   assert.equal(find(sidebarGroup(f,'Quick workers and helpers · quick-worker'),'session-item').length,1);assert.equal(f.el('sessions-pinned').hidden,true);
 });
 test('U2 Running now orders Managers, paged programs, then unpaged other roots, with home paging and counts intact',async()=>{
-  const live={lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}};
+  const live={lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}};
   const managers=[2,1].map(n=>({...host,sessionRef:'u2-order-m'+n,uuid:U(270+n),executionId:cc(270+n),sessionLabel:'Manager-Session-'+n,createdAt:n,...live}));
   // A quiet chosen Manager elsewhere keeps the two active ones non-selected, so both stay in Running now
   // (the no-choice fallback would pin the highest of them instead).
@@ -2868,9 +2924,9 @@ test('U2 the detached watched block stays in the scroll container; a worker sele
 });
 
 // ---------------------------------------------------------------- U3: routed minimal trees, quiet-Conductor folds, section choices
-const quietLive={lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{}}};
+const quietLive={lifecycle:'live',state:'ready',liveState:{...doneProjection,primary_turn_open:false,background_tasks:{}}};
 const memoryStorage=(initial={})=>{const data=new Map(Object.entries(initial)),writes=[];return {data,writes,getItem:key=>data.get(key) ?? null,setItem:(key,value)=>{writes.push([key,value]);data.set(key,value);}};};
-const ownState=(f,row,busy=false,waiting=false)=>{f.api.state.inventory.find(r=>r.executionId===row.executionId).liveState={primary_turn_open:busy,background_tasks:waiting?{bash:{task_type:'local_bash'}}:{}};};
+const ownState=(f,row,busy=false,waiting=false)=>{f.api.state.inventory.find(r=>r.executionId===row.executionId).liveState={...(busy?runningProjection:waiting?waitingProjection:doneProjection),primary_turn_open:busy,background_tasks:waiting?{bash:{task_type:'local_bash'}}:{}};};
 const programOf=(f,core)=>find(f.el('sessions-list'),'program').find(p=>find(p,'program-meta')[0].textContent.includes('[ap:'+core+']'));
 const programFold=(f,core)=>find(programOf(f,core),'program-fold')[0];
 const sectionControl=(f,label,cls)=>find(sidebarGroup(f,label).children[0],cls)[0];
@@ -2885,7 +2941,7 @@ const threeBranches=(core,start=400)=>{
   return {rows,conductors,leads,helpers};
 };
 test('desktop ⊟ is a two-state toggle read from what is open: first click closes the tops (inner state kept), second opens only busy or waiting work',async()=>{
-  const core='U3TOGL',quiet='U3QUIE',a=threeBranches(core),b=threeBranches(quiet,700);a.helpers[1].liveState={primary_turn_open:true};
+  const core='U3TOGL',quiet='U3QUIE',a=threeBranches(core),b=threeBranches(quiet,700);a.helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...a.rows,...b.rows));await f.api.list();
   const button=f.el('sessions-collapse'),open=key=>f.api.state.lineageOpen.get(key),head=c=>find(programOf(f,c),'program-head')[0];
   f.api.state.lineageOpen.set('s:'+a.leads[2].executionId,true);f.api.inventory();
@@ -2909,7 +2965,7 @@ test('desktop ⊟ is a two-state toggle read from what is open: first click clos
 });
 test('T3.1: ◉ folds the program to exactly the busy helper path in one stored write, and every later click folds it the same way (never open everything)',async()=>{
   const core='U3PATH',{rows,conductors,leads,helpers}=threeBranches(core),storage=memoryStorage();
-  helpers[1].liveState={primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});await f.api.list();
+  helpers[1].liveState={...runningProjection,primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});await f.api.list();
   assert.equal(programFold(f,core)?.textContent,'◉');assert.match(programFold(f,core).title,/^Show what is running: close everything in this program/);
   const before=storage.writes.length;programFold(f,core).onclick({stopPropagation(){}});
   assert.equal(storage.writes.length,before+1);assert.equal(storage.writes.at(-1)[0],'pane_lineage_open');
@@ -2922,7 +2978,7 @@ test('T3.1: ◉ folds the program to exactly the busy helper path in one stored 
   conductors.forEach((c,i)=>assert.equal(opens.get('s:'+c.executionId),i===1));
 });
 test('T3.2: quiet numbered Conductor runs fold on the first complete render, split around activity, and open with a ribbon that keeps naming them',async()=>{
-  const core='U3RUNS',cs=Array.from({length:11},(_,i)=>cond(430+i,core,i+1,quietLive));cs[8].liveState={primary_turn_open:true};
+  const core='U3RUNS',cs=Array.from({length:11},(_,i)=>cond(430+i,core,i+1,quietLive));cs[8].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();
   assert.equal(f.requests.filter(([url])=>url.startsWith('/api/claude/sessions')).length,1);
   assert.equal(f.familyRequests.length,2,'the list cadence reads both unwindowed Manager summaries, in their own lane');
@@ -2937,7 +2993,7 @@ test('T3.2: quiet numbered Conductor runs fold on the first complete render, spl
   assert.equal(f.api.state.activity.get('s:'+cs[9].executionId).own,'waiting','waiting splits runs just like busy');
 });
 test('T3.3: ◉ closes open folds on every click; ⊟ closes the program and everything beneath it; setAllPrograms opens them; global collapse preserves child and fold choices',async()=>{
-  const core='U3ALLS',cs=[1,2,3].map(n=>cond(450+n,core,n,quietLive));cs[2].liveState={primary_turn_open:true};
+  const core='U3ALLS',cs=[1,2,3].map(n=>cond(450+n,core,n,quietLive));cs[2].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();const key='fold:s:'+cs[0].executionId,ribbon=()=>find(programOf(f,core),'conductor-fold')[0];
   assert.ok(ribbon());ribbon().onclick();
   assert.equal(f.api.state.lineageOpen.get(key),true);programFold(f,core).onclick();
@@ -2957,7 +3013,7 @@ test('demo: ◉ is fresh on every click (a newer Conductor holding the active wo
   const lead1=seat(803,{program:core,kind:'seat',seatRole:'lead',conductorN:1,title:'old lead'},{...quietLive,displayRole:'lead-seat'});
   const helper1=seat(804,{program:core,kind:'helper',parentSeat:lead1.executionId,title:'old helper'},{...quietLive,displayRole:'helper'});
   const lead2=seat(805,{program:core,kind:'seat',seatRole:'lead',conductorN:2,title:'new lead'},{...quietLive,displayRole:'lead-seat'});
-  helper1.liveState={primary_turn_open:true};
+  helper1.liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...cs,lead1,helper1,lead2));await f.api.list();const open=key=>f.api.state.lineageOpen.get(key);
   const title=find(programOf(f,core),'program-title')[0],shut=()=>find(programOf(f,core),'program-collapse')[0];
   assert.equal(shut().getAttribute('role'),'menuitem','⊟ is in the program menu; ◉ stays exposed');
@@ -2978,7 +3034,7 @@ test('demo: a tree row with sessions under it shows a yellow ▸ children/descen
   const core='DEMO02',c=cond(820,core,1,quietLive);
   const leads=[1,2].map(n=>seat(820+n,{program:core,kind:'seat',seatRole:'lead',conductorN:1,title:'lead '+n},{...quietLive,displayRole:'lead-seat'}));
   const helpers=[1,2,3].map(n=>seat(830+n,{program:core,kind:'helper',parentSeat:leads[0].executionId,title:'helper '+n},{...quietLive,displayRole:'helper'}));
-  helpers[1].liveState={primary_turn_open:true};
+  helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const oc=ocRow('demo02oc',{program:core,kind:'helper',parentSeat:helpers[0].executionId,title:'OC helper under helper 1'});
   const ocChild=ocRow('demo02kid',{program:core,kind:'helper',parentSeat:oc.id,title:'OC helper under the OC helper'});
   const f=fixture(sessionsOf(c,...leads,...helpers),{opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
@@ -2997,8 +3053,8 @@ test('demo: a tree row with sessions under it shows a yellow ▸ children/descen
 test('demo: at every level a run of quiet children folds into one bar between the active ones ("▸ 2 inactive quick workers", agent, "▸ 3 …"); waiting counts as active; bars open, hold under the pointer, and ◉ / ⊟ fold them again',async()=>{
   const core='DEMO03',c=cond(840,core,1,quietLive);
   const agents=Array.from({length:11},(_,i)=>seat(841+i,{program:core,kind:'seat',quick:true,conductorN:1,title:'agent '+(i+1)},{...quietLive,displayRole:i===10?'lead-seat':'quick-worker'}));
-  agents[2].liveState={primary_turn_open:true}; // busy
-  const helper=seat(860,{program:core,kind:'helper',parentSeat:agents[6].executionId,title:'helper of agent 7'},{...quietLive,displayRole:'helper',liveState:{primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash',description:'oc_seat.sh wait'}}}});
+  agents[2].liveState={...runningProjection,primary_turn_open:true}; // busy
+  const helper=seat(860,{program:core,kind:'helper',parentSeat:agents[6].executionId,title:'helper of agent 7'},{...quietLive,displayRole:'helper',liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bash:{task_type:'local_bash',description:'oc_seat.sh wait'}}}});
   const f=fixture(sessionsOf(c,...agents,helper));await f.api.list();
   const level=()=>treeOf(f,c).children.find(n=>n.className==='tree-children').children.map(n=>n.className==='quiet-fold'?n.textContent:find(n,'name-text')[0].textContent.replace(/^.*(agent \d+)$/,'$1'));
   assert.equal(f.api.state.activity.get('s:'+helper.executionId).own,'waiting','a session waiting on a background task is active');
@@ -3022,7 +3078,7 @@ test('demo: at every level a run of quiet children folds into one bar between th
   assert.deepEqual(level(),['▸ 6 inactive quick workers','agent 7','▸ 4 inactive agents']);assert.equal(treeOf(f,helper),undefined,'agent 7 is closed');
 });
 test('demo: quiet Conductor bars come in blocks of 25 by number (-001 – -025, -026 – -050, …); a lone quiet Conductor at a block edge stays a row',async()=>{
-  const core='DEMO04',cs=Array.from({length:61},(_,i)=>cond(900+i,core,i+1,quietLive));cs[60].liveState={primary_turn_open:true};
+  const core='DEMO04',cs=Array.from({length:61},(_,i)=>cond(900+i,core,i+1,quietLive));cs[60].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -025','▸ Conductors -026 – -050','▸ Conductors -051 – -060']);
   find(programOf(f,core),'conductor-fold')[1].onclick();assert.equal(f.api.state.lineageOpen.get('fold:s:'+cs[25].executionId),true);
@@ -3032,10 +3088,10 @@ test('demo: quiet Conductor bars come in blocks of 25 by number (-001 – -025, 
   assert.deepEqual(find(programOf(f,core),'conductor-fold').map(n=>n.textContent),['▸ Conductors -001 – -024','▸ Conductors -028 – -050','▸ Conductors -051 – -061'],'-026 alone in its block stays a row beside the busy -025 and -027');
 });
 test('demo: auto keeps a program folded to what is running: on = one ◉; a session gone quiet refolds into its bar, a row whose last busy work went quiet closes, new work opens its path; hand-opened quiet bars, the pointer and the selected conversation are left alone; remembered per program',async()=>{
-  const core='DEMO05',c=cond(1000,core,1,{...quietLive,liveState:{primary_turn_open:true}}),storage=memoryStorage();
+  const core='DEMO05',c=cond(1000,core,1,{...quietLive,liveState:{...runningProjection,primary_turn_open:true}}),storage=memoryStorage();
   const agents=Array.from({length:7},(_,i)=>seat(1001+i,{program:core,kind:'seat',quick:true,conductorN:1,title:'agent '+(i+1)},{...quietLive,displayRole:'quick-worker'}));
-  agents[2].liveState={primary_turn_open:true};agents[5].liveState={primary_turn_open:true};agents[6].liveState={primary_turn_open:true};
-  const helper=seat(1010,{program:core,kind:'helper',parentSeat:agents[5].executionId,title:'helper of agent 6'},{...quietLive,displayRole:'helper',liveState:{primary_turn_open:true}});
+  agents[2].liveState={...runningProjection,primary_turn_open:true};agents[5].liveState={...runningProjection,primary_turn_open:true};agents[6].liveState={...runningProjection,primary_turn_open:true};
+  const helper=seat(1010,{program:core,kind:'helper',parentSeat:agents[5].executionId,title:'helper of agent 6'},{...quietLive,displayRole:'helper',liveState:{...runningProjection,primary_turn_open:true}});
   const f=fixture(sessionsOf(c,...agents,helper),{storage});await f.api.list();
   const level=()=>treeOf(f,c).children.find(n=>n.className==='tree-children').children.map(n=>n.className==='quiet-fold'?n.textContent:find(n,'name-text')[0].textContent.replace(/^.*(agent \d+)$/,'$1'));
   const auto=()=>find(programOf(f,core),'program-auto')[0],bar=i=>find(treeOf(f,c),'quiet-fold')[i],open=row=>f.api.state.lineageOpen.get('s:'+row.executionId);
@@ -3087,7 +3143,7 @@ test('T3.4: a quiet Conductor containing the selected session or its selected na
 });
 test('T3.5: active only admits active programs and stubs, keeps them after quiet, seeds newly active minimal paths, and restores saved expanders',async()=>{
   const a=threeBranches('U3ACTA',500),b=threeBranches('U3ACTB',520),storage=memoryStorage(),rows=[...a.rows,...b.rows];
-  a.helpers[1].liveState={primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});
+  a.helpers[1].liveState={...runningProjection,primary_turn_open:true};const f=fixture(sessionsOf(...rows),{storage});
   for(const row of rows)row.lineage.quickProgram=false;
   f.api.state.lineageOpen.set('p:U3ACTB',true);f.api.state.lineageOpen.set('s:'+b.conductors[0].executionId,true);
   await f.api.list();const saved=JSON.stringify([...f.api.state.lineageOpen]);
@@ -3111,7 +3167,7 @@ test('T3.5: active only admits active programs and stubs, keeps them after quiet
   assert.ok(storage.writes.every(([key])=>key!=='pane_lineage_open'),'overlay clicks never write the saved store');
 });
 test('T3.6: a Conductor shown before going quiet stays a row under the pointer and folds on leave',async()=>{
-  const core='U3HOLD',cs=[1,2].map(n=>cond(550+n,core,n,quietLive));cs[0].liveState={primary_turn_open:true};
+  const core='U3HOLD',cs=[1,2].map(n=>cond(550+n,core,n,quietLive));cs[0].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...cs));await f.api.list();assert.ok(treeOf(f,cs[0]));assert.ok(treeOf(f,cs[1]));
   f.api.setSidebarHover(true);ownState(f,cs[0]);f.api.inventory();
   assert.equal(f.api.state.activity.get('p:'+core).any,false);assert.equal(find(programOf(f,core),'conductor-fold').length,0);assert.equal(sidebarItems(f).length,2);
@@ -3136,11 +3192,11 @@ test('U3 cold active-only preferences are page-only overlays; malformed/unavaila
     const g=fixture(sessionsOf(...cs),{storage:broken});await g.api.list();assert.equal(g.api.state.sections.collapsed.size,0);sectionControl(g,'Quick programs','section-toggle').onclick();assert.equal(sidebarGroup(g,'Quick programs').children.length,1);
   }
   const partial=fixture(),initial=partial.api.state.unfolded;partial.api.state.inventory=cs;partial.api.state.listPartial=true;partial.api.state.lineageOpen.set('p:'+core,true);partial.api.setSidebarHover(true);
-  cs[0].liveState={primary_turn_open:true};partial.api.inventory();assert.equal(partial.api.state.unfolded,initial);assert.equal(initial.size,0);
-  cs[0].liveState={primary_turn_open:false};partial.api.state.listPartial=false;partial.api.inventory();assert.equal(find(programOf(partial,core),'conductor-fold').length,1);assert.equal(partial.api.state.unfolded.size,0);
+  cs[0].liveState={...runningProjection,primary_turn_open:true};partial.api.inventory();assert.equal(partial.api.state.unfolded,initial);assert.equal(initial.size,0);
+  cs[0].liveState={...doneProjection,primary_turn_open:false};partial.api.state.listPartial=false;partial.api.inventory();assert.equal(find(programOf(partial,core),'conductor-fold').length,1);assert.equal(partial.api.state.unfolded.size,0);
 });
 test('U3 reveal and global controls route active-only trees through the overlay, without opening native subagent lists',async()=>{
-  const core='U3ROUT',{rows,leads,helpers}=threeBranches(core,590);helpers[1].liveState={primary_turn_open:true};
+  const core='U3ROUT',{rows,leads,helpers}=threeBranches(core,590);helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const storage=memoryStorage(),f=fixture(url=>url.startsWith('/api/claude/events')?page([event(1)],{sessionRef:new URLSearchParams(url.split('?')[1]).get('sessionRef')}):sessionsOf(...rows)(url),{storage});
   await f.api.list();sectionControl(f,'Quick programs','section-active').onclick();ownState(f,helpers[1]);f.api.inventory();
   programFold(f,core).onclick();const saved=JSON.stringify([...f.api.state.lineageOpen]),writes=storage.writes.length;
@@ -3161,7 +3217,7 @@ test('U3 active-only works on flattened Claude/OC members and root stubs without
   const flat=seat(619,{}, {...quietLive,lineage:undefined,title:'flat root'}),flatQuiet=seat(620,{}, {...quietLive,lineage:undefined,title:'quiet flat root'}),flatView=fixture(sessionsOf(flat,flatQuiet));await flatView.api.list();
   flatView.el('sessions-role').value='quick-worker';flatView.el('sessions-role').onchange();sectionControl(flatView,'Quick workers and helpers · quick-worker','section-active').onclick();
   assert.equal(sidebarItems(flatView).length,0);ownState(flatView,flat,true);flatView.api.inventory();assert.equal(sidebarItems(flatView).length,1);ownState(flatView,flat);flatView.api.inventory();assert.equal(sidebarItems(flatView).length,1,'once shown also holds in the filtered view');
-  const root=seat(614,{}, {...quietLive,lineage:undefined,title:'native root',capabilities:{subagents:true},liveState:{primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}}),g=fixture(sessionsOf(root));await g.api.list();
+  const root=seat(614,{}, {...quietLive,lineage:undefined,title:'native root',capabilities:{subagents:true},liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{a1:{task_type:'local_agent'}}}}),g=fixture(sessionsOf(root));await g.api.list();
   sectionControl(g,'Quick workers and helpers · quick-worker','section-active').onclick();assert.equal(find(sidebarGroup(g,'Quick workers and helpers · quick-worker'),'session-stub').length,1);ownState(g,root);g.api.inventory();
   // A capability alone never draws an empty native expander: with no child ever read, the row has none.
   assert.equal(find(sidebarItems(g)[0],'session-toggle').length,0,'no known children, no expander');assert.equal(g.api.state.expanded.size,0);
@@ -3198,7 +3254,7 @@ test('U7.1 hold: activity splitting an open ribbon never hides already shown Con
   ownState(f,cs[1]);f.api.inventory();assert.ok(cs.every(c=>treeOf(f,c)));assert.equal(find(programOf(f,core),'conductor-fold')[0]?.textContent,'▾ Conductors -001 – -005');
   // The reverse boundary change: a shown predecessor goes quiet before an open
   // ribbon. It must not swallow that ribbon into a different, closed fold key.
-  const g=fixture(sessionsOf({...cs[0],liveState:{primary_turn_open:true}},...cs.slice(1)));await g.api.list();find(programOf(g,core),'conductor-fold')[0].onclick();
+  const g=fixture(sessionsOf({...cs[0],liveState:{...runningProjection,primary_turn_open:true}},...cs.slice(1)));await g.api.list();find(programOf(g,core),'conductor-fold')[0].onclick();
   g.api.setSidebarHover(true);ownState(g,cs[0]);g.api.inventory();
   assert.ok(cs.every(c=>treeOf(g,c)));assert.equal(find(programOf(g,core),'conductor-fold')[0]?.textContent,'▾ Conductors -002 – -005');
   find(programOf(g,core),'conductor-fold')[0].onclick();assert.ok(treeOf(g,cs[0]),'the ribbon click releases only its own members, not the held predecessor');assert.equal(sidebarItems(g).length,1);
@@ -3210,7 +3266,7 @@ test('U7.2: only structural home sections remain in fixed order, with arbitrary 
   const root=(n,cwd,over={})=>seat(n,{}, {...quietLive,lineage:undefined,displayRole:'worker',cwd,title:'arbitrary '+n,...over});
   const worker=root(724,'C:\\anywhere\\quick-worker'),old=root(725,'C:\\anywhere\\manager-sessions',{title:'early real conversation',displayRole:'history'});
   const others=Array.from({length:32},(_,i)=>root(730+i,i===0?'/home/dan':i===1?'unknown':'/work/new-folder-'+i,{createdAt:100+i}));
-  const active=root(770,'/mixed/brand-new',{liveState:{primary_turn_open:true}}),f=fixture(sessionsOf(...others,active,quick,old,worker,manager,full));await f.api.list();
+  const active=root(770,'/mixed/brand-new',{liveState:{...runningProjection,primary_turn_open:true}}),f=fixture(sessionsOf(...others,active,quick,old,worker,manager,full));await f.api.list();
   assert.deepEqual(f.el('sessions-list').children.map(g=>headingLabel(g.children[0])),['Running now','Favorite programs','Manager Sessions','Full programs','Quick programs','Quick workers and helpers · quick-worker','manager-sessions folder · not Managers','Other']);
   const other=()=>sidebarGroup(f,'Other');assert.equal(headingText(other().children[0]),'Other · 33');assert.equal(find(other(),'session-group').length,1,'no per-folder subsections');
   assert.equal(find(other(),'session-item').length+find(other(),'session-stub').length,30);
@@ -3220,8 +3276,8 @@ test('U7.2: only structural home sections remain in fixed order, with arbitrary 
   f.el('sessions-role').value='worker';f.el('sessions-role').onchange();assert.ok(sidebarGroup(f,'Other'));assert.equal(sidebarItems(f).length,34,'role filtering still covers every standalone worker');
 });
 test('U7.3: collapse-all persists every home section closed, leaves Running now and the pin visible, and setAllPrograms keeps its program-only meaning',async()=>{
-  const c=cond(780,'U7COMP',1,{...quietLive,liveState:{primary_turn_open:true},lineage:{quickProgram:false}}),q=cond(781,'U7CQUT',1,quietLive);
-  const manager={...host,sessionRef:'u7-pin',uuid:U(782),executionId:cc(782),displayRole:'manager',liveState:{primary_turn_open:true}};
+  const c=cond(780,'U7COMP',1,{...quietLive,liveState:{...runningProjection,primary_turn_open:true},lineage:{quickProgram:false}}),q=cond(781,'U7CQUT',1,quietLive);
+  const manager={...host,sessionRef:'u7-pin',uuid:U(782),executionId:cc(782),displayRole:'manager',liveState:{...runningProjection,primary_turn_open:true}};
   const worker=seat(783,{}, {...quietLive,lineage:undefined}),old={...worker,sessionRef:'u7-old',uuid:U(784),executionId:cc(784),displayRole:'worker',cwd:'/x/manager-sessions'},other={...worker,sessionRef:'u7-other',uuid:U(785),executionId:cc(785),displayRole:'worker',cwd:'/anything/new'};
   const rows=[c,q,manager,worker,old,other],storage=memoryStorage(),f=fixture(sessionsOf(...rows),{storage});await f.api.list();f.api.state.session=manager;f.api.inventory();
   sectionControl(f,'Full programs','section-active').onclick();sectionControl(f,'Running now','section-toggle').onclick();
@@ -3292,7 +3348,7 @@ test('freestanding quick workers of both backends form one forest in Quick worke
   assert.equal(f.el('sessions-filter-status').textContent,'7 shown · 7 listed · 3 in the whole inventory · OpenCode: 4 sessions');
 });
 test('a busy freestanding helper lifts its lead\'s whole tree into Running now with a home stub; an idle OpenCode lead over a busy helper waits (best effort)',async()=>{
-  const r=forestRows();r.ocHelper.busy=true;r.ocHelper2.busy=true;
+  const r=forestRows();Object.assign(r.ocHelper,runningProjection,{busy:true});Object.assign(r.ocHelper2,runningProjection,{busy:true});
   const f=forestFixture(r);await f.api.list();await f.api.ocList();
   const running=sidebarGroup(f,'Running now');assert.ok(running);
   assert.equal(headingText(running.children[0]),'Running now · 5 sessions');
@@ -3303,7 +3359,7 @@ test('a busy freestanding helper lifts its lead\'s whole tree into Running now w
   assert.equal(f.api.state.activity.get('s:'+r.lead.executionId).kids.busy,1);assert.equal(f.api.state.placed.get('s:'+r.lead.executionId),'running');
   const waiting=find(running,'waiting-flag');assert.equal(waiting.length,1);assert.match(waiting[0].title,/best effort/);
   assert.ok(find(running,'oc-item').filter(n=>n.classList.contains('active')).length===2,'both busy OpenCode helpers spin');
-  r.ocHelper.busy=false;r.ocHelper2.busy=false;await f.api.ocList();
+  Object.assign(r.ocHelper,doneProjection,{busy:false});Object.assign(r.ocHelper2,doneProjection,{busy:false});await f.api.ocList();
   assert.equal(sidebarGroup(f,'Running now'),undefined);assert.equal(find(sidebarGroup(f,QUICK_LABEL),'session-stub').length,0);
 });
 test('the role filter flattens freestanding nodes in their own section under a Quick workers breadcrumb, keeping the Manager Session',async()=>{
@@ -3333,7 +3389,7 @@ test('a freestanding OpenCode quick worker\'s 💬 chip opens its glance with Op
 });
 test('a Manager\'s doorbell on a freestanding quick worker names it, its role, "no program" and its socket, on either backend',async()=>{
   const r=forestRows(),manager={...host,sessionRef:'fs-bell',uuid:U(904),executionId:cc(904),role:'Manager',displayRole:'manager',sessionLabel:'Manager-Session-193',
-    cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{primary_turn_open:false,background_tasks:{bell:u4Task('bash /x/scripts/oc_seat.sh wait '+r.ocWorker.id+' --max 540')}}};
+    cwd:'/r/manager-sessions',lifecycle:'live',state:'ready',liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{bell:u4Task('bash /x/scripts/oc_seat.sh wait '+r.ocWorker.id+' --max 540')}}};
   const f=forestFixture(r,{rows:[manager,...r.claude]});await f.api.list();await f.api.ocList();
   const bell=()=>[...find(f.el('sessions-pinned'),'waiting-flag'),...find(f.el('sessions-list'),'waiting-flag')].find(n=>n.textContent==='🔔 Doorbell');
   assert.equal(f.el('sessions-pinned').hidden,false,'the only numbered Manager is the remembered fallback pin');
@@ -3415,13 +3471,13 @@ test('a fork that launched sits in its own Forklifts section right after Quick w
   assert.deepEqual(find(f.el('sessions-list'),'session-crumb').map(n=>n.textContent).sort(),['Forklifts ▸','Quick workers ▸']);
 });
 test('active-only Quick workers hides quiet entries and keeps a once-active freestanding tree until it is turned off',async()=>{
-  const r=forestRows();r.ocHelper.busy=true;
+  const r=forestRows();Object.assign(r.ocHelper,runningProjection,{busy:true});
   const f=forestFixture(r);await f.api.list();await f.api.ocList();
   sectionControl(f,QUICK_LABEL,'section-active').onclick({stopPropagation(){}});
   const home=()=>sidebarGroup(f,QUICK_LABEL),names=()=>find(home(),'name-text').map(n=>n.textContent);
   assert.deepEqual(find(home(),'session-stub').map(n=>n.textContent),['↑ Claude lead · shown at top'],'the active tree is in Running now');
   assert.deepEqual(names(),[],'quiet entries are hidden');
-  r.ocHelper.busy=false;await f.api.ocList();
+  Object.assign(r.ocHelper,doneProjection,{busy:false});await f.api.ocList();
   assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead'],'once shown it stays, opened as first shown');
   assert.deepEqual(find(home(),'quiet-fold').map(n=>n.textContent),['▸ 2 inactive helpers'],'its helpers, quiet now, fold into one bar');
   find(home(),'quiet-fold')[0].onclick();assert.deepEqual(names(),['[ap:SOCKCC] · Claude lead','Claude sweep','OpenCode sweep']);
@@ -3531,7 +3587,7 @@ const branchRow=(f,id)=>[...find(f.el('sessions-pinned'),'session-item'),...find
   .find(n=>find(n,'session-open')[0]?.dataset.anchor==='s:'+id);
 const branchControl=(f,id,cls)=>find(branchRow(f,id),cls)[0];
 test('expand-all: a program opens every mixed-backend descendant and quiet bar, with no global action or paging cutoff',async()=>{
-  const a=threeBranches('EXPALL',3000),b=threeBranches('EXPOUT',3100),storage=memoryStorage();a.helpers[1].liveState={primary_turn_open:true};
+  const a=threeBranches('EXPALL',3000),b=threeBranches('EXPOUT',3100),storage=memoryStorage();a.helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const oc=ocRow('expallleaf',{program:'EXPALL',kind:'helper',parentSeat:a.helpers[0].executionId,title:'OC deepest leaf'});
   const f=fixture(sessionsOf(...a.rows,...b.rows),{storage,opencode:()=>ocEnv([oc])});await f.api.list();await f.api.ocList();
   programFold(f,'EXPALL').onclick();const outside=JSON.stringify(b.rows.map(r=>f.api.state.lineageOpen.get('s:'+r.executionId)));
@@ -3569,7 +3625,7 @@ test('expand-all: more than a thousand foldable sessions still all open; the exi
   assert.ok(cs.slice(0,25).every(c=>branchControl(f,c.executionId,'session-open').getAttribute('aria-expanded')==='false'),'collapse is exact beyond the remembered-key bound too');
 });
 test('expand-all: session ◉ collapses an open subtree, then shows only busy/waiting descendants; ⊞ opens only that Conductor',async()=>{
-  const core='EXPSES',a=threeBranches(core,3300);a.conductors[1].liveState={primary_turn_open:true};a.helpers[1].liveState={primary_turn_open:false,background_tasks:{wait:{task_type:'local_bash'}}};
+  const core='EXPSES',a=threeBranches(core,3300);a.conductors[1].liveState={...runningProjection,primary_turn_open:true};a.helpers[1].liveState={...waitingProjection,primary_turn_open:false,background_tasks:{wait:{task_type:'local_bash'}}};
   const f=fixture(sessionsOf(...a.rows));await f.api.list();const id=a.conductors[1].executionId,other=a.conductors[0].executionId;
   const control=cls=>branchControl(f,id,cls),outside=()=>branchControl(f,other,'session-open').getAttribute('aria-expanded');
   const before=outside();assert.match(control('session-fold').title,/^Collapse everything beneath this session/);
@@ -3587,7 +3643,7 @@ test('expand-all: session ◉ collapses an open subtree, then shows only busy/wa
 });
 test('expand-all: both backends have subtree controls in the freestanding forest, existing icons remain separate and phone rows are unchanged',async()=>{
   const lead=seat(3500,{kind:'seat',quick:true,title:'Claude forest lead'},quietLive),oc=ocRow('forestexp',{program:null,kind:'seat',quick:true,title:'OC forest lead'});
-  const child=seat(3501,{kind:'helper',quick:true,parentSeat:oc.id,title:'Claude forest child'},{...quietLive,liveState:{primary_turn_open:true}});
+  const child=seat(3501,{kind:'helper',quick:true,parentSeat:oc.id,title:'Claude forest child'},{...quietLive,liveState:{...runningProjection,primary_turn_open:true}});
   const ocChild=ocRow('forestchild',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OC forest child',busy:true});
   for(const sidebarOnly of [false,true]){
     const f=fixture(sessionsOf(lead,child),{sidebarOnly,opencode:()=>ocEnv([oc,ocChild])});await f.api.list();await f.api.ocList();
@@ -3608,7 +3664,7 @@ test('expand-all: both backends have subtree controls in the freestanding forest
   }
 });
 test('expand-all: a hovered newly quiet session stays a row after its own ⊞, without opening or folding siblings in its parent bar',async()=>{
-  const core='EXPHLD',a=threeBranches(core,3600);a.helpers[0].liveState={primary_turn_open:true};
+  const core='EXPHLD',a=threeBranches(core,3600);a.helpers[0].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...a.rows));await f.api.list();f.api.setSidebarHover(true);ownState(f,a.helpers[0]);f.api.inventory();
   const parentKey='fold:s:'+a.conductors[0].executionId,before=f.api.state.lineageOpen.get(parentKey);
   clickNode(branchControl(f,a.conductors[0].executionId,'session-expand'));f.api.setSidebarHover(false);
@@ -3617,7 +3673,7 @@ test('expand-all: a hovered newly quiet session stays a row after its own ⊞, w
   assert.equal(f.api.state.lineageOpen.get(parentKey),before,'a row control never changes its containing bar');
 });
 test('expand-all: active-only routes the whole click into its existing overlay, including quiet bars, without rewriting saved folds',async()=>{
-  const core='EXPOVL',a=threeBranches(core,3700),storage=memoryStorage();a.helpers[1].liveState={primary_turn_open:true};
+  const core='EXPOVL',a=threeBranches(core,3700),storage=memoryStorage();a.helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...a.rows),{storage});await f.api.list();sectionControl(f,'Quick programs','section-active').onclick();
   ownState(f,a.helpers[1]);f.api.inventory();const saved=JSON.stringify([...f.api.state.lineageOpen]),writes=storage.writes.length;
   find(programOf(f,core),'program-expand')[0].onclick();assert.equal(find(programOf(f,core),'session-item').length,a.rows.length);
@@ -3629,7 +3685,7 @@ test('expand-all: active-only routes the whole click into its existing overlay, 
   assert.equal(treeOf(f,a.conductors[1]),undefined,'an overlay-only expanded root does not leak into ordinary quiet grouping');
 });
 test('expand-all: ⊞ acknowledges pending auto closes in its scope, survives pointer leave, and the next own activity change resumes auto',async()=>{
-  const core='EXPAUT',a=threeBranches(core,3800);a.helpers[1].liveState={primary_turn_open:true};a.helpers[2].liveState={primary_turn_open:true};
+  const core='EXPAUT',a=threeBranches(core,3800);a.helpers[1].liveState={...runningProjection,primary_turn_open:true};a.helpers[2].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...a.rows));await f.api.list();find(programOf(f,core),'program-auto')[0].onclick();
   f.api.setSidebarHover(true);ownState(f,a.helpers[1]);ownState(f,a.helpers[2]);f.api.inventory();
   clickNode(branchControl(f,a.conductors[1].executionId,'session-expand'));f.api.setSidebarHover(false);
@@ -3640,7 +3696,7 @@ test('expand-all: ⊞ acknowledges pending auto closes in its scope, survives po
   assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'false');
 });
 test('expand-all: program ⊞ exhausts native subagent pages, including a watched list previously left on a later page',async()=>{
-  const core='EXPNAT',c=cond(3900,core,1,{...quietLive,capabilities:{subagents:true},liveState:{primary_turn_open:true}});
+  const core='EXPNAT',c=cond(3900,core,1,{...quietLive,capabilities:{subagents:true},liveState:{...runningProjection,primary_turn_open:true}});
   const kids=[1,2,3].map(n=>({...host,source:'native',role:'subagent',sessionRef:'all-native-'+n,parentUuid:c.uuid,agentId:'a'+n,title:'native child '+n,scopes:[{label:'agent:a'+n,scopeRef:'scope'+n}]}));
   const f=fixture(url=>{
     if(url.startsWith('/api/claude/subagents')){const n=Number(new URLSearchParams(url.split('?')[1]).get('cursor') || 0);return env({sessions:[kids[n]],hasMore:n<2,...(n<2?{nextCursor:String(n+1)}:{})});}
@@ -3662,7 +3718,7 @@ test('expand-all: a native-only parent gets desktop ◉/⊞, and a quiet list st
   control('session-fold').onclick();assert.equal(find(row(),'child-list').length,0);assert.equal(f.api.state.session,null);
 });
 test('expand-all: program ⊞ with auto on supersedes a pending close and stays fully open until the next activity change',async()=>{
-  const core='EXPPAT',a=threeBranches(core,4000);a.helpers[0].liveState={primary_turn_open:true};
+  const core='EXPPAT',a=threeBranches(core,4000);a.helpers[0].liveState={...runningProjection,primary_turn_open:true};
   const f=fixture(sessionsOf(...a.rows));await f.api.list();find(programOf(f,core),'program-auto')[0].onclick();
   f.api.setSidebarHover(true);ownState(f,a.helpers[0]);f.api.inventory();
   find(programOf(f,core),'program-expand')[0].onclick();f.api.setSidebarHover(false);f.api.inventory();
@@ -3672,7 +3728,7 @@ test('expand-all: program ⊞ with auto on supersedes a pending close and stays 
   assert.equal(find(programOf(f,core),'program-head')[0].getAttribute('aria-expanded'),'false','the next own transition still uses auto');
 });
 test('expand-all: a launch-tree leaf with known native children keeps its own expanded list out of a parent quiet bar',async()=>{
-  const core='EXPNLF',cs=[1,2,3].map(n=>cond(4100+n,core,n,quietLive));cs[0].liveState={primary_turn_open:true};
+  const core='EXPNLF',cs=[1,2,3].map(n=>cond(4100+n,core,n,quietLive));cs[0].liveState={...runningProjection,primary_turn_open:true};
   const kid={...host,source:'native',role:'subagent',sessionRef:'native-leaf-child',parentUuid:cs[0].uuid,agentId:'a1',title:'native leaf child'};
   const f=fixture(sessionsOf(...cs));await f.api.list();f.api.state.childCache.set(cs[0].sessionRef,{rows:[kid],all:true,more:false});f.api.inventory();
   f.api.setSidebarHover(true);ownState(f,cs[0]);f.api.inventory();clickNode(branchControl(f,cs[0].executionId,'session-expand'));f.api.setSidebarHover(false);
@@ -3687,9 +3743,9 @@ const sectionRows=group=>group.children.filter(n=>n.className==='program' || n.c
   [n.className,n.className==='program'?n.children[0].dataset.anchor:n.dataset.anchor,n.className==='session-stub'?n.textContent:null]);
 for(const sidebarOnly of [false,true])test('section filters: whole Full program placement, both stub orders, pins and favorites on '+(sidebarOnly?'phone':'desktop'),async()=>{
   const full=(n,core,createdAt,busy=false)=>cond(n,core,1,{createdAt,lineage:{quickProgram:false,title:core},
-    ...(busy?{lifecycle:'live',state:'ready',liveState:{primary_turn_open:true}}:{})});
+    ...(busy?{lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true}}:{})});
   const rows=[full(5001,'SECNEW',5000),full(5002,'SECSTR',3000,true),full(5003,'SECPIN',2000,true),full(5004,'SECOLD',1000),full(5005,'SECRUN',100,true),
-    cond(5006,'SECQCK',1,{lifecycle:'live',state:'ready',liveState:{primary_turn_open:true},lineage:{title:'unrelated quick program'}})];
+    cond(5006,'SECQCK',1,{lifecycle:'live',state:'ready',liveState:{...runningProjection,primary_turn_open:true},lineage:{title:'unrelated quick program'}})];
   const f=fixture(sessionsOf(...rows),{sidebarOnly,opencode:()=>ocEnv([])});await f.api.list();await f.api.ocList();
   f.api.state.stars={'program:SECSTR':{},'program:SECPIN':{}};f.api.state.showcase={'program:SECPIN':{}};f.api.inventory();
   const allHome=sectionRows(sectionGroup(f,'programs:full')),allFavorite=sectionRows(sectionGroup(f,'programs:favorite')),
@@ -3723,7 +3779,7 @@ for(const sidebarOnly of [false,true])test('section filters: every freestanding 
     launched=cond(5107,'SECFKL',1,{lineage:{launchedBy:cc(5103)}}),
     folder=seat(5104,{}, {lineage:undefined,displayRole:'history',cwd:'/r/manager-sessions',title:'folder transcript'}),
     other=seat(5105,{}, {lineage:undefined,displayRole:'history',cwd:'/r/elsewhere',title:'other transcript'}),
-    manager={...host,uuid:U(5106),executionId:cc(5106),sessionRef:'sec-manager',sessionLabel:'Manager-Session-236',liveState:{primary_turn_open:true}},
+    manager={...host,uuid:U(5106),executionId:cc(5106),sessionRef:'sec-manager',sessionLabel:'Manager-Session-236',liveState:{...runningProjection,primary_turn_open:true}},
     ocKid=ocRow('sectionkid',{program:null,kind:'helper',parentSeat:lead.executionId,title:'OpenCode section helper',busy:true});
   const f=fixture(sessionsOf(lead,kid,forklift,launched,folder,other,manager),{sidebarOnly,opencode:()=>ocEnv([ocKid])});await f.api.list();await f.api.ocList();
   const allFamily=f.el('sessions-pinned').textContent;chooseSection(f,'folder:quick-worker');
@@ -3740,7 +3796,7 @@ for(const sidebarOnly of [false,true])test('section filters: every freestanding 
   assert.equal(headingText(sectionGroup(f,'folder:forklifts').children[0]),'Forklifts · 0','an empty chosen section still has its own heading');
 });
 for(const sidebarOnly of [false,true])test('section filters: shared paging, section folds, active-only and scoped controls on '+(sidebarOnly?'phone':'desktop'),async()=>{
-  const a=threeBranches('SECFOL',5200);for(const r of a.rows)r.lineage.quickProgram=false;a.helpers[1].liveState={primary_turn_open:true};
+  const a=threeBranches('SECFOL',5200);for(const r of a.rows)r.lineage.quickProgram=false;a.helpers[1].liveState={...runningProjection,primary_turn_open:true};
   const quiet=Array.from({length:13},(_,i)=>cond(5300+i,'SPG'+String(i).padStart(3,'0'),1,{createdAt:100-i,lineage:{quickProgram:false}}));
   const f=fixture(sessionsOf(...a.rows,...quiet),{sidebarOnly});await f.api.list();chooseSection(f,'programs:full');
   let home=()=>sectionGroup(f,'programs:full');assert.equal(sectionRows(home()).length,12);assert.match(headingText(home().children[0]),/14 programs/);
@@ -3759,11 +3815,11 @@ for(const sidebarOnly of [false,true])test('section filters: shared paging, sect
 });
 
 // ---------------------------------------------------------------- the editor's Running strip reads this list (runningItems, openRunning)
-const busyLive={state:'ready',lifecycle:'live',liveState:{primary_turn_open:true,background_tasks:{}}};
+const busyLive={state:'ready',lifecycle:'live',liveState:{...runningProjection,primary_turn_open:true,background_tasks:{}}};
 const stripRows=()=>{
   const full=cond(950,'FULL01',1,{lineage:{quickProgram:false,title:'[ap:FULL01]-001 · Full one'},createdAt:2000,...busyLive});
   const qc=cond(951,'QUIK01',1,{lineage:{title:'[ap:QUIK01]-001 · ⚡ Quick one'},createdAt:3000,state:'ready',lifecycle:'live',
-    liveState:{primary_turn_open:false,background_tasks:{t1:{task_type:'local_bash',started_at:3001,tool_input:{command:'bash /r/scripts/oc_seat.sh wait '+cc(952)+' --max 540'}}}}});
+    liveState:{...waitingProjection,primary_turn_open:false,background_tasks:{t1:{task_type:'local_bash',started_at:3001,tool_input:{command:'bash /r/scripts/oc_seat.sh wait '+cc(952)+' --max 540'}}}}});
   const qw=seat(952,{program:'QUIK01',kind:'seat',conductorN:1,title:'[ap:QUIK01]-001 ▸ ⚡ worker · build it'},{createdAt:3100,socket:'[ap:SOCKQW]',...busyLive});
   const idle=cond(953,'IDLE01',1,{lineage:{title:'[ap:IDLE01]-001 · ⚡ Idle one',launchedBy:cc(955)},createdAt:4000});   // launched by `fork`
   const lead=seat(954,{kind:'seat',quick:true,managerSession:'305',title:'▸ ⚡ quick worker · Strip job'},{managerSession:'305',socket:'[ap:SOCKST]',createdAt:5000,...busyLive});
@@ -3949,7 +4005,7 @@ test('Running strip: recentItems lists the programs not running now, newest last
 });
 
 test('Running strip: recentItems mirrors quiet freestanding trees and flat quick rows, with no new reads and no active or unknown-end entries',async()=>{
-  const r=stripRows(),quiet=at=>({primary_turn_open:false,background_tasks:{},last_activity_at:at});
+  const r=stripRows(),quiet=at=>({...doneProjection,primary_turn_open:false,background_tasks:{},last_activity_at:at});
   r.idle.liveState=quiet(4500);
   r.lead.liveState=quiet(9100);r.lead.turnFacts={status:'complete',firstAt:5100,lastAt:9000};
   r.fork.liveState=quiet(9200);r.forklift.liveState=quiet(9300);r.manager.liveState=quiet(9900);

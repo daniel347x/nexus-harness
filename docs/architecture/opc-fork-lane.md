@@ -158,7 +158,9 @@ a replay queries that id and never creates a second fork. Outside callers reach
 the proof through `oc.sh switchboard return-fork-proof`, a thin adapter over
 `ForkLane.proof`.
 
-A Conductor's own manual self-fork joins the same lane in an adopted program, on
+A Conductor's own manual self-fork first requires its local, index-only `Room.holds`
+authority (exit 5 on retirement or unreadable authority), never a Workflowy registry
+fallback. It joins the same lane in an adopted program, on
 Claude, Antigravity and OpenCode alike: `oc_seat._manual_transfer` submits the
 current wake through `switchboard return-fork-manual`, whose `ForkLane.manual_entry`
 selects exactly the episodes lane 2 delivered to that input. `transfer_manual`

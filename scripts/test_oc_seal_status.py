@@ -119,7 +119,8 @@ def test_sealed_now_reads_the_state_not_the_pointer(monkeypatch, outcome, proble
     calls = []
     def program(handle, **kwargs):
         calls.append((handle, kwargs))
-        return {"data": {"lifecycle": {"sealed": outcome, "seal": "[ap:SEALED]", "problems": problems},
+        return {"ok": True, "error": None, "coverage": {"workflowy": "ok"},
+                "data": {"lifecycle": {"sealed": outcome, "seal": "[ap:SEALED]", "problems": problems},
                          "pause": {"in_force": False}}}
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
         program=program, store=SimpleNamespace(close=lambda: None))))
@@ -127,6 +128,45 @@ def test_sealed_now_reads_the_state_not_the_pointer(monkeypatch, outcome, proble
         raise AssertionError("The caller must not reread a seal pointer.")
     assert asyncio.run(st.sealed_now('AAA001', quick_root(seal='[ap:OLDOLD]'), no_second_reader))[0] == expected
     assert calls == [("[ap:AAA001]", {"fresh": True})]
+
+
+def test_sealed_now_real_room_unknown_coverage_when_workflowy_is_unreachable(monkeypatch):
+    """The real fresh Room answer can be ok=True with an error and a non-null UNKNOWN program."""
+    from engine.room import Room
+    from test_engine_meta import P, T0, meta_over
+    from types import SimpleNamespace
+    meta = meta_over(silent=("records",))
+    room = Room.over(meta.store, meta=meta, clock=lambda: T0)
+    try:
+        answer = room.program(P, fresh=True)
+        assert answer["ok"] is True
+        assert answer["error"]["code"] == "unknown_coverage"
+        assert answer["coverage"]["workflowy"] == "silent"
+        assert answer["data"]["status"] == "UNKNOWN"
+        assert answer["data"]["lifecycle"]["sealed"] is None
+        monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+            program=room.program, store=SimpleNamespace(close=lambda: None))))
+        state, why = asyncio.run(st.sealed_now(P[4:-1], None, None))
+        assert state == "unknown"
+        assert "Workflowy" in why or "coverage" in why
+    finally:
+        meta.store.close()
+
+
+@pytest.mark.parametrize("patch", [
+    {"ok": False},
+    {"error": {"code": "unknown_coverage", "message": "Workflowy coverage is unreadable"}},
+    {"data": {"status": "UNKNOWN", "lifecycle": {"sealed": None, "problems": []}, "pause": {}}},
+    *({"coverage": {"workflowy": value}} for value in ("silent", "stale", "unknown", "not_offered")),
+])
+def test_sealed_now_rejects_each_unreadable_room_signal(monkeypatch, patch):
+    from engine.room import Room
+    from types import SimpleNamespace
+    answer = {"ok": True, "error": None, "coverage": {"workflowy": "ok"},
+              "data": {"status": "done", "lifecycle": {"sealed": None, "problems": []}, "pause": {}}, **patch}
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        program=lambda *a, **kw: answer, store=SimpleNamespace(close=lambda: None))))
+    assert asyncio.run(st.sealed_now("PROG01", None, None))[0] == "unknown"
 
 
 def test_sealed_now_is_program_cores_lifecycle_over_the_index_and_the_pointers_note(monkeypatch):

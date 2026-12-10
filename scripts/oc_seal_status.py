@@ -324,7 +324,7 @@ def _seal_state(note: str) -> str | None:
 #   id=opc-history@oc_seal_status.sealed_now,
 #   slice_labels=opc-history,opc-engine,
 #   kind=ast,
-#   comment=Read current seal lifecycle through Room.program fresh; preserve stopped and completed outcomes and unread pointer uncertainty without a second seal reader. Used by resume refusals seat warnings and the boom.,
+#   comment=Read the current seal lifecycle through fresh Room.program; unread Workflowy coverage, unknown status or an error remains unknown, never open. Preserve stopped and completed outcomes and pointer uncertainty without another seal reader.,
 # ]
 async def sealed_now(core: str, root_note: str | None, read_note) -> tuple[str, str]:
     """Return Room's seal reading; legacy note arguments no longer create a second acquisition path."""
@@ -342,7 +342,7 @@ async def sealed_now(core: str, root_note: str | None, read_note) -> tuple[str, 
 
 
 async def program_core(core: str, *, fresh: bool):
-    """Read Room on a thread, retaining attribute access for the existing seal and pause presentation."""
+    """Read Room on a thread; reject failed or unknown coverage before seal and pause presentation."""
     from engine.room import Room
     from types import SimpleNamespace
     def read():
@@ -353,8 +353,17 @@ async def program_core(core: str, *, fresh: bool):
             room.store.close()
     answer = await asyncio.to_thread(read)
     data = answer.get('data')
+    error = answer.get('error') or {}
+    workflowy = (answer.get('coverage') or {}).get('workflowy')
+    if (answer.get('ok') is not True or error or
+            isinstance(data, dict) and data.get('status') == 'UNKNOWN' or
+            fresh and workflowy in ('silent', 'stale', 'unknown', 'not_offered')):
+        why = error.get('message') or (
+            f'Workflowy coverage is {workflowy}' if fresh and workflowy in
+            ('silent', 'stale', 'unknown', 'not_offered') else 'Room program status or coverage is unknown')
+        raise RuntimeError(why)
     if not isinstance(data, dict) or 'lifecycle' not in data or 'pause' not in data:
-        raise RuntimeError((answer.get('error') or {}).get('message') or 'Room program lifecycle is unavailable')
+        raise RuntimeError('Room program lifecycle is unavailable')
     return SimpleNamespace(**data)
 
 

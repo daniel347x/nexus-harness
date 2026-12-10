@@ -133,6 +133,69 @@ def test_allocator_reader_predates_schema_and_validation_failures_are_unknown(st
     assert exit_code(answer) == 5
 
 
+@pytest.mark.parametrize("scope", ["*", "program:" + P])
+@pytest.mark.parametrize("field", ["hard_accounts", "closed_routes"])
+@pytest.mark.parametrize("account", ["openrouter:main", "openrouter:another-account"])
+def test_openrouter_look_closes_only_its_family(store, monkeypatch, scope, field, account):
+    import oc_seat_posture
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    writer = Allocator(store)
+    fields = {"hard_accounts": [], "closed_routes": {}, "watch_accounts": [], "look_at": 10}
+    fields[field] = [account] if field == "hard_accounts" else {account: {"reason": "hard_cap"}}
+    writer.record_look(scope, **fields)
+    room = Room.over(store)
+    for program in (P, None):
+        answer = room.allocator(program)
+        assert answer["ok"] is True and answer["error"] is None
+        assert answer["coverage"]["allocator"] == "ok"
+        applies = scope == "*" or program == P
+        assert answer["data"]["closed_families"] == (["openrouter"] if applies else [])
+        assert answer["data"]["look_closed"] == (["openrouter"] if applies else [])
+        assert answer["data"]["closed_sources"] == ({"openrouter": ["look:" + scope]} if applies else {})
+    # Global and program provenance coexist; programless work still sees only the global look.
+    other_scope = "program:" + P if scope == "*" else "*"
+    writer.record_look(other_scope, **fields)
+    assert room.allocator(P)["data"]["closed_sources"]["openrouter"] == ["look:*", "look:program:" + P]
+    assert room.allocator(None)["data"]["closed_sources"]["openrouter"] == ["look:*"]
+
+
+@pytest.mark.parametrize("meter,family", [
+    ("claude", "claude"), ("chatgpt", "chatgpt"), ("grok", "grok"), ("kimi", "kimi"),
+    ("zai", "glm"), ("ollama", "ollama"), ("opencode-go", "go"), ("commandcode", "cmdcode"),
+    ("opendesign", "opendesign"), ("neon", "neon"), ("openrouter", "openrouter"),
+])
+def test_emitted_allocator_meter_prefixes_use_shared_canonical_mapping(store, monkeypatch, meter, family):
+    import oc_posture
+    import oc_seat_posture
+    from engine.alloc.store import FAMILIES
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    assert oc_posture.METER_FAMILIES[meter] == family and family in FAMILIES
+    Allocator(store).record_look("*", hard_accounts=[meter + ":fixture"],
+                                 closed_routes={}, watch_accounts=[], look_at=10)
+    for program in (P, None):
+        answer = Room.over(store).allocator(program)
+        assert answer["ok"] is True and answer["error"] is None
+        assert answer["coverage"]["allocator"] == "ok"
+        assert answer["data"]["closed_families"] == [family]
+
+
+@pytest.mark.parametrize("scope", ["*", "program:" + P])
+@pytest.mark.parametrize("field", ["hard_accounts", "closed_routes"])
+def test_unknown_allocator_meter_prefix_still_fails_closed(store, monkeypatch, scope, field):
+    import oc_seat_posture
+    monkeypatch.setattr(oc_seat_posture, "neon_validation_closed", lambda: None)
+    fields = {"hard_accounts": [], "closed_routes": {}, "watch_accounts": [], "look_at": 10}
+    fields[field] = ["unrecognized:main"] if field == "hard_accounts" else {"unrecognized:main": {}}
+    Allocator(store).record_look(scope, **fields)
+    answer = Room.over(store).allocator(P)
+    assert answer["ok"] is False and answer["data"] is None
+    assert answer["coverage"]["allocator"] == "unknown"
+    assert answer["error"]["code"] == "unknown_coverage"
+    assert "unrecognized:main" in answer["error"]["message"]
+    if scope == "*":
+        assert Room.over(store).allocator(None)["ok"] is False
+
+
 def test_legacy_import_dry_run_apply_and_idempotence(store, tmp_path):
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"at": 7, "programs": {P: {"rule": {"hard": ["opencode-go:default"]}}}}))
