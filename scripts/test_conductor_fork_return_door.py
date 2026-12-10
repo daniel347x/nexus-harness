@@ -18,6 +18,7 @@ import pytest
 import conductor_fork_return
 import oc_backend
 import oc_claude
+import oc_common
 import oc_seat
 from engine.store import Store
 from engine.switchboard import watches
@@ -101,7 +102,7 @@ def returning(tmp_path, monkeypatch):
     async def current_conductor(program, **kw):
         state["registry"].append(program)
         return (CON, 7)
-    monkeypatch.setattr(oc_seat, "current_conductor", current_conductor)
+    monkeypatch.setattr(oc_common, "current_conductor", current_conductor)
     monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_claude, "exact_id", lambda handle, host=None: handle)
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: (CON, "conductor"))

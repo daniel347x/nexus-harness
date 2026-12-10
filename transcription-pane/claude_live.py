@@ -543,7 +543,7 @@ def session_projection(data):
             'turn_live': work.get('turn_live') if not unknown else None,
             'settled': work.get('settled') if not unknown else None,
             'process_kept': data.get('process_kept') if not unknown else None,
-            'lifecycle': lifecycle,
+            'lifecycle': lifecycle if not unknown else None,
             'state': data.get('state'), 'end_reason': data.get('end_reason'), 'projected': True}
 
 
@@ -569,10 +569,8 @@ def room_sessions(ids):
     wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
     if not wanted:
         return {}
-    try:
-        from engine.room import Room
-        room = Room.open()
-    except Exception:  # noqa: BLE001 — Room unreadable: every row stays unknown
+    room = pane_room.open_room()
+    if room is None:
         return {}
     out = {}
     try:
@@ -584,10 +582,7 @@ def room_sessions(ids):
             if isinstance(data, dict):
                 out[sid] = data
     finally:
-        try:
-            room.store.close()
-        except Exception:  # noqa: BLE001 — a close that fails changes no answer
-            pass
+        pane_room.close_room(room)
     return out
 
 
@@ -637,7 +632,7 @@ class _LapCardClient:
 #   id=opc-pane@ClaudeList,
 #   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
 #   kind=ast,
-#   comment=One shared Room list and card-map mirror: drain Room changes track backend coverage and enrich watched native cards while reconciling index-only canonical projections even on quiet laps. Projected records govern membership ordering and Manager successors; immutable snapshots serve every tab and initial no-store startup retains native inventory only.,
+#   comment=One shared Room list and card-map mirror: drain Room changes track backend coverage and enrich watched native cards while reconciling canonical projections from the follower's own Room inventory (self._room_items) even on quiet laps, reading Room through pane_room only for held IDs that inventory does not back and never on a steady healthy lap. Projected records govern membership ordering and Manager successors; immutable snapshots serve every tab and initial no-store startup retains native inventory only.,
 # ]
 class ClaudeList:
     """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
@@ -1081,11 +1076,18 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._refresh_projections,
     #   slice_labels=opc-programs,opc-host-callers,
     #   kind=ast,
-    #   comment=Reconcile held rows with the local Room index independently of host summary changes; changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
+    #   comment=Reconcile held rows from the follower's own Room inventory (self._room_items) independently of host summary changes; only held IDs that inventory does not back are read through room_sessions via pane_room, and an injected reader keeps its own answers. Changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
     # ]
     def _refresh_projections(self, records, touched):
         values = list(records)
-        envelopes = self.facade._room_envelopes([r['execution_id'] for r in values]) if values else {}
+        if self.facade.room is room_sessions:
+            envelopes = {r['execution_id']: self._room_items[r['execution_id']] for r in values
+                         if r['execution_id'] in self._room_items}
+            missing = [r['execution_id'] for r in values if r['execution_id'] not in self._room_items]
+            if missing:
+                envelopes.update(self.facade._room_envelopes(missing))
+        else:
+            envelopes = self.facade._room_envelopes([r['execution_id'] for r in values]) if values else {}
         for record, projection in zip(values, self.facade._universe_rows(values, envelopes=envelopes)):
             execution = record['execution_id']
             old = self.evidence.get(execution)
@@ -1866,7 +1868,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; reconcile every held canonical projection from the local index even on unchanged host bytes. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -1970,6 +1972,8 @@ class ClaudeList:
                                     if unread:
                                         item = {**self._room_items.get(sid, {}), 'id': sid,
                                                 'state': 'unknown', 'phase': 'unknown'}
+                                        for stale_key in ('assessment', 'turn_live', 'settled', 'process_kept'):
+                                            item.pop(stale_key, None)
                                         self._apply_room_place(sid, item)
                                         self._hold([self._merge_room_host(item, held)], touched)
                                 for prog in sorted(changed_programs):
@@ -2030,6 +2034,9 @@ class ClaudeList:
                                         backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                         if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
                                             item = {**item, 'state': 'unknown', 'phase': 'unknown'}
+                                            for stale_key in ('assessment', 'turn_live', 'settled',
+                                                              'process_kept'):
+                                                item.pop(stale_key, None)
                                         self._apply_room_place(sid, item)
                                         merged = self._merge_room_host(item, self.rows.get(sid))
                                         self._hold([merged], touched)
@@ -2077,7 +2084,8 @@ class ClaudeList:
                     except ReaderError:
                         self._host_error = None
                         self._overlay_unknown_cards(wanted_cards)
-                    self._refresh_projections(self.rows.values(), touched)
+                    if self.facade.room is not room_sessions:
+                        self._refresh_projections(self.rows.values(), touched)
                     if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
                         if 'program_activity' in self.health.get('implemented', ()):
                             try:

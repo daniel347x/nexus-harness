@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, current_conductor, load_config,  # noqa: E402
+from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_list, catalog_window, context_profile, load_config,  # noqa: E402
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,

@@ -94,7 +94,7 @@ class RoomRig:
             return answer
 
         monkeypatch.setattr(Room, "open", classmethod(opened))
-        for name in ("program", "sessions", "session", "socket", "tenures", "changes", "turns"):
+        for name in ("program", "programs", "sessions", "session", "socket", "tenures", "changes", "turns"):
             original = getattr(Room, name)
 
             def observed(room, *args, _name=name, _original=original, **kwargs):
@@ -430,8 +430,8 @@ def test_S01_snapshot_reads_room_program_and_uses_only_engine_name_kind_fallback
     rig.clear_calls()
     builder = rig.builder()
     answer = builder.read(core="PROG01")
-    assert any(args == (PROGRAM,) and kw.get("index_only") is True for args, kw, _ in rig.calls["program"]), (
-        "S01: SnapshotBuilder still bypasses the real Room.program reader"
+    assert any(kw.get("include_sealed") is True for _, kw, _ in rig.calls["programs"]), (
+        "S01: SnapshotBuilder still bypasses the real Room.programs reader"
     )
     projected = answer["program"]
     assert answer["schemaVersion"] == 1 and projected["title"] == "The engine fallback title"
@@ -444,7 +444,7 @@ def test_S01_snapshot_reads_room_program_and_uses_only_engine_name_kind_fallback
     assert builder.read(rev=first_revision) == {
         "schemaVersion": 1, "revision": first_revision, "unchanged": True,
     }
-    assert rig.calls["program"] == [] and rig.meta_reads == []
+    assert rig.calls["programs"] == [] and rig.calls["program"] == [] and rig.meta_reads == []
     rig.session(execution("opencode", 101), program="[ap:OTHER1]")
     rig.clear_calls()
     builder.refresh(wait=True)

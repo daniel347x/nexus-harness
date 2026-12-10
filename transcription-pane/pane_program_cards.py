@@ -391,7 +391,7 @@ def pauses(owner, cards, pins, evidence, core=None, *, default_reader=None, defa
         return {}
     if _is_default_fn(reader, 'program_cards', 'pauses'):
         seals_stamp = _seals_ledger_stamp()
-        _token, all_paused = _engine_pause_cache.all_paused(None, seals_stamp)
+        _token, all_paused = _engine_pause_cache.all_paused(getattr(owner, 'meta_db_path', None), seals_stamp)
         if not all_paused:
             return {}
         if core:
@@ -469,42 +469,51 @@ def _normalize_seals(seals):
     return _freeze(seals), _freeze(queue_entries)
 
 
+def _drain_room_programs(room) -> dict[str, dict] | None:
+    """Every Room.programs page by core, or None when any page cannot be read.
+
+    Pages the canonical program listing to the end and normalizes each item into the cards
+    builder's fields; one failed or silent page discards the whole walk, so a partial program
+    answer is never published. Room read errors propagate to the caller."""
+    out, cursor = {}, None
+    while True:
+        page = room.programs(limit=100, cursor=cursor, include_sealed=True)
+        if not pane_room.drain_ok(page):
+            return None
+        for item in page.get('items') or []:
+            handle = item.get('program')
+            if not isinstance(handle, str):
+                continue
+            core = handle[4:-1] if handle.startswith('[ap:') and handle.endswith(']') else handle
+            out[core] = {'turn_live': item.get('turn_live') if isinstance(item.get('turn_live'), bool) else None,
+                         'quiet_since': item.get('quiet_since') if type(item.get('quiet_since')) in (int, float) else None,
+                         'pause': item.get('pause') if isinstance(item.get('pause'), dict) else None,
+                         'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None,
+                         'name': item.get('name'), 'kind': item.get('kind')}
+        cursor = page.get('next_cursor')
+        if not page.get('has_more') or not cursor:
+            return out
+
+
 def room_programs():
     """Room.programs' canonical answer by core, including sealed lifecycle, or {} unread.
 
-    The production default for the builder: Room's own program read, paged to the end, no direct
-    Meta/Store access and no fallback. An unreadable Room answers {} — every program unknown, never
-    an evidence-row guess."""
-    try:
-        from engine.room import Room
-        room = Room.open()
-    except Exception:  # noqa: BLE001 — Room unreadable: no program has a verdict
+    The production default for the builder: Room's own program read through ``pane_room``,
+    paged to the end, no direct Meta/Store access and no fallback. An unreadable Room answers
+    {} — every program unknown, never an evidence-row guess."""
+    room = pane_room.open_room()
+    if room is None:
         return {}
-    out, cursor = {}, None
     try:
-        while True:
-            page = room.programs(limit=100, cursor=cursor, include_sealed=True)
-            for item in page.get('items') or []:
-                handle = item.get('program')
-                if not isinstance(handle, str):
-                    continue
-                core = handle[4:-1] if handle.startswith('[ap:') and handle.endswith(']') else handle
-                out[core] = {'turn_live': item.get('turn_live') if isinstance(item.get('turn_live'), bool) else None,
-                             'quiet_since': item.get('quiet_since') if type(item.get('quiet_since')) in (int, float) else None,
-                             'pause': item.get('pause') if isinstance(item.get('pause'), dict) else None,
-                             'lifecycle': item.get('lifecycle') if isinstance(item.get('lifecycle'), dict) else None,
-                             'name': item.get('name'), 'kind': item.get('kind')}
-            cursor = page.get('next_cursor')
-            if not cursor:
-                break
-    except Exception:  # noqa: BLE001 — a page that fails mid-walk is unknown, never a partial guess
-        return out
+        raw = _drain_room_programs(room)
+    except pane_room.ROOM_READ_ERRORS:  # a page that fails mid-walk is unknown, never a partial answer
+        return {}
     finally:
-        try:
-            room.store.close()
-        except Exception:  # noqa: BLE001 — a close that fails changes no answer
-            pass
-    return out
+        pane_room.close_room(room)
+    return {} if raw is None else raw
+
+
+_DEFAULT_ROOM_PROGRAMS = room_programs
 
 
 # @beacon[
@@ -644,7 +653,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is a cached read-only pane_room whose Room.programs walk is skipped while (store_identity, PRAGMA data_version, seal-ledger stamp) is unchanged, and a store_identity of None delegates through room_programs() without caching. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -673,6 +682,16 @@ class SnapshotBuilder:
         self._seals_token, self._seals_norm_cache = None, None
         self._pauses_cache = None
         self._pauses_cores = None
+        # The cached read-only file-backed Room behind the production program reader, its store
+        # identity, and the cheap mark of its last drained answer (builder thread only).
+        self._room, self._room_store_id, self._room_data_mark = None, None, None
+
+    def _reset_room(self):
+        """Close any cached Room and forget its identity and data mark."""
+        pane_room.close_room(self._room)
+        self._room = None
+        self._room_store_id = None
+        self._room_data_mark = None
 
     def start(self):
         with self._condition:
@@ -697,14 +716,44 @@ class SnapshotBuilder:
             self._condition.notify_all()
         if self.thread is not None:
             self.thread.join(5)
+        self._reset_room()
 
     def _programs(self):
         """Room.programs' frozen answer for this lap; None when no reader is wired (not empty)."""
         if self.programs is None:
             return None
-        raw = self.programs() if callable(self.programs) else self.programs
-        return raw if isinstance(raw, MappingProxyType) else MappingProxyType(
-            {core: _freeze(value) for core, value in (raw or {}).items()})
+        if self.programs is not _DEFAULT_ROOM_PROGRAMS:
+            raw = self.programs() if callable(self.programs) else self.programs
+            return raw if isinstance(raw, MappingProxyType) else MappingProxyType(
+                {core: _freeze(value) for core, value in (raw or {}).items()})
+        cid = pane_room.store_identity()
+        if cid is None:
+            # No store file: never serve a previously cached file-backed Room; delegate uncached.
+            self._reset_room()
+            raw = room_programs()
+            return MappingProxyType({core: _freeze(value) for core, value in (raw or {}).items()})
+        try:
+            if self._room is None or self._room_store_id != cid:
+                self._reset_room()
+                room = pane_room.open_room()
+                if room is None:
+                    return MappingProxyType({})
+                self._room, self._room_store_id = room, cid
+            dv = self._room.store.read('PRAGMA data_version')[0][0]
+            seals_stamp = _seals_ledger_stamp()
+            mark = None if seals_stamp is _UNMARKED else (cid, dv, seals_stamp)
+            if (self._built_once and mark is not None and mark == self._room_data_mark
+                    and self._programs_cache is not None):
+                return self._programs_cache
+            raw = _drain_room_programs(self._room)
+            if raw is None:
+                self._reset_room()
+                return MappingProxyType({})
+            self._room_data_mark = mark
+            return MappingProxyType({core: _freeze(value) for core, value in raw.items()})
+        except pane_room.ROOM_READ_ERRORS:
+            self._reset_room()
+            return MappingProxyType({})
 
     def _lap(self):
         """Run one lap: skip full reads and reprojection when every tracked mark and quiet deadline stands."""

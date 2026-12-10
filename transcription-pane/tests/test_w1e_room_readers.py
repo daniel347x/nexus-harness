@@ -255,7 +255,12 @@ def test_L06_unknown_room_lifecycle_stays_visible_but_never_becomes_live_or_idle
     rows, _ = full(facade)
     assert sid in {row["executionId"] for row in rows}, "L06: unknown liveness must not hide a readable inventory row"
     evidence = evidence_rows(rig)["claude:" + sid]
-    assert evidence["live"] is False, "L06: native enrichment overrode Room's unknown lifecycle"
+    assert (
+        evidence["live"] is None
+        and evidence["phase"] == "unknown"
+        and evidence["turn_live"] is None
+        and evidence["process_kept"] is None
+    ), "L06: native enrichment overrode Room's unknown lifecycle"
     card, _ = facade.claude_list.card_for(sid)
     assert isinstance(card, dict) and session_card.phase(card) == "unknown"
 
@@ -924,15 +929,63 @@ def function_ast(text, name, owner=None):
                     include_attributes=False)
 
 
+_F2_LIVE_STATE_KEYS = ("turn_live", "settled", "process_kept", "projected")
+
+
+def _protected_function_ast(text, name, owner=None, transform=None):
+    """One function's AST, optionally transformed, for the BASE-equality checks below."""
+    tree = ast.parse(text)
+    body = (next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == owner).body
+            if owner else tree.body)
+    node = next(node for node in body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name)
+    if transform is not None:
+        transform(node)
+    return ast.dump(node, include_attributes=False)
+
+
+def _strip_f2_live_state_keys(function):
+    """Remove only W1-F2's four canonical orthogonal keys from _live_state's `keys` tuple."""
+    tuples = [node for node in ast.walk(function)
+              if isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "keys"
+              and isinstance(node.value, ast.Tuple)]
+    assert len(tuples) == 1, "E01: _live_state no longer carries one keys tuple"
+    present = [element.value for element in tuples[0].value.elts if isinstance(element, ast.Constant)]
+    for key in _F2_LIVE_STATE_KEYS:
+        assert key in present, f"E01: W1-F2's canonical _live_state key is missing: {key}"
+    tuples[0].value.elts = [element for element in tuples[0].value.elts
+                            if not (isinstance(element, ast.Constant) and element.value in _F2_LIVE_STATE_KEYS)]
+
+
+def _restore_legacy_facade_lifecycle_calls(function):
+    """Undo only the two contract-mandated facade call renames inside _project_card_state."""
+    facade_calls = [node for node in ast.walk(function)
+                    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and node.value.id == "facade"]
+    names = [node.attr for node in facade_calls]
+    assert "_lifecycle" not in names and "_ended" not in names, (
+        "E01: _project_card_state still calls a retired ClaudeFacade lifecycle oracle"
+    )
+    assert names.count("_lifecycle_word") == 1 and names.count("_terminal") == 1, (
+        "E01: _project_card_state must make exactly its two canonical facade call renames"
+    )
+    for node in facade_calls:
+        if node.attr == "_lifecycle_word":
+            node.attr = "_lifecycle"
+        elif node.attr == "_terminal":
+            node.attr = "_ended"
+
+
 def test_E01_protected_python_send_projections_and_browser_sources_are_untouched():
-    for path, owner, name in [
-        ("transcription-pane/claude_live.py", "ClaudeFacade", "_live_state"),
-        ("transcription-pane/claude_live.py", "ClaudeFacade", "_activity"),
-        ("transcription-pane/server.py", None, "_project_card_state"),
+    for path, owner, name, transform in [
+        ("transcription-pane/claude_live.py", "ClaudeFacade", "_live_state", _strip_f2_live_state_keys),
+        ("transcription-pane/claude_live.py", "ClaudeFacade", "_activity", None),
+        ("transcription-pane/server.py", None, "_project_card_state", _restore_legacy_facade_lifecycle_calls),
     ]:
         original = subprocess.check_output(["git", "show", f"{BASE}:{path}"], cwd=ROOT, text=True)
         current = (ROOT / path).read_text(encoding="utf-8")
-        assert function_ast(current, name, owner) == function_ast(original, name, owner), (
+        assert _protected_function_ast(current, name, owner, transform) == function_ast(original, name, owner), (
             f"E01: the protected Send projection changed: {name}"
         )
     result = subprocess.run(

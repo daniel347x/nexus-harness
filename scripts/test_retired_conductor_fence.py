@@ -21,6 +21,7 @@ from conductor_fence import (MUTATING_VERBS, ConductorHoldUnknown, conductor_hol
 from engine.meta import _lifecycle, index, rules
 from engine.store import FILE_NAME, Store
 from fixtures.w1_fixtures import T0, make_card1
+import oc_common
 
 P = "[ap:PROG01]"
 N = "agy-00000000-0000-4000-8000-000000000003"      # the program's current Conductor
@@ -371,7 +372,7 @@ def test_retired_self_forks_exit_five_via_room_before_any_host_fork(
     monkeypatch.setattr(oc_seat.oc_agy, "state", lambda *a: record)
     monkeypatch.setattr(oc_seat.oc_claude, "start", lambda *a, **kw: mutations.append("Claude fork"))
     monkeypatch.setattr(oc_seat.oc_agy, "fork", lambda *a, **kw: mutations.append("Neon fork"))
-    monkeypatch.setattr(oc_seat, "current_conductor", lambda *a: pytest.fail("No Workflowy authority fallback"))
+    monkeypatch.setattr(oc_common, "current_conductor", lambda *a: pytest.fail("No Workflowy authority fallback"))
     with pytest.raises(SystemExit) as stop:
         if backend == "antigravity":
             oc_seat._start_conductor_fork_agy(returns=[], note=None, env=env)

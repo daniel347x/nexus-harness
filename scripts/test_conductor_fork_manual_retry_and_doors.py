@@ -20,6 +20,7 @@ import pytest
 
 import conductor_fork_return
 import oc_agy
+import oc_common
 import oc_manager_fork
 import oc_seat
 import test_engine_switchboard as base
@@ -297,7 +298,7 @@ def test_adopted_antigravity_manual_self_call_transfers_and_non_adopted_stays_un
     monkeypatch.setattr(oc_agy, "deliver", lambda host, eid, gen, text, mid, stamp=None, **kw:
                         delivered.append({"eid": eid, "gen": gen, "prompt": text, "mid": mid, "stamp": stamp})
                         or {"completed": True, "message_uuid": mid, "original": text, "submitted": text})
-    monkeypatch.setattr(oc_seat, "current_conductor", fake_current_conductor)
+    monkeypatch.setattr(oc_common, "current_conductor", fake_current_conductor)
     monkeypatch.setattr(oc_seat, "root_is_quick", lambda p: False)
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: (AGY_CON, "conductor"))
 
@@ -485,7 +486,7 @@ def test_adopted_antigravity_manual_retry_goes_to_antigravity_not_opencode(file_
     monkeypatch.setattr(oc_agy, "deliver", lambda host, eid, gen, text, mid, stamp=None, **kw:
                         delivered.append({"eid": eid, "gen": gen, "prompt": text, "mid": mid, "stamp": stamp})
                         or {"completed": True, "message_uuid": mid, "original": text, "submitted": text})
-    monkeypatch.setattr(oc_seat, "current_conductor", fake_current_conductor)
+    monkeypatch.setattr(oc_common, "current_conductor", fake_current_conductor)
     monkeypatch.setattr(oc_seat, "root_is_quick", lambda p: False)
     monkeypatch.setattr(oc_seat, "stamp_sender", lambda: (AGY_CON, "conductor"))
     monkeypatch.setattr(oc_manager_fork, "start_conductor_return",

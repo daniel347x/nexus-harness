@@ -22,6 +22,7 @@ from claude_headless.client import Client, HostError
 from claude_headless.host import Host
 import oc_agy
 import oc_backend
+import oc_common
 import oc_landing
 import oc_seat
 import oc_socket_wait
@@ -752,7 +753,7 @@ def test_f4_cli_fork_base_conductor_self_fork_wait_forks_and_resume(tmp_path, mo
             async def fake_current_conductor(program):
                 return (cond_eid, 1) if program == "[ap:PROG01]" else None
 
-            monkeypatch.setattr(oc_seat, "current_conductor", fake_current_conductor)
+            monkeypatch.setattr(oc_common, "current_conductor", fake_current_conductor)
             monkeypatch.setenv("AGY_CONTEXT_EXECUTION_ID", cond_eid)
             monkeypatch.setenv("AGY_CONTEXT_BINDING", rig.bindings[cond_eid])
             monkeypatch.setenv("AGY_CONTEXT_HOST_SOCKET", str(rig.host.socket_path))

@@ -396,16 +396,76 @@ def test_standing_app_uses_declared_roles_and_room_health_not_a_cli_child(monkey
 
 
 def test_program_card_pause_cache_reads_room_not_private_tables(tmp_path, monkeypatch):
+    import sqlite3
+    from engine.store import FILE_NAME
     root = Path(__file__).resolve().parents[1]
     monkeypatch.syspath_prepend(str(root / "transcription-pane"))
     import pane_program_cards
-    pause = {"in_force": True, "since": T0, "by": "Dan"}
-    monkeypatch.setattr(pane_program_cards, "room_programs", lambda: {"PARITY": {"pause": pause}})
+    import pane_room
+    import program_cards
     cache = pane_program_cards._EnginePauseCache()
-    first, rows = cache.all_paused(tmp_path / "must-not-open", None)
-    assert dict(rows["PARITY"]) == pause
-    assert cache.all_paused(tmp_path / "must-not-open", None)[0] == first
+    # An absent store is a fail-closed empty answer that creates nothing on disk.
+    token0, empty = cache.all_paused(tmp_path / "must-not-open", None)
+    assert token0 == 0 and dict(empty) == {}
     assert not list(tmp_path.iterdir())
+    # One real isolated store carrying the canonical pause record the cards builder consumes.
+    pause = {"paused_at": "2026-12-06T23:00:00Z", "by": "Dan", "via": "cli", "why": "hold",
+             "ref": P, "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}
+    store = make_meta_store(programs=[{
+        "handle": P, "core": "PARITY", "root_id": "root-PARITY", "name": "Program PARITY",
+        "kind": "quick", "promoted": None, "status": "running", "registry": None, "conductor": None,
+        "conductor_n": None, "launched_by": None, "read_at": T0, "version": 1, "updated_at": T0,
+        "records": {"pause": pause, "card": {"state": "running", "at": T0 - 60}}}], now=T0)
+    db_path = tmp_path / "store" / FILE_NAME
+    try:
+        db_path.parent.mkdir()
+        store.backup(db_path)
+    finally:
+        store.close()
+    assert not hasattr(pane_program_cards, "sqlite3")
+    connects, opens, program_calls = [], [], []
+    real_connect = getattr(sqlite3, "connect")
+
+    def connect(*args, **kwargs):
+        connects.append((args, dict(kwargs)))
+        return real_connect(*args, **kwargs)
+
+    real_open = pane_room.open_room
+
+    def open_room(*args, **kwargs):
+        opens.append((args, dict(kwargs)))
+        return real_open(*args, **kwargs)
+
+    real_program = Room.program
+
+    def program(room, *args, **kwargs):
+        program_calls.append((args, dict(kwargs)))
+        return real_program(room, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(pane_room, "open_room", open_room)
+    monkeypatch.setattr(Room, "program", program)
+    try:
+        first, rows = cache.all_paused(db_path, None)
+        assert len(opens) == 1 and len(connects) == 1
+        assert "?mode=ro" in str(connects[0][0][0]) and connects[0][1].get("uri") is True, (
+            "the pause cache must read through Store.reader's one read-only connect"
+        )
+        assert any(args == (P,) and kw.get("index_only") is True for args, kw in program_calls), (
+            "the pause cache must read Room.program(index_only=True)"
+        )
+        assert rows["PARITY"]["in_force"] is True and rows["PARITY"]["by"] == "Dan"
+        # The unchanged store keeps the cached answer: no second open, connect or program read.
+        second, rows2 = cache.all_paused(db_path, None)
+        assert second == first and dict(rows2["PARITY"]) == dict(rows["PARITY"])
+        assert len(opens) == 1 and len(connects) == 1 and len(program_calls) == 1
+        # pauses() hands the caller's explicit meta_db_path through to the canonical cache.
+        monkeypatch.setattr(pane_program_cards, "_engine_pause_cache", cache)
+        owner = SimpleNamespace(pause_reader=program_cards.pauses, meta_db_path=db_path)
+        found = pane_program_cards.pauses(owner, None, None, None, core="PARITY")
+        assert found["PARITY"]["in_force"] is True and found["PARITY"]["by"] == "Dan"
+    finally:
+        cache._close_conn()
 
 
 def test_f2a_negative_static_contracts():
