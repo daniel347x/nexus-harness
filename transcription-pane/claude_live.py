@@ -44,7 +44,7 @@ from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
 from claude_headless import errors as host_errors, rows as host_rows  # noqa: E402
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
-from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
+from claude_headless.context import timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
 from claude_headless.catalog.rules import (in_window as host_in_window, is_kept as host_is_kept,
                                           LIST_WINDOW_DAYS)  # noqa: E402
@@ -118,12 +118,6 @@ def _run_project_through(source, sid, projector, *, stop=None, domain='rows'):
 # handing the honest partial index back; _settle passes its own absolute observer
 # deadline instead. The envelope's continuation cursor resumes the rest.
 DRAIN_BUDGET_SECONDS = 2.0
-
-# The pane's native window scan is a bounded reverse read of the generation's raw stream
-# for the last result frame; the reported window is the CLI's own modelUsage value.
-HOST_CONTEXT_TAIL_BYTES = 16 * 1024 * 1024
-HOST_CONTEXT_CHUNK_BYTES = 256 * 1024
-HOST_WINDOW_CACHE_FILES = 8
 
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
@@ -276,11 +270,11 @@ def _row_newer(lookup, held, held_record=None):
 
 
 _BASE_SESSION_FIELDS = (
-    'cwd', 'workspace', 'first_launched_at', 'account', 'context_windows', 'context_target',
+    'cwd', 'workspace', 'first_launched_at', 'account', 'context_target',
     'collection_threshold_seconds', 'collected_settled_age_seconds', 'durability',
 )
 _BASE_GENERATION_FIELDS = (
-    'run_dir', 'context_generation_started_at', 'last_completed_model_call', 'context', 'choices',
+    'run_dir', 'context_generation_started_at', 'choices',
     'model', 'effort', 'actual_model', 'actual_effort',
     'setting_control_pending', 'settings_mismatch', 'controls_effective',
     'settings_unverified', 'settings_unverified_disclosure',
@@ -327,7 +321,9 @@ def _card_to_record(card, base=None, *, now=None):
 
     Lifecycle phase, reasons and authority come strictly from card/1 and session_card (no shadow phase).
     ``base`` (the follower's held summary record for the same execution, when present) supplies only
-    complementary display/context metadata not carried by card/1 and never overrides card/1 lifecycle facts.
+    complementary generation-scoped host metadata not carried by card/1 and never overrides card/1 lifecycle
+    facts; card/1's own public account (never ``config_dir``), display, prompt drift and context displace any
+    stale base copies, and the retired window-learning fields are never carried.
     """
     if not isinstance(card, dict):
         return None
@@ -352,6 +348,21 @@ def _card_to_record(card, base=None, *, now=None):
         for key in _BASE_GENERATION_FIELDS:
             if key in base_dict:
                 out[key] = deepcopy(base_dict[key])
+
+    # Single-carrier card/1 facts win over any stale base copy: public account (never config_dir), the display
+    # fields, the neutral prompt drift, and the one context payload. The retired window-learning fields never
+    # ride along, so a base record cannot resurrect them.
+    if isinstance(card.get('account'), dict):
+        out['account'] = {key: value for key, value in card['account'].items()
+                          if key in ('label', 'identity', 'epoch')}
+    if isinstance(card.get('display'), dict):
+        for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+            if card['display'].get(key) is not None:
+                out[key] = card['display'][key]
+    drift_of = getattr(session_card, 'prompt_drift_of', None)
+    if drift_of is not None:
+        out['prompt_drift'] = drift_of(card)
+    out['context'] = deepcopy(card['context']) if isinstance(card.get('context'), dict) else None
 
     identity = card.get('identity') if isinstance(card.get('identity'), dict) else {}
     labels = dict(card.get('labels')) if isinstance(card.get('labels'), dict) else {}
@@ -939,7 +950,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._room_to_record,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, types a Conductor self-fork from Room's fork fields (fork labels, worker role, base number preserved) and never lets a non-Conductor's raw conductor role through, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; takes Room's promoted generation (a truthful 0 kept), public account, manager_session handle, display fields, neutral prompt drift and the one context payload as its only source, normalizes stamp codebook rows into host display roles, types a Conductor self-fork from Room's fork fields (fork labels, worker role, base number preserved) and never lets a non-Conductor's raw conductor role through, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
     # ]
     @staticmethod
     def _room_to_record(item: dict) -> dict:
@@ -975,8 +986,17 @@ class ClaudeList:
             role = item.get('kind') if item.get('kind') in display_roles else 'worker'
         if raw_role.strip() == 'conductor' and excluded:
             role = 'worker'
+        # Room's promoted session facts are the only source here: a typed generation (a truthful 0 stays 0), the
+        # public account keys, the display fields, the neutral drift and the one context payload. A Room that
+        # predates those keys simply carries none of them.
+        raw_gen = item.get('generation')
+        gen = raw_gen if type(raw_gen) is int and not isinstance(raw_gen, bool) else 0
+        raw_acct = item.get('account')
+        acct = ({key: value for key, value in raw_acct.items()
+                 if key in ('label', 'identity', 'epoch')}
+                if isinstance(raw_acct, dict) else {})
         out = {
-            'execution_id': sid, 'generation': 0, 'backend': 'antigravity' if is_agy else 'claude',
+            'execution_id': sid, 'generation': gen, 'backend': 'antigravity' if is_agy else 'claude',
             'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
             'role': 'Manager' if role == 'manager' else role,
             'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
@@ -986,8 +1006,18 @@ class ClaudeList:
                 ('program', item.get('program')), ('socket', item.get('socket')),
                 ('parent_seat', item.get('parent')), ('kind', item.get('kind')), ('title', title))
                 if v is not None},
-            'account': {}, '_room_state': rstate,
+            'account': acct, '_room_state': rstate,
         }
+        manager_session = item.get('manager_session')
+        if isinstance(manager_session, str) and manager_session.strip():
+            out['labels']['manager_session'] = manager_session.strip()
+        if isinstance(item.get('display'), dict):
+            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+                if item['display'].get(key) is not None:
+                    out[key] = item['display'][key]
+        out['prompt_drift'] = (list(item['prompt_drift'])
+                               if isinstance(item.get('prompt_drift'), (list, tuple)) else None)
+        out['context'] = deepcopy(item['context']) if isinstance(item.get('context'), dict) else None
         if is_fork:
             # Room's typed fork fields win over any host wire role: the row keeps the fork provenance and the
             # base Conductor number below, and can never be read as a Conductor slot.
@@ -1043,7 +1073,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._merge_room_host,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, never promotes a typed `conductor_fork` / `fork_source='conductor'` Room row, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
+    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; takes Room's typed generation, public account, manager_session handle, display fields, prompt drift and context as authoritative over a stale host record (a present-but-absent context clears the host copy), preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, never promotes a typed `conductor_fork` / `fork_source='conductor'` Room row, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
     # ]
     def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
         """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
@@ -1060,6 +1090,17 @@ class ClaudeList:
         out['backend'] = base_room['backend']
         if type(out.get('generation')) is not int:
             out['generation'] = 0
+        # Room's promoted facts are authoritative over a stale or absent host record: a typed generation (never
+        # regressing a real >= 1 to 0, a truthful 0 kept), the public account keys, and — when the key is present
+        # at all — the neutral drift and the one context payload, so a card without context clears a stale host
+        # copy. A Room that predates those keys carries none and the host record stands.
+        raw_gen = room_item.get('generation')
+        if type(raw_gen) is int and not isinstance(raw_gen, bool):
+            out['generation'] = raw_gen
+        raw_acct = room_item.get('account')
+        if isinstance(raw_acct, dict):
+            out['account'] = {key: value for key, value in raw_acct.items()
+                              if key in ('label', 'identity', 'epoch')}
         labels = dict(out.get('labels') or {})
         was_fork = (labels.get('kind') == 'fork' or labels.get('fork') is True
                     or host_rec.get('kind') == 'fork')
@@ -1093,6 +1134,19 @@ class ClaudeList:
         if room_item.get('title') and not labels.get('title'):
             labels['title'] = room_item['title']
         out['labels'] = labels
+        raw_ms = room_item.get('manager_session')
+        if isinstance(raw_ms, str) and raw_ms.strip():
+            labels['manager_session'] = raw_ms.strip()
+        if isinstance(room_item.get('display'), dict):
+            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+                if room_item['display'].get(key) is not None:
+                    out[key] = room_item['display'][key]
+        if 'prompt_drift' in room_item:
+            out['prompt_drift'] = (list(room_item['prompt_drift'])
+                                   if isinstance(room_item['prompt_drift'], (list, tuple)) else None)
+        if 'context' in room_item:
+            out['context'] = (deepcopy(room_item['context'])
+                              if isinstance(room_item['context'], dict) else None)
         out['_room_state'] = base_room['_room_state']
         lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
         out.update({key: base_room[key] for key in lifecycle})
@@ -1720,13 +1774,6 @@ class ClaudeList:
         todo.update(k for k in set(successors) | set(self.successors)
                     if successors.get(k) != self.successors.get(k) and k in admitted)
         self.successors = successors
-        known = dict(getattr(f.history, 'known_windows', {}))
-        f._learn_windows(self.rows[k] for k in todo if k in self.rows)
-        learned = {model for model, window in getattr(f.history, 'known_windows', {}).items()
-                   if known.get(model) != window}
-        if learned:
-            todo.update(k for k in admitted if k in self.rows and
-                        (self.rows[k].get('last_completed_model_call') or {}).get('model') in learned)
         if not self._places_complete and todo:
             legacy_todo = [k for k in todo if k in self.rows and not self._is_room_provenance(k)]
             if legacy_todo:
@@ -2007,7 +2054,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A successful coverage read stamps the observation time and the once-a-minute program drain keeps the running set current, retaining the prior cores on failure and never adding a second full inventory fill. A failed changed-session reconcile holds the cursor and names its concrete reason for the observation (cleared by the next clean lap), and a standing native-enrichment error earns one bounded refill retry a minute. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A successful coverage read stamps the observation time and the once-a-minute program drain keeps the running set current, retaining the prior cores on failure and never adding a second full inventory fill. A failed changed-session reconcile holds the cursor and names its concrete reason for the observation (cleared by the next clean lap), and a standing native-enrichment error earns one bounded refill retry a minute. A lap carrying any cc-/agy- event, including a coalesced session.context or a same-tx seat.ended, reloads that session's Room row and re-merges its single-carrier context with zero refill and zero host-summary poll. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -2893,7 +2940,7 @@ def _agy_url_epoch(raw_epoch):
 #   id=opc-pane@host_row_fields,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
+#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch and the manager_session handle in either numeric Manager-Session or [ap:...] form; never selector guesses login paths hashes or credentials.,
 # ]
 def host_row_fields(record, placed=None) -> dict:
     """Project record-derived sidebar fields and the generation's actual public login from a host summary.
@@ -2925,7 +2972,8 @@ def host_row_fields(record, placed=None) -> dict:
         fields['lineage'] = lineage
     if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
         fields['socket'] = record['socket']
-    if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}(?:-[a-z])?', labels['manager_session']):
+    if isinstance(labels.get('manager_session'), str) and re.fullmatch(
+            r'(?:[0-9]{1,6}(?:-[a-z])?|\[ap:[A-Za-z0-9]{4,16}\])', labels['manager_session']):
         fields['managerSession'] = labels['manager_session']
     from engine.meta.rules import fork_boundary_epoch
     fork_at = fork_boundary_epoch(record)
@@ -3364,7 +3412,6 @@ class ClaudeFacade:
         self.lock = self.control_lock  # compatibility seam: the Send/target lane, not history
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.evictable_handles = OrderedDict()
-        self.window_cache = OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
         self.summary_limit = summary_limit
         # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
@@ -4641,44 +4688,20 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._row_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): this generation's host-recorded last completed call (input + cache) over its recorded or already-learned window, from the inventory record in hand; never a transcript or stream read, so a closed Manager's figure is only what the host still holds.,
+    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): the ONE card/1.context / Room._session_data context payload for both Claude and Neon, measured occupancy over its reported window, or nothing at all when the state is unknown, pruned or unmeasured; never a host call, a learned window, a raw stream or a transcript read.,
     # ]
     def _row_context(self, record):
-        """{tokens, window, at} from the record's own last completed model call, else None."""
-        if execution_backend(record.get('execution_id'), record) == 'antigravity':
-            ctx = record.get('context')
-            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
-                window = ctx.get('reported_window')
-                return {'tokens': ctx['occupancy'],
-                        'window': window if type(window) is int and window > 0 else None,
-                        'at': timestamp_seconds(ctx.get('source_timestamp')) or ctx.get('as_of')}
+        """{tokens, window, at} from single-carrier card/1.context / Room._session_data['context'], else None."""
+        ctx = record.get('context') if isinstance(record, dict) else None
+        if not isinstance(ctx, dict) or ctx.get('state') != 'measured':
             return None
-        call = record.get('last_completed_model_call')
-        if not isinstance(call, dict) or call.get('generation') != record.get('generation'):
+        used = ctx.get('occupancy_tokens')
+        if type(used) is not int or isinstance(used, bool) or used < 0:
             return None
-        used = context_input_tokens(call.get('usage'))
-        if used is None:
-            return None
-        model = call.get('model')
-        windows = record.get('context_windows') if isinstance(record.get('context_windows'), dict) else {}
-        window = windows.get(model)
-        if not (type(window) is int and window > 0):
-            known = getattr(self.history, 'known_windows', None)
-            window = known.get(model) if isinstance(known, dict) else None
-        return {'tokens': used, 'window': window if type(window) is int and window > 0 else None,
-                'at': timestamp_seconds(call.get('measured_at'))}
-
-    def _learn_windows(self, records):
-        """Remember each model's CLI-reported context window from host records (display only)."""
-        known = getattr(self.history, 'known_windows', None)
-        if not isinstance(known, dict):
-            return
-        for record in records:
-            windows = record.get('context_windows') if isinstance(record, dict) else None
-            if isinstance(windows, dict):
-                for model, window in windows.items():
-                    if isinstance(model, str) and len(model) <= 128 and type(window) is int and window > 0:
-                        known[model] = window
+        window = ctx.get('window_tokens')
+        return {'tokens': used,
+                'window': window if type(window) is int and not isinstance(window, bool) and window > 0 else None,
+                'at': timestamp_seconds(ctx.get('measured_at'))}
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._order_records,
@@ -5305,8 +5328,6 @@ class ClaudeFacade:
             return None
         return total
 
-    # Bounded LRU of native window scans: (uuid, run_dir) -> (stdout signature, {model: window}).
-
     @staticmethod
     def _host_generation_cutoff(state):
         """The exact start of a host session's current generation.
@@ -5329,149 +5350,50 @@ class ClaudeFacade:
             return None
         return float(created) if created > 0 else None
 
-    @staticmethod
-    def _scan_result_windows(path, size):
-        """Bounded reverse scan of one raw stream for its latest result frame's windows."""
-        floor = max(0, size - HOST_CONTEXT_TAIL_BYTES)
-        base, buffer = size, b""
-        try:
-            with path.open("rb") as stream:
-                while True:
-                    candidates = buffer.split(b"\n")[:-1]
-                    for index in range(len(candidates) - 1, (-1 if base == 0 else 0) - 1, -1):
-                        line = candidates[index]
-                        if b'"modelUsage"' not in line:
-                            continue
-                        try:
-                            frame = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue
-                        if not isinstance(frame, dict) or frame.get("type") != "result":
-                            continue
-                        usage = frame.get("modelUsage")
-                        if not isinstance(usage, dict):
-                            continue
-                        windows = {}
-                        for model, detail in usage.items():
-                            window = detail.get("contextWindow") if isinstance(detail, dict) else None
-                            if isinstance(model, str) and type(window) is int and window > 0:
-                                windows[model] = window
-                        if windows:
-                            return windows
-                    if base <= floor:
-                        return None
-                    new_base = max(floor, base - HOST_CONTEXT_CHUNK_BYTES)
-                    stream.seek(new_base)
-                    chunk = stream.read(base - new_base)
-                    if not chunk:
-                        return None
-                    buffer = chunk + buffer
-                    base = new_base
-        except OSError:
-            return None
-
-    def _host_context_windows(self, state):
-        """The CLI's own reported context window per model, from the raw stream's result tail.
-
-        `modelUsage[model].contextWindow` is the actual window; a bounded reverse scan of
-        the current generation's stdout is read-only and stat-cached. Unknown (None) beats
-        an assumed 1M — the pane still shows measured tokens without a window. This
-        facade's cache uses short maps sections; the file scan stays outside them.
-        """
-        run_dir = state.get("run_dir") if isinstance(state, dict) else None
-        uuid = state.get("native_uuid") if isinstance(state, dict) else None
-        if not isinstance(run_dir, str) or not run_dir.startswith("/") or not isinstance(uuid, str):
-            return None
-        path = Path(run_dir) / "stdout.bin"
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        signature = (st.st_ino, st.st_size, st.st_mtime_ns)
-        key = (uuid, run_dir)
-        with self.maps_lock:
-            cached = self.window_cache.get(key)
-            if cached is not None and cached[0] == signature:
-                self.window_cache.move_to_end(key)
-                return cached[1]
-        windows = self._scan_result_windows(path, st.st_size)
-        with self.maps_lock:
-            self.window_cache[key] = (signature, windows)
-            self.window_cache.move_to_end(key)
-            while len(self.window_cache) > HOST_WINDOW_CACHE_FILES:
-                self.window_cache.popitem(last=False)
-        return windows
-
     # @beacon[
     #   id=opc-pane@ClaudeFacade.host_context_readout,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Host context for the pane: matching-generation host call first, else a bounded cutoff-checked native transcript read with the CLI's own modelUsage window; rides the first events page.,
+    #   comment=The pane's contextReadout from the ONE card/1.context / Room._session_data context payload for both Claude and Neon: a measured call for the current generation, or an honest unknown carrying the recorded window, reason and source; never a host call, a learned window, a raw stream or a transcript read; rides the first events page.,
     # ]
     def _host_context_readout(self, state, generation):
-        """The last completed model call for a host session: matching-generation snapshot first.
-
-        A host-recorded call for THIS generation is exact, so it wins outright. Otherwise the
-        native transcript is read through the shared bounded witness scan, cut off at the
-        exact generation start; a call from a previous generation is never borrowed, and an
-        unknown cutoff refuses rather than guesses. The window prefers the host-recorded
-        `context_windows`, else the CLI's own modelUsage value from the raw stream's result
-        tail. The figure arrives with the first page, independent of the durable-feed index.
-        """
-        if execution_backend(state.get('execution_id'), state) == 'antigravity':
-            ctx = state.get('context') if isinstance(state.get('context'), dict) else None
-            window = ctx.get('reported_window') if isinstance(ctx, dict) else None
-            window_tokens = window if type(window) is int and window > 0 else None
-            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
-                measured_at = timestamp_seconds(ctx.get('source_timestamp'))
-                if measured_at is None and type(ctx.get('as_of')) in (int, float):
-                    measured_at = float(ctx['as_of'])
-                inv = ctx.get('invocation') if isinstance(ctx.get('invocation'), dict) else {}
-                out = {
-                    'state': 'measured',
-                    'occupancy_tokens': ctx['occupancy'],
-                    'window_tokens': window_tokens,
-                    'measured_at': measured_at,
-                    'model': inv.get('model') or state.get('model'),
-                    'source': 'antigravity native invocation',
-                }
-                if isinstance(ctx.get('planning_reference'), dict):
-                    out['planning_reference'] = ctx['planning_reference']
-                if isinstance(ctx.get('advisory'), dict):
-                    out['advisory'] = ctx['advisory']
-                return out
-            return {
-                'state': 'unknown',
-                'occupancy_tokens': None,
+        """Single-carrier contextReadout from card/1.context / Room._session_data['context'] (Claude & Neon)."""
+        is_agy = execution_backend(state.get('execution_id'), state) == 'antigravity'
+        default_source = 'neon_host' if is_agy else 'claude_host'
+        ctx = state.get('context') if isinstance(state, dict) and isinstance(state.get('context'), dict) else None
+        raw_win = ctx.get('window_tokens') if ctx else None
+        window_tokens = raw_win if type(raw_win) is int and not isinstance(raw_win, bool) and raw_win > 0 else None
+        if (ctx is not None and ctx.get('state') == 'measured'
+                and type(ctx.get('occupancy_tokens')) is int and not isinstance(ctx.get('occupancy_tokens'), bool)
+                and (ctx.get('generation') is None or generation is None or ctx.get('generation') == generation)):
+            out = {
+                'state': 'measured',
+                'occupancy_tokens': ctx['occupancy_tokens'],
                 'window_tokens': window_tokens,
-                'reason': (ctx.get('reason') if isinstance(ctx, dict) and isinstance(ctx.get('reason'), str)
-                           else 'no completed native invocation yet'),
-                'source': 'antigravity native invocation',
+                'measured_at': timestamp_seconds(ctx.get('measured_at')),
+                'model': ctx.get('model'),
+                'message_id': ctx.get('message_id'),
+                'source': ctx.get('source') or default_source,
             }
-        record = {key: state.get(key) for key in ("execution_id", "generation", "role", "context_target")}
-        record["native_uuid"] = state.get("native_uuid")
-        windows = state.get("context_windows") if isinstance(state.get("context_windows"), dict) else None
-        try:
-            call = state.get("last_completed_model_call")
-            if not windows or (isinstance(call, dict) and call.get("model") not in windows):
-                observed = self._host_context_windows(state)
-                windows = {**(windows or {}), **(observed or {})} or None
-            if (isinstance(call, dict) and call.get("generation") == generation
-                    and isinstance(call.get("usage"), dict) and call["usage"]):
-                return self.history.context_report(
-                    call["usage"], call.get("measured_at"), record=record,
-                    source=call.get("source") or "host completed model call", windows=windows,
-                    model=call.get("model"), message_id=call.get("message_id"))
-            cutoff = self._host_generation_cutoff(state)
-            if cutoff is None:
-                return self.history._context_unavailable(
-                    record, "native-transcript",
-                    "no matching-generation host call and the generation cutoff is unknown")
-            return self.history.context_readout_for_uuid(
-                state.get("native_uuid"), cwd=state.get("cwd"), record=record,
-                windows=windows, not_before=cutoff)
-        except Exception as error:  # noqa: BLE001 — the context line never breaks the live page
-            return self.history._context_unavailable(record, "native-transcript", "context read failed: " + str(error)[:120])
+            if isinstance(ctx.get('planning_reference'), dict):
+                out['planning_reference'] = deepcopy(ctx['planning_reference'])
+            if isinstance(ctx.get('advisory'), dict):
+                out['advisory'] = deepcopy(ctx['advisory'])
+            return out
+        out = {
+            'state': 'unknown',
+            'occupancy_tokens': None,
+            'window_tokens': window_tokens,
+            'reason': (ctx.get('reason') if ctx and isinstance(ctx.get('reason'), str) and ctx.get('reason')
+                       else 'no measured model call in current generation'),
+            'source': (ctx.get('source') if ctx and isinstance(ctx.get('source'), str) and ctx.get('source')
+                       else default_source),
+        }
+        if ctx and isinstance(ctx.get('planning_reference'), dict):
+            out['planning_reference'] = deepcopy(ctx['planning_reference'])
+        if ctx and isinstance(ctx.get('advisory'), dict):
+            out['advisory'] = deepcopy(ctx['advisory'])
+        return out
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
