@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .store import Mail, WorkerWitness
+from .worker import MailWorker
 from .vocab import (
     InvalidEnvelope,
     InvalidRecipient,
@@ -12,6 +13,7 @@ from .vocab import (
 
 __all__ = [
     "Mail",
+    "MailWorker",
     "WorkerWitness",
     "MailError",
     "InvalidRecipient",

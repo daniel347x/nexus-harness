@@ -350,6 +350,7 @@ class Room:
             data = {"address": address, "canonical": f"role:{role}", "kind": "role", "status": status,
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
+                    "leg_id": None,
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
                     "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
                     f"nobody holds the {role}", "state_at": view.state_at if view else None,
@@ -379,7 +380,8 @@ class Room:
         data = {"address": address, "canonical": resolved.canonical, "kind": resolved.kind,
                 "status": resolved.status.value, "session": resolved.session, "state": state or "unknown",
                 "phase": phase or "unknown", "role": resolved.role, "program": resolved.program,
-                "socket": resolved.socket, "redirect": resolved.redirect, "reason": resolved.reason,
+                "socket": resolved.socket, "leg_id": resolved.leg_id,
+                "redirect": resolved.redirect, "reason": resolved.reason,
                 "state_at": resolved.holder_state_at, "state_source": resolved.holder_state_source,
                 "end_reason": resolved.end_reason}
         if resolved.holder:

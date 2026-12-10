@@ -1,0 +1,15 @@
+[Unit]
+Description=The Engine Room mail worker for antigravity (opencode-companion oc.sh mail_worker --runtime antigravity)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" mail_worker --runtime antigravity
+Nice=5
+ProtectSystem=full
