@@ -14,7 +14,8 @@ import uuid
 
 from engine.alloc import ConflictError
 from engine.meta import calling_session
-from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
+from engine.msg import (CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive,
+                        UnauthorizedAction)
 from engine.room import Room, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.store import Store, StoreError
@@ -163,6 +164,19 @@ def parser():
     batch_p.add_argument("action", choices=("settle",))
     batch_p.add_argument("--role", default="inbox")
     batch_p.add_argument("--batch-id", dest="batch_id", default=None)
+    census = verbs.add_parser("mail-census", parents=[common])
+    census.add_argument("--target-commit")
+    census.add_argument("--caller-witness-file")
+    census.add_argument("--out")
+    cutover_import = verbs.add_parser("mail-import-cutover", parents=[common])
+    cutover_import.add_argument("--dry-run", action="store_true")
+    cutover_import.add_argument("--apply", action="store_true")
+    cutover_import.add_argument("--target-commit")
+    cutover_import.add_argument("--caller-witness-file")
+    cutover_import.add_argument("--opencode-proof-file")
+    cutover_import.add_argument("--guard-receipt-file")
+    cutover_import.add_argument("--out")
+    verbs.add_parser("mail-cutover-status", parents=[common])
     return root
 
 
@@ -217,7 +231,8 @@ def dispatch(room, args):
         raise ValueError(f"--fresh is not supported for the index-only {verb} query")
     if fresh and verb == "health":
         raise ValueError("--fresh is not supported for the read-only health query")
-    if fresh and verb in _MAIL_VERBS:
+    if fresh and verb in _MAIL_VERBS and not (verb == "resolve" and a.get("as_state") is None):
+        # WO-5: address resolution keeps --fresh; only the mailbox resolve (--as) is refused it.
         raise ValueError(f"--fresh is not supported for the {verb} mailbox verb")
     if fresh and verb == "batch":
         raise ValueError("--fresh is not supported for the batch settle command")
@@ -309,6 +324,8 @@ def dispatch(room, args):
         return _mail_answer(room, a)
     if verb == "batch":
         return _batch_settle(room, a)
+    if verb in ("mail-census", "mail-import-cutover", "mail-cutover-status"):
+        return _mail_cutover(room, a, verb)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
 
@@ -412,6 +429,63 @@ def _batch_settle(room, args):
                                        log=lambda *a, **kw: None, publisher=lambda: None)
             settled.append({"batch_id": b["id"], "result": said})
     return room._answer(data={"role": role, "count": len(settled), "settled": settled})
+
+
+def _read_json_file(path_str, what):
+    """One JSON object from a file path; a missing or malformed file is the caller's invalid_argument."""
+    try:
+        payload = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{what}: {error}") from None
+    if not isinstance(payload, dict):
+        raise ValueError(f"{what}: expected one JSON object")
+    return payload
+
+
+def _write_out(path_str, payload):
+    """Write the full payload of a cutover query to ``--out``, creating its parents."""
+    if not path_str:
+        return
+    target = Path(path_str)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
+
+def _mail_cutover(room, args, verb):
+    """The three narrow W2-C commands: census, dry-run/apply import, and read-only status.
+
+    Every cutover function is reached through the module attribute so a test (or an operator) may swap one
+    observation seam without replacing the command."""
+    from dataclasses import asdict
+    from engine.msg import cutover
+
+    if verb == "mail-cutover-status":
+        return room._answer(data=cutover.cutover_status(room.store))
+    if verb == "mail-import-cutover" and args.get("dry_run") and args.get("apply"):
+        raise ValueError("pass at most one of --dry-run or --apply")
+    kwargs = {}
+    if args.get("target_commit"):
+        kwargs["target_commit"] = args["target_commit"]
+    if args.get("caller_witness_file"):
+        kwargs["caller_witnesses"] = _read_json_file(args["caller_witness_file"], "caller witness file")
+    if verb == "mail-census":
+        report = cutover.run_cutover_census(room.store, **kwargs)
+        payload = asdict(report)
+        _write_out(args.get("out"), payload)
+        if not report.ok:
+            blockers = sum(len(payload.get(name) or ()) for name in (
+                "blockers", "proc_blocking", "proc_unknown", "units_blocking",
+                "callers_untransitioned", "engine_once_blocking"))
+            return room._answer(data=payload, error=("cutover_blocked", f"{blockers} blocker(s)"))
+        return room._answer(data=payload)
+    if args.get("opencode_proof_file"):
+        kwargs["opencode_proof"] = _read_json_file(args["opencode_proof_file"], "OpenCode proof file")
+    if args.get("guard_receipt_file"):
+        kwargs["guard_receipt"] = _read_json_file(args["guard_receipt_file"], "guard receipt file")
+    summary = cutover.import_and_flip(room.store, dry_run=not bool(args.get("apply")), **kwargs)
+    payload = asdict(summary)
+    _write_out(args.get("out"), payload)
+    return room._answer(data=payload)
 
 
 def _mail_resolve(room, args):
@@ -554,6 +628,8 @@ def exit_code(answer):
     code = (answer.get("error") or {}).get("code")
     if code == "mail_not_live":
         return 75
+    if code == "cutover_blocked":
+        return 4
     if code == "invalid_argument":
         return 2
     if code in ("unknown_coverage", "unauthorized") or \
@@ -590,6 +666,39 @@ def present(answer, verb):
             lines.append(f"no matching programs · as of {at}")
     elif verb == "batch" and data:
         lines.append(f"batch settle ({data.get('role') or 'inbox'}) · {data.get('count', 0)} settled · as of {at}")
+    elif verb == "mail-census" and data:
+        lines.append(f"mail census · {'closed' if data.get('ok') else 'blocked'} · as of {at}")
+        lines.append(f"process senders {len(data.get('proc_blocking') or [])} · unknown "
+                     f"{len(data.get('proc_unknown') or [])} · witnessed "
+                     f"{len(data.get('proc_witnessed_set_aside') or [])}")
+        lines.append(f"units {len(data.get('units_blocking') or [])} blocking · wakes armed "
+                     f"{len(data.get('timers_armed') or [])}")
+        lines.append(f"callers {len(data.get('callers_untransitioned') or [])} untransitioned · engine_once "
+                     f"{len(data.get('engine_once_blocking') or [])} pending")
+        lines.append(f"census {data.get('census_sha256') or 'none'}")
+    elif verb == "mail-import-cutover" and data:
+        state = "live" if data.get("already_live") or data.get("phase") == "live" else (data.get("phase") or "unknown")
+        lines.append(f"mail cutover · {'dry run' if data.get('dry_run') else 'applied'} · {state} · as of {at}")
+        cohorts = data.get("cohorts") or {}
+        lines.append("cohorts · desk {d} · asks {a} · wakes {w} · digest {g} · strand notices {s}".format(
+            d=(cohorts.get("desk_deliveries") or {}).get("imported", 0),
+            a=(cohorts.get("asks") or {}).get("imported", 0),
+            w=(cohorts.get("desk_wakes") or {}).get("imported", 0),
+            g=(cohorts.get("sb_digest") or {}).get("imported", 0),
+            s=(cohorts.get("strands") or {}).get("notices", 0)))
+        lines.append(f"tables dropped {', '.join(data.get('tables_dropped') or []) or 'none'}")
+        lines.append(f"timers {len(data.get('timers_to_disable') or [])} to disable · "
+                     f"{len(data.get('timers_disabled') or [])} disabled · files retired "
+                     f"{len(data.get('files_retired') or [])}")
+    elif verb == "mail-cutover-status" and data:
+        lines.append(f"mail cutover · {data.get('cutover_state') or 'unknown'} · phase "
+                     f"{data.get('cutover_phase') or 'unknown'} · as of {at}")
+        lines.append(f"run {data.get('cutover_run_id') or 'none'} · flipped "
+                     f"{data.get('cutover_flipped_at') or 'never'}")
+        lines.append(f"census {data.get('cutover_census_sha256') or 'none'}")
+        lines.append(f"retired tables present: "
+                     f"{', '.join(data.get('retired_tables_present') or []) or 'none'} · non-sb pending intents "
+                     f"{data.get('engine_once_non_sb_pending', 0)}")
     elif verb == "allocator" and data:
         if "dry_run" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
@@ -733,7 +842,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import and close/hold/release-hold commands, with the same nine-key envelope. Only explicit command paths open writable stores, and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import and close/hold/release-hold commands, with the same nine-key envelope. Only explicit command paths open writable stores, and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. The narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -742,10 +851,14 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
+        writable = verb in ("close", "hold", "release-hold") or (
+            verb == "mail-import-cutover" and bool(getattr(args, "apply", False)))
+        room = Room.open_commands() if writable else Room.open()
         answer = dispatch(room, args)
     except MailNotLive as error:
         answer = _failure("mail_not_live", str(error))
+    except CutoverBlocked as error:
+        answer = _failure("cutover_blocked", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:
