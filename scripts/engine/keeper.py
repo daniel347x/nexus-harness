@@ -78,6 +78,7 @@ from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadl
 
 from .meta import Meta
 from .msg import Mail
+from .msg.store import adapt_desk_valid
 from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
@@ -196,7 +197,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -232,6 +233,7 @@ class Keeper:
         from . import desk as engine_desk
         from .seats import batch as seats_batch
         self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock,
+                         desk_valid=adapt_desk_valid(store, getattr(engine_desk, "delivery_valid", None)),
                          desk_mirror=getattr(engine_desk, "mirror_mail", None),
                          return_mirror=getattr(seats_batch, "on_mail_returned", None))
         self.seats.mail = self.mail
