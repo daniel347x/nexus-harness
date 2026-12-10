@@ -55,8 +55,9 @@ RUN = "DK-20261207-120000"
 def _make_desk_cfg(tmp_path: Path) -> dict:
     repo = Repo(tmp_path / "nexus")
     repo.init()
-    return {
+    cfg = {
         "nexus_data": str(repo.path),
+        "engine_store_path": str(tmp_path / "desk-store.sqlite3"),
         "state_dir": str(tmp_path / "desk-state"),
         "index_path": str(tmp_path / "index.sqlite3"),
         "fresh_days": 30,
@@ -66,6 +67,25 @@ def _make_desk_cfg(tmp_path: Path) -> dict:
             "proxy": {"model": "fake/proxy", "effort": "high", "context_target": 0.6},
         },
     }
+    from engine.desk import Desk
+
+    opened = Desk.open(cfg["engine_store_path"])
+    with opened.store.write("desk") as tx:
+        tx.execute("INSERT INTO desk_counters VALUES ('cutover_state',1,'live',?)"
+                   " ON CONFLICT(key) DO UPDATE SET value=1, text_value='live', updated_at_ms=excluded.updated_at_ms",
+                   (int(T0 * 1000),))
+    opened.close()
+    return cfg
+
+
+def _last_run(store, run_id: str | None = None) -> dict:
+    """The run row the CLI wrote, read straight from the store it was handed."""
+    if run_id is None:
+        rows = store.read("SELECT * FROM desk_runs ORDER BY started_at_ms DESC, run_id DESC LIMIT 1")
+    else:
+        rows = store.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))
+    assert rows, "no Desk run was written"
+    return dict(rows[0])
 
 
 def _desk_args(*words: str):
@@ -124,6 +144,14 @@ def _advance(s: Seats, now: float, **kwargs) -> str | None:
 
 def _disk_seated(tmp_path: Path) -> tuple[Seats, FakeBackend]:
     store = Store.open(tmp_path / "engine" / FILE_NAME)
+    # P2's live Desk gate: the same store carries the Desk schema and the exact live protocol.
+    from engine.desk import Desk
+
+    Desk(store)
+    with store.write("desk") as tx:
+        tx.execute("INSERT INTO desk_counters VALUES ('cutover_state',1,'live',?)"
+                   " ON CONFLICT(key) DO UPDATE SET value=1, text_value='live', updated_at_ms=excluded.updated_at_ms",
+                   (int(T0 * 1000),))
     backend = FakeBackend()
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
     s.hand_over("inbox", to=A, now=T0 - 60)
@@ -537,9 +565,9 @@ def test_late_wrapper_fails_its_claim_and_starts_no_seat(tmp_path, monkeypatch):
         engine_store=s.store,
     )
     assert rc != 0 and started == []
-    _, run = oc_desk.read_run(cfg)
+    run = _last_run(s.store)
     assert run["state"] == "withdrawn"
-    assert run["offer"] == {"role": "inbox", "batch": "B0001", "token": desk["token"], "run": run["run"]}
+    assert (run["offer_role"], run["offer_batch"], run["offer_token"]) == ("inbox", "B0001", desk["token"])
 
 
 def test_desk_run_that_loses_the_claim_starts_no_seat(tmp_path, monkeypatch):
@@ -565,7 +593,7 @@ def test_desk_run_that_loses_the_claim_starts_no_seat(tmp_path, monkeypatch):
         engine_store=s.store,
     )
     assert rc != 0 and called == []
-    assert oc_desk.read_run(cfg)[1]["state"] == "withdrawn"
+    assert _last_run(s.store)["state"] == "withdrawn"
 
 
 # ------------------------------------------------------------------ 10. Legacy tokenless offering row at activation
@@ -632,9 +660,10 @@ def test_claim_and_withdrawal_are_one_compare_and_set_and_exactly_one_wins(tmp_p
 
 # ------------------------------------------------------------------ 13. desk rule & desk finish on withdrawn run refuse
 
-def test_desk_rule_of_a_withdrawn_run_refuses_and_writes_nothing(tmp_path, monkeypatch, capsys):
-    """A withdrawn offered run refuses `desk rule` (exit 1, zero DR id, zero commit, zero steer, zero run.json write)
-    and refuses `desk finish` (exit 1, never marks finished or sends card notice). Hand-started runs skip the check."""
+def test_desk_rule_keeps_an_accepted_run_after_a_late_queue_withdrawal(tmp_path, monkeypatch, capsys):
+    """An accepted offer is the Desk's own run: `Desk.commit_ruling` transferred the proof durably, so a later
+    queue-side withdrawal no longer revokes it. `desk rule` and `desk finish` complete in the database and still
+    write nothing to Git. A run whose offer was never accepted is refused by the same gate (acceptance file)."""
     monkeypatch.delenv("OC_ENGINE_SENDS", raising=False)
     monkeypatch.setattr(oc_desk, "conversation_feed", lambda cfg, progs: "FEED")
     monkeypatch.setattr(oc_desk.records, "evaluate", lambda *a, **kw: _fake_eval_ok())
@@ -656,7 +685,8 @@ def test_desk_rule_of_a_withdrawn_run_refuses_and_writes_nothing(tmp_path, monke
     )
     assert rc == 0
     capsys.readouterr()
-    directory, run = oc_desk.read_run(cfg)
+    run = _last_run(s.store)
+    directory = oc_desk.run_dir(cfg, run["run_id"])
 
     # Mark the batch row withdrawn
     with queue.edit(s.store, "inbox") as doc:
@@ -666,37 +696,33 @@ def test_desk_rule_of_a_withdrawn_run_refuses_and_writes_nothing(tmp_path, monke
     draft_path = directory / "drafts" / "1.yaml"
     draft_path.write_text(formats._dump(_sample_draft("B0001.1")), encoding="utf-8")
     before_head = Repo(Path(cfg["nexus_data"])).head()
-    before_counters = oc_desk.read_json(Path(cfg["state_dir"]) / "counters.json")
-    before_run = oc_desk.read_json(directory / "run.json")
+    before_rulings = s.store.read("SELECT COUNT(*) FROM desk_rulings")[0][0]
     steered = []
 
     rc_rule = oc_desk.cmd_rule(
-        _desk_args("rule", "--run", run["run"], "--file", str(draft_path)),
+        _desk_args("rule", "--run", run["run_id"], "--file", str(draft_path)),
         cfg,
-        caller_details=_caller("desk", run["run"]),
-        steer_fn=lambda argv: steered.append(argv) or (0, "delivered"),
+        caller_details=_caller("desk", run["run_id"]),
+        steer_fn=lambda argv, on_dispatch=None: steered.append(argv) or (0, "delivered"),
         ingest=lambda c: {"exit": 0},
         db=object(),
         engine_store=s.store,
     )
-    assert rc_rule == 1
-    assert "offer withdrawn" in capsys.readouterr().out
+    assert rc_rule == 0, capsys.readouterr().out
     assert Repo(Path(cfg["nexus_data"])).head() == before_head
-    assert oc_desk.read_json(Path(cfg["state_dir"]) / "counters.json") == before_counters
-    assert oc_desk.read_json(directory / "run.json") == before_run
-    assert steered == []
+    assert before_rulings == 0 and len(s.store.read("SELECT ruling_id FROM desk_rulings")) == 1
+    assert len(steered) == 1 and "--record" in steered[0]
 
     rc_finish = oc_desk.cmd_finish(
-        _desk_args("finish", "--run", run["run"]),
+        _desk_args("finish", "--run", run["run_id"]),
         cfg,
-        caller_details=_caller("desk", run["run"]),
-        steer_fn=lambda argv: steered.append(argv) or (0, "delivered"),
+        caller_details=_caller("desk", run["run_id"]),
+        steer_fn=lambda argv, on_dispatch=None: steered.append(argv) or (0, "delivered"),
         engine_store=s.store,
     )
-    assert rc_finish == 1
-    assert "offer withdrawn" in capsys.readouterr().out
-    assert oc_desk.read_json(directory / "run.json")["state"] != "finished"
-    assert steered == []
+    assert rc_finish == 0, capsys.readouterr().out
+    assert _last_run(s.store, run["run_id"])["state"] == "finished"
+    assert len(steered) == 1   # a settled ruling sends once, and finish sends no notice here
 
     # Hand-started run (offer: None) skips confirm_offer and rules + finishes cleanly without touching any engine store
     cfg_hand = _make_desk_cfg(tmp_path / "hand")
@@ -708,25 +734,34 @@ def test_desk_rule_of_a_withdrawn_run_refuses_and_writes_nothing(tmp_path, monke
         start_seat=lambda kind, d, first, **kw: {"execution_id": "cc-hand"},
         caller_details=_caller(),
     ) == 0
-    hand_dir, hand_run = oc_desk.read_run(cfg_hand)
-    assert hand_run["offer"] is None
-    hand_draft = hand_dir / "drafts" / "1.yaml"
-    hand_draft.write_text(formats._dump(_sample_draft(hand_run["items"][0]["ref"])), encoding="utf-8")
-    assert oc_desk.cmd_rule(
-        _desk_args("rule", "--run", hand_run["run"], "--file", str(hand_draft)),
-        cfg_hand,
-        caller_details=_caller("desk", hand_run["run"]),
-        steer_fn=lambda argv: (0, "delivered"),
-        ingest=lambda c: {"exit": 0},
-        db=object(),
-    ) == 0
-    assert oc_desk.cmd_finish(
-        _desk_args("finish", "--run", hand_run["run"]),
-        cfg_hand,
-        caller_details=_caller("desk", hand_run["run"]),
-        steer_fn=lambda argv: (0, "delivered"),
-    ) == 0
-    assert oc_desk.read_run(cfg_hand, hand_run["run"])[1]["state"] == "finished"
+    from engine.desk import Desk
+
+    hand_desk = Desk.open(cfg_hand["engine_store_path"])
+    try:
+        hand_run = _last_run(hand_desk.store)
+        assert hand_run["offer_token"] is None and hand_run["offer_role"] is None
+        hand_ref = hand_desk.store.read("SELECT item_ref FROM desk_run_items WHERE run_id=?",
+                                        (hand_run["run_id"],))[0][0]
+        hand_dir = oc_desk.run_dir(cfg_hand, hand_run["run_id"])
+        hand_draft = hand_dir / "drafts" / "1.yaml"
+        hand_draft.write_text(formats._dump(_sample_draft(hand_ref)), encoding="utf-8")
+        assert oc_desk.cmd_rule(
+            _desk_args("rule", "--run", hand_run["run_id"], "--file", str(hand_draft)),
+            cfg_hand,
+            caller_details=_caller("desk", hand_run["run_id"]),
+            steer_fn=lambda argv, on_dispatch=None: (0, "delivered"),
+            ingest=lambda c: {"exit": 0},
+            db=object(),
+        ) == 0
+        assert oc_desk.cmd_finish(
+            _desk_args("finish", "--run", hand_run["run_id"]),
+            cfg_hand,
+            caller_details=_caller("desk", hand_run["run_id"]),
+            steer_fn=lambda argv, on_dispatch=None: (0, "delivered"),
+        ) == 0
+        assert _last_run(hand_desk.store, hand_run["run_id"])["state"] == "finished"
+    finally:
+        hand_desk.close()
 
 
 # ------------------------------------------------------------------ 14. Dead claimed wrapper asks host receipt, not run.json
@@ -911,42 +946,44 @@ def test_round2_1_normal_launch_reconcile_preserves_accepted_and_token_for_rule_
         )
     assert rc == 0
     assert len(seen_start) == 1 and seen_start[0]["message_uuid"]
-    directory, run = oc_desk.read_run(cfg)
-    assert run["offer"] == {"role": "inbox", "batch": "B0001", "token": token, "run": run["run"]}
+    run = _last_run(s.store)
+    directory = oc_desk.run_dir(cfg, run["run_id"])
+    assert (run["offer_role"], run["offer_batch"], run["offer_token"]) == ("inbox", "B0001", token)
     assert run["first_input_uuid"] == seen_start[0]["message_uuid"]
     _write_wrapper_result(offer_dir, rc, out.getvalue())
 
     # Reconcile settles the batch to Desk while preserving accepted, token, and run
     said = _advance(s, T0 + 902, spawn=spawn)
-    assert said == f"B0001 with the Desk: all 1 item ({run['run']}), none for the primary"
+    assert said == f"B0001 with the Desk: all 1 item ({run['run_id']}), none for the primary"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert (row["state"], row["desk"]["state"], row["desk"]["token"], row["desk"]["run"], row["desk"]["reconciled"]) == (
-        "desk", "accepted", token, run["run"], True)
+        "desk", "accepted", token, run["run_id"], True)
     assert queue.read(s.store, "inbox")["items"][str(ask)]["state"] == "desk"
 
-    # Subsequent confirm_offer (as gitwriter.drain will call) succeeds
-    assert batch.confirm_offer(s.store, run["offer"]) == "ok"
+    # Subsequent confirm_offer (the offer proof Seat keeps) succeeds
+    assert batch.confirm_offer(s.store, {"role": run["offer_role"], "batch": run["offer_batch"],
+                                        "token": run["offer_token"], "run": run["run_id"]}) == "ok"
 
     # Subsequent desk rule and desk finish both succeed
     draft_path = directory / "drafts" / "1.yaml"
     draft_path.write_text(formats._dump(_sample_draft("B0001.1")), encoding="utf-8")
     assert oc_desk.cmd_rule(
-        _desk_args("rule", "--run", run["run"], "--file", str(draft_path)),
+        _desk_args("rule", "--run", run["run_id"], "--file", str(draft_path)),
         cfg,
-        caller_details=_caller("desk", run["run"]),
-        steer_fn=lambda argv: (0, "delivered"),
+        caller_details=_caller("desk", run["run_id"]),
+        steer_fn=lambda argv, on_dispatch=None: (0, "delivered"),
         ingest=lambda c: {"exit": 0},
         db=object(),
         engine_store=s.store,
     ) == 0
     assert oc_desk.cmd_finish(
-        _desk_args("finish", "--run", run["run"]),
+        _desk_args("finish", "--run", run["run_id"]),
         cfg,
-        caller_details=_caller("desk", run["run"]),
-        steer_fn=lambda argv: (0, "delivered"),
+        caller_details=_caller("desk", run["run_id"]),
+        steer_fn=lambda argv, on_dispatch=None: (0, "delivered"),
         engine_store=s.store,
     ) == 0
-    assert oc_desk.read_run(cfg, run["run"])[1]["state"] == "finished"
+    assert _last_run(s.store, run["run_id"])["state"] == "finished"
 
 
 # ------------------------------------------------------------------ 18. Round-2 (2): live hung claimed wrapper past DESK_TIMEOUT
@@ -1144,3 +1181,114 @@ def test_wrapper_writes_started_stdout_stderr_and_exit_atomically(tmp_path, monk
     assert exit_info["code"] == 0
     assert '"format":"desk-run/1"' in stdout
     assert "--offer-token tok-123 --offer-role inbox --offer-batch B0001" in stderr
+
+
+# ------------------------------------------------------------------ D-2 Chain 1 r1 · WO-3 canonical JSON envelope
+
+def test_wo3_cmd_run_json_emits_canonical_desk_run_1_envelope(tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_desk, "conversation_feed", lambda _cfg, _programs: "FEED")
+    at = "2026-12-07T12:00:00Z"
+
+    def run_json(words, cfg, **kwargs):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc_desk.cmd_run(_desk_args(*words), cfg, caller_details=_caller(), **kwargs)
+        return rc, out.getvalue()
+
+    # (a) normal hand start: a canonical desk-run/1 record, classified accepted.
+    cfg = _make_desk_cfg(tmp_path / "hand")
+    hand_batch = tmp_path / "hand.json"
+    _write_json(hand_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "hand",
+                             "items": [{"ref": "B0001.1", "text": "Question?", "program": PROGRAM,
+                                        "sender": "Conductor", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(hand_batch), "--json"), cfg,
+                       start_seat=lambda kind, d, first, **kw: {"execution_id": "cc-hand"})
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "running"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "accepted" and outcome["items"] == [1]
+
+    # (a) normal offered start: the same envelope and an accepted outcome.
+    s, _backend = _disk_seated(tmp_path / "offered")
+    hold(s, ASK, at=T0)
+    assert _advance(s, T0 + 900) == "B0001 composed (1 item)"
+    spawn, _ = _record_spawn()
+    assert _advance(s, T0 + 901, spawn=spawn) is None
+    offered = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]
+
+    def start_offered(kind, d, first, **kw):
+        eid = kw["new_execution_id"]()
+        first(eid)
+        return {"execution_id": eid}
+
+    rc, out = run_json(("run", "--batch-file", str(Path(offered["dir"]) / "batch.json"), "--json",
+                        "--offer-token", offered["token"], "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "offered-cfg"), start_seat=start_offered,
+                       engine_store=s.store)
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "running"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "accepted" and outcome["items"] == [1]
+
+    # (b) claim_offer returns "none": exit 0, none accepted (never failed).
+    s2, _ = _disk_seated(tmp_path / "none")
+    hold(s2, ASK, at=T0)
+    assert _advance(s2, T0 + 900) == "B0001 composed (1 item)"
+    with queue.edit(s2.store, "inbox") as doc:
+        doc["batches"]["B0001"]["desk"] = {"state": "offering", "token": "wo3-none",
+                                           "refs": {"B0001.1": 1}}
+    none_batch = tmp_path / "none.json"
+    _write_json(none_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "engine",
+                             "items": [{"ref": "B0001.9", "text": "Question?", "program": PROGRAM,
+                                        "sender": "Conductor", "at": at}]})
+    started = []
+    rc, out = run_json(("run", "--batch-file", str(none_batch), "--json", "--offer-token", "wo3-none",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "none-cfg"),
+                       start_seat=lambda *a, **kw: started.append(1) or {"execution_id": "cc-never"},
+                       engine_store=s2.store)
+    assert rc == 0 and started == []
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "none accepted"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "none accepted"
+
+    # (c) SeatError exit 3: a record with why, classified not started.
+    from oc_claude import SeatError
+    s3, _ = _disk_seated(tmp_path / "seaterror")
+    hold(s3, ASK, at=T0)
+    assert _advance(s3, T0 + 900) == "B0001 composed (1 item)"
+    with queue.edit(s3.store, "inbox") as doc:
+        doc["batches"]["B0001"]["desk"] = {"state": "offering", "token": "wo3-quota",
+                                           "refs": {"B0001.1": 1}}
+    quota_batch = tmp_path / "quota.json"
+    _write_json(quota_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "engine",
+                              "items": [{"ref": "B0001.1", "text": ASK["text"], "program": PROGRAM,
+                                         "sender": "Conductor", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(quota_batch), "--json", "--offer-token", "wo3-quota",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "quota-cfg"),
+                       start_seat=lambda *a, **kw: (_ for _ in ()).throw(SeatError("No quota.")),
+                       engine_store=s3.store)
+    assert rc == 3
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["why"]
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "not started"
+
+    # (d) all-role-target early exit: exit 0, none accepted with the item's why preserved.
+    role_batch = tmp_path / "role.json"
+    _write_json(role_batch, {"format": "desk-batch/1", "batch": "B0001",
+                             "items": [{**TO_ALLOCATOR, "ref": "B0001.1", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(role_batch), "--json", "--offer-token", "wo3-role",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "role-cfg"))
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "none accepted"
+    entry = record["items"][0]
+    assert entry["ref"] == "B0001.1" and entry["accepted"] is False and "role target" in entry["why"]
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "none accepted" and "role target" in outcome["why"]

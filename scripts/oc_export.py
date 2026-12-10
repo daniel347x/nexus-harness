@@ -1794,7 +1794,7 @@ async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), runs one-time S10.2 receipt migration and drains pending foreground requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), advances non-pending active requests outside writer.lock, publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
+#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), drains pending foreground memory requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
 # ]
 def cmd_run(args) -> int:
     settings = load_settings()
@@ -1814,8 +1814,6 @@ def cmd_run(args) -> int:
     outcomes: list[Outcome] = []
     try:
         if mem_state is not None:
-            from memory import gitwriter
-            gitwriter.migrate_unsynced_runs_once(repo.path, mem_state)
             Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
 
         async def body(exporter: Exporter):
@@ -1830,10 +1828,7 @@ def cmd_run(args) -> int:
 
         outcomes = asyncio.run(with_source(repo, settings, body))
         if mem_state is not None:
-            from memory import gitwriter
-            gitwriter.advance_active(repo.path, mem_state)
             Exporter(repo, None, settings, memory_state_dir=mem_state).drain_pending()
-            gitwriter.advance_active(repo.path, mem_state, spawn_deliverers=False)
         print_outcomes(outcomes)
         failed = [o for o in outcomes if o.error]
         if failed:

@@ -39,12 +39,15 @@ def test_anthropic_routes_to_claude_everything_else_to_opencode():
         B.backend_for({"providerID": "anthropic"}, settings=s)
 
 
-def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_routes():
-    assert B.backend_for("quick-neon-xhigh", settings=S(OC_CLAUDE_BACKEND="opencode")) == "antigravity"
-    choice = B.native_quick_worker("quick-neon-xhigh")
-    assert (choice["model"], choice["effort"]) == ("gemini-4-neon", "xhigh")
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_host_only_neon_alias_does_not_install_a_provider_or_change_existing_routes(effort):
+    alias = f"quick-neon-{effort}"
+    assert B.backend_for(alias, settings=S(OC_CLAUDE_BACKEND="opencode")) == "antigravity"
+    choice = B.native_quick_worker(alias)
+    assert (choice["model"], choice["effort"]) == ("gemini-4-neon", effort)
     assert choice["launch"] == ["quick", "conductor"]
-    assert not (B.AGENT_DIR / "quick-neon-xhigh.md").exists()
+    assert not (B.AGENT_DIR / f"{alias}.md").exists()
+    assert choice == {**B.native_quick_worker("quick-neon-xhigh"), "effort": effort}
     assert B.backend_for("google/gemini-4-neon") == "opencode"
     assert B.backend_for("openrouter/google/gemini-4-neon") == "opencode"
     assert B.is_agy_handle("agy-12345678")
@@ -73,13 +76,22 @@ def test_antigravity_provider_routing_and_agy_launch_choice():
     assert B.agy_launch_choice("gemini-4-neon", None) == expected
     assert B.agy_launch_choice("gemini-4-neon", "xhigh") == expected
 
+    high = {**expected, "effort": "high", "variant": "high",
+            "agent": "quick-neon-high", "model_ref": "antigravity/gemini-4-neon#high"}
+    assert B.backend_for("antigravity/gemini-4-neon#high", settings=s_switch) == "antigravity"
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", "high") == high
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#high") == high
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#high", "high") == high
+    assert B.agy_launch_choice("gemini-4-neon", "high") == high
+
     with pytest.raises(SeatError, match="conflicts"):
         B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "high")
     for bad_model, bad_variant in (
-        ("antigravity/gemini-4-neon", "high"),
+        ("antigravity/gemini-4-neon", "low"),
+        ("antigravity/gemini-4-neon", "medium"),
         ("antigravity/gemini-4-neon", "max"),
         ("antigravity/gemini-4-neon", ""),
-        ("antigravity/gemini-4-neon#high", None),
+        ("antigravity/gemini-4-neon#low", None),
         ("antigravity/other-model", "xhigh"),
         ("google/gemini-4-neon", "xhigh"),
         ("anthropic/claude-opus-5-5", "xhigh"),
@@ -89,16 +101,25 @@ def test_antigravity_provider_routing_and_agy_launch_choice():
             B.agy_launch_choice(bad_model, bad_variant)
 
 
-def test_antigravity_inherited_level_is_normalized_but_explicit_levels_still_refuse(capsys):
-    chosen = B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="high")
+def test_antigravity_inherits_registered_levels_and_normalizes_only_unregistered_levels(capsys):
+    high = B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="high")
+    assert high["effort"] == high["variant"] == "high" and high["agent"] == "quick-neon-high"
+    assert capsys.readouterr().out == ""
+    chosen = B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="low")
     assert chosen["effort"] == chosen["variant"] == "xhigh"
     assert capsys.readouterr().out.splitlines() == [
-        "ℹ️ inherited thinking level 'high' is unsupported for antigravity/gemini-4-neon; using its supported level 'xhigh'."]
-    for model, variant in (("antigravity/gemini-4-neon", "high"),
-                           ("antigravity/gemini-4-neon#high", None)):
-        with pytest.raises(SeatError, match="thinking level 'high'.*not supported"):
+        "ℹ️ inherited thinking level 'low' is unsupported for antigravity/gemini-4-neon; using its supported level 'xhigh'."]
+    for model, variant in (("antigravity/gemini-4-neon", "low"),
+                           ("antigravity/gemini-4-neon#low", None)):
+        with pytest.raises(SeatError, match="thinking level 'low'.*not supported"):
             B.agy_launch_choice(model, variant, inherited_variant="xhigh")
+    assert B.agy_launch_choice("antigravity/gemini-4-neon", "high", inherited_variant="xhigh") == high
+    assert B.agy_launch_choice("antigravity/gemini-4-neon#high", inherited_variant="xhigh") == high
     assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", inherited_variant="high") == chosen
+    # an unregistered inherited level (`medium`, `max`) normalizes to the registered default, `xhigh`, as `low` does
+    for unregistered in ("low", "medium", "max"):
+        assert B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant=unregistered) == chosen
+    assert len(capsys.readouterr().out.splitlines()) == 3          # one explanation line per unregistered level
     assert B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="xhigh") == chosen
     assert capsys.readouterr().out == ""
 

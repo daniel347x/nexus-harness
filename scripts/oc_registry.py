@@ -342,19 +342,17 @@ def _state_edit(note, handle):
 #   id=oc-registry@state_pointer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh registry state "[ap:PROG]" [--target H] [--apply] (C4, for B1): writes program_interface.state into an existing root through node.edit with exact readback. Refuses unless the target is a direct root child titled ⚙️ ConductorState ·, and when two children carry that title; changes nothing else in the root note (sessions registry, policy and quick_history blocks). Dry run by default.,
+#   comment=oc.sh registry state "[ap:PROG]" [--target H] [--apply] writes only program_interface.state with exact readback after validating the one titled direct child through shared cached_children. One headings-only listing supports Dock and plain roots without child notes; completed and globally suppressed children are excluded by that shared view. Duplicate/missing titles and wrong targets still refuse even when a pointer is already bound. Dry run by default.,
 # ]
 async def state_pointer(wf, program, *, target=None, apply=False):
-    """{'program', 'target', 'before', 'changed', 'applied'}; a refusal raises RegistryError."""
+    """Validate the live titled child without fetching child notes, then preview or write the pointer."""
     from oc_archive_inventory import HandleIndex, inventory_row, title
-    from oc_common import note_json
-    reply = note_json(await wf.call("node", "scry", {"root_handle": program, "depth": 1, "allow_anchor_dock": True,
-                                                     "size_limit": 0}))
-    if not reply or reply.get("success") is False or not isinstance(reply.get("root"), dict):
-        raise RegistryError(f"refused: the root {program} could not be read: {str(reply)[:200]}")
-    root_id = reply["root"].get("id")
-    children = [inventory_row({**child, "parent_id": root_id, "note": None}) for child in reply.get("children") or []
-                if isinstance(child, dict)]
+    from oc_common import cached_children
+    try:
+        _, rows = await cached_children(wf, program)
+    except RuntimeError as error:
+        raise RegistryError(f"refused: the root {program} could not be read: {str(error)[:200]}") from error
+    children = [inventory_row({**child, "note": None}) for child in rows]
     named = [child for child in children if STATE_TITLE.match(title(child))]
     if len(named) > 1:
         raise RegistryError("refused: two root children are titled ⚙️ ConductorState ·: "

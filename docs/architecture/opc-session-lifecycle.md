@@ -61,8 +61,13 @@ stays `unknown`/`None`. Its single-rule companions are:
   A1 Fix 1: an unspawned Claude `launch_failed` (`generation == 0`, `has_run_dir` not
   `True`) reads `ended/launch_failed`, and an absent unoccupied Neon `done`/`attention`
   card with `native_id is None` reads `ended/no_native_id`.
-- `session_card.collection_bound(card, code)` is the canonical close bound;
-  `stalled_bound` remains a documented alias until `W1-G` retires `collector.py`.
+- `session_card.collection_bound(card, code)` is the sole canonical close bound.
+  W1-G removes the transitional alias alongside the host collector retirement at its join.
+- `session_card.may_close(card, mode="handover")` preserves current observation,
+  process readiness, active turns, pending inputs, retries, work and schedule coverage,
+  schedules, advisories, never-started jobs and holds. It bypasses only scheduled
+  recovery, background waits and the settlement/grace clock. Database/RPC `force`
+  remains distinct from the historical card mode `forced`.
 
 Unknown is never idle: a missing or malformed card, a non-current writer
 (`writer.stalled`/`writer.behind`), or `silent`/`not_offered`/`not_indexed` backend
@@ -82,7 +87,7 @@ flowchart LR
     RULES --> META["engine/meta · Meta.programs / _program_view / _session_view / _lifecycle_fix1_reclassify"]
     META --> ROOM["engine/room.py (Store.reader only) · programs / program(running=) / sessions(running=) / session(+accounting_owner,+assess) / holds / health"]
     SEATSQL["seats_tenures / seats_items / seats_duties / engine_heartbeat (read-only SQL)"] --> ROOM
-    ROOM --> CLI["oc.sh room · read questions and explicit allocator writes"]
+    ROOM --> CLI["oc.sh room · read questions and explicit allocator, close and hold commands"]
     PROC["scripts/proc_witness.py · stdlib /proc Z/X + boot_id"] --> HW["host.witness"]
     ROOM --> HOLD["Room.holds(program, session, index_only=True)<br/>answered envelope plus data.ok is True"]
     HOLD --> FENCE["conductor_fence: CLI mutations exit 5<br/>wait arm and each lap: handed over or honest unknown"]
@@ -102,6 +107,162 @@ when the store cannot open and no Conductor identity is known, an unclassified c
 passes through rather than locking out Managers, workers or operators. A known
 Conductor's false or unreadable hold always exits 5. Its own bound program supplies
 the hold scope, including new-root creation and self-resume before successor binding.
+
+## Close, handover and release (W1-G)
+
+`engine/meta/closes.py` owns `meta.closes`, independent of the rebuildable index's
+schema counter. One `(session_id, generation)` row retains its `close_id`, typed
+decider, admission, process absence and release checklist. A resumed generation
+does not replace an older stuck release. `Room.closes` and the session assessment
+read those rows without admitting a schema; only commands and the keeper write.
+
+```mermaid
+flowchart LR
+  K["Keeper.run_pass · 5 s"] --> C["Close.step · bounded 64-row pages"]
+  R["Room.close / hold / release_hold · explicit command store"] --> A["Close.admit · zero-slot admitted row"]
+  L["oc_launch · successor already bound"] -->|"retire predecessor; exclude calling ancestry"| D
+  L -->|"admit handover"| A
+  A --> DB[("meta_session_closes · PK session_id,generation")]
+  A -->|"Door injected: within per-runtime cap"| D["Door.close_session / retire_session"]
+  C --> DB
+  C --> P["session_card.assess / may_close · pure policy"]
+  C --> I["Meta close intake → seats/watch.reconcile"]
+  C -->|"queued admitted; injected futures"| D
+  D -->|"generation + close_id + mode + decider"| H["Host.close_session: Claude → close_task.admit<br/>Neon → Runtime.close → close_task.admit"]
+  H --> T["close_task.start / terminal / release_tick<br/>fresh gate at each signal"]
+  T --> W["Syncer.release_session_watches · direct 50 ms retirement"]
+  T --> N["natural exit: census, drain, lock cleanup, release"]
+  T -.->|"card/1 release and release.previous"| C
+  D -->|"handover only"| O["OpenCode shell DELETE + busy wake interrupt"]
+  DB -.-> Q["Room.closes / session / health · read-only"]
+  Q -.-> RA["oc_managers.reaping_health → server._reaping_status → paintReaping<br/>numeric/boolean projection; non-green on any fault"]
+```
+
+Only `terminating` rows with `absence_proved == 0` occupy teardown slots:
+at most four Claude and four Neon, with no mode exemption. Queued `admitted`
+rows, process-absent and release-stuck rows, seeds, and OpenCode retirement
+occupy zero slots. `Room.close` and `oc_launch` insert the zero-slot row;
+dispatch belongs to the keeper through its injected Door, or to `Close.admit`
+only when a Door is injected, and only while that native runtime is under its
+cap (OpenCode retirement is uncounted). `Close.step` polls the keeper's injected
+futures, bounded 64-row pages at a time, and never waits for a native exit.
+Automatic admission requires a current witness, complete work
+(`assessment.work.settled`), the class grace, no holds, watches or active close.
+An ineligible resident session whose code has a `collection_bound` is projected
+as `collection_blocked:<code>` with that bound, never `stalled:<code>`; a code
+with its own item and an unknown witness are left to their owners. A current
+card with unknown work can have no cached lifecycle value on a cold
+index. The bounded candidate page includes those unread lifecycle rows for
+honest collection diagnostics, without inferring settlement or bypassing the
+pure admission gates. A never-tasked
+Claude session whose only blocker is `background_level_unknown` gets one
+`Door.seed_readback` per work revision (at most four per pass), taking no
+termination slot. At 60 seconds a wedged teardown becomes `close_stuck` and
+frees its slot; outstanding release after 300 seconds becomes `release_stuck`.
+Release completes only after witnessed absence, an empty checklist and a
+witnessed `released_at`. Witness `watches` is normalized to stored `syncer_watch`.
+The Claude and Neon card writers publish the optional generation release
+checklist, including `previous` generations, through the existing Catalog and
+Meta card adapters. Close identity and preemption evidence survive card
+construction too. Historical cards without that evidence remain readable;
+absence alone never fabricates an empty checklist or a release time.
+The Catalog's internal derivation stamp is 4 (the public format is still
+`card/1`), so pre-activation Claude cards restage through the existing bounded
+background runner. Neon's existing 64-row warm-list slices mark only gone
+executions whose stored release is missing from an otherwise published card,
+then reuse the existing publisher; no second historical walk or startup
+blocking pass is added.
+
+`Door.close_session` sends the frozen request; `Host.close_session` routes Neon to
+`Runtime.close` and Claude to `close_task.admit`, and both read any durable
+receipt for idempotence first. With the session `command_lock` held, admission
+evaluates the pure `session_card.may_close` gate and stamps `close.state='closing'`;
+the request answers at the first native effect or preemption, without awaiting
+process exit. Native effects await the existing durability fence (`syncer.durable`
+or the runtime's `durable` seam). `close_task.start` and the native writers run the synchronous
+`close_task.preflight` on the fresh card after the durability fence immediately
+before each EOF, `SIGTERM` or `SIGKILL`, still under `command_lock`; a refusal is
+`close_preempted:<code>`, sends no signal and leaves `Close.step` to record
+`cancelled` with `finished_by='preempted'`.
+The engine's explicit `operator`, `handover` and `force` readmissions can retry
+a cancelled generation through the fresh live gate; an old preemption receipt
+is not a permanent refusal. Closing, exited and released receipts remain
+idempotent.
+`force`/`final`/`setup_cleanup` bypass gate refusals, and `force` stamps
+`operator_force_closed`; `handover` cancels scheduled recoveries and waits only
+after admission. An OpenCode session settles logically in every non-handover
+mode, with no shell deletion; only `handover` retires its shells, and
+`oc_launch` post-bind calls that retirement directly.
+An already-absent exact generation also durably ends its obsolete host
+collector `stalled:*` causes through the existing item owner. Meta's normal
+card intake then clears inherited stayed watch rows instead of reopening an
+unclosable cause. This sends no OS signal, changes no other generation's
+causes, and does not migrate the retained legacy wrappers.
+
+`close_task.terminal` keeps the natural-exit path (binding census, pipe drain,
+owner-lock cleanup and `release_tick`). `release_tick` calls
+`Syncer.release_session_watches` directly with a 50 ms budget and removes
+`syncer_watch` only when `remaining == 0`; it no longer polls `syncer.entries` or
+waits on `Syncer._tick`. An attached Syncer keeps its group durability mode: a slow
+cycle (over 5 s) marks `syncer_lag`/`durability_degraded` while the worker stays
+`running`; a dead worker gets at most three restarts in a rolling minute, and
+exhaustion publishes `state='unhealthy'`, `host_durability_unhealthy=True`, fails
+durability barriers with an explicit `OSError`, and still retires watches.
+Group cycles synchronize raw and channel files before the WAL; Reader and
+acceptance barriers still wait for that durability fence.
+The pre-existing `_start_mode` / `sync_switch` selector can explicitly choose
+inline mode for the next host start; `attach()` then returns no Syncer.
+`Syncer.durable` also synchronizes directly outside a run (during `starting` or
+`stopped`). Neither is a runtime escape from group durability: slow or failed
+group cycles never change to inline mode, and no retired fallback state remains.
+
+Retired-Conductor admission reads the successful `Room.holds` envelope's
+`data.ok is False` and only `handed_over` or `sealed`. Native handover uses the
+pure rule table above. OpenCode has no per-session OS process, so its separate
+retirement branch checks current turn, work, schedule, input and hold facts and
+the qualified 30-second self-resume-shell drain. Immediate post-bind retirement
+excludes the calling shell ancestry; failure preserves the already-bound successor
+receipt. The keeper is the level-triggered backstop, not a private host reaper.
+
+`Room.health()` reads `Meta.close_health()` (backed only by
+`Close.health_summary`) without ensure or native calls. `data.closes` carries
+`populated_by='w1-g'`, `closes_in_flight` (only `terminating` with
+`absence_proved == 0`, counted separately for Claude and Neon; OpenCode is always
+zero), list-shaped `close_stuck` and `release_stuck` receipts, and
+`host_durability` from the cached `health.syncer` witness (`status`, `unhealthy`,
+`syncer_lag`). Top-level `status` reads `degraded` while either list or a
+degraded/unhealthy durability witness exists, and `unknown` when the keeper is
+stale or missing or a non-terminal native close has no readable witness; with no
+active native close it can read `ok` while `host_durability.status` is still
+`unknown`, and the reaping projection below treats that as unavailable, never
+green. `oc_managers.reaping_health` joins those facts with the lifecycle
+resident/past-grace counts and the watch queue, projecting numeric `close_stuck`
+and `release_stuck`, boolean `host_durability_unhealthy` (true for degraded or
+unhealthy durability, or a non-empty unhealthy witness list), dict
+`closes_in_flight`, and `available`/`degraded` with a warning line;
+`transcription-pane/server.py:_reaping_status` calls it and
+`paintReaping` renders those numbers and booleans (never Room lists), staying
+non-green outside History while any fault or unavailable evidence exists.
+
+Existing by-hand closes stay compatible but outside this ledger: `oc.sh seat close`
+through `seat_turn.close` asks Claude's `close_input` or Neon's legacy `close`
+RPC, `oc_agy.close` uses that legacy branch, and `oc_claude.follow_up` uses
+`close_input` only to clear a blocked or usage-halted process before a resume.
+Those paths keep their host-side native effects and write no `meta_session_closes`
+row; `Close.step` refuses automatic or handover admission for a card already
+`closing`, so they are a compatibility boundary rather than a second authority.
+
+Sources: `scripts/engine/meta/closes.py:Close,Close.step,health_summary`;
+`scripts/session_card.py:may_close,collection_bound`; `scripts/engine/keeper.py:_close_pass`;
+`scripts/engine/door.py:Door.close_session,Door.retire_session,Door.begin_close`;
+`scripts/claude_headless/host.py:Host.close_session,Host.seed_readback`;
+`scripts/claude_headless/antigravity.py:Runtime.close`;
+`scripts/claude_headless/antigravity.py:Runtime._warm_backfill_slice`;
+`scripts/claude_headless/card_writer.py:claude_card,neon_card`;
+`scripts/claude_headless/close_task.py:admit,preflight,release_tick,terminal,retire_collection_items`;
+`scripts/claude_headless/syncer.py:release_session_watches,durability_health`;
+`scripts/engine/meta/items.py:project_closes`; `scripts/oc_managers.py:reaping_health`;
+`transcription-pane/server.py:_reaping_status`; `transcription-pane/static/sessions.js:paintReaping`.
 
 ## Send admission and delivery across the three runtimes
 
@@ -167,7 +328,7 @@ flowchart TD
 | Who decides `only_if_idle` admission | `session_card.may_send` over `claude_card` in `NativeSession.send` (N1); caller `claude_gate` | `session_card.may_send` over `neon_card` via `idle_blocker`, linearized in `Native.writer()`'s synchronous `pre_write_gate()` (zero `await`s before `stdin.write`); caller `agy_gate` | OpenCode's server admits; `run_opencode`'s own refusals are policy (an idle worker), never turn state |
 | A mid-turn message | admitted as a steer (`steer=True, only_if_idle=False`, native queue, next tool step); `only_if_idle=True` refuses `own_turn` | refused `own_turn` (`turn.state == 'in_progress'`) | admitted (`delivery: steer`, next step boundary) |
 | A background wait after the model's turn | admitted (`primary_turn_open` is false -> `turn.state == 'idle'`, episode closed) | `NEON_BG_PROMPT_SUPPORTED = True`: an idle own turn with consumed inputs and background work can admit another prompt while an earlier RPC remains open; wake/retry/readiness/currency gates still apply. An explicit `bg_prompt_supported=False` retains `bg_rpc_open`, but is not the default | admitted |
-| A wedged open episode with no background work | refused `episode_open` | refused `episode_open` (never `own_turn`; bounded by `QUIET` -> `stalled:own_turn` -> 48 h final bound) | n/a |
+| A wedged open episode with no background work | refused `episode_open` | refused `episode_open` (never `own_turn`; the close side projects `collection_blocked:own_turn` with `collection_bound`, 900 s quiet or 10 800 s busy, and writes no `stalled:` item) | n/a |
 | An unconsumed input | refused `pending_input` (`unconsumed_inputs > 0`, fail-closed on legacy cards lacking `unconsumed_inputs`) | refused `pending_input` (`unconsumed_inputs > 0` or `episode.consumed is False`, fail-closed on pre-H4 cards/records) | queued |
 | Pre-write wake or exit race | refused pre-input inside `command_lock` | caught by `Native.writer()`'s synchronous `pre_write_gate()` after the final `durable()` with zero `await`s before `stdin.write(raw)`: rolls back `receipt` & `control` (`not admitted, write_intent=False, possible_write=False`), writes zero stdin bytes, raises typed `SendBusy` (`own_turn`/`gone`/`closing`), and re-admits exact-match retries cleanly | n/a |
 
@@ -180,9 +341,16 @@ can then bound that input's reply before a later wake, without fabricating wire 
 `completed`. The old M9 measurement still records `verdict: "M9-B"` and deferred ACP replies;
 it is historical transport evidence, not the current default admission setting.
 
+Send admission and handover answer different questions: `may_send` can admit a qualified Neon
+parked background wait whose turn is idle but whose episode is open, while
+`may_close(mode='handover')` still enforces rule 6 and refuses `own_turn` whenever that episode
+is open. Only recovery, `wake_due`/background-wait and grace clauses are bypassed, so a parked
+wait with an active RPC stays send-admissible and is not handover-closeable until its episode
+closes.
+
 **Four different questions.** `session_card.phase` decides lifecycle; `oc_agy.socket_occupied`
 decides writer exclusion; `session_card.may_send` decides Send admission. A qualified parked
-background wait can be `waiting`, occupied, and send-admissible at the same time.
+background wait can be `waiting`, occupied and send-admissible at the same time.
 `Stop` is the only native hook that changes an already-running own turn to `idle`
 (setup initializes an unused generation idle). A completed planner response or `PostInvocation`
 without `Stop` leaves `own_turn='running'`, hence `turn.state='in_progress'` and `own_turn`

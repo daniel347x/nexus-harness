@@ -371,7 +371,6 @@ def test_session_card_is_pure_standard_library():
 
 def test_w1_f1_assessment_groups_and_pure_oracles():
     assert sc.LIVE_PHASES == frozenset({'starting', 'running', 'waiting', 'recovering'})
-    assert sc.stalled_bound is sc.collection_bound
     card = neon_card()
     before = copy.deepcopy(card)
     result = sc.assess(card, observed_at=10, now=12)
@@ -574,25 +573,25 @@ def test_p2_rev24_witnessed_nonready_and_unknown_owners_admit_the_terminal_act(m
     assert sc.may_close(neon_card(process={'state': 'unknown'}), mode='operator')['code'] == 'owner_uncertain'
 
 
-def test_p2_rev24_stalled_bounds_and_unknown_class_grace():
+def test_p2_rev24_collection_bounds_and_unknown_class_grace():
     assert sc.GRACE['unknown'] == 10800
     assert sc.FINAL_S == 172800
     assert sc.PAST_GRACE_SLACK == 300
     for code in ('pending_input', 'not_ready', 'own_turn'):
-        assert sc.stalled_bound(neon_card(), code) == sc.QUIET
-    assert sc.stalled_bound(neon_card(turn={'state': 'in_progress'}), 'own_turn') == sc.STALL_BUSY == 10800
+        assert sc.collection_bound(neon_card(), code) == sc.QUIET
+    assert sc.collection_bound(neon_card(turn={'state': 'in_progress'}), 'own_turn') == sc.STALL_BUSY == 10800
     for code in ('wake_due', 'retry'):
-        assert sc.stalled_bound(neon_card(), code) == sc.STALL_BUSY
-    assert sc.stalled_bound(neon_card(), 'advisory') == sc.GRACE['job']
-    assert sc.stalled_bound(neon_card(), 'schedule') is None
+        assert sc.collection_bound(neon_card(), code) == sc.STALL_BUSY
+    assert sc.collection_bound(neon_card(), 'advisory') == sc.GRACE['job']
+    assert sc.collection_bound(neon_card(), 'schedule') is None
     own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
-    assert sc.stalled_bound(neon_card(items=[own_item]), 'own_turn') is None
+    assert sc.collection_bound(neon_card(items=[own_item]), 'own_turn') is None
     unknown = neon_card(lifetime_class='unknown')
     assert sc.may_close(unknown, mode='automatic', now_mono=10900, boot_id=BOOT)['ok']
 
 
-def test_p2_rev26_phase_rules_reasons_and_stalled_bounds():
-    """P2 rev 2.6 §3.3: rule 4 unknown-owner exclusion, rule 7 absent-process reasons, and stalled_bound."""
+def test_p2_rev26_phase_rules_reasons_and_collection_bounds():
+    """Preserve the existing phase and collection-bound behavior under its sole canonical name."""
     assert sc._phase(neon_card(process={'state': 'unknown'}, turn={'state': 'in_progress'})) == ('unknown', 6)
     assert 'process ownership is unknown' in sc.phase_reasons(
         neon_card(process={'state': 'unknown'}, turn={'state': 'in_progress'}))
@@ -609,19 +608,19 @@ def test_p2_rev26_phase_rules_reasons_and_stalled_bounds():
     pending_obs = neon_card(process={'state': 'absent'}, work={'coverage': 'unknown'},
                             unknown=['observation', 'observation_pending'])
     assert sc._phase(pending_obs) == ('unknown', 9)
-    # stalled_bound('own_turn'): STALL_BUSY while turn is running or background work is active; QUIET otherwise.
+    # Collection bound: STALL_BUSY while a turn or background work is active; QUIET otherwise.
     for busy_changes in ({'turn': {'state': 'in_progress'}}, {'work': {'running': 1}},
                          {'work': {'wake': 'pending'}}, {'work': {'native_idle': False}}):
-        assert sc.stalled_bound(neon_card(episode={'state': 'open'}, **busy_changes), 'own_turn') == sc.STALL_BUSY
-    assert sc.stalled_bound(neon_card(episode={'state': 'open'}), 'own_turn') == sc.QUIET
-    assert sc.stalled_bound(neon_card(turn={'state': 'unknown'}), 'own_turn') == sc.QUIET
+        assert sc.collection_bound(neon_card(episode={'state': 'open'}, **busy_changes), 'own_turn') == sc.STALL_BUSY
+    assert sc.collection_bound(neon_card(episode={'state': 'open'}), 'own_turn') == sc.QUIET
+    assert sc.collection_bound(neon_card(turn={'state': 'unknown'}), 'own_turn') == sc.QUIET
     own_item = sc.item(AGY, 1, 'self_started_turn', raised_at=1.0)
-    assert sc.stalled_bound(neon_card(items=[own_item], turn={'state': 'in_progress'}), 'own_turn') is None
-    assert sc.stalled_bound(neon_card(items=[own_item], work={'running': 1}), 'own_turn') is None
+    assert sc.collection_bound(neon_card(items=[own_item], turn={'state': 'in_progress'}), 'own_turn') is None
+    assert sc.collection_bound(neon_card(items=[own_item], work={'running': 1}), 'own_turn') is None
     # Post-turn native_idle=None routes through unchanged may_close rule 8 -> wake_due -> STALL_BUSY (§4.8/§4.8.1).
     post_turn_unknown_idle = neon_card(work={'native_idle': None, 'coverage': 'unknown', 'wake': 'none', 'running': 0})
     assert sc.may_close(post_turn_unknown_idle, mode='operator')['code'] == 'wake_due'
-    assert sc.stalled_bound(post_turn_unknown_idle, 'wake_due') == sc.STALL_BUSY
+    assert sc.collection_bound(post_turn_unknown_idle, 'wake_due') == sc.STALL_BUSY
 
 
 # --------------------------------------------------------------------------------------------- the predicates (§3.3)

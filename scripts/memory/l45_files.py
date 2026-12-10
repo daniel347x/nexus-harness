@@ -1,23 +1,19 @@
-"""Claims and Desk rulings from pinned nexus-data Git snapshots, never writers."""
+"""Git-backed L4 claims and DB-backed L5 Desk rulings, never authoritative writers."""
 from __future__ import annotations
 
-from collections.abc import Iterable
 from copy import deepcopy
 from datetime import datetime
-import io
-import json
 import re
-import subprocess
 import time
-import yaml
 
-from memory import desk_records, edges, formats, quote, retention, store
+from engine.desk import Desk
+from memory import edges, formats, quote, retention, store
 from memory import l2_sessions as pages
 from memory.l3_nexus import GitRead
 from memory.labels import NY
 
-OPEN_CARDS_PATH = "memory/rulings/open-cards.json"
-RULING_ID_RE = re.compile(r"DR-(\d{4})(\d{2})(\d{2})-\d+")
+L5_PAGE_SIZE = 200
+L5_INCREMENTAL_PAGES = 5
 
 
 def edge(src, rel, dst, level, *, dst_level=None, how="declared", ts=None):
@@ -107,9 +103,9 @@ def claim_document(db, claim, topic, path, modified):
 #   id=opc-memory@ruling_document,
 #   slice_labels=opc-memory-time,opc-desk-rulings,
 #   kind=ast,
-#   comment=Builds current L5 ruling docs, summary and grill-note chunks (stripping notes from meta_json), and evidence edges at written.at while retaining current state and delivery metadata; no past ruling version is selected.,
+#   comment=Builds DB-backed L5 docs at desk:DR ids with the authoritative update clock; content fingerprints include current fate delivery and report metadata while immutable summary and grill text keep page_sha and existing vectors unchanged.,
 # ]
-def ruling_document(db, ruling, path, modified):
+def ruling_document(db, ruling, path=None, modified=0):
     meta = deepcopy({key: value for key, value in ruling.items() if key not in {"title", "notes"}})
     key, ts = "ruling:" + ruling["id"], pages.timestamp((ruling.get("written") or {}).get("at"))
     program = (ruling.get("item") or {}).get("program")
@@ -153,11 +149,12 @@ def ruling_document(db, ruling, path, modified):
         linked.append(edge(key, "see_also", "ruling:" + target.removeprefix("ruling:"), 5, dst_level=5, ts=ts))
     if program:
         linked.append(edge(key, "about", "program:" + program_ref(program), 5, ts=ts))
-    title, stamped_title = edges.cut_stamps(ruling["title"], key, 5)
+    title, stamped_title = edges.cut_stamps(ruling.get("title") or "", key, 5)
     linked.extend(stamped_title)
     doc = {"key": key, "level": 5, "author": "desk", "kind": "ruling",
            "title": title, "state": meta.get("state"), "program": program,
-           "path": path, "event_ts": ts, "modified_ts": modified, "meta_json": meta}
+           "path": path if path is not None else "desk:" + ruling["id"],
+           "event_ts": ts, "modified_ts": modified, "meta_json": meta}
     return pages.finish_doc(doc, chunks, linked)
 
 
@@ -166,9 +163,9 @@ def _ingest(args, cfg, level, *, repo=None):
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     own_watermark = f"l{level}_commit"
     previous = store.get_meta(db, own_watermark)
-    prefix = "memory/claims" if level == 4 else "memory/rulings"
+    prefix = "memory/claims"
     paths = reader.changed(previous, full=getattr(args, "full", False), roots=(prefix,))
-    pattern = r"memory/claims/[^/]+\.md" if level == 4 else r"memory/rulings/.+\.md"
+    pattern = r"memory/claims/[^/]+\.md"
     paths = [path for path in paths if re.fullmatch(pattern, path)]
     files = reader.read(paths)
     modified = reader.modified([path for path, text in files.items() if text is not None])
@@ -177,13 +174,9 @@ def _ingest(args, cfg, level, *, repo=None):
     for path, text in files.items():
         retained = []
         if text is not None:
-            if level == 4:
-                topic = formats.parse_topic_file(text)
-                built_docs = [claim_document(db, claim, topic, path, modified.get(path, 0))
-                              for claim in topic["claims"]]
-            else:
-                built_docs = [ruling_document(db, formats.parse_ruling_file(text),
-                                              path, modified.get(path, 0))]
+            topic = formats.parse_topic_file(text)
+            built_docs = [claim_document(db, claim, topic, path, modified.get(path, 0))
+                          for claim in topic["claims"]]
             for built in built_docs:
                 if retention.is_expired(level, built[0]["event_ts"], built[0].get("modified_ts"),
                                         now, cfg, admission=True):
@@ -205,9 +198,6 @@ def _ingest(args, cfg, level, *, repo=None):
         counts["deleted"] += len(vanished)
     if previous != reader.sha:
         store.set_meta(db, own_watermark, reader.sha)
-    other = store.get_meta(db, f"l{5 if level == 4 else 4}_commit")
-    if other == reader.sha and store.get_meta(db, "l45_commit") != reader.sha:
-        store.set_meta(db, "l45_commit", reader.sha)
     db.commit()
     return counts
 
@@ -222,183 +212,195 @@ def ingest_claims(args, cfg, *, repo=None):
     return _ingest(args, cfg, 4, repo=repo)
 
 
+def _desk_clocks(snap, rulings):
+    """Read SQL clocks alongside the legacy projection in the exact same page snapshot."""
+    ids = [r["id"] for r in rulings]
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    return {r["ruling_id"]: dict(r) for r in snap.read(
+        f"SELECT ruling_id, updated_at_ms, updated_seq FROM desk_rulings WHERE ruling_id IN ({marks})", ids)}
+
+
+def _delete_ruling(db, key):
+    """Remove a derived ruling, not another page's external appears_in stamp."""
+    if db.execute("SELECT 1 FROM docs WHERE key=?", (key,)).fetchone() is None:
+        return False
+    stamps = [dict(r) for r in db.execute(
+        "SELECT * FROM edges WHERE src=? AND rel='appears_in' AND dst<>?", (key, key))]
+    had_vectors = db.execute(
+        "SELECT 1 FROM vec JOIN chunks USING(chunk_id) JOIN docs USING(doc_id) WHERE key=? LIMIT 1",
+        (key,)).fetchone() is not None
+    db.execute("DELETE FROM edges WHERE src=? AND how='declared'", (key,))
+    store.delete_doc(db, key)
+    store.add_edges(db, stamps)
+    if had_vectors:
+        store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+    return True
+
+
+def _desk_watermark(db, identity, seq, chain):
+    store.set_meta(db, "l5_desk_store_id", identity)
+    store.set_meta(db, "l5_desk_seq", seq)
+    store.set_meta(db, "l5_desk_chain_hash", chain)
+
+
+def _begin_page(db):
+    # replace_document uses savepoints: give them an outer transaction so document
+    # writes and the page's progress marker cannot commit independently.
+    if not db.in_transaction:
+        db.execute("BEGIN")
+
+
+def _admit_rulings(db, rulings, clocks, cutoff, counts, *, seen=None):
+    for ruling in rulings:
+        rid = ruling["id"]
+        modified = clocks[rid]["updated_at_ms"]
+        if cutoff is not None and modified < cutoff:
+            counts["expired_skipped"] += 1
+            if seen is not None:
+                seen.discard(rid)
+            else:
+                counts["deleted"] += int(_delete_ruling(db, "ruling:" + rid))
+            continue
+        if seen is not None:
+            seen.add(rid)
+        built = ruling_document(db, ruling, modified=modified)
+        counts["documents" if replace_document(db, built) else "unchanged"] += 1
+
+
+class _DeskGenerationChanged(Exception):
+    """A restore changed a page's previously witnessed source prefix; reconcile again."""
+
+
+def _check_desk_prefix(desk, identity, seq, chain):
+    source_id, maximum, witness, _ = desk.seq_witness(seq)
+    if source_id != identity or maximum < seq or witness != chain:
+        raise _DeskGenerationChanged
+
+
+# @beacon[
+#   id=opc-memory@l5_reconcile_rulings,
+#   slice_labels=opc-memory,opc-desk-rulings,
+#   kind=ast,
+#   comment=Reconciles derived Desk L5 in four phases: retain a start witness and rebuild flag then keyset scan eligible rows then catch up the witnessed tail then atomically prune only Desk L5 and publish progress. Short source snapshots never span index writes; a second restore restarts the scan.,
+# ]
+def _rebuild_rulings(db, desk, cutoff):
+    """Reconcile eligible L5 Desk rows completely before pruning or advancing progress."""
+    for attempt in range(3):
+        counts = dict(mode="rebuild", documents=0, unchanged=0, deleted=0, expired_skipped=0)
+        # Phase 0: keep the prior watermark intact until Phase 3 commits.
+        with desk.store.read_snapshot():
+            identity, start_seq, _, start_chain = desk.seq_witness(0)
+        store.set_meta(db, "l5_desk_rebuild_in_progress", "1")
+        db.commit()
+        seen, cursor_ms, cursor_id = set(), 0, ""
+        try:
+            # Phase 1: full eligible population, with equal timestamps ordered by id.
+            while True:
+                with desk.store.read_snapshot() as snap:
+                    rulings = desk.eligible_page(
+                        cutoff or 0, after_ms=cursor_ms, after_id=cursor_id, limit=L5_PAGE_SIZE)
+                    clocks = _desk_clocks(snap, rulings)
+                if not rulings:
+                    break
+                last = clocks[rulings[-1]["id"]]
+                cursor_ms, cursor_id = last["updated_at_ms"], last["ruling_id"]
+                _begin_page(db)
+                _admit_rulings(db, rulings, clocks, cutoff, counts, seen=seen)
+                db.commit()
+            # Phase 2: changes that raced the eligible scan, including updates
+            # that moved behind its keyset cursor. Every page checks the prefix.
+            seq, chain = start_seq, start_chain
+            while True:
+                with desk.store.read_snapshot() as snap:
+                    _check_desk_prefix(desk, identity, start_seq, start_chain)
+                    _check_desk_prefix(desk, identity, seq, chain)
+                    rulings, end, end_chain, page_id = desk.changes_since(seq, limit=L5_PAGE_SIZE)
+                    clocks = _desk_clocks(snap, rulings)
+                    if page_id != identity or end_chain is None:
+                        raise _DeskGenerationChanged
+                if rulings:
+                    _begin_page(db)
+                    _admit_rulings(db, rulings, clocks, cutoff, counts, seen=seen)
+                    db.commit()
+                seq, chain = end, end_chain
+                if not rulings:
+                    break
+            # Phase 3: only Desk L5 rows, including pre-cutover Git paths.
+            _begin_page(db)
+            existing = {r[0] for r in db.execute(
+                """SELECT key FROM docs WHERE level=5
+                   AND (path LIKE 'desk:DR-%' OR path LIKE 'memory/rulings/%')""")}
+            for key in sorted(existing - {"ruling:" + rid for rid in seen}):
+                counts["deleted"] += int(_delete_ruling(db, key))
+            _desk_watermark(db, identity, seq, chain)
+            store.set_meta(db, "l5_desk_rebuild_in_progress", "0")
+            db.commit()
+            return {**counts, "store_id": identity, "seq": seq, "chain_hash": chain}
+        except _DeskGenerationChanged:
+            db.rollback()
+            # Previously committed pages are derived and safe to revisit. The
+            # flag still forces a complete reconciliation after interruption.
+            if attempt == 2:
+                raise RuntimeError("Desk source kept diverging during L5 reconciliation") from None
+        except BaseException:
+            db.rollback()
+            raise
+
+
 # @beacon[
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reads changed ruling files from pinned Git blobs through the shared parser, skipping sources past L5's configured retention window (default 730 days) and indexing summaries and load-bearing grill notes with owned evidence edges and an independent level-five watermark.,
+#   comment=Requires the live Desk protocol and reads only short read-only snapshot pages with SQL update clocks; incrementally commits nonce-chained witnesses per page or reconciles the full 730-day eligible L5 population in four phases after restore skew. Never reads Git or falls back to a second ruling store and never prunes authoritative rows.,
 # ]
-def ingest_rulings(args, cfg, *, repo=None):
-    return _ingest(args, cfg, 5, repo=repo)
-
-
-def _git(nexus, *args, check=True, binary=False, input_bytes=None):
-    result = subprocess.run(
-        ["git", "-C", str(nexus), "-c", "core.quotepath=false", *args],
-        input=input_bytes, capture_output=True, text=not binary, timeout=120)
-    if check and result.returncode:
-        stderr = result.stderr.decode("utf-8", "replace") if binary else result.stderr
-        raise RuntimeError(stderr.strip() or "nexus-data Git read failed")
-    return result.stdout
-
-
-def _batch_read_specs(nexus, specs: list[str], *, git_fn=None) -> list[bytes | None]:
-    """Read Git object specs in one git cat-file --batch process; missing or non-blob specs yield None."""
-    if not specs:
-        return []
-    runner = git_fn or _git
-    raw = runner(
-        nexus, "cat-file", "--batch", binary=True,
-        input_bytes=("".join(spec + "\n" for spec in specs)).encode("utf-8"),
-    )
-    stream = io.BytesIO(raw)
-    out: list[bytes | None] = []
-    for _ in specs:
-        header = stream.readline().decode("utf-8", "replace").rstrip("\n")
-        if not header or header.endswith(" missing"):
-            out.append(None)
-            continue
-        _, kind, size_text = header.split()
-        data = stream.read(int(size_text))
-        if stream.read(1) != b"\n":
-            raise RuntimeError("git cat-file returned an incomplete object")
-        out.append(data if kind == "blob" else None)
-    return out
-
-
-def parse_open_cards(text: str) -> list[str]:
-    """Parse memory/rulings/open-cards.json into a sorted, deduplicated list of DR-YYYYMMDD-NNN ids."""
-    data = json.loads(text)
-    if not isinstance(data, list) or any(not isinstance(item, str) or not RULING_ID_RE.fullmatch(item) for item in data):
-        raise ValueError("open-cards.json must be a JSON list of DR-YYYYMMDD-NNN ids")
-    return sorted(set(data))
-
-
-def render_open_cards(ids: Iterable[str]) -> bytes:
-    """Render deterministic UTF-8 JSON bytes for memory/rulings/open-cards.json."""
-    cleaned: set[str] = set()
-    for item in ids:
-        if not isinstance(item, str) or not RULING_ID_RE.fullmatch(item):
-            raise ValueError(f"invalid ruling id for open-cards.json: {item!r}")
-        cleaned.add(item)
-    return (json.dumps(sorted(cleaned), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-
-
-# @beacon[
-#   id=opc-memory@l5_read_open_cards,
-#   slice_labels=opc-memory,opc-desk-rulings,
-#   kind=ast,
-#   comment=Reads memory/rulings/open-cards.json at HEAD via one git cat-file --batch call; returns sorted active card ruling ids, or None when the kept list is absent at HEAD.,
-# ]
-def read_open_cards(nexus, *, git_fn=None) -> list[str] | None:
-    """Read committed memory/rulings/open-cards.json at HEAD; None when absent."""
-    blobs = _batch_read_specs(nexus, [f"HEAD:{OPEN_CARDS_PATH}"], git_fn=git_fn)
-    raw = blobs[0] if blobs else None
-    if raw is None:
-        return None
-    return parse_open_cards(raw.decode("utf-8"))
-
-
-def scan_open_card_ids(nexus, *, git_fn=None, errors=None) -> list[str]:
-    """Full HEAD scan via one ls-tree + one cat-file --batch returning sorted active card ruling ids."""
-    runner = git_fn or _git
-    raw = runner(nexus, "ls-tree", "-r", "-z", "HEAD", "--", "memory/rulings", binary=True)
-    entries: list[tuple[str, str]] = []
-    for item in raw.split(b"\0"):
-        if not item:
-            continue
-        meta, _, rel = item.partition(b"\t")
-        parts = meta.split()
-        if len(parts) < 3 or parts[1] != b"blob":
-            continue
-        path = rel.decode("utf-8", "replace")
-        if path.endswith(".md"):
-            entries.append((parts[2].decode("ascii"), path))
-    if not entries:
-        return []
-    unique_blobs = list(dict.fromkeys(blob for blob, _ in entries))
-    blob_data = dict(zip(unique_blobs, _batch_read_specs(nexus, unique_blobs, git_fn=runner)))
-    open_ids: set[str] = set()
-    for blob, path in entries:
-        data = blob_data.get(blob)
-        try:
-            if data is None:
-                raise RuntimeError(f"ruling not committed at HEAD: {path}")
-            ruling = formats.parse_ruling_file(data.decode("utf-8", "replace"))
-        except (ValueError, yaml.YAMLError, RuntimeError) as error:
-            if errors is None:
+def ingest_rulings(args, cfg, *, desk=None, repo=None):
+    """Ingest the sole Desk authority; repo is ignored, never a fallback source."""
+    owned = desk is None
+    if owned:
+        desk = Desk.reader(cfg.get("engine_store_path"))
+    try:
+        desk.require_live()
+        db = args.store
+        now = int(getattr(args, "now_ms", None) or time.time() * 1000)
+        cutoff = retention.cutoff_ms(5, now, cfg)
+        previous_id = store.get_meta(db, "l5_desk_store_id")
+        seq = int(store.get_meta(db, "l5_desk_seq", "0"))
+        chain = store.get_meta(db, "l5_desk_chain_hash")
+        rebuild = store.get_meta(db, "l5_desk_rebuild_in_progress")
+        identity, maximum, witness, _ = desk.seq_witness(seq)
+        incremental = (
+            not getattr(args, "full", False) and rebuild != "1" and previous_id == identity
+            and seq <= maximum and (seq == 0 or witness is not None and witness == chain))
+        if not incremental:
+            return _rebuild_rulings(db, desk, cutoff)
+        counts = dict(mode="incremental", documents=0, unchanged=0, deleted=0, expired_skipped=0)
+        chain = "0" * 64 if seq == 0 else chain
+        for _ in range(L5_INCREMENTAL_PAGES):
+            try:
+                with desk.store.read_snapshot() as snap:
+                    _check_desk_prefix(desk, identity, seq, chain)
+                    rulings, end, end_chain, page_id = desk.changes_since(seq, limit=L5_PAGE_SIZE)
+                    clocks = _desk_clocks(snap, rulings)
+                    if page_id != identity or end_chain is None:
+                        raise _DeskGenerationChanged
+            except _DeskGenerationChanged:
+                return _rebuild_rulings(db, desk, cutoff)
+            if not rulings and end == seq:
+                break  # A caught-up run performs zero index writes, including meta.
+            _begin_page(db)
+            try:
+                _admit_rulings(db, rulings, clocks, cutoff, counts)
+                _desk_watermark(db, identity, end, end_chain)
+                db.commit()
+            except BaseException:
+                db.rollback()
                 raise
-            errors.append({"path": path, "error": str(error)})
-            continue
-        rid = ruling.get("id")
-        if (ruling.get("outcome") in desk_records.CARDS
-                and ruling.get("state") == "active"
-                and isinstance(rid, str) and RULING_ID_RE.fullmatch(rid)):
-            open_ids.add(rid)
-    return sorted(open_ids)
-
-
-# @beacon[
-#   id=opc-memory@l5_update_open_cards_bytes,
-#   slice_labels=opc-memory,opc-desk-rulings,
-#   kind=ast,
-#   comment=Pure HEAD-based maintainer for memory/rulings/open-cards.json used by gitwriter rule and fate appliers: reads open-cards.json from HEAD (bootstrapping once via scan_open_card_ids when absent), adds or removes one card ruling id, and returns new deterministic JSON bytes or None when unchanged.,
-# ]
-def update_open_cards_bytes(repo, *, ruling_id: str, is_open_card: bool, git_fn=None) -> bytes | None:
-    """Compute updated memory/rulings/open-cards.json bytes from locked HEAD + one card ruling transition.
-
-    Pure function of HEAD (``repo``) and ``(ruling_id, is_open_card)``: safe to replay idempotently in S10.2
-    ``rule``/``fate`` appliers. Returns ``None`` when open-cards.json already exists at HEAD with identical bytes.
-    """
-    if not isinstance(ruling_id, str) or not RULING_ID_RE.fullmatch(ruling_id):
-        raise ValueError(f"invalid ruling id for open-cards.json: {ruling_id!r}")
-    current_text = repo.show(OPEN_CARDS_PATH)
-    if current_text is None:
-        ids = set(scan_open_card_ids(repo.path, git_fn=git_fn, errors=[]))
-        if is_open_card:
-            ids.add(ruling_id)
-        else:
-            ids.discard(ruling_id)
-        return render_open_cards(ids)
-    ids = set(parse_open_cards(current_text))
-    if is_open_card:
-        ids.add(ruling_id)
-    else:
-        ids.discard(ruling_id)
-    rendered = render_open_cards(ids)
-    return None if rendered == current_text.encode("utf-8") else rendered
-
-
-def bootstrap_open_cards_bytes(repo, *, git_fn=None) -> bytes | None:
-    """Pure HEAD check: return initial open-cards.json bytes from a full scan when absent, else None."""
-    if repo.show(OPEN_CARDS_PATH) is not None:
-        return None
-    return render_open_cards(scan_open_card_ids(repo.path, git_fn=git_fn, errors=[]))
-
-
-# @beacon[
-#   id=opc-memory@l5_bootstrap_open_cards,
-#   slice_labels=opc-memory,
-#   kind=ast,
-#   comment=One-time backfill helper submitting a durable seed request to commit memory/rulings/open-cards.json from a full HEAD scan when absent; skips writer lock when already committed.,
-# ]
-def bootstrap_open_cards(cfg, *, writer=None, git_fn=None) -> tuple[list[str], str | None]:
-    """Commit memory/rulings/open-cards.json once from a full HEAD read when absent; no-op when present."""
-    existing = read_open_cards(cfg["nexus_data"], git_fn=git_fn)
-    if existing is not None:
-        return existing, None
-    from memory.gitwriter import MemoryWriter
-    message = (
-        "memory · L5 · bootstrap open-cards.json\n\n"
-        "Reason: S10.3 one-time open-cards.json backfill\n"
-        "Level: 5\nWritten-By: desk open-cards bootstrap\n"
-    )
-    mw = writer or MemoryWriter(cfg["nexus_data"], cfg["state_dir"])
-    req = mw.submit("seed", "seed:open-cards", {"part": "open_cards", "message": message})
-    done = mw.complete(req["id"])
-    ids = (done.get("result") or {}).get("ids")
-    if ids is None:
-        ids = read_open_cards(cfg["nexus_data"], git_fn=git_fn) or []
-    commit = done.get("commit")
-    sha = None if commit in (None, "noop") else commit
-    return ids, sha
+            seq, chain = end, end_chain
+            if not rulings:
+                break
+        return {**counts, "store_id": identity, "seq": seq, "chain_hash": chain}
+    finally:
+        if owned:
+            desk.close()

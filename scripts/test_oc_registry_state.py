@@ -68,18 +68,21 @@ def test_the_pointer_edit_changes_one_line_and_nothing_else():
 
 
 class Root:
-    """The governed write path: node.scry depth 1, node.read and node.edit search/replace with readback."""
+    """The governed write path: one headings-only listing, root read and exact edit/readback."""
 
-    def __init__(self, children, note=POLICY + INTERFACE):
+    def __init__(self, children, note=POLICY + INTERFACE, *, dock=False):
         self.children, self.note, self.calls = children, note, []
+        self.name = "[ap:PROG01] P" + (" #wfy-ns" if dock else "")
+        self.reads = []
 
     async def call(self, family, verb, params):
         self.calls.append((family, verb, params))
-        if (family, verb) == ("node", "scry"):
-            assert params["depth"] == 1 and params["allow_anchor_dock"] is True
-            return json.dumps({"success": True, "root": {"id": ROOT_ID, "name": "[ap:PROG01] P", "note": self.note},
-                               "children": [{"id": i, "name": n, "note": t, "parent_id": ROOT_ID}
-                                            for i, n, t in self.children]})
+        if (family, verb) == ("glimpse", "run"):
+            assert params == {"root_handle": "[ap:PROG01]", "recursive": False, "descend_policy": "all",
+                              "allow_anchor_dock": True, "headings_only": True, "include_rows": True}
+            return json.dumps({"rows": [{"uuid": ROOT_ID, "name": self.name, "depth": 0}] +
+                                      [{"uuid": i, "name": n, "parent_id": ROOT_ID, "depth": 1}
+                                       for i, n, _ in self.children]})
         if (family, verb) == ("node", "edit"):
             assert self.note.count(params["note_search"]) == 1
             self.note = self.note.replace(params["note_search"], params["note_replace"], 1)
@@ -88,11 +91,13 @@ class Root:
 
     async def read_note(self, handle):
         assert handle == "[ap:PROG01]"
+        self.reads.append(handle)
         return "name", self.note
 
 
-def test_the_pointer_command_is_a_dry_run_until_apply_and_writes_only_the_pointer():
-    wf = Root([LIVE, HISTORY])
+@pytest.mark.parametrize("dock", [False, True], ids=["plain root", "Dock root"])
+def test_the_pointer_command_is_a_dry_run_until_apply_and_writes_only_the_pointer(dock):
+    wf = Root([LIVE, HISTORY], dock=dock)
     before = wf.note
     shown = asyncio.run(R.state_pointer(wf, "[ap:PROG01]"))
     assert shown == {"program": "[ap:PROG01]", "target": "[ap:STATE1]", "before": None, "changed": True, "applied": False}
@@ -101,6 +106,9 @@ def test_the_pointer_command_is_a_dry_run_until_apply_and_writes_only_the_pointe
     assert done["applied"] is True and wf.note.replace('  state: "[ap:STATE1]"\n', "", 1) == before
     again = asyncio.run(R.state_pointer(wf, "[ap:PROG01]", apply=True))
     assert again["changed"] is False and again["before"] == "[ap:STATE1]"
+    assert len([c for c in wf.calls if c[:2] == ("glimpse", "run")]) == 3
+    assert not [c for c in wf.calls if c[:2] == ("node", "scry")]
+    assert all(handle == "[ap:PROG01]" for handle in wf.reads)
 
 
 @pytest.mark.parametrize("children, target, refusal", [
@@ -123,6 +131,42 @@ def test_the_launch_writer_never_raises():
     wf = Root([LIVE])
     assert asyncio.run(R.write_state_pointer(wf, "[ap:PROG01]")) == "✅ state pointer: [ap:STATE1]"
     assert asyncio.run(R.write_state_pointer(wf, "[ap:PROG01]")) == "✅ state pointer: [ap:STATE1] (unchanged)"
+
+
+@pytest.mark.parametrize("children, target, refusal", [
+    ([HISTORY], None, "refused: no direct root child is titled"),
+    ([LIVE, ("s2", "[ap:STATE2] ⚙️ ConductorState · v1", STATE_OK)], None,
+     "refused: two root children are titled"),
+    ([LIVE, HISTORY], "[ap:HIST01]", "refused: [ap:HIST01] is not the direct root child"),
+])
+def test_bound_pointer_does_not_bypass_title_or_explicit_target_validation(children, target, refusal):
+    note = (POLICY + INTERFACE).replace("  schema_version: 1\n", '  state: "[ap:STATE1]"\n  schema_version: 1\n')
+    wf = Root(children, note=note)
+    with pytest.raises(R.RegistryError, match=refusal.replace("[", r"\[").replace("]", r"\]")):
+        asyncio.run(R.state_pointer(wf, "[ap:PROG01]", target=target, apply=True))
+    assert wf.note == note
+    assert len(wf.calls) == 1 and wf.calls[0][:2] == ("glimpse", "run")
+    assert not wf.reads
+
+
+@pytest.mark.parametrize("reply", [
+    {"success": False, "error": "The root is unavailable."},
+    {"rows": []},
+    {"rows": [{"depth": 0, "name": "No root UUID"}]},
+    {"rows": [{"depth": 0, "uuid": "one"}, {"depth": 0, "uuid": "two"}]},
+])
+def test_note_free_listing_failure_keeps_the_root_refusal_and_has_no_fallback(reply):
+    wf = Root([LIVE])
+
+    async def listing(family, verb, params):
+        wf.calls.append((family, verb, params))
+        assert (family, verb) == ("glimpse", "run")
+        return json.dumps(reply)
+
+    wf.call = listing
+    with pytest.raises(R.RegistryError, match=r"refused: the root \[ap:PROG01\] could not be read:"):
+        asyncio.run(R.state_pointer(wf, "[ap:PROG01]", apply=True))
+    assert len(wf.calls) == 1 and not wf.reads
 
 
 def test_demo2_slip_is_an_error_not_a_silent_read_of_the_history_copy():

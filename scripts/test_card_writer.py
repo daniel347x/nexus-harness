@@ -469,10 +469,10 @@ def test_neon_rev26_turn_episode_choices_and_delivery_faults():
     # active_response opens episode, never turn.state (row 10 / RECON class 5).
     unanswered = build_neon({**record, 'own_turn': 'idle', 'active_response': 'rpc-9'})
     assert unanswered['turn']['state'] == 'idle' and unanswered['episode']['state'] == 'open'
-    assert sc.phase(unanswered) == 'waiting' and sc.stalled_bound(unanswered, 'own_turn') == sc.QUIET
+    assert sc.phase(unanswered) == 'waiting' and sc.collection_bound(unanswered, 'own_turn') == sc.QUIET
     bg_wait = build_neon({**record, 'own_turn': 'idle', 'active_response': 'rpc-9', 'fully_idle': False,
                           'tasks': {'coverage': 'complete', 'items': [{'id': 't1', 'generation': 1}]}})
-    assert sc.phase(bg_wait) == 'waiting' and sc.stalled_bound(bg_wait, 'own_turn') == sc.STALL_BUSY
+    assert sc.phase(bg_wait) == 'waiting' and sc.collection_bound(bg_wait, 'own_turn') == sc.STALL_BUSY
     # Closed current-generation episode requires positive end_turn final_response (row 1).
     for bad_final in (None, {'stopReason': 'max_tokens'}, 'end_turn'):
         no_reply = build_neon({**record, 'final_response': bad_final})

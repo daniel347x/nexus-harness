@@ -181,8 +181,14 @@ def _seat_census(store, *, state=None, manager_transitions=None):
                    or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts)))
                    or neon_manager)
         if kind in ("desk", "proxy"):
-            phases = (row.get("phase"), session_card.effective_phase(
-                facts.get("card1"), watched_count=facts.get("watched") or 0))
+            card1 = facts.get("card1")
+            eff = session_card.effective_phase(
+                card1, watched_count=facts.get("watched") or 0)
+            phases = (
+                (eff,)
+                if (row.get("state") == "closed" and isinstance(card1, dict) and eff not in (None, "unknown"))
+                else (row.get("phase"), eff)
+            )
             active = (bool(row.get("busy")) or row.get("state") == "starting"
                       or any(phase in session_card.LIVE_PHASES for phase in phases)
                       or row["id"] in active_run_seats or unreadable_run)
@@ -224,11 +230,10 @@ def _preflight(store, state, checks, *, dry_run=False, manager_transitions=None)
 
 @contextmanager
 def _locks(repo, state):
-    """Canonical four-lock order; Repo lock methods return the owner rather than context managers."""
+    """Canonical four-lock order; run_lock is a context manager, lock returns its owner."""
     from memory.gitwriter import requests_lock
     with ExitStack() as stack:
-        repo.run_lock(wait=True)
-        stack.callback(repo.run_unlock)
+        stack.enter_context(repo.run_lock(wait=True))
         repo.lock(wait=True)
         stack.callback(repo.unlock)
         state.mkdir(parents=True, exist_ok=True)

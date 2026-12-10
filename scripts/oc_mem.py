@@ -34,6 +34,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from memory import config, edges, labels, quote, refs, search, store
+from engine.desk import CutoverNotLive
 from oc_common import prose_flag
 
 PIECES = {"l2_sessions": "A2", "l3_nexus": "A2", "l3_history": "P1", "l45_files": "A2", "embed": "B",
@@ -196,10 +197,10 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates all sources and keywords under ingest.lock, taken non-blocking (a second ingest, such as the Desk's level-5 child while the 15-minute timer runs, prints skipped and exits 0), applies immediate L1-L2 and hourly L3-L6 vectors across every needed level, advances covered source observations, prunes whole aged-out documents above L1 with pruned-level vectors/ refresh, and appends one line to ingest.log.,
+#   comment=Updates sources under the non-blocking ingest lock and records vector cadence and retention; L5 requires the live Desk protocol or returns TEMPFAIL 75 without fallback. Successful L5 coverage also trims old terminal Desk scratch using DB run state; every attempt is logged.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index every change now; apply vector cadence before recording covered pages."""
+    """Index current sources and trim covered scratch; record a pre-flip Desk TEMPFAIL as exit 75."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -275,12 +276,17 @@ def cmd_ingest(args, cfg):
             observed_args = argparse.Namespace(levels=sorted(covered_levels))
             observe_documents(args.store, observed_args, space=configured_space(cfg))
             if "retention_days" in cfg:
-                pruned = prune_expired(args.store, cfg, levels=sorted(covered_levels))
+                pruned = prune_expired(
+                    args.store, cfg, levels=sorted(covered_levels),
+                    trim_runs=(5 in covered_levels and 5 not in missing and not failed))
                 record["prune"] = pruned
                 if pruned["documents"]:
                     print("prune: " + json.dumps(pruned, ensure_ascii=False))
             record["missing_levels"] = missing
             record["exit_code"] = int(failed or explicit and bool(missing))
+        except CutoverNotLive as error:
+            record.update(cutover_not_live=True, exit_code=75, error=str(error))
+            print("ingest temporarily unavailable: " + str(error), file=sys.stderr)
         except Exception as error:
             record["error"] = f"{type(error).__name__}: {error}"
             record["exit_code"] = 1
@@ -322,9 +328,10 @@ def cmd_verify(args, cfg):
 #   id=opc-memory@status_data,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Collects memory status counts, watermarks, retention summary and last 10 ingest.log entries by reading the entire unbounded ingest.log into memory via read_text().splitlines()[-10:].,
+#   comment=Collects level counts and watermarks including integer l5_desk_seq with retention timer and embedding status; the last ten ingest entries still come from reading the entire ingest.log.,
 # ]
 def status_data(db, cfg):
+    """Report the Desk sequence separately from the retained Git and History watermarks."""
     from memory.codec import index_sizes
     from memory.spaces import configured_space
     space = configured_space(cfg)
@@ -358,7 +365,9 @@ def status_data(db, cfg):
         except ValueError:
             timers = {"text": buffer.getvalue().strip(), "exit_code": result}
     from memory import retention
-    return {"levels": levels, "watermarks": dict(db.execute("SELECT key,value FROM meta")),
+    watermarks = dict(db.execute("SELECT key,value FROM meta"))
+    return {"levels": levels, "watermarks": watermarks,
+            "l5_desk_seq": int(watermarks["l5_desk_seq"]) if "l5_desk_seq" in watermarks else None,
             "retention_days": retention.window_summary(cfg),
             "last_runs": last,
             "timers": timers, "embed_mode": store.get_meta(db, "embed_mode", "not built yet"),
@@ -476,9 +485,11 @@ def _summarize_watermarks(watermarks: dict) -> str:
     l2 = _fmt_ts(watermarks.get("l2_scan_at"), with_tz=False)
     if l2:
         parts.append(f"L2 {l2}")
-    commit = watermarks.get("l3_commit") or watermarks.get("l45_commit")
+    commit = watermarks.get("l3_commit") or watermarks.get("l4_commit") or watermarks.get("l45_commit")
     if commit:
         parts.append(f"nexus {str(commit)[:8]}")
+    if "l5_desk_seq" in watermarks:
+        parts.append(f"L5 desk seq {watermarks['l5_desk_seq']}")
     schema = watermarks.get("schema_version")
     enc = watermarks.get("vector_encoding")
     if schema or enc:
@@ -783,10 +794,10 @@ def cmd_selftest(args, cfg):
 #   id=opc-memory@main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches memory reads and ingest without implicit conversion; every command but compact and prune-misfiled-l2 first opens the index read-write through store.open_index (search, show and walk included: 'index cannot be opened', exit 1, when its open fails); compact and prune-misfiled-l2 run before that open so a copy proof cannot write live data or touch timers.,
+#   comment=Dispatches checkout-local memory commands without implicit conversion; ordinary reads still use open_index while compact and explicit L2 cleanup run before that open. Desk cutover unavailability maps to TEMPFAIL 75, never a fallback ruling read.,
 # ]
 def main(argv=None):
-    """Dispatch explicit conversion and cleanup before ordinary index open; keep timer ingest unchanged."""
+    """Dispatch explicit cleanup before index open and preserve the Desk's TEMPFAIL exit."""
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.command == "search" and args.top is not None and args.top < 1:
@@ -855,6 +866,9 @@ def main(argv=None):
             action = next((name for name in ("install", "on", "off") if getattr(args, name)), "status")
             return dispatch("units", action, args, cfg)
         return globals()["cmd_" + args.command](args, cfg)
+    except CutoverNotLive as error:
+        print("Desk temporarily unavailable: " + str(error), file=sys.stderr)
+        return 75
     except ValueError as error:
         print(f"bad input: {error}", file=sys.stderr)
         return 2

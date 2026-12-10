@@ -165,16 +165,17 @@ def test_prior_session_branches_on_antigravity_and_recognises_own_conductor_call
     assert r.fail >= 1 and "the Antigravity host cannot say" in out
 
 
-def test_conductor_route_and_check_agy_host(monkeypatch):
+@pytest.mark.parametrize("variant, expected", [(None, "xhigh"), ("xhigh", "xhigh"), ("high", "high")])
+def test_conductor_route_and_check_agy_host(monkeypatch, variant, expected):
     r, out = oc_preflight.Report(), io.StringIO()
     with redirect_stdout(out):
-        oc_preflight.conductor_route(r, "antigravity/gemini-4-neon", None)
+        oc_preflight.conductor_route(r, "antigravity/gemini-4-neon", variant)
     assert r.fail == 0 and r.antigravity and not r.opencode and not r.claude
-    assert "→ Antigravity — gemini-4-neon · xhigh" in out.getvalue()
+    assert f"→ Antigravity — gemini-4-neon · {expected}" in out.getvalue()
 
     r_bad, out_bad = oc_preflight.Report(), io.StringIO()
     with redirect_stdout(out_bad):
-        oc_preflight.conductor_route(r_bad, "antigravity/gemini-4-neon", "high")
+        oc_preflight.conductor_route(r_bad, "antigravity/gemini-4-neon", "low")
     assert r_bad.fail == 1 and r_bad.antigravity and "gemini-4-neon" in out_bad.getvalue()
 
     # All-Antigravity program does not treat OpenCode server problems as fatal
@@ -191,3 +192,26 @@ def test_conductor_route_and_check_agy_host(monkeypatch):
     with redirect_stdout(out_host):
         oc_preflight.check_agy_host(r)
     assert r.fail == 0 and "✅ Antigravity host" in out_host.getvalue()
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+@pytest.mark.parametrize("variant, model", [
+    ("", ""), ("", "antigravity/gemini-4-neon"), ("", "explicit suffix"), ("explicit variant", ""),
+])
+def test_native_alias_preflight_uses_its_registered_level(effort, variant, model):
+    r = oc_preflight.Report()
+    if variant:
+        variant = effort
+    if model == "explicit suffix":
+        model = f"antigravity/gemini-4-neon#{effort}"
+    oc_preflight.thinking_level_check(r, "worker", f"quick-neon-{effort}", variant, seat=False, model=model)
+    assert r.fail == 0 and r.antigravity
+
+
+@pytest.mark.parametrize("variant, model", [
+    ("xhigh", ""), ("", "antigravity/gemini-4-neon#xhigh"), ("low", ""),
+])
+def test_native_high_alias_preflight_still_rejects_a_different_or_unregistered_level(variant, model):
+    r = oc_preflight.Report()
+    oc_preflight.thinking_level_check(r, "worker", "quick-neon-high", variant, seat=False, model=model)
+    assert r.fail == 1 and r.antigravity

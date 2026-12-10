@@ -60,6 +60,39 @@ def seats(program, ladder="builders"):
     return [row["seat"] for row in program["ladders"][ladder]["seats"]]
 
 
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_native_levels_resolve_independently_in_both_launch_modes(agents, effort):
+    catalog = compile.SeatCatalog(agents)
+    alias = f"quick-neon-{effort}"
+    declared = {"agent": alias, "seat": f"gemini-4-neon@{effort}",
+                "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": ["quick", "conductor"]}
+    for name in (alias, f"neon-{effort}", f"gemini-4-neon@{effort}"):
+        assert catalog.resolve(name) == [declared]
+        for mode in ("quick", "conductor"):
+            assert catalog.resolve(name, launch=mode) == [{**declared, "launch": mode}]
+
+
+def test_provider_families_name_each_native_model_once_however_many_aliases_it_has(agents, monkeypatch):
+    """Unit 2 Neon `high`: quick-neon-xhigh and quick-neon-high are two aliases of one model. Its family prefix is
+    listed once in provider_families and in the catalog table (it was appended once per alias)."""
+    import oc_allocator
+    import oc_backend
+
+    def neon(*efforts):
+        return {f"quick-neon-{effort}": {"backend": "antigravity", "model": "gemini-4-neon", "effort": effort,
+                                         "family": "neon"} for effort in efforts}
+
+    monkeypatch.setattr(oc_backend, "native_quick_workers", lambda: neon("xhigh"))
+    one_alias = oc_allocator.provider_families()
+    monkeypatch.setattr(oc_backend, "native_quick_workers", lambda: neon("xhigh", "high"))
+    two_aliases = oc_allocator.provider_families()
+    assert two_aliases == one_alias                      # a second alias of one model adds nothing
+    assert two_aliases["neon"].count("antigravity/gemini-4-neon") == 1
+    assert all(len(prefixes) == len(set(prefixes)) for prefixes in two_aliases.values())
+    table = compile.SeatCatalog(agents).table
+    assert table.count(("antigravity/gemini-4-neon", "neon")) == 1 and len(table) == len(set(table))
+
+
 def test_native_alias_compiles_conductor_and_quick_launch_modes(statements, agents):
     import oc_backend
 

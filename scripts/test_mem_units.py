@@ -186,7 +186,6 @@ def nexus(tmp_path):
 
 
 def test_nexus_files_replace_only_the_old_line_and_are_idempotent(nexus):
-    from memory.formats import read_modes
     from oc_export_layout import REPO_README
 
     repo, cfg = nexus
@@ -196,26 +195,17 @@ def test_nexus_files_replace_only_the_old_line_and_are_idempotent(nexus):
     repo.add(["README.md"])
     repo.commit("fixture with the old README line\n")
     result = units.write_nexus_files(cfg)
-    assert result["desk_modes_commit"] and result["readme_commit"]
+    # P3 retired the desk-modes seed part: the seed request now carries the readme alone.
+    assert result["desk_modes_commit"] is None and result["readme_commit"]
     assert repo.show("README.md") == old_readme.replace(units.OLD_README_LINE, new_line)
     assert repo.show("memory/README.md") == units.MEMORY_README
-    assert read_modes(repo.show("memory/desk-modes.yaml")) == {
-        "default": {"bar": [1, 2], "grill": "auto"}, "programs": {},
-    }
-    assert repo.git("log", "-2", "--format=%s").splitlines() == [
-        "memory · README", "memory · desk-modes · default · bar 1,2 · grill auto",
-    ]
+    assert repo.show("memory/desk-modes.yaml") is None
+    assert repo.git("log", "-1", "--format=%s").strip() == "memory · README"
     assert repo.git("show", "--format=", "--name-only", result["readme_commit"]).splitlines() == [
-        "README.md", "memory/README.md", "memory/rulings/open-cards.json",
+        "README.md", "memory/README.md",
     ]
-    assert repo.git("show", "--format=", "--name-only", result["desk_modes_commit"]).splitlines() == [
-        "memory/desk-modes.yaml",
-    ]
-    for sha in (result["desk_modes_commit"], result["readme_commit"]):
-        assert repo.git("show", "-s", "--format=%an", sha).strip() == "nexus-data memory"
-        message = repo.git("show", "-s", "--format=%B", sha)
-        assert "Reason: piece E of [ap:31RYU5]" in message
-        assert "\nLevel: -\nWritten-By: piece E · quick-sol61-fast-xhigh " in message
+    assert repo.git("show", "-s", "--format=%an", result["readme_commit"]).strip() == "nexus-data memory"
+    assert "Reason: piece E of [ap:31RYU5]" in repo.git("show", "-s", "--format=%B", result["readme_commit"])
     head = repo.head()
     assert units.write_nexus_files(cfg) == {
         "desk_modes_commit": None, "readme_commit": None, "root_readme": "the agreed line is already current",
@@ -264,7 +254,8 @@ def test_nexus_files_use_only_the_injected_writer(nexus):
 
     head = repo.head()
     result = units.write_nexus_files(cfg, writer=FakeWriter())
-    assert result["desk_modes_commit"] == result["readme_commit"] == "fake commit"
-    assert [c[0] for c in calls] == ["seed", "seed"]
-    assert [c[2]["part"] for c in calls] == ["desk_modes", "readme"]
+    # P3 retired the desk-modes part: one readme seed request remains, and no modes commit exists.
+    assert result["desk_modes_commit"] is None and result["readme_commit"] == "fake commit"
+    assert [c[0] for c in calls] == ["seed"]
+    assert [c[2]["part"] for c in calls] == ["readme"]
     assert repo.head() == head and repo.show("memory/README.md") is None

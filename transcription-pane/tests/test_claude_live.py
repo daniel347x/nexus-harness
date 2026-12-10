@@ -1511,6 +1511,41 @@ class ConsumerParityTests(unittest.TestCase):
             self.assertNotIn('process_kept', body)
         self.assertIn("live.turn_live===true", active)
         self.assertIn("live.phase==='waiting'", waiting)
+
+
+class ReapingCloseProjectionTests(unittest.TestCase):
+    """R2-local health fixtures; no C19 or global host fixture changes."""
+
+    def test_room_lists_become_numeric_browser_faults(self):
+        from types import SimpleNamespace
+        closes = {"populated_by": "w1-g", "close_stuck": [{"session_id": "cc-one"}],
+                  "release_stuck": [{"generation": 1}, {"generation": 2}],
+                  "closes_in_flight": {"claude": 4, "neon": 1, "opencode": 0},
+                  "host_durability": {"status": "degraded", "unhealthy": [], "syncer_lag": True}}
+        fixture = SimpleNamespace(
+            reaping_reader=lambda: {"items_open": 3, "oldest_item_s": 45},
+            reaping_health_reader=lambda: {"ok": True, "data": {"closes": closes}})
+        got = server._reaping_status(fixture, None)
+        self.assertEqual((got["close_stuck"], got["release_stuck"]), (1, 2))
+        self.assertIs(got["host_durability_unhealthy"], True)
+        self.assertEqual(got["closes_in_flight"], {"claude": 4, "neon": 1, "opencode": 0})
+        self.assertFalse(got["ok"])
+        self.assertTrue(got["degraded"])
+        self.assertEqual(got["items_open"], 3)
+        self.assertIsInstance(closes["close_stuck"], list)
+
+    def test_unreadable_room_is_visible_and_never_a_clean_zero(self):
+        from types import SimpleNamespace
+        def unreadable():
+            raise OSError("isolated unreadable Room fixture")
+        fixture = SimpleNamespace(reaping_reader=lambda: {}, reaping_health_reader=unreadable)
+        got = server._reaping_status(fixture, None)
+        self.assertFalse(got["ok"])
+        self.assertFalse(got["available"])
+        self.assertIsNone(got["close_stuck"])
+        self.assertIn("close evidence unavailable", got["line"])
+
+
 # W1-E WorkOrder O0I7QP: use the real Room fixture and existing native card adapter.
 # The dispatch keeps the cumulative repair in this file and claude_live.py only.
 from test_w1e_room_readers import (

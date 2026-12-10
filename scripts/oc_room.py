@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""oc.sh room: compact read questions and explicit allocator set/import commands; --json keeps the Room envelope."""
+"""oc.sh room: read-only questions and explicit allocator set/import and close/hold commands with one complete JSON envelope."""
 from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import sqlite3
 import sys
 import time
@@ -29,10 +30,27 @@ def parser():
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
-                 "programs", "holds", "health", "allocator"):
+                 "programs", "holds", "health", "allocator", "close", "closes", "hold", "release-hold"):
         p = verbs.add_parser(name, parents=[common])
-        if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds"):
+        if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds",
+                    "close", "hold", "release-hold"):
             p.add_argument("target")
+        if name == "close":
+            p.add_argument("--mode", choices=("automatic", "handover", "operator", "force", "final", "setup_cleanup"),
+                           default="operator")
+            p.add_argument("--generation", type=int)
+            why = p.add_mutually_exclusive_group()
+            why.add_argument("--why")
+            why.add_argument("--why-file")
+        if name == "closes":
+            p.add_argument("--state")
+            p.add_argument("--session")
+            p.add_argument("--release-stuck", action="store_true")
+        if name in ("hold", "release-hold"):
+            p.add_argument("--ref", required=True)
+        if name == "hold":
+            p.add_argument("--class", dest="hold_class", choices=("stays", "tenure", "base"), default="stays")
+            p.add_argument("--expiry", type=float)
         if name == "resolve":
             p.add_argument("--fallback-program")
         if name == "program":
@@ -68,6 +86,7 @@ def parser():
             p.add_argument("--state")
         if name == "sessions":
             p.add_argument("--running", action="store_true")
+            p.add_argument("--release-stuck", action="store_true")
             for flag in ("program", "kind", "lifetime-class", "backend"):
                 p.add_argument(f"--{flag}")
         if name == "turns":
@@ -105,6 +124,19 @@ def dispatch(room, args):
         if not a.get("target") or a.get("program"):
             raise ValueError("expected allocator PROGRAM, allocator set PROGRAM, or allocator import-legacy")
         return room.allocator(a["target"])
+    if verb == "close":
+        why = a.get("why")
+        if a.get("why_file"):
+            why = sys.stdin.read() if a["why_file"] == "-" else Path(a["why_file"]).read_text(encoding="utf-8")
+            why = why.strip()
+        return room.close(a["target"], mode=a["mode"], why=why, generation=a.get("generation"))
+    if verb == "closes":
+        return room.closes(state=a.get("state"), session=a.get("session"),
+                           release_stuck=a["release_stuck"], **page)
+    if verb == "hold":
+        return room.hold(a["target"], ref=a["ref"], hold_class=a["hold_class"], expiry=a.get("expiry"))
+    if verb == "release-hold":
+        return room.release_hold(a["target"], ref=a["ref"])
     if verb == "me":
         return room.me(fresh=fresh, index_only=not fresh)
     if verb == "programs":
@@ -126,7 +158,8 @@ def dispatch(room, args):
     if verb == "session":
         return room.session(a["target"], **modes)
     if verb == "sessions":
-        return room.sessions(**{k: a[k] for k in ("running", "program", "kind", "state", "lifetime_class", "backend")},
+        return room.sessions(**{k: a[k] for k in (
+            "running", "program", "kind", "state", "lifetime_class", "backend", "release_stuck")},
                              **page)
     if verb == "socket":
         return room.socket(a["target"], **page, **modes)
@@ -282,6 +315,9 @@ def present(answer, verb):
         lines.append(f"watch backlog · {backlog.get('items_open', 0)} open")
         closes = data.get("closes") or {}
         lines.append(f"closes · {closes.get('populated_by') or 'unpopulated'} · in flight {closes.get('closes_in_flight') or {}}")
+        lines.append(f"close stuck · {len(closes.get('close_stuck') or [])}"
+                     f" · release stuck · {len(closes.get('release_stuck') or [])}"
+                     f" · host durability · {(closes.get('host_durability') or {}).get('status', 'unknown')}")
     elif holder is not None:
         number = holder.get("number")
         name = f"Conductor -{number:03d}" if number is not None and (
@@ -302,6 +338,11 @@ def present(answer, verb):
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
         if verb == "programs":   # its rows are presented whole, never as session rows
+            continue
+        if verb == "closes":
+            lines.append(f"session:{row['session_id']} · generation {row['generation']} · {row['mode']}"
+                         f" · {row['state']} · outstanding {row['release_outstanding']}"
+                         f" · {row.get('last_error') or 'no error'} · as of {at}")
             continue
         if verb == "turns":
             lines.append(f"{row['address']} · {row['role']} · {row['preview']}")
@@ -338,16 +379,16 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,
 #   kind=ast,
-#   comment=Compact Room reads and explicit allocator set or one-time import commands preserve the nine-key envelope. Allocator unknown coverage exits 5 with no YAML fallback; holds exit 0 for a definitive refusal and mutating owners inspect data.ok. Program work and clock projections remain Meta-owned.,
+#   comment=Route read-only Room questions and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores; allocator unknown coverage exits 5 with no YAML fallback, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
-    """Parse one question, honor source freshness or reject unsupported fresh mode, and close the store reader."""
+    """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open()
+        room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
         answer = dispatch(room, args)
     except ValueError as error:
         answer = _failure("invalid_argument", str(error))

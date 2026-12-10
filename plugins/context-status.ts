@@ -46,6 +46,11 @@ const REGIME_DEFAULT_WINDOW = 1_000_000 // fallback only, used when the catalog 
  * (case-insensitive); the last row is the fallback for a model with no row of its own.
  * The block between the markers must stay plain JSON: oc_seat.py parses it.
  */
+// Gemini 4 Neon / Antigravity sessions do not use this OpenCode plugin table: they never run through OpenCode or
+// load this plugin. Their planning reference is authoritative elsewhere: 498,303 (the highest occupancy whose recall
+// was verified intact) and the 90% advisory target (448,472) live in config/native-quick-workers.json and are read by
+// scripts/claude_headless/agy_context.py; Antigravity compacts natively near 512K whatever window it reports.
+// </context-profiles> is the parser's bound (oc_common.py): keep comments outside the markers, and add no Neon row.
 // <context-profiles>
 const CONTEXT_PROFILE_DATA = [
   { "name": "GPT-6.2 Sol and Astra", "ids": ["gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-fast", "openai/gpt-6.2-astra"], "match": "gpt-6\\.2-(sol|astra)", "window": 872000, "conductor": 0.70, "handoff": 0.65, "land_by": 0.70, "note": "The harness retains its 872K operating cap; upstream API limits and subscription defaults are separate, not a measured ceiling proof." },

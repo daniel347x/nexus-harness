@@ -527,6 +527,10 @@ receipt AP is beneath the submitted return page, or beneath live state/the quick
 root for hand-over. It records operation, source, input digest, journal path,
 ordered steps/effects, outcome and the exact next unfinished act. It never claims
 an unacknowledged AP was published. This is evidence, not a second registry.
+Edit witnesses in the Workflowy receipt carry SHA-256 digests and UTF-8 byte
+counts instead of raw `before` / `after` text, including each field in a batch.
+The local `journal.json` retains the full witnesses verbatim for recovery and
+inspection; receipt publication neither rewrites nor prunes that evidence.
 Only a completed pass's final receipt, read back equal to `journal.summary()`,
 freezes; stale text stays writable and is logged. An unfinished pass can update
 its owned receipt through unfreeze/edit/refreeze. The return page and its human

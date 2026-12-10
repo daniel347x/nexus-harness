@@ -41,7 +41,7 @@ NEON_BG_PROMPT_SUPPORTED = True
 
 DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history', 'session', 'unknown')
 HOLD_CLASSES = ('tenure', 'base', 'stays')
-CLOSE_MODES = ('automatic', 'operator', 'forced', 'final')
+CLOSE_MODES = ('automatic', 'handover', 'operator', 'forced', 'final')
 STORE_KINDS = ('host_claude', 'host_neon', 'engine')
 
 PROCESS_STATES = ('starting', 'alive', 'draining', 'absent', 'unknown', 'none')
@@ -347,12 +347,16 @@ def _schedule(given):
 
 def _close(given, generation):
     given = given if isinstance(given, dict) else {}
-    return {'state': _one_of('close.state', given.get('state', 'none'), CLOSE_STATES),
+    value = {'state': _one_of('close.state', given.get('state', 'none'), CLOSE_STATES),
             'step': _one_of('close.step', given.get('step'), CLOSE_STEPS),
             'generation': given.get('generation', generation), 'timed_out': given.get('timed_out') is True,
             'finished_by': _one_of('close.finished_by', given.get('finished_by'), FINISHED_BY),
             'decider': _decider_or_none(given.get('decider'), 'close.decider'),
             'requested_at': _number(given.get('requested_at')), 'closed_at': _number(given.get('closed_at'))}
+    # Additive engine actuator evidence: historical card/1 closes retain their exact
+    # shape, while new admissions and preemptions survive publication and restart.
+    value.update({key: given[key] for key in ('close_id', 'mode', 'preempted') if key in given})
+    return value
 
 
 def _hold_row(row):
@@ -411,12 +415,13 @@ def _shed(card):
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
          account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
          close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
-         updated_at=None, operator_force_closed=None):
+         updated_at=None, operator_force_closed=None, release=None):
     """Build one ``card/1`` with every base key present. Unstated facts read
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
     under ``<name>_count``, items keeping the open ones first; vocabularies are checked (``ValueError``); the card is
-    held to 16 KiB. ``writer`` is answer-time only; the optional ``operator_force_closed`` latch is omitted if None."""
+    held to 16 KiB. ``writer`` is answer-time only; optional force and generation
+    release evidence is omitted when absent, never replaced by a fabricated empty checklist."""
     if not isinstance(id, str) or not id:
         raise ValueError("a card/1's id is the session's id")
     _one_of('runtime', runtime, RUNTIMES)
@@ -431,6 +436,8 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
         'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
+    if release is not None:
+        built['release'] = copy.deepcopy(release)
     if operator_force_closed is not None:
         if not isinstance(operator_force_closed, dict):
             raise ValueError("a card/1's operator_force_closed is None or a latch dict")
@@ -804,15 +811,16 @@ def socket_occupied(card):
 #   id=opc@session_card.may_close,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The one close gate by mode: the collector's eligibility and the act's in-lock recheck; forced and final admit witnessed not-ready and unknown owners but never an absent process.,
+#   comment=The sole close gate for engine admission and atomic host recheck. Handover bypasses recovery background waits and grace but preserves active turns pending inputs retry unknown coverage schedules advisories and holds; force is normalized to forced at the caller boundary.,
 # ]
 def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
-    """``{ok, code, eligible_at}``: may this session be closed now (§3.3), ``mode`` one of ``automatic`` (the
-    collector), ``operator`` (an idle-guarded operator close), ``forced`` or the collector's ``final`` act.
-    Rules 1 to 13 are the operator's gate,
-    14 to 20 the collector's; a ``grace`` answer carries ``eligible_at``, the host monotonic time at which the grace
-    ends. ``not_before`` is the collector's epoch: no grace counts from before it. The automatic mode needs
-    ``now_mono`` and ``boot_id`` (``ValueError`` without them): every time is a parameter."""
+    """Return the sole mode-specific close verdict, with every clock supplied by the caller.
+
+    Handover preserves rules 0–4, 6, pending inputs in 7, 9–12, 14, 15a and 16. Only recovery in
+    rule 7, background waits in rule 8 and settlement/grace in rules 18–19 are bypassed.
+    ``force`` is not a card mode: database/RPC callers normalize it to historical ``forced``.
+    Automatic mode needs host ``now_mono`` and ``boot_id``; ``not_before`` is its epoch floor.
+    """
     if mode not in CLOSE_MODES:
         raise ValueError(f"may_close's mode is one of {', '.join(CLOSE_MODES)}, not {mode!r}")
     if mode == 'automatic' and (_number(now_mono) is None or not isinstance(boot_id, str)):
@@ -837,9 +845,11 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return ok
     if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':        # 6
         return no('own_turn')
-    if _count(_get(card, 'work', 'pending_inputs')) > 0 or _get(card, 'work', 'recovery'):       # 7
+    if (_count(_get(card, 'work', 'pending_inputs')) > 0                                      # 7
+            or (mode != 'handover' and _get(card, 'work', 'recovery'))):
         return no('pending_input')
-    if (_get(card, 'work', 'wake') != 'none' or _count(_get(card, 'work', 'running')) > 0       # 8
+    if mode != 'handover' and (                                                              # 8
+            _get(card, 'work', 'wake') != 'none' or _count(_get(card, 'work', 'running')) > 0
             or _get(card, 'work', 'native_idle') is not True):
         return no('wake_due')
     if _get(card, 'work', 'retry'):                                                              # 9
@@ -860,6 +870,8 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return no('never_started')
     if _open_hold(card):                                                                         # 16
         return no('held')
+    if mode == 'handover':
+        return ok
     # 17: removed at rev 2 (every class joins the collector at H2's activation; a hold only extends a stay).
     since = card.get('settled_since') if isinstance(card.get('settled_since'), dict) else None
     if since is None or _number(since.get('mono')) is None or since.get('boot_id') != boot_id:  # 18
@@ -875,10 +887,10 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
 #   id=opc@collection_bound,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise; collector keeps a transitional stalled_bound alias.,
+#   comment=Canonical collection-blocked span without an age read; own_turn uses STALL_BUSY during active work and QUIET otherwise. Unknown work schedule ownership and other collection-only refusals use the existing class grace and become collection_blocked rather than work stalls.,
 # ]
 def collection_bound(card: dict | None, code: str | None) -> int | None:
-    """The collection deadline's span, never an age read; codes with their own item return None."""
+    """The collection deadline's span, never an age read; unknown collection evidence uses the class grace."""
     card = card if isinstance(card, dict) else {}
     if code == 'own_turn':
         if any(row.get('reason') == 'self_started_turn' and row.get('disposed') is None
@@ -893,13 +905,10 @@ def collection_bound(card: dict | None, code: str | None) -> int | None:
         return STALL_BUSY
     if code in ('pending_input', 'not_ready'):
         return QUIET
-    if code == 'advisory':
+    if code in ('advisory', 'work_unknown', 'schedule_unknown', 'owner_uncertain',
+                'never_started', 'class_unknown', 'collection_refused'):
         return GRACE[card.get('class', 'unknown')]
     return None
-
-
-# Transitional collector compatibility until W1-G retires its autonomous reaper.
-stalled_bound = collection_bound
 
 
 def _settlement_blockers(card, watched_count):

@@ -403,12 +403,12 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use only public experimental stateless text generation on an explicit model and effort for the crunch stopgap; combine supplied instructions and material and return requested-route evidence. Usage and native receipt ids are unavailable; client timeout does not prove server cancellation.,
+#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
-    """No session or agent turn is created; preserve the public route's actual limitations."""
+    """One stateless call, plus one catalog-confirmed cold-model replay; no session or agent turn."""
     from background_seat_policy import check_launch
-    from oc_client import oc_request, parse_model_ref
+    from oc_client import oc_models, oc_request, parse_model_ref
     import gpt62_launch_guard
     ref = parse_model_ref(model)
     ref['variant'] = effort
@@ -419,17 +419,55 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     if gone is not None and gone():
         raise WriterError(499, 'gone', 'the page went away; no call started')
     started = clock()
+    deadline = started + limit
     prompt = system + '\n\n--- User material ---\n\n' + user
-    try:
-        code, answer = oc_request('POST', '/api/experimental/generate/text',
-                                  {'model': ref, 'prompt': prompt}, timeout=limit)
-    except Exception:
-        raise WriterError(502, 'opencode', 'the OpenCode call could not be read; server completion is unknown') from None
-    if gone is not None and gone():
-        raise WriterError(499, 'gone', 'the page went away; the stateless call has no native cancellation receipt')
-    text = answer.get('text') if isinstance(answer, dict) else None
-    if code != 200 or not isinstance(text, str) or not text.strip():
-        raise WriterError(502, 'opencode', f'OpenCode returned no usable text (HTTP {code})')
+    failure = f'OpenCode model {model}#{effort}'
+    for attempt in range(2):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise WriterError(502, 'opencode', f'{failure}; the original {limit:g} s call budget was exhausted')
+        if gone is not None and gone():
+            raise WriterError(499, 'gone', 'the page went away; no generation started')
+        try:
+            code, answer = oc_request('POST', '/api/experimental/generate/text',
+                                      {'model': ref, 'prompt': prompt}, timeout=remaining)
+        except Exception as error:
+            raise WriterError(502, 'opencode', f'The OpenCode call for {model}#{effort} could not be read '
+                              f'({type(error).__name__}: {error}); server completion is unknown') from None
+        if gone is not None and gone():
+            raise WriterError(499, 'gone', 'the page went away; the stateless call has no native cancellation receipt')
+        text = answer.get('text') if isinstance(answer, dict) else None
+        if code == 200 and isinstance(text, str) and text.strip():
+            break
+        failure = f'OpenCode returned no usable text for {model}#{effort} (HTTP {code})'
+        if answer is not None:
+            failure += ': ' + json.dumps(answer, ensure_ascii=False)
+        if (attempt or code != 404 or not isinstance(answer, dict) or answer.get('_tag') != 'ModelNotFoundError'
+                or answer.get('providerID') != ref['providerID'] or answer.get('modelID') != ref['id']):
+            raise WriterError(502, 'opencode', failure)
+
+        # Generate.text uses Global.config, not the caller's working Location. These are the native XDG defaults.
+        directory = os.environ.get('OPENCODE_CONFIG_DIR') or str(
+            Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'opencode')
+        while True:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget')
+            if gone is not None and gone():
+                raise WriterError(499, 'gone', 'the page went away while waiting for model readiness; no generation started')
+            try:
+                catalog = oc_models(directory, timeout=remaining)
+            except Exception as error:
+                raise WriterError(502, 'opencode', f'{failure}; the base-config model catalog could not be read '
+                                  f'({type(error).__name__}: {error})') from None
+            if not isinstance(catalog, list):
+                raise WriterError(502, 'opencode', f'{failure}; the base-config model catalog was not a model list')
+            if clock() >= deadline:
+                raise WriterError(502, 'opencode', f'{failure}; model readiness exhausted the original {limit:g} s call budget')
+            if any(isinstance(row, dict) and row.get('providerID') == ref['providerID'] and row.get('id') == ref['id']
+                   and row.get('enabled') is True for row in catalog):
+                break
+            time.sleep(min(0.25, max(0, deadline - clock())))
     return {'text': text, 'model': model, 'effort': effort, 'account': None,
             'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
             'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',

@@ -774,3 +774,50 @@ s.deliver('role:allocator', 'Ruling', key=sys.argv[3], label='Desk-001', guard=l
         assert receipt.state == "delivered"
         assert fresh.record_standing_receipt(d["delivery_key"], receipt.key, receipt)["state"] == "delivered"
         assert len(fresh.history()) == 1
+
+
+# ------------------------------------------------------------------ D-2 Chain 1 r1 regressions (WO-4, WO-6)
+
+
+def test_wo4_open_cards_include_all_excludes_wiped(desk, ruling_payload):
+    states = (("active", None), ("answered", "close"), ("confirmed", "confirm"),
+              ("overruled", "overrule"), ("wiped", "wipe"))
+    refs = [f"B0001.{n}" for n in range(1, len(states) * 2 + 1)]
+    seed_run(desk, items=tuple(refs))
+    cards, index = {}, 0
+    for outcome in ("to-dan", "to-manager"):
+        for state, _command in states:
+            index += 1
+            cards[(outcome, state)] = issue(desk, ruling_payload, item_ref=refs[index - 1],
+                                            outcome=outcome)[0]["id"]
+    for outcome in ("to-dan", "to-manager"):
+        for state, command in states:
+            if command is not None:
+                desk.record_fate(cards[(outcome, state)], command, actor_kind="manager", now_ms=NOW + 1)
+    active = {cards[(outcome, "active")] for outcome in ("to-dan", "to-manager")}
+    assert {r["id"] for r in desk.open_cards()} == active
+    every = {r["id"] for r in desk.open_cards(include_all_cards=True)}
+    assert every == {rid for (outcome, state), rid in cards.items() if state != "wiped"}
+    assert every.isdisjoint({cards[(outcome, "wiped")] for outcome in ("to-dan", "to-manager")})
+
+
+def test_wo6_finish_run_idempotent_retry_requeues_unbound_failed_notice(desk, ruling_payload):
+    seed_run(desk)
+    issue(desk, ruling_payload, outcome="to-dan")
+    run, notice = desk.finish_run(RUN, card_notice_payload={"message_text": "Notice"}, now_ms=NOW + 1)
+    original = run["finished_at_ms"]
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='failed' WHERE delivery_key=?", (notice["delivery_key"],))
+    again, requeued = desk.finish_run(RUN, card_notice_payload={"message_text": "Notice"},
+                                      confirm_fn=lambda *a: pytest.fail("no offer check"), now_ms=NOW + 50)
+    assert again["state"] == "finished" and again["finished_at_ms"] == original
+    assert requeued["state"] == "pending"
+
+    for state in ("abandoned", "failed", "none accepted"):
+        run_id = "DK-WO6-" + state.replace(" ", "-")
+        seed_run(desk, run_id=run_id, items=(), state=state)
+        with pytest.raises(ValueError):
+            desk.finish_run(run_id, now_ms=NOW + 60)
+    seed_run(desk, run_id="DK-WO6-WITHDRAWN", items=(), state="withdrawn")
+    with pytest.raises(OfferWithdrawn):
+        desk.finish_run("DK-WO6-WITHDRAWN", now_ms=NOW + 60)

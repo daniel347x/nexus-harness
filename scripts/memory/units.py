@@ -198,10 +198,10 @@ Next: the spec [ap:UPUFQU], the Desk's permission [ap:9CZAZP], and
 #   id=memory-units@write_nexus_files,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Seeds only absent HEAD desk modes then writes memory/README.md, the root README's one agreed line, and absent memory/rulings/open-cards.json via durable seed requests through MemoryWriter; makes no commit for unchanged bytes.,
+#   comment=Writes memory/README.md and the root README's one agreed line via one durable seed request through MemoryWriter; makes no commit for unchanged bytes and submits no retired Desk seed.,
 # ]
 def write_nexus_files(cfg, *, writer=None):
-    """Write the piece E seed paths through S10.2 durable seed requests, idempotently and in order."""
+    """Write the piece E readme seed through an S10.2 durable seed request, idempotently."""
     from oc_export_git import Repo
     from oc_export_layout import REPO_README_WRITERS_LINE
     from memory.gitwriter import MemoryWriter
@@ -214,21 +214,6 @@ def write_nexus_files(cfg, *, writer=None):
         return f"{subject}\n\nReason: {reason}\nLevel: -\nWritten-By: {written_by}\n"
 
     modes_commit = None
-    if repo.show("memory/desk-modes.yaml") is None:
-        req = mw.submit(
-            "seed",
-            "seed:desk-modes",
-            {
-                "part": "desk_modes",
-                "modes": {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}},
-                "message": message("memory · desk-modes · default · bar 1,2 · grill auto",
-                                   "piece E of [ap:31RYU5]: seed the default level bar and Grill Me mode"),
-            },
-        )
-        done = mw.complete(req["id"])
-        commit = done.get("commit")
-        modes_commit = None if commit in (None, "noop") else commit
-
     req = mw.submit(
         "seed",
         "seed:readme",

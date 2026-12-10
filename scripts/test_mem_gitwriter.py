@@ -27,28 +27,27 @@ def names(repo, sha="HEAD"):
     return repo.git("diff-tree", "--no-commit-id", "--name-only", "-r", sha).splitlines()
 
 
-def _mode_req(mw, *, program="[ap:31RYU5]", bar=(1,), grill="auto", message="memory · desk-modes"):
+def _seed_req(mw, *, message="memory · README"):
     return mw.submit(
-        "mode",
-        f"mode:{program}",
-        {"program": program, "bar": list(bar), "grill": grill, "set_by": "test",
-         "at": "2026-12-07T00:00:00Z", "message": message},
+        "seed",
+        "seed:readme",
+        {"part": "readme", "message": message},
         dedupe=False,
     )
 
 
 def test_busy_wait_times_out_queued_and_next_drain_commits(repo, tmp_path):
     mw = writer(repo, tmp_path)
-    req = _mode_req(mw, message="memory test")
+    req = _seed_req(mw, message="memory test")
     with repo.foreground():
         with pytest.raises(Queued) as exc_info:
             mw.complete(req["id"], wait_s=0.05)
         assert exc_info.value.request_id == req["id"]
-        assert not (repo.path / "memory/desk-modes.yaml").exists()
+        assert not (repo.path / "memory/README.md").exists()
     assert gitwriter.read_request(tmp_path / "state", req["id"])["state"] == "pending"
     done = mw.complete(req["id"], wait_s=5.0)
     assert done["state"] == "done" and done["commit"] == repo.head()
-    assert names(repo, done["commit"]) == ["memory/desk-modes.yaml"]
+    assert names(repo, done["commit"]) == ["memory/README.md"]
 
 
 def test_exact_paths_reset_leftovers_and_memory_author(repo, tmp_path):
@@ -56,10 +55,10 @@ def test_exact_paths_reset_leftovers_and_memory_author(repo, tmp_path):
     repo.add(["programs/leftover.md"])
     repo.write("memory/not-requested.md", b"also not ours")
     mw = writer(repo, tmp_path)
-    req = _mode_req(mw, message="memory test")
+    req = _seed_req(mw, message="memory test")
     done = mw.complete(req["id"])
     sha = done["commit"]
-    assert names(repo, sha) == ["memory/desk-modes.yaml"]
+    assert names(repo, sha) == ["memory/README.md"]
     assert repo.git("show", "-s", "--format=%an <%ae>", sha).strip() == (
         "nexus-data memory <nexus-data@localhost>")
     assert f"Request: {req['id']}" in repo.git("show", "-s", "--format=%B", sha)
@@ -69,9 +68,9 @@ def test_exact_paths_reset_leftovers_and_memory_author(repo, tmp_path):
 
 def test_unchanged_bytes_make_no_commit(repo, tmp_path):
     mw = writer(repo, tmp_path)
-    first = mw.complete(_mode_req(mw, message="first")["id"])
+    first = mw.complete(_seed_req(mw, message="first")["id"])
     assert first["commit"] == repo.head()
-    second = mw.complete(_mode_req(mw, message="second")["id"])
+    second = mw.complete(_seed_req(mw, message="second")["id"])
     assert second["commit"] == "noop"
     assert repo.head() == first["commit"]
 

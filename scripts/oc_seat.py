@@ -2591,7 +2591,7 @@ def start_quick_agy(*, agent: str, socket: str, program=None, title=None, model=
     if not choice or choice.get("backend") != "antigravity":
         raise oc_backend.SeatError(f"❌ no native quick alias {agent}")
     if model or (variant and variant != choice["effort"]):
-        raise oc_backend.SeatError("❌ this host-only alias names gemini-4-neon with xhigh effort; "
+        raise oc_backend.SeatError(f"❌ this host-only alias names {choice['model']} with {choice['effort']} effort; "
                                    "provider overrides remain on their existing routes")
     standing_role = (standing_role or "").strip() or None
     if parent_seat:

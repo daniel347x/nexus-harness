@@ -1871,11 +1871,12 @@ is equal; otherwise restart from the first page. An unknown execution answers
 `None`, and an execution with no events has `events_through: 0` and one empty
 events page. Native conversation files remain the consumer's responsibility.
 
-The `delivery(execution_id, after?, limit ≤ 100)` contract is not yet implemented
-in `agy_reads.answer` or advertised by `Runtime.health`, although it is routed
-to the Reader. Its intended answer is `{results, has_more, next_after, version}`,
-with stored `{result_id, required, state, proof}` rows in result ID order.
-C1 uses it only when advertised; it currently keeps its stored-report display path.
+The stored `delivery(execution_id, after?, limit ≤ 100)` read is implemented by
+`agy_reads.delivery_page` through `agy_reads.answer`, listed in `agy_reads.OPERATIONS`
+and advertised by `Runtime.health`. It answers `{results, has_more, next_after, version}`,
+with stored `{result_id, required, state, proof}` rows in result ID order, at most 100 rows
+and 1 MiB with at least one whole row; an unknown execution answers `None`. It never
+observes or computes a report. C1 uses it when advertised.
 
 | Code | Meaning |
 | --- | --- |
@@ -1916,7 +1917,7 @@ Phase keeps its six native values; a missing id is an empty selection, never a n
 `agy_reads.card_body` is the one card function. The publisher computes delivery and context from stored
 records in its worker thread, then writes by version compare-and-set. Reads only load that card.
 The report keeps scalars and ID lists capped at 200, with full lengths in `<name>_count`;
-proofs remain in stored result records, with the `delivery` page contract pending.
+proofs remain in stored result records, available through the stored `delivery` page.
 Published cards also carry P2's additive `card1` body. Context carries the publication's clock and age, not a read-time
 refresh. Observation belongs to native boundaries and the owner-side observer worker, never `state`
 or unbound `context`. Input rows are ordered by the receipt index `(accepted_at, message_uuid)`,

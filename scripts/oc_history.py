@@ -1980,13 +1980,14 @@ def tripwire_halt() -> str | None:
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The daily timer archives and exports before history_trim.run, which owns the shared automatic trim and capability-gated native sweep. The first Keep run starts its activation clock and sends one dated plan. Capture admission stays independent; persist sweep and trim counts and publish trim-status.json atomically, then clean only day-old original temporary files.,
+#   comment=The daily timer holds one maintenance lock through archive, export and history_trim.run, passing its lock ownership to the shared automatic trim and capability-gated native sweep. The first Keep run starts its activation clock and sends one dated plan. Capture admission stays independent; persist sweep and trim counts and publish trim-status.json atomically, then clean only day-old original temporary files.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     """Archive/publish, then trim by Keep on the daily timer, independently of the App.
 
-    The maintenance lock admits only one sweep or real prune. Capture has its
-    own admission and each trim action releases its publication locks before
+    The maintenance lock admits only one sweep or real prune; pass its ownership
+    to the trim executor without reacquiring it. Capture has its own admission
+    and each trim action releases its publication locks before
     the next conversation, so capture continues throughout a long first trim.
     """
     import history_trim
@@ -2005,7 +2006,8 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
                 result['trim_skipped'] = halted
             elif settings.trim_enabled:
                 result['trim'] = history_trim.run(con, settings, sources=sources, host=host, pins=pins,
-                                       workflowy_factory=workflowy_factory, print_report=False, automatic=True)
+                                       workflowy_factory=workflowy_factory, print_report=False, automatic=True,
+                                       lock_held=True)
                 if meta_get(con, 'keep_rule_card_at') is None:
                     try:
                         delivered = _send_keep_plan(result['trim']['plan'])

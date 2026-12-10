@@ -6,6 +6,7 @@ Room only selects and presents their answers; it never migrates or writes the st
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
 import json
@@ -14,6 +15,8 @@ import time
 
 import session_card
 from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
+from .meta import closes as close_state
+from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_state, format_coverage
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
@@ -128,15 +131,17 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,
 #   kind=ast,
-#   comment=Read-only questions over Meta facts, SQLite allocator policy and declaration-driven authority. Program detail and listings share lifecycle pause revision and execution projections; details add accepted work and clock passes. Unread allocator coverage is explicit and Store.reader never migrates.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence and Store.reader never migrates.,
 # ]
 class Room:
-    """One answer shape for existing facts, with no writer, migration or resident machinery."""
+    """One answer shape; queries never write, and command verbs explicitly open a writable store."""
 
-    def __init__(self, store: Store, *, meta: Meta | None = None, seats: Seats | None = None, clock=time.time):
+    def __init__(self, store: Store, *, meta: Meta | None = None, seats: Seats | None = None,
+                 door=None, clock=time.time):
         self.store, self.clock = store, clock
         self.seats = seats if seats is not None else Seats(store)
         self.meta = meta if meta is not None else Meta(store, clock=clock)
+        self.door = door if door is not None else self.seats.door
 
     @classmethod
     def open(cls, path=None) -> Room:
@@ -144,9 +149,96 @@ class Room:
         return cls(Store.reader(path))
 
     @classmethod
-    def over(cls, store, *, meta=None, seats=None, clock=time.time) -> Room:
+    def over(cls, store, *, meta=None, seats=None, door=None, clock=time.time) -> Room:
         """Reuse the caller's store and optional readers; Room itself still performs no writes."""
-        return cls(store, meta=meta, seats=seats, clock=clock)
+        return cls(store, meta=meta, seats=seats, door=door, clock=clock)
+
+    @classmethod
+    def open_commands(cls, path=None):
+        """Only command entry points select Store.open; Room.open remains a strict reader."""
+        return cls(Store.open(path))
+
+    @contextmanager
+    def _command(self):
+        if getattr(self.store, "read_only", False):
+            with Store.open(self.store.path) as store:
+                yield Room(store, clock=self.clock, door=self.door)
+        else:
+            yield self
+
+    def _decider(self, value, why=None):
+        if value is not None:
+            if not is_decider(value):
+                raise ValueError("expected a typed close or hold decider")
+            return value
+        caller = calling_session()
+        return make_decider("session", caller) if caller else make_decider("dan", why)
+
+    # @beacon[
+    #   id=engine-room@Room.close,
+    #   slice_labels=opc-room-api,opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Explicit writable command admitting a generation-keyed close through Meta and the injected Door under the same per-runtime cap. A reader is reopened for the command only; its query connection never migrates or writes.,
+    # ]
+    @_query
+    def close(self, sid, *, mode="operator", why=None, decider=None, generation=None):
+        """Admit or return the exact generation's durable close receipt."""
+        sid = _sid(sid)
+        close_state.card_close_mode(mode)
+        told = self._decider(decider, why)
+        with self._command() as command:
+            if generation is None:
+                view = command.meta.session(sid, index_only=True)
+                identity = (view.assessment or {}).get("identity") or {}
+                generation = identity.get("generation")
+                if generation is None and sid.startswith("ses_"):
+                    generation = 0
+            command.meta.closes.door = command.door
+            row = command.meta.closes.admit(sid, generation=generation, mode=mode, decider=told, now=command.clock())
+            return command._answer(data=row)
+
+    # @beacon[
+    #   id=engine-room@Room.closes,
+    #   slice_labels=opc-room-api,opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Read durable close receipts with state session and release-stuck filters and opaque keyset paging. Missing schemas return an empty list without any ensure or native request.,
+    # ]
+    @_query
+    def closes(self, *, state=None, session=None, release_stuck=False, limit=20, cursor=None):
+        rows, more, token = close_state.list(self.store, state=state,
+                                             session_id=_sid(session) if session else None,
+                                             release_stuck=release_stuck, limit=limit, cursor=cursor)
+        return self._answer(items=rows, more=more, cursor=token)
+
+    # @beacon[
+    #   id=engine-room@Room.hold,
+    #   slice_labels=opc-room-api,opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Forward the existing host hold protocol through the command Door and record its typed receipt; no second hold policy or read-path migration.,
+    # ]
+    @_query
+    def hold(self, sid, *, ref, hold_class="stays", expiry=None, decider=None):
+        sid, told = _sid(sid), self._decider(decider)
+        with self._command() as command:
+            answer = command.door.hold_session(sid, ref=ref, hold_class=hold_class, expiry=expiry, decider=told)
+            command.meta.record_hold_command(sid, ref=ref, action="hold", answer=answer, decider=told)
+            return command._answer(data=answer, error=None if answer.get("ok", True) else
+                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+
+    # @beacon[
+    #   id=engine-room@Room.release_hold,
+    #   slice_labels=opc-room-api,opc-engine,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Forward the existing host release protocol with its typed decider and journal the result on an explicit writable command store; authority queries remain read-only.,
+    # ]
+    @_query
+    def release_hold(self, sid, *, ref, decider=None):
+        sid, told = _sid(sid), self._decider(decider)
+        with self._command() as command:
+            answer = command.door.release_session_hold(sid, ref=ref, decider=told)
+            command.meta.record_hold_command(sid, ref=ref, action="release", answer=answer, decider=told)
+            return command._answer(data=answer, error=None if answer.get("ok", True) else
+                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
 
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
@@ -512,13 +604,13 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through the live Meta lifecycle projection; ended scans stored closed and ended rows for A1 reclassification, archived and fresh socket loss stay concrete, and filtered keyset pages retain exact order.,
+    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
     # ]
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
-                 limit: int = 20, cursor: str | None = None) -> dict:
-        """Page the index by projected lifecycle, scanning past unknown and reclassified rows."""
+                 release_stuck: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """Page projected lifecycle and optional durable release facts without writing the index."""
         _limit(limit)
         if state is not None and state not in (*rules.SESSION_STATES, "unknown"):
             raise ValueError("state must be starting, open, closed, ended or unknown")
@@ -532,6 +624,7 @@ class Room:
         if running and state not in (None, "starting", "open"):
             return self._answer(items=[], coverage=coverage)
         rows, after = [], cursor
+        stuck_ids = close_state.release_stuck_sessions(self.store) if release_stuck else None
         # Running and concrete states exclude unknown evidence, even when a stored state was retained.
         while len(rows) <= limit:
             batch = index.sessions(self.store, program=program, state=(("starting", "open") if state is None else state)
@@ -542,6 +635,8 @@ class Room:
             if not batch:
                 break
             for row in batch:
+                if stuck_ids is not None and row["id"] not in stuck_ids:
+                    continue
                 entry = coverage.get(row["backend"])
                 projected = rules.session_state((row.get("facts") or {}).get("card1"),
                                                 archived=bool(row.get("archived")),
@@ -725,7 +820,7 @@ class Room:
     #   id=engine-room@Room.health,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read keeper standing duty and separate watch-backlog health through existing SQL and Meta only; missing heartbeats or unread holders never read healthy. Distinguish holder_gone from duty_late and reserve close release and durability slots for W1-G.,
+    #   comment=Read keeper standing duty watch backlog and durable close and release health without ensure or native calls. Preserve exact list-shaped stuck receipts and the single terminating slot count; absent active witnesses or keeper state stay unknown and known faults are never green.,
     # ]
     @_query
     def health(self) -> dict:
@@ -739,12 +834,13 @@ class Room:
                   "stale": at is None or now - at > STALE_AFTER,
                   "errors": json.loads(beat["errors"]) if beat.get("errors") else {}}
         roles = {name: self._role_health(name, keeper, now) for name in self.seats.roles.roles}
-        closes = {"populated_by": "w1-f1-stub", "closes_in_flight": {"claude": 0, "neon": 0, "opencode": 0},
-                  "close_stuck": [], "release_stuck": [],
-                  "host_durability": {"status": "not_populated", "unhealthy": []}}
+        closes = self.meta.close_health()
+        durability = closes["host_durability"]
         degraded = (bool(keeper["errors"]) or any(r["state"] == "overdue" for r in roles.values())
-                    or bool(closes["close_stuck"] or closes["release_stuck"] or closes["host_durability"]["unhealthy"]))
-        unknown = not keeper["present"] or keeper["stale"] or any(r["state"] == "unknown" for r in roles.values())
+                    or bool(closes["close_stuck"] or closes["release_stuck"])
+                    or durability["status"] in ("degraded", "unhealthy"))
+        unknown = (not keeper["present"] or keeper["stale"] or any(r["state"] == "unknown" for r in roles.values())
+                   or (durability["status"] == "unknown" and bool(durability["unhealthy"])))
         data = {"status": "degraded" if degraded else "unknown" if unknown else "ok",
                 "keeper": keeper, "roles": roles, "watch_backlog": self.meta.reaping(now=now), "closes": closes}
         return self._answer(data=data)

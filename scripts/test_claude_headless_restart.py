@@ -849,3 +849,17 @@ def test_settlement_advisories_and_blockers_partition_by_typed_flag():
     holds = settlement._settlement_holds(record, automatic=True)
     assert [text for _, text, adv in holds if not adv] == blockers
     assert [text for _, text, adv in holds if adv] == advisories
+
+
+@pytest.mark.parametrize('flag', ['--status', '--recover'])
+@pytest.mark.parametrize('value', ['', '   '])
+def test_empty_operation_id_is_refused_before_any_restart(flag, value, tmp_path, monkeypatch, capsys):
+    """An empty --status/--recover ID (an unset shell variable) must refuse, never file a new guarded restart."""
+    called = []
+    monkeypatch.setattr(restart, 'validate_warm_options', lambda *a, **k: called.append('reached'))
+    with pytest.raises(SystemExit) as exc:
+        restart.main([flag, value, '--state-root', str(tmp_path)])
+    assert exc.value.code == 2
+    assert called == []
+    assert 'needs an operation ID' in capsys.readouterr().err
+    assert not any(tmp_path.iterdir())

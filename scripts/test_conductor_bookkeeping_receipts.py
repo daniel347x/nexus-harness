@@ -1,6 +1,7 @@
 """Completed bookkeeping receipts freeze only after their final exact publication; all daemons are fakes."""
 import asyncio
 import copy
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -201,3 +202,66 @@ def test_completed_repeat_is_journal_first_read_only_replay_of_the_stored_final_
     assert not sent and runtime.applied == writes
     assert updated == data and receipt in runtime.frozen
     assert B._record(runtime.notes[receipt][1], "conductor_run")["next"] == first["next"]
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["exact edit", "field batch"])
+def test_receipt_hashes_large_edit_witnesses_without_changing_local_journal(tmp_path, monkeypatch, batch, record_property):
+    runtime = HandoffRuntime(tmp_path)
+    authored = request_for(runtime)
+    plan = asyncio.run(B.plan_handoff("[ap:PROG]", authored, runtime=runtime))
+    journal = B.OperationJournal(plan, directory=runtime.journal_directory)
+    journal.initialize()
+    before = "  memory:\n    - Exact prior YAML · café ⚙️\n" * 900
+    after = "  memory:\n    - Exact next YAML · résumé ⚙️\n" * 900
+    edit = {"before": before, "after": after}
+    witness = ({"edits": [{"field": "memory", **edit}], "note_before_sha256": "a" * 64,
+                "note_after_sha256": "b" * 64} if batch else
+               {**edit, "note_before_sha256": "a" * 64, "note_after_sha256": "b" * 64})
+    effect = {
+        "family": "node", "verb": "edit", "status": "completed", "invocation_id": "stored invocation",
+        "target": "[ap:STATE]", "witness": witness, "result": {"success": True},
+        "readback": {"note_sha256": "b" * 64},
+        "params": {"node_handle": "[ap:STATE]", "note_search": before, "note_replace": after},
+    }
+    journal.data["effects"]["state edit"] = copy.deepcopy(effect)
+    journal.data["steps"]["write the baton"] = {"status": "completed", "effects": ["state edit"]}
+    journal.save()
+    stored_bytes = journal.journal_path.read_bytes()
+    summary = journal.summary()
+    note = B._receipt_note(journal)
+    projected = summary["effects"][0]
+    compact = projected["witness"]["edits"][0] if batch else projected["witness"]
+    for key, text in edit.items():
+        assert key not in compact
+        assert compact[key + "_sha256"] == sha256(text.encode("utf-8")).hexdigest()
+        assert compact[key + "_bytes"] == len(text.encode("utf-8"))
+        assert text not in note
+    assert projected["target"] == "[ap:STATE]" and projected["status"] == "completed"
+    assert projected["witness"]["note_before_sha256"] == "a" * 64
+    assert projected["witness"]["note_after_sha256"] == "b" * 64
+    assert str(journal.journal_path) in note
+    assert summary["steps"][0]["effects"] == [projected]
+    assert journal.journal_path.read_bytes() == stored_bytes
+    assert journal.data["effects"]["state edit"] == effect
+
+    legacy = copy.deepcopy(summary)
+    legacy["effects"][0]["witness"] = copy.deepcopy(witness)
+    legacy["steps"][0]["effects"][0]["witness"] = copy.deepcopy(witness)
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "summary", lambda: legacy)
+        legacy_note = B._receipt_note(journal)
+    before_bytes, after_bytes = len(legacy_note.encode("utf-8")), len(note.encode("utf-8"))
+    record_property("receipt_before_bytes", before_bytes)
+    record_property("receipt_after_bytes", after_bytes)
+    assert after_bytes < 5000 and after_bytes < before_bytes / 20
+
+    receipt = asyncio.run(B.publish_receipt(journal, runtime=runtime))
+    published = B._record(runtime.notes[receipt][1], "conductor_run")
+    assert next(item for item in published["effects"] if item["name"] == "state edit") == projected
+    assert published["journal"] == str(journal.journal_path)
+    assert before not in runtime.notes[receipt][1] and after not in runtime.notes[receipt][1]
+    saved = json.loads(journal.journal_path.read_text(encoding="utf-8"))
+    assert saved["effects"]["state edit"] == effect
+    resumed = B.OperationJournal(plan, directory=runtime.journal_directory)
+    resumed.initialize()
+    assert resumed.data["effects"]["state edit"] == effect

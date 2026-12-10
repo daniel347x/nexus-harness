@@ -1,11 +1,14 @@
 """The minute check watches each Library run on the Library's own timer, not as a daemon."""
 import json
+from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 import oc_engine as engine
+from engine.desk import Desk
+from engine.store import Store, StoreError
 
 
 T = 1_800_000_000.0
@@ -190,3 +193,84 @@ def test_library_retains_the_existing_daily_lateness_rule(library):
     assert library.look(T + engine._late(library.job))["jobs"][LIBRARY] == "ok"
     assert library.look(T + engine._late(library.job) + M)["jobs"][LIBRARY] == "late"
     assert "BACKGROUND JOB LATE: wsl-backup-library" in library.sent[0]
+
+
+# ------------------------------------------------------------------ Desk health (WO-7)
+
+def _wo7_live_store(path, *, sweep=None, archive=None):
+    """A private live Desk store with the counters the health reading inspects."""
+    at = int(T * 1000)
+    desk = Desk.open(path)
+    try:
+        with desk.store.write("desk") as tx:
+            tx.execute("INSERT INTO desk_counters VALUES ('cutover_state',1,'live',?)"
+                       " ON CONFLICT(key) DO UPDATE SET value=1, text_value='live',"
+                       " updated_at_ms=excluded.updated_at_ms", (at,))
+            if sweep is not None:
+                tx.execute("INSERT INTO desk_counters VALUES ('sweep_heartbeat',?,NULL,?)"
+                           " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+                           " updated_at_ms=excluded.updated_at_ms", (int(sweep), at))
+            if archive is not None:
+                tx.execute("INSERT INTO desk_counters VALUES ('archive_commit',0,?,?)"
+                           " ON CONFLICT(key) DO UPDATE SET text_value=excluded.text_value,"
+                           " updated_at_ms=excluded.updated_at_ms", (archive, at))
+    finally:
+        desk.close()
+
+
+def test_wo7_desk_health_store_fail_closed_and_pre_cutover_off(tmp_path, monkeypatch):
+    res = engine.desk_health_reading(cfg={"engine_store_path": str(tmp_path / "missing.sqlite3")})
+    assert "off" in res
+
+    pre = tmp_path / "pre-d1.sqlite3"
+    Store.open(pre).close()
+    res = engine.desk_health_reading(cfg={"engine_store_path": str(pre)})
+    assert "off" in res
+
+    live = tmp_path / "live-desk.sqlite3"
+    _wo7_live_store(live)
+
+    def malformed(path=None):
+        raise StoreError("database disk image is malformed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Desk, "reader", malformed)
+        res = engine.desk_health_reading(cfg={"engine_store_path": str(live)})
+    assert res["ok"] is False and "off" not in res
+
+    corrupt = tmp_path / "corrupt.sqlite3"
+    corrupt.write_bytes(b"not sqlite")
+    res = engine.desk_health_reading(cfg={"engine_store_path": str(corrupt)})
+    assert res["ok"] is False and "off" not in res
+
+
+def test_wo7_desk_health_git_errors_and_missing_nexus_data_fail_closed(tmp_path, monkeypatch):
+    live = tmp_path / "live-git.sqlite3"
+    _wo7_live_store(live, sweep=T, archive="deadbeef")
+
+    res = engine.desk_health_reading(
+        cfg={"engine_store_path": str(live), "nexus_data": str(tmp_path / "missing-repo")})
+    assert res["ok"] is False
+    assert "retired Git paths absent" not in res["said"]
+    assert "retired Git path check" in res["said"]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cfg = {"engine_store_path": str(live), "nexus_data": str(repo)}
+    outcomes = [
+        subprocess.CompletedProcess(args=["git"], returncode=128, stdout="", stderr="fatal: Permission denied"),
+        OSError("git missing"),
+        subprocess.TimeoutExpired(cmd="git", timeout=5),
+    ]
+    for outcome in outcomes:
+        def run(argv, **kwargs):
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.subprocess, "run", run)
+            res = engine.desk_health_reading(cfg=cfg)
+        assert res["ok"] is False
+        assert "retired Git paths absent" not in res["said"]
+        assert "retired Git path check" in res["said"]

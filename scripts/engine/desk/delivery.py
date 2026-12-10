@@ -111,7 +111,7 @@ def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=Fa
 #   id=engine-desk@DeliverySeam,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends require a numeric Desk label before invoking oc_steer and bind exact identity and hash through an attempt-fenced callback that can advance only its own busy-refused ID within one call; persisted bindings remain query-only. Manager pass-ups and notices always ask the primary without impersonating a Manager. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
+#   comment=Claims native Desk obligations with immutable first-claim age and three-kind validity. Direct sends require a numeric Desk label before invoking oc_steer and bind exact identity and hash through an attempt-fenced callback that can advance only its own busy-refused ID within one call; persisted bindings remain query-only. Program ruling direct sends pass --record (LG-38), while Manager pass-ups and notices never do and always ask the primary without impersonating a Manager. Standing roles enter Seats.deliver with the real Act guard. Recovery is query-only except the contracted young no-intent or proved predecessor handover retry; exhausted retries alert once and imported legacy rows never auto-send.,
 # ]
 class DeliverySeam:
     """Own Desk effects and attempt-local retries; default transport uses numeric Desk identity, never Manager authority."""
@@ -264,6 +264,8 @@ class DeliverySeam:
             if label["nnn"] is not None:
                 argv += ["--desk", label["nnn"]]
             argv += ["--queue", "--file", str(path)]
+            if row["kind"] == "ruling_to_program":
+                argv += ["--record"]
             argv += ["--rules", "--under", oc_steer.DESK_PERMISSION] if label["rules"] else ["--asks"]
             if row["fallback_program"]:
                 argv += ["--fallback-program", row["fallback_program"]]
