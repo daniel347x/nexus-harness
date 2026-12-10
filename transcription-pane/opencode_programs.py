@@ -477,6 +477,7 @@ class OpenCodePrograms:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self._room_unknown: frozenset[str] = frozenset()
+        self._running_cores: frozenset[str] = frozenset()  # Room programs running=True, for the week unit rule
         self.refreshing = False
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.sessions_by_id = {}
@@ -555,7 +556,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and emitting an honest observation (status, asOf, coverage, reasons); HTTP outages degrade Room rows and a failed program drain keeps the session-derived programs while naming the failure, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and carrying its bare running cores for the week unit rule, and emitting an honest observation (status, asOf, coverage, reasons); HTTP outages degrade Room rows and a failed or duplicate-cursor program drain keeps the session-derived programs while naming the failure, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
@@ -581,6 +582,7 @@ class OpenCodePrograms:
                                                    "reasons": ['Room store unavailable']}},
                         "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
                         "full_scan": bool(self._last_list_full), "room_error": None,
+                        "running_cores": frozenset(),
                     }
                 except Unavailable as error:
                     return {
@@ -591,6 +593,7 @@ class OpenCodePrograms:
                                                    "reasons": list(dict.fromkeys(
                                                        ['Room store unavailable', str(error)]))}},
                         "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
+                        "running_cores": frozenset(),
                     }
             try:
                 room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=200)
@@ -615,18 +618,26 @@ class OpenCodePrograms:
             }
             # A program Room reports running keeps its members here whatever their age, including a Conductor
             # that started long before the recent cutoff; a failed drain never hides that failure as healthy.
+            running: set[str] = set()
             try:
                 prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
             except pane_room.ROOM_READ_ERRORS as error:
                 prog_items, prog_ans = [], None
                 programs_error = _drain_error(None, error, 'Room programs drain failed')
             else:
-                if pane_room.drain_ok(prog_ans):
+                if (pane_room.drain_ok(prog_ans)
+                        and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
                     progs.update(item['program'] for item in prog_items
                                  if isinstance(item, dict) and isinstance(item.get('program'), str)
                                  and item['program'])
+                    running.update(core for item in prog_items
+                                   if isinstance(item, dict) and (core := _core(item.get('program'))))
                 else:
                     programs_error = _drain_error(prog_ans, None, 'Room programs drain failed')
+            running.update(core for item in room_by_id.values()
+                           if isinstance(item, dict) and item.get('turn_live') is True
+                           and (core := _core(item.get('program'))))
+            running_cores = frozenset(running)
             progs = sorted(progs)
             for prog in progs:
                 try:
@@ -709,7 +720,7 @@ class OpenCodePrograms:
                            "observation": {"status": status, "asOf": now,
                                            "coverage": {"opencode": state}, "reasons": reasons}},
                 "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
-                "full_scan": True, "room_error": None,
+                "full_scan": True, "room_error": None, "running_cores": running_cores,
             }
         finally:
             pane_room.close_room(room)
@@ -749,10 +760,12 @@ class OpenCodePrograms:
                                           'reasons': [snap['room_error']]}}
                 self.cached = (now, result)
                 self._room_unknown = frozenset()
+                self._running_cores = frozenset()
                 return result
             result = snap['result']
             self.cached = (now, result)
             self._room_unknown = snap['unknown_ids']
+            self._running_cores = snap.get('running_cores', frozenset())
             if result.get('status') != 'complete':
                 return result
             self.universe.publish('opencode', snap['evidence'])
@@ -782,7 +795,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
+    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently, admitting every running program's unit in week whatever its members' age. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
     # ]
     def programs(self, view='all') -> dict:
         """Project a coherent Room snapshot with unknown precedence, preserving the picker's all scope."""
@@ -817,6 +830,7 @@ class OpenCodePrograms:
             result = dict(self.cached[1])
             result['refreshing'] = self.refreshing
             unknown_ids = self._room_unknown
+            running_cores = self._running_cores
             if result.get('status') == 'complete':
                 result['sessions'] = [
                     {**row, 'nativeWaiting': row['id'] in owners,
@@ -832,6 +846,8 @@ class OpenCodePrograms:
         result['windowDays'] = window
         if evidence is not None:
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
+            if view == 'week' and running_cores:
+                units = units | {f'program:{core}' for core in running_cores}
             result['sessions'] = [row for row in result['sessions']
                                   if assignment['opencode:' + row['id']] in units]
         return result

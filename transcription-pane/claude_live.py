@@ -689,7 +689,8 @@ class ClaudeList:
         self.room_store_id, self.room_cursor = None, None
         self.room_coverage = {}
         self._running_program_cores: set[str] = set()  # Room programs running=True, refreshed with each program drain
-        self._room_error: str | None = None            # the last concrete Room read failure, cleared by a clean drain
+        self._room_error: str | None = None            # the last concrete lap-level Room read failure, cleared by a clean lap
+        self._programs_error: str | None = None        # the last program-drain failure, cleared only by a clean program drain
         self._room_observed_at: float | None = None    # the last successful Room observation behind the snapshot
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
@@ -1242,7 +1243,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, drains the running-program set beside the inventory, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and marks its observation stale, a failed program drain retains the prior running cores, and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, drains the running-program set beside the inventory, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and marks its observation stale, a clean inventory clears the lap-level error, a failed or duplicate-cursor program drain retains the prior running cores and is reported apart from a Room read failure, and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1274,21 +1275,24 @@ class ClaudeList:
                 if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
                     self._room_error = 'Room inventory drain failed'
                     raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                # The inventory succeeded: this fill's lap-level Room read is clean even if the program drain below fails.
+                self._room_error = None
                 try:
                     prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
                 except pane_room.ROOM_READ_ERRORS as error:
                     # A program-drain failure never aborts a full fill: the prior running set stays and the
                     # observation reports stale until a later drain succeeds.
-                    self._room_error = _drain_reason(None, error, 'Room programs drain failed')
+                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
                 else:
-                    if pane_room.drain_ok(prog_ans):
+                    if (pane_room.drain_ok(prog_ans)
+                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
                         self._running_program_cores = {
                             core for item in prog_items if isinstance(item, dict)
                             and (core := _program_core(item.get('program')))}
-                        self._room_error = None
+                        self._programs_error = None
                         self._room_observed_at = float(self.clock())
                     else:
-                        self._room_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
+                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
@@ -1524,6 +1528,8 @@ class ClaudeList:
                 cc, oc = (*evidence, *idle_cc), (*other, *idle_oc)
                 assignments[view] = unit_keys((*cc, *oc))
                 selected[view] = universe(view, now * 1000, cc, oc, ledger, pins, settings=settings)
+                if view == 'week' and running_cores:
+                    selected[view] = selected[view] | {f'program:{core}' for core in running_cores}
                 wanted_cores[view].update(unit[len('program:'):] for unit in selected[view]
                                           if unit.startswith('program:'))
                 wanted_ids[view].update(r['parent_key'].split(':', 1)[1] for r in evidence
@@ -2073,6 +2079,7 @@ class ClaudeList:
                                 if (pane_room.drain_ok(coverage_answer)
                                         and (coverage_answer.get('coverage') or {}).get('store') != 'silent'):
                                     self._room_observed_at = float(self.clock())
+                                    self._room_error = None  # this lap's Room reads are clean: recover at once
                                 else:
                                     self._room_error = 'Room coverage read failed'
                                 if self.minute != int(now // 60):
@@ -2082,15 +2089,16 @@ class ClaudeList:
                                         prog_items, prog_ans = pane_room.drain_programs(
                                             room, running=True, page_size=200)
                                     except pane_room.ROOM_READ_ERRORS as error:
-                                        self._room_error = _drain_reason(None, error, 'Room programs drain failed')
+                                        self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
                                     else:
-                                        if pane_room.drain_ok(prog_ans):
+                                        if (pane_room.drain_ok(prog_ans)
+                                                and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
                                             self._running_program_cores = {
                                                 core for item in prog_items if isinstance(item, dict)
                                                 and (core := _program_core(item.get('program')))}
-                                            self._room_error = None
+                                            self._programs_error = None
                                         else:
-                                            self._room_error = _drain_reason(
+                                            self._programs_error = _drain_reason(
                                                 prog_ans, None, 'Room programs drain failed')
                                 for sid, held in tuple(self.rows.items()):
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
@@ -2592,17 +2600,18 @@ class ClaudeList:
             observed = rows_as_of if rows_as_of is not None else self.clock()
         reasons = [f'{backend}: {coverage[backend]}'
                    for backend in ('claude', 'antigravity') if coverage[backend] != 'ok']
-        if self._room_error:
-            reasons.append(str(self._room_error))
+        room_errors = [e for e in (self._room_error, self._programs_error)
+                       if isinstance(e, str) and e.strip()]
+        reasons.extend(room_errors)
         if host_st.get('state') in ('stalled', 'not-answering', 'error'):
             reasons.append(f"host: {host_st['state']}")
         reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
         has_rows = next(iter(snapshot.records.items()), None) is not None
         if (coverage['claude'] == 'ok' and coverage['antigravity'] == 'ok'
-                and not self._room_error
+                and not room_errors
                 and host_st.get('state') not in ('stalled', 'not-answering', 'error')):
             status = 'current'
-        elif not has_rows and (self._room_error or (
+        elif not has_rows and (room_errors or (
                 coverage['claude'] in ('silent', 'unknown')
                 and coverage['antigravity'] in ('silent', 'unknown'))):
             status = 'unknown'
