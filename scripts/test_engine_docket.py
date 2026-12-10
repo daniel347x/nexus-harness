@@ -734,6 +734,9 @@ def test_applied_refuses_stale_holder_and_superseded_rev_exit_5(tmp_path, monkey
                 assert _snapshot(w.store, before) == before and _card_bytes(w) == cards
                 assert w.store.db.total_changes == changes
             assert all(kwargs["fresh"] is True for _, kwargs in w.hold_calls)
+            # A silent records source still uses indexed tenures; remove that fallback too.
+            with w.store.write("meta") as tx:
+                tx.execute("DELETE FROM meta_tenures WHERE program=?", (PROGRAM,))
             w.records.down = True
             assert w.holds(f"program:{PROGRAM}", session=w.sid, fresh=True)["ok"] is None
             before = _snapshot(w.store, ("dk_decisions", "engine_events"))
