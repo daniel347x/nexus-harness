@@ -63,6 +63,8 @@ It reads Seats through ``holder()`` on the object it is handed, and live sources
 """
 from __future__ import annotations
 
+from dataclasses import asdict
+import hashlib
 import json
 import math
 import os
@@ -70,6 +72,7 @@ from pathlib import Path
 import re as _re
 import time
 import tomllib
+from typing import Any, Mapping, Sequence
 
 from anchor_ids import own_ap
 import oc_stamp
@@ -77,7 +80,7 @@ import session_card
 import session_kinds
 from workflowy_invocation import missed_since, pass_mark
 
-from ..store import Store
+from ..store import PROG_KINDS, SEATS_KINDS, ProgNotMigrated, Store
 from . import feeds as _feeds
 from . import index, items as watch_items, kinds, records as record_kinds, rules, vocab
 from . import closes as close_state
@@ -114,6 +117,12 @@ OPEN_LEGS = ("dispatched", "running")
 # a turn end's phase: done · attention · failed (it ended on an error its backend recorded: [ap:Q6S2S2]) · waiting · gone
 ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "waiting": "waiting", "gone": "gone"}
 UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
+# W4-E LG-106: the records batch read failed. Distinct from ``None`` (the port's class offers no ``seals``, so the
+# per-row ``port.seal`` fallback is preserved for test doubles), and never swallowed into ``ProgNotMigrated``.
+_SEALS_FAILED = object()
+_UNSET = object()            # W4-E: ``Meta.programs(seals=…)`` not supplied (probe the records port myself)
+
+
 def _standing_role_names(path=None) -> tuple[str, ...]:
     """Read declared standing-role names without importing control code or duplicating Seats validation."""
     where = Path(path or os.environ.get("OC_STANDING_ROLES") or (
@@ -156,6 +165,99 @@ class NoSuchSession(LookupError):
 
 class NoSuchSocket(LookupError):
     """No source has this socket."""
+
+
+# @beacon[
+#   id=engine-meta@semantic_coverage_fingerprint,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=W4-E semantic coverage fingerprint: one deterministic 64-hex SHA-256 over the per-feed semantic states (state, never_read, OpenCode incomplete/floor), the records readability and index presence, excluding every volatile healthy-poll timestamp so 5 s heartbeats never churn a materialized summary.,
+# ]
+def semantic_coverage_fingerprint(coverage: Mapping[str, Any], *, records_state: str = "ok",
+                                  index_present: bool = True) -> str:
+    """W4-E: the semantic source-coverage identity a materialized program summary is guarded by.
+
+    Only semantic keys are read: each feed's ``state`` and ``never_read`` (plus OpenCode's ``incomplete``/``floor``
+    while its history has not reached the beginning), the records port's readability and the index's presence. The
+    volatile healthy-poll stamps (``at``, ``started_at``, ``ended_at``, ``as_of``, ``since``) never enter, so twenty
+    healthy heartbeats leave the fingerprint bit-for-bit identical while any real coverage change moves it at once.
+    """
+    payload = {
+        "feeds": {
+            feed: {
+                "state": (coverage.get(feed) or {}).get("state"),
+                "never_read": bool((coverage.get(feed) or {}).get("never_read", False)),
+                **({
+                    "incomplete": bool((coverage.get(feed) or {}).get("incomplete", False)),
+                    "floor": (coverage.get(feed) or {}).get("floor"),
+                } if feed == "opencode" else {}),
+            }
+            for feed in FEEDS
+        },
+        "records": records_state,
+        "index": "ok" if index_present else "absent",
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _scheduled_wait(card_locals: Mapping[str, Any] | None, now: float) -> dict[str, Any] | None:
+    """W4-E dual-boundary projection: the newest open ``scheduled_event`` wait, with ``wake_due``/``overdue``.
+
+    ``card_locals`` is ``ProgRecords.card_locals``/``card_locals_many``'s per-program dict; its ``waits`` keep the
+    durable ``prog_records`` bodies (``wait_kind``, ``due_at``, ``ended``/``ended_at``). ``None`` when no open
+    scheduled wait exists, so a program without one carries no ``scheduled_wait`` key at all.
+    """
+    waits = (card_locals or {}).get("waits") or ()
+    open_waits = [w for w in waits if isinstance(w, Mapping) and w.get("ended") is None
+                  and w.get("ended_at") is None and w.get("wait_kind") in (None, "scheduled_event")
+                  and w.get("due_at") is not None]
+    if not open_waits:
+        return None
+    wait = open_waits[-1]     # card_locals_many orders opened_at ASC, id ASC: the newest is last
+    try:
+        due = float(wait["due_at"])
+    except (TypeError, ValueError):
+        return None
+    moment = float(now)
+    return {"wait_id": wait.get("id"), "wait_kind": wait.get("wait_kind"), "due_at": due,
+            "reason": wait.get("reason"), "ref": wait.get("ref"), "wake_key": wait.get("wake_key"),
+            "ended": None, "wake_due": bool(moment >= due),
+            "overdue": bool(moment >= due + rules.QUIET_GRACE_S)}
+
+
+# @beacon[
+#   id=engine-meta@program_data,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=The one canonical program dict Room's detail and listing answers and meta_program_summaries' summary_json share: program, name, kind, status, version, paused, holder, lifecycle, pause, turn_live, quiet_since, active_sessions and open_legs as wire lists, counts, plus scheduled_wait only when the view projected one; never the volatile as_of.,
+# ]
+def program_data(view: "ProgramView") -> dict[str, Any]:
+    """Present one canonical ProgramView identically in a detail answer, a listing and a materialized summary."""
+    reading = rules.acting_conductor(view)
+    latest = max((t for t in view.tenures if t.get("session")),
+                 key=lambda t: int(t.get("number") or 0), default={})
+    current = reading.tenure or latest
+    ph = current.get("phase") or "unknown"
+    holder = {"session": reading.tenure.get("session") if reading.tenure else None,
+              "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
+              "state": current.get("lifecycle_state") or "unknown", "phase": ph,
+              "state_at": current.get("state_at"), "state_source": current.get("state_source"),
+              "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
+              "since": current.get("since"), "page": current.get("page"),
+              "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
+    data = {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
+            "version": view.version,
+            "paused": bool((view.pause or {}).get("in_force")), "holder": holder,
+            "lifecycle": dict(view.lifecycle) if isinstance(view.lifecycle, dict) else {},
+            "pause": dict(view.pause) if isinstance(view.pause, dict) else {},
+            "turn_live": view.turn_live, "quiet_since": view.quiet_since,
+            "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
+            "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
+                       "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
+    wait = getattr(view, "scheduled_wait", None)
+    if isinstance(wait, Mapping):
+        data["scheduled_wait"] = dict(wait)
+    return data
 
 
 # @beacon[
@@ -238,7 +340,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,opc-data-map,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes.,
+    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -479,6 +581,22 @@ class Meta:
             for name, why in silent.items():
                 if name != "opencode":                  # A's cursor row
                     index.set_silent(tx, name, why, now=now)
+            # W4-E: the incremental materialization rides this same Part B transaction (§6.2 Steps 1–7), folding the
+            # events it has just written and this pass's own changed sets; its one seals probe and coverage reading
+            # are reused by every changed summary.
+            try:
+                self._materialize_program_summaries(
+                    tx, now,
+                    changed_programs=set(plan.programs) | set(plan.touched),
+                    changed_session_programs={row.get("program") for row in plan.sessions.values()
+                                              if row.get("program")},
+                    changed_leg_programs={row.get("program") for row in plan.legs.values() if row.get("program")},
+                    changed_tenure_programs=set(plan.tenures))
+            except ProgNotMigrated:
+                raise
+            except Exception as error:  # noqa: BLE001 — a projection failure is reported, never a failed keeper pass
+                report["errors"].append(
+                    f"program summaries: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
         watch_items.sync(self, now, report)
         self._watch_socket_reads = None
         if plan.events:
@@ -495,6 +613,102 @@ class Meta:
             except Exception as error:  # noqa: BLE001 — the files are exports: a failure is reported, never decides
                 report["errors"].append(f"export: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
         return report
+
+    # @beacon[
+    #   id=engine-meta@Meta._seals,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=W4-E LG-106: probe the records port's class-level batch seals once — a callable returns seals() or, on any non-ProgNotMigrated exception, the _SEALS_FAILED sentinel (zero per-row port.seal calls); ProgNotMigrated re-raises untouched and a class without seals (a test double) returns None so the per-row fallback stays.,
+    # ]
+    def _seals(self):
+        """The records port's one batch read: its seals, ``None`` (no class-level method) or ``_SEALS_FAILED``."""
+        port = self.feeds.get("records")
+        batch = getattr(type(port), "seals", None) if port is not None else None
+        if not callable(batch):
+            return None
+        try:
+            return port.seals()
+        except ProgNotMigrated:
+            raise
+        except Exception:  # noqa: BLE001 — fail closed: a failed batch never fans out into N per-row reads
+            return _SEALS_FAILED
+
+    # @beacon[
+    #   id=engine-meta@Meta._materialize_program_summaries,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses one seals probe and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, folds only dirty/due/coverage-mismatched handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
+    # ]
+    def _materialize_program_summaries(self, tx, now: float, *, changed_programs: set[str],
+                                       changed_session_programs: set[str], changed_leg_programs: set[str],
+                                       changed_tenure_programs: set[str]) -> dict[str, int]:
+        """W4-E §6.2 Steps 1–7, all inside the caller's ``Store.write("meta")`` transaction."""
+        cur = index.program_summary_cursor(tx.store)
+        bounds = tx.store.read("SELECT MIN(id) AS floor, MAX(id) AS head FROM engine_events")[0]
+        floor_id, head_id = bounds["floor"], bounds["head"]
+        current_coverage = self._listing(self._coverage(now=now))
+        seals = self._seals()
+        records_state = "silent" if seals is _SEALS_FAILED else "ok"
+        fp = semantic_coverage_fingerprint(current_coverage, records_state=records_state, index_present=True)
+        full_rebuild = (cur is None or cur.get("schema_version") != index.PROGRAM_SUMMARIES_SCHEMA_VERSION
+                        or (floor_id is not None and int(cur.get("event_id", 0)) < int(floor_id) - 1))
+        stale = index.stale_summary_handles(tx.store)
+        if stale:
+            index.delete_program_summaries(tx, stale)
+            for handle in stale:
+                tx.event("program.changed", at=now, program=handle, deleted=True)
+        existing = {row["handle"] for row in index.programs(tx.store)}
+        if full_rebuild:
+            dirty = set(existing)
+        else:
+            dirty = set()
+            event_programs = tx.store.read(
+                "SELECT DISTINCT program FROM engine_events WHERE id > ? AND kind IN ("
+                + ",".join("?" * len((*PROG_KINDS, *SEATS_KINDS))) + ") AND program IS NOT NULL",
+                (int(cur.get("event_id", 0)), *PROG_KINDS, *SEATS_KINDS))
+            dirty |= {row["program"] for row in event_programs if row["program"]}
+            dirty |= set(index.due_program_summary_transitions(tx.store, now))
+            dirty |= set(index.summary_coverage_mismatches(tx.store, fp))
+            dirty |= (set(changed_programs) | set(changed_session_programs) | set(changed_leg_programs)
+                      | set(changed_tenure_programs))
+            dirty &= existing
+        written = 0
+        if dirty:
+            old_rows = index.program_summaries_by_handles(tx.store, sorted(dirty))
+            views = self.programs(handles=sorted(dirty), include_work_facts=False,
+                                  coverage=current_coverage, now=now, seals=seals)
+            to_upsert = []
+            for view in views:
+                data = program_data(view)
+                summary_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
+                summary_sha256 = hashlib.sha256(summary_json.encode("utf-8")).hexdigest()
+                next_at = rules.compute_next_transition_at(view.pause, getattr(view, "scheduled_wait", None), now)
+                old = old_rows.get(view.handle)
+                holder = data["holder"] or {}
+                if (old is None or old["summary_sha256"] != summary_sha256
+                        or old["coverage_fingerprint"] != fp or old["next_transition_at"] != next_at):
+                    to_upsert.append({
+                        "handle": view.handle,
+                        "is_running": 1 if data["status"] == "running" else 0,
+                        "status": data["status"], "kind": data["kind"], "name": data["name"],
+                        "paused": 1 if data["paused"] else 0,
+                        "turn_live": (1 if data["turn_live"] is True else 0 if data["turn_live"] is False else None),
+                        "quiet_since": data["quiet_since"],
+                        "active_sessions": int(data["counts"]["active_sessions"]),
+                        "open_legs": int(data["counts"]["open_legs"]),
+                        "holder_session": holder.get("session"), "holder_number": holder.get("number"),
+                        "holder_status": holder.get("status"), "summary_json": summary_json,
+                        "summary_sha256": summary_sha256, "coverage_fingerprint": fp,
+                        "next_transition_at": next_at, "source_rev": int(view.version or 0),
+                        "updated_at": float(now)})
+                if old is None or old["summary_sha256"] != summary_sha256:
+                    tx.event("program.changed", at=now, program=view.handle, status=view.status)
+            written = index.put_program_summaries(tx, to_upsert)
+        new_head = int(tx.store.read("SELECT COALESCE(MAX(id), 0) AS id FROM engine_events")[0]["id"] or 0)
+        index.set_program_summary_cursor(tx, event_id=new_head,
+                                         schema_version=index.PROGRAM_SUMMARIES_SCHEMA_VERSION,
+                                         coverage_fingerprint=fp, now=now)
+        return {"dirty": len(dirty), "written": written, "deleted": len(stale)}
 
     def prune_sessions_step(self, now: float | None = None, *, days: float = 30,
                             after: tuple[float, int] | None = None,
@@ -1143,18 +1357,40 @@ class Meta:
     #   comment=Read standing holders from the attached Seats object using its current declared role names on every call. Minimal holder-only readers use the TOML names dynamically; no Seats import, fallback vocabulary or independent holder policy.,
     # ]
     def _holds(self) -> dict[str, str]:
-        """Read current standing holders over attached role declarations, or TOML for a minimal reader."""
+        """Current standing holders in ONE SQL read (W4-E O(1)), over attached role declarations or TOML.
+
+        The wide ``seats_tenures`` (``scope=''``, ``state='open'``) is read once, never one ``seats.holder`` query per
+        declared role; a role without its own open row still resolves through ``Seats.holder`` (the elected fallback
+        and declaration rules stay the owner's), so the ``{session: role}`` answer is unchanged.
+        """
         out = {}
         if self.seats is None:
             return out
         declared = getattr(getattr(self.seats, "roles", None), "roles", None)
-        for role in tuple(declared) if declared is not None else _standing_role_names():
-            try:
-                tenure = self.seats.holder(role)
-            except Exception:  # noqa: BLE001 — a role not declared or unreadable: no tenure from it
+        names = tuple(declared) if declared is not None else _standing_role_names()
+        rows = []
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+            ddl = self.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
+            wide = bool(ddl) and "scope" in (ddl[0]["sql"] or "").lower() and "state" in (ddl[0]["sql"] or "").lower()
+            if wide:
+                rows = self.store.read("SELECT * FROM seats_tenures WHERE scope = '' AND state = 'open'")
+            else:
+                rows = self.store.read("SELECT * FROM seats_tenures WHERE ended_at IS NULL")
+        by_role: dict[str, dict] = {}
+        for row in rows:
+            by_role.setdefault(row["role"], dict(row))
+        for role in names:
+            found = by_role.get(role)
+            if found is None:
+                try:
+                    tenure = self.seats.holder(role)
+                except Exception:  # noqa: BLE001 — a role not declared or unreadable: no tenure from it
+                    continue
+                if tenure is not None and getattr(tenure, "session", None):
+                    out.setdefault(tenure.session, role)
                 continue
-            if tenure is not None and getattr(tenure, "session", None):
-                out.setdefault(tenure.session, role)
+            if found.get("session"):
+                out.setdefault(found["session"], role)
         return out
 
     # @beacon[
@@ -1583,14 +1819,17 @@ class Meta:
             return old.get("conductor"), old.get("conductor_n")
         return None, None
 
-    def _live(self, sessions=(), *, rows: dict | None = None, silent=None):
+    def _live(self, sessions=(), *, rows: dict | None = None, silent=None, rows_complete: bool = False):
         """→ ``live(session) → True | False | None``, the one liveness the rule reads (``rules.conductor_now``): None
         while its backend reads silent (``silent``; in the step, this pass's silent feeds; else the index's), else
         stored-card lifecycle (including live A1 reclassification): starting/open/closed are resumable,
         ended is not; missing row/state/card is unknown.
+        ``rows_complete`` (W4-E ``LG-105``): ``rows`` is the complete known-session map, so a pruned/absent id is
+        unknown with ZERO per-program ``index.sessions(ids=…)`` fallback queries.
         No source I/O occurs here."""
         ids = [s for s in dict.fromkeys(sessions) if s]
-        known = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {}
+        known = {} if rows_complete else (
+            {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {})
         known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
         known.update({k: v for k, v in (rows or {}).items() if k in ids})
         if silent is None:
@@ -1716,24 +1955,28 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once. Non-fresh reads never cold-fetch missing ids; rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
-    def sessions(self, ids, *, fresh: bool = False) -> dict[str, SessionView]:
+    def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
         read of the coverage and of the standing holders for the whole batch, the index in chunks. An id the index does
         not hold reads place and state UNKNOWN, its coverage saying so (``session(id)`` reads such a one fresh, one by
-        one). ``fresh``: every asked session read from its backend now (an indexed one's busy: OpenCode's active set, a
-        Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended when no backend has it), the
-        coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
+        one). ``rows`` (W4-E ``Room.sessions_by_id``): a listing's already-read index rows (``{id: row}``), projected
+        without a second read; ids it does not hold are read here. ``fresh``: every asked session read from its backend
+        now (an indexed one's busy: OpenCode's active set, a Claude session by id; one the index lacks, whole by id, its
+        place UNKNOWN and ended when no backend has it), the coverage naming each backend's read (``ok: read now`` or
+        ``silent: why``)."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
-        coverage, holds, rows = self._coverage(), self._holds(), {}
+        coverage, holds, read = self._coverage(), self._holds(), dict(rows or {})
         for at in range(0, len(wanted), BATCH):
-            rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
+            missing = [sid for sid in wanted[at:at + BATCH] if sid not in read]
+            if missing:
+                read.update((r["id"], r) for r in index.sessions(self.store, ids=missing))
         if fresh:
-            coverage = {**coverage, **self._busy_now(wanted, rows)}
+            coverage = {**coverage, **self._busy_now(wanted, read)}
         out, tenures = {}, {}
         for sid in wanted:
-            row = rows.get(sid)
+            row = read.get(sid)
             out[sid] = self._session_view(row, holds.get(sid), coverage, tenures) if row else SessionView(
                 sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
                 None, None, _holding(holds.get(sid)), (),
@@ -2137,7 +2380,7 @@ class Meta:
                             "index": coverage_entry("not_indexed", why=NOT_INDEXED)}
             else:
                 snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
-                            "tenures": index.tenures(self.store, p), "members": index.sessions(self.store, program=p)}
+                            "tenures": self._tenures_for([p])[p], "members": index.sessions(self.store, program=p)}
             return self._program_view(p, snapshot, self._listing(coverage), shape=shape, sessions=sessions)
         if row is None:
             snapshot = self._fresh_program(p)
@@ -2146,7 +2389,7 @@ class Meta:
             coverage = {**coverage, **snapshot["read"], "index": idx, "linked": self._linked(coverage)}
         else:
             snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
-                        "tenures": index.tenures(self.store, p), "members": index.sessions(self.store, program=p)}
+                        "tenures": self._tenures_for([p])[p], "members": index.sessions(self.store, program=p)}
         # its members come from the index on both paths (a fresh read joins the index's to those stamped now), and the
         # sessions History pruned from their backends (no backend lists them any more)
         pruned = self._pruned(p, snapshot)
@@ -2203,21 +2446,155 @@ class Meta:
         snapshot["members"] = list(members.values())
         return coverage_entry("ok")
 
+    def _tenures_for(self, handles: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
+        """W4-E: one grouped tenures read for many programs — W4-A wide ``seats_tenures`` when present, else the legacy
+        ``meta_tenures`` — mapped to the tenure row shape ``_program_view``/``program_data`` read."""
+        want = list(dict.fromkeys(handles))
+        out: dict[str, list[dict[str, Any]]] = {handle: [] for handle in want}
+        if not want:
+            return out
+        ddl = self.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
+        wide = bool(ddl) and "scope" in (ddl[0]["sql"] or "").lower()
+        if wide:
+            for at in range(0, len(want), BATCH):
+                chunk = want[at:at + BATCH]
+                rows = self.store.read(
+                    "SELECT * FROM seats_tenures WHERE role = 'conductor' AND scope IN ("
+                    + ",".join("?" * len(chunk)) + ") ORDER BY number, sub_ordinal",
+                    tuple(f"program:{handle}" for handle in chunk))
+                for row in rows:
+                    scope = str(row["scope"] or "")
+                    if not scope.startswith("program:"):
+                        continue
+                    handle = scope[len("program:"):]
+                    if handle in out:
+                        out[handle].append({"program": handle, "number": row["number"],
+                                            "session": row["session"], "state": row["state"],
+                                            "since": row["started_at"], "until": row["ended_at"],
+                                            "ending": row["ending"], "page": row["page"],
+                                            "title": row["title"], "backend": row["backend"],
+                                            "role": row["role"]})
+        # Both mirrors of the one registry may hold rows (a fixture or a migrated history): a legacy number the wide
+        # read does not have is added, while a number the wide authority has is never displaced.
+        seen = {handle: {int(row.get("number") or 0) for row in rows} for handle, rows in out.items()}
+        try:
+            for at in range(0, len(want), BATCH):
+                chunk = want[at:at + BATCH]
+                for row in self.store.read(
+                        "SELECT * FROM meta_tenures WHERE program IN ("
+                        + ",".join("?" * len(chunk)) + ") ORDER BY number", tuple(chunk)):
+                    handle = row["program"]
+                    if handle not in out:
+                        continue
+                    number = int(row["number"] or 0)
+                    if number in seen[handle]:
+                        continue
+                    out[handle].append(dict(row))
+                    seen[handle].add(number)
+        except Exception:  # noqa: BLE001 — no tenure mirror on an unindexed store
+            pass
+        for handle in out:
+            out[handle].sort(key=lambda row: int(row.get("number") or 0))
+        return out
+
+    def _tenure_sessions(self, tenures: Mapping[str, Sequence[Mapping[str, Any]]],
+                         members_by_prog: Mapping[str, set]) -> dict[str, dict]:
+        """W4-E ``LG-104``/``LG-106``: the sessions a program's tenures name that its OWN members do not, deduplicated
+        and fetched in 500-id chunks — per-program filtering, never one global union, and zero per-program fallback."""
+        needed: list[str] = []
+        seen: set[str] = set()
+        for prog, rows in (tenures or {}).items():
+            known = members_by_prog.get(prog) or set()
+            for t in rows or ():
+                sid = t.get("session")
+                if sid and sid not in known and sid not in seen:
+                    seen.add(sid)
+                    needed.append(sid)
+        found: dict[str, dict] = {}
+        for at in range(0, len(needed), 500):
+            for row in index.sessions(self.store, ids=needed[at:at + 500]):
+                found[row["id"]] = row
+        return found
+
+    def _card_locals_for(self, handle: str) -> dict[str, Any]:
+        """One program's W4-B card locals (waits, resume, stop, milestones); no producer or no table → nothing.
+
+        A store without the ``prog_meta`` schema predates W4-B: it has no scheduled waits (nothing to project). A store
+        that HAS the schema but is not migrated keeps W4-B's fail-closed gate: ``ProgNotMigrated`` propagates.
+        """
+        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prog_meta'"):
+            return {}
+        try:
+            from ..prog import ProgRecords
+            return ProgRecords.card_locals(self.store, handle)
+        except ProgNotMigrated:
+            raise
+        except Exception:  # noqa: BLE001 — no producer (or no matching table row): no scheduled waits
+            return {}
+
     # @beacon[
     #   id=engine-meta@Meta.programs,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Read all indexed programs through one shared listing coverage snapshot and the canonical program view; no cold fallback or store writes.,
+    #   comment=Read indexed programs through ONE shared listing coverage snapshot and one grouped read each of members, legs, tenures and card locals: an empty table or handle set returns [] before seals/catalog/any grouped read (LG-106), seals are probed once and reused, tenure sessions are chunked per program (LG-104/105), and include_work_facts=False skips optimizer work, clock passes and the waits hand-in; no cold fallback or writes.,
     # ]
-    def programs(self) -> tuple[ProgramView, ...]:
-        """Read indexed ProgramViews sharing one listing coverage snapshot."""
-        coverage = self._listing(self._coverage())
+    def programs(self, *, handles: Sequence[str] | None = None, include_work_facts: bool = True,
+                 coverage: dict | None = None, now: float | None = None,
+                 seals: Any = _UNSET) -> tuple[ProgramView, ...]:
+        """Read indexed ProgramViews sharing one listing coverage snapshot (W4-E: grouped reads, lean listings)."""
+        ts = float(self.clock() if now is None else now)
+        wanted = None if handles is None else list(dict.fromkeys(handles))
+        rows = index.programs(self.store)
+        if wanted is not None:
+            keep = set(wanted)
+            rows = [row for row in rows if row["handle"] in keep]
+        if not rows:
+            return []
+        cov = dict(coverage) if coverage is not None else self._listing(self._coverage(now=ts))
         if not index.present(self.store):
-            coverage = {**coverage, "index": coverage_entry("absent", why="the keeper's Meta step has not run")}
-        return tuple(self._program_view(row["handle"], {
-            "row": row, "legs": _socket_legs(self.store, index.legs(self.store, row["handle"])),
-            "members": index.sessions(self.store, program=row["handle"]),
-            "tenures": index.tenures(self.store, row["handle"])}, coverage) for row in index.programs(self.store))
+            cov = {**cov, "index": coverage_entry("absent", why="the keeper's Meta step has not run")}
+        seals_val = self._seals() if seals is _UNSET else seals
+        if seals_val is _SEALS_FAILED:
+            cov = {**cov, "records": coverage_entry("silent", since=ts, why="seals_batch_failed")}
+        chosen = [row["handle"] for row in rows]
+        by_handle = {row["handle"]: row for row in rows}
+        members: dict[str, list[dict]] = {handle: [] for handle in chosen}
+        member_ids: dict[str, set] = {handle: set() for handle in chosen}
+        for at in range(0, len(chosen), BATCH):
+            chunk = chosen[at:at + BATCH]
+            for member in (index._row(row) for row in self.store.read(
+                    "SELECT * FROM meta_sessions WHERE program IN ("
+                    + ",".join("?" * len(chunk))
+                    + ") ORDER BY COALESCE(recency, created, 0) DESC, id DESC", tuple(chunk))):
+                members[member["program"]].append(member)
+                member_ids[member["program"]].add(member["id"])
+        legs: dict[str, list[dict]] = {handle: [] for handle in chosen}
+        all_legs: list[dict] = []
+        for at in range(0, len(chosen), BATCH):
+            chunk = chosen[at:at + BATCH]
+            all_legs.extend(dict(row) for row in self.store.read(
+                "SELECT * FROM meta_legs WHERE program IN ("
+                + ",".join("?" * len(chunk)) + ") ORDER BY dispatched_at, socket", tuple(chunk)))
+        for leg in _socket_legs(self.store, all_legs):
+            if leg.get("program") in legs:
+                legs[leg["program"]].append(leg)
+        tenures = self._tenures_for(chosen)
+        tenure_sessions = self._tenure_sessions(tenures, member_ids)
+        card_locals: dict[str, dict] = {}
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prog_meta'"):
+            try:
+                from ..prog import ProgRecords
+                card_locals = ProgRecords.card_locals_many(self.store, chosen)
+            except ProgNotMigrated:
+                raise
+            except Exception:  # noqa: BLE001 — no producer (or no matching table row): no scheduled waits
+                card_locals = {}
+        catalog = session_kinds.catalog() if any(members.values()) else None
+        return tuple(self._program_view(
+            handle, {"row": by_handle[handle], "legs": legs[handle], "members": members[handle],
+                     "tenures": tenures[handle], "card_locals": card_locals.get(handle, {})},
+            cov, include_work_facts=include_work_facts, seals=seals_val, tenure_sessions=tenure_sessions,
+            catalog=catalog, now=ts, rows_complete=True) for handle in chosen)
 
     def overview(self) -> Overview:
         coverage = self._listing(self._coverage())
@@ -2278,8 +2655,9 @@ class Meta:
         stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
         program = row.get("program")
         if program and tenures is not None and program not in tenures:
-            tenures[program] = index.tenures(self.store, program)
-        bound = (tenures.get(program) if tenures is not None else index.tenures(self.store, program)) if program else ()
+            tenures[program] = self._tenures_for([program])[program]
+        bound = ((tenures.get(program) if tenures is not None else self._tenures_for([program])[program])
+                 if program else ())
         owner, watched = _accounting_owner(row), _watched(row)
         assessment = session_card.assess(_card(row), context={
             "watched_count": watched, "coverage_state": coverage_state(evidence.get(_backend(row))),
@@ -2288,7 +2666,8 @@ class Meta:
             "accounting_owner": owner, "holder": holds if isinstance(holds, dict) else None},
             observed_at=row.get("updated_at"), now=self.clock())
         assessment = close_state.project_assessment(assessment, self.close_rows(row["id"]))
-        return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
+        tenure, is_conductor, own_n, _, fork_source = _conductor_identity(row, facts, program, bound)
+        view = SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
                            index.socket_handle(row.get("socket")),
                            # §4: the stamped line (its start's, or a later follow-up's) first, else its indexed leg
@@ -2298,21 +2677,38 @@ class Meta:
                            _reading(row, evidence),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
-                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
+                           own_n if own_n is not None else rules.conductor_number(
+                               {**facts, "id": row["id"]}, bound or (), row.get("conductor")),
                            _lifetime(row), _lifecycle_read(row, evidence), row.get("state_at"), row.get("state_source"),
                            row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"),
                            _canonical_phase(row, evidence), row.get("parent"), row.get("kind"),
-                           row.get("recency"), row.get("title"), owner, watched, assessment)
+                           row.get("recency"), row.get("title"), owner, watched, assessment,
+                           fork_at=rules.fork_boundary_epoch((facts or row) if isinstance(facts, dict) else row))
+        # W1-F2b identity, carried additively on the frozen view (views.py stays untouched in P2).
+        object.__setattr__(view, "tenure", tenure)
+        object.__setattr__(view, "is_conductor", is_conductor)
+        object.__setattr__(view, "fork_source", fork_source)
+        return view
 
     # @beacon[
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage.,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage. W4-E: a lean listing skips work facts, clock passes and the waits hand-in; one batch seals map and tenure-session map replace per-program reads; now drives pause and the Row 6 scheduled_wait projection below Rows 4-5.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
-                      sessions: bool = False) -> ProgramView:
-        """Project one program, excluding retired Conductors from execution and quiet-time facts."""
+                      sessions: bool = False, include_work_facts: bool = True, seals: Any = None,
+                      tenure_sessions: dict | None = None, catalog=None, now: float | None = None,
+                      rows_complete: bool = False) -> ProgramView:
+        """Project one program, excluding retired Conductors from execution and quiet-time facts.
+
+        W4-E: ``include_work_facts=False`` skips the optimizer work, clock passes, the waits hand-in and
+        ``finish_records`` (a listing never reads them); ``seals`` carries one batch read's ``{core: seal}`` (or
+        ``_SEALS_FAILED``: no seal line and ZERO per-row ``port.seal`` calls); ``tenure_sessions`` is the batch map of
+        tenure sessions absent from ``members`` (``rows_complete``: never query per program); ``catalog`` is one shared
+        session-kind catalog; ``now`` is this answer's single clock reading for pause/wait boundaries.
+        """
+        ts = float(self.clock() if now is None else now)
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
         # its Conductor now, decided here by the one rule (rules.conductor_now, R9 of [ap:IPTGJH]) over the tenures
         # and this answer's liveness: a session it read, or the index's, neither archived nor gone; None (UNKNOWN)
@@ -2320,17 +2716,21 @@ class Meta:
         silent = {b for b in BACKENDS
                   if is_silent((coverage or {}).get(b)) or (b == "antigravity" and is_not_offered((coverage or {}).get(b)))}
         read = {m["id"]: m for m in members}
-        live = self._live([t.get("session") for t in snap.get("tenures") or []], rows=read, silent=silent)
+        tenures_rows = tuple(snap.get("tenures") or ())
+        if tenure_sessions is None:
+            tenure_sessions = self._tenure_sessions({handle: tenures_rows}, {handle: set(read)})
+        known_sessions = {**read, **tenure_sessions}
+        live = self._live([t.get("session") for t in tenures_rows], rows=known_sessions, silent=silent, rows_complete=True)
         def tenure(t):
-            c = read.get(t.get("session")) or index.session(self.store, t.get("session")) or {}
+            c = known_sessions.get(t.get("session")) or {}
             projected = _lifecycle_read(c, coverage)
             if projected is not None and projected != c.get("state"):
-                c = _lifecycle(c, prior=c, now=self.clock())
+                c = _lifecycle(c, prior=c, now=ts)
             return {**t, "live": live(t["session"]) if t.get("session") else None,
                     "lifecycle_state": _lifecycle_read(c, coverage), "state_at": c.get("state_at"),
                     "state_source": c.get("state_source"), "phase": _canonical_phase(c, coverage),
                     "end_reason": c.get("end_reason")}
-        tenures = tuple(tenure(t) for t in snap.get("tenures") or [])
+        tenures = tuple(tenure(t) for t in tenures_rows)
         newest = max((int(t.get("number") or 0) for t in tenures if t.get("session")), default=0)
         current_ids = {t["session"] for t in tenures if t.get("session") and int(t.get("number") or 0) == newest}
         retired = {t["session"] for t in tenures if t.get("session")
@@ -2342,11 +2742,17 @@ class Meta:
             named = md.get("conductor_sid")
             if named and registry and named not in registry and md.get("conductor_n") is not None:
                 problems.append(f"{m['id']} names a Conductor {named} the registry lacks")
-        # its lifecycle from the seal records (R8): the seal index line read now (a local file), the root's pointer and
-        # the card's typed request as the step last read them
+        # its lifecycle from the seal records (R8): the seal index line from this answer's one batch read (W4-E), the
+        # root's pointer and the card's typed request as the step last read them
         records = row.get("records") or {}
         port = self.feeds.get("records")
-        seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
+        if seals is _SEALS_FAILED:
+            seal_line = None
+        elif seals is not None:
+            core = handle[4:-1] if str(handle).startswith("[ap:") else str(handle)
+            seal_line = seals.get(core) if isinstance(seals, Mapping) else None
+        else:
+            seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
         lifecycle = rules.lifecycle(seal_line, records.get("seal"), (records.get("card") or {}).get("seal_request"))
         problems.extend(lifecycle["problems"])
         if row.get("status") == "sealed" and not lifecycle["sealed"]:
@@ -2355,7 +2761,7 @@ class Meta:
         reading = rules.conductor_now(tenures, sealed=lifecycle["sealed"])
         found = reading.tenure
         if found:
-            c = read.get(found["session"]) or index.session(self.store, found["session"])
+            c = known_sessions.get(found["session"])
             conductor = {"session": found["session"], "number": found["number"],
                          "state": _reading(c, coverage).value if c else UNKNOWN,
                          "lifecycle_state": found.get("lifecycle_state"), "state_at": found.get("state_at"),
@@ -2409,21 +2815,25 @@ class Meta:
             if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and t > 0]
         quiet_since = max(quiet_times) if turn_live is False and quiet_times else None
         busy = turn_live is True
-        catalog = session_kinds.catalog() if members else None
+        catalog = catalog if catalog is not None else (session_kinds.catalog() if members else None)
         readable = [coverage_state(coverage.get(b)) == "ok" and not is_incomplete(coverage.get(b)) for b in BACKENDS]
         work_coverage = "complete" if all(readable) else "partial" if any(readable) else "unknown"
         legs_by_socket = {index.socket_handle(leg["socket"]): leg for leg in legs}
-        units = [u for m in members for u in rules.qualifying_optimizer_work(
-            m, legs_by_socket, handle, catalog=catalog)]
-        units.sort(key=lambda u: (u["at"], u["id"]))
-        qualifying_sessions = {u["session"] for u in units}
-        work_facts = {"qualifying_units": units, "latest_at": max((u["at"] for u in units), default=None),
-                      "active_qualifying": any(turns.get(sid) is True for sid in qualifying_sessions),
-                      "coverage": work_coverage}
-        clock_members = [{**m, "phase": _canonical_phase(m, coverage), "state": _lifecycle_read(m, coverage)}
-                         for m in members]
-        clock_passes = rules.clock_passes(clock_members, tower_history=snap.get("tower_history") or (),
-                                         coverage=work_coverage)
+        if include_work_facts:
+            units = [u for m in members for u in rules.qualifying_optimizer_work(
+                m, legs_by_socket, handle, catalog=catalog)]
+            units.sort(key=lambda u: (u["at"], u["id"]))
+            qualifying_sessions = {u["session"] for u in units}
+            work_facts = {"qualifying_units": units, "latest_at": max((u["at"] for u in units), default=None),
+                          "active_qualifying": any(turns.get(sid) is True for sid in qualifying_sessions),
+                          "coverage": work_coverage}
+            clock_members = [{**m, "phase": _canonical_phase(m, coverage), "state": _lifecycle_read(m, coverage)}
+                             for m in members]
+            clock_passes = rules.clock_passes(clock_members, tower_history=snap.get("tower_history") or (),
+                                             coverage=work_coverage)
+        else:
+            work_facts = None
+            clock_passes = ()
         # its pause (U03, [ap:2UPBBM] §5.2): Dan's record as the step last read it, decided by rules.pause_now alone over
         # three record times read here, never the pass's clock: a seal (the seal index line's time, a reopen line's
         # included), a resume (the 📇 card's stamp, whatever its Result) and real work (rules.worked_at: a socket
@@ -2432,15 +2842,30 @@ class Meta:
                 if isinstance(seal_line, dict) and isinstance(seal_line.get("sealed_at"), (int, float)) else None,
                 "resumed_at": records.get("resumed_at", (records.get("card") or {}).get("resumed_at")),
                 "worked_at": rules.worked_at(legs, members, handle, catalog=catalog)}
-        pause = rules.pause_now(records.get("pause"), **ends)
+        pause = rules.pause_now(records.get("pause"), now=ts, **ends)
         facts = {"open_work": bool(running) or (turn_live is True),
                  "card": records.get("card"), "quick_state": row.get("status")}
         status = rules.program_status(lifecycle, pause=pause, **facts)
+        # W4-E Row 6: an open scheduled wait between due_at and due_at + QUIET_GRACE reads waiting, below Row 4 live
+        # work and Row 5's card verdict (a program whose bundle the wait alone changes).
+        card_locals = snap.get("card_locals")
+        if card_locals is None:
+            card_locals = self._card_locals_for(handle)
+        wait = _scheduled_wait(card_locals, ts)
+        # W4-E Row 6: an open scheduled wait reads waiting from before due_at until due_at + QUIET_GRACE, below Row 4
+        # live work and Row 5's card verdict (wake_due moves at due_at; overdue only at the grace end).
+        if wait is not None and not wait["overdue"]:
+            sealed = bool((lifecycle or {}).get("sealed"))
+            pause_unknown = isinstance(pause, dict) and "unknown" in pause
+            pause_in_force = isinstance(pause, dict) and bool(pause.get("in_force"))
+            verdict = rules.card_verdict(records.get("card"))
+            if not sealed and not pause_unknown and not pause_in_force and not facts["open_work"] and not verdict:
+                status = "waiting"
         if pause and pause.get("in_force"):     # what it would read unpaused (a halted one keeps its question in view)
             pause = {**pause, "underlying": rules.program_status(lifecycle, **facts)}
         dropped = records.get("pause_dropped")
         problems.extend(rules.pause_problems(pause, busy=[m["id"] for m in members if m.get("busy")],
-                                             lost=rules.pause_now(dropped, **ends) if dropped else None))
+                                             lost=rules.pause_now(dropped, now=ts, **ends) if dropped else None))
         if status == "sealed" and busy:
             problems.append("a member of this sealed program is busy: " + ", ".join(
                 m["id"] for m in members if m.get("busy"))[:200])
@@ -2448,7 +2873,7 @@ class Meta:
         # waits hand-in's answer for it (None with no hand-in; the exception when it raised), its lifecycle and this
         # view's actual status: paused while a pause is in force, never its underlying status (a pause ends no wait)
         finished = row.get("records")
-        if finished is not None:
+        if include_work_facts and finished is not None:
             hand_in = None
             if self.waits is not None:
                 try:
@@ -2460,6 +2885,8 @@ class Meta:
             coverage_ = (finished.get("waits") or {}).get("coverage") or {}
             if coverage_.get("state") == "conflict":
                 problems.append(f"its waits read conflict: {coverage_.get('why')}"[:300])
+        elif not include_work_facts:
+            finished = ()
         view_shape = None
         if shape:     # U04 ([ap:06TT8A] §6.11): the shape takes each leg's status from these same leg rows
             from . import fold
@@ -2468,7 +2895,7 @@ class Meta:
         if sessions:
             holds, bound = self._holds(), {handle: tenures}
             session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound) for m in members)
-        return ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
+        view = ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
                            tuple(sorted(running, key=lambda r: (r.line or "", r.leg or 0))), support,
@@ -2477,6 +2904,10 @@ class Meta:
                            rules.program_activity(status, conductor, reading.status, busy=busy), pause=pause,
                             session_views=session_views, turn_live=turn_live, quiet_since=quiet_since,
                              active_sessions=active_sessions, work_facts=work_facts, clock_passes=clock_passes)
+        if wait is not None:
+            # W4-E: the frozen view carries its dual-boundary projection (views.py stays untouched; program_data lifts it).
+            object.__setattr__(view, "scheduled_wait", wait)
+        return view
 
     # ------------------------------------------------------------------ the cold paths (read-only)
 
@@ -2650,9 +3081,11 @@ class Meta:
 
     # ------------------------------------------------------------------ coverage
 
-    def _coverage(self) -> dict:
+    def _coverage(self, *, now: float | None = None) -> dict:
         """Per source: typed ``{state, since, ...}`` (``ok`` · ``stale`` · ``silent`` · ``not_offered``); the keeper's
-        heartbeat stale makes every ``ok`` source ``stale`` (D0 §13.2) while leaving ``not_offered`` untouched."""
+        heartbeat stale makes every ``ok`` source ``stale`` (D0 §13.2) while leaving ``not_offered`` untouched.
+        ``now`` (W4-E): one exact clock reading for a single-snapshot caller (``Meta.step(now)``, ``Room.programs``)."""
+        moment = float(self.clock() if now is None else now)
         out = {name: coverage_entry("silent",
                                     why="never read (the keeper's Meta step has not run on this store)",
                                     never_read=True)
@@ -2673,7 +3106,7 @@ class Meta:
                     out[name] = coverage_entry("ok")
         beat = self.store.read("SELECT started_at, ended_at FROM engine_heartbeat WHERE id=1")
         last = max(float(beat[0]["started_at"] or 0), float(beat[0]["ended_at"] or 0)) if beat else 0.0
-        if last and self.clock() - last > STALE_AFTER:
+        if last and moment - last > STALE_AFTER:
             out = {k: (coverage_entry("stale", since=last) if coverage_state(v) == "ok" else v)
                    for k, v in out.items()}
         return out
@@ -2967,6 +3400,52 @@ def _socket_legs(store: Store, legs) -> list[dict]:
     if not stored:
         return legs
     return [leg for leg in legs if stored.get(leg["socket"], "socket") == "socket"]
+
+
+def _tenure_number(value) -> int | None:
+    """One registry number as an int (``meta_tenures.number``); None when it is not one."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number
+
+
+def _conductor_identity(row: dict, facts: dict, program: str | None,
+                        bound) -> tuple[dict | None, bool, int | None, str | None, str | None]:
+    """A session's Conductor identity (W1-F2b P1), decided from typed facts and its program's registry tenures only.
+
+    Its own tenure row when the registry binds it (``current`` is the newest bound number, registry order, never
+    liveness or a closed state), else the typed Conductor predicate for one the registry has not caught up with, else a
+    plain session. A Conductor's fork is never promoted (it keeps its base's number for display). Never writes and never
+    reads a tenure column the registry does not hold: ``sub_ordinal`` is the literal 0. → (tenure or None,
+    is_conductor, conductor_n, kind, its typed fork source or None).
+    """
+    labels = facts.get("labels") if isinstance(facts.get("labels"), dict) else {}
+    metadata = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
+    typed = {**metadata, **labels}
+    typed_fork = facts.get("fork_source") or typed.get("fork_source")
+    fork_source = typed_fork if isinstance(typed_fork, str) and typed_fork.strip() else (
+        "conductor" if row.get("kind") == "conductor_fork" else None)
+    session = {**facts, "id": row.get("id"), "role": row.get("role"), "kind": row.get("kind")}
+    number = rules.conductor_number(session, bound or (), row.get("conductor"))
+    if (facts.get("fork_source") == "conductor" or typed.get("fork_source") == "conductor"
+            or typed.get("kind") == "fork" or typed.get("fork") is True
+            or rules.has_trait(row.get("kind"), "is_fork") or rules.has_trait(typed.get("kind"), "is_fork")):
+        return None, False, number, row.get("kind"), fork_source
+    if program:
+        mine = [t for t in bound or () if t.get("session") == row.get("id")]
+        own = max(mine, key=lambda t: _tenure_number(t.get("number")) or 0) if mine else None
+        own_n = _tenure_number(own.get("number")) if own is not None else None
+        if own_n is not None:
+            numbers = [n for n in (_tenure_number(t.get("number")) for t in bound or () if t.get("session"))
+                       if n is not None]
+            current = own_n == max(numbers) if numbers else False
+            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n, "sub_ordinal": 0,
+                     "current": current}, True, own_n, "conductor", fork_source)
+        if rules.is_conductor_session(session):
+            return None, True, number, "conductor", fork_source
+    return None, False, (None if program is None else number), row.get("kind"), fork_source
 
 
 def _backend(row: dict | None) -> str:
