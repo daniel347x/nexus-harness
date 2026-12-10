@@ -52,6 +52,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from collections import defaultdict
 from pathlib import Path
 
@@ -1923,31 +1924,36 @@ def _quiet_async(work) -> tuple[int, str]:
 
 # @beacon[
 #   id=oc-optimizer@ring_conductor,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Sends a wall-clock doorbell steer to a program's live Conductor across Claude (run_claude), Antigravity/Neon (run_agy), and OpenCode (run_opencode) via 3-backend dispatch.,
+#   comment=The wall-clock doorbell as one Mail notice to the program's Conductor: fail-closed on Mail.require_live (exit 75 pre-cutover, nothing queued), one closed envelope (system authority · engine actor · system_notice, when now, wake_landed false) → (exit, "M-<n>"); no native dispatch, no second authority and no queue fallback.,
 # ]
 def ring_conductor(program: str, text: str) -> tuple[int, str]:
-    """One steer to the program's live Conductor, labelled `Wall-clock doorbell writes: … (from Wall-clock doorbell,
-    not Dan)`: oc_steer's own resolve and send across all three backends, with this script's sender (as the engine's
-    check sends with its own)."""
-    async def work() -> int:
-        import oc_steer
-        from engine.meta.rules import backend_of
-        from oc_common import oc_sessions
-        args = oc_steer.build_parser().parse_args([program, "--asks", "--file", "-"])
-        try:
-            sessions, error = oc_sessions(), None
-        except Exception as e:  # noqa: BLE001 — a Claude or Antigravity Conductor is still steered
-            sessions, error = None, str(e)
-        session, _root, short, row = await oc_steer.resolve_conductor(program, None, sessions, error)
-        backend = session.get("backend") or backend_of(session.get("id"))
-        if backend == "claude":
-            return await oc_steer.run_claude(args, session, short, row, text, None, who=_who())
-        if backend == "antigravity":
-            return await oc_steer.run_agy(args, session, short, row, text, None, who=_who())
-        return await oc_steer.run_opencode(args, session, short, row, text, None, who=_who())
-    return _quiet_async(work)
+    """One notice to the program's Conductor through the mailbox, from the engine's own doorbell. The doorbell changes
+    nothing by itself: a pre-cutover mailbox refuses it (exit 75) with nothing queued, and every other failure is
+    reported as a line, never raised into the sweep that rang it."""
+    from engine.msg import Mail, MailNotLive
+    from engine.seats import Seats
+    from engine.store import Store
+    p = (program or "").strip()
+    if p.lower().startswith("program:"):
+        p = p.split(":", 1)[1].strip()
+    if p.lower().startswith("[ap:") and p.endswith("]"):
+        p = f"[ap:{p[4:-1].upper()}]"
+    try:
+        with Store.open() as store:
+            Mail.ensure(store)
+            mail = Mail(store, Seats(store))
+            mail.require_live()
+            row = mail.send(key=f"optimizer:ring:{p}:{uuid.uuid4().hex[:12]}", kind="notice", when="now",
+                            sender="engine", recipient=f"program:{p}", program=p, body=text,
+                            authority="system", sender_actor="engine", sender_class="system",
+                            author_kind="system_notice", wake_landed=False)
+        return 0, f"M-{row['id']}"
+    except MailNotLive as err:
+        return 75, str(err)
+    except Exception as e:  # noqa: BLE001 — a doorbell's failure is reported, never raised into its caller
+        return 1, f"{type(e).__name__}: {' '.join(str(e).split())[:200]}"
 
 
 def tell_inbox(text: str) -> tuple[int, str]:
