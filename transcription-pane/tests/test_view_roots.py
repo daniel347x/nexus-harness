@@ -19,6 +19,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _mark_store_fixture import scenario, seed_rows, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
 
 import server  # noqa: E402
+import marks  # noqa: E402
 from view_roots import LIMITS, NOTED_MAX, Missing, ViewRoots, _target  # noqa: E402
 
 
@@ -263,6 +264,33 @@ class StoreTests(StoreCase):
         self.store.describe(change('describe', keys=[key]), lambda *args: (calls.append(args) or ('Name', 'Description')))
         self.assertEqual(calls, [('node', '[ap:ROOT01]')])
 
+    def test_describe_accepts_view_prefixed_keys_and_fills_both_card_shapes_read_only(self):
+        first, _ = self.visit('[ap:ROOT01]')
+        second, _ = self.visit('[ap:ROOT02]')
+        self.store.apply(change('note', key=first, note='Dan wrote this'))
+        before = (sql_rows(self.path, 'SELECT * FROM mark_views ORDER BY view_id'),
+                  sql_rows(self.path, 'SELECT * FROM mark_notes ORDER BY id'))
+
+        def metadata(kind, handle):
+            return 'Real ' + handle, 'First useful line.\nLater'
+
+        reply = self.store.describe(change('describe', keys=['view:' + first, second]), metadata)
+        self.assertEqual([card['key'] for card in reply['roots']], [second, first], 'describe never reorders')
+        by_key = {card['key']: card for card in reply['roots']}
+        for key, handle in ((first, '[ap:ROOT01]'), (second, '[ap:ROOT02]')):
+            card = by_key[key]
+            self.assertEqual((card['rootTitle'], card['rootDescription']), ('Real ' + handle, 'First useful line.'))
+            self.assertEqual((card['root']['name'], card['root']['description'], card['root']['metadataVersion']),
+                             ('Real ' + handle, 'First useful line.', 1),
+                             'view-history.js mergeMetadata adopts card.root only at metadataVersion 1')
+        self.assertEqual((sql_rows(self.path, 'SELECT * FROM mark_views ORDER BY view_id'),
+                          sql_rows(self.path, 'SELECT * FROM mark_notes ORDER BY id')), before,
+                         'describe fills the answer only: zero SQLite writes')
+        for bad in ([first, 'view:' + first], ['view:bad'], ['view:' + first, 'view:' + first], ['vw_bad']):
+            with self.subTest(keys=bad):
+                with self.assertRaises(ValueError):
+                    self.store.describe(change('describe', keys=bad), metadata)
+
 
 def mark_note(path, view_id, text, at):
     seed_rows(path, "INSERT INTO mark_notes(subject,subject_kind,subject_id,text,created_at,updated_at,noted_at,"
@@ -421,6 +449,29 @@ class RouteTests(unittest.TestCase):
         self.request('POST', change('describe', keys=[key]))
         self.assertEqual(len(calls), 2, 'describe is read-only: an unstored title is read again')
         self.assertEqual(self.request('POST', change('describe', keys=['bad']))[0], 400)
+
+    def test_marks_route_describe_accepts_a_view_prefixed_key_and_fills_card_root(self):
+        def reader(kind, handle):
+            return 'Real ' + handle, 'First useful line.\nLater'
+
+        self.httpd.marks = marks.Registry({'view-roots': marks.ViewRootsKind(self.httpd.view_roots, metadata=lambda: reader)})
+        _code, _reply, key = self.visit('[ap:ROOT01]')
+        before = sql_rows(self.path, 'SELECT * FROM mark_views ORDER BY view_id')
+        headers = [('Origin', f'http://127.0.0.1:{self.port}'), ('Sec-Fetch-Site', 'same-origin')]
+        code, reply = self.request('POST', change('describe', keys=['view:' + key]),
+                                   route='/api/marks/view-roots', headers=headers)
+        self.assertEqual(code, 200, reply)
+        card = reply['entries']['view:' + key]
+        self.assertEqual((card['rootTitle'], card['rootDescription']), ('Real [ap:ROOT01]', 'First useful line.'))
+        self.assertEqual((card['root']['name'], card['root']['description'], card['root']['metadataVersion']),
+                         ('Real [ap:ROOT01]', 'First useful line.', 1))
+        self.assertEqual(sql_rows(self.path, 'SELECT * FROM mark_views ORDER BY view_id'), before,
+                         'describe fills the answer only: zero SQLite writes')
+        for keys in ([key, 'view:' + key], ['view:bad'], ['view:' + key, 'view:' + key]):
+            with self.subTest(keys=keys):
+                code, reply = self.request('POST', change('describe', keys=keys),
+                                           route='/api/marks/view-roots', headers=headers)
+                self.assertEqual((code, reply['status']), (400, 'schema'))
 
     def test_catalog_keeps_description_already_returned_by_each_inventory(self):
         dock = server.glimpse_catalog_rows({'docks': [{'dock_handle': '[ap:DOCK01]', 'name': 'Dock', 'description': 'Dock about'}]}, 'docks')[0]

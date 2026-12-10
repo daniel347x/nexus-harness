@@ -122,7 +122,7 @@ def _bare_key(raw):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. read apply and note_versions accept both vw_… and view:vw_… keys; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction. Older noted roots stay, and no trail, Library document or lock is read or written.,
+#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. read apply note_versions and describe accept both vw_… and view:vw_… keys; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction. describe is a read-only metadata fill, and older noted roots stay; no trail, Library document or lock is read or written.,
 # ]
 class ViewRoots:
     """Recent roots and their notes for every View page, in the one engine store."""
@@ -305,7 +305,7 @@ class ViewRoots:
     #   id=opc-pane@ViewRoots.describe,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Compatibility metadata fill: resolve names for the listed roots that have none through the caller's cache-only reader and merge them into the answered cards. Read-only, so a describe never reorders recents, rewrites a view or resurrects a removal.,
+    #   comment=Compatibility metadata fill: resolve names for the listed roots that have none through the caller's cache-only reader and merge them into the answered cards, top level and card.root with metadataVersion 1 so the page adopts them. Keys are normalized through _bare_key, so both vw_… and view:vw_… are accepted and a duplicate after normalization is refused. Read-only, so a describe never reorders recents, rewrites a view or resurrects a removal.,
     # ]
     def describe(self, args, read_metadata, *, snapshot=False):
         """Resolve metadata outside locks, merge into this answer only; nothing is rewritten."""
@@ -314,15 +314,17 @@ class ViewRoots:
                 or args.get('op') != 'describe'):
             raise ValueError('describe takes exactly schemaVersion 1, op and keys')
         keys = args['keys']
-        if (not isinstance(keys, list) or not 1 <= len(keys) <= DESCRIBE_MAX
-                or any(not isinstance(key, str) or not KEY.fullmatch(key) for key in keys)
-                or len(set(keys)) != len(keys)):
+        if not isinstance(keys, list) or not 1 <= len(keys) <= DESCRIBE_MAX:
             raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct root keys')
+        normalized = [_bare_key(key) for key in keys]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct root keys')
+        wanted = set(normalized)
         with mark_document.open_marks(self.clock) as marks:
             revision = self._revision(marks)
             out = self._listed(marks)
         for card in out['roots']:
-            if card['key'] not in keys or card.get('rootTitle'):
+            if card['key'] not in wanted or card.get('rootTitle'):
                 continue
             target = _target(card.get('root') or {})
             try:
@@ -333,5 +335,8 @@ class ViewRoots:
                 continue
             if name.strip():
                 card['rootTitle'] = _middle(name, NAME_MAX)
+                card['root']['name'] = card['rootTitle']
             card['rootDescription'] = _description(note)
+            card['root']['description'] = card['rootDescription']
+            card['root']['metadataVersion'] = 1
         return (revision, out) if snapshot else out

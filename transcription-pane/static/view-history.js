@@ -205,7 +205,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server) and each root also keeps its own copy under <storageKey>:view:<vid> in a 30-entry LRU, so switching roots restores that root's digging. A bare old record upgrades in place on read. Saved views and typed Recent cards paint from descriptors with no server trail (group/parcel/estate rebuild their pick selection from renderSpec) and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts.,
+    //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server) and each root also keeps its own copy under <storageKey>:view:<vid> in a 30-entry LRU, so switching roots restores that root's digging. A bare old record upgrades in place on read. Saved views and typed Recent cards paint from descriptors with no server trail (group/parcel/estate rebuild their pick selection from renderSpec) and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts. A render that resolves the active handle root's own name or description persists them with one typed descriptor-only visit, and posts nothing once the listed card already carries the same words.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -432,6 +432,7 @@ const opcViewHistory = (() => {
       const concrete = !entry.selection || (v && typeof v === 'object' && ['node', 'subtree', 'dock'].some(k => v[k]));
       // Group and estate render headings can be wrappers or a source-map ancestor, never their own real name.
       const name = concrete ? nameFrom(held) : null;
+      const before = {name: entry.name || null, description: entry.description ?? ''};
       if (name && (!entry.selection?.name || !entry.name)) entry.name = name;
       const full = held?.request?.options?.headings_only === false && !held?.selection?.focus;
       if (concrete && full) {
@@ -439,6 +440,16 @@ const opcViewHistory = (() => {
         // Broad/chronological views can omit the root note. Never erase a picker's description with that omission.
         if (description || bodyOnly) entry.description = description;
         if (description || bodyOnly) entry.metadataVersion = 1;
+      }
+      // The active root's resolved words are the server's to keep, so desktop reloads and the phone paint them. One
+      // typed descriptor-only visit (never entries/cursor) persists them, and nothing is posted once the listed card
+      // already carries the same name and description (a re-opened root) or a render changes neither word.
+      if (concrete && state.entries[0] === entry
+          && ((entry.name || null) !== before.name || (entry.description ?? '') !== before.description)) {
+        const listed = listedRoot()?.root;
+        const same = !!listed && (listed.name || null) === (entry.name || null)
+          && (listed.description ?? '') === (entry.description ?? '');
+        if (!same) visit(entry);
       }
       save(); queueSave(); paint(); scheduleDescriptions();
     }
