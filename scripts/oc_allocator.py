@@ -205,8 +205,9 @@ def provider_families() -> dict[str, tuple[str, ...]]:
                 for provider in subs.PROVIDERS if provider != "ledger"}
     for native in native_quick_workers().values():
         if native.get("family"):
-            families[native["family"]] = (*families.get(native["family"], ()),
-                                         f"{native['backend']}/{native['model']}")
+            ref = f"{native['backend']}/{native['model']}"
+            if ref not in families.get(native["family"], ()):     # two aliases of one model list it once
+                families[native["family"]] = (*families.get(native["family"], ()), ref)
     return families
 
 
