@@ -477,6 +477,12 @@ class ProgRecords:
                           "AND ending = 'sealed'")
         return {_core_of(row["program"]): _load(row["body"]) for row in rows}
 
+    # @beacon[
+    #   id=prog@ProgRecords.preview_seal,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=Everything sealing this program now would settle, read strictly inside one read snapshot: the current seal, open typed waits, open conductor tenure, pending messages and wakes, in-flight messages, open Docket decisions and their active Desk cards — never a write, and absent peer tables simply contribute nothing.,
+    # ]
     @staticmethod
     def preview_seal(store: Store, program: str) -> SealPreview:
         """Everything sealing ``program`` now would settle — strictly read inside one snapshot, never a write."""
