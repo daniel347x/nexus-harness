@@ -9,6 +9,9 @@ What a caller learns:
   decided once, when its time has come, against the facts Meta's views give (``meta.program(p).records``,
   ``meta.socket(s)``: R7), and rings the Manager on duty only when they changed, on a stall after Dan's or a Manager's
   word, or in doubt (§15.3). The watches never look at a session themselves and never write ``steer.arrived``.
+- Mail: ``mail`` is injected (``Watches.mail``, default None). A ring is then one durable ``Mail.send`` notice to
+  ``manager``, never ``oc_inbox_agent.ring``; the same pass level-triggers scheduled waits (W4-B: one ``("sb","msg")``
+  transaction over ``prog_records`` and the mailbox, no card flock, fail-closed ``ProgNotMigrated``).
 - The rows (``sb_watches``, owner ``manager``): ``register`` (every Conductor start, whether or not the inbox covers),
   ``close``, ``find``, ``live``, ``update``; a fork doorbell's claim on a row (``set_claim``, ``drop_claim``,
   ``lapse_claims``); a waiter's row (``open_row``, ``close_row``). ``on_duty(w)``: unit 1's rows (owner ``manager``,
@@ -29,18 +32,20 @@ Conductor's turn end waits for a successor the registry binds, followed and neve
 the world explains (a named restart rests, §20), which kind a turn end is (and so its event, ``EVENT_OF``) and the
 journal's verdicts. Each event's class is the delivery table's (Seats' ``policy``, §17): ``log only`` is journalled and
 never rung; anything else is rung with its class, as its own kind (the table never renames a turn end). The ring's delivery is the inbox's (``oc_inbox_agent.ring``: at once, an urgent item the keeper
-sends on its next pass; batch, the role's queue), reached through the injectable world. It writes only ``sb_*`` (and
-the journal through the store) and reads Meta only through its questions.
+sends on its next pass; batch, the role's queue), reached through the injectable world. It writes only ``sb_*`` and, through the injected
+``Mail`` and the declared ``("sb","msg")`` outbox, the mailbox's wait wakes (and the journal through the store); it
+reads Meta only through its questions.
 """
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 
 from ..meta.rules import (CAUSES, HUMAN_POINTER, MANAGER_SENDERS, NOTICE_SENDERS, PEER_SENDERS,  # noqa: F401
                           RESUME_KINDS, backend_of, cause, open_waits, reanchor)   # Meta's rules (VXED27 §6; U04)
 from ..seats.policy import LOG_ONLY as LOG_ONLY_CLASS   # the delivery table's class: journalled, never rung
-from ..store import Store
+from ..store import ProgNotMigrated, Store
 from . import death
 
 SCHEMA_NAME = "sb.watches"
@@ -403,7 +408,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass. An agy- seat (Neon Piece 1): its landing counts only as its own collection rule allows (_facts), otherwise attention; attention while its writer may be live carries LIVE_WRITER (never start a replacement), and a host restart that closed its native pipe is named on an attention ring, never rested.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass. An agy- seat (Neon Piece 1): its landing counts only as its own collection rule allows (_facts), otherwise attention; attention while its writer may be live carries LIVE_WRITER (never start a replacement), and a host restart that closed its native pipe is named on an attention ring, never rested. Each pass also level-triggers the scheduled waits through _reconcile_waits: ONE ("sb","msg") transaction over prog_records and the mailbox, its cutover gate first, with no card flock and no program_cards import.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -416,11 +421,12 @@ class Watches:
         self.store = store
         self.seats = seats
         self.meta = meta
+        self.mail = None               # injected by Switchboard.mail (Guard 2: never imported here); None = no ring
         self._failed: list[str] = []   # a stop transition's failed write (U04 §6.7): named in the pass's errors
 
     def step(self, now: float | None = None, events=(), *, world: dict | None = None) -> dict:
-        """This pass's journal events taken in order, then each pending turn end whose time has come decided →
-        {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
+        """This pass's journal events taken in order, then each pending turn end whose time has come decided, then the
+        scheduled waits level-triggered → {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
         now = time.time() if now is None else now
         world = {**_WORLD, "classify": self._delivery, **(world or {})}
         report: dict = {"did": [], "errors": []}
@@ -443,9 +449,63 @@ class Watches:
         for what in ("settled", "returned", "lapsed"):
             if moved.get(what):
                 report["did"].append(f"claimed stops {what}: " + ", ".join(f"📥{n}" for n in moved[what]))
+        self._reconcile_waits(now, report)        # 5 s level-triggered scheduled waits (prog_records, no flock)
         report["errors"] += self._failed
         self._failed = []
         return report
+
+    # @beacon[
+    #   id=engine-sb@Watches._reconcile_waits,
+    #   slice_labels=opc-engine,opc-desk-delivery,
+    #   kind=ast,
+    #   comment=Level-trigger the scheduled waits in ONE literal ("sb","msg") transaction, with the cutover gate read FIRST: before prog_meta['records_migrated_at'] it raises ProgNotMigrated (recorded in the pass's errors) with zero withdraws, zero wake sends and zero writes. Then every open scheduled_event wait is read straight from prog_records, each pending wait:% wake whose wait is gone is withdrawn through the injected Mail, and every active wait without a wake gets its prog-wait:{program}:{wait_id} wake — all with tx=tx, no card flock and no program_cards import.,
+    # ]
+    def _reconcile_waits(self, now: float, report: dict) -> None:
+        """One transaction reconciles the scheduled waits against the mailbox: a wait the program record no longer holds
+        loses its pending wake, and an active wait with no wake gets one. The cutover gate is read first, so an
+        unmigrated store fails closed (``ProgNotMigrated`` in ``report["errors"]``) with zero side effects."""
+        if self.mail is None:
+            return
+        try:
+            with self.store.write(("sb", "msg")) as tx:
+                try:
+                    migrated = tx.execute("SELECT value FROM prog_meta WHERE key = 'records_migrated_at'").fetchone()
+                except sqlite3.OperationalError:   # the program records are not admitted yet: never migrated
+                    migrated = None
+                if migrated is None:
+                    raise ProgNotMigrated("prog_records migration pending")
+                try:
+                    float(migrated["value"])
+                except (TypeError, ValueError):
+                    raise ProgNotMigrated("prog_records migration pending") from None
+                if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'").fetchone():
+                    return
+                active = {}
+                for row in tx.execute("SELECT program, id, due_at, body FROM prog_records WHERE kind = 'wait' "
+                                      "AND subkind = 'scheduled_event' AND ended_at IS NULL").fetchall():
+                    active[(row["program"], row["id"])] = row
+                for row in tx.execute("SELECT id, program, about FROM msg_messages WHERE kind = 'wake' "
+                                      "AND state = 'pending' AND about LIKE 'wait:%'").fetchall():
+                    about = str(row["about"] or "")
+                    if about.startswith("wait:") and (row["program"], about[len("wait:"):]) not in active:
+                        self.mail.withdraw(int(row["id"]), by="engine", why="wait_cleared", auto=True, tx=tx)
+                # Any wake already on record for a wait is kept: a withdrawn wake is never resurrected.
+                present = {(row["program"], str(row["about"] or "")) for row in tx.execute(
+                    "SELECT program, about FROM msg_messages WHERE kind = 'wake' AND about LIKE 'wait:%'")}
+                for (program, wait_id), row in active.items():
+                    if (program, f"wait:{wait_id}") in present:
+                        continue
+                    body = json.loads(row["body"]) if row["body"] else {}
+                    self.mail.send(key=body.get("wake_key") or f"prog-wait:{program}:{wait_id}", kind="wake",
+                                   when="now", not_before=float(row["due_at"]), sender="engine",
+                                   recipient=f"program:{program}", program=program, about=f"wait:{wait_id}",
+                                   body=body.get("reason") or f"Scheduled wait {wait_id} is due.",
+                                   authority="system", sender_actor="engine", sender_class="system",
+                                   author_kind="system_notice", wake_landed=False, tx=tx)
+        except ProgNotMigrated as error:
+            report["errors"].append(f"scheduled wait: ProgNotMigrated: {error}")
+        except Exception as error:  # noqa: BLE001 — one pass's wait reconciliation never stops the watches
+            report["errors"].append(f"scheduled wait: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
 
     def housekeeping(self, now: float | None = None) -> str:
         """Watches quiet for KEEP_DAYS close; closed ones older than that leave the store."""
