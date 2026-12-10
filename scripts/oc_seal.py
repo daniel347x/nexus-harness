@@ -113,6 +113,7 @@ from pathlib import Path
 import oc_seal_ledger
 import oc_seal_status
 import oc_history_settings
+from session_card import LIVE_PHASES
 from oc_common import (
     find_yaml_key,
     load_config,
@@ -207,7 +208,7 @@ def quiescence(rows: list[dict], program: str, *, meta=None) -> tuple[bool, list
                     state_val = UNREAD
                 else:
                     phase = data.get("phase")
-                    if phase in ("running", "starting", "recovering", "waiting"):
+                    if phase in LIVE_PHASES:
                         state_val = "busy"
                     elif phase == "done" and oc_meta._room_watch_wait(room, data):
                         state_val = "waiting"

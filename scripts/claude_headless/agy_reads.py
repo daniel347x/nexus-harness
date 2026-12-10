@@ -1073,14 +1073,14 @@ class StoredRecords:
 
 # ------------------------------------------------------------------------------------------------ the card
 
-def _record_fields(record):
+def _record_fields(record, *, occupied=None):
     """The card's fields that come from the execution record alone (cheap, no report)."""
     tasks = record.get('tasks') or {}
     items = tasks.get('items')
     return {**{key: record.get(key) for key in _RECORD_KEYS},
             'id': record['execution_id'], 'backend': 'antigravity', 'created': record.get('first_launched_at'),
             'labels': copy.deepcopy(record.get('labels') or {}), 'archived': False,
-            'occupied': socket_occupied(record),
+            'occupied': socket_occupied(record) if occupied is None else bool(occupied),
             'tasks': {'coverage': tasks.get('coverage', 'unknown'),
                       'count': len(items) if isinstance(items, list) else None},
             'pending_inputs': list(record.get('pending_inputs') or [])}
@@ -1325,7 +1325,7 @@ def _unsettled(record, card, reason):
         'observation_pending': None, 'observation_reason': None, 'hook_coverage_known': None,
         'reason': reason, 'total_results': None, 'states': {}, 'source': 'stored host delivery report'})
     report['complete'] = None
-    return {**_record_fields(record), **status, 'busy': False, 'delivery': summary, 'delivery_report': report,
+    return {**_record_fields(record, occupied=True), **status, 'busy': False, 'delivery': summary, 'delivery_report': report,
             'context': _card_context(record, card), 'card_pending': card is None}
 
 

@@ -995,7 +995,7 @@ def describe_target(handle: str) -> dict:
         return {"target": current.get("id") or h, "program": _ap(current.get("program")),
                 "socket": ap_handle(socket) or socket, "conductor": conductor, "why": None}
     except Exception as exc:  # noqa: BLE001 - watched as given: its stop still rings
-        return {"target": h, "program": None, "conductor": False,
+        return {"target": h, "program": None, "socket": None, "conductor": False,
                 "why": f"its own record could not be read ({' '.join(str(exc).split())[:120]})"}
 
 

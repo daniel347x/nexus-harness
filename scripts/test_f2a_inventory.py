@@ -231,6 +231,6 @@ def test_static_the_private_inventory_helpers_are_gone():
     view_find = (root / "oc_view_find.py").read_text()
     assert "_superseded_socket_workers" not in view_now
     assert "def _agy_index_status" not in view_now          # the split collapsed into one token projection
-    assert "return _agy_status(card, card=True)" in view_now
+    assert "return _agy_card_status(value)" in view_now
     assert "live=False" not in view_find
     assert "Room" in view_now and "room_inventory" in view_now
