@@ -21,7 +21,7 @@ flowchart TD
         KEEP["Engine keeper: Meta feed"]
         HIST["History capture, memory ingest"]
         HOOK["Neon hooks: per-callback hook.py"]
-        CTX["Neon context MCP: per-generation context_mcp.py"]
+        CTX["Neon context MCP: per-generation context_mcp.py; pure model-only projection for text and structured output"]
     end
     DOOR["Front door: reader_bound(packet)"]
     READER["Reader query workers; changes from zero uses the bulk worker"]
@@ -98,6 +98,8 @@ hook responses await durability. Async lifecycle operations yield while waiting.
 creating `Native.setup`. It creates a private workspace and `generation-1`, takes
 `owner.lock`, snapshots the prompt and hook, and copies **`scripts/agy_context_mcp.py`
 to `generation-N/context_mcp.py`**. The latter is a deployed copy, not another source module.
+An existing frontend's copied adapter and running MCP process keep their old code across
+warm host adoption; a new launch, fork or attachment snapshots the activated adapter.
 
 `build_launch` passes the private execution, generation and binding in the environment,
 built from `service_env.child_environment` (every runtime's inventory names dropped, then the
@@ -332,12 +334,26 @@ from §5.5/§5.6. It reads the newest completed current-generation model invocat
 `health.antigravity.order_fallbacks` counted while `ordered == 0`), off the loop, and
 carries the publication's clock and age. The bound `context` (the generation's own
 helper) still runs `reconcile_owned` and computes its report fresh on the core loop.
-That includes `Delivery.report(compact=True)`: only incomplete required results as
-slim scalar rows without proof objects, plus whole-history counts and
-`latest_batch_count`. Full proofs stay in `compact=False`, Store and `delivery_page`.
+That includes `Delivery.report(compact=True)`: required incomplete results, including
+delivered rows qualified by turn-wide `observation_pending`, as slim scalar rows without
+proof objects, plus whole-history counts and `latest_batch_count`. Full proofs stay in
+`compact=False`, Store and `delivery_page`.
 It still reads and JSON-decodes all execution result records before projection;
 compact output does not bound this history-sized computation or proof inventory work. The unbound
 `context` answers the card's report, or `card_pending` until this generation's card is published.
+
+Only the model-facing MCP adapter, `agy_context_mcp.project_model_context_report`,
+slims that host report before returning both text and `structuredContent`. It drops
+delivered pending rows without an original error, retaining every non-delivered or
+errored row and any unpaired incomplete id, and recomputes the incomplete ids and
+`required_incomplete`. Observation pending/reason, `complete`, hook coverage and
+whole-history counts are unchanged: pending observation never becomes complete.
+The model's `source` omits `path`, `artifact_root`, `capture_path`, `file_identity`,
+`prefix_sha256` and `tail_sha256`, plus `native_session_id`, `generation` and
+`context_epoch` only when they duplicate top-level values. All other source
+qualifications and top-level fields stay intact. This pure projection does not mutate
+`context_report`, either `Delivery.report` view, Store, published cards or operator
+output, and imposes no result-data cap.
 
 Context occupancy is one completed invocation's input plus cache read, not cumulative
 traffic, ACP prompt aggregate usage, an account quota or a guaranteed native capacity.
@@ -431,7 +447,7 @@ retained native history, R its result history, B its batches and U its input rec
 | `resolve` | `agy_versions` primary-key range of the prefix re-dashed to UUID form, `LIMIT 2` | None | No | One host request for an explicit 8–32 hex prefix, else `prefix_ambiguous` or `prefix_not_found`; exact `agy-` IDs need no lookup. `seat_turn.read_state` keeps ambiguous-handle and gone outcomes for those two codes. |
 | `export_original` | One execution's `agy_records` by `(kind, record_key)` and `agy_events` by `seq`, and its `cut` (`records_version`, largest event `seq`) | None | No | O(page): at most 200 rows and under 1 MiB, at least one row, by `next_after`; nothing derived; the pages are one original only when every `cut` is equal; `None` for an unknown id. History's full original (P4 S2), where advertised. |
 | `delivery` | `agy_reads.delivery_page`: one execution's stored result records by primary-key range in result ID order | None | No | Implemented in `agy_reads.answer` and advertised in `agy_reads.OPERATIONS` / `Runtime.health`. O(page): `{results, has_more, next_after, version}` with stored `{result_id, required, state, proof}` rows, at most 100 rows and 1 MiB with at least one whole row; `None` for an unknown execution. Never observes or computes `Delivery.report`. C1 reads it when advertised. |
-| `context` | Bound: incremental `reconcile_owned`, then a fresh `context_report` (newest completed current-generation invocation via kept order, plus `Delivery.report(compact=True)` over all execution results). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Compact delivery carries only incomplete required slim rows (no proof objects), whole-history counts and `latest_batch_count`; full proofs stay in the operator report, Store and `delivery_page`. Bound combines O(increment) reconciliation with history-sized result read/decode and projection on the core loop (per-session context MCP); compact output does not make report computation O(increment). Unbound is O(1) (`oc_agy.context_of` / info). |
+| `context` | Bound: incremental `reconcile_owned`, then a fresh `context_report` (newest completed current-generation invocation via kept order, plus `Delivery.report(compact=True)` over all execution results). Unbound: the stored card's report | Bound: the boundary sequence's writes. Unbound: none | Bound: yes, conditional. Unbound: no | Host compact delivery includes required incomplete and delivered pending slim rows (no proof objects), whole-history counts and `latest_batch_count`; the MCP adapter alone removes delivered pending rows without errors and internal source paths/digests from both model payloads. Full host/operator reports, Store and cards are unchanged. Bound combines O(increment) reconciliation with history-sized result read/decode on the core loop; compact output does not make report computation O(increment). Unbound is O(1) (`oc_agy.context_of` / info). |
 | `fork_call` | Private generation binding, exact call/control evidence | None | No | Binding validation and stored call evidence. Native Manager self-fork proof. |
 | `launch` | Immutable launch facts, source and executable files | Workspace, generation snapshots, registered execution; scheduled ACP setup | Yes | File creation/hashing plus asynchronously awaited native startup; answers the stored `state` once its card is published (off the loop, awaited). Seat quick and native Manager/Conductor adapters. |
 | `send` | Exact receipt, current owner/generation, optional idle gate | Durable input receipt and execution, then scheduled prompt/control/raw writes | Yes | Durable admission followed by ACP round trip; duplicate input reads its receipt without replay. `oc_agy.deliver`, steer/ask and App Send. |
