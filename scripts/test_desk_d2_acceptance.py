@@ -150,6 +150,7 @@ class _NativeBoundary:
     """A local runtime adapter; Door, Seats and their durable guards remain the real implementations."""
 
     def __init__(self):
+        self.backend = "claude"
         self.messages, self.sends = {}, []
         self.next_id = 0
 
