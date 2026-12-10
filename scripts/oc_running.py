@@ -63,11 +63,14 @@ def is_manager_session(session) -> bool:
 
 
 def _tenure_row(item: dict) -> dict:
-    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report/execution."""
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
     row = dict(item)
     row["report"] = item.get("report_ap")
-    row["execution"] = {"backend": item.get("backend"), "id": item.get("session"),
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
                         "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
     return row
 
 
