@@ -110,6 +110,10 @@ CHECK_PROMPT = ("An agent was asked the question below{raced}{notified}. Its rep
 CHECK_RACED = "; it reached the agent in the middle of other work"
 CHECK_NOTIFIED = "; since then a notification of other work has arrived"
 
+# OpenCode's own-turn settlement needs two consecutive idle looks at a completed last assistant message (wait_opencode's
+# debounce); the counter is keyed by (message id, session, native message id) and survives one-shot polls.
+_OC_IDLE_SEEN: dict[tuple[int, str, str], int] = {}
+
 
 class Refused(Exception):
     """Nothing was sent, or nothing can be: exit 4. `after`: the lines printed below the refusal (its ways forward)."""
@@ -1265,7 +1269,8 @@ def _adapter_of(sid: str) -> str:
 def _own_turn_reply(store, cur: dict, mid: int) -> tuple[str, str] | None:
     """The target's own ordinary turn boundary, read from the native side once the question is delivered →
     ``(session, reply text)``, or None while that turn is still open. Never an explicit answer: it only reports text
-    the target itself produced after the question once its own turn closed."""
+    the target itself produced after the question once its own turn closed. An OpenCode history with no idle marker
+    settles on a completed last assistant message seen over two consecutive idle-status looks (wait_opencode's rule)."""
     if cur.get("state") != "delivered" or cur.get("answered_by") is not None:
         return None
     attempts = store.read("SELECT session, adapter, native_message_id FROM msg_attempts "
@@ -1309,11 +1314,14 @@ def _own_turn_reply(store, cur: dict, mid: int) -> tuple[str, str] | None:
                 return dsid, found[1]
         return None
     if adapter == "opencode":
+        key = (int(mid), dsid, nmid)
         try:
             ok, status = oc_status()
         except Exception:  # noqa: BLE001
+            _OC_IDLE_SEEN.pop(key, None)
             return None
         if not (ok and dsid not in status):
+            _OC_IDLE_SEEN.pop(key, None)
             return None
         try:
             after, _recent = opencode_after(dsid, nmid)
@@ -1323,8 +1331,20 @@ def _own_turn_reply(store, cur: dict, mid: int) -> tuple[str, str] | None:
             return None
         window, end = cut_window(after)
         said = [m for m in window if msg_type(m) == "assistant" and msg_text(m).strip()]
-        if end is not None and said:
-            return dsid, combined([msg_text(m) for m in said])
+        if end is not None:
+            _OC_IDLE_SEEN.pop(key, None)
+            return (dsid, combined([msg_text(m) for m in said])) if said else None
+        last = window[-1] if window else None
+        finished = bool(last and msg_type(last) == "assistant"
+                        and ((last.get("time") or {}).get("completed") or msg_error(last)))
+        if finished:
+            seen = _OC_IDLE_SEEN.get(key, 0) + 1
+            _OC_IDLE_SEEN[key] = seen
+            if seen >= 2 and said:
+                _OC_IDLE_SEEN.pop(key, None)
+                return dsid, combined([msg_text(m) for m in said])
+        else:
+            _OC_IDLE_SEEN.pop(key, None)
         return None
     return None
 
@@ -1333,7 +1353,7 @@ def _own_turn_reply(store, cur: dict, mid: int) -> tuple[str, str] | None:
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=One question through the mailbox: Mail.require_live is the first thing it meets, so pre-cutover nothing is captured, queued or sent (exit 75); --when idle only by explicit opt-in; the question is committed once as M-<n> with its qa / qa_pointer / asker_pointer records; then first-settlement-wins — an explicit Mail.answer or the target's own ordinary turn boundary, whichever lands first, ends the wait and prints the winning answer. W1-F3's context reading and guard stay untouched.,
+#   comment=One question through the mailbox: Mail.require_live is the first thing it meets, so pre-cutover nothing is captured, queued or sent (exit 75); --when idle only by explicit opt-in; the question is committed once as M-<n> with its qa / qa_pointer / asker_pointer records; then first-settlement-wins — an explicit Mail.answer or the target's own ordinary turn boundary, whichever lands first, ends the wait and prints the winning answer. A --wait-on reattach reads its qa record back from msg_records and fills that waiting 💬 Q&A with the stored question and the answer. W1-F3's context reading and guard stay untouched.,
 # ]
 def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
     """Put one question through the mailbox and print the answer of whichever settlement lands first."""
@@ -1388,6 +1408,16 @@ def ask(a: argparse.Namespace, *, asking: dict | None = None) -> int:
             target_program = cur.get("program")
             delivered = cur.get("delivered_to") or ""
             target_sid = delivered if delivered.startswith(("cc-", "agy-", "ses_")) else None
+            rec_rows = store.read(
+                "SELECT parent_uuid, node_uuid, node_ap FROM msg_records "
+                "WHERE message_id = ? AND role = 'qa' ORDER BY created_at DESC LIMIT 1",
+                (mid,),
+            )
+            if rec_rows:
+                rec = dict(rec_rows[0])
+                qa_handle = rec.get("node_ap") or rec.get("node_uuid")
+                qa_where = rec.get("parent_uuid")
+            question = cur.get("body") or ""
         else:
             raw = (a.target or "").strip().strip("`'\"")
             low = raw.lower()
