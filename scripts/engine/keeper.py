@@ -12,8 +12,8 @@ simply run again:
    ``health.TABLE``, written with both heartbeats, so ``oc.sh engine status`` shows it and ``oc.sh engine check`` tells
    the primary; meanwhile every message it classes rides the batch (the doubt rule).
 1. **Settle intents** (``store.intents_pending()``): an intent left with no outcome a minute ago or more is
-   reconciled through the Door by its exact message id; released only when its session is proved gone and holds no
-   trace of it (``Door.settle``).
+   settled through the Switchboard for its retained ``sb:`` keys; any other key is reported as an unexpected
+   non-``sb:`` pending intent and never resent (``Door.settle`` is retired).
 2. **Meta** (``Meta.step``, unit 2's spec [ap:VXED27] §6): the engine's one look at the three change feeds (the
    Claude Catalog's cards, OpenCode's session list, the NEXUS write journal) from their cursors; what it sees goes
    into its index and the journal (seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated ·
@@ -22,7 +22,7 @@ simply run again:
 2b. **The Switchboard** (``Switchboard.step``, spec VXED27 §15): the journal's events since its cursor matched against
    the watches and the rules (conductor_gone; a commitment's checks, acted once or recorded as would-have), the Manager
    on duty's watches (§15 of D0), the hang check, the mirror nodes. Its starts left by a crash are settled in step 1 by
-   their socket's sessions; the digest rides every engine message to a Conductor (the Door's hook, installed here).
+   their socket's sessions; the Door carries no digest hook any more, so the Switchboard's notes are pending Mail rows.
 3. **Seats** (``Seats.step``): recovery of a standing seat proved dead (once a minute, after the first readiness at
    boot: OpenCode, the Claude host and a Workflowy tab answer), every declared duty on the role's holder now (wake,
    nudge, the inbox's batch), the watch's coverage notice. The recovery look runs outside the pass ([ap:RKOXZ0]):
@@ -36,8 +36,8 @@ simply run again:
     surfaces manager/Dan ``when='now'`` rows pending past 900 s once, advances the finite ``(cursor, H]`` handover wrap
     scan (including proved-unadmitted notice-only rearm), and launches detached ``oc-mail-<runtime>`` units only. Its
     Desk mirror and Seats return mirror are wired through runtime ``getattr`` (A1), so either companion may land first;
-    the mailbox is injected into Seats and the Switchboard, and once ``msg_counters`` reads live the legacy
-    ``Door.settle`` reconciliation of message intents is skipped.
+    the mailbox is injected into Seats and the Switchboard, and the legacy ``Door.settle`` reconciliation of message
+    intents is retired entirely.
 4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days) and settled mail messages (30-day body clear / 90-day tombstone prune via ``mail:retention``).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``. Every error of a pass (a step that
@@ -196,7 +196,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -215,9 +215,6 @@ class Keeper:
         self.meta = Meta(store, self.seats, **{"watched": lambda: _watched(store), "open_work": lambda program:
                                                  _open_work(store, program), **(self.world.get("meta") or {})})
         self.switchboard = Switchboard(store, self.seats, self.meta)
-        # R1 of the LOCK [ap:9KTKSP]: the Door never imports the Switchboard; the keeper, which builds both, installs
-        # the digest as the Door's message hook, so every engine message to a Conductor carries it (spec VXED27 §17).
-        self.seats.door.attach = self.switchboard.digest.attach
         self.closes = self.meta.closes
         self.closes.door = self.world.get("close_door", self.seats.door)
         self.closes.read_holds = Room.over(store, meta=self.meta, seats=self.seats, clock=clock).holds
@@ -371,10 +368,9 @@ class Keeper:
     #   id=engine@Keeper._settle,
     #   slice_labels=opc-engine,opc-data-questions,
     #   kind=ast,
-    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start/action keys to Switchboard.settle and, only while the mailbox authority is not live, message keys to Door.settle (a live mailbox owns them); rows already settled as 'pending' are not re-selected.,
+    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start keys and return_actions-owned sb: keys to Switchboard.settle unconditionally, and reports every other key as an unexpected non-sb pending intent (Door.settle retired), never resending it; rows already settled as 'pending' are not re-selected.,
     # ]
     def _settle(self, now: float) -> list[str]:
-        gone = self.world.get("gone") or _gone
         said = []
         for pending in self.store.intents_pending():
             if now - pending.intent_at < SETTLE_AFTER:
@@ -383,15 +379,11 @@ class Keeper:
                 said.append(self.switchboard.settle(pending.key))
                 continue
             if pending.key.startswith("sb:") and return_actions.owned(self.store, pending.key) is not None:
-                # U2's own action keys (contract YTGG90 §6.11): never the Door's message reconciliation — the narrow
-                # skip in the one settler, a live child pending and a dead one settled outside the blocking section.
+                # U2's own action keys (contract YTGG90 §6.11): never a message reconciliation — the narrow skip in
+                # the one settler, a live child pending and a dead one settled outside the blocking section.
                 said.append(self.switchboard.settle(pending.key))
                 continue
-            if self.mail.is_live():
-                continue   # the live mailbox owns message intents; only retained non-message sb: acts reach the Door
-            receipt = self.seats.door.settle(pending.key, gone=gone)
-            said.append(f"{pending.key}: released (its session is gone, no trace of the message)" if receipt is None
-                        else f"{pending.key}: {receipt.state}")
+            said.append(f"{pending.key}: unexpected non-sb pending intent (Door.settle retired)")
         return said
 
     def _mail_step(self, now: float) -> dict:
@@ -502,8 +494,6 @@ class Keeper:
     def _build_housekeeping_slots(self) -> list:
         """All stepped retention rules and isolated hourly pieces, scheduled at most one per pass in round-robin."""
         slots: list = [
-            _RetentionSlot("seats:deliveries", lambda now, after: self._prune_deliveries_step(now, after),
-                           f"settled delivery row(s) older than {KEEP_DAYS:g} days"),
             _RetentionSlot("seats:recoveries", lambda now, after: self._prune_recoveries_step(now, after),
                            f"recovery row(s) older than {KEEP_DAYS:g} days"),
             _RetentionSlot("meta:sessions", lambda now, after: self._prune_sessions_step(now, after),
@@ -528,9 +518,6 @@ class Keeper:
 
     def _housekeeping_due(self, now: float) -> bool:
         return any(slot.ready(now) for slot in self._hk_slots)
-
-    def _prune_deliveries_step(self, now: float, after=None) -> RetentionStep:
-        return self.seats.prune_deliveries_step(now, after=after)
 
     def _prune_recoveries_step(self, now: float, after=None) -> RetentionStep:
         return self.seats.prune_recoveries_step(now, after=after)
@@ -565,7 +552,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the four retention tables (seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""

@@ -1,10 +1,10 @@
 """Seats, the standing seats core (spec [ap:D0GOY0] §6, §11–§16): who holds each standing role (the inbox, the
 allocator, the primary, the watch), and only a handover changes it.
 
-The interface is five verbs, the same from Python and from ``oc.sh standing``: ``holder``, ``deliver``, ``hand_over``,
+The interface is the standing verbs, the same from Python and from ``oc.sh standing``: ``holder``, ``hand_over``,
 ``done``, ``health``, plus ``step``, Seats' part of the keeper's pass. S-0 built ``holder``, ``hand_over``'s commit
-step and ``holds`` (whether a session holds a role now, §14.3). S-A added ``deliver`` with ``resolve`` (addresses,
-§12), ``hand_over``'s prepare and tell steps (§14.1), ``stand_down``, and ``health`` from what the store holds (§16).
+step and ``holds`` (whether a session holds a role now, §14.3). S-A added ``resolve`` (addresses, §12),
+``hand_over``'s prepare and tell steps (§14.1), ``stand_down``, and ``health`` from what the store holds (§16).
 S-B adds ``done``, the elected role's derived holder (the watch is the inbox's holder while no page holds it), and
 ``step``: recovery (§14.2), every declared duty through the duty-kind registry (§13), the watch's coverage notice (§16).
 S-D adds ``policy`` (§17): the delivery table (``config/delivery.toml``) that classes every message to the Manager on
@@ -20,14 +20,14 @@ from ..door import Door
 from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, Store,
                      step_retention_delete)
 from . import address, clock, duties, handover, health as _health, policy, queue, recover, tenures
-from .address import Delivery, Resolved, ResolveStatus, Unheld
+from .address import Resolved, ResolveStatus, Unheld
 from .clock import Refused
 from .handover import Handover
 from .health import Health
 from .roles import ELECT_FALLBACK, Roles, load
 from .tenures import Hold, HandoverConflict, Tenure
 
-__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved",
+__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Resolved",
            "ResolveStatus", "Unheld", "Refused", "Roles", "load"]
 KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries and findings leave the store after this
 
@@ -36,7 +36,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert). W2-B P5 injects the mailbox as seats.mail (None by default) for the migrated Seats senders; Seats.deliver itself stays defined for W2-C.,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert). W2-B P5 injects the mailbox as seats.mail (None by default) for the migrated Seats senders; W2-C P3 retires the legacy delivery seam entirely.,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -66,13 +66,6 @@ class Seats:
         """Resolve any address (standing role, program, socket, or session) through the unified engine resolver."""
         return address.resolve(self, address_, meta=meta, fresh=fresh, index_only=index_only,
                                inbox_health=inbox_health, fallback_program=fallback_program)
-
-    def deliver(self, address_: str, text: str, *, label, key: str | None = None, when: str = "now",
-                sender: str | None = None, kind: str | None = None, guard=None) -> Delivery:
-        """Send ``text`` to the holder of the role ``address_`` names, once per ``key``, never to a retired holder.
-        ``guard`` is the caller's read-only predicate (``None``: unchanged), forwarded to every Door send."""
-        return address.deliver(self, address_, text, label=label, key=key, when=when, sender=sender, kind=kind,
-                               guard=guard)
 
     def hand_over(self, role: str, *, to: str | None = None, page: str | None = None, title: str | None = None,
                   agent: str | None = None, carry: str | None = None, expect: int | None = None,
@@ -177,22 +170,6 @@ class Seats:
         removed = batch.prune_offer_folders(self.store, now=now)
         return f"housekeeping: {removed} orphan Desk offer folder(s) pruned" if removed else ""
 
-    def prune_deliveries_step(self, now: float | None = None, *, keep_days: float = KEEP_DAYS,
-                              after: tuple[float, int] | None = None,
-                              delete_limit: int = RETENTION_DELETE_LIMIT,
-                              examine_limit: int = RETENTION_EXAMINE_LIMIT) -> RetentionStep:
-        """One bounded indexed step over ``seats_deliveries`` (P3 E3.2): at most 500 non-sending rows older than
-        ``keep_days`` deleted from at most 2,000 entries in ``(created_at, rowid)`` order."""
-        now = time.time() if now is None else now
-        old = now - keep_days * 86400
-        address.ensure(self.store)
-        with self.store.write("seats") as tx:
-            return step_retention_delete(
-                tx, table="seats_deliveries", age_expr="created_at", cutoff=old, after=after,
-                columns="state", predicate=lambda row: row["state"] is not None and row["state"] != "sending",
-                delete_limit=delete_limit, examine_limit=examine_limit,
-            )
-
     def prune_recoveries_step(self, now: float | None = None, *, keep_days: float = KEEP_DAYS,
                               after: tuple[float, int] | None = None,
                               delete_limit: int = RETENTION_DELETE_LIMIT,
@@ -212,12 +189,12 @@ class Seats:
     #   id=engine-seats@housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit, each prune given this store so a batch the Desk may still take is retained), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_deliveries / seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (age, rowid) transactions (prune_deliveries_step, prune_recoveries_step) with state <> 'sending' judged inside the deleting transaction; the keeper schedules each piece and step one per pass.,
+    #   comment=Seats retention (P3 E3.2 + E3.1): prunes each role queue (prune_queue inside queue.edit, each prune given this store so a batch the Desk may still take is retained), cleared wait marks (prune_policy), day-old unreferenced detached Desk offer folders (prune_offers), and seats_recoveries older than KEEP_DAYS in bounded 500-of-2000 indexed (at, rowid) transactions (prune_recoveries_step); the keeper schedules each piece and step one per pass.,
     # ]
     def housekeeping(self, now: float | None = None, *, keep_days: float = KEEP_DAYS) -> str:
         """Prune what is closed and older than ``keep_days``: each queue's settled items, finished batches and old
         findings (``queue.prune``), cleared wait marks (``policy.prune``), day-old orphan Desk offer folders
-        (``prune_offers``), and old deliveries and recovery records drained in bounded 500-of-2,000 indexed steps."""
+        (``prune_offers``), and old recovery records drained in bounded 500-of-2,000 indexed steps."""
         now = time.time() if now is None else now
         old = now - keep_days * 86400
         pruned = 0
@@ -226,7 +203,7 @@ class Seats:
                 pruned += queue.prune(doc, old, store=self.store)
         pruned += policy.prune(self.store, old)
         self.prune_offers(now)
-        for step_fn in (self.prune_deliveries_step, self.prune_recoveries_step):
+        for step_fn in (self.prune_recoveries_step,):
             cursor = None
             while True:
                 res = step_fn(now, keep_days=keep_days, after=cursor)

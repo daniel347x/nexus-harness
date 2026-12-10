@@ -107,7 +107,6 @@ from published_source import stable_entry
 from ..door import SENDS_ENV
 from ..store import STORE_DIR_ENV, Store
 from . import policy, queue
-from .address import elsewhere
 
 DESK = "desk"            # an item the Desk accepted, and a batch whose every item it accepted
 OFFERING = "offering"    # the batch's Desk record while its offer child runs (with token, dir, unit)
@@ -463,8 +462,6 @@ def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, o
     if found is None:
         return f"{batch['id']} waits: no primary has been adopted"
     key = f"batch:{batch['id']}"
-    if elsewhere(seats.door, key, found.session) is not None:   # it reached an earlier primary before this batch could
-        key = f"{key}@{found.number}"                            # say so: the primary now is sent its own copy
     message = _require_mail(seats).send(key=key, kind="batch", when="now" if batch.get("urgent") else "idle",
                                         sender="role:inbox", recipient="role:primary", program=None,
                                         body=batch["text"], authority="system", sender_actor="engine",

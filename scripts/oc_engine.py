@@ -88,9 +88,11 @@ UNIT = "oc-engine"
 CHECK = "oc-engine-check"
 DAILY = "oc-engine-daily"
 SWEEP = "oc-desk-sweep"
+MAIL_UNITS = ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service")
 UNIT_FILE = HERE / "systemd" / f"{UNIT}.service"
 UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
          f"{DAILY}.service", f"{DAILY}.timer",
+         *MAIL_UNITS,
          f"{SWEEP}.service", f"{SWEEP}.timer")                      # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
@@ -158,11 +160,12 @@ def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: s
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer, the daily pass's oc-engine-daily.service and .timer and the Desk's oc-desk-sweep.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day), then the Desk's sweep (every minute; it acts on what the Desk store says is due).,
+#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer, the daily pass's oc-engine-daily.service and .timer, the three on-demand mail worker templates oc-mail-{claude,opencode,antigravity}.service (tee, chmod 0644; never enabled or started) and the Desk's oc-desk-sweep.service and .timer, daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day), then the Desk's sweep (every minute; it acts on what the Desk store says is due).,
 # ]
 def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """What `install` runs, in order (each through sudo -n): write each unit, reload, enable the keeper at boot (never
-    start it), enable and start the check's timer, the daily pass's, then the Desk's sweep."""
+    """What `install` runs, in order (each through sudo -n): write each unit (the three on-demand mail worker templates
+    included, never enabled), reload, enable the keeper at boot (never start it), enable and start the check's timer,
+    the daily pass's, then the Desk's sweep."""
     commands = []
     for name in UNITS:
         target = unit_dir / name
@@ -854,7 +857,7 @@ def answer(job: Job) -> dict:
 #   id=oc-engine@desk_health_reading,
 #   slice_labels=opc-engine,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only Desk health for the desk-health row: off ONLY while the store file is missing, its engine_schema lacks desk, or the protocol is not exactly live; any other unreadable store (StoreError/SQLite/OSError) fails closed as ok false instead of off. One read snapshot counts non-legacy active, stalled and troubled deliveries and abandoned runs and reads the sweep heartbeat; Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths via ls-tree with a 5 s timeout, and missing nexus_data or a nonzero/OSError/timed-out Git check is a named problem, never 'retired paths absent'. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
+#   comment=Read-only Desk health for the desk-health row: off ONLY while the store file is missing, its engine_schema lacks desk, or the protocol is not exactly live; any other unreadable store (StoreError/SQLite/OSError) fails closed as ok false instead of off. One read snapshot counts non-legacy active, stalled and troubled Desk messages from the mailbox (kind ruling/notice; a pre-cutover store without msg_messages reads the Desk rulings' delivery_state instead) and abandoned runs and reads the sweep heartbeat; Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths via ls-tree with a 5 s timeout, and missing nexus_data or a nonzero/OSError/timed-out Git check is a named problem, never 'retired paths absent'. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
 # ]
 def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
     """The Desk's post-cutover health, read-only: ``off`` only when the store is genuinely absent, pre-D-1 (its
@@ -916,15 +919,28 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
             heartbeat_row = counters.get("sweep_heartbeat")
             heartbeat = heartbeat_row["value"] if heartbeat_row is not None else None
             archive_commit = (counters.get("archive_commit") or {}).get("text_value") or ""
-            active_work = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
-                " AND state IN ('pending','claimed','dispatched','uncertain')")[0][0]
-            stalled = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
-                " AND state IN ('pending','dispatched') AND updated_at_ms <= ?", (at - 600_000,))[0][0]
-            troubled = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
-                " AND state IN ('uncertain','failed')")[0][0]
+            has_msg = bool(snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
+            if has_msg:
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
+                    " AND kind IN ('ruling','notice') AND state IN ('pending','delivering','uncertain')")[0][0]
+                stalled = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
+                    " AND kind IN ('ruling','notice') AND state IN ('pending','delivering')"
+                    " AND COALESCE(not_before, created_at) <= ?", ((at - 600_000) / 1000.0,))[0][0]
+                troubled = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
+                    " AND kind IN ('ruling','notice') AND state IN ('uncertain','returned')")[0][0]
+            else:
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
+                    " AND delivery_state IN ('pending','claimed','dispatched','uncertain')")[0][0]
+                stalled = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
+                    " AND delivery_state IN ('pending','dispatched') AND updated_at_ms <= ?", (at - 600_000,))[0][0]
+                troubled = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
+                    " AND delivery_state IN ('uncertain','failed','returned')")[0][0]
             abandoned_runs = snap.read("SELECT COUNT(*) FROM desk_runs WHERE state='abandoned'")[0][0]
         problems, git_paths_present = [], []
         if heartbeat is None:

@@ -10,35 +10,18 @@ Forms ``resolve`` reads:
   (``[ap:GZEQFC] is Allocator-057's page (handed over 05:18 UTC); delivered to the allocator, Allocator-058.``);
 - ``program:[ap:P]``, ``socket:[ap:S]``, or any other handle: not a role (oc_steer's program resolution relays it).
 
-``deliver(address, text, label=…, key=…)`` sends to a role's holder through the Door, once per key, records the
-delivery in ``seats_deliveries``, and never delivers to a retired holder: if the role changes hands while the send is
-in flight, the new holder is sent the same message (the retired one's verbs are refused, so its copy is inert). A key
-whose message already reached another session (``elsewhere``: an earlier attempt sent it to a predecessor, then the
-caller stopped before recording that, and the role changed hands) keeps that one message, reconciled by its exact id
-and never sent again; the holder now is sent the same message once under its own key, and the delivery names the
-session actually reached.
+``resolve`` only names what an address means now. W2-C P3 retired the legacy ``deliver``/``elsewhere`` send seam and
+its ``seats_deliveries`` record: every live message send goes through Mail.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
-import json
 import re
-import time
-import uuid
 
 from .tenures import Tenure
 
-SCHEMA_NAME = "seats.deliveries"
-SCHEMA = (
-    ("CREATE TABLE seats_deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, address TEXT NOT NULL, "
-     "role TEXT, tenure INTEGER, session TEXT, sender TEXT, kind TEXT, class TEXT NOT NULL, text TEXT NOT NULL, "
-     "created_at REAL NOT NULL, state TEXT NOT NULL, detail TEXT)",
-     "CREATE INDEX seats_deliveries_key ON seats_deliveries(key)"),
-    # 2 · P3 E3.2: age index for bounded retention steps
-    ("CREATE INDEX IF NOT EXISTS seats_deliveries_created_at ON seats_deliveries(created_at)",),
-)
 ROLE_PREFIX, PROGRAM_PREFIX, SOCKET_PREFIX = "role:", "program:", "socket:"
 CONDUCTOR_PREFIX, SESSION_PREFIX = "conductor:", "session:"
 MANAGER = "manager"
@@ -104,24 +87,6 @@ class Resolved:
             return f"{self.address} is {self.named.title}'s {what} ({ended}); nobody holds the {self.role} now."
         return (f"{self.address} is {self.named.title}'s {what} ({ended}); delivered to the {self.role}, "
                 f"{self.holder.title}.")
-
-
-@dataclass(frozen=True)
-class Delivery:
-    """One delivery's outcome: the resolution, the Door's receipt, and the delivery row's id."""
-    resolved: Resolved
-    receipt: object               # door.Receipt
-    session: str
-    row: int
-    detail: str = ""
-
-    @property
-    def state(self) -> str:
-        return self.receipt.state
-
-
-def ensure(store) -> None:
-    store.schema(SCHEMA_NAME, SCHEMA)
 
 
 def manager_role(inbox_state: str | None) -> str:
@@ -245,89 +210,6 @@ def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: 
     # Step 7: bare [ap:X] (not in seats_tenures)
     return _resolve_bare_ap(text, text, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog,
                             wake_landed=wake_landed, no_redirect=no_redirect)
-
-
-# @beacon[
-#   id=engine-seats@address_deliver,
-#   slice_labels=opc-engine,opc-addressing,opc-data-questions,
-#   kind=ast,
-#   comment=Resolves a standing-role address via address.resolve and sends once through the engine Door, forwarding the caller's read-only guard (None: unchanged) to every send. Refuses non-role addresses (including literal manager) and unheld roles. The obsolete OnceCancelled guard handler is deleted with W2-C P1, and W2-C P3 deletes the rest of the guard seam.,
-# ]
-def deliver(seats, address: str, text: str, *, label, key: str | None = None, when: str = "now",
-            sender: str | None = None, kind: str | None = None, now: float | None = None, guard=None) -> Delivery:
-    """Send ``text`` to the holder of the role ``address`` names, once per ``key`` (default: a fresh one). Raises
-    ``Unheld`` when nobody holds the role and ``ValueError`` for an address that is not a role's."""
-    if str(address or "").strip().lower() == MANAGER:   # classed by the delivery table where it enters, never here
-        raise ValueError("a message to the Manager on duty takes its class from the delivery table (engine.seats.policy) "
-                         "where it enters: oc_steer.run_manager (a notice), oc_inbox_agent.ring (a watch's ring), "
-                         "oc_inbox_agent.alert (the engine's own alert) and hold (the inbox's disposition); "
-                         "resolve('manager') names the holder")
-    resolved = resolve(seats, address)
-    if resolved.kind != "role":
-        raise ValueError(f"{address!r} is not a standing role's address (a program or socket is relayed by oc_steer)")
-    if resolved.holder is None:
-        raise Unheld(resolved.redirect or f"nobody holds the {resolved.role} now: nothing was sent")
-    ensure(seats.store)
-    key = key or f"deliver:{uuid.uuid4()}"
-    at = time.time() if now is None else now
-    row = _record(seats.store, key, resolved, sender, kind, text, at)
-    session, detail = resolved.holder.session, resolved.redirect or ""
-    send_key, earlier = key, elsewhere(seats.door, key, session)
-    if earlier is not None:   # an earlier attempt reached a predecessor: that copy stays its one message, and the
-        send_key = f"{key}@{resolved.holder.number}"   # holder now is sent the same message under its own key
-        detail = (detail + " " if detail else "") + (f"an earlier send of it reached {earlier.session} "
-                                                     f"({earlier.state}) before the {resolved.role} changed hands: "
-                                                     f"sent to {resolved.holder.title}")
-    receipt = seats.door.send(session, text, key=send_key, label=label, when=when, guard=guard)
-    after = seats.holder(resolved.role)
-    if (receipt.state in ("delivered", "pending") and after is not None and after.number != resolved.holder.number):
-        # the role changed hands while the message was in flight: the retired holder's copy is inert (its verbs
-        # are refused), so the role's holder now is sent the same message, once
-        receipt = seats.door.send(after.session, text, key=f"{key}@{after.number}", label=label, when=when,
-                                  guard=guard)
-        session = after.session
-        detail = (detail + " " if detail else "") + (f"the {resolved.role} changed hands during the send: sent again "
-                                                     f"to {after.title}")
-        resolved = Resolved(
-            resolved.address, "role", resolved.role, after, resolved.named,
-            status=ResolveStatus.LIVE, session=after.session, canonical=resolved.canonical,
-        )
-    _outcome(seats.store, row, receipt.state, session, resolved.holder, f"{detail} {receipt.detail}".strip())
-    return Delivery(resolved, receipt, session, row, detail)
-
-
-def elsewhere(door, key: str, session: str):
-    """The receipt of ``key``'s message when it went to another session than ``session``, else None (never sent, or
-    sent to ``session`` itself). The Door keeps one message per key to one session, so a role's message whose earlier
-    attempt reached a predecessor (and whose caller stopped before it could record that) is never taken for a send to
-    the holder now: that copy is reconciled by its exact id (``door.receipt``), never sent again, and the caller sends
-    the holder now its own copy under its own key (``deliver``, ``clock.wake``, the batch's send)."""
-    earlier = door.receipt(key)
-    return earlier if earlier is not None and earlier.session and earlier.session != session else None
-
-
-def deliveries(store, key: str) -> list[dict]:
-    """The delivery rows recorded under ``key`` (oldest first)."""
-    ensure(store)
-    return [dict(r) for r in store.read("SELECT * FROM seats_deliveries WHERE key=? ORDER BY id", (key,))]
-
-
-# ---------------------------------------------------------------------------------------------- hidden
-
-def _record(store, key, resolved: Resolved, sender, kind, text, at) -> int:
-    with store.write("seats") as tx:
-        cur = tx.execute("INSERT INTO seats_deliveries(key, address, role, tenure, session, sender, kind, class, text, "
-                         "created_at, state, detail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (key, resolved.address, resolved.role, resolved.holder.number, resolved.holder.session,
-                          sender, kind, "at once", text, at, "sending",
-                          json.dumps({"redirect": resolved.redirect}) if resolved.redirect else None))
-        return int(cur.lastrowid)
-
-
-def _outcome(store, row: int, state: str, session: str, holder: Tenure, detail: str) -> None:
-    with store.write("seats") as tx:
-        tx.execute("UPDATE seats_deliveries SET state=?, session=?, tenure=?, detail=? WHERE id=?",
-                   (state, session, holder.number, json.dumps({"detail": detail}) if detail else None, row))
 
 
 def _page_key(handle) -> str | None:

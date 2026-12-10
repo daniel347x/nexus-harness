@@ -28,6 +28,7 @@ Imports: the Store, the Door, Seats and Meta (§9), never the keeper.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -37,7 +38,7 @@ from workflowy_invocation import missed_since, pass_mark
 from ..seats.address import Resolved, ResolveStatus
 from ..seats.clock import RETRY_AFTER   # a refused send is tried again after this, as the role clock's are
 from ..store import Store
-from . import actions, checks, commitments, death, digest, mirror
+from . import actions, checks, commitments, death, mirror
 from . import return_actions, return_lanes   # U2's return lanes (contract YTGG90 §6.11): this extends actions.ACTIONS
 from . import rules as _rules                # and checks.CHECKS before the rules file loads, additively
 from . import watches
@@ -81,7 +82,6 @@ def ensure(store: Store) -> None:
     watches.ensure(store)
     commitments.ensure(store)
     actions.ensure(store)
-    digest.ensure(store)
     mirror.ensure(store)
     store.schema(*CURSOR_SCHEMA)
     store.schema(*SWITCH_SCHEMA)
@@ -105,7 +105,6 @@ class Switchboard:
         self.meta = meta
         self.world = dict(world or {})
         self._rules = rules
-        self.digest = digest.Digest(store, meta)
         self.hang_checked: dict[str, float] = {}
         self.watches = watches.Watches(store, seats, meta)
         self._mail = None
@@ -135,6 +134,39 @@ class Switchboard:
         if self._rules is None:
             self._rules = _rules.load()
         return self._rules
+
+    # ------------------------------------------------------------------ the mailbox note queue
+
+    def _queue_note(self, program: str, text: str, *, key: str | None = None, held: bool = False,
+                    now: float | None = None) -> int:
+        """Queue one Switchboard note as a pending Mail note delivered with the program's next message.
+
+        The mailbox is injected (never imported here); with no Mail, or before the authority is live, nothing is
+        queued and 0 is returned. ``held`` is accepted for the retired digest's call shape; a Mail note is pending
+        until the worker's next-message pass. → the Mail row id."""
+        at = time.time() if now is None else now
+        mail = self.mail
+        core = _core(program)
+        if mail is None or not core or not mail.is_live():
+            return 0
+        if key is None:
+            sha = hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()[:8]
+            key = f"sb:note:{program}:{int(at * 1000)}:{sha}"
+        row = mail.send(key=key, kind="note", when="with_next", sender="engine",
+                        recipient=f"program:[ap:{core}]", program=f"[ap:{core}]", body=str(text or ""),
+                        authority="system", sender_actor="switchboard", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
+        return int(row["id"])
+
+    @staticmethod
+    def _queued_notes(store: Store, program: str | None = None) -> list[dict]:
+        """The program's pending note rows from the mailbox, shaped like the retired digest rows."""
+        if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+            return []
+        rows = store.read("SELECT id, program, created_at AS at, body AS text, key AS source_key, 0 AS held "
+                          "FROM msg_messages WHERE kind='note' AND state='pending' ORDER BY created_at, id")
+        core = _core(program)
+        return [dict(r) for r in rows if not core or _core(r["program"]) == core]
 
     # ================================================================== the verbs
 
@@ -256,7 +288,7 @@ class Switchboard:
                   if not c or _core(e.get("program")) == c]
         out = {"switch": self.switch(program), "commitments": commitments.live(self.store, program),
                "watches": [w for w in rows if not mirror or w.get("mode") == "mirror"], "events": events,
-               "digest": digest.queued(self.store, program)}
+               "digest": self._queued_notes(self.store, program)}
         if mirror:
             out["mirror"] = self._mirror_measure(c, since)
         return out
@@ -470,8 +502,8 @@ class Switchboard:
                 watches.close_row(self.store, w["id"], now=now)
                 actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=program,
                               target=self._resolve(w.get("owner")).session, why="switched off", now=now)
-                digest.add(self.store, program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
-                           now=now)
+                self._queue_note(program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
+                                 now=now)
                 said.append(f"{program}: {w['target']} ended while switched off: told at its Conductor's next message")
                 continue
             held = watches.update(self.store, w["id"], landing={"event": e["id"], "rule": f"doorbell:{w['id']}",
@@ -494,7 +526,7 @@ class Switchboard:
             watches.close_row(self.store, w["id"], now=now)
             actions.would(self.store, "wake", event=landing["event"], rule=landing["rule"], program=program,
                           target=w.get("owner"), why="switched off", now=now)
-            digest.add(self.store, program, landing["digest"], now=now)
+            self._queue_note(program, landing["digest"], now=now)
             return f"{program}: {w['target']}'s held landing queued for its Conductor's next message (switched off)"
         if now < float(landing.get("retry_at") or 0):   # refused a moment ago: tried again after RETRY_AFTER
             return None
@@ -639,7 +671,7 @@ class Switchboard:
             self._release(c, now)
             watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
                              mode="deliver", by=c["label"], rule="doorbell", now=now)
-            digest.add(self.store, c["program"], self.rules.text(
+            self._queue_note(c["program"], self.rules.text(
                 rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=author, target=target,
                 agent=c.get("agent"), commitment=c["label"]) + how, now=now)
         return [f"{c['label']}: started {target} on {c.get('agent')}; its Conductor is told at its next message"]
@@ -668,7 +700,7 @@ class Switchboard:
             self._wake(f"conductor:{c['program']}", text, event=cause["id"], commitment=c["id"],
                        program=c["program"], now=now)
         else:
-            digest.add(self.store, c["program"], text, now=now)
+            self._queue_note(c["program"], text, now=now)
         return [f"{c['label']}: {state} ({reason})"]
 
     def _release(self, c: dict | None, now: float | None) -> None:
@@ -697,7 +729,7 @@ class Switchboard:
                     {})
         what, held = self._landing(e)
         if held:
-            digest.add(self.store, program, held, held=True, now=now)
+            self._queue_note(program, held, held=True, now=now)
         cause_ = e.get("cause") or death.stop_cause(gone.get("session") or "", now, death.restarts(world)) or \
             "its session ended or is gone"
         row = actions.intend(self.store, "wake", event=None, rule=f"conductor_gone:{_core(program)}:"

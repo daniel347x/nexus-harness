@@ -17,26 +17,9 @@ from typing import Any, Callable, Mapping, Sequence
 from ..store import Store, StoreError
 from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
 
-DAY_MS = 86_400_000
-MAX_AUTO_RETRIES = 3
-BACKOFF = (60_000, 300_000, 900_000)
-RANKS = {"desk": 10, "manager": 20, "dan": 30, "legacy_fate": 20}
 FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
-TERMINAL_CHANGES = ("delivered", "logged", "failed", "uncertain", "superseded", "resolved_legacy")
+MAX_AUTO_RETRIES = 3   # the sweep's own retry ceiling (imported by desk/sweep.py)
 
-# Shared verbatim partition for Range 2's claim and pre-dispatch CAS. Do not generalize the three kinds.
-VALIDITY_SQL = """(
- (desk_deliveries.kind = 'ruling_to_program' AND EXISTS (
-   SELECT 1 FROM desk_rulings r WHERE r.ruling_id = desk_deliveries.ruling_id
-   AND r.state IN ('active','confirmed')))
- OR (desk_deliveries.kind = 'ruling_to_manager' AND EXISTS (
-   SELECT 1 FROM desk_rulings r WHERE r.ruling_id = desk_deliveries.ruling_id AND r.state = 'active'))
- OR (desk_deliveries.kind = 'card_notice' AND desk_deliveries.ruling_id IS NULL
-   AND EXISTS (SELECT 1 FROM desk_runs run WHERE run.run_id = desk_deliveries.run_id AND run.state = 'finished')
-   AND EXISTS (SELECT 1 FROM desk_rulings r WHERE r.run_id = desk_deliveries.run_id AND (
-     (r.outcome = 'to-dan' AND r.state = 'active')
-     OR (r.show_dan = 1 AND r.outcome NOT IN ('to-dan','to-manager') AND r.state IN ('active','confirmed')))))
-)"""
 CARDS_OR_SHOWN_SQL = """SELECT 1 FROM desk_rulings WHERE run_id = ? AND (
     (outcome = 'to-dan' AND state = 'active') OR
     (show_dan = 1 AND outcome NOT IN ('to-dan','to-manager') AND state IN ('active','confirmed'))) LIMIT 1"""
@@ -411,8 +394,7 @@ class Desk:
             marks = ",".join("?" for _ in ids)
             children = {}
             for table, order in (("desk_ruling_bodies", "ruling_id"), ("desk_ruling_notes", "ruling_id, note_n"),
-                                 ("desk_ruling_evidence", "ruling_id, seq"), ("desk_ruling_fates", "ruling_id, fate_seq"),
-                                 ("desk_deliveries", "ruling_id")):
+                                 ("desk_ruling_evidence", "ruling_id, seq"), ("desk_ruling_fates", "ruling_id, fate_seq")):
                 grouped = defaultdict(list)
                 for row in snap.read(f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}", ids):
                     grouped[row["ruling_id"]].append(dict(row))
@@ -420,10 +402,9 @@ class Desk:
             for row in page:
                 rid = row["ruling_id"]
                 body = children["desk_ruling_bodies"][rid]
-                delivery = children["desk_deliveries"][rid]
                 result = ruling_to_dict(row, body[0] if body else None, children["desk_ruling_notes"][rid],
                                         children["desk_ruling_evidence"][rid], children["desk_ruling_fates"][rid],
-                                        delivery[0] if delivery else None)
+                                        None)
                 out.append(result)
         return out
 
@@ -603,8 +584,15 @@ class Desk:
             return None
         rid = rows[0][0]
         ruling = self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0]
-        deliveries = snap.read("SELECT * FROM desk_deliveries WHERE ruling_id=?", (rid,))
-        return ruling, dict(deliveries[0]) if deliveries else None, False
+        message = None
+        delivery_key = snap.read("SELECT delivery_key FROM desk_rulings WHERE ruling_id=?", (rid,))[0][0]
+        if delivery_key:
+            try:
+                found = snap.read("SELECT * FROM msg_messages WHERE key=?", (message_key(delivery_key),))
+                message = dict(found[0]) if found else None
+            except Exception:  # noqa: BLE001 — the mailbox table is not there yet: the ruling stands alone
+                message = None
+        return ruling, message, False
 
     def commit_ruling(self, run_id: str, item_ref: str, ruling_payload: dict, *, delivery: dict | None = None,
                       confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None, bool]:
@@ -709,40 +697,14 @@ class Desk:
                 new_state=new_state, actor_kind=actor_kind, actor_ref=actor_ref, by_turn=by_turn, note=note, at_ms=at))
             tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=? WHERE ruling_id=?",
                        (new_state, actor_kind, ruling_id))
-            for delivery in tx.execute("SELECT * FROM desk_deliveries WHERE ruling_id=?", (ruling_id,)).fetchall():
-                invalid = ((delivery["kind"] == "ruling_to_program" and new_state in ("answered", "overruled", "wiped"))
-                           or (delivery["kind"] == "ruling_to_manager" and new_state != "active"))
-                if not invalid or delivery["state"] not in ("pending", "claimed", "failed"):
-                    continue
-                d = dict(delivery)
-                if d["route_kind"] == "direct_steer":
-                    if d["dispatched_message_id"] is None:
-                        self._supersede(tx, d, new_state, at)
-                else:
-                    tx.execute("UPDATE desk_deliveries SET attempt_seq=attempt_seq+1, updated_at_ms=? WHERE delivery_key=?",
-                               (at, d["delivery_key"]))
-                    door = tx.execute("SELECT key FROM engine_once WHERE key=? OR key LIKE ?",
-                                      (d["door_key"], d["door_key"] + "@%")).fetchall()
-                    young = d["first_claimed_at_ms"] is None or at - d["first_claimed_at_ms"] < 6 * DAY_MS
-                    if not door and young:
-                        self._supersede(tx, d, new_state, at, bump=False)
-                    elif d["state"] == "claimed":
-                        tx.execute("UPDATE desk_deliveries SET state='dispatched', updated_at_ms=? WHERE delivery_key=?",
-                                   (at, d["delivery_key"]))
-                        tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE ruling_id=?", (ruling_id,))
-            if not tx.execute(CARDS_OR_SHOWN_SQL, (row["run_id"],)).fetchall():
-                tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+1,"
-                    " last_error=?, updated_at_ms=? WHERE delivery_key=? AND kind='card_notice'"
-                    " AND state IN ('pending','claimed','failed') AND dispatched_message_id IS NULL",
-                    (f"superseded by {new_state}", at, "notice:" + row["run_id"]))
+            if not delivery_valid(tx, ruling_id):
+                # The fate invalidated this ruling's delivery; Mail.step's own desk_valid gate withdraws its pending
+                # Mail row, so the Desk writes only its own delivery_state here.
+                tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?"
+                           " AND delivery_state IN ('pending','claimed','failed','held')", (ruling_id,))
             self._advance_ruling(tx, ruling_id, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]
-
-    def _supersede(self, tx, d, state, at, *, bump=True):
-        tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+?, last_error=?,"
-                   " updated_at_ms=? WHERE delivery_key=?", (int(bump), f"superseded by {state}", at, d["delivery_key"]))
-        tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?", (d["ruling_id"],))
 
     def finish_run(self, run_id: str, *, enroll_explain: bool = False, card_notice_payload: dict | None = None,
                    confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None]:
@@ -832,44 +794,12 @@ class Desk:
             tx.execute("UPDATE desk_run_items SET decision_id=? WHERE ruling_id=?", (decision_id, ruling_id))
             return True
 
-    def record_standing_receipt(self, delivery_key: str, send_key: str, receipt: Any, *,
-                                now_ms: int | None = None) -> dict:
-        """Mirror Door's accepted intent even after fate bumped attempt_seq; never reject its actual outcome."""
-        at = _now(now_ms)
-        native = receipt.get("state") if isinstance(receipt, dict) else receipt.state
-        detail = receipt.get("detail") if isinstance(receipt, dict) else getattr(receipt, "detail", "")
-        with self.store.write("desk") as tx:
-            rows = tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchall()
-            if not rows:
-                raise ValueError(f"delivery not found: {delivery_key}")
-            d = dict(rows[0])
-            if d["route_kind"] != "standing_role" or d["state"] not in ("claimed", "dispatched", "uncertain"):
-                return d
-            target = {"delivered": "delivered", "pending": "dispatched", "uncertain": "uncertain"}.get(native)
-            retry, due, first = d["retry_count"], d["next_retry_at_ms"], d["first_claimed_at_ms"]
-            if native == "refused":
-                row = tx.execute("SELECT state FROM desk_rulings WHERE ruling_id=?", (d["ruling_id"],)).fetchone()
-                if row["state"] in ("active", "confirmed"):
-                    target, retry, first = "failed", retry + 1, None
-                    due = at + BACKOFF[retry - 1] if retry < MAX_AUTO_RETRIES else None
-                else:
-                    target = "superseded"
-            if target is None:
-                raise ValueError(f"unexpected Door receipt state: {native!r}")
-            tx.execute("UPDATE desk_deliveries SET state=?, delivery_native_state=?, receipt_text=?, last_error=?,"
-                       " retry_count=?, next_retry_at_ms=?, first_claimed_at_ms=?,"
-                       " settled_at_ms=CASE WHEN ?='delivered' THEN ? ELSE settled_at_ms END, updated_at_ms=?"
-                       " WHERE delivery_key=? AND route_kind='standing_role' AND state IN ('claimed','dispatched','uncertain')",
-                       (target, native, detail, detail if native == "refused" else d["last_error"], retry, due, first,
-                        target, at, at, delivery_key))
-            tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (target, d["ruling_id"]))
-            if target in TERMINAL_CHANGES and target != d["state"]:
-                self._advance_ruling(tx, d["ruling_id"], at)
-            return dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchone())
-
     def legacy_open_deliveries(self) -> list[dict]:
+        """The pre-cutover Desk deliveries still open, now read from the mailbox; ``[]`` before its table exists."""
         with self.store.read_snapshot() as snap:
-            return [dict(r) for r in snap.read("SELECT * FROM desk_deliveries INDEXED BY desk_deliveries_legacy_open"
-                " WHERE legacy_imported=1 AND state IN ('pending','claimed','dispatched','uncertain','failed')"
-                " ORDER BY state, created_at_ms")]
+            if not snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                return []
+            return [dict(r) for r in snap.read(
+                "SELECT * FROM msg_messages WHERE sender='desk' AND legacy=1"
+                " AND state IN ('pending','delivering','uncertain','held') ORDER BY state, created_at")]
 
