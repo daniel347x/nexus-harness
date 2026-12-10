@@ -38,6 +38,15 @@ def test_shared_done_quick_reading(shape, done, problem):
     assert parsed["quick_error"] is None if problem is None else problem in parsed["quick_error"]
 
 
+def room_policies(monkeypatch, answers):
+    """Room's policy answers by handle: the one kind/policy authority the scan reads (P6), no store."""
+    from engine.room import Room
+    from types import SimpleNamespace
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        policy=lambda handle, **kw: {"ok": True, "data": answers.get(handle, {"kind": "full", "policy": None})},
+        store=SimpleNamespace(close=lambda: None))))
+
+
 class Cache:
     """node.scry depth 0 and node.read over a dict: {handle: (name, note, parent, archived)}."""
 
@@ -73,7 +82,10 @@ def test_classify_error_uses_typed_not_found_not_prose():
     assert st.classify_error('handle did not resolve') == 'transient'
 
 
-def test_scan_words_archived_flag_and_escaped_notes():
+def test_scan_words_archived_flag_and_escaped_notes(monkeypatch):
+    quick = {'kind': 'quick', 'policy': {'profile': 'quick', 'job': '[ap:JOB001]'}}
+    room_policies(monkeypatch, {'[ap:DONE01]': quick, '[ap:HALT01]': quick, '[ap:RUN001]': quick,
+                                '[ap:LEGACY]': quick, '[ap:FULL01]': {'kind': 'full', 'policy': None}})
     wf = Cache({'[ap:DONE01]': ('[ap:DONE01] ⚡ QUICK PROGRAM · Done one', quick_root(escaped=True), 'S1', True),
                 '[ap:HALT01]': ('h', quick_root('halted'), 'S1', False),
                 '[ap:RUN001]': ('r', quick_root('running'), 'S1', False),
@@ -215,6 +227,7 @@ def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
             {'program': '[ap:INSIDE]', 'turn_live': False, 'pause': {}},
             {'program': '[ap:OUTSDE]', 'turn_live': False, 'pause': {}}],
             'has_more': False, 'next_cursor': None},
+        policy=lambda handle, **kw: {'ok': True, 'data': {'kind': 'quick', 'policy': {'profile': 'quick'}}},
         store=SimpleNamespace(close=lambda: None))))
     oc_seal_ledger.append('SEALD1', 1, None, 'oc_seal')
     data = asyncio.run(st.unsealed(wf, ['BLOCK'], seals_dock='DOCK'))
@@ -393,10 +406,14 @@ def test_u03_scan_holds_a_paused_root_as_status_unknown_when_program_core_cannot
 
 
 def test_u03_scan_of_a_root_without_a_block_never_asks_program_core(monkeypatch):
-    """§5.4: only a root holding a pause block asks Program Core; every other row is read exactly as before, its paused
-    field None, and the opener is never reached (patched to fail if it is)."""
+    """§5.4: only a root holding a pause block asks Program Core for the pause; every other row's paused field is
+    None. The scan reads Room.policy for the kind (P6's one policy authority), never Room.program."""
     from engine.room import Room
-    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Room must not be asked')))
+    from types import SimpleNamespace
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        policy=lambda handle, **kw: {"ok": True, "data": {"kind": "full", "policy": None}},
+        program=lambda handle, **kw: pytest.fail('Program Core must not be asked for a root with no pause block'),
+        store=SimpleNamespace(close=lambda: None))))
     wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
     row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': done_card()}, latest={}))[0]
     assert (row['status'], row['finished'], row['accepts'], row['paused']) == ('Finished', True, True, None)

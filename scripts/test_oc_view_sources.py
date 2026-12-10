@@ -1,9 +1,12 @@
 """The other-sources index (oc_view_sources): fixtures only, no live Workflowy, usage-database or model calls."""
 import asyncio
+import contextlib
 import hashlib
 import json
 import sqlite3
 import subprocess
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import UUID
 
 import yaml
@@ -430,13 +433,36 @@ def index_members():
             member("ses_impl", created=NOW - 50, agent="quick-sol61-xhigh", row="IMPL.primary", socket="[ap:UOHDPH]", status="busy")]
 
 
-def build(wf=None, packet=None):
+def room_policies(answers):
+    """A Room stand-in for Part A: ``Room.policy(handle)`` answers from ``answers`` ({} when it holds none).
+
+    Room is the policy authority (P6): Part A of a full program is the StageConfiguration its `stage_config_handle`
+    names, and a quick program's policy block, never the root seed re-promoted."""
+    class FakeRoom:
+        store = SimpleNamespace(close=lambda: None)
+
+        def policy(self, handle):
+            return {"ok": True, "data": answers.get(handle, {})}
+
+    @contextlib.contextmanager
+    def entered():
+        with patch("engine.room.Room.open", classmethod(lambda cls: FakeRoom())):
+            yield
+    return entered()
+
+
+AIRLOCK_POLICY = {"[ap:PR0001]": {"kind": "full", "stage_config_handle": "[ap:SC0001]"}}
+
+
+def build(wf=None, packet=None, policies=None):
     wf = wf or IndexWF()
-    return asyncio.run(V.other_sources(packet or airlock_packet(), wf=wf, members=index_members(), usage_db=None)), wf
+    with room_policies(policies or {}):
+        return asyncio.run(V.other_sources(packet or airlock_packet(), wf=wf, members=index_members(),
+                                           usage_db=None)), wf
 
 
 def test_the_references_block_holds_part_a_and_the_curated_decisions_and_the_index_only_part_b():
-    result, wf = build()
+    result, wf = build(policies=AIRLOCK_POLICY)
     text, block = result["text"], result["references"]["text"]
     assert text.startswith("### Other sources\n") and "\n#### B · The program's sessions\n" in text
     assert "#### A ·" not in text and "#### C" not in text and V.DECISIONS_HEAD not in text  # never listed twice
@@ -487,8 +513,8 @@ def test_part_c_names_only_outside_references_first_decision_first_with_paths():
 
 
 def test_the_index_is_byte_identical_for_the_same_inputs_and_titles_are_cropped_at_180():
-    first, _ = build()
-    second, _ = build()
+    first, _ = build(policies=AIRLOCK_POLICY)
+    second, _ = build(policies=AIRLOCK_POLICY)
     assert first["text"] == second["text"] and first["entries"] == second["entries"]
     bar = next(row for row in first["entries"] if row["locator"] == "[ap:YUQ0H5]")
     assert len(bar["title"]) == 180 and bar["title"].endswith("…")
@@ -503,7 +529,7 @@ def test_a_failed_title_read_leaves_handles_and_a_note_never_an_exception():
             if family == "lightning_rod":
                 return json.dumps({"success": False, "error": {"message": "daemon restarting"}})
             return await super().call(family, verb, params)
-    result, _ = build(Broken())
+    result, _ = build(Broken(), policies=AIRLOCK_POLICY)
     assert "- [ap:GDR001] · title unavailable" in result["references"]["text"]
     assert result["references"]["text"].rstrip().endswith("the batched read failed (daemon restarting).")
 
@@ -612,7 +638,8 @@ def test_a_quick_program_index_takes_part_a_from_its_policy_block():
                 return "# [b49affa1] 🗡️ Workflowy Root\n\n## ⚠️ Unresolved / ambiguous symbols\n\n" + "\n".join(
                     f"- `{symbol}`" for symbol in params["symbols"])
             return await super().call(family, verb, params)
-    result = asyncio.run(V.other_sources(packet, wf=Quiet(), members=[], usage_db=None))
+    with room_policies({"[ap:PROG01]": {"kind": "quick"}}):
+        result = asyncio.run(V.other_sources(packet, wf=Quiet(), members=[], usage_db=None))
     block = result["references"]["text"]
     assert "#### A · What its root note's `policy:` block names (this quick program's StageConfiguration)" in block
     assert "- `route`:\n  - fresh" in block and "- `job`: the job" in block
