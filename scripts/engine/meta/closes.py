@@ -274,10 +274,10 @@ def project_assessment(assessment, rows):
 #   id=engine-meta-closes@Close,
 #   slice_labels=opc-session-lifecycle,opc-engine,
 #   kind=ast,
-#   comment=Own per-generation close admission reconciliation and release receipts. Re-admit through the fresh host gate without treating an earlier attempt as current preemption or discarding pending transport receipts; keep synchronous RPCs outside write transactions and count only terminating generations toward each runtime cap. Reads never ensure a schema.,
+#   comment=Own per-generation close admission reconciliation and release receipts. Re-admit through the fresh host gate; closing-card promotion and preemption must belong to the current attempt while pending transport receipts retain custody. Keep synchronous RPCs outside write transactions and count only terminating generations toward each runtime cap. Reads never ensure a schema.,
 # ]
 class Close:
-    """One durable authority with attempt-qualified preemption; pending transport receipts retain custody."""
+    """One durable authority with attempt-qualified card transitions; pending transport receipts retain custody."""
 
     ensure = staticmethod(ensure)
     list = staticmethod(list)
@@ -369,8 +369,14 @@ class Close:
                                " ORDER BY admitted_at,session_id,generation LIMIT ?", (*args, PAGE))
         return [_row(r) for r in rows]
 
+    # @beacon[
+    #   id=engine-meta-closes@Close._reconcile,
+    #   slice_labels=opc-session-lifecycle,opc-engine,
+    #   kind=ast,
+    #   comment=Reconcile exact-generation absence and release while qualifying closing-card promotion and preemption by the current admission timestamp. Stale cards cannot manufacture termination slots or cancel retries; pending transport receipts retain custody.,
+    # ]
     def _reconcile(self, row, coverage, now):
-        """Reconcile exact-generation evidence; only this admission's host attempt can preempt it."""
+        """Reconcile exact-generation evidence; only this admission's host attempt may promote or preempt it."""
         sid, generation = row["session_id"], row["generation"]
         source = index.session(self.store, sid)
         card = ((source or {}).get("facts") or {}).get("card1")
@@ -418,7 +424,8 @@ class Close:
                                    card.get("exited_at") or facts.get("exited_at") or now)
                 elif same and row["state"] == "admitted" and (card.get("close") or {}).get("state") == "closing":
                     close = card.get("close") or {}
-                    if close.get("close_id") == row["close_id"]:
+                    if (close.get("close_id") == row["close_id"] and type(requested_at) in (int, float)
+                            and requested_at >= row["admitted_at"]):
                         changes.update(state="terminating", terminate_started_at=row["terminate_started_at"] or now,
                                        last_error=None)
                 if row["absence_proved"] or changes.get("absence_proved"):
@@ -519,10 +526,10 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded close and candidate pages including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Reconcile only the current attempt's pre-effect cancellation and exact release witnesses; pending receipts take precedence over stale preemption cards without rolling absence or timeout backward.,
+    #   comment=Advance bounded close and candidate pages including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Only current-attempt cards may promote queued rows or prove pre-effect cancellation; pending receipts retain custody and exact absence or timeout evidence never rolls backward.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
-        """Level-triggered A–E pass; stale prior-attempt cards never cancel queued work or pending receipts."""
+        """Level-triggered A–E pass; stale cards never promote queued work or cancel its pending receipts."""
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         index.ensure(self.store)

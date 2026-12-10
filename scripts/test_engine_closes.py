@@ -518,6 +518,80 @@ def test_prior_preemption_never_discards_a_readmitted_async_close_receipt(status
     assert len(door.calls) == 1
 
 
+@pytest.mark.parametrize("retry_mode", ["force", "operator", "handover", "automatic"])
+@pytest.mark.parametrize("occupied", [0, 4])
+@pytest.mark.parametrize(("requested_at", "readmitted_at"), [
+    pytest.param(None, T0 + 10.0, id="missing"),
+    pytest.param(T0 + .1, T0 + 10.0, id="stale"),
+    pytest.param("not numeric", T0 + 10.0, id="nonnumeric"),
+    pytest.param(True, 0.0, id="boolean true"),
+    pytest.param(False, 0.0, id="boolean false"),
+])
+def test_stale_closing_card_cannot_promote_or_strand_a_readmitted_close(
+        retry_mode, occupied, requested_at, readmitted_at):
+    """Step A must not manufacture a slot; Step D may dispatch once capacity actually exists."""
+    from engine.meta.closes import _cas
+    card = close_card("cc-closing-attempt-retry")
+    card["settled_since"] = None
+    busy = [close_card(f"cc-closing-occupied-{n}") for n in range(occupied)]
+    for other in busy:
+        other["settled_since"] = None
+    store, meta, close, door = closer([card, *busy])
+    first_at = readmitted_at - 10
+    first = admit(close, card["id"], now=first_at)
+    card["close"] = {"state": "closing", "generation": 1, "close_id": first["close_id"],
+                     "requested_at": first_at + .1}
+    replace_card(store, card)
+    # A fresh first-attempt publication still reconstructs a genuine active close.
+    first = close._reconcile(first, meta._coverage(), first_at + 1)
+    assert first["state"] == "terminating" and first["terminate_started_at"] == first_at + 1
+    assert door.calls == []
+    cancelled = close._response(first, {"status": "preempted", "code": "close_preempted:held"}, first_at + 2)
+    assert cancelled["state"] == "cancelled"
+    for other in busy:
+        _cas(store, admit(close, other["id"], now=readmitted_at),
+             state="terminating", terminate_started_at=readmitted_at)
+    retry = admit(close, card["id"], mode=retry_mode, dispatch=False, now=readmitted_at)
+    assert retry["state"] == "admitted" and retry["terminate_started_at"] is None
+    card["close"]["requested_at"] = requested_at
+    replace_card(store, card)
+    retry = close._reconcile(retry, meta._coverage(), readmitted_at + 1)
+    assert retry["state"] == "admitted", (retry, door.calls)
+    assert retry["terminate_started_at"] is None and door.calls == []
+    assert health_summary(store)["closes_in_flight"]["claude"] == occupied
+    if occupied:
+        for offset in (2, 3):
+            report = step(close, readmitted_at + offset)
+            [queued] = for_session(store, card["id"])
+            assert queued["state"] == "admitted" and queued["mode"] == retry_mode
+            assert queued["admitted_at"] == readmitted_at and queued["terminate_started_at"] is None
+            assert report["dispatched"] == 0 and door.calls == []
+            assert health_summary(store)["closes_in_flight"]["claude"] == 4
+        free = busy[0]
+        free["process"].update(state="absent", absence_proved=True)
+        free["release"] = {"generation": 1, "outstanding": [], "released_at": readmitted_at + 4}
+        replace_card(store, free)
+    # With zero occupied slots this is the first Step D pass, not a suppressed transport.
+    report = step(close, readmitted_at + 4)
+    [dispatched] = for_session(store, card["id"])
+    assert report["dispatched"] == 1 and len(door.calls) == 1
+    assert door.calls[0][0] == card["id"] and door.calls[0][1]["mode"] == retry_mode
+    assert dispatched["state"] == "terminating" and dispatched["terminate_started_at"] == readmitted_at + 4
+    assert health_summary(store)["closes_in_flight"]["claude"] == (4 if occupied else 1)
+    card["close"]["requested_at"] = readmitted_at + 4
+    replace_card(store, card)
+    step(close, readmitted_at + 5)
+    assert for_session(store, card["id"])[0]["state"] == "terminating" and len(door.calls) == 1
+    card["process"].update(state="absent", absence_proved=True)
+    card["release"] = {"generation": 1, "outstanding": [], "released_at": readmitted_at + 6}
+    replace_card(store, card)
+    step(close, readmitted_at + 6)
+    step(close, readmitted_at + 75)
+    [released] = for_session(store, card["id"])
+    assert released["state"] == "released" and released["stuck_since"] is None
+    assert released["last_error"] is None and len(door.calls) == 1
+
+
 def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
     from engine.meta import closes
     path = tmp_path / FILE_NAME
@@ -880,7 +954,7 @@ def test_joined_live_claude_terminating_restart_preserves_exact_eof(tmp_path, mo
             mature(session)
             card = host_card(host, session)
             async with joined(host, monkeypatch, [card]) as (store, meta, close, door, room):
-                admit(close, card["id"])
+                admit(close, card["id"], now=time.time())
                 entered, leave = asyncio.Event(), asyncio.Event()
                 original_fence, original_wait = host.syncer.durable, close_task._wait_exit
                 async def held_fence(*args, **kwargs):
@@ -1535,6 +1609,105 @@ def test_joined_prior_preemption_cannot_cancel_readmission_queued_behind_four_sl
                 assert released["state"] == "released" and released["generation"] == 1
                 assert released["mode"] == retry_mode and not close._pending
                 assert released["released_at"] is not None and released["release_outstanding"] == []
+    asyncio.run(scenario())
+
+
+def test_joined_unpersisted_end_fence_rollback_cannot_promote_a_queued_retry(
+        tmp_path, monkeypatch, mode):
+    """A real failed rollback leaves an old persisted closing card, not authority for the retry."""
+    from claude_headless import close_task
+    from claude_headless.card_writer import claude_card
+    from engine.meta.closes import _cas
+    from test_claude_syncer_group import seen
+    mode("group")
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "unpersisted rollback before a queued retry")
+            mature(session)
+            card = host_card(host, session)
+            card["settled_since"] = None  # The indexed card cannot mask cancellation with automatic readmission.
+            busy = [close_card(f"cc-unpersisted-occupied-{n}") for n in range(4)]
+            for other in busy:
+                other["settled_since"] = None
+            original_fence, original_save = host.syncer.durable, close_task._save
+            end_requests, save_failures = [], []
+            async def failed_end_fence(*args, **kwargs):
+                if (kwargs.get("session") is session and kwargs.get("intent") is not None
+                        and session.record.get("close", {}).get("close_id")):
+                    end_requests.append(session.process.end_request["request_id"])
+                    raise OSError("host_durability_unhealthy: injected end fence failure")
+                return await original_fence(*args, **kwargs)
+            def failed_rollback_save(value):
+                closing = value.record.get("close") or {}
+                if value is session and closing.get("state") == "none" and closing.get("preempted"):
+                    save_failures.append(closing["preempted"])
+                    raise OSError("injected rollback persistence failure")
+                return original_save(value)
+            monkeypatch.setattr(host.syncer, "durable", failed_end_fence)
+            monkeypatch.setattr(close_task, "_save", failed_rollback_save)
+            async with joined(host, monkeypatch, [card, *busy]) as (store, meta, close, door, room):
+                try:
+                    first_at = time.time()
+                    admit(close, card["id"], mode="operator", now=first_at)
+                    assert (await joined_pass(host, close, now=first_at))["dispatched"] == 1
+                    await settle_transport(host, close, now=first_at + .1)
+                    await until(lambda: not host.close_tasks and not session.writer_busy)
+                    assert for_session(store, card["id"])[0]["state"] == "cancelled"
+                    assert len(end_requests) == len(save_failures) == 1
+                    assert session.record["incident_unpersisted"] is True
+                    assert session.record["close"]["state"] == "none"
+                    persisted = host.store.get("sessions", session.sid)
+                    assert persisted["close"]["state"] == "closing"
+                    assert persisted["close"]["close_id"] == f"close:{card['id']}:1"
+                    stale = claude_card(persisted, live=(True, None, False, None))
+                    assert stale["close"]["state"] == "closing"
+                    assert not session.input_ended.is_set() and session.process.returncode is None
+                finally:
+                    monkeypatch.setattr(host.syncer, "durable", original_fence)
+                    monkeypatch.setattr(close_task, "_save", original_save)
+                session.clear_infrastructure_error("isolated end fence and rollback storage repaired")
+                await until(lambda: not session.collection_in_progress and not session.control_tasks
+                            and not session.record.get("pending_control_requests") and not session.writer_busy)
+                retry_at = time.time()
+                assert stale["close"]["requested_at"] < retry_at
+                for other in busy:
+                    _cas(store, admit(close, other["id"], now=retry_at),
+                         state="terminating", terminate_started_at=retry_at)
+                # Keep the actual pre-release persisted card in Meta across its normal publication lag.
+                replace_card(store, stale)
+                force_calls = []
+                original_close = door.close_session
+                def observed_close(sid, **params):
+                    if sid == card["id"] and params["mode"] == "force":
+                        force_calls.append((sid, params))
+                    return original_close(sid, **params)
+                monkeypatch.setattr(door, "close_session", observed_close)
+                retry = admit(close, card["id"], mode="force", dispatch=True, now=retry_at)
+                assert retry["state"] == "admitted" and force_calls == []
+                for offset in (.1, 5):
+                    report = await joined_pass(host, close, now=retry_at + offset)
+                    [queued] = for_session(store, card["id"])
+                    assert queued["state"] == "admitted", (queued, force_calls)
+                    assert queued["terminate_started_at"] is None and queued["admitted_at"] == retry_at
+                    assert report["dispatched"] == 0 and not close._pending and force_calls == []
+                    assert health_summary(store)["closes_in_flight"]["claude"] == 4
+                    assert session.process.returncode is None
+                free = busy[0]
+                free["process"].update(state="absent", absence_proved=True)
+                free["release"] = {"generation": 1, "outstanding": [], "released_at": retry_at + 6}
+                replace_card(store, free)
+                assert (await joined_pass(host, close, now=retry_at + 6))["dispatched"] == 1
+                await settle_transport(host, close, now=retry_at + 7)
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=retry_at + 8)
+                [released] = for_session(store, card["id"])
+                assert released["state"] == "released" and released["mode"] == "force"
+                assert released["release_outstanding"] == [] and released["stuck_since"] is None
+                assert session.process.returncode is not None and len(force_calls) == 1
+                ends = [frame for frame in seen(session) if (frame.get("request") or {}).get("subtype") == "end_session"]
+                assert len(ends) == 1 and ends[0]["request_id"] != end_requests[0]
     asyncio.run(scenario())
 
 
