@@ -13,10 +13,9 @@ host's supervision tick) then delivers each entry once:
   a Manager is never a recipient, and an unresolvable program is retried until ``EXPIRY``;
 - recipient, message id and text are recorded BEFORE any send; a retry reconciles that exact id
   (the host's Claude receipt, OpenCode's prompt evidence) and never sends a second message;
-- Claude: an ended Conductor is resumed (same UUID, ``resume_snapshot``'s single-writer guards, on the
-  new-work default, i.e. the switch's destination); a live generation still on the login the switch
-  left is never sent to; a busy Conductor gets the notice as a steer at its next tool step;
-- OpenCode: one prompt with the retained ``msg_`` id (steer delivery: a busy session takes it at its next step).
+- every resolved Conductor (Claude, OpenCode and Antigravity/Neon) gets ONE durable Mail notice with a
+  deterministic ``conductor-notice:‹operation›:‹program›`` key; the mailbox's worker owns the native delivery,
+  so a retry can never send a second message.
 
 Watched work is never touched and no worker or Manager is continued; the Manager's index notice and
 reports are unchanged.
@@ -24,7 +23,6 @@ reports are unchanged.
 import asyncio
 import inspect
 import time
-import uuid
 
 from .manager_notice import bounded_notice, notice_value
 
@@ -36,7 +34,7 @@ EXPIRY = 6 * 3600   # a notice that cannot be delivered for this long is recorde
 RETRY = 30          # the publication/notice outage cadence
 SOON = 5            # after a resume: look again once the resumed Conductor is ready
 SCAN = 5            # how often the tick reads the operation rows
-OPEN = ('due', 'sending')
+OPEN = ('due', 'sending', 'staged')
 # The tick decodes only rows holding a notice still open: an operation row can carry megabytes of switch evidence.
 OPEN_NOTICE_ROWS = ("json_type(body, '$.conductor_notices') = 'object' AND EXISTS (SELECT 1 FROM "
                     "json_each(body, '$.conductor_notices') WHERE json_extract(value, '$.status') IN ("
@@ -126,7 +124,7 @@ def compose(record, program, recipient):
 #   id=opc@ConductorNotices,
 #   slice_labels=opc-claude-restart,opc-addressing,
 #   kind=ast,
-#   comment=After a verified Claude account switch, delivers each staged program's notice once to its CURRENT Claude or OpenCode Conductor (and marks Antigravity/Neon agy- Conductors inapplicable cleanly instead of crashing recovery): recipient/id/text recorded before any send, exact Claude receipt or OpenCode prompt evidence reconciled first, ended Claude Conductors resumed through resume_snapshot's single-writer guards, never a Manager and never a generation still on the old login.,
+#   comment=After a verified Claude account switch, enqueues each staged program's notice once on the injected Mail (or the engine store's own) for its CURRENT Conductor, every backend alike (Claude, OpenCode, Antigravity/Neon): the recipient and text are staged before the send, one deterministic conductor-notice:‹operation›:‹program› key makes a retry idempotent, the Mail row id is the recorded message id, a Claude Manager route stays refused, and no native session.send / oc_prompt is reached.,
 # ]
 class ConductorNotices:
     def __init__(self, host, clock=time.time, *, resolve=None, opencode=None):
@@ -178,6 +176,7 @@ class ConductorNotices:
                     self.tasks[key] = asyncio.create_task(self.advance(*key))
 
     async def advance(self, operation_id, program):
+        """Enqueue this program's one staged notice on Mail, whatever its Conductor's backend (P4)."""
         record, entry = self.entry(operation_id, program)
         if entry is None or entry.get('status') not in OPEN:
             return
@@ -189,18 +188,32 @@ class ConductorNotices:
                 entry = await self.prepare(record, program, entry)
                 if entry.get('status') not in OPEN:
                     return
-            backend = entry['recipient']['backend']
-            if backend == 'claude':
-                await self.deliver_claude(record, program, entry)
-            elif backend == 'antigravity':
-                self.save(operation_id, program, status='inapplicable',
-                          problem='Antigravity/Neon Conductors do not run on Claude logins; account-switch notice inapplicable')
-            else:
-                await self.deliver_opencode(operation_id, program, entry)
+            row = await asyncio.to_thread(self._mail_send, operation_id, program, entry['text'])
+            self.save(operation_id, program, status='sent', sent_at=self.clock(), message_id=f"M-{row['id']}",
+                      problem=None)
         except Retry as wait:
             self.expire_or_retry(operation_id, program, str(wait), wait.delay)
         except Exception as error:
             self.expire_or_retry(operation_id, program, type(error).__name__ + ': ' + str(error)[:300], RETRY)
+
+    def _mail_send(self, operation_id, program, text):
+        """One Mail.send, on the host's injected mailbox or (an outside tick) the engine store's own."""
+        key = f"conductor-notice:{operation_id}:{program}"
+        fields = dict(key=key, kind="notice", when="now", sender="engine", recipient=f"program:{program}",
+                      program=program, body=text, authority="system", sender_actor="engine", sender_class="system",
+                      author_kind="system_notice", wake_landed=False)
+        mail = getattr(self.host, "mail", None)
+        if mail is not None:
+            mail.require_live()
+            return mail.send(**fields)
+        from engine.msg import Mail
+        from engine.seats import Seats
+        from engine.store import Store
+        with Store.open() as store:
+            Mail.ensure(store)
+            mail = Mail(store, Seats(store))
+            mail.require_live()
+            return mail.send(**fields)
 
     def expire_or_retry(self, operation_id, program, problem, delay):
         _, entry = self.entry(operation_id, program)
@@ -212,7 +225,7 @@ class ConductorNotices:
     #   id=conductor-notice@prepare,
     #   slice_labels=opc-room-api,opc-addressing,
     #   kind=ast,
-    #   comment=Use the default fresh off-thread Room resolver before durably staging a Claude or OpenCode account-switch recipient, id and text. Preserve Manager exclusion and Neon inapplicable without sending.,
+    #   comment=Use the default fresh off-thread Room resolver before durably staging a notice for EVERY resolved Conductor backend (Claude, OpenCode and Antigravity/Neon alike). Preserve Manager exclusion for a Claude route whose host state is readable; no native send happens here.,
     # ]
     async def prepare(self, record, program, entry):
         """Resolve the current Room holder, then durably stage the applicable notice before any send."""
@@ -221,9 +234,6 @@ class ConductorNotices:
         route = _route(await value if inspect.isawaitable(value) else value)
         if route['status'] != 'resolved':
             raise Retry(route.get('problem') or 'no current Conductor found')
-        if route['backend'] == 'antigravity':
-            return self.save(record['operation_id'], program, status='inapplicable', recipient=route,
-                             problem='Antigravity/Neon Conductors do not run on Claude logins; account-switch notice inapplicable')
         if route['backend'] == 'claude':
             try:
                 state = self.host.state(route['session'])
@@ -233,59 +243,5 @@ class ConductorNotices:
             if state.get('role') == 'Manager':
                 return self.save(record['operation_id'], program, status='refused', recipient=route,
                                  problem='the registry row is a Manager conversation: never notified')
-            message_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'conductor-notice:' + record['operation_id'] + ':' + program))
-        else:
-            from oc_client import new_message_id
-            message_id = new_message_id(self.clock() * 1000)
         return self.save(record['operation_id'], program, status='sending', recipient=route,
-                         message_id=message_id, text=compose(record, program, route), problem=None)
-
-    async def deliver_claude(self, record, program, entry):
-        eid, mid = entry['recipient']['session'], entry['message_id']
-        sid = eid.removeprefix('cc-')
-        if self.store.get('receipts', sid, mid):
-            # Any admitted receipt, uncertain included, is the one delivery; never a second message.
-            self.save(record['operation_id'], program, status='sent', sent_at=self.clock(), problem=None)
-            return
-        state = self.host.state(eid)
-        if state.get('role') == 'Manager':
-            self.save(record['operation_id'], program, status='refused', problem='a Manager conversation: never notified')
-            return
-        session = self.host.sessions.get(sid)
-        if session is None or session.process.returncode is not None:
-            if state.get('owner') == 'unknown' or state.get('state') == 'ownership_unknown':
-                raise Retry('ownership unknown: no second writer until the host reconciles it')
-            await self.host.resume_snapshot(eid)  # refuses a live owner, a live PID witness or a held owner lock
-            raise Retry('resumed the same conversation on the new-work login; the notice follows once it is ready', SOON)
-        old = (((record.get('transition') or {}).get('recipe') or {}).get('old_selector') or {}).get('account') or {}
-        if old.get('identity') and (session.record.get('account') or {}).get('identity') == old['identity']:
-            raise Retry('its running generation is still on the login the switch left; withheld until it ends')
-        if session.record.get('state') != 'ready' or not session.record.get('initialized'):
-            raise Retry('the Conductor is starting; the notice follows once it is ready', SOON)
-        await session.send(mid, entry['text'], entry['text'], steer=True, stamp=RESTART_STAMP)
-        self.save(record['operation_id'], program, status='sent', sent_at=self.clock(), problem=None)
-
-    async def deliver_opencode(self, operation_id, program, entry):
-        sid, mid = entry['recipient']['session'], entry['message_id']
-        opencode = self.opencode
-        if opencode is None:
-            from oc_client import oc_prompt, prompt_evidence
-            opencode = type('OpenCode', (), {'prompt': staticmethod(oc_prompt), 'evidence': staticmethod(prompt_evidence)})
-        def exchange():
-            if entry.get('attempts'):
-                seen, _ = opencode.evidence(sid, mid)
-                if seen in ('delivered', 'pending'):
-                    return 'sent'
-                if seen != 'missing':
-                    return 'unknown'
-            code, item = opencode.prompt(sid, entry['text'], delivery='steer', id=mid, metadata={'stamp': RESTART_STAMP})
-            if code == 404:
-                return 'gone'
-            return 'sent' if code == 200 and isinstance(item, dict) and item.get('id') == mid else 'failed'
-        outcome = await asyncio.to_thread(exchange)
-        if outcome == 'sent':
-            self.save(operation_id, program, status='sent', sent_at=self.clock(), problem=None)
-        elif outcome == 'gone':
-            self.save(operation_id, program, status='gone', problem='OpenCode has no such session')
-        else:
-            raise Retry('OpenCode delivery ' + outcome + '; the same message id is reconciled next')
+                         text=compose(record, program, route), problem=None)
