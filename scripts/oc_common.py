@@ -84,7 +84,7 @@ __all__ = [
     "parse_model_ref", "model_ref_str",
     "split_session_turns", "sessions_by_id", "children_of", "resolve_sid_prefix",
     "resolve_session_id", "resolve_sid", "match_session_id",
-    "ap_core", "registry_rows", "registry_from_note", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
+    "ap_core", "all_tenures", "primary_manager_session", "quick_policy", "policy_maps", "map_arguments", "QUICK_PAGE",
     "pick_workers",
     "row_binding", "row_session_id", "row_backend", "is_reservation", "claude_live_checker",
     "program_short_name", "today", "hms", "read_text_source", "prose_flag", "parse_model",
@@ -217,43 +217,15 @@ def resolve_sid(handle: str, sessions: list[dict] | None = None, fuzzy: bool = T
 
 # ----------------------------------------------------------------------------- program registry
 
-_registry_compat_failures = set()
-
-
 # @beacon[
 #   id=oc-common@extract_yaml_block,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Compatibility seam for the unchanged allocator's program-interface reader: only migrated roots project full registry history, history=False stays raw for writers, and unavailable history warns once per revision then returns live rows. Remove the default projection when the allocator explicitly calls the shared registry reader.,
+#   comment=Plain raw YAML-block parsing by key: exactly the block the note carries, never a registry-history projection and never an archive read.,
 # ]
-def extract_yaml_block(note: str, key: str, *, history: bool = True) -> dict | None:
-    """Plain YAML parsing except the unchanged allocator's migrated-root read.
-
-    The allocator still scans program_interface.sessions for its Conductor model,
-    including when every row is closed. This compatibility default can return to
-    raw once that owner explicitly uses the registry reader. Writers use
-    history=False or oc_view's plain parser, never this projection. A failed
-    history read is visible on stderr and falls back to the raw live rows.
-    """
-    block = _extract_yaml_block(note, key)
-    if key != "program_interface" or not history or not isinstance(block, dict):
-        return block
-    from oc_registry import archive_handle, registry_from_note
-    interface = block.get("program_interface")
-    pointer = archive_handle(interface) if isinstance(interface, dict) else ""
-    if not pointer:
-        return block
-    cache_key = (pointer, interface.get("sessions_archive_version"))
-    if cache_key in _registry_compat_failures:
-        return block
-    try:
-        resolved, _rows = registry_from_note(note)
-    except Exception as error:
-        _registry_compat_failures.add(cache_key)
-        print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
-              f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
-        return block
-    return {**block, "program_interface": resolved}
+def extract_yaml_block(note: str, key: str) -> dict | None:
+    """The raw YAML block named by ``key`` in ``note``: no history projection and no archive read."""
+    return _extract_yaml_block(note, key)
 
 
 def ap_core(handle: str) -> str | None:
@@ -262,20 +234,64 @@ def ap_core(handle: str) -> str | None:
 
 
 # @beacon[
-#   id=auto-beacon@registry_from_note-gqm9,
-#   role=registry_from_note,
-#   slice_labels=opc-basic,
+#   id=oc-common@all_tenures,
+#   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Reads the one Conductor registry across live root rows and revision-cached archived rows on demand; history=False is the pure live-only parser and note strings always remain exact edit sources.,
+#   comment=Drain every seats_tenures page Room.tenures answers for one scope, following the opaque cursor to has_more=False; a failed or non-progressing page raises instead of returning a short history.,
 # ]
-def registry_from_note(root_note: str, *, history: bool = True) -> tuple[dict | None, list[dict]]:
-    """The complete registry by default; history=False never reads the archive."""
-    from oc_registry import registry_from_note as read
-    return read(root_note, history=history)
+def all_tenures(room, scope: str, *, index_only: bool = True) -> list[dict]:
+    """Every tenure row of one scope, newest number first; never a silent short page."""
+    rows: list[dict] = []
+    cursor = None
+    while True:
+        answer = room.tenures(scope, limit=100, cursor=cursor, index_only=index_only)
+        if not isinstance(answer, dict) or not answer.get("ok") or answer.get("error"):
+            reason = answer.get("error") if isinstance(answer, dict) else answer
+            raise RuntimeError(f"tenures read failed for {scope}: {reason}")
+        rows.extend(answer.get("items") or [])
+        if not answer.get("has_more"):
+            return rows
+        cursor = answer.get("next_cursor")
+        if not cursor:
+            raise RuntimeError(f"tenures paging for {scope} made no progress")
 
 
-def registry_rows(root_note: str, *, history: bool = True) -> list[dict]:
-    return registry_from_note(root_note, history=history)[1]
+# @beacon[
+#   id=oc-common@primary_manager_session,
+#   slice_labels=opc-basic,opc-manager-seat,
+#   kind=ast,
+#   comment=The primary Manager's session stamp from the seats_tenures authority alone (Room.holder('primary')): number plus any sub-session letter, else its titled reading; None when unheld or unreadable, and never a read or write of the retired .oc_config.json manager_session pointer.,
+# ]
+def primary_manager_session(*, room=None) -> str | None:
+    """The primary Manager's Manager-Session stamp from Room, or None; never touches .oc_config.json."""
+    from engine.room import Room
+    from engine.store import StoreError
+    own = room is None
+    reader = room
+    try:
+        if own:
+            reader = Room.open()
+        answer = reader.holder("primary", index_only=True)
+    except (StoreError, OSError, KeyError, TypeError, ValueError):
+        return None
+    finally:
+        if own and reader is not None:
+            try:
+                reader.store.close()
+            except (StoreError, OSError):
+                pass
+    data = answer.get("data") if isinstance(answer, dict) else None
+    if not (isinstance(answer, dict) and answer.get("ok") and isinstance(data, dict) and data.get("session")):
+        return None
+    number = data.get("number")
+    sub = str(data.get("sub_ordinal") or "").strip()
+    if number is not None:
+        try:
+            return f"{int(number)}-{sub}" if sub else str(int(number))
+        except (TypeError, ValueError):
+            pass
+    match = re.search(r"Manager-Session-([0-9]+(?:-[a-z])?)", str(data.get("title") or ""))
+    return match.group(1) if match else None
 
 
 # ----------------------------------------------------------------------------- registry binding (decision D4)
@@ -698,11 +714,10 @@ async def newest_manager_session(wf: Workflowy | None = None) -> int | None:
 async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None = None) -> tuple[str, str]:
     """Check the stamp before anything is sent. → (verdict, the NNN to act as).
 
-    A stale CONFIG number is synced, not refused (Dan, Manager-Session-057): .oc_config.json is rewritten to the
-    newest Dock's number and that number is returned, so the caller stamps the right session. (If the file cannot be
-    written, the newest number is still returned and a warning says so.) A deliberate number that differs is returned
-    unchanged, with a warning. An unreachable daemon prints a one-line note and returns ('unchecked', nnn) — the check
-    never becomes the reason a script cannot run."""
+    A stale CONFIG number is not refused and never rewrites the retired pointer: the newest Dock's number is
+    returned, so the caller stamps the right session, with a warning that the file still names the old one. A
+    deliberate number that differs is returned unchanged, with a warning. An unreachable daemon prints a one-line
+    note and returns ('unchecked', nnn) — the check never becomes the reason a script cannot run."""
     try:
         newest = await asyncio.wait_for(newest_manager_session(wf), STAMP_CHECK_TIMEOUT_S)
     except Exception as e:  # noqa: BLE001
@@ -711,14 +726,12 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
     verdict, msg = judge_manager_session(nnn, source, newest)
     eff = nnn
     if verdict == "stale":
-        w = f"{newest:03d}"
-        try:
-            cfg = load_config()
-            cfg["manager_session"] = w
-            save_config(cfg)
-        except OSError as e:
-            msg += f" ⚠️ could NOT write {CONFIG_SOURCE} ({str(e)[:100]}) — acting as {w} anyway; fix the file by hand."
-        eff = w
+        eff = f"{newest:03d}"
+        base, letter = parse_session_id(nnn)
+        h = format_session_id(base, letter)
+        msg = (f"↻ {CONFIG_SOURCE} said Manager-Session-{h}, but the newest Manager session Dock is {eff} — "
+               f"acting as Manager-Session-{eff} without rewriting the retired pointer "
+               f"(pass --session {h} if you really are acting from {h}).")
     if msg:
         print(msg)
     if source == CONFIG_SOURCE:   # no --session given: refuse while a sub-session is live (Manager-Session-086-a)

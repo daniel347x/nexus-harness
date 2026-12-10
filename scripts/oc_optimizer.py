@@ -1007,7 +1007,7 @@ async def _records(program: str) -> dict:
         note = html.unescape(note or "")
         quick = quick_policy(note)
         policy = quick[0] if quick else (extract_yaml_block(note, "policy") or {}).get("policy") or {}
-        interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
+        interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
         _, kids = await cached_children(wf, program)
         working = next((k for k in kids if WORKING_NOTES.match(k.get("name") or "")), None)
         found = [k for k in kids if HOT_LIST.match(k.get("name") or "")]
