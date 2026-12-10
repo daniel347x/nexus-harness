@@ -1,14 +1,14 @@
 # Engine minute check, background-job watch, and daily pass
 
-**Beacon tags:** `opc-engine` (16 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+**Beacon tags:** `opc-engine` (17 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 40 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 42 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
 ## 1. Two-phase minute check and daily pass
 
-Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 40 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
+Every minute, `oc-engine-check.timer` runs `oc.sh engine check` as a fresh process from published `origin/main` (`published_source.stable_entry`). Under `_alone()` (`engine-check.json.lock`), Phase 1 judges and tells the keeper first so no job probe can block a keeper alarm; Phase 2 then probes all 42 `JOBS` rows (systemd and component readings, zero Git history reads per minute), retries and repairs Tailscale if needed, updates `engine-check.json`, and sends at most one combined at-once notice to the primary Manager via `oc_steer.run_manager` (`ENGINE_CHECK` label, bypassing the inbox batch).
 
 ```mermaid
 flowchart TB
@@ -25,8 +25,8 @@ flowchart TB
             KRead --> KJudge --> KAdv --> KSend
         end
 
-        subgraph Phase2["Phase 2: 40 Background JOBS (runs after keeper word is out)"]
-            JRead["job_readings(known): 26 systemd-backed jobs + 14 answer rows"]
+        subgraph Phase2["Phase 2: 42 Background JOBS (runs after keeper word is out)"]
+            JRead["job_readings(known): 27 systemd-backed jobs + 15 answer rows"]
             TS["repair_tailscale: pause, reread, repair a down service or missing Serve entry, verify; journal every action"]
             JJudge["judge_jobs() -> _job_verdict() per Job"]
             Tab["replace_workspace_tab() once per episode if workflowy-tab requests launch"]
@@ -56,7 +56,7 @@ flowchart TB
     end
 ```
 
-## 2. `_job_verdict` decision path for systemd-backed `JOBS` (26 rows)
+## 2. `_job_verdict` decision path for systemd-backed `JOBS` (27 rows)
 
 `_job_verdict` separates three distinct `installed` cases on systemd-backed `JOBS`:
 - **Positive absence (`installed is False`, `LoadState=not-found`)** on either the timer or the service enters sustained trouble (`watching` for `STALE_AFTER` = 5 m, then `kind='uninstalled'`), raising `BACKGROUND JOB UNINSTALLED` once via `_tell_jobs` and recovering via `BACKGROUND JOB BACK` once installed and active (`timer active since` if no run has completed yet, or `its last good run`).
@@ -108,16 +108,17 @@ flowchart TB
     TimerCheck -- "no" --> OkTmr["state='ok' (last good run or no run yet -> closes open outage / recovery)"]
 ```
 
-## 3. `JOBS` inventory (40 rows in `scripts/oc_engine.py`)
+## 3. `JOBS` inventory (42 rows in `scripts/oc_engine.py`)
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
-| System systemd timers | 15 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer` | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
+| System systemd timers | 16 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer`, `oc-desk-sweep` (`oc.sh desk sweep`; installed off until D-4 Step 6) | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
 | System systemd chained oneshot | 1 | `wsl-backup-library` | `unit_state` (own service + parent `wsl-backup-daily.timer`), own `job_runs` / `unit_last_run`; no Library timer |
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
 | Real-answer watchdogs (`WATCHDOG_ANSWERS`) | 6 | `opencode`, `claude-host`, `claude-host-health`, `nexus-daemon`, `workflowy-tab`, `native-surface` | `answer()` within `REAL_ANSWER_WAIT` (5 s), `FAILING_AFTER`/`CALM_AFTER` (15 m); `claude-host` and `claude-host-health` share one call (`claude-host-health` judges latency; `claude-host` judges `leaks = max(0, processes - live) + overdue + ineligible_overdue` with top 1–2 `collection_refusal` reasons); `workflowy-tab` triggers one `replace_workspace_tab()` per episode; `native-surface` tells any item at once and triggers one `start_native_checks()` per unchecked runtime |
+| Engine answer rows (not `WATCHDOG_ANSWERS`) | 1 | `desk-health` | `answer()` → `desk_health_reading()`: silent `off` until the exact `(1, "live")` Desk protocol; then one read snapshot counts non-legacy active, stalled and troubled deliveries and `abandoned` runs and reads the sweep heartbeat, and read-only `git rev-parse --verify` under `nexus_data` flags the retired `memory/rulings` / `memory/desk-modes.yaml` paths; `STALE_AFTER` (5 m) before an alarm |
 | Connection-only ports | 2 | `payload-proxy` (`127.0.0.1:4097`), `manager-app` (`127.0.0.1:9911`) | TCP connect (`ANSWER_WAIT` 3 s), `STALE_AFTER` (5 m) |
 | Windows task files (`file:`) | 2 | `oc-tripwire-e`, `wsl-backup-watchdog` | File mtime `<= 2 * every + 60s`, `STALE_AFTER` (5 m); missing parent dir returns silent `off` |
 | Windows Tailscale and Serve | 4 | `tailscale`, `tailscale-443`, `tailscale-8501`, `tailscale-8505` | One `tailscale_read()` within `TAILSCALE_WAIT` (12 s): service, backend, health, online state, Serve config and parallel complete Windows HTTPS GETs (5 s each), plus loopback `/m`; independent five-minute outage/recovery episodes |

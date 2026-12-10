@@ -1,0 +1,17 @@
+[Unit]
+Description=Desk recovery sweep (opencode-companion oc.sh desk sweep): due deliveries, offer transfers and explain runs
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+# One tick of the Desk's own recovery pass: it schedules what the store says is due and stamps its heartbeat. A
+# oneshot unit never overlaps itself: while a tick runs, the timer's next ticks find the unit active and start
+# nothing. Installed OFF and enabled only at D-4 Step 6, after the cutover flips live.
+ExecStart=/bin/bash "@OC_SH@" desk sweep
+RuntimeMaxSec=5m
+Nice=10
+ProtectSystem=full

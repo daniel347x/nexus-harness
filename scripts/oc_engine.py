@@ -436,6 +436,10 @@ JOBS = (
         answers="file:/mnt/c/ProgramData/oc-tripwire/state.json"),
     Job("wsl-backup-watchdog", "the backup watchdog, a Windows task, hourly at :07", HOUR,
         answers="file:/mnt/e/WSL-Backup/receipts/watchdog-last.json"),
+    Job("oc-desk-sweep", "the Desk's recovery sweep for pending deliveries, offer transfers and explain runs, "
+        "every minute", MINUTE),
+    Job("desk-health", "the Desk's post-cutover database health and retired Git path guard, every minute", MINUTE,
+        answers="desk-health"),
 )
 FAILING_AFTER = 15 * MINUTE   # failing: every run for this long has failed (two at least, for a job run hourly or more)
 CALM_AFTER = 15 * MINUTE      # well again: its newest run passed, and none has failed for this long
@@ -688,7 +692,7 @@ def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
 #   id=oc-engine@answer,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, the native surface's one reading (oc_native.reading, its own host health call), and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes, restarts or starts anything (the native check starts from check).,
+#   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, the native surface's one reading (oc_native.reading, its own host health call), the Desk's read-only post-cutover health (desk_health_reading), and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes, restarts or starts anything (the native check starts from check).,
 # ]
 def answer(job: Job) -> dict:
     """Read a real cheap answer for the four watchdog parts, including full-body latency and count facts (the Claude
@@ -706,7 +710,9 @@ def answer(job: Job) -> dict:
     (system.broker.status, oc_workflowy_tab's reader) and only the workspace seam says which registered page is Dan's
     workspace tab; this read opens nothing (replace_workspace_tab acts, from check). The native surface row reads
     ``oc_native.reading`` (its own host health call included); that reading opens nothing and starts no check
-    (start_native_checks acts, from check).
+    (start_native_checks acts, from check). The desk-health row returns ``desk_health_reading()``: quiet ``off`` until
+    the Desk cutover is live, then the one read-only health reading (sweep heartbeat, delivery counts, retired Git
+    paths); it writes nothing either.
     """
     where = job.answers
     started = time.monotonic()
@@ -825,6 +831,8 @@ def answer(job: Job) -> dict:
         if where == "native-surface":
             import oc_native
             return oc_native.reading()      # the one reading; the row's one act runs from check, never here
+        if where == "desk-health":
+            return desk_health_reading()
         host, _, port = where.rpartition(":")
         socket.create_connection((host, int(port)), timeout=ANSWER_WAIT).close()
         return {"ok": True, "said": f"it takes a connection at {where}"}
@@ -837,6 +845,92 @@ def answer(job: Job) -> dict:
         return {"ok": False, "said": ("it does not answer its health call" if where == "claude-host" else
                                       f"{where[5:]} cannot be read" if where.startswith("file:") else
                                       f"nothing answers at {where}") + f" ({said})"}
+
+
+# @beacon[
+#   id=oc-engine@desk_health_reading,
+#   slice_labels=opc-engine,opc-desk-rulings,
+#   kind=ast,
+#   comment=Read-only Desk health for the desk-health row: off until the exact live protocol, then one read snapshot counts non-legacy active, stalled and troubled deliveries and abandoned runs and reads the sweep heartbeat, and Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
+# ]
+def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
+    """The Desk's post-cutover health, read-only: quiet ``off`` until the exact live protocol; otherwise the sweep's
+    heartbeat, the deliveries that need it, the abandoned runs, and whether the retired Git paths still resolve.
+
+    ``cfg`` (the memory config) supplies ``engine_store_path`` and ``nexus_data``; with no ``desk`` seam the reader
+    is opened here and closed. The retired-path guard asks Git only once the store records an archive commit, and a
+    path Git cannot resolve (or no git at all) reads as absent, never a raise. Nothing here writes: one read
+    snapshot, and the answer ``_job_verdict`` judges for the ``desk-health`` row.
+    """
+    if cfg is None:
+        try:
+            from memory import config as memory_config
+            cfg = memory_config.load()
+        except Exception:  # noqa: BLE001 — no readable config: the store path and nexus_data are simply absent
+            cfg = {}
+    at = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    owned = desk is None
+    if owned:
+        from engine.desk import Desk
+        from engine.store import StoreError
+        try:
+            desk = Desk.reader((cfg or {}).get("engine_store_path"))
+        except StoreError:      # the store is absent (or unopenable): the cutover cannot be live
+            return {"off": "Desk cutover is not live yet"}
+    try:
+        from engine.desk import PROTOCOL_VERSION
+        if desk.cutover_status() != (PROTOCOL_VERSION, "live"):
+            return {"off": "Desk cutover is not live yet"}
+        with desk.store.read_snapshot() as snap:
+            counters = {row["key"]: dict(row) for row in snap.read(
+                "SELECT key, value, text_value FROM desk_counters"
+                " WHERE key IN ('archive_commit','sweep_heartbeat')")}
+            heartbeat_row = counters.get("sweep_heartbeat")
+            heartbeat = heartbeat_row["value"] if heartbeat_row is not None else None
+            archive_commit = (counters.get("archive_commit") or {}).get("text_value") or ""
+            active_work = snap.read(
+                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
+                " AND state IN ('pending','claimed','dispatched','uncertain')")[0][0]
+            stalled = snap.read(
+                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
+                " AND state IN ('pending','dispatched') AND updated_at_ms <= ?", (at - 600_000,))[0][0]
+            troubled = snap.read(
+                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported=0"
+                " AND state IN ('uncertain','failed')")[0][0]
+            abandoned_runs = snap.read("SELECT COUNT(*) FROM desk_runs WHERE state='abandoned'")[0][0]
+        problems, git_paths_present = [], []
+        if heartbeat is None:
+            problems.append("no sweep heartbeat has been stamped")
+        elif active_work > 0 and at - heartbeat > 300_000:
+            problems.append(f"the sweep's heartbeat is {_minutes((at - heartbeat) / 1000)} old "
+                            f"with {active_work} active work")
+        if stalled:
+            problems.append(f"{stalled} delivery(ies) stuck past ten minutes")
+        if troubled:
+            problems.append(f"{troubled} uncertain or failed delivery(ies)")
+        if abandoned_runs:
+            problems.append(f"{abandoned_runs} abandoned run(s)")
+        nexus_data = (cfg or {}).get("nexus_data")
+        if archive_commit and nexus_data and Path(nexus_data).is_dir():
+            for path in ("memory/rulings", "memory/desk-modes.yaml"):
+                try:
+                    found = subprocess.run(
+                        ["git", "-C", str(nexus_data), "rev-parse", "--verify", "-q", "HEAD:" + path],
+                        capture_output=True, text=True)
+                    present = found.returncode == 0
+                except OSError:      # no git on this machine: the path is absent, never a raise
+                    present = False
+                if present:
+                    git_paths_present.append(path)
+                    problems.append(f"retired Git path still present: {path}")
+        return {"ok": not problems,
+                "said": "; ".join(problems) if problems else "Desk live, sweep healthy, retired Git paths absent",
+                "problems": problems, "sweep_heartbeat_ms": heartbeat, "active_work": active_work,
+                "stalled": stalled, "troubled": troubled, "abandoned_runs": abandoned_runs,
+                "git_paths_present": git_paths_present}
+    finally:
+        if owned:
+            desk.close()
 
 
 def _page_name(url) -> str:
