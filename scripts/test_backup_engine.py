@@ -1032,3 +1032,110 @@ def test_fingerprint_change_from_pre_fix_sidecar_baseline_emits_one_baseline_res
     assert code1 == 0, e1
     assert e1["alarms"] == []
     assert [n for n in e1["notices"] if n["code"] == "baseline_reset" and n["group"] == "A"] == []
+
+
+# ---------------------------------------------------------------- WO1: end-to-end multi-pass shrink-credit exactness
+
+def _bulk_stubborn_tree(home: Path) -> tuple[Path, Path]:
+    """A 20-file Group A subfolder plus one real-EACCES child, so Pass 1 removes siblings and leaves progress."""
+    bulk = home / ".config" / "opencode" / "bulk"
+    (bulk / "locked").mkdir(parents=True)
+    for i in range(20):
+        (bulk / f"f{i:02d}.dat").write_bytes(b"d" * 1000)
+    (bulk / "locked" / "stuck.dat").write_text("stuck-bytes", encoding="utf-8")
+    os.chmod(bulk / "locked", 0o555)
+    return bulk, bulk / "locked"
+
+
+def _open_permissions(path: Path) -> None:
+    try:
+        os.chmod(path, 0o755)
+    except FileNotFoundError:
+        pass
+
+
+def _assert_clean_run(code: int, entry: dict, label: str) -> None:
+    assert code == 0, (label, entry)
+    assert entry["outcome"] == "ok", (label, entry)
+    assert entry["alarms"] == [], (label, entry["alarms"])
+
+
+def _hw_for(dec_dir: Path, decision_id: str, canonical: str) -> dict:
+    data = json.loads((dec_dir / "shrink-credits.json").read_text(encoding="utf-8"))
+    return data["high_water"][decisions._hw_key(decision_id, canonical, "A", ".config/opencode")]
+
+
+def test_partial_pass_credit_with_intervening_backup_totals_witness_once(tmp_path):
+    """Pass 1 partial -> real backup -> resume Pass 2 -> real backup: total credit = witness exactly once, zero alarms."""
+    cat, _cfg, home, _local, _state, dec_dir = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    bulk, locked = _bulk_stubborn_tree(home)
+    try:
+        # The bulk tree is in the baseline measure, so only the credit can keep the later shrink alarm silent.
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0)), "baseline")
+        dec = decisions.create_decision(
+            DecisionRequest("delete", [str(bulk)], "dan", "[ap:3JKKW6]", "bulk stale folder"), cat, dec_dir
+        )
+        canonical = dec.targets[0].canonical_path
+        witness = dec.targets[0].witness
+        assert witness is not None and witness.file_count == 21
+
+        r1 = vault.execute_approved_delete(dec, cat, dec_dir)
+        assert r1.targets[0].post_state == "error"
+        assert (r1.targets[0].removed_files, r1.targets[0].removed_bytes) == (20, 20_000)
+
+        # Backup BETWEEN Pass 1 and Pass 2 credits exactly the measured progress, not a false zero, no alarm.
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15))), "between-passes")
+        mid = _hw_for(dec_dir, dec.decision_id, canonical)
+        assert (mid["cumulative_credited_files"], mid["cumulative_credited_bytes"]) == (20, 20_000)
+
+        _open_permissions(locked)
+        r2 = vault.execute_approved_delete(dec, cat, dec_dir)
+        assert r2.targets[0].post_state == "deleted"
+        assert (r2.targets[0].removed_files, r2.targets[0].removed_bytes) == (21, witness.size_bytes)
+
+        # The next backup credits ONLY the 1-file remainder; the total equals the witness exactly once.
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0 + timedelta(minutes=30))), "after-resume")
+        final = _hw_for(dec_dir, dec.decision_id, canonical)
+        assert (final["cumulative_credited_files"], final["cumulative_credited_bytes"]) == (
+            witness.file_count,
+            witness.size_bytes,
+        )
+        leftover = decisions.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "probe", dec_dir, cat=cat)
+        assert (leftover.removed_files, leftover.removed_bytes) == (0, 0)
+    finally:
+        _open_permissions(locked)
+
+
+def test_partial_pass_credit_with_no_intervening_backup_still_totals_witness_once(tmp_path):
+    """Pass 1 partial + Pass 2 resume recorded before any backup: preview and commit of both rows total the witness once."""
+    cat, _cfg, home, _local, _state, dec_dir = _make_engine_fixture(tmp_path)
+    t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+    bulk, locked = _bulk_stubborn_tree(home)
+    try:
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0)), "baseline")
+        dec = decisions.create_decision(
+            DecisionRequest("delete", [str(bulk)], "manager", "[ap:TEST]", "bulk stale folder"), cat, dec_dir
+        )
+        canonical = dec.targets[0].canonical_path
+        witness = dec.targets[0].witness
+        assert witness is not None
+
+        assert vault.execute_approved_delete(dec, cat, dec_dir).targets[0].post_state == "error"
+        _open_permissions(locked)
+        r2 = vault.execute_approved_delete(dec, cat, dec_dir)
+        assert r2.targets[0].post_state == "deleted"
+
+        # Both passes' credits are unapplied when the first backup runs (shrink_alarms preview then commit).
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0 + timedelta(minutes=15))), "first-after-resume")
+        final = _hw_for(dec_dir, dec.decision_id, canonical)
+        assert (final["cumulative_credited_files"], final["cumulative_credited_bytes"]) == (
+            witness.file_count,
+            witness.size_bytes,
+        )
+        _assert_clean_run(*run_tier(cat, "15m", _ports(t0 + timedelta(minutes=30))), "second-after-resume")
+        assert decisions.consume_shrink_credits(
+            "A", "1970-01-01T00:00:00Z", "probe", dec_dir, cat=cat
+        ).removed_files == 0
+    finally:
+        _open_permissions(locked)

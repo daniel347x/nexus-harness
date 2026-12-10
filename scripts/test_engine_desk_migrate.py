@@ -77,8 +77,9 @@ def snapshot_files(root):
             for p in root.rglob("*") if p.is_file() and ".git" not in p.parts}
 
 
-def snapshot_db(desk):
-    tables = [r[0] for r in desk.store.read("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'desk_%'")]
+def snapshot_db(desk, *, all_tables=False):
+    tables = [r[0] for r in desk.store.read("SELECT name FROM sqlite_master WHERE type='table'"
+                                          + ("" if all_tables else " AND name LIKE 'desk_%'"))]
     return {t: [tuple(r) for r in desk.store.read("SELECT * FROM " + t + " ORDER BY rowid")] for t in tables}
 
 
@@ -99,6 +100,320 @@ def manager_witness(row):
                         "launcher": str(stable_entry("scripts/oc.sh", origin=migrate.__file__))}}
 
 
+def runtime_desk_seat(store, backend, kind, *, phase="done"):
+    """A current runtime card through the real Meta adapter, ownership projection and index writer."""
+    import session_card
+    from engine.meta import _claude_row, _opencode_row, _own, index, rules
+    sid = (SESSION if kind == "desk" else "cc-bbbbbbbb-0000-0000-0000-000000000002"
+           ) if backend == "claude" else f"ses_{kind}_census"
+    labels = {"kind": kind, "memory_role": kind, "last_input": "desk-input"}
+    card = session_card.card(
+        id=sid, runtime=backend, lifetime_class="job", labels=labels,
+        identity={"role": kind, "agent": "quick-sol61-xhigh"},
+        process={"state": "absent" if backend == "claude" else "none", "ready": True},
+        turn={"state": "idle"}, episode={"state": "closed", "outcome": "succeeded"},
+        work={"coverage": "complete", "running": 0, "pending_inputs": 0,
+              "wake": "none", "native_idle": True}, close={"state": "closed"} if backend == "claude" else None,
+        store={"kind": "host_claude" if backend == "claude" else "engine", "identity": "census-fixture"})
+    if phase == "attention":
+        card["episode"]["outcome"] = "failed"
+    elif phase == "starting":
+        card["process"]["state"] = "starting"
+    elif phase == "running":
+        card["process"]["state"] = "alive" if backend == "claude" else "none"
+        card["turn"]["state"] = "in_progress"
+    elif phase == "waiting":
+        card["process"]["state"] = "alive" if backend == "claude" else "none"
+        card["work"]["pending_inputs"] = 1
+    elif phase == "recovering":
+        card["work"]["recovery"] = True
+    if backend == "claude":
+        row = _claude_row({"id": sid, "role": kind, "agent": "quick-sol61-xhigh", "labels": labels,
+                           "created": NOW/1000-3600, "last_input_uuid": "desk-input", "archived": False,
+                           "card1": card, "record_rowid": 1, "session_rowid": 1, "resident": phase in
+                           session_card.LIVE_PHASES})
+    else:
+        native = {"id": sid, "agent": "quick-sol61-xhigh", "metadata": labels,
+                  "time": {"created": NOW-3600000}}
+        if phase != "cardless":
+            native["card1"] = card
+        row = _opencode_row(native, {sid} if phase == "running" else set())
+    row = _own(row, rules.RunningOwners([row["facts"]]).owner(sid))
+    if phase == "cardless":
+        row["facts"].pop("card1", None)
+    else:
+        assert session_card.phase(row["facts"]["card1"]) == phase
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    return index.session(store, sid)
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+@pytest.mark.parametrize("phase", ["done", "attention", "cardless"])
+def test_cutover_finished_runtime_desk_seats_allow_flip(legacy, monkeypatch, backend, kind, phase):
+    desk, cfg, _, path = legacy
+    row = runtime_desk_seat(desk.store, backend, kind, phase=phase)
+    assert row["archived"] == 0 and row["busy"] == 0
+    assert row["state"] == ("closed" if backend == "claude" else None if phase == "cardless" else "open")
+    run_path = Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json"
+    run = json.loads(run_path.read_text())
+    run["desk_session" if kind == "desk" else "proxy_session"] = row["id"]
+    write(run_path, run)
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    before = snapshot_db(desk, all_tables=True)
+    dry = import_legacy(desk.store, cfg, dry_run=True, now_ms=NOW)
+    assert dry.preflight["active_seats"] == [] and snapshot_db(desk, all_tables=True) == before
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+    assert desk.cutover_status() == (1, "live") and not path.exists()
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("run_state", ["finished", "failed", "withdrawn", "none accepted", "abandoned"])
+def test_cutover_terminal_runs_prove_cardless_desk_seats_idle(legacy, monkeypatch, backend, run_state):
+    from engine.meta import index
+    desk, cfg, _, _ = legacy
+    rows = [runtime_desk_seat(desk.store, backend, kind) for kind in ("desk", "proxy")]
+    for row in rows:
+        row["facts"].pop("card1", None)
+        row["phase"] = row["state"] = None
+    with desk.store.write("meta") as tx:
+        index.put_sessions(tx, rows)
+    run_path = Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json"
+    run = json.loads(run_path.read_text())
+    run.update(state=run_state, session=rows[0]["id"], proxy_session=rows[1]["id"])
+    run.pop("desk_session")
+    write(run_path, run)
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
+@pytest.mark.parametrize("backend,phase", [
+    ("claude", "done"), ("claude", "cardless"), ("opencode", "done"), ("opencode", "attention"),
+])
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+def test_cutover_idle_desk_seats_need_no_run_when_completion_is_proved(legacy, monkeypatch, backend, phase, kind):
+    desk, cfg, _, _ = legacy
+    runtime_desk_seat(desk.store, backend, kind, phase=phase)
+    (Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json").unlink()
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+@pytest.mark.parametrize("reason", [
+    "busy", "starting", "card starting", "card running", "card waiting", "card recovering",
+    "row starting", "row running", "row waiting", "row recovering", "watched",
+    "starting run", "running run", "legacy session reference", "additional running run",
+    "unreadable run", "nonmapping run", "unproved open", "unproved missing state",
+])
+def test_cutover_active_runtime_desk_seats_block_without_mutation(legacy, monkeypatch, backend, kind, reason):
+    from engine.meta import index
+    desk, cfg, _, path = legacy
+    row = runtime_desk_seat(desk.store, backend, kind, phase=reason.split()[1] if reason.startswith("card ") else "done")
+    run_path = Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json"
+    run = json.loads(run_path.read_text())
+    run["desk_session" if kind == "desk" else "proxy_session"] = row["id"]
+    if reason == "busy":
+        row["busy"] = 1
+    elif reason == "starting":
+        row["state"] = "starting"
+    elif reason.startswith("row "):
+        row["phase"] = reason.split()[1]
+    elif reason.startswith("card "):
+        # Isolate the canonical card phase from the busy column and lifecycle state.
+        row["busy"], row["state"], row["phase"] = 0, "closed", None
+    elif reason == "watched":
+        row["facts"]["watched"] = 1
+    elif reason in ("starting run", "running run", "legacy session reference", "additional running run"):
+        run["state"] = "starting" if reason == "starting run" else "running"
+        if reason == "legacy session reference":
+            run["session"] = row["id"]
+            run.pop("desk_session", None)
+            run.pop("proxy_session", None)
+        if reason == "additional running run":
+            # A terminal witness in the original run must never outweigh a second live run.
+            write(run_path, {**run, "state": "finished"})
+            run_path = run_path.parent.parent / "DK-another-run/run.json"
+    elif reason.startswith("unproved "):
+        row["facts"].pop("card1", None)
+        row["phase"] = None
+        row["state"] = "open" if reason == "unproved open" else None
+        run = {"state": "finished"}  # No terminal witness for this session.
+    write(run_path, run)
+    if reason == "unreadable run":
+        run_path.write_text('{"state": "running",', encoding="utf-8")
+    elif reason == "nonmapping run":
+        write(run_path, [])
+    with desk.store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
+    before_db, before_files = snapshot_db(desk, all_tables=True), (snapshot_files(state), snapshot_files(repo))
+    head, status = git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")
+    with pytest.raises(CutoverBlocked, match="active_seats"):
+        import_legacy(desk.store, cfg, flip=True, now_ms=NOW)
+    assert snapshot_db(desk, all_tables=True) == before_db
+    assert (snapshot_files(state), snapshot_files(repo)) == before_files
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == status and path.exists()
+
+
+def runtime_meta_seat(store, backend, cohort, *, archived=False, state=None, traits=None):
+    """Use the runtime adapters and ownership projection that actually populate Meta, including pre-stamp Managers."""
+    import session_card
+    from engine.meta import _claude_row, _opencode_row, _antigravity_row, _own, index, rules
+    sid = {"claude": SESSION, "opencode": "ses_manager_census", "antigravity": "agy-manager-census"}[backend]
+    kind = {"unstamped": None, "manager": "manager", "manager_fork": "manager_fork",
+             "legacy_fork": "fork", "facts_fork": "fork", "ordinary_fork": "fork",
+             "unstamped_unplaced": None, "unstamped_role_only": None, "unstamped_agent_only": None,
+             "worker": "worker", "helper": "helper", "conductor": "conductor",
+             "place_manager": None, "place_fork": None, "place_forklift": None}[cohort]
+    manager = cohort == "manager" or cohort.startswith("unstamped")
+    labels = {"last_input": "input-step-4", "manager_session": "401"}
+    if manager:
+        labels.update(lifetime_class="manager", result_required="false")
+    if kind is not None:
+        labels["kind"] = kind
+    if cohort in ("legacy_fork", "ordinary_fork"):
+        labels["fork_source"] = "manager" if cohort == "legacy_fork" else "conductor"
+    if cohort in ("ordinary_fork", "conductor"):
+        labels["program"] = "[ap:OTHER1]"
+    labels.update(traits or {})
+    host_relationships = {"program": labels.get("program"), "socket": labels.get("socket"),
+                          "parent": labels.get("parent_seat")}
+    if backend != "opencode" and labels.get("conductor_sid"):
+        labels["conductor_id"] = labels["conductor_sid"]
+    role = "Manager" if manager and cohort != "unstamped_agent_only" else "conductor" if cohort == "conductor" else "worker"
+    agent = None if cohort == "unstamped_role_only" else "manager" if manager else "quick-sol61-xhigh"
+    if backend == "claude":
+        row = _claude_row({"id": sid, "role": role, "agent": agent, "labels": labels, **host_relationships,
+                            "created": NOW/1000-3600, "last_input_uuid": "input-step-4",
+                            "archived": archived})
+    elif backend == "opencode":
+        row = _opencode_row({"id": sid, "agent": agent,
+                              "metadata": labels, "time": {"created": NOW-3600000}}, set())
+        row["archived"] = int(archived)  # The index's archival column, independent of any lifecycle card.
+    else:
+        card = session_card.card(
+            id=sid, runtime="neon", native_id="native-manager-census", lifetime_class="manager" if manager else "job",
+            identity={"role": role, "agent": agent}, labels=labels, process={"state": "absent"},
+            turn={"state": "idle"}, episode={"state": "closed", "outcome": "succeeded"},
+            work={"coverage": "complete", "running": 0, "pending_inputs": 0, "wake": "none", "native_idle": True},
+            close={"state": "closed"}, store={"kind": "host_neon", "identity": "census-fixture"})
+        row = _antigravity_row({"id": sid, "role": role, "agent": agent, "labels": labels, **host_relationships,
+                               "created": NOW/1000-3600, "last_input_uuid": "input-step-4", "archived": archived,
+                               "native_session_id": "native-manager-census", "occupied": False,
+                               "card1": card, "version": 1, "card_version": 1, "card_pending": False})
+    row = _own(row, rules.RunningOwners([row["facts"]]).owner(sid))
+    if cohort.startswith("place_"):
+        row["place"] = {"place_manager": "MANAGER", "place_fork": "FORK",
+                        "place_forklift": "FORKLIFT"}[cohort]
+    elif cohort == "facts_fork":
+        row["facts"]["fork_source"] = "manager"
+        row["place"] = "UNPLACED"
+    elif cohort.startswith("unstamped") and not traits:
+        assert row["kind"] is None
+        if backend == "antigravity":
+            assert not rules.is_manager(row["facts"]) and row["place"] == "QUICK_JOB"
+            if cohort == "unstamped_unplaced":
+                row["place"] = "UNPLACED"  # An older index may not have projected ownership yet.
+        else:
+            assert rules.is_manager(row["facts"])
+            row["place"] = None  # Prove that stored facts still identify an unprojected old Manager.
+    if state is not None:
+        row["state"] = state
+    index.ensure(store)
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    return index.session(store, sid)
+
+
+@pytest.mark.parametrize("backend,cohort", [
+    (backend, cohort) for backend in ("claude", "opencode", "antigravity")
+    for cohort in ("manager", "unstamped", "manager_fork", "legacy_fork", "facts_fork",
+                   "place_manager", "place_fork", "place_forklift")
+] + [("antigravity", cohort) for cohort in ("unstamped_unplaced", "unstamped_role_only", "unstamped_agent_only")])
+def test_cutover_runtime_manager_cohorts_require_exact_transition_witness(legacy, monkeypatch, backend, cohort):
+    desk, cfg, _, path = legacy
+    row = runtime_meta_seat(desk.store, backend, cohort, state="closed")
+    monkeypatch.setenv("OPENCODE_SESSION_ID", row["id"])
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
+    before = snapshot_db(desk, all_tables=True)
+    files, head, status = (snapshot_files(state), snapshot_files(repo)), git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")
+    witness = manager_witness(row)
+    stale = deepcopy(witness)
+    stale[row["id"]]["last_input"] = "previous-input"
+    pinned = deepcopy(witness)
+    pinned[row["id"]]["launcher"] = "/fixture/pinned/scripts/oc.sh"
+    for transitions in ({}, stale, pinned):
+        with pytest.raises(CutoverBlocked, match="manager_seats"):
+            import_legacy(desk.store, {**cfg, "desk_manager_transitions": transitions}, flip=True, now_ms=NOW)
+        assert snapshot_db(desk, all_tables=True) == before and path.exists()
+        assert (snapshot_files(state), snapshot_files(repo)) == files
+        assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == status
+    dry = import_legacy(desk.store, {**cfg, "desk_manager_transitions": witness}, dry_run=True, now_ms=NOW)
+    assert dry.preflight["manager_seats"] == []
+    assert dry.preflight["transitioned_managers"] == [row["id"]]
+    result = import_legacy(desk.store, {**cfg, "desk_manager_transitions": witness}, flip=True, now_ms=NOW)
+    assert result.phase == "live" and not path.exists()
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode", "antigravity"])
+@pytest.mark.parametrize("kind", ["desk", "manager", "unstamped", "manager_fork"])
+def test_cutover_cardless_archived_runtime_rows_never_block(legacy, monkeypatch, backend, kind):
+    from engine.meta import index
+    desk, cfg, _, _ = legacy
+    row = runtime_meta_seat(desk.store, backend, "manager_fork" if kind == "desk" else kind, archived=True)
+    if kind == "desk":
+        row["kind"] = "desk"
+        row["facts"]["metadata"]["kind"] = "desk"
+    # Old indexed rows can have no lifecycle card and no lifecycle state at all.
+    row["facts"].pop("card1", None)
+    row["state"] = None
+    with desk.store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    persisted = index.session(desk.store, row["id"])
+    assert persisted["archived"] == 1 and persisted["state"] is None
+    assert migrate._seat_census(desk.store) == {
+        "active_seats": [], "manager_seats": [], "transitioned_managers": []}
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode", "antigravity"])
+@pytest.mark.parametrize("cohort", ["ordinary_fork", "worker", "helper", "conductor"])
+def test_cutover_ordinary_program_forks_are_not_manager_seats(legacy, monkeypatch, backend, cohort):
+    desk, cfg, _, _ = legacy
+    runtime_meta_seat(desk.store, backend, cohort)
+    assert migrate._seat_census(desk.store)["manager_seats"] == []
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
+@pytest.mark.parametrize("traits", [
+    {"program": "[ap:OTHER1]"}, {"conductor_sid": "agy-conductor"},
+    {"socket": "[ap:SOCKET1]", "seat_role": "helper"},
+    {"program": "[ap:OTHER1]", "fork_source": "conductor", "forked_from": "agy-conductor"},
+])
+def test_cutover_neon_nonmanager_traits_override_unstamped_identity(legacy, monkeypatch, traits):
+    desk, cfg, _, _ = legacy
+    runtime_meta_seat(desk.store, "antigravity", "unstamped", traits=traits)
+    assert migrate._seat_census(desk.store)["manager_seats"] == []
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
 @pytest.mark.parametrize("kind,state,key", [
     ("desk", "open", "active_seats"), ("proxy", "open", "active_seats"),
     ("manager", "open", "manager_seats"), ("manager", "closed", "manager_seats"),
@@ -106,7 +421,7 @@ def manager_witness(row):
 def test_cutover_real_untransitioned_seats_still_block_flip_without_mutation(
         legacy, monkeypatch, kind, state, key):
     desk, cfg, _, path = legacy
-    meta_seat(desk.store, kind=kind, state=state)
+    meta_seat(desk.store, kind=kind, state=state, sid="cc-unproved-census" if kind in ("desk", "proxy") else SESSION)
     monkeypatch.setenv("OPENCODE_SESSION_ID", SESSION)  # The calling Manager gets no blanket exemption.
     monkeypatch.setattr(migrate, "_unit_census", lambda: [])
     monkeypatch.setattr(migrate, "_proc_census", lambda: [])
@@ -265,6 +580,68 @@ def test_primary_route_full_import_uses_real_seats_before_s10_classification(
     row = desk.store.read("SELECT * FROM desk_deliveries")[0]
     assert (row["state"], row["legacy_imported"], row["last_error"]) == (state, expected_legacy, error)
     assert row["dispatched_message_id"] is None
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+@pytest.mark.parametrize("has_tenure", [False, True])
+@pytest.mark.parametrize("target", ["[ap:PROG99]", "[ap:ALLOC1]", SESSION,
+                                    "cc-bbbbbbbb-0000-0000-0000-000000000002",
+                                    "ses_direct_migration", "agy-direct-migration"])
+@pytest.mark.parametrize("outer", ["delivering", "delivered"])
+def test_fresh_store_import_resolves_bare_routes_before_classification(
+        legacy, tmp_path, in_memory, has_tenure, target, outer):
+    _, cfg, payload, _ = legacy
+    path = tmp_path / "desk-migrate.sqlite3"
+    store = Store.memory() if in_memory else Store.open(path)
+    try:
+        if has_tenure:
+            Seats(store).hand_over("allocator", to=SESSION, page="[ap:ALLOC1]", tell=False, now=NOW/1000)
+        if not in_memory:
+            store.close()
+            store = Store.open(path)  # Match import_from_path: an empty module-version cache on every invocation.
+            assert "seats.tenures" not in store._versions
+        before = [tuple(r) for r in store.read("SELECT * FROM engine_schema WHERE name LIKE 'seats.%'")]
+        receipt = {"state": "failed", "output": "The send failed without a native dispatch."} if outer == "delivered" else None
+        rec = request(payload, outer=outer, receipt=receipt)
+        rec["delivery"]["argv"] = [target, "--desk", "001"]
+        write(Path(cfg["state_dir"]) / "requests/active/001-request-1.json", rec)
+        import_legacy(store, cfg, check_preconditions=False, now_ms=NOW)
+        row = dict(store.read("SELECT * FROM desk_deliveries")[0])
+        standing = has_tenure and target in ("[ap:ALLOC1]", SESSION)
+        expected = "uncertain" if standing else "pending" if outer == "delivering" else "failed"
+        assert (row["state"], row["legacy_imported"]) == (expected, int(standing))
+        assert row["dispatched_message_id"] is None
+        if expected == "failed":
+            assert row["retry_count"] == 0 and row["next_retry_at_ms"] == NOW
+        assert [tuple(r) for r in store.read("SELECT * FROM engine_schema WHERE name LIKE 'seats.%'")] == before
+    finally:
+        store.close()
+
+
+def test_route_resolver_store_errors_propagate_and_close_the_read_only_connection(legacy, tmp_path, monkeypatch):
+    from engine.store import StoreError
+    _, _, payload, _ = legacy
+    path = tmp_path / "desk-route-error.sqlite3"
+    with Store.open(path) as seed:
+        Seats(seed).hand_over("allocator", to=SESSION, page="[ap:ALLOC1]", tell=False, now=NOW/1000)
+    readers = []
+    original = Store.reader
+    def observe_reader(path):
+        reader = original(path)
+        readers.append(reader)
+        return reader
+    monkeypatch.setattr(Store, "reader", observe_reader)
+    def broken_resolver(*a, **kw):
+        raise StoreError("A real internal resolver failure must not become an uncertain legacy route.")
+    monkeypatch.setattr(Seats, "resolve", broken_resolver)
+    rec = request(payload, outer="delivering")
+    rec["delivery"]["argv"] = ["[ap:PROG99]", "--desk", "001"]
+    with Store.open(path) as store:
+        with pytest.raises(StoreError, match="internal resolver failure"):
+            migrate._resolve_old_routes(store, {"requests": [(None, rec)]})
+    assert "_standing_role" not in rec and len(readers) == 1
+    with pytest.raises(Exception, match="closed"):
+        readers[0].read("SELECT 1")
 
 
 def test_read_only_dry_run_and_nonflip_staging_move_no_requests_or_git(legacy):

@@ -171,6 +171,26 @@ def _meta_with_agy(
     return meta
 
 
+def _room_of(monkeypatch, **kwargs) -> Meta:
+    """The genuine in-memory Meta/Room the readers open (Wave 1 D; test_oc_view_now.meta_of's shape):
+    ``_meta_with_agy``'s real feeds stepped into the index, every feed's cursor read, and an owned reader for each
+    ``open_room()`` the production code opens, so no fixture store is closed under it."""
+    import oc_meta
+    from engine.meta import index as meta_index
+    meta = _meta_with_agy(indexed=True, **kwargs)
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            meta_index.set_cursor(tx, backend, "0", now=kwargs.get("now", T0))
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return meta
+
+
 def _engage_look(prog: str = PROG, rows: list[dict] | None = None) -> dict:
     return {
         "handle": prog,
@@ -499,7 +519,7 @@ def test_view_now_agy_program_on_not_offered_host_is_unknown_never_stuck(monkeyp
 
 
 def test_view_now_program_sessions_never_queries_opencode_sqlite_for_agy_ids(monkeypatch):
-    """program_sessions splits Meta members 3 ways and NEVER passes agy- ids to OpenCode SQLite db_sessions."""
+    """program_sessions splits Room's program members 3 ways and NEVER passes agy- ids to OpenCode SQLite db_sessions."""
     queried_ids: list[str] = []
 
     def spy_db(where, params):
@@ -508,9 +528,16 @@ def test_view_now_program_sessions_never_queries_opencode_sqlite_for_agy_ids(mon
                 for sid in params]
 
     monkeypatch.setattr(oc_view_now, "db_sessions", spy_db)
-    monkeypatch.setattr(oc_meta, "members", lambda handles: ({SES_COND, CC_COND, AGY_COND}, []))
     agy_s = rules.agy_session(_agy_card(AGY_COND))
     cc_s = {"id": CC_COND, "backend": "claude", "title": "cc", "metadata": {"program": PROG}}
+    _room_of(monkeypatch,
+             roots={PROG: {"name": f"{PROG} program", "note": "", "registry": []}},
+             opencode_sessions=[{"id": SES_COND, "title": "ses",
+                                 "time": {"created": 1_000, "updated": 1_000},
+                                 "metadata": {"program": PROG, "kind": "seat"}}],
+             claude_cards=[{"id": CC_COND, "role": "worker", "program": PROG, "title": "cc", "created": 1_000,
+                            "labels": {}}],
+             agy_cards=[_agy_card(AGY_COND)])
     found = oc_view_now.program_sessions([PROG], [cc_s], [agy_s])
     assert queried_ids == [SES_COND]
     assert AGY_COND not in queried_ids and CC_COND not in queried_ids
@@ -544,7 +571,9 @@ def test_view_now_agy_inventory_bounded_changes_fallback_never_calls_unfiltered_
                 return {"rows": [c1], "has_more": False}
             raise AssertionError(params)
 
+    _room_of(monkeypatch, agy_cards=[c1])
     got = oc_view_now.agy_inventory(cut_ms=(T0 - 3600) * 1000, programs=[PROG], host=FakeHost())
+
     assert got["status"] == "ok"
     assert got["status_map"][AGY_COND] == "busy"
     assert [s["id"] for s in got["sessions"]] == [AGY_COND]
@@ -601,6 +630,14 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
     monkeypatch.setattr(oc_view, "read_program_records_bounded",
                         AsyncMock(return_value=({PROG: "records: root [ap:U3R37B]"}, [])))
 
+    # The genuine in-memory Meta/Room the running routes read (Wave 1 D): the busy Neon session is indexed and
+    # every feed's cursor is read, so OpenCode's and Neon's coverage are whole until a section makes one unreadable.
+    meta = _room_of(monkeypatch,
+                    roots={PROG: {"name": f"{PROG} Neon", "note": "",
+                                  "registry": [{"number": 1, "state": "running",
+                                                "execution": {"backend": "antigravity", "id": AGY_COND}}]}},
+                    agy_cards=[_agy_card(AGY_COND, phase="running", busy=True, title=f"{PROG}-001 · Neon")])
+
     # 1. OpenCode ok + busy Neon across all 3 production entry routes
     monkeypatch.setattr(oc_running, "oc_get", lambda path, timeout: {})
     monkeypatch.setattr(oc_view_now, "agy_inventory", lambda **k: agy_ok)
@@ -630,18 +667,21 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
         raise TimeoutError("OpenCode timed out")
 
     monkeypatch.setattr(oc_running, "oc_get", oc_down)
+    from engine.meta import index as meta_index
+    with meta.store.write("meta") as tx:   # Room's OpenCode feed unreadable: its coverage is silent, never idle
+        meta_index.set_silent(tx, "opencode", "fixture: OpenCode is down", now=T0)
 
     code_txt2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=False,
                                                            no_workflowy=True, verify_programs=False)))
     out_txt2 = capsys.readouterr().out
-    assert code_txt2 == 2 and AGY_COND[:12] in out_txt2 and "OpenCode running sessions UNKNOWN" in out_txt2
+    assert code_txt2 == 2 and AGY_COND[:12] in out_txt2 and "opencode status UNKNOWN" in out_txt2
 
     code_json2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=True, records=False,
                                                             no_workflowy=True, verify_programs=False)))
     wire2 = json.loads(capsys.readouterr().out)
     assert code_json2 == 2 and wire2["status"] == "partial"
     assert wire2["sessions"][0]["sid"] == AGY_COND and wire2["sessions"][0]["backend"] == "antigravity"
-    assert any("OpenCode" in n for n in wire2["notes"])
+    assert any("opencode" in n.lower() and "UNKNOWN" in n for n in wire2["notes"])
 
     code_rec2 = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=True,
                                                            no_workflowy=False, verify_programs=False)))
@@ -649,6 +689,14 @@ def test_view_running_all_three_routes_with_live_neon_opencode_ok_and_opencode_d
     assert code_rec2 == 2 and PROG in out_rec2 and "records: root [ap:U3R37B]" in out_rec2
 
     # 3. OpenCode down + ZERO active Claude/Neon -> explicit UNKNOWN error envelope (never "No sessions running")
+    done_meta = _room_of(monkeypatch,
+                         roots={PROG: {"name": f"{PROG} Neon", "note": "",
+                                       "registry": [{"number": 1, "state": "stopped",
+                                                     "execution": {"backend": "antigravity", "id": AGY_COND}}]}},
+                         agy_cards=[_agy_card(AGY_COND, phase="done", busy=False,
+                                              title=f"{PROG}-001 · Neon")])
+    with done_meta.store.write("meta") as tx:
+        meta_index.set_silent(tx, "opencode", "fixture: OpenCode is down", now=T0)
     monkeypatch.setattr(oc_view_now, "agy_inventory", lambda **k: agy_empty)
     code_err = asyncio.run(oc_view.run(argparse.Namespace(running=True, json=False, records=False,
                                                           no_workflowy=True, verify_programs=False)))

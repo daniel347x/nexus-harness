@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
 from collections import OrderedDict
 from types import SimpleNamespace
 
+import pane_room
 from claude_reader import (ClaudeReader, ReaderError, SOURCE_LIMIT, TURN_FACT_WITNESS, UUID, open_contained,
                            parse_record, preview_data, stamp_seconds)
 from opencode_programs import GLANCE_MESSAGES, GLANCE_TEXT, glance_messages
@@ -172,10 +174,104 @@ class _Transcript:
 
 
 # @beacon[
-#   id=opc-pane@ClaudeGlance,
-#   slice_labels=opc-pane,
+#   id=opc-pane@glance_from_room_turns,
+#   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=GET /api/claude/glance?uuid=…: one Claude session's glance for an expanded sidebar row (desktop and phone Programs): its newest text messages (glance_messages, the OpenCode glance's rule, over the conversation view's prose) and its running or latest tool call (preview data and times as on its conversation row), from its transcript's tail only: a first read of the last MiB (earlier MiBs while too few messages, at most 8 MiB and 1.5 s), then only what the file grew by (signature, offset, witness). Never the inventory, never the history reader's lock, never a write.,
+#   comment=Project a read-only Room.turns answer into the Claude glance schema (messages, normalized tool previewData, room read mode) when no local JSONL transcript exists; unavailable copies disclose their error cleanly.,
+# ]
+def glance_from_room_turns(uuid: str, turns_ans: dict, started: float, clock) -> dict:
+    """Project a read-only Room.turns answer into the Claude glance schema (display only)."""
+    unavailable = lambda error: {"schemaVersion": 1, "backend": "claude", "status": "unavailable", "uuid": uuid,
+                                 "error": error}
+    if not pane_room.drain_ok(turns_ans):
+        err = turns_ans.get("error") if isinstance(turns_ans, dict) else None
+        msg = (err.get("message") if isinstance(err, dict) else None) or "conversation copy unavailable"
+        return unavailable(msg)
+    items = list(turns_ans["items"])
+    messages = glance_messages(
+        (it["role"], it.get("ts"), it.get("text") or it.get("preview") or "")
+        for it in reversed(items)
+        if isinstance(it, dict) and it.get("role") in ("user", "assistant")
+    )
+    last_at = max(
+        (float(ts) for it in items
+         if isinstance(it, dict)
+         and it.get("role") in ("user", "assistant")
+         and isinstance((ts := it.get("ts")), (int, float))
+         and not isinstance(ts, bool)
+         and math.isfinite(ts)
+         and ts > 0),
+        default=None,
+    )
+    call = None
+    for it in reversed(items):
+        if not isinstance(it, dict) or it.get("role") != "assistant":
+            continue
+        raw_tools = it.get("tools")
+        tools = [p for p in raw_tools if isinstance(p, dict)] if isinstance(raw_tools, (list, tuple)) else []
+        if not tools:
+            continue
+        p = next(
+            (t for t in reversed(tools)
+             if str(((t.get("state") if isinstance(t.get("state"), dict) else {}).get("status") or ""))
+             not in ("completed", "ok", "error")),
+            tools[-1],
+        )
+        state_obj = p.get("state") if isinstance(p.get("state"), dict) else {}
+        raw_status = str(state_obj.get("status") or "")
+        if raw_status in ("completed", "ok"):
+            status, is_open = "stored", False
+        elif raw_status == "error":
+            status, is_open = "error", False
+        else:
+            status, is_open = "pending-or-missing", True
+        raw_input = state_obj.get("input")
+        if raw_input is None:
+            pdata = {"schemaVersion": 1, "status": "unavailable", "reason": "input not kept"}
+        elif isinstance(raw_input, str):
+            import history_archive
+            pdata = history_archive.archived_preview_data(raw_input)
+        else:
+            try:
+                encoded = json.dumps({"input": raw_input}, ensure_ascii=False).encode("utf-8")
+                text, root = parse_record(encoded)
+                pdata = preview_data(text, root.members()["input"])
+            except (ValueError, TypeError, UnicodeError, RecursionError, ReaderError):
+                pdata = {"schemaVersion": 1, "status": "unavailable", "reason": "input unreadable"}
+        call = {
+            "name": str(p.get("name") or "tool")[:256],
+            "status": status,
+            "previewData": pdata,
+            "time": it.get("ts"),
+            "resultTime": None,
+            "open": is_open,
+        }
+        break
+    return {
+        "schemaVersion": 1,
+        "backend": "claude",
+        "status": "complete",
+        "uuid": uuid,
+        "messages": messages,
+        "call": call,
+        "lastAt": last_at,
+        "model": None,
+        "partial": bool(turns_ans.get("has_more")) and len(messages) < GLANCE_MESSAGES,
+        "read": {
+            "mode": "room",
+            "bytes": 0,
+            "window": len(items),
+            "size": len(items),
+            "ms": round((clock() - started) * 1000, 1),
+        },
+    }
+
+
+# @beacon[
+#   id=opc-pane@ClaudeGlance,
+#   slice_labels=opc-pane,opc-room-api,
+#   kind=ast,
+#   comment=GET /api/claude/glance (by uuid): one Claude session's glance for an expanded sidebar row (desktop and phone Programs): its newest text messages (glance_messages, the OpenCode glance's rule, over the conversation view's prose) and its running or latest tool call (preview data and times as on its conversation row), from its transcript's tail when a local JSONL file exists (a first read of the last MiB, earlier MiBs while too few messages, at most 8 MiB and 1.5 s, then only what the file grew by), falling back to read-only Room.turns on local miss. Never the inventory, never the history reader's lock, never a write.,
 # ]
 class ClaudeGlance:
     """The pane server's Claude glances: bounded tail reads of one session's native transcript, incremental per file."""
@@ -259,6 +355,19 @@ class ClaudeGlance:
                                      "error": error}
         sid, path = self._path(uuid, cwd)
         if sid is None:
+            room = pane_room.open_room()
+            if room is not None:
+                try:
+                    turns_ans = room.turns(
+                        f"cc-{uuid}",
+                        last=GLANCE_MESSAGES * 4,
+                        limit=GLANCE_MESSAGES * 4,
+                        body=True,
+                        include_tool_bodies=False,
+                    )
+                finally:
+                    pane_room.close_room(room)
+                return glance_from_room_turns(uuid, turns_ans, started, self.clock)
             return unavailable("no transcript of this session found yet")
         state = self._transcript((sid, str(path)))
         if not state.lock.acquire(timeout=LOCK_SECONDS):

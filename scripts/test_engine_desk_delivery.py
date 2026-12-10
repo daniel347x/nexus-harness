@@ -50,16 +50,24 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
             assert (row["dispatched_session"], row["dispatched_backend"], row["dispatched_message_id"]) == (
                 execution_id, "claude", mid)
             assert row["message_sha256"] == hashlib.sha256(submitted.encode("utf-8")).hexdigest()
+            self.dispatches.append(mid)
+            if self.busy_once:
+                from oc_backend import SeatBusy
+                self.busy_once = False
+                if self.on_busy is not None:
+                    self.on_busy()
+                raise SeatBusy("The fixture target began a turn; nothing delivered.", "own_turn")
             return super().m_send(execution_id, generation, mid, submitted, original)
 
     record = live(101, role="conductor", labels={"kind": "conductor"}, primary_turn_open=False)
     host = BoundaryHost(tmp_path, record)
-    caller = {"kind": "desk", "label": "Desk", "conversation": SESSION, "reply": None}
+    host.dispatches, host.busy_once, host.on_busy = [], False, None
+    caller = {"kind": "unknown", "label": None, "conversation": None, "reply": None}
     conv = {"id": record["execution_id"], "backend": "claude", "numbers": ["401"], "title": "",
             "status": "idle", "busy": False, "active_at": NOW / 1000}
     state = oc_managers.assemble((401, {"uuid": "fixture-manager-dock"}), {}, {conv["id"]: conv},
                                 {"claude": True, "opencode": True},
-                                {**caller, "kind": "session", "label": "The fixture sender"})
+                                dict(caller))
 
     async def manager_state(**kwargs):
         return state
@@ -69,6 +77,11 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
 
     async def no_resume(*args, **kwargs):
         return False
+
+    verify_calls = []
+    async def no_manager_identity(*args, **kwargs):
+        verify_calls.append((args, kwargs))
+        pytest.fail("A detached Desk deliverer tried to verify a Manager identity.")
 
     async def queue_event(*args, **kwargs):
         return None
@@ -96,9 +109,104 @@ def default_direct_transport(desk, tmp_path, monkeypatch):
     monkeypatch.setattr(oc_claude, "connect", lambda *args, **kwargs: host)
     monkeypatch.setattr(oc_steer, "program_digest", lambda args, eid, text, who: (text, None))
     monkeypatch.setattr(oc_steer, "may_resume", no_resume)
+    monkeypatch.setattr(oc_steer, "manager_session_and_source", lambda args: ("401", "fixture"))
+    monkeypatch.setattr(oc_steer, "verify_manager_session", no_manager_identity)
     monkeypatch.setattr(oc_allocator_queue, "steer_event", queue_event)
     monkeypatch.setattr(oc_steer, "record_steer", record_steer)
-    return SimpleNamespace(host=host, record=record, seen=seen)
+    return SimpleNamespace(host=host, record=record, seen=seen, caller=caller, verify_calls=verify_calls)
+
+
+@pytest.mark.parametrize("transport_kind", ["real_claude", "injected"])
+@pytest.mark.parametrize("invalidate", [None, "fate", "attempt", "validity", "legacy", "binding", "extra_guard"])
+def test_direct_busy_retry_rebinds_only_within_attempt(
+        desk, ruling_payload, default_direct_transport, transport_kind, invalidate):
+    """A real queue retry replaces only its own refused ID; every ownership predicate still fences callback two."""
+    from oc_backend import SeatBusy
+    seed_run(desk)
+    ruling, delivery, _ = issue(desk, ruling_payload)
+    key = delivery["delivery_key"]
+    transport = default_direct_transport
+    transport.host.key, transport.host.busy_once = key, True
+    seam = DeliverySeam(desk)
+    dispatches = transport.host.dispatches
+    sends = transport.host.sent
+
+    def race():
+        if invalidate == "fate":
+            # A separate actor commits after the first callback but before the retry's native send.
+            errors = []
+            def record_fate():
+                try:
+                    desk.record_fate(ruling["id"], "overrule", actor_kind="manager", now_ms=NOW+1)
+                except BaseException as exc:
+                    errors.append(exc)
+            worker = threading.Thread(target=record_fate)
+            worker.start()
+            worker.join(timeout=5)
+            assert not worker.is_alive() and not errors
+        elif invalidate == "extra_guard":
+            seam.extra_guard = lambda snap: False
+        elif invalidate is not None:
+            with desk.store.write("desk") as tx:
+                sql = {
+                    "attempt": "UPDATE desk_deliveries SET attempt_seq=attempt_seq+1",
+                    "validity": "UPDATE desk_rulings SET state='overruled'",
+                    "legacy": "UPDATE desk_deliveries SET legacy_imported=1",
+                    "binding": "UPDATE desk_deliveries SET dispatched_message_id='another-attempt'",
+                }[invalidate]
+                tx.execute(sql)
+
+    transport.host.on_busy = race
+    if transport_kind == "injected":
+        dispatches, sends = [], []
+        def steer(argv, *, on_dispatch):
+            for n in (1, 2):
+                info = {"conversation": SESSION, "backend": "claude", "message_id": f"busy-retry-{n}",
+                        "message_sha256": hashlib.sha256(f"Composed attempt {n}.".encode()).hexdigest()}
+                on_dispatch(info)
+                dispatches.append(info["message_id"])
+                assert raw_delivery(desk, key)["dispatched_message_id"] == info["message_id"]
+                try:
+                    if n == 1:
+                        race()
+                        raise SeatBusy("The fixture target began a turn; nothing delivered.", "own_turn")
+                    sends.append(info["message_id"])
+                    return 0, "Delivered after the host's busy refusal."
+                except SeatBusy:
+                    continue
+        seam.steer_fn = steer
+
+    if invalidate is not None:
+        with pytest.raises(DeliveryFenced):
+            seam.deliver(key, now_ms=NOW)
+        assert len(dispatches) == 1 and sends == []
+        current = raw_delivery(desk, key)
+        assert current["dispatched_message_id"] == (
+            "another-attempt" if invalidate == "binding" else dispatches[0])
+    else:
+        result = seam.deliver(key, now_ms=NOW)
+        assert result.state == "delivered", result.row["receipt_text"]
+        assert len(dispatches) == 2 and len(set(dispatches)) == 2 and len(sends) == 1
+        assert result.row["dispatched_message_id"] == dispatches[1]
+        assert result.row["attempt_seq"] == 1 and result.row["reconcile_checks"] == 0
+        assert result.row["retry_count"] == 0 and result.row["last_error"] is None
+        if transport_kind == "injected":
+            assert result.row["message_sha256"] == hashlib.sha256(b"Composed attempt 2.").hexdigest()
+
+
+def test_direct_persisted_binding_is_query_only_for_a_separate_attempt(desk, ruling_payload):
+    seed_run(desk)
+    _, delivery, _ = issue(desk, ruling_payload)
+    key = delivery["delivery_key"]
+    first = DeliverySeam(desk)
+    row = bound(first, key)
+    other = DeliverySeam(desk, steer_fn=lambda *a, **kw: pytest.fail("Another attempt resent a bound message."),
+                         look_fn=lambda *a: Native("delivered", "", "Final composed message."))
+    with pytest.raises(DeliveryFenced):
+        other._on_dispatch(row, NOW)({"conversation": SESSION, "backend": "claude", "message_id": "foreign"})
+    result = other.deliver(key, now_ms=NOW+1)
+    assert result.state == "delivered" and result.row["dispatched_message_id"] == "native-1"
+    assert result.row["attempt_seq"] == 1
 
 
 @pytest.mark.parametrize("kind", ["ruling_to_manager", "card_notice"])
@@ -128,6 +236,8 @@ def test_default_direct_manager_deliveries_ask_primary_and_bind_before_send(
     assert ns.queue and ns.desk == "001"
     assert len(transport.host.sent) == 1
     assert oc_steer.DESK_PERMISSION not in transport.host.sent[0]
+    assert transport.caller["kind"] == "unknown" and transport.verify_calls == []
+    assert "Manager-Session-" not in transport.host.sent[0]
 
 
 @pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "returned"])
@@ -147,31 +257,48 @@ def test_default_direct_program_voice_and_permission(desk, ruling_payload, defau
     assert ns.rules == voice["rules"] == rules and ns.asks != rules
     assert ns.under == voice["under"] == (oc_steer.DESK_PERMISSION if rules else None)
     assert len(transport.host.sent) == 1
+    assert transport.caller["conversation"] is None and transport.verify_calls == []
+    assert "Manager-Session-" not in transport.host.sent[0]
 
 
 @pytest.mark.parametrize("run_label,voice_label,number", [
     (None, None, None), ("Desk", None, None), ("Desk-unknown", None, None),
     (None, "Desk-unknown", None), ("Desk-017", None, "017"), (None, "Desk-023", "023"),
+    ("Desk-000", None, "000"), (None, "Desk-1", "1"),
 ])
-@pytest.mark.parametrize("outcome", ["decided", "to-manager"])
-def test_default_direct_nullable_labels_never_pass_a_noninteger_desk(
+@pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "returned", "to-manager", "card_notice"])
+def test_default_direct_numeric_labels_or_definite_pre_send_failure(
         desk, ruling_payload, default_direct_transport, run_label, voice_label, number, outcome):
     seed_run(desk)
-    _, delivery, _ = issue(desk, ruling_payload, outcome=outcome)
+    if outcome == "card_notice":
+        issue(desk, ruling_payload, outcome="to-dan")
+        _, delivery = desk.finish_run(RUN, card_notice_payload={"message_text": "One card notice."}, now_ms=NOW)
+    else:
+        _, delivery, _ = issue(desk, ruling_payload, outcome=outcome)
     with desk.store.write("desk") as tx:
         tx.execute("UPDATE desk_runs SET desk_label=?", (run_label,))
         tx.execute("UPDATE desk_deliveries SET voice_label=?", (voice_label,))
-        if outcome == "to-manager":
+        if outcome in ("to-manager", "card_notice"):
             tx.execute("UPDATE desk_deliveries SET target_address='role:primary'")
     transport = default_direct_transport
     transport.host.key = delivery["delivery_key"]
-    if outcome == "to-manager":
+    if outcome in ("to-manager", "card_notice"):
         transport.record["role"] = "Manager"
     result = DeliverySeam(desk).deliver(delivery["delivery_key"], now_ms=NOW)
-    assert result.state == "delivered", result.row["receipt_text"]
-    ns, = transport.seen
-    assert ns.desk == number
-    assert len(transport.host.sent) == 1
+    assert transport.caller["kind"] == "unknown" and transport.caller["conversation"] is None
+    assert transport.verify_calls == []
+    if number is None:
+        assert result.state == "failed" and result.row["delivery_native_state"] == "failed"
+        assert "numeric Desk label" in result.row["last_error"]
+        assert result.row["receipt_text"].startswith("NOT SENT:")
+        assert result.row["dispatched_message_id"] is None and result.row["retry_count"] == 1
+        assert transport.seen == [] and transport.host.sent == [] and transport.host.dispatches == []
+    else:
+        assert result.state == "delivered", result.row["receipt_text"]
+        ns, = transport.seen
+        assert ns.desk == number
+        assert len(transport.host.sent) == 1
+        assert "Manager-Session-" not in transport.host.sent[0]
 
 
 def test_delivery_module_has_no_legacy_desk_dependency():

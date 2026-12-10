@@ -4,6 +4,7 @@ import base64
 import copy
 import http.client
 import json
+import sqlite3
 from pathlib import Path
 import sys
 import tempfile
@@ -14,6 +15,8 @@ from datetime import datetime
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlencode, urlsplit, parse_qs
 from unittest.mock import patch
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
@@ -128,7 +131,7 @@ class InertHost:
 
 
 class DrainClock:
-    """Deterministic monotonic clock: drain-budget tests never sleep in real time."""
+    """Deterministic elapsed time for drain budgets; follower CPU telemetry keeps its real clock."""
     def __init__(self, now=1000.0):
         self.now = now
 
@@ -137,6 +140,9 @@ class DrainClock:
 
     def time(self):
         return self.now
+
+    def thread_time(self):
+        return time.thread_time()
 
 
 def charge_replay_time(host, clock, seconds):
@@ -1223,6 +1229,366 @@ class SubagentActivityTests(unittest.TestCase):
         wake = page['events'][-1]
         self.assertEqual((wake['kind'], wake['receipt']['origin']['runId']), ('result', tasks[0]['runId']))
         self.assertTrue(all('runId' not in e for e in page['events'] if e['kind'] != 'task'))
+
+
+# W1-E WorkOrder O0I7QP: use the real Room fixture and existing native card adapter.
+# The dispatch keeps the cumulative repair in this file and claude_live.py only.
+from test_w1e_room_readers import (
+    claude_record as w1e_claude_record, neon_record as w1e_neon_record,
+    execution as w1e_execution, memory_room_app, room_app,
+)
+from engine.meta import index as w1e_index
+from engine.room import Room
+from engine.store import StoreError
+import session_card
+
+
+def _w1e_watched_managers(rig, backends):
+    """Seed actual Room membership and unchanged native cards for the requested backends."""
+    rig.program()
+    ids, native = {}, {}
+    for number, backend in enumerate(backends, 400):
+        sid = ids[backend] = w1e_execution(backend, number)
+        rig.session(sid, phase='done', kind='manager', role='Manager')
+        factory = w1e_claude_record if backend == 'claude' else w1e_neon_record
+        native[backend] = factory(sid, role='Manager')
+    facade, host = rig.facade(
+        [native['claude']] if 'claude' in native else [],
+        [native['antigravity']] if 'antigravity' in native else [],
+    )
+    follower = facade.claude_list
+    for sid in ids.values():
+        follower.watch_card(sid)
+    follower.follow()
+    states = {}
+    for sid in ids.values():
+        card, base = follower.card_for(sid)
+        states[sid] = server._project_card_state(facade, sid, card, base=base)
+        assert states[sid]['phase'] == 'done' and states[sid]['maySend'] is True
+        assert follower.snapshot.records.get(sid)['_room_state'] == 'open'
+    return facade, host, ids, states
+
+
+@pytest.mark.parametrize('backend,fault', [
+    (backend, fault)
+    for backend in ('claude', 'antigravity')
+    for fault in ('changes_reader', 'changes_gap', 'card_reader', 'card_gap')
+] + [('antigravity', 'disabled')])
+def test_w1e_F1_recovery_retries_transient_native_sync_at_unchanged_version(
+        memory_room_app, monkeypatch, backend, fault):
+    rig = memory_room_app
+    facade, host, ids, initial_states = _w1e_watched_managers(rig, [backend])
+    follower, sid = facade.claude_list, ids[backend]
+    initial_card = copy.deepcopy(follower.cards[sid])
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_silent(tx, backend, 'Fixture backend silence before recovery', now=rig.now)
+    follower.follow()
+    assert 'room_unknown' in follower.snapshot.cards.get(sid)['unknown']
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_cursor(tx, backend, '0', now=rig.now)
+    host_identity = (host.store, host.version, host.agy_store, host.agy_version)
+    failed_reads = []
+    with monkeypatch.context() as failing:
+        if fault == 'disabled':
+            failing.setattr(follower, '_agy_enabled', lambda: False)
+        else:
+            original_call = host.call
+            operation = fault.split('_')[0]
+            error_type = claude_live.HostGap if fault.endswith('_gap') else ReaderError
+
+            def failed_call(method, **params):
+                is_changes = ((method == 'changes' and params.get('fields') == 'card')
+                              if backend == 'claude' else
+                              method == 'antigravity' and params.get('operation') == 'changes')
+                is_card = ((method == 'session' and params.get('fields') == 'card')
+                           if backend == 'claude' else
+                           method == 'antigravity' and params.get('operation') == 'card')
+                if (operation == 'changes' and is_changes) or (operation == 'card' and is_card):
+                    failed_reads.append((method, params))
+                    raise error_type(502, 'read-failure', 'Fixture native recovery read failed')
+                return original_call(method, **params)
+
+            failing.setattr(host, 'call', failed_call)
+        follower.follow()
+        assert follower.last_error is None
+        assert follower.snapshot.records.get(sid)['_room_state'] == 'open'
+        synthetic, base = follower.card_for(sid)
+        assert synthetic['version'] == 0 and 'room_only' in synthetic['unknown']
+        assert 'room_unknown' not in synthetic['unknown']
+        assert server._project_card_state(facade, sid, synthetic, base=base)['maySend'] is False
+        assert fault == 'disabled' or failed_reads
+    # Browser polling keeps this idle session watched. Neither store nor native version moves.
+    host.clear_calls()
+    for _ in range(3):
+        rig.now += 1
+        follower.card_for(sid)
+        follower.follow()
+    assert (host.store, host.version, host.agy_store, host.agy_version) == host_identity
+    exact_reads = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                   else host.reads('antigravity', operation='card', execution_id=sid))
+    assert len(exact_reads) == 1, 'Recovery must retry once, then stop reading an unchanged native card'
+    for card in (follower.cards[sid], follower.snapshot.cards.get(sid), follower.card_for(sid)[0]):
+        assert card['version'] == initial_card['version']
+        assert not {'room_unknown', 'room_only'} & set(card.get('unknown') or ())
+        state = server._project_card_state(facade, sid, card, base=follower.snapshot.records.get(sid))
+        assert state['phase'] == 'done' and state['maySend'] is True and state['sendCode'] is None
+        assert state['capabilities'] == initial_states[sid]['capabilities']
+        assert state['capabilities']['nativeInput'] is True
+        if backend == 'claude':
+            assert state['archived'] is False
+
+
+@pytest.mark.parametrize('backend', ['claude', 'antigravity'])
+def test_w1e_F1_confirmed_native_absence_clears_room_unknown_without_hot_polling(memory_room_app, backend):
+    rig = memory_room_app
+    facade, host, ids, _ = _w1e_watched_managers(rig, [backend])
+    follower, sid = facade.claude_list, ids[backend]
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_silent(tx, backend, 'Fixture backend silence before native absence', now=rig.now)
+    follower.follow()
+    assert 'room_unknown' in follower.snapshot.cards.get(sid)['unknown']
+    (host.rows if backend == 'claude' else host.agy).clear()
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_cursor(tx, backend, '0', now=rig.now)
+    host.clear_calls()
+    follower.follow()
+    for _ in range(4):
+        card, _ = follower.card_for(sid)
+        assert card['version'] == 0 and 'room_only' in card['unknown']
+        assert 'room_unknown' not in card['unknown']
+        rig.now += 1
+        follower.follow()
+    exact_reads = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                   else host.reads('antigravity', operation='card', execution_id=sid))
+    assert len(exact_reads) == 1, 'Confirmed absence must not become a per-lap native card read'
+
+
+def _w1e_room_double_fault(monkeypatch, fault):
+    """Fault both coverage and exact Room reads, with an independently controlled changes failure."""
+    state = {'active': True, 'changes': False, 'hits': []}
+    real_sessions, real_session, real_changes = Room.sessions, Room.session, Room.changes
+
+    def unavailable(method):
+        state['hits'].append(method)
+        if fault == 'silent':
+            return {'ok': False, 'items': None, 'data': None, 'coverage': {'store': 'silent'}}
+        error_type = {'sqlite': sqlite3.OperationalError, 'store': StoreError, 'os': OSError}[fault]
+        raise error_type('Fixture Room store is unavailable')
+
+    def sessions(room, **kwargs):
+        if state['active'] and kwargs.get('limit') == 1:
+            return unavailable('sessions')
+        return real_sessions(room, **kwargs)
+
+    def session(room, sid, **kwargs):
+        if state['active']:
+            return unavailable(sid)
+        return real_session(room, sid, **kwargs)
+
+    def changes(room, **kwargs):
+        if state['active'] and state['changes']:
+            return unavailable('changes')
+        return real_changes(room, **kwargs)
+
+    monkeypatch.setattr(Room, 'sessions', sessions)
+    monkeypatch.setattr(Room, 'session', session)
+    monkeypatch.setattr(Room, 'changes', changes)
+    return state
+
+
+@pytest.mark.parametrize('fault', ['sqlite', 'store', 'os', 'silent'])
+@pytest.mark.parametrize('recovered_state', ['open', 'closed', 'ended'])
+def test_w1e_F2_double_room_fault_recovers_all_held_backends_without_events(
+        memory_room_app, monkeypatch, fault, recovered_state):
+    rig = memory_room_app
+    facade, host, ids, initial_states = _w1e_watched_managers(rig, ['claude', 'antigravity'])
+    follower = facade.claude_list
+    cursor, coverage = follower.room_cursor, dict(follower.room_coverage)
+    host_identity = (host.store, host.version, host.agy_store, host.agy_version)
+    outage = _w1e_room_double_fault(monkeypatch, fault)
+    follower.follow()
+    assert follower.room_cursor == cursor and follower.room_coverage == coverage
+    assert {'sessions', *ids.values()} <= set(outage['hits'])
+    for sid in ids.values():
+        assert follower.rows[sid]['_room_state'] == 'unknown'
+        card, base = follower.card_for(sid)
+        assert 'room_unknown' in card['unknown']
+        assert server._project_card_state(facade, sid, card, base=base)['maySend'] is False
+        # Change authoritative lifecycle too, without inserting any Room events.
+        rig.session(sid, phase='gone' if recovered_state == 'ended' else 'done',
+                    owner_gone=recovered_state == 'closed', kind='manager', role='Manager')
+    outage['active'] = False
+    rig.clear_calls()
+    follower.follow()
+    assert follower.last_error is None and follower.room_cursor == cursor
+    assert rig.calls['changes'] and all(not answer['items'] for _, _, answer in rig.calls['changes'])
+    assert all(kw['limit'] == 1 for _, kw, _ in rig.calls['sessions'])
+    assert {args[0] for args, kw, _ in rig.calls['session'] if kw.get('index_only')} == set(ids.values())
+    for sid in ids.values():
+        assert follower.rows[sid]['_room_state'] == recovered_state
+        assert follower.snapshot.records.get(sid)['_room_state'] == recovered_state
+        assert follower._room_items[sid]['state'] == recovered_state
+        card, base = follower.card_for(sid)
+        assert not {'room_unknown', 'room_only'} & set(card.get('unknown') or ())
+        state = server._project_card_state(facade, sid, card, base=base)
+        assert state['maySend'] is True and state['sendCode'] is None
+        assert state['capabilities'] == initial_states[sid]['capabilities']
+    assert (host.store, host.version, host.agy_store, host.agy_version) == host_identity
+    rig.clear_calls()
+    follower.follow()
+    assert rig.calls['session'] == [], 'A steady healthy lap must not query every held session'
+    assert all(kw['limit'] == 1 for _, kw, _ in rig.calls['sessions'])
+
+
+@pytest.mark.parametrize('backend', ['claude', 'antigravity'])
+@pytest.mark.parametrize('fault', ['sqlite', 'store', 'os', 'silent'])
+def test_w1e_F3_lookup_drain_cannot_revive_stale_room_state_during_outage(
+        memory_room_app, monkeypatch, backend, fault):
+    rig = memory_room_app
+    facade, host, ids, initial_states = _w1e_watched_managers(rig, [backend])
+    follower, sid = facade.claude_list, ids[backend]
+    live_card, live_record = copy.deepcopy(follower.cards[sid]), copy.deepcopy(follower.rows[sid])
+    outage = _w1e_room_double_fault(monkeypatch, fault)
+    follower.follow()
+    assert {'sessions', sid} <= set(outage['hits'])
+    assert follower.rows[sid]['_room_state'] == 'unknown'
+    assert 'room_unknown' in follower.snapshot.cards.get(sid)['unknown']
+    live_card['version'] += 1
+    with follower.lookup_lock:
+        follower.lookup_rows[sid] = claude_live._LookupRow(
+            live_card, live_record, follower.snapshot.rows.get(sid), rig.now, live_card['version'])
+    outage['changes'] = True
+    follower.follow()
+    assert 'changes' in outage['hits'] and follower.last_error is not None
+    # The lookup is drained and published before the failed Room changes read aborts this lap.
+    assert follower.rows[sid]['_room_state'] == 'unknown'
+    assert follower._room_items[sid]['state'] == 'unknown'
+    assert follower.snapshot.records.get(sid)['_room_state'] == 'unknown'
+    assert follower.snapshot.rows.get(sid)['liveState']['phase'] == 'unknown'
+    for card in (follower.cards[sid], follower.snapshot.cards.get(sid), follower.card_for(sid)[0]):
+        assert card['version'] == live_card['version']
+        assert 'room_unknown' in card['unknown'] and session_card.phase(card) == 'unknown'
+        assert server._project_card_state(
+            facade, sid, card, base=follower.snapshot.records.get(sid))['maySend'] is False
+    # The native writer catches up to the queued lookup; Room then recovers with no new event.
+    if backend == 'claude':
+        host.put_claude(host.rows[sid])
+    else:
+        host.put_neon(host.agy[sid])
+    outage['active'] = False
+    follower.follow()
+    assert follower.last_error is None and follower.rows[sid]['_room_state'] == 'open'
+    assert follower.snapshot.records.get(sid)['_room_state'] == 'open'
+    card, base = follower.card_for(sid)
+    assert card['version'] == live_card['version']
+    assert not {'room_unknown', 'room_only'} & set(card.get('unknown') or ())
+    state = server._project_card_state(facade, sid, card, base=base)
+    assert state['phase'] == 'done' and state['maySend'] is True and state['sendCode'] is None
+    assert state['capabilities'] == initial_states[sid]['capabilities']
+
+
+@pytest.mark.parametrize('backend,fault', [
+    (backend, fault)
+    for backend in ('claude', 'antigravity')
+    for fault in ('reader', 'gap', 'not_found')
+] + [('antigravity', 'disabled')])
+def test_w1e_r5_cold_lookup_recovers_native_without_polling_confirmed_absence(
+        memory_room_app, monkeypatch, backend, fault):
+    """A cold Room arrival must recover without a native version change or poll genuine absence."""
+    rig = memory_room_app
+    rig.program()
+    seed, sid = (w1e_execution(backend, number) for number in (500, 501))
+    rig.session(seed, phase='done', kind='manager', role='Manager')
+    factory = w1e_claude_record if backend == 'claude' else w1e_neon_record
+    natives = [factory(seed, role='Manager')]
+    if fault != 'not_found':
+        natives.append(factory(sid, role='Manager'))
+    facade, host = rig.facade(natives if backend == 'claude' else [],
+                              natives if backend == 'antigravity' else [])
+    follower = facade.claude_list
+    follower.watch_card(seed)
+    follower.follow()
+    assert follower.snapshot.cards.get(seed) is not None and follower.snapshot.cards.get(sid) is None
+    native_head = host.version if backend == 'claude' else host.agy_version
+    assert follower.card_cursor[backend]['version'] >= native_head
+    # Room learns the session after the native cursor has already passed its unchanged card.
+    rig.session(sid, phase='done', kind='manager', role='Manager')
+    rig.event(sid)
+    identity = (host.store, host.version, host.agy_store, host.agy_version)
+    failures = []
+    with monkeypatch.context() as degraded:
+        if fault == 'disabled':
+            degraded.setattr(follower, '_agy_enabled', lambda: False)
+        elif fault != 'not_found':
+            original = host.call
+            error_type = ReaderError if fault == 'reader' else claude_live.HostGap
+
+            def fail_native_card(method, **params):
+                exact = ((method == 'session' and params.get('id') == sid and params.get('fields') == 'card')
+                         if backend == 'claude' else
+                         method == 'antigravity' and params.get('operation') == 'card'
+                         and params.get('execution_id') == sid)
+                if exact:
+                    failures.append((method, params))
+                    raise error_type(502, 'read-failure', 'Fixture cold native lookup failed')
+                return original(method, **params)
+
+            degraded.setattr(host, 'call', fail_native_card)
+        card, base = follower.card_for(sid)
+        assert 'room_only' in card['unknown']
+        assert server._project_card_state(facade, sid, card, base=base)['maySend'] is False
+        assert fault in ('disabled', 'not_found') or failures
+        host.clear_calls()
+        follower.follow()
+        assert 'room_only' in follower.snapshot.cards.get(sid)['unknown']
+        if fault == 'not_found':
+            absent_polls = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                            else host.reads('antigravity', operation='card', execution_id=sid))
+            assert absent_polls == [], 'Even the first follower lap must not repeat a confirmed absence lookup'
+    host.clear_calls()
+    for _ in range(4):
+        rig.now += 1
+        follower.card_for(sid)
+        follower.follow()
+    assert (host.store, host.version, host.agy_store, host.agy_version) == identity
+    exact_reads = (host.reads('session', id=sid, fields='card') if backend == 'claude'
+                   else host.reads('antigravity', operation='card', execution_id=sid))
+    assert len(exact_reads) == (0 if fault == 'not_found' else 1)
+    for card in (follower.cards[sid], follower.snapshot.cards.get(sid), follower.card_for(sid)[0]):
+        state = server._project_card_state(facade, sid, card, base=follower.snapshot.records.get(sid))
+        if fault == 'not_found':
+            assert 'room_only' in card['unknown'] and state['maySend'] is False
+        else:
+            assert not {'room_only', 'room_unknown'} & set(card.get('unknown') or ())
+            assert state['maySend'] is True and state['capabilities']['nativeInput'] is True
+
+
+@pytest.mark.parametrize('backend', ['claude', 'antigravity'])
+def test_w1e_r5_exact_room_unknown_beats_undrained_higher_version_lookup(
+        memory_room_app, monkeypatch, backend):
+    """A failed Room opener must not expose a queued pre-outage known exact row."""
+    rig = memory_room_app
+    facade, _, ids, _ = _w1e_watched_managers(rig, [backend])
+    follower, sid = facade.claude_list, ids[backend]
+    known_card = copy.deepcopy(follower.snapshot.cards.get(sid))
+    known_record = copy.deepcopy(follower.snapshot.records.get(sid))
+    known_row = copy.deepcopy(follower.snapshot.rows.get(sid))
+    assert known_row['liveState']['phase'] == 'done'
+    with rig.writer.write('meta') as tx:
+        w1e_index.set_silent(tx, backend, 'Fixture active Room outage before exact lookup', now=rig.now)
+    follower.follow()
+    assert follower.snapshot.records.get(sid)['_room_state'] == 'unknown'
+    known_card['version'] += 1
+    with follower.lookup_lock:
+        follower.lookup_rows[sid] = claude_live._LookupRow(
+            known_card, known_record, known_row, rig.now, known_card['version'])
+    monkeypatch.setattr(claude_live.pane_room, 'open_room', lambda *a, **kw: None)
+    follower.follow()
+    assert follower.last_error is not None and sid in follower.lookup_rows
+    assert follower.snapshot.rows.get(sid)['liveState']['phase'] == 'unknown'
+    assert 'room_unknown' in follower.card_for(sid)[0]['unknown']
+    answer = follower.answer('Manager', execution=sid)
+    assert answer['sessions'][0]['liveState']['phase'] == 'unknown'
 
 
 if __name__ == '__main__':

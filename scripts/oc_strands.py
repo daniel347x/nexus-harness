@@ -153,14 +153,33 @@ def held_notices(db: Path, now_ms: float, grace_s: float = GRACE_S) -> list[Loss
     return losses
 
 
+# @beacon[
+#   id=oc-strands@busy_sessions,
+#   slice_labels=opc-basic,opc-room-api,
+#   kind=ast,
+#   comment=Query currently running OpenCode sessions through paged canonical Room evidence (room.sessions(backend="opencode", running=True)); silent or unreadable OpenCode/store coverage raises Unreadable instead of returning an empty idle proof.,
+# ]
 def busy_sessions(get: Callable) -> set[str]:
+    """Currently running OpenCode sessions from Room; silent or unreadable coverage raises ``Unreadable``."""
+    import oc_meta
+    from engine.meta.views import coverage_state, format_coverage
+
     try:
-        active = get("/api/session/active", timeout=30)
+        with oc_meta.open_room() as room:
+            rows, pages = oc_meta._room_pages(
+                lambda cursor: room.sessions(backend="opencode", running=True, cursor=cursor)
+            )
+            cov = oc_meta._room_typed_coverage(room, pages, listing=False)
     except Exception as error:  # noqa: BLE001
-        raise Unreadable(f"GET /api/session/active: {error}") from error
-    if not isinstance(active, dict):
-        raise Unreadable("GET /api/session/active: not an object")
-    return set(active)
+        raise Unreadable(f"Room OpenCode busy sessions: {error}") from error
+    store_err = next((p.get("error") for p in pages if p.get("error")), None)
+    if store_err or any((p.get("coverage") or {}).get("store", "ok") != "ok" for p in pages):
+        msg = (store_err or {}).get("message") or "Room store unavailable"
+        raise Unreadable(f"Room OpenCode busy sessions: {msg}")
+    oc_cov = cov.get("opencode")
+    if coverage_state(oc_cov) in ("silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "unavailable"):
+        raise Unreadable(f"Room OpenCode coverage unreadable ({format_coverage(oc_cov)})")
+    return {row["id"] for row in rows if row.get("id")}
 
 
 def message_id(now_ms: float) -> str:

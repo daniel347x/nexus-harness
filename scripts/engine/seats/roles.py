@@ -60,6 +60,7 @@ class Duty:
     every: float | None = None   # seconds
     after: float | None = None   # seconds
     text: str | None = None
+    gates_coverage: bool = True  # a nudge duty's backlog gates the role's coverage reading unless declared false
 
 
 @dataclass(frozen=True)
@@ -200,8 +201,14 @@ def _duties(items, where: str) -> tuple[Duty, ...]:
         if kind not in duties.KINDS:
             raise DeclarationError(f"{at}: unknown duty kind {kind!r} (the closed list: {', '.join(duties.KINDS)})")
         own = duties.KEYS[kind]
-        _keys(item, ("name", "kind") + own, at, required=("name", "kind") + own)
+        opt = duties.OPTIONAL.get(kind, ())
+        _keys(item, ("name", "kind") + own + opt, at, required=("name", "kind") + own)
         values = {k: (_seconds(item[k], f"{at} {k}") if k in duties.DURATIONS else item[k]) for k in own}
+        if "gates_coverage" in item:
+            gc = item["gates_coverage"]
+            if type(gc) is not bool:
+                raise DeclarationError(f"{at}: gates_coverage must be a bool, not {gc!r}")
+            values["gates_coverage"] = gc
         if "text" in values and (not isinstance(values["text"], str) or not values["text"].strip()):
             raise DeclarationError(f"{at}: text is the message the duty delivers")
         found.append(Duty(name, kind, **values))

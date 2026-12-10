@@ -127,31 +127,70 @@ def _unit_census():
     return result
 
 
-def _seat_census(store, *, manager_transitions=None):
-    """Read real Meta rows; Step 4 witnesses bind a Manager's current input to the canonical unpinned launcher.
+def _seat_census(store, *, state=None, manager_transitions=None):
+    """Exclude proved idle historical Desk seats, not live or active-run-owned seats, from the Meta census.
 
     The optional mapping is keyed by exact session ID, with ``last_input`` and ``launcher`` in each value.
     It records the runbook's confirmed switch to unpinned oc.sh, not an exemption for the calling Manager.
     A missing or stale witness leaves an open/resumable Manager in the blocking cohort.
+    Run references override closed/idle proof: a running Desk can resume its closed proxy. An unreadable
+    run cannot disprove ownership of any Desk/proxy seat, so those seats remain blocking.
+    Pre-stamp Neon Managers use the shared Manager predicate directly: Meta's older place projection
+    excludes that backend. A role-only card supplies the Manager agent only when the stored agent is absent.
     """
-    from ..meta import index
+    import session_card
+    from ..meta import index, rules
+    from oc_running import is_manager_session
     from published_source import stable_entry
     exists = store.read("SELECT 1 FROM engine_schema WHERE name='meta.index'")
     rows = index.sessions(store) if exists else []
     result = {"active_seats": [], "manager_seats": [], "transitioned_managers": []}
+    active_run_seats, terminal_run_seats, unreadable_run = set(), set(), False
+    if state is not None:
+        for path in sorted((Path(state) / "desk/runs").glob("DK-*/run.json")):
+            try:
+                run = _read_json(path)
+                if not isinstance(run, dict):
+                    raise ValueError("A Desk run must be a mapping")
+                sessions = [run.get(key) for key in ("desk_session", "session", "proxy_session")]
+                if any(sid is not None and not isinstance(sid, str) for sid in sessions):
+                    raise ValueError("Desk run session references must be session IDs")
+            except (OSError, ValueError):
+                unreadable_run = True
+                continue
+            terminal = run.get("state") in ("finished", "failed", "withdrawn", "none accepted", "abandoned")
+            (terminal_run_seats if terminal else active_run_seats).update(sid for sid in sessions if sid)
     transitions = manager_transitions or {}
     launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     for row in rows:
+        if bool(row.get("archived")) or row.get("state") in ("ended", "gone", "archived"):
+            continue
         facts = row.get("facts") or {}
         labels = row.get("labels") or facts.get("metadata") or facts.get("labels") or {}
         if isinstance(labels, str):
             labels = json.loads(labels)
         kind = labels.get("memory_role") or labels.get("kind") or row.get("kind")
-        if row.get("state") in ("ended", "gone", "archived"):
-            continue
+        identity = _mapping(_mapping(facts.get("card1")).get("identity"))
+        neon_manager = (row.get("backend") == "antigravity" and kind is None
+                        and is_manager_session({**facts, "agent": facts.get("agent") or (
+                            "manager" if identity.get("role") == "Manager" else None)}))
+        manager = (kind in ("manager", "manager_fork")
+                   or row.get("place") in ("FORK", "FORKLIFT")
+                   or (kind == "fork" and (facts.get("fork_source") == "manager"
+                                          or labels.get("fork_source") == "manager"))
+                   or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts)))
+                   or neon_manager)
         if kind in ("desk", "proxy"):
-            result["active_seats"].append(row.get("id"))
-        elif kind == "manager":
+            phases = (row.get("phase"), session_card.effective_phase(
+                facts.get("card1"), watched_count=facts.get("watched") or 0))
+            active = (bool(row.get("busy")) or row.get("state") == "starting"
+                      or any(phase in session_card.LIVE_PHASES for phase in phases)
+                      or row["id"] in active_run_seats or unreadable_run)
+            idle = (row.get("state") == "closed" or row["id"] in terminal_run_seats
+                    or any(phase in ("done", "attention", "gone") for phase in phases))
+            if active or not idle:
+                result["active_seats"].append(row["id"])
+        elif manager:
             witness = transitions.get(row["id"])
             transitioned = (isinstance(witness, dict) and row.get("last_input") is not None
                             and witness.get("last_input") == row["last_input"] and witness.get("launcher") == launcher)
@@ -169,7 +208,7 @@ def _preflight(store, state, checks, *, dry_run=False, manager_transitions=None)
         raise CutoverBlocked("Pending Desk S10 requests: " + ", ".join(pending))
     defaults = {}
     if "active_seats" not in checks or "manager_seats" not in checks:
-        defaults = _seat_census(store, manager_transitions=manager_transitions)
+        defaults = _seat_census(store, state=state, manager_transitions=manager_transitions)
     report = {"pending_requests": pending, "malformed_requests": malformed,
               "transitioned_managers": defaults.get("transitioned_managers", [])}
     for key, reader in (("active_seats", lambda: defaults["active_seats"]),
@@ -282,7 +321,7 @@ def _target(rec):
 
 
 def is_old_standing_role(rec, *, seats=None) -> bool:
-    """Primary Manager sends use the direct hook even with Seats; other roles and ambiguous syntax do not."""
+    """Primary Manager sends use the direct hook; role syntax errors stay ambiguous, but internal store errors escape."""
     d, p = _delivery(rec), _mapping(rec.get("payload"))
     if "_standing_role" in rec:
         return rec["_standing_role"]
@@ -312,27 +351,32 @@ def is_old_standing_role(rec, *, seats=None) -> bool:
                 or args.program not in (None, "role:primary")
                 or bool(args.manager and args.program))
     if seats is not None:
+        from ..seats.roles import UnknownRole
         try:
             return seats.resolve(target).kind == "role"
-        except Exception:
+        except (ValueError, UnknownRole):
             return True
     return not str(target).startswith(("program:", "socket:", "session:", "[ap:", "ses_", "cc-", "agy-")) and target != "role:primary"
 
 
 def _resolve_old_routes(store, gen):
-    """Use the existing Seats resolver read-only for page/session aliases; unreadable syntax stays ambiguous."""
+    """Resolve aliases on a read-only file snapshot without a writable opener's cold schema cache.
+
+    No registered tenure schema means no aliases. Memory stores cannot open a second connection: resolve through
+    their owner outside a read snapshot, where an already registered schema can safely warm its version cache.
+    Unexpected resolver or Store failures propagate rather than converting an ordinary target into a standing role.
+    """
     from ..seats import Seats
-    for _, rec in gen["requests"]:
-        if rec.get("delivery") is None:
-            continue
-        try:
-            with store.read_snapshot():
-                seats = Seats(store)
+    from ..store import Store
+    with ExitStack() as stack:
+        reader = stack.enter_context(Store.reader(store.path)) if store.path is not None else store
+        if store.path is not None:
+            stack.enter_context(reader.read_snapshot())
+        registered = reader.read("SELECT 1 FROM engine_schema WHERE name='seats.tenures'")
+        seats = Seats(reader) if registered else None
+        for _, rec in gen["requests"]:
+            if rec.get("delivery") is not None:
                 rec["_standing_role"] = is_old_standing_role(rec, seats=seats)
-        except Exception:
-            # Explicit logical direct addresses remain proved; an unresolved old page may name a role.
-            target = _target(rec)
-            rec["_standing_role"] = (is_old_standing_role(rec) or str(target).startswith(("[ap:", "cc-", "ses_", "agy-")))
 
 
 def _delivery_class(rec, effective):
@@ -740,7 +784,7 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import with real Meta census and input-bound canonical-launcher witnesses for Step 4 Manager transitions. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Primary Manager S10 sends remain direct with Seats present; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
+#   comment=Offline Desk import with real Meta census excluding archived and proved idle historical Desk/proxy rows while blocking busy live-phase unproved or active-run-owned seats including closed proxies; unreadable runs fail closed. Require input-bound canonical-launcher witnesses for stamped and unstamped Claude OpenCode and Neon Managers and Manager forks independent of stale Neon placement. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:

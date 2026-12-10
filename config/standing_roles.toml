@@ -45,7 +45,7 @@ adopt = "manager-sessions"   # the newest Manager-Session-NNN Dock and the conve
 elect = "mgr-watch"          # the newest open #mgr-watch page, else the inbox's holder
 duties = [
   { name = "check-in", kind = "wake", every = "50m", text = "Check-in due: run the check, then `oc.sh standing done watch check-in`, then dispose the watch queue: `oc.sh standing items watch`." },
-  { name = "items", kind = "nudge", after = "30m" },
+  { name = "items", kind = "nudge", after = "30m", gates_coverage = false },
 ]
 
 [address.manager]

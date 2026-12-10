@@ -2592,13 +2592,30 @@ def test_the_sealed_boom_reads_its_earlier_records_and_never_starts_tool_agents(
 def test_members_get_their_liveness_at_build_time(monkeypatch):
     import oc_claude_view
     import oc_client
+    import oc_meta
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryOpenCode
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import T0, make_card1, make_meta_store
     monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_busy": "busy"}))
     monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: {"ok": True, "status": {"cc-busy": "busy"}})
     members = [{"id": "ses_busy"}, {"id": "ses_idle"}, {"id": "cc-busy"}, {"id": "cc-idle"}]
+
+    def open_meta(**kwargs):
+        cc = MemoryClaude([{"id": sid, "owner": "host", "state": "ready"} for sid in ("cc-busy", "cc-idle")])
+        cc.records["cc-busy"] = {"phase": "running"}
+        oc = MemoryOpenCode([{"id": sid} for sid in ("ses_busy", "ses_idle")])
+        oc.busy.add("ses_busy")
+        store = make_meta_store(sessions=[make_card1(m["id"], phase="running" if "busy" in m["id"] else "done")
+                                          for m in members])
+        return Meta(store, Seats(store), feeds={"claude": cc, "opencode": oc}, clock=lambda: T0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
     assert [m["status"] for m in R._members_now(members)] == ["busy", "idle", "busy", "idle"]
     assert "status" not in members[0]  # the request's row is left as it was
     monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
     monkeypatch.setattr(oc_claude_view, "inventory", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no host")))
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **kw: (_ for _ in ()).throw(OSError("Room unavailable")))
     assert all("status" not in m for m in R._members_now(members))  # unknown stays unknown, never idle
 
 

@@ -55,11 +55,41 @@ def args(**extra):
     })
 
 
+def room_of(monkeypatch, *records):
+    """The genuine in-memory Meta/Room the Manager readers open (Wave 1 D; test_oc_view_now.meta_of's shape): the
+    fixture host's stored Manager records as the Antigravity feed, its index stepped and every feed's cursor read,
+    with an owned reader for each open_room() the production code opens."""
+    import oc_meta
+    from engine.meta import Meta, feeds as meta_feeds, index as meta_index
+    from engine.store import Store
+    memory = meta_feeds.MemoryAntigravity()
+    for record in records:
+        memory.put(record["execution_id"], **{k: v for k, v in record.items()
+                                             if k not in ("id", "execution_id")})
+    feeds = {"claude": meta_feeds.MemoryClaude([]), "opencode": meta_feeds.MemoryOpenCode([]),
+             "antigravity": meta_feeds.HostAntigravity(memory), "journal": meta_feeds.MemoryJournal(),
+             "records": meta_feeds.MemoryRecords()}
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
+    assert meta.step(time.time())["errors"] == []
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            meta_index.set_cursor(tx, backend, "0", now=time.time())
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return meta
+
+
 def test_native_manager_inventory_is_stored_role_selection_with_typed_numbers(monkeypatch):
     host = ManagerHost()
     host.records[EID2] = make_record(EID2, labels={"kind": "fork", "fork_source": "manager", "manager_session": "260"})
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_managers, "_pane_readers", lambda notes: ({}, lambda _: None, {}))
+    room_of(monkeypatch, *host.records.values())
     import oc_client
     monkeypatch.setattr(oc_client, "oc_list", lambda *a, **k: [])
     monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
@@ -204,6 +234,7 @@ def test_doorbell_main_selects_native_manager_without_claiming_unexposed_task_ta
     from claude_launch import SessionNames
     host = ManagerHost()
     host.records[EID]["tasks"] = {"coverage": "complete", "items": [{"id": "task-1", "state": "running"}]}
+    room_of(monkeypatch, *host.records.values())
     monkeypatch.setattr(oc_backend, "connect", lambda *a, **k: Host())
     monkeypatch.setattr(oc_agy, "connect", lambda *a, **k: host)
     monkeypatch.setattr(oc_doorbells, "oc_list", lambda *a, **k: [])

@@ -6,6 +6,7 @@ substitutes. No native binary, account, service or Workflowy effect is exercised
 import copy
 import json
 import sys
+import time
 import types
 import uuid
 
@@ -204,6 +205,34 @@ def launch():
     return oc_seat.start_quick(agent=ALIAS, socket=SOCKET, program=PROGRAM,
                                map_handles=["[ap:MAP001]", "[ap:MAP002]"],
                                title="CLI task", row="IMPL.primary", line="P2 ordinary CLI")
+
+
+def room_of(monkeypatch, host):
+    """seat_turn's fresh Room read (Wave 1 D; test_oc_view_now.meta_of's shape): the fixture host's stored cards as
+    the genuine in-memory Meta's Antigravity feed, its index stepped and every feed's cursor read, with an owned
+    reader for each open_room() the production code opens."""
+    import oc_meta
+    from engine.meta import Meta, feeds as meta_feeds, index as meta_index
+    from engine.store import Store
+    memory = meta_feeds.MemoryAntigravity()
+    for eid, record in host.rows.items():
+        memory.put(eid, **{k: v for k, v in record.items() if k not in ("id", "execution_id")})
+    feeds = {"claude": meta_feeds.MemoryClaude([]), "opencode": meta_feeds.MemoryOpenCode([]),
+             "antigravity": meta_feeds.HostAntigravity(memory), "journal": meta_feeds.MemoryJournal(),
+             "records": meta_feeds.MemoryRecords()}
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
+    assert meta.step(time.time())["errors"] == []
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            meta_index.set_cursor(tx, backend, "0", now=time.time())
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return meta
 
 
 def eid_of(host):
@@ -877,10 +906,11 @@ def test_oc_agy_wait_has_no_terminal_side_channel():
         oc_agy.wait("agy-" + str(uuid.uuid4()), max_s=0, terminal={})
 
 
-def test_p22_agy_seat_state_and_single_read_info(host, capsys):
+def test_p22_agy_seat_state_and_single_read_info(host, capsys, monkeypatch):
     eid = launch()
     host.rows[eid].update(phase="waiting", owner="owned", delivery_attention=True,
                           reasons=["1 background task(s) running"])
+    room_of(monkeypatch, host)
     capsys.readouterr()
     assert oc_seat.main(["state", eid[:12], "--json"]) == 0
     lines = [l for l in capsys.readouterr().out.splitlines() if l.strip()]
@@ -904,6 +934,12 @@ def test_p22_agy_seat_state_and_single_read_info(host, capsys):
     assert oc_seat.main(["state", missing, "--json"]) == 0
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "gone"
     host.fail["card"] = oc_backend.SeatError("Host down", 5)
+    import oc_meta
+
+    def unreachable(**kwargs):
+        raise ConnectionError("the fixture host is unreachable")
+
+    monkeypatch.setattr(oc_meta, "open_meta", unreachable)   # Room's own Antigravity source goes unreadable too
     assert oc_seat.main(["state", eid, "--json"]) == 5
     assert json.loads(capsys.readouterr().out.strip())["phase"] == "unknown"
 

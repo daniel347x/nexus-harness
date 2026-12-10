@@ -565,6 +565,7 @@ def test_the_reviewer_system_prompt_forbids_manual_delete_bounces_and_keeps_the_
     assert 'oc.sh backup unaccounted' in system
     assert 'oc.sh backup decide --action delete --apply' in system
     assert 'child folder INSIDE ~/.config' in system and '~/.config itself' in system
+    assert 'may be ALLOWED' not in system  # the removed unapproved ~/.config-child ALLOW permission
     assert 'When in doubt, DENY' not in system  # the removed blanket rule
     assert 'folder directly in it' not in system  # the removed ~/.config blanket DENY
     assert 'decision store is the only one' in system

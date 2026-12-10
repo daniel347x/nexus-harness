@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -75,6 +76,191 @@ def open_meta(*, write: bool = False):
 
 
 # @beacon[
+#   id=oc-meta@open_room,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Open the canonical read-only Room over supplied or owned Meta evidence. Preserve the transient source fallback and bind an optional stdlib Workflowy client only for owned readers; restore the records runner and close only the owned store.,
+# ]
+@contextmanager
+def open_room(*, meta=None, workflowy=None):
+    """Yield real Room over Meta, retaining caller ownership and the cold stdlib host path."""
+    from engine.room import Room
+    owned = meta is None
+    m = open_meta() if owned else meta
+    rec, previous = None, None
+    try:
+        if workflowy is not None and owned:
+            rec = m.feeds.get("records")
+            if rec is not None and hasattr(rec, "_run"):
+                previous = rec._run
+
+                async def _run_with_client(work):
+                    async with workflowy() as wf:
+                        return await work(wf)
+
+                rec._run = lambda work: asyncio.run(_run_with_client(work))
+            else:
+                rec = None
+        yield Room.over(m.store, meta=m, seats=m.seats, clock=m.clock)
+    finally:
+        if rec is not None:
+            rec._run = previous
+        if owned:
+            m.store.close()
+
+
+def _room_holder_verdict(answer, program):
+    """Normalize one holder answer; proved absence precedes its absent lifecycle, never unknown coverage."""
+    from engine.meta.rules import ConductorUnknown
+    err = answer.get("error") or {}
+    if err.get("code") == "invalid_argument":
+        raise ValueError(err.get("message") or "invalid program handle")
+    if err.get("code") == "not_found":
+        return None
+    if err.get("code") == "unknown_coverage":
+        raise ConductorUnknown(f"{program}: {err.get('message') or 'unknown coverage'}")
+    data = answer.get("data") or {}
+    status = data.get("status")
+    if status in ("no_row", "sealed", "not_live", "not_found"):
+        return None
+    if status == "live" and data.get("session") and data.get("state") in ("starting", "open", "closed"):
+        return str(data["session"]), int(data.get("number") or 0)
+    raise ConductorUnknown(f"{program}: {data.get('reason') or data.get('why') or 'holder lifecycle unknown'}")
+
+
+# @beacon[
+#   id=oc-meta@room_holder,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Resolve the newest current Conductor across all three backends through fresh Room holder evidence. Return a known deliverable or closed resumable holder, None for proved absence, and the existing ConductorUnknown for unread lifecycle or store evidence; never substitute an older holder.,
+# ]
+def room_holder(program: str, *, meta=None, workflowy=None) -> tuple[str, int] | None:
+    """The fresh synchronous holder seam for CLI actions and off-thread stdlib host readers."""
+    import sqlite3
+    from engine.meta.rules import ConductorUnknown, program_handle
+    from engine.store import StoreError
+    handle = program_handle(program) or str(program or "").strip()
+    try:
+        with open_room(meta=meta, workflowy=workflowy) as room:
+            answer = room.holder(f"program:{handle}", fresh=True, index_only=False)
+    except (StoreError, sqlite3.Error, OSError) as error:
+        raise ConductorUnknown(f"{program}: {error}") from error
+    return _room_holder_verdict(answer, program)
+
+
+def _room_pages(fetch) -> tuple[list[dict], list[dict]]:
+    """Drain a Room collection, retaining every page's evidence as well as every item."""
+    items, envelopes, cursor = [], [], None
+    while True:
+        answer = fetch(cursor)
+        envelopes.append(answer)
+        items.extend(answer.get("items") or ())
+        if not answer.get("has_more"):
+            return items, envelopes
+        cursor = answer["next_cursor"]
+
+
+# @beacon[
+#   id=oc-meta@_room_typed_coverage,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Bridge every Room page's current coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons while cold successful reads clear never-read source metadata; any degraded page wins and store failures never become complete listings.,
+# ]
+def _room_typed_coverage(room, envelopes, *, listing=False, fresh=False, include_linked=False) -> dict[str, dict]:
+    """Supplement Room coverage with the original typed reasons, backfill floor and linked-index metadata."""
+    from engine.meta.views import coverage_entry, coverage_state
+    rich = room.meta._coverage()
+    listed = room.meta._listing(dict(rich)) if listing else dict(rich)
+    base = {source: dict(entry) for source, entry in listed.items()}
+    if include_linked:
+        base["linked"] = room.meta._linked(rich)
+    degraded = {"silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "unavailable"}
+    ranks = {"silent": 7, "unavailable": 7, "unknown": 6, "not_indexed": 5, "not_offered": 4,
+             "stale": 3, "unnoted": 2}
+    seen = {}
+    store_problem = None
+    for answer in envelopes:
+        cov, err = answer.get("coverage") or {}, answer.get("error") or {}
+        if cov.get("store", "ok") != "ok":
+            store_problem = err.get("message") or "; ".join(answer.get("stale") or ()) or "Room store is unavailable"
+        for source, state in cov.items():
+            if source == "store":
+                continue
+            old = seen.get(source)
+            if old is not None and ranks.get(old["state"], 0) > ranks.get(state, 0):
+                continue
+            original = listed.get(source) or rich.get(source) or base.get(source) or {}
+            reason = original.get("why") if coverage_state(original) == state else None
+            if state in degraded and not reason:
+                reason = next((line.split(": ", 1)[1] for line in answer.get("stale") or ()
+                               if line.startswith(f"{source}: ")), None) or err.get("message")
+            entry = (coverage_entry("ok", fresh=True) if fresh and state == "ok" else
+                     {**original, "state": state})
+            if reason:
+                entry["why"] = reason
+            if listing and original.get("incomplete"):
+                entry.update(incomplete=True, floor=original.get("floor"))
+            seen[source] = entry
+    for source, entry in seen.items():
+        base[source] = entry
+    if store_problem:
+        for source in {"claude", "opencode", "antigravity", *base}:
+            old = base.get(source) or {}
+            base[source] = {**old, "state": "silent", "why": store_problem}
+        base["store"] = coverage_entry("silent", why=store_problem)
+    else:
+        base["store"] = coverage_entry("ok")
+    return base
+
+
+def _room_status_token(answer) -> str | None:
+    """Project canonical Room lifecycle and phase; unknown or closed never implies positive running."""
+    error = answer.get("error") or {}
+    data = answer.get("data") if "data" in answer else answer
+    data = data or {}
+    if error.get("code") == "not_found" or data.get("state") == "ended" or data.get("phase") == "gone":
+        return None
+    if error or data.get("state") not in ("starting", "open", "closed") or data.get("phase") in (None, "unknown"):
+        return "unknown"
+    if data.get("state") == "closed":
+        return "attention" if data.get("phase") == "attention" else None
+    return {"starting": "starting", "running": "busy", "waiting": "bg-wait",
+            "recovering": "recovering", "attention": "attention"}.get(data.get("phase"))
+
+
+def _room_watch_wait(room, data) -> bool:
+    """Retain the existing recorded-watch display overlay only after Room proves a known done phase."""
+    if data.get("state") not in ("starting", "open", "closed") or data.get("phase") != "done":
+        return False
+    try:
+        return room.meta.session(data["id"], index_only=True).state.value == "waiting"
+    except Exception:  # noqa: BLE001 — unavailable watch metadata never manufactures a wait
+        return False
+
+
+def _room_native(data, native=None) -> dict:
+    """Join canonical identity to exact-ID native display metadata without guessing agent, model or account."""
+    out = dict(native or {})
+    out.update(id=data["id"], backend=data.get("backend"), _room=dict(data))
+    md = dict(out.get("metadata") or {})
+    for source, target in (("program", "program"), ("socket", "socket"), ("parent", "parent_seat"),
+                           ("kind", "kind"), ("role", "seat_role")):
+        if source in data:
+            md[target] = data[source]
+    if "parent" in data:
+        out["parentID"] = data["parent"]
+    out["metadata"] = md
+    if not out.get("title"):
+        out["title"] = data.get("title") or ""
+    times = dict(out.get("time") or {})
+    for source, target in (("created", "created"), ("recency", "updated")):
+        if not times.get(target) and isinstance(data.get(source), (float, int)):
+            times[target] = int(data[source] * 1000)
+    out["time"] = times
+    return out
+
+
+# @beacon[
 #   id=oc-meta@program_now,
 #   slice_labels=opc-engine,opc-basic,
 #   kind=ast,
@@ -88,13 +274,12 @@ async def program_now(handle: str):
 
 # @beacon[
 #   id=oc-meta@members,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Which sessions belong to these programs, for a command-line reader that shows them (spec VXED27 §5 M3 NOW, M6 telemetry): Meta's program(p).members (its index as a display reader reads it, else its fresh read), always asked on a worker thread so a caller inside a running event loop is safe (Meta's records reads run loops of their own). → (member ids, the handles it could not answer whole: unreadable, or read with a backend silent: a lower bound, never none); a program no source has is none.,
+#   comment=Collect canonical program members through fully drained Room pages on one worker thread. Preserve complete-copy selection, parent links and every page's typed lower-bound coverage; a proved missing program is empty, not unread.,
 # ]
 def members(handles, *, meta=None) -> tuple[set, list]:
-    """(the member ids of these programs, ``[[handle], …]`` for each program Meta could not answer whole) from ``meta``
-    (default: ``open_meta()``), on a worker thread."""
+    """Canonical Room member ids and unread handles, over supplied or owned Meta, on a worker thread."""
     return _gather(handles, meta, "program")
 
 
@@ -119,12 +304,12 @@ def members_now(handle, also=(), *, meta=None):
 
 # @beacon[
 #   id=oc-meta@on_sockets,
-#   slice_labels=opc-engine,opc-basic,
+#   slice_labels=opc-engine,opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Read sessions attributed to named AP sockets through Meta on one worker thread: indexed membership first, with cold discovery across all three offered backends when needed. Return ids and the sockets whose membership could not be read whole as a lower bound, never an empty proof. Handles without a socket core are not queried.,
+#   comment=Drain Room socket member pages on one worker thread across all three backends, retaining every page's typed coverage and incomplete floor. Return canonical ids and unread handles without adding socket-title or native-liveness rules.,
 # ]
 def on_sockets(handles, *, meta=None) -> tuple[set, list]:
-    """(the ids of every session ever on these sockets, ``[[handle], …]`` for each socket Meta could not answer whole)
+    """(the ids of every Room session ever on these sockets, ``[[handle], …]`` for each unread socket)
     from ``meta`` (default: ``open_meta()``), on a worker thread. Only an ``[ap:…]`` handle names a socket's sessions
     (``rules.socket_core``, the rule ``Meta.socket`` answers by): any other handle has none, so it is not asked (its
     answer would cost a records read for no session)."""
@@ -194,8 +379,7 @@ def places(ids, *, meta=None) -> dict:
 
 
 def _gather(handles, meta, question: str) -> tuple[set, list]:
-    """One of Meta's questions (``program`` → its members, ``socket`` → its sessions) for each handle, off any running
-    event loop (Meta's records reads run loops of their own): (the ids, the handles it could not answer whole)."""
+    """Collect Room program or socket pages off any running caller event loop."""
     handles = [h for h in dict.fromkeys(handles) if h]
     if not handles:
         return set(), []
@@ -205,24 +389,25 @@ def _gather(handles, meta, question: str) -> tuple[set, list]:
 
 
 def _ask(handles, meta, question: str) -> tuple[set, list]:
-    from engine.meta import NoSuchProgram, NoSuchSocket
     from engine.meta.views import unread as coverage_unread
     found, unread = set(), []
     try:
-        meta = meta or open_meta()
-    except Exception:  # noqa: BLE001 — Meta could not be opened: every handle unread
+        with open_room(meta=meta) as room:
+            for handle in handles:
+                try:
+                    rows, pages = _room_pages(lambda cursor: room.program(
+                        handle, sessions=True, include_history=True, cursor=cursor) if question == "program" else
+                        room.socket(handle, cursor=cursor))
+                    if all((p.get("error") or {}).get("code") == "not_found" for p in pages):
+                        continue
+                    found.update(row["id"] for row in rows)
+                    cov = _room_typed_coverage(room, pages, listing=True)
+                    if any(p.get("error") or (p.get("coverage") or {}).get("store") != "ok" for p in pages) or coverage_unread(cov):
+                        unread.append([handle])
+                except Exception:  # noqa: BLE001 — a lower bound, never an empty proof
+                    unread.append([handle])
+    except Exception:  # noqa: BLE001 — no canonical acquisition for any handle
         return found, [list(handles)]
-    for handle in handles:
-        try:
-            view = meta.program(handle) if question == "program" else meta.socket(handle)
-        except (NoSuchProgram, NoSuchSocket):   # every source answered and none has it (§3): no sessions
-            continue
-        except Exception:  # noqa: BLE001 — this handle's sessions unread: said, never none
-            unread.append([handle])
-            continue
-        found.update(view.members if question == "program" else (s.id for s in view.sessions))
-        if coverage_unread(view.coverage):
-            unread.append([handle])   # silent, or OpenCode history not whole: a lower bound, never none
     return found, unread
 
 
@@ -715,25 +900,38 @@ def _seal_compare(meta, handle) -> dict:
                                                                                   "workflowy", "linked", "history")}}
 
 
+# @beacon[
+#   id=oc-meta@compare,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Compare existing read-only controls with their current acquisition owners. The conductor control inlines the prior fresh Meta and lightweight Workflowy read beside fresh Room holder resolution, retaining tuple, None and UNKNOWN normalization without either retired shim.,
+# ]
 def compare(meta, reader: str, handle: str) -> dict:
-    """One old reader's answer and Meta's, for one handle, read now from the live fleet; both read-only.
-
-    ``conductor``: the one current-Conductor rule (``rules.conductor_now``, R9) over C1's own sources
-    (``current_conductor``: the registry, the OpenCode server's sessions, the Claude host's records; the re-export the
-    Claude host and ``oc_ask``/``oc_seat`` call) beside the Conductor a caller may act on now (``rules.acting_conductor``
-    over ``program(p, fresh=True)``: what the steer asks); UNKNOWN on either side reads ``UNKNOWN``."""
+    """Compare existing readers; conductor keeps the old fresh Meta control beside the new Room holder."""
     if reader == "conductor":
-        import oc_common
+        from engine.meta import NoSuchProgram
         from engine.meta.rules import ConductorStatus, ConductorUnknown, acting_conductor
+        m = open_meta()
         try:
-            old = asyncio.run(oc_common.current_conductor(handle, workflowy=_light_workflowy))
-            old = tuple(old) if old else None
+            rec = m.feeds.get("records")
+            if rec is not None and hasattr(rec, "_run"):
+                async def _run_with_client(work):
+                    async with _light_workflowy() as wf:
+                        return await work(wf)
+                rec._run = lambda work: asyncio.run(_run_with_client(work))
+            reading = acting_conductor(m.program(handle, fresh=True))
+            old = ((str(reading.tenure["session"]), int(reading.tenure.get("number") or 0)) if reading.tenure else
+                   ("UNKNOWN" if reading.status == ConductorStatus.UNKNOWN else None))
+        except NoSuchProgram:
+            old = None
         except ConductorUnknown:
             old = "UNKNOWN"
-        reading = acting_conductor(meta.program(handle, fresh=True))
-        found, why = reading
-        new = ((found["session"], found["number"]) if found else
-               ("UNKNOWN" if reading.status == ConductorStatus.UNKNOWN else None))
+        finally:
+            m.store.close()
+        try:
+            new = room_holder(handle, meta=meta)
+        except ConductorUnknown:
+            new = "UNKNOWN"
     elif reader == "newest":
         # the newest-bound rule (before M1a, oc_launch's self-resume predecessor and oc_engage.conductor_of, both gone): the
         # highest-numbered registry row with a session, whatever its liveness, beside the Conductor Meta names now

@@ -84,6 +84,53 @@ class FirstInputListings:
 
         monkeypatch.setattr(oc_seat, "oc_sessions", oc_sessions)
         monkeypatch.setattr(oc_claude, "sessions_on_socket", on_socket)
+        import oc_meta
+        from engine.meta import Meta, feeds as meta_feeds, index as meta_index
+        from engine.store import Store
+
+        def stored_meta(**kwargs):
+            """The genuine in-memory Meta/Room ``find_session`` opens (Wave 1 D; test_oc_view_now.meta_of's shape):
+            built from the fake tables now, so each native session this test creates appears on its socket; the index
+            is stepped and every feed's cursor read."""
+            sessions, cards, sockets = [], [], {}
+            for n, sid in enumerate(table.wire.sessions if table.wire else {}):
+                try:
+                    socket = record_of(sid)["socket"]
+                except (OSError, ValueError):
+                    socket = table.default_socket
+                body = table.wire.sessions[sid]
+                metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+                sessions.append({"id": sid, "title": body.get("title") or sid,
+                                 "time": {"created": 1000 * (n + 1), "updated": 1000 * (n + 1)},
+                                 "metadata": {**metadata, "socket": socket, "program": PROGRAM, "kind": "seat"}})
+                sockets[socket] = {"name": f"{socket} · fixture socket", "note": ""}
+            for eid in (table.host.records if table.host else {}):
+                record = table.host.records[eid]
+                try:
+                    socket = record_of(eid)["socket"]
+                except (OSError, ValueError):
+                    socket = table.default_socket
+                sockets[socket] = {"name": f"{socket} · fixture socket", "note": ""}
+                labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+                cards.append({"id": eid, "role": record.get("role"), "program": record.get("program") or PROGRAM,
+                              "socket": socket, "parent": record.get("parent"), "labels": labels,
+                              "created": record.get("first_launched_at"),
+                              "recency": record.get("last_activity_at") or record.get("first_launched_at"),
+                              "state": record.get("state"), "owner": record.get("owner"),
+                              "agent": record.get("agent"), "model": record.get("requested_model"),
+                              "effort": record.get("requested_effort")})
+            feeds = {"claude": meta_feeds.MemoryClaude(cards),
+                     "opencode": meta_feeds.MemoryOpenCode(sessions),
+                     "journal": meta_feeds.MemoryJournal(), "records": meta_feeds.MemoryRecords()}
+            feeds["records"].sockets.update(sockets)
+            meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
+            assert meta.step(time.time())["errors"] == []
+            with meta.store.write("meta") as tx:
+                for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+                    meta_index.set_cursor(tx, backend, "0", now=time.time())
+            return meta
+
+        monkeypatch.setattr(oc_meta, "open_meta", stored_meta)
 
 
 class RelayRuntime(FakeRuntime):

@@ -348,8 +348,14 @@ def _pick_workers_for_conductor(parent_sid: str, sessions: list[dict], which: st
     return pick_workers(parent_sid, sessions, which, status)
 
 
+# @beacon[
+#   id=oc-peek@select_sessions,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Select a program's fresh canonical Room holder and all paged linked members off-loop, preserving exact-SID and History resolution. Unknown never selects an older holder; only proved non-live permits tenure History fallback, and complete native copies retain their existing router.,
+# ]
 async def select_sessions(args: argparse.Namespace, sessions: list[dict], status: dict[str, str]) -> list[dict]:
-    """Keep live resolution first; an exact History id hydrates one row before the full resolver fallback."""
+    """Keep exact-ID copy resolution; program selection uses fresh Room evidence and proved-non-live History fallback."""
     agy_error = getattr(args, "_agy_error", "")
     def history_only():
         try:
@@ -387,35 +393,51 @@ async def select_sessions(args: argparse.Namespace, sessions: list[dict], status
         return [resolve_sid_prefix(args.sid, history_only())]
     if not args.program:
         raise SystemExit("give a program handle (with optional --worker) or --sid")
-    # The Conductor is Meta's one answer, read now (oc_meta.program_now through rules.acting_conductor: the newest
-    # registry row whose session is live); nobody live: the newest registry row (Meta's tenures) whose session
-    # History holds; UNKNOWN (a newer row's backend cannot be read): refused, never an older row.
     import oc_meta
-    from engine.meta import NoSuchProgram
-    from engine.meta.rules import ConductorStatus, acting_conductor
+    from engine.meta.rules import ConductorUnknown
     by_id = sessions_by_id(sessions)
+
+    def program_read():
+        with oc_meta.open_room() as room:
+            members, pages = oc_meta._room_pages(lambda cursor: room.program(
+                args.program, sessions=True, fresh=True, index_only=False, include_history=True, cursor=cursor))
+            first = pages[0]
+            error = next((p["error"] for p in pages if p.get("error")), None)
+            if error:
+                first = {**first, "error": error}
+            if (first.get("error") or {}).get("code") == "not_found":
+                raise LookupError((first.get("error") or {}).get("message") or "program not found")
+            holder = (first.get("data") or {}).get("holder") or {}
+            current = oc_meta._room_holder_verdict({**first, "data": holder}, args.program)
+            tenures = []
+            if current is None:
+                tenures, history_pages = oc_meta._room_pages(lambda cursor: room.tenures(
+                    f"program:{args.program}", cursor=cursor))
+                if any(p.get("error") for p in history_pages):
+                    raise ConductorUnknown(f"{args.program}: tenure coverage is unknown")
+            return current, members, tenures
+
     try:
-        view = await oc_meta.program_now(args.program)
-    except NoSuchProgram as error:
+        current, members, tenures = await asyncio.to_thread(program_read)
+    except (ConductorUnknown, LookupError) as error:
         raise SystemExit(f"{args.program}: {error} — use --sid") from None
-    reading = acting_conductor(view)
-    current, why = reading
-    if current is None and reading.status == ConductorStatus.UNKNOWN:
-        raise SystemExit(f"{args.program}: {why} — use --sid")
     historical = []
-    if not current or current["session"] not in by_id or args.worker:
+    if not current or current[0] not in by_id or args.worker:
         historical = history_only()
     history_by_id = sessions_by_id(historical)
-    sid = current["session"] if current else next(
-        (t["session"] for t in sorted(view.tenures, key=lambda t: int(t.get("number") or 0), reverse=True)
+    sid = current[0] if current else next(
+        (t["session"] for t in sorted(tenures, key=lambda t: int(t.get("number") or 0), reverse=True)
          if t.get("session") in history_by_id), None)
     if not sid:
-        raise SystemExit(f"{args.program}: no registry row has a live or History session (rows: {len(view.tenures)}) "
+        raise SystemExit(f"{args.program}: no registry row has a live or History session (rows: {len(tenures)}) "
                          "— use --sid")
     conductor = by_id.get(sid) or history_by_id.get(sid) or {'id': sid}
     if not args.worker:
         return [conductor]
-    workers = _pick_workers_for_conductor(conductor["id"], sessions + historical, args.worker, status)
+    pool = {s["id"]: s for s in sessions + historical}
+    canonical = {row["id"]: oc_meta._room_native(row, pool.get(row["id"])) for row in members}
+    canonical.update((s["id"], s) for s in historical if s["id"] not in canonical)
+    workers = _pick_workers_for_conductor(conductor["id"], list(canonical.values()), args.worker, status)
     if not workers:
         raise SystemExit(f"{conductor.get('title')}: no worker (child) sessions")
     return workers
