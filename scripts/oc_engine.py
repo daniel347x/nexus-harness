@@ -851,16 +851,19 @@ def answer(job: Job) -> dict:
 #   id=oc-engine@desk_health_reading,
 #   slice_labels=opc-engine,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only Desk health for the desk-health row: off until the exact live protocol, then one read snapshot counts non-legacy active, stalled and troubled deliveries and abandoned runs and reads the sweep heartbeat, and Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
+#   comment=Read-only Desk health for the desk-health row: off ONLY while the store file is missing, its engine_schema lacks desk, or the protocol is not exactly live; any other unreadable store (StoreError/SQLite/OSError) fails closed as ok false instead of off. One read snapshot counts non-legacy active, stalled and troubled deliveries and abandoned runs and reads the sweep heartbeat; Git's own record under nexus_data flags the retired memory/rulings and memory/desk-modes.yaml paths via ls-tree with a 5 s timeout, and missing nexus_data or a nonzero/OSError/timed-out Git check is a named problem, never 'retired paths absent'. Opens its own reader only when none is handed in, closes it, and never writes or opens a fallback store.,
 # ]
 def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
-    """The Desk's post-cutover health, read-only: quiet ``off`` until the exact live protocol; otherwise the sweep's
-    heartbeat, the deliveries that need it, the abandoned runs, and whether the retired Git paths still resolve.
+    """The Desk's post-cutover health, read-only: ``off`` only when the store is genuinely absent, pre-D-1 (its
+    ``engine_schema`` lacks ``desk``), or not at the exact live protocol; otherwise the sweep's heartbeat, the
+    deliveries that need it, the abandoned runs, and whether the retired Git paths still resolve.
 
     ``cfg`` (the memory config) supplies ``engine_store_path`` and ``nexus_data``; with no ``desk`` seam the reader
-    is opened here and closed. The retired-path guard asks Git only once the store records an archive commit, and a
-    path Git cannot resolve (or no git at all) reads as absent, never a raise. Nothing here writes: one read
-    snapshot, and the answer ``_job_verdict`` judges for the ``desk-health`` row.
+    is opened here and closed. Every other unreadable store fails closed (``ok: False``), never ``off``. The
+    retired-path guard asks Git only once the store records an archive commit: missing ``nexus_data``, a nonzero
+    ``git ls-tree`` exit, an ``OSError`` or a ``TimeoutExpired`` (``timeout=5``) appends a concrete problem and sets
+    ``ok: False``, while only an empty successful listing proves the retired paths absent. Nothing here writes: one
+    read snapshot, and the answer ``_job_verdict`` judges for the ``desk-health`` row.
     """
     if cfg is None:
         try:
@@ -871,12 +874,34 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
     at = int(time.time() * 1000) if now_ms is None else int(now_ms)
     owned = desk is None
     if owned:
+        import sqlite3
         from engine.desk import Desk
-        from engine.store import StoreError
+        from engine.store import Store, StoreError, WriteRefused, default_path
+        raw_path = (cfg or {}).get("engine_store_path")
         try:
-            desk = Desk.reader((cfg or {}).get("engine_store_path"))
-        except StoreError:      # the store is absent (or unopenable): the cutover cannot be live
+            store_path = (Path(raw_path) if raw_path else default_path()).expanduser().resolve()
+            exists = store_path.exists()
+        except OSError as error:
+            problem = f"Desk store path cannot be inspected ({type(error).__name__}: {error})"
+            return {"ok": False, "said": problem, "problems": [problem]}
+        if not exists:
             return {"off": "Desk cutover is not live yet"}
+        try:
+            desk = Desk.reader(raw_path)
+        except WriteRefused as error:
+            lacks_desk = False
+            try:
+                with Store.reader(raw_path) as st:
+                    lacks_desk = not bool(st.read("SELECT 1 FROM engine_schema WHERE name='desk'"))
+            except (StoreError, sqlite3.Error, OSError):
+                lacks_desk = False
+            if lacks_desk:
+                return {"off": "Desk cutover is not live yet"}
+            problem = f"Desk store cannot be read ({type(error).__name__}: {error})"
+            return {"ok": False, "said": problem, "problems": [problem]}
+        except (StoreError, sqlite3.Error, OSError) as error:
+            problem = f"Desk store cannot be read ({type(error).__name__}: {error})"
+            return {"ok": False, "said": problem, "problems": [problem]}
     try:
         from engine.desk import PROTOCOL_VERSION
         if desk.cutover_status() != (PROTOCOL_VERSION, "live"):
@@ -911,18 +936,28 @@ def desk_health_reading(*, cfg=None, desk=None, now_ms=None) -> dict:
         if abandoned_runs:
             problems.append(f"{abandoned_runs} abandoned run(s)")
         nexus_data = (cfg or {}).get("nexus_data")
-        if archive_commit and nexus_data and Path(nexus_data).is_dir():
-            for path in ("memory/rulings", "memory/desk-modes.yaml"):
+        if archive_commit:
+            if not nexus_data or not Path(nexus_data).is_dir():
+                problems.append(f"retired Git path check unreadable: nexus_data missing ({nexus_data!r})")
+            else:
                 try:
                     found = subprocess.run(
-                        ["git", "-C", str(nexus_data), "rev-parse", "--verify", "-q", "HEAD:" + path],
-                        capture_output=True, text=True)
-                    present = found.returncode == 0
-                except OSError:      # no git on this machine: the path is absent, never a raise
-                    present = False
-                if present:
-                    git_paths_present.append(path)
-                    problems.append(f"retired Git path still present: {path}")
+                        ["git", "-C", str(nexus_data), "ls-tree", "-z", "--name-only", "HEAD",
+                         "--", "memory/rulings", "memory/desk-modes.yaml"],
+                        capture_output=True, text=True, timeout=5)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    problems.append(f"retired Git path check unreadable ({type(error).__name__}: {error})")
+                else:
+                    if found.returncode != 0:
+                        err = " ".join((found.stderr or found.stdout or "").split())[:200]
+                        problems.append(
+                            f"retired Git path check failed (git ls-tree exit {found.returncode}"
+                            + (f": {err}" if err else "") + ")"
+                        )
+                    else:
+                        for path in (p for p in found.stdout.split("\x00") if p):
+                            git_paths_present.append(path)
+                            problems.append(f"retired Git path still present: {path}")
         return {"ok": not problems,
                 "said": "; ".join(problems) if problems else "Desk live, sweep healthy, retired Git paths absent",
                 "problems": problems, "sweep_heartbeat_ms": heartbeat, "active_work": active_work,
