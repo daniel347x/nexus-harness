@@ -54,7 +54,7 @@ from engine.store import Store, StoreError, WriteRefused
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
-OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc"}  # engine/<package>/ → the module its code writes as
+OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc", "mark": "mark"}  # engine/<package>/ → the module its code writes as
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -90,6 +90,25 @@ def test_alloc_package_registration_and_zero_json_selection():
     assert "alloc" in MODULES and OWNERS["alloc"] == "alloc"
     for path in python_files(ENGINE / "alloc"):
         assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
+
+
+def test_mark_package_registration_and_zero_json_extract(tmp_path):
+    from engine.mark import schema
+    from engine.store import MODULES
+    assert "mark" in MODULES and OWNERS["mark"] == "mark"
+    assert schema.SCHEMA_NAME == "mark"
+    for path in python_files(ENGINE / "mark"):
+        assert "json_extract" not in path.read_text(encoding="utf-8").lower(), path
+    assert foreign_writes(ENGINE) == []
+    with Store.open(tmp_path / "engine.sqlite3") as store:
+        schema.ensure(store)
+        store.schema("meta.mark_probe", ("CREATE TABLE IF NOT EXISTS meta_sessions(id TEXT PRIMARY KEY)",))
+        store.schema("seats.mark_probe", ("CREATE TABLE IF NOT EXISTS seats_mark_probe(id TEXT PRIMARY KEY)",))
+        for table in ("meta_sessions", "seats_mark_probe"):
+            with pytest.raises(WriteRefused), store.write("mark") as tx:
+                tx.execute(f"INSERT INTO {table}(id) VALUES ('forbidden')")
+        assert not store.read("SELECT * FROM meta_sessions")
+        assert not store.read("SELECT * FROM seats_mark_probe")
 
 
 def test_f2_retired_closure_readers_are_deleted_and_planted_import_bites(tmp_path):

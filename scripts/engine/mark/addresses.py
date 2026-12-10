@@ -1,0 +1,170 @@
+"""Canonical mark addresses and the bidirectional wire-key codec; no bare UUID is ever admitted on a live path."""
+from __future__ import annotations
+
+import hashlib
+import re
+
+from ..store import StoreError
+
+
+class MarkError(StoreError):
+    """Base domain error for mark work."""
+
+
+class MarkMigrationPendingError(MarkError):
+    """The one-time mark migration has not run; every live path fails closed until it has."""
+
+
+class MarkConflictError(MarkError):
+    """The caller's observed version is stale; nothing was written."""
+
+    def __init__(self, message: str, *, expected: int | None = None, actual: int | None = None):
+        super().__init__(message)
+        self.expected = expected
+        self.actual = actual
+
+
+class MarkAddressError(MarkError, ValueError):
+    """A malformed subject or address, or a bare UUID on a live path."""
+
+
+class MarkNotFoundError(MarkError, LookupError):
+    """A mutation whose target must already exist (keep never invents a star)."""
+
+
+class MarkParityError(MarkError):
+    """A legacy source did not verify, or could not be parsed."""
+
+
+UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+SID_RE = rf"(?:cc-{UUID_RE}(?:/agent-[A-Za-z0-9_-]{{1,256}})?|agy-{UUID_RE}|ses_[A-Za-z0-9]{{4,64}})"
+PART_RE = r"[A-Za-z0-9_-]{1,256}"
+VIEW_ID_RE = r"vw_[0-9a-f]{8,37}"
+PROGRAM_CORE_RE = r"[A-Z0-9]{3,16}"
+MODEL_RE = r"[^\s\x00-\x1f\x7f-\x9f/]+/[^\s\x00-\x1f\x7f-\x9f]+"
+
+_PROGRAM = re.compile(rf"^program:\[ap:({PROGRAM_CORE_RE})\]$")
+_SESSION = re.compile(rf"^session:({SID_RE})$")
+_TURN = re.compile(rf"^turn:({SID_RE})@({PART_RE})(?:/({PART_RE}))?$")
+_VIEW = re.compile(rf"^view:({VIEW_ID_RE})$")
+_MODEL = re.compile(rf"^model:({MODEL_RE})$")
+_SID = re.compile(rf"^{SID_RE}$")
+
+_NOTE_SUBJECT_PREFIX = {"turn": "turn:", "session": "session:", "view_saved": "view:",
+                        "view_recent": "view:", "program": "program:"}
+
+
+def _refuse(subject) -> MarkAddressError:
+    return MarkAddressError(f"not a canonical mark subject (bare UUIDs are ambiguous): {subject!r}")
+
+
+def backend_of_sid(sid: str) -> str:
+    """The one backend a prefixed session id names: cc- → claude, agy- → antigravity, ses_ → opencode."""
+    if not isinstance(sid, str) or not _SID.fullmatch(sid):
+        raise _refuse(sid)
+    if sid.startswith("cc-"):
+        return "claude"
+    if sid.startswith("agy-"):
+        return "antigravity"
+    if sid.startswith("ses_"):
+        return "opencode"
+    raise _refuse(sid)
+
+
+def validate_subject(subject: str) -> str:
+    """Admit exactly program:[ap:CORE], session:<prefixed sid>, turn:<prefixed sid>@<msg>[/<call>],
+    view:<view_id> or model:<provider>/<model>; anything else (a bare UUID included) is refused."""
+    if isinstance(subject, str):
+        for pattern in (_PROGRAM, _SESSION, _TURN, _VIEW, _MODEL):
+            if pattern.fullmatch(subject):
+                return subject
+    raise _refuse(subject)
+
+
+def subject_for_note(subject_kind: str, subject_id: str) -> str:
+    """The canonical subject a note of this kind and id lives under."""
+    prefix = _NOTE_SUBJECT_PREFIX.get(subject_kind) if isinstance(subject_kind, str) else None
+    if prefix is None:
+        raise MarkAddressError(f"not a note subject kind: {subject_kind!r}")
+    if not isinstance(subject_id, str) or not subject_id:
+        raise MarkAddressError(f"a note subject id is a non-empty string: {subject_id!r}")
+    return validate_subject(prefix + subject_id)
+
+
+def to_canonical(wire_key: str) -> str:
+    """The canonical subject for one wire key (program:CORE, session:backend:sid, item:backend:sid@msg[/call],
+    view:view_id, model:provider/model); any other shape is refused."""
+    if not isinstance(wire_key, str):
+        raise _refuse(wire_key)
+    if wire_key.startswith("program:"):
+        core = wire_key[len("program:"):]
+        if not re.fullmatch(PROGRAM_CORE_RE, core):
+            raise _refuse(wire_key)
+        return f"program:[ap:{core}]"
+    if wire_key.startswith("session:"):
+        backend, sep, sid = wire_key[len("session:"):].partition(":")
+        if not sep or backend != backend_of_sid(sid):
+            raise _refuse(wire_key)
+        return validate_subject("session:" + sid)
+    if wire_key.startswith("item:"):
+        backend, sep, item = wire_key[len("item:"):].partition(":")
+        sid, at, tail = item.partition("@")
+        if not sep or not at or not sid or not tail or backend != backend_of_sid(sid):
+            raise _refuse(wire_key)
+        return validate_subject(f"turn:{sid}@{tail}")
+    if wire_key.startswith("view:"):
+        return validate_subject(wire_key)
+    if wire_key.startswith("model:"):
+        return validate_subject(wire_key)
+    raise _refuse(wire_key)
+
+
+def to_wire(subject: str) -> str:
+    """The wire key for one canonical subject; the exact inverse of to_canonical."""
+    match = _PROGRAM.fullmatch(subject)
+    if match:
+        return f"program:{match.group(1)}"
+    match = _SESSION.fullmatch(subject)
+    if match:
+        sid = match.group(1)
+        return f"session:{backend_of_sid(sid)}:{sid}"
+    match = _TURN.fullmatch(subject)
+    if match:
+        sid, message, call = match.group(1), match.group(2), match.group(3)
+        return f"item:{backend_of_sid(sid)}:{sid}@{message}" + (f"/{call}" if call else "")
+    if _VIEW.fullmatch(subject) or _MODEL.fullmatch(subject):
+        return subject
+    raise _refuse(subject)
+
+
+def round_reads_range(prefixed_sid: str) -> tuple[str, str]:
+    """The half-open turn-subject range one session's round reads scan (ord('@') == 64, ord('A') == 65)."""
+    if not isinstance(prefixed_sid, str) or not _SID.fullmatch(prefixed_sid):
+        raise _refuse(prefixed_sid)
+    return f"turn:{prefixed_sid}@", f"turn:{prefixed_sid}A"
+
+
+def parse_legacy_view_key(raw_key: str) -> tuple[str, str]:
+    """One legacy view key as (root_kind, root_ref); used only by the importer (binding A1: the trail card
+    never decides root_kind). Strip at most one leading ``view:`` before parsing."""
+    if not isinstance(raw_key, str):
+        raise MarkParityError(f"unparseable legacy view key: {raw_key!r}")
+    text = raw_key[5:] if raw_key.startswith("view:") else raw_key
+    if text.startswith("view:"):
+        raise MarkParityError(f"unparseable legacy view key: {raw_key!r}")
+    match = re.fullmatch(r"(node|subtree|dock):ap:([A-Za-z0-9]{3,16})", text)
+    if match:
+        return match.group(1), f"[ap:{match.group(2).upper()}]"
+    match = re.fullmatch(r"(node|subtree|dock):hex:([0-9a-fA-F]{8})", text)
+    if match:
+        return match.group(1), match.group(2).lower()
+    match = re.fullmatch(r"pick:(dock|group|parcel|estate):([0-9a-zA-Z_-]{1,64})", text)
+    if match:
+        return match.group(1), f"pick:{match.group(1)}:{match.group(2)}"
+    raise MarkParityError(f"unparseable legacy view key: {raw_key!r}")
+
+
+def legacy_view_id(root_kind: str, root_ref: str) -> str:
+    """The deterministic opaque view id one legacy (root_kind, root_ref) imports as."""
+    digest = hashlib.sha256(f"{root_kind}:{root_ref}".encode("utf-8")).hexdigest()[:16]
+    return "vw_" + digest
