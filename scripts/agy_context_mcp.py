@@ -22,13 +22,48 @@ DESCRIPTION = (
 
 
 # @beacon[
+#   id=opc-neon-host@project_model_context_report,
+#   slice_labels=opc-neon-host,
+#   kind=ast,
+#   comment=Pure MCP-only context projection: omit delivered pending rows without errors and internal source paths or digests; keep incomplete evidence and host qualification unchanged without mutating the shared report or stored cards.,
+# ]
+def project_model_context_report(report):
+    """Slim model output only; host reports, stored evidence and completion facts stay intact."""
+    projected = dict(report)
+    source = report.get('source')
+    if isinstance(source, dict):
+        omitted = {'path', 'artifact_root', 'capture_path', 'file_identity',
+                   'prefix_sha256', 'tail_sha256'}
+        # Only equal top-level copies are redundant; a differing identity stays visible.
+        omitted.update(key for key in ('native_session_id', 'generation', 'context_epoch')
+                       if key in report and source.get(key) == report[key])
+        projected['source'] = {key: value for key, value in source.items() if key not in omitted}
+    delivery = report.get('delivery')
+    if isinstance(delivery, dict):
+        rows = delivery.get('results') or []
+        known_ids = [row['result_id'] for row in rows if isinstance(row, dict) and 'result_id' in row]
+        # Host compact rows are required incomplete results. A delivered row only
+        # enters that inventory because observation_pending qualifies the whole turn.
+        kept = [row for row in rows if not isinstance(row, dict) or
+                row.get('state') != 'delivered' or not row.get('observation_pending') or
+                (row.get('original_error') or {}).get('state') == 'error']
+        incomplete = [row['result_id'] for row in kept if isinstance(row, dict) and 'result_id' in row]
+        # The host pairs ids and rows. Preserve any unpaired id rather than
+        # silently declaring missing evidence complete in an unexpected report.
+        incomplete.extend(rid for rid in delivery.get('incomplete_result_ids', []) if rid not in known_ids)
+        projected['delivery'] = {**delivery, 'results': kept, 'incomplete_result_ids': incomplete,
+                                 'required_incomplete': bool(incomplete)}
+    return projected
+
+
+# @beacon[
 #   id=opc-neon-host@handle,
 #   slice_labels=opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=One explicit bound context_status tool call sends one host context request; initialize, ping and tools/list stay local, and an idle context MCP process does not poll the host or accept a model-selected session identity.,
+#   comment=One bound context_status call requests the host report and applies the pure model-only projection to both text and structured output; host reports and cards stay untouched, local protocol methods never poll, and the model cannot select another identity.,
 # ]
 def handle(message, bound, socket, *, call=None):
-    """Reuse the existing framing and host Client; no model-supplied identity selection."""
+    """Request one bound host report and project both MCP payloads without changing its input."""
     if not isinstance(message, dict) or 'id' not in message:
         return None
     identity, method = message.get('id'), message.get('method')
@@ -55,6 +90,7 @@ def handle(message, bound, socket, *, call=None):
             report = call('antigravity', operation='context', **bound)
         else:
             report = Client(socket).call('antigravity', operation='context', connect_wait=True, **bound)
+        report = project_model_context_report(report)
         text = json.dumps(report, ensure_ascii=False)
         return {'jsonrpc': '2.0', 'id': identity,
                 'result': _text_result(text, is_error=not report.get('ok', False), structured=report)}
