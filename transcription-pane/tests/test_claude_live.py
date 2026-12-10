@@ -343,29 +343,47 @@ class LiveTests(unittest.TestCase):
         self.assertEqual(inventory['host']['state'], 'not-answering')
         self.assertEqual(inventory['sessions'][0]['executionId'], EX)
 
-    def test_inventory_row_carries_last_context_from_the_host_record_only(self):
-        generation = self.host.record.get('generation')
-        usage = {'input_tokens': 10, 'cache_read_input_tokens': 400000, 'cache_creation_input_tokens': 19990, 'output_tokens': 5}
-        self.host.record.update(last_completed_model_call={'generation': generation, 'usage': usage, 'model': 'claude-opus-5-5',
-                                                           'measured_at': 1793000000.5},
-                                context_windows={'claude-opus-5-5': 1000000})
-        # The list never reads a transcript or raw stream for it.
-        with patch.object(self.reader, '_host_context_windows', side_effect=AssertionError('stream read')), \
-                patch.object(self.reader.history, 'context_readout_for_uuid', side_effect=AssertionError('transcript read')):
+    def test_inventory_row_carries_last_context_from_the_card_context_only(self):
+        measured_at = 1793000000.5
+        context = {
+            'state': 'measured', 'generation': self.host.record['generation'],
+            'occupancy_tokens': 420000, 'window_tokens': 1000000, 'measured_at': measured_at,
+            'model': 'claude-opus-5-5', 'message_id': 'msg_1', 'source': 'claude_host',
+            'reason': None, 'planning_reference': None, 'advisory': None,
+        }
+        holder = {'context': context}
+        original_card_row = self.host._card_row
+
+        def card_row(version):
+            row = original_card_row(version)
+            row['card1']['context'] = copy.deepcopy(holder['context'])
+            return row
+
+        self.host._card_row = card_row
+        self.host.record['context'] = dict(context)
+        # The list reads the one card/1.context carrier: never a transcript or raw stream.
+        with patch.object(self.reader.history, 'context_readout_for_uuid',
+                          side_effect=AssertionError('transcript read')):
             code, _, inventory = self.request('/api/claude/sessions?role=Manager')
         self.assertEqual(code, 200, inventory)
-        self.assertEqual(inventory['sessions'][0]['lastContext'], {'tokens': 420000, 'window': 1000000, 'at': 1793000000.5})
-        self.host.record['context_windows'] = {}
+        self.assertEqual(inventory['sessions'][0]['lastContext'],
+                         {'tokens': 420000, 'window': 1000000, 'at': measured_at})
+        # A measured figure without a positive window still carries its tokens.
+        context['window_tokens'] = None
+        self.host.record['context'] = dict(context)
         code, _, inventory = self.request('/api/claude/sessions?role=Manager')
-        self.assertEqual(inventory['sessions'][0]['lastContext']['window'], 1000000, 'a window learned from an earlier list read')
-        self.reader.history.known_windows.clear()
+        self.assertEqual(inventory['sessions'][0]['lastContext'],
+                         {'tokens': 420000, 'window': None, 'at': measured_at})
+        # Neon compaction (state unknown) clears the figure immediately.
+        context.update(state='unknown', occupancy_tokens=None, measured_at=None,
+                       reason='context epoch advanced')
+        self.host.record['context'] = dict(context)
         code, _, inventory = self.request('/api/claude/sessions?role=Manager')
-        self.assertIsNone(inventory['sessions'][0]['lastContext']['window'], 'no recorded or learned window: tokens only')
-        self.host.record['last_completed_model_call'] = {**self.host.record['last_completed_model_call'], 'generation': generation - 1}
+        self.assertNotIn('lastContext', inventory['sessions'][0], 'an unknown state is never a stale figure')
+        # A pruned or never-called row carries no figure either.
+        holder['context'] = None
+        self.host.record['context'] = None
         code, _, inventory = self.request('/api/claude/sessions?role=Manager')
-        self.assertNotIn('lastContext', inventory['sessions'][0], 'a previous generation is never borrowed')
-        self.host.record['last_completed_model_call'] = None
-        code, _, inventory = self.request('/api/claude/sessions')
         self.assertNotIn('lastContext', inventory['sessions'][0])
 
     def test_u10_window_is_read_once_per_fresh_inventory_never_per_member_or_page(self):
@@ -1012,77 +1030,71 @@ class LiveTests(unittest.TestCase):
 
     def test_events_carry_the_measured_context_and_raw_source_progress(self):
         base = Path(self.temp.name)
-        (base / '-fixture').mkdir()
-        transcript = base / '-fixture' / (UUID + '.jsonl')
-        transcript.write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
-            'timestamp': '2026-10-14T19:13:03.797Z',
-            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
-                'input_tokens': 2, 'cache_read_input_tokens': 293869,
-                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
         run = base / UUID / 'g000001'
         run.mkdir(parents=True)
-        result = (json.dumps({'type': 'result', 'subtype': 'success',
-                              'modelUsage': {'claude-opus-5-5': {'contextWindow': 1000000,
-                                                                 'outputTokens': 62}}}) + '\n').encode()
-        stdout = result + b'x' * 4096
+        stdout = b'x' * 4096
         (run / 'stdout.bin').write_bytes(stdout)
         (run / 'stdin.bin').write_bytes(b'y' * 1024)
         self.host.record['run_dir'] = str(run)
-        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
-            '2026-10-14T17:00:00+00:00').timestamp()  # this generation started before its last call
+        measured_at = datetime.fromisoformat('2026-10-14T19:13:03.797+00:00').timestamp()
+        context = {
+            'state': 'measured', 'generation': self.host.record['generation'],
+            'occupancy_tokens': 294246,  # output 1293 is never occupancy
+            'window_tokens': 1000000, 'measured_at': measured_at,
+            'model': 'claude-opus-5-5', 'message_id': 'msg_1', 'source': 'claude_host',
+            'reason': None, 'planning_reference': None, 'advisory': None,
+        }
+        self.host.record['context'] = dict(context)
+        original_card_row = self.host._card_row
+
+        def card_row(version):
+            row = original_card_row(version)
+            row['card1']['context'] = copy.deepcopy(context)
+            return row
+
+        self.host._card_row = card_row
         self.host.user('hello')
         page = self.page(self.address())
         readout = page['contextReadout']
         self.assertEqual(readout['state'], 'measured')
         self.assertEqual(readout['occupancy_tokens'], 294246)  # output 1293 is never occupancy
-        self.assertEqual(readout['window_tokens'], 1000000)    # the CLI's own modelUsage window
-        self.assertAlmostEqual(readout['fraction_used'], 0.294246)
-        self.assertEqual(readout['timestamp'], '2026-10-14T19:13:03.797Z')
-        self.assertAlmostEqual(readout['measured_at'],
-                               datetime.fromisoformat('2026-10-14T19:13:03.797+00:00').timestamp(), places=3)
-        self.assertEqual(readout['identity'], {'execution_id': EX, 'generation': self.host.record['generation'],
-                                               'uuid': UUID, 'role': 'Manager'})
-        self.assertEqual(readout['source'], 'native-transcript')
+        self.assertEqual(readout['window_tokens'], 1000000)
+        self.assertAlmostEqual(readout['measured_at'], measured_at, places=3)
+        self.assertEqual((readout['model'], readout['message_id']), ('claude-opus-5-5', 'msg_1'))
+        self.assertEqual(readout['source'], 'claude_host')
+        self.assertIsNone(readout.get('fraction_used'))
         progress = page['sourceProgress']
         self.assertEqual((progress['kind'], progress['sourceBytes']), ('host-raw', len(stdout) + 1024))
         self.assertGreater(progress['indexedBytes'], 0)
-        # A newly completed call updates the figure on the next delta page.
-        with transcript.open('a') as stream:
-            stream.write(json.dumps({'type': 'assistant', 'sessionId': UUID,
-                'timestamp': '2026-10-14T19:16:04.917Z',
-                'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
-                    'input_tokens': 2, 'cache_read_input_tokens': 296879,
-                    'cache_creation_input_tokens': 1994, 'output_tokens': 5}}}) + '\n')
-        delta = self.page({'sessionRef': page['sessionRef'], 'scopeRef': page['scopeRef'], 'cursor': page['deltaCursor']})
-        self.assertEqual(delta['contextReadout']['occupancy_tokens'], 298875)
-        self.assertGreater(delta['contextReadout']['measured_at'], readout['measured_at'])
         # The phone Context view's read: a fresh page that starts past the last row carries the
         # same figure, the same exact execution and no rows.
         phone = self.page({**self.address(), 'fromSeq': 2**53 - 1})
         self.assertEqual((phone['events'], phone['executionId'], phone['role']), ([], EX, 'Manager'))
-        self.assertEqual(phone['contextReadout']['occupancy_tokens'], 298875)
+        self.assertEqual(phone['contextReadout']['occupancy_tokens'], 294246)
         self.assertEqual(phone['contextReadout']['window_tokens'], 1000000)
 
-    def test_measured_tokens_survive_a_stream_without_a_reported_window(self):
-        base = Path(self.temp.name)
-        (base / '-fixture').mkdir()
-        (base / '-fixture' / (UUID + '.jsonl')).write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
-            'timestamp': '2026-10-14T19:13:03.797Z',
-            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
-                'input_tokens': 2, 'cache_read_input_tokens': 293869,
-                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
-        run = base / UUID / 'g000001'
-        run.mkdir(parents=True)
-        (run / 'stdout.bin').write_bytes(b'no result frame yet\n')
-        self.host.record['run_dir'] = str(run)
-        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
-            '2026-10-14T17:00:00+00:00').timestamp()
+    def test_measured_tokens_survive_a_context_without_a_reported_window(self):
+        context = {
+            'state': 'measured', 'generation': self.host.record['generation'],
+            'occupancy_tokens': 294246, 'window_tokens': None, 'measured_at': 1792000000.0,
+            'model': 'claude-opus-5-5', 'message_id': 'msg_2', 'source': 'claude_host',
+            'reason': None, 'planning_reference': None, 'advisory': None,
+        }
+        self.host.record['context'] = dict(context)
+        original_card_row = self.host._card_row
+
+        def card_row(version):
+            row = original_card_row(version)
+            row['card1']['context'] = copy.deepcopy(context)
+            return row
+
+        self.host._card_row = card_row
         self.host.user('hello')
         readout = self.page(self.address())['contextReadout']
         self.assertEqual(readout['state'], 'measured')
         self.assertEqual(readout['occupancy_tokens'], 294246)  # the number is never erased
         self.assertIsNone(readout['window_tokens'])            # an unobserved window stays unknown
-        self.assertIsNone(readout['fraction_used'])
+        self.assertIsNone(readout.get('fraction_used'))
 
     def test_the_generation_cutoff_uses_launch_stamp_then_launch_json_mtime(self):
         base = Path(self.temp.name)
@@ -1098,65 +1110,83 @@ class LiveTests(unittest.TestCase):
         self.assertIsNone(ClaudeFacade._host_generation_cutoff({'run_dir': str(base / UUID / 'g000001')}))
         self.assertIsNone(ClaudeFacade._host_generation_cutoff({'run_dir': 'relative/path'}))
 
-    def test_a_matching_generation_host_call_wins_over_the_transcript(self):
-        base = Path(self.temp.name)
-        run = base / UUID / 'g000001'
-        run.mkdir(parents=True)
-        self.host.record['run_dir'] = str(run)
-        self.host.record['context_windows'] = {'claude-opus-5-5': 1000000}
-        self.host.record['last_completed_model_call'] = {
-            'usage': {'input_tokens': 2, 'cache_read_input_tokens': 296879,
-                      'cache_creation_input_tokens': 1994, 'output_tokens': 5},
-            'model': 'claude-opus-5-5', 'message_id': 'msg_1', 'generation': self.host.record['generation'],
-            'measured_at': 1792005364.917, 'source': 'host completed assistant model-call usage'}
+    def test_a_measured_generation_context_wins_and_a_foreign_generation_is_unknown(self):
+        context = {
+            'state': 'measured', 'generation': self.host.record['generation'],
+            'occupancy_tokens': 298875, 'window_tokens': 1000000, 'measured_at': 1792005364.917,
+            'model': 'claude-opus-5-5', 'message_id': 'msg_1', 'source': 'claude_host',
+            'reason': None, 'planning_reference': {'tokens': 900000},
+            'advisory': {'target_fraction': 0.8, 'fraction_used': 0.33},
+        }
+        self.host.record['context'] = dict(context)
+        original_card_row = self.host._card_row
+
+        def card_row(version):
+            row = original_card_row(version)
+            row['card1']['context'] = copy.deepcopy(context)
+            return row
+
+        self.host._card_row = card_row
         self.host.user('hello')
         readout = self.page(self.address())['contextReadout']
         self.assertEqual(readout['state'], 'measured')
         self.assertEqual(readout['occupancy_tokens'], 298875)
-        self.assertEqual(readout['window_tokens'], 1000000)  # the host-recorded window is preferred
-        self.assertEqual(readout['source'], 'host completed assistant model-call usage')
-        self.assertEqual(readout['message_id'], 'msg_1')
-        # A snapshot from another generation is never borrowed, and an unknown cutoff refuses.
-        self.host.record['last_completed_model_call'] = {**self.host.record['last_completed_model_call'],
-                                                        'generation': self.host.record['generation'] + 1}
-        self.host.record.pop('context_generation_started_at', None)
+        self.assertEqual(readout['window_tokens'], 1000000)  # the recorded window is used as it stands
+        self.assertEqual((readout['model'], readout['message_id']), ('claude-opus-5-5', 'msg_1'))
+        self.assertEqual(readout['source'], 'claude_host')
+        self.assertEqual(readout['planning_reference'], {'tokens': 900000})
+        self.assertEqual(readout['advisory'], {'target_fraction': 0.8, 'fraction_used': 0.33})
+        # A context recorded for another generation is never borrowed.
+        context['generation'] = self.host.record['generation'] + 1
+        self.host.record['context'] = dict(context)
         page = self.page(self.address())
         self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
-                         ('unavailable', 'no matching-generation host call and the generation cutoff is unknown'))
+                         ('unknown', 'no measured model call in current generation'))
+        self.assertIsNone(page['contextReadout']['occupancy_tokens'])
 
-    def test_absent_or_call_free_transcripts_are_honest_unknowns_that_never_break_the_page(self):
-        self.host.record['context_generation_started_at'] = 1792000000.0
+    def test_an_absent_or_unknown_context_is_an_honest_unknown_that_never_breaks_the_page(self):
+        holder = {'context': None}
+        original_card_row = self.host._card_row
+
+        def card_row(version):
+            row = original_card_row(version)
+            row['card1']['context'] = copy.deepcopy(holder['context'])
+            return row
+
+        self.host._card_row = card_row
+        self.host.record['context'] = None
         self.host.user('hello')
         page = self.page(self.address())
         readout = page['contextReadout']
         self.assertEqual((readout['state'], readout['reason']),
-                         ('unavailable', 'no native transcript found for this session yet'))
+                         ('unknown', 'no measured model call in current generation'))
         self.assertIsNone(readout['occupancy_tokens'])
-        self.assertEqual(readout['identity']['execution_id'], EX)
+        self.assertEqual(readout['source'], 'claude_host')
         self.assertTrue(page['events'])
-        # A transcript that exists but has no completed call yet says exactly that.
-        base = Path(self.temp.name)
-        (base / '-fixture').mkdir(exist_ok=True)
-        (base / '-fixture' / (UUID + '.jsonl')).write_text(
-            json.dumps({'type': 'user', 'sessionId': UUID, 'uuid': 'u1'}) + '\n')
+        # A recorded unknown (Neon compaction) says exactly its own reason and erases no page.
+        holder['context'] = {
+            'state': 'unknown', 'generation': self.host.record['generation'],
+            'occupancy_tokens': None, 'window_tokens': None, 'measured_at': None,
+            'model': None, 'message_id': None, 'source': 'claude_host',
+            'reason': 'context epoch advanced', 'planning_reference': None, 'advisory': None,
+        }
+        self.host.record['context'] = dict(holder['context'])
         page = self.page(self.address())
         self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
-                         ('unavailable', 'no completed model call yet in this generation'))
+                         ('unknown', 'context epoch advanced'))
 
-    def test_a_launch_cutoff_never_borrows_the_previous_generations_call(self):
-        base = Path(self.temp.name)
-        (base / '-fixture').mkdir()
-        (base / '-fixture' / (UUID + '.jsonl')).write_text(json.dumps({'type': 'assistant', 'sessionId': UUID,
-            'timestamp': '2026-10-14T19:13:03.797Z',
-            'message': {'role': 'assistant', 'model': 'claude-opus-5-5', 'stop_reason': 'end_turn', 'usage': {
-                'input_tokens': 2, 'cache_read_input_tokens': 293869,
-                'cache_creation_input_tokens': 375, 'output_tokens': 1293}}}) + '\n')
-        self.host.record['context_generation_started_at'] = datetime.fromisoformat(
-            '2026-10-14T19:20:00+00:00').timestamp()
+    def test_a_foreign_generation_context_is_never_borrowed(self):
+        self.host.record['context'] = {
+            'state': 'measured', 'generation': self.host.record['generation'] - 1,
+            'occupancy_tokens': 294246, 'window_tokens': 1000000, 'measured_at': 1792000000.0,
+            'model': 'claude-opus-5-5', 'message_id': 'msg_0', 'source': 'claude_host',
+            'reason': None, 'planning_reference': None, 'advisory': None,
+        }
         self.host.user('hello')
         page = self.page(self.address())
         self.assertEqual((page['contextReadout']['state'], page['contextReadout']['reason']),
-                         ('unavailable', 'no completed model call yet in this generation'))
+                         ('unknown', 'no measured model call in current generation'))
+        self.assertIsNone(page['contextReadout']['occupancy_tokens'])
 
 
 
