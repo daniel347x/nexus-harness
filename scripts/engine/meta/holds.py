@@ -35,7 +35,7 @@ BASE_REF = "retained base"       # a base claim's reference (one per session; th
 #   id=engine-meta-holds@decider,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=The typed decider recorded beside a close's, a forget's or a hold release's proof (E7O4O0 §2.6, P3 §4.4; CF-08's session kind, the engine's keeper): {kind, ref, attested} with kind from DECIDER_KINDS, ref one short scalar reference (the rule and its grace, the seat's card, the session that asked, the trim plan) or None, and attested a bool, true only where the host proved the caller; anything else is refused (ValueError), so a decider is never prose.,
+#   comment=Build and validate the typed decider recorded beside a close, forget, or hold-release proof: {kind, ref, attested} with kind in DECIDER_KINDS, ref one short scalar reference or None, and attested bool (true only where the host proved the caller); raises ValueError on invalid shapes so deciders are never prose.,
 # ]
 def decider(kind: str, ref=None, attested: bool = False) -> dict:
     """``{"kind", "ref", "attested"}``: who decided a close, a forget or a hold's release (``DECIDER_KINDS``), what
@@ -67,7 +67,7 @@ def is_decider(value) -> bool:
 #   id=engine-meta-holds@claims_of,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=E7O4O0 §3.3's claims as Program Core reads them for one session, from facts Meta holds: a standing tenure (the role Seats says it holds), a registered base (stamped lifetime class base and still a value in the seat-base map, P3 E1.4: leaving the map ends it) and an armed watch (open Switchboard watches it owns). Each claim is {class, session, ref, expiry None, admitted False}; the hold step (plan, Meta.admit_holds) admits tenure and base claims only.,
+#   comment=Compute Program Core's claims for one session from Meta facts: a standing tenure (Seats holder), a registered base (lifetime class base present in the seat-base map), and an armed watch (open Switchboard watches owned). Each claim returns {class, session, ref, expiry: None, admitted: False}; Meta.admit_holds admits tenure and base claims only.,
 # ]
 def claims_of(session: str, *, role: str | None = None, lifetime_class: str | None = None,
               watches: int = 0, base_registered: bool = False) -> list[dict]:
@@ -113,7 +113,7 @@ def _seen_key(session: str, cls: str, ref) -> str:
 #   id=engine-meta-holds@plan,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=P3 E1.5's hold step, pure (FA Q6): from live claims ({session: [claim]}; an ended claim carries its record), the holds each card shows ({session: {holds, close, closed}}) and last pass's orphan candidates, → HoldPlan(admit tenure then base, never watch; release a tenure or base hold whose claim ended with a record; orphaned a tenure or base hold whose claim is gone with no record on this pass and the one before, named once; seen). stays holds are never released or orphaned; closed or closing cards are skipped with their candidates kept.,
+#   comment=Pure hold-reconciliation planner: from live claims (ended claims carrying their record), current card holds, and prior pass's orphan candidates, returns HoldPlan (admit tenure then base, never watch; release tenure/base holds whose claim ended with a record; flag tenure/base holds missing without a record for two consecutive passes as orphaned). Never releases or orphans stays holds; skips closed or closing cards.,
 # ]
 def plan(claims: dict, held: dict, seen: dict, now: float) -> HoldPlan:
     """The hold step for one pass (P3 [ap:Y1I5DT] E1.5). ``claims``: ``{session: [claim]}`` as ``claims_of`` reads them,

@@ -834,7 +834,7 @@ class SourceStore:
     #   id=opc-source@materialize,
     #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/. Refetches and retries once if a pooled blob vanishes before os.link (S11.2), and stamps the tree's manifest mtime to now before returning (S11.1).,
+    #   comment=Atomically materializes one exact Git commit into /var/lib/opencode-companion/runtime using a lock-free hard-linked blob pool (NEXUS scoped to workflowy-glimpse-cache) and declared live-data symlinks for scripts/.oc_config.json and packages/. Refetches and retries once if a pooled blob vanishes before os.link, and stamps the tree's manifest mtime to now before returning.,
     # ]
     def materialize(self, repository: str, commit: str) -> PublishedSource:
         checkout = self._checkout_for(repository)
@@ -1044,7 +1044,7 @@ class SourceStore:
     #   id=opc-source@prune_worktrees,
     #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Reclaims merged, clean (or __pycache__/.pytest_cache-only) git worktrees under ~/oc-worktrees (or E: on Sundays) whose folder name carries a program AP core sealed >= 7 days in oc_seal_ledger.read, via unforced git worktree remove and git branch -d; never touches symlink targets, and counts/reports kept and unknown folders with largest unknown folders for census detail (P4 §11d S11.5).,
+    #   comment=Reclaims merged, clean (or __pycache__/.pytest_cache-only) git worktrees under ~/oc-worktrees (or E: on Sundays) whose folder name carries a program AP core sealed >= 7 days in oc_seal_ledger.read, via unforced git worktree remove and git branch -d; never touches symlink targets, and counts/reports kept and unknown folders with largest unknown folders for census detail.,
     # ]
     def prune_worktrees(
         self,
@@ -1232,7 +1232,7 @@ class SourceStore:
     #   id=opc-source@prune,
     #   slice_labels=opc-runtime-code,opc-stores,
     #   kind=ast,
-    #   comment=Daily runtime-source pruner under non-blocking flock on runtime/.prune.lock (P4 §11d S11.1): gates pruning until host health.implemented advertises context_tool_rebind and App /api/pane-quiet carries S11.4 commit 1d0394b2 (then latches); keeps trees resolved within 24 h, named by any live user process /proc/<pid>/cmdline or cwd (companion and NEXUS), or named by ~/.config/opencode/opencode.json plugins; removes other trees via rename-to-.pruning, second manifest-mtime inode check (rename back if touched unless replaced), then delete; reaps orphaned .pruning-/.staging- folders (>1 h, dead PID); prunes single-link blobs with ctime > 24 h last; optionally runs prune_worktrees and atomically writes runtime-prune/status.json.,
+    #   comment=Daily runtime-source pruner under non-blocking flock on runtime/.prune.lock: gates pruning until host health.implemented advertises context_tool_rebind and App /api/pane-quiet carries its required quiet-endpoint commit (then latches); keeps trees resolved within 24 h, named by any live user process /proc/<pid>/cmdline or cwd (companion and NEXUS), or named by ~/.config/opencode/opencode.json plugins; removes other trees via rename-to-.pruning, second manifest-mtime inode check, then delete; reaps orphaned .pruning-/.staging- folders (>1 h, dead PID); prunes single-link blobs with ctime > 24 h last; optionally runs prune_worktrees and atomically writes runtime-prune/status.json.,
     # ]
     def prune(
         self,

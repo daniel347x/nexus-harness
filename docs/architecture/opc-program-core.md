@@ -7,13 +7,11 @@ Core records about a session (its lifetime class, its claims, its close and its
 forgetting). Native execution and reaping remain separate: see
 [seat lifecycle](opc-seat-lifecycle.md) and [durable conversation rows](opc-rows.md).
 
-Grounded against companion main `63467c22` (U05's Program Core half included; the
-creator rollout as refreshed against `b8c3e2ad`) and NEXUS main `f7d292f3`.
-These are source facts, not an attestation of the code loaded by resident services.
-W1-A adds the lifecycle projection and read-only Room facade below on `erd/w1-a`; W1-F1
-adds the orthogonal assessment, the fail-closed holder check and the health answer;
-integration and activation remain separate. The promoted [data inventory](opc-data-map.md)
-retains its dated pre-build baseline.
+Grounded against committed companion `origin/main` `a0cbe1d4` (including the lifecycle
+projection, orthogonal assessment, fail-closed `Room.holds`, read-only `Room` facade,
+`opc-room-api` caller migrations, and NEXUS birth metadata). These are source facts, not
+an attestation of the code loaded by resident services. The [data map](opc-data-map.md)
+reflects the same `a0cbe1d4` baseline.
 
 ## The independent facts
 
@@ -115,11 +113,11 @@ and `program` gains `--running`. `Room.sessions(running=True)` selects
 paths. `Room.holds` is fail-closed: `data.ok` is `None` (exit 5) whenever coverage or
 holder authority is unknown, and it never falls back to Workflowy registry YAML.
 `Room.health` reports the keeper heartbeat, standing-role `holder_gone` versus
-`duty_late`, watch backlog and the W1-G close/release slots, strictly read-only
-(`ensure()` and host RPC never run). `session_kinds.catalog()` is one immutable catalog
-over the single cache; `rules.worked_at` calls it once (0 stats with no members, 1
-otherwise). `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness that W1-F2
-consumers will use.
+`duty_late`, watch backlog and reserved close/release/durability slots (currently null),
+strictly read-only (`ensure()` and host RPC never run). `session_kinds.catalog()` is one
+immutable catalog over the single cache; `rules.worked_at` calls it once (0 stats with no
+members, 1 otherwise). `proc_witness` is the shared stdlib `/proc/<pid>/stat` witness
+helper (not yet wired into launch/preflight callers on `a0cbe1d4`).
 `Meta.program(sessions=True)` exposes optional same-snapshot `session_views` while
 preserving the legacy member-ID tuple. Room uses these for fresh, cold and History
 member pages, so a pruned worker keeps its History metadata and `ended` / `trimmed`
@@ -148,7 +146,7 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | `in_flight` socket, `session_id`, status | Conductor or bookkeeping state phases | `project_state`, start reconciliation; legacy steer placement | Structured authored YAML; steer uses regex and agent matching | Assignment and accepted start evidence, not present runtime activity |
 | `DISPATCHED`, `RESULT`, `PARTIAL` in a title | Socket author and result author | Historical kind classifier and bookkeeping row classifier | Anchored text fallback | Legacy artifact classification; not Meta's landing test |
 | `## Result`, `## PARTIAL`, `## Continuation` | Worker note write | `read_landing`, `leg_status`, `socket_marks`, socket doorbells | Literal headings outside fences | A current report marker; no content completeness, success or runtime ownership proof |
-| A landing's `execution_id` / `message_uuid` header | The landing author; Neon's Result line from `oc_agy.result_boundary` | `rules.landing_attribution`, `_judge_landing`, `_reattribute` | Typed header lines after the heading, outside fences | Which episode a landing belongs to (`attributed: named`) |
+| A landing's `execution_id` / `message_uuid` header | The landing author; result boundary line from `oc_landing.result_boundary` | `rules.landing_attribution`, `_judge_landing`, `_reattribute` | Typed header lines after the heading, outside fences | Which episode a landing belongs to (`attributed: named`) |
 | Socket wait's two unchanged reads | `oc_socket_wait.watch` observations | ID-less socket doorbell | Repeated note text equality | Observational quiet, not a transactional completion acknowledgement |
 | `gate_record.artifact` and status | Artifact author | Bookkeeping `_Tree.record_row`; historical kind inference | Parsed record; anchored title fallback when absent | Artifact class / authored status, not a native turn-end receipt |
 | `record_kind` and `refs` | Creator arguments to NEXUS | NEXUS journal birth writer; Program Core `birth_rows` | Typed arguments; shape checked by NEXUS | Supplied creation / identity metadata, not a later Result append |
@@ -160,9 +158,9 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | `session.closed`, `session.forgotten`, `session.captured` | `Meta._plan`, `_forgotten_outside_history`, hourly `_history_facts` | `engine_events` readers | Typed event with `holds.decider` `{kind, ref}` | Who closed or forgot a session, as the card or History records it; `unknown` when neither does |
 | Claims: tenure, base, watch | `holds.claims_of` over index rows, Seats' holders and owned watches | `Meta.claims` | Typed claim, `admitted: False` | That a session should stay; not a hold until its owner admits it |
 | Feed cursor, source coverage and program version | `Meta.step` / `index`; keeper heartbeat | Meta readers | Typed database / coverage fields | What feeds were observed; not a per-session, all-stores completion receipt |
-| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`; W1-F2 consumers | One pure dict in six groups | Each fact separately; never a coarse boolean or a second FSM |
-| Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)`, W1-F2 consumers | Frozen set | Which phases are live; an unknown card is never live |
-| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | W1-F2 mutating callers | Typed `{ok: True/False/None, holder, refusal}` | Whether a session still holds the scope; `None` when unreadable |
+| Orthogonal assessment (13 facts) | `session_card.assess` over `card/1` plus explicit context | `Room.session.assessment`, `Room` callers | One pure dict in six groups | Each fact separately; never a coarse boolean or a second FSM |
+| Live-phase membership | `session_card.LIVE_PHASES` | `Room.sessions(running=True)`, `Room.program(running=True)` | Frozen set | Which phases are live; an unknown card is never live |
+| Holder authority | `Room.holds`: `rules.acting_conductor` for a program, standing tenures for a role | `oc.sh room holds`, mutating callers adopting Room | Typed `{ok: True/False/None, holder, refusal}` | Whether a session still holds the scope; `None` when unreadable |
 | Pause, seal and card Result | Their existing owners; root, seal index, local card | Program Core status rules; `oc_pause.current` | Structured records and existing card grammar | Program-level intent / verdict; neither closes a native worker nor proves its report ingestion |
 
 Sources: `scripts/oc_binding.py:row_binding`;
@@ -201,7 +199,7 @@ flowchart LR
     IDX --> CHG["index.session_changes and data_version: rows past a version, reset on a new identity"]
     IDX --> Q["Meta's read-only questions, Meta.claims included"]
     Q --> COLD["Fresh / unindexed path reads sources but writes no index rows"]
-    K --> H["Meta.admit_holds: tenure and base registration claims against the holds on cards;<br/>releases with decider keeper; inert until the host lists hold"]
+    K --> H["Meta.admit_holds: tenure and base registration claims against the holds on cards;<br/>releases with decider keeper; checks host hold advertisement"]
     H -->|"seat_turn.hold and release (seam 5)"| HOST["Claude host and Neon: holds on the card"]
     H --> EVENTS
     TXA --> IT["Watch intake: open card items and Program Core causes<br/>seats cursor follows the committed session versions"]
@@ -239,9 +237,10 @@ and the journal. Its planning starts from A's sessions and events in memory, so 
 ownership ladder, `_rebind`, `_reattribute`, the turn-end card reads and a
 Conductor's turn end see them in the same pass, and it bumps the programs A's
 sessions touched. A session's row is written in one transaction, except an A session
-that B's registry rebind moves, whose row B writes again. After the step,
-`Meta.admit_holds` asks the host for tenure and base holds, inert until the host
-lists `hold` (its lists read once a minute while it does not).
+that B's registry rebind moves, whose row B writes again. After the step, `Meta.admit_holds` checks host `hold` advertisement (`HostHolds.advertised`)
+and asks the host for tenure and base holds (both Claude and Neon hosts now implement and
+advertise `hold` and `release`; it stays inert only against an older resident host that does
+not list `hold`, re-checking once a minute).
 
 The watch intake follows each commit in a short `seats` transaction, using
 `index.session_changes` and a cursor in the role's existing findings. Its cursor,
@@ -417,13 +416,13 @@ flowchart TD
   parse afresh. An injected `self.snapshot` callable bypasses the default cache and
   is invoked without arguments on each birth pass or hourly-cycle start.
   Other parsers outside the keeper include `oc.sh meta backfill-kinds` and
-  `oc.sh meta kindless` (through `read_snapshot`), `oc_backup.pack_nodes_group` (hourly
+  `oc.sh meta kindless` (through `read_snapshot`), `backup.engine.pack_nodes_group` (hourly
   backup group G), `oc_archive.measure_cache` (nightly size check and `oc_map_refresh`).
 
 Sources: `scripts/engine/keeper.py:Keeper.run_pass,_build_housekeeping_slots,_housekeeping,_PieceSlot.run`;
 `scripts/engine/meta/__init__.py:Meta.__init__,step,housekeeping_kinds_step`;
 `scripts/engine/meta/records.py:_snapshot_identity,_read_export,read_snapshot,birth_rows,carrier_map,backfill_kinds,put_kinds_step,reconcile_carriers_step`;
-`scripts/oc_backup.py:_nodes_snapshot,pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
+`scripts/backup/engine.py:_nodes_snapshot,pack_nodes_group`; `scripts/oc_archive.py:runtime_path,measure_cache`.
 
 ## Record kind birth is not Result landing
 
@@ -547,24 +546,30 @@ waiter's `oc_seat.wait_phase` shares) and stored as the row's `facts.card1`. Eve
 fresh starts, dispatches and forks keep it with their first-input record, and a
 follow-up stamps its own input; a Result carrying its line is attributed `named`.
 
-Not built yet, and so not drawn above as behaviour:
+Built and committed on `a0cbe1d4`:
 
-- **No hold on the host.** The hold step is built but inert: no host lists `hold`
-   yet, so every claim reads `admitted: False`. Once advertised, an orphaned hold
-   reaches the watch intake; the existing `hold.orphaned` journal fact remains.
-- **No typed decider from the host.** Neon keeps free-text `close_authority`;
-  Claude records `close_reason`. So most `session.closed` facts read `unknown`
-  or `collector`.
-- **No `card()` / `changes()` caller interface.** Waits and the App still read live
-  state on their own clocks; `index.session_changes` is the engine-side feed such an
-  interface would follow, and `meta_cursors.opencode.at` its OpenCode age bound.
-- **Host items activate with H2.** The watch intake and census verbs are built and
-  additive on older cards with no items.
+- **Host holds and typed deciders:** Both the Claude host (`scripts/claude_headless/host.py`:
+  `hold`, `release`, `close_input`) and Neon (`scripts/claude_headless/antigravity.py`:
+  `hold`, `release`, `close`) now implement and advertise `hold`/`release` and write typed
+  `decider` objects onto closes and cards (`card_writer.py`).
+- **Read-only Room and change-following callers:** `Room` (`scripts/engine/room.py`, 13
+  read-only verbs over `Store.reader()`), `oc.sh room`, `ClaudeList.follow` (draining
+  `Room.changes`), and `seat_turn.follow` (following `card/1` versions) are landed.
+- **Host items:** Built on the host and projected through `engine/meta/items.py` into the
+  watch queue.
 
-The existing source still does not join exact native completion, a complete socket
-Result revision, Program Core ingestion and conversation archive / row durability
-into one per-session receipt. A socket kind proves identity; a Result heading
-proves a marker observation; an attributed landing proves which episode the marker
-belongs to; a committed leg row proves that observation reached the index; a native
-phase proves runtime state. None substitutes for the others. Conversation trimming
-remains History's separate archive-first path.
+Not built yet on `a0cbe1d4`, and so not drawn above as behaviour:
+
+- **Reserved `Room.health` close/release/durability slots:** still `None` pending close-loop
+  and durability wiring.
+- **Unified `Room.policy` and `Room.active_conductor_blocker`:** program policy reads and
+  launch/preflight busy checks still live with their callers rather than on `Room`.
+- **`proc_witness` caller adoption:** `scripts/proc_witness.py` is committed, not yet wired
+  into launch/preflight consumers.
+- **Joint per-session completion receipt:** the existing source still does not join exact
+  native completion, a complete socket Result revision, Program Core ingestion and
+  conversation archive / row durability into one per-session receipt. A socket kind proves
+  identity; a Result heading proves a marker observation; an attributed landing proves which
+  episode the marker belongs to; a committed leg row proves that observation reached the
+  index; a native phase proves runtime state. None substitutes for the others. Conversation
+  trimming remains History's separate archive-first path.

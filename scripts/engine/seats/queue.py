@@ -131,6 +131,12 @@ def _save(tx, role: str, before: dict, after: dict) -> None:
             clock.write(tx, role, WINDOW, due_at=None, state="idle", detail=None)
 
 
+# @beacon[
+#   id=engine-seats@queue_admit,
+#   slice_labels=opc-engine,opc-data-map,
+#   kind=ast,
+#   comment=Allocate a standing role's next item number and write the new queue entry into engine.sqlite3 seats_items (default state sending).,
+# ]
 def admit(store: Store, role: str, fields: dict, *, now: float | None = None) -> int:
     """Allocate the role's next item number and write the item (``state`` default ``sending``) → its number."""
     at = time.time() if now is None else now

@@ -168,6 +168,12 @@ def lifetime_class(start: Start, own: dict | None = None) -> str:
     return sk.lifetime_class
 
 
+# @beacon[
+#   id=engine-meta@class_of,
+#   slice_labels=opc-engine,opc-program-core,
+#   kind=ast,
+#   comment=Read the birth-stamped lifetime_class from a session's native metadata or host labels (OpenCode metadata, Claude or Antigravity labels), falling back only to frozen legacy Manager rules; unclassified sessions return unknown.,
+# ]
 def class_of(source) -> str:
     """The lifetime class a session's start stamped (OpenCode metadata, Claude or Antigravity labels, or a host record
     through ``metadata_of``), else ``unknown`` (§3.1: an unstamped session is held, never closed automatically)."""
@@ -255,7 +261,7 @@ def antigravity(start: Start, **own) -> tuple[dict, dict]:
 
 # @beacon[
 #   id=engine-meta@metadata_of,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
 #   comment=Project Claude or Neon launch labels into OpenCode relationship spelling including the recorded birth class and accounting owner; keep legacy role fallbacks and never re-attribute historical sessions from the current registry.,
 # ]

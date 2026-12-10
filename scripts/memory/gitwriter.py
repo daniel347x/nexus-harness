@@ -1646,7 +1646,7 @@ def migrate_unsynced_runs_once(nexus_path: Path, state_dir: Path) -> dict:
 
 # @beacon[
 #   id=memory-gitwriter@MemoryWriter,
-#   slice_labels=opc-memory,opc-export,opc-desk-rulings,
+#   slice_labels=opc-memory,opc-export,opc-desk-rulings,opc-data-map,
 #   kind=ast,
 #   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests and run.json); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock), drain pending requests in sequence order with Request trailer ancestry idempotency and batch.confirm_offer, and advance non-delivering projections outside writer.lock. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
 # ]

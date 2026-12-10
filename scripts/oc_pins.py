@@ -20,7 +20,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 
 # @beacon[
 #   id=opc-history@SessionPins,
-#   slice_labels=opc-history,opc-pane,
+#   slice_labels=opc-history,opc-pane,opc-data-map,
 #   kind=ast,
 #   comment=The one Library star store accepts existing program and session keys including exact Antigravity host execution keys, without History ingestion. Its WSL lock and strict mutations preserve damaged documents before replacement and propagate copy failures; lineage and retained entries survive verified publication. Active pins alone reach readers; Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. Showcase/Bookmarks opt out of retention; SessionNotes keeps whole entries on read. apply_batch retains one lock/read, ordered changes and one publication with exact prior/result entries; a failed publication is uncertain, never a partial commit. A no-effect batch over a damaged document answers read_failure.,
 # ]

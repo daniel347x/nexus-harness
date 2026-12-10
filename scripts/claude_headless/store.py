@@ -1260,7 +1260,7 @@ class Store:
     #   id=opc@Store.forget_batch,
     #   slice_labels=opc-basic,opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Delete one exact sid with indexed 64-rowid steps and rowid-only outer DELETEs, at most 2000 rows and a 2 ms work budget per committed batch; bounded deleted-event witnesses keep row-health debt exact until row_sets itself is forgotten, then the worker yields. The same slice deletes an agy- forget's agy_records (never its execution row, the tombstone) and agy_events by host_uuid, and a forgotten session's observations by owner through observations_by_owner (N2).,
+    #   comment=Delete one exact sid in indexed 64-rowid steps (at most 2000 rows and 2 ms per committed batch) using rowid-only outer DELETEs; bounded deleted-event witnesses keep row-health debt exact until row_sets is forgotten. Also deletes a Neon forget's non-execution agy_records and agy_events by host_uuid, and a forgotten session's observations via observations_by_owner.,
     # ]
     def forget_batch(self, table, sid, limit=2000):
         """One committed deletion slice; the caller yields before asking for another.
@@ -1415,7 +1415,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.agy_put,
-    #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,
+    #   slice_labels=opc-claude-seats,opc-host-store,opc-neon-host,opc-data-map,
     #   kind=ast,
     #   comment=Write a Neon record only on change: one keyed read of the stored body first, and an equal JSON text returns with no statement, commit, version bump or sync. A changed body is one write that advances the backend-only owner version atomically, marks the execution's card for publication (agy_backfill.card = 0, persistent) and derived_version in the same transaction, then wakes the card publisher; it never publishes. A native row's kept-order row is written in that same transaction (one past the epoch's last; a row out of order marks agy_backfill.ordered = 0). records_version is moved by the triggers on agy_records, not here. agy_put_encoded writes the observer's already-encoded puts, their facts taken by the worker, through the same write. Execution writes also update indexed launch facts and last-write time. Deferred (part 1 R5): its own batch opens defer_sync=True, so under group sync the write is the next log round's and whoever acts on it awaits Syncer.durable first; no Claude session writes or Catalog hooks.,
     # ]
@@ -1705,7 +1705,7 @@ class Store:
     #   id=opc-neon-host@Store.agy_forget_admit,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N1.2's admission transaction for an agy- forget: the execution record becomes its tombstone (forgotten {at, decider, pending: true}), its tombstone card is published at a new agy_versions.version, its agy_event_order rows are deleted and its agy_backfill row is marked forgotten (no card or order owed, no build), all in one transaction; the in-memory build and stray epochs are dropped.,
+    #   comment=Single-transaction Neon forget admission: replaces the execution record with its tombstone (forgotten {at, decider, pending: true}), publishes its tombstone card at a new agy_versions.version, deletes its agy_event_order rows, marks agy_backfill.forgotten, and drops in-memory build state.,
     # ]
     def agy_forget_admit(self, host_uuid, record):
         """One transaction (P4 rev 2.7 §6.1 N1.2): ``record`` (already carrying ``forgotten``) written as the tombstone,
@@ -1728,7 +1728,7 @@ class Store:
     #   id=opc-neon-host@Store.agy_forget_finish,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=The agy- forget's last batch: in one transaction it deletes any agy_records (never the execution row) and agy_events rows still left, and only when none were left writes the tombstone the caller passes (forgotten.pending cleared after a forget, or forgotten.reinstating cleared after a restore that stopped before its commit, N1.3) and republishes its card at a new version, so History's prune observes the forget complete.,
+    #   comment=Final Neon forget batch: in one transaction deletes any remaining non-execution agy_records and agy_events, and once empty writes the final tombstone (clearing forgotten.pending after forget or forgotten.reinstating after an aborted restore) and republishes its card at a new version so History observes completion.,
     # ]
     def agy_forget_finish(self, host_uuid, record):
         """The deleter's last batch (N1.2): ``pending`` is cleared in the transaction that finds no row left. Answers
@@ -1773,7 +1773,7 @@ class Store:
     #   id=opc-neon-host@Store.agy_reinstate_page,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=One page of N1.3's Neon restore as one transaction under the tombstone: the first page also writes the tombstone marked forgotten.reinstating and republishes its card at a new version; then the page's agy_records rows (never the execution row) or its agy_events rows, the events at new numbers at the end of the global sequence in the original's seq order. Plain inserts: no card mark, no kept order, nothing derived; agy_backfill.forgotten stays 1, so the publisher, the backfill and reconcile_owned skip the half restore.,
+    #   comment=Write one Neon restore page in one transaction under the tombstone: the first page marks forgotten.reinstating and republishes its card; inserts non-execution agy_records or agy_events (at new global seq numbers in original order) while keeping agy_backfill.forgotten=1 so publishers and backfill skip half-restores.,
     # ]
     def agy_reinstate_page(self, host_uuid, part, rows, tombstone=None):
         """One restore page (P4 rev 2.8 §6.1 N1.3), one transaction. ``rows`` are already checked and encoded:
@@ -1798,7 +1798,7 @@ class Store:
     #   id=opc-neon-host@Store.agy_reinstate_commit,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N1.3's commit, one small transaction: the execution row back (the original's body, forgotten cleared) and its agy_backfill row set to card = 0, ordered = 0, forgotten = 0, so P1's publisher republishes the card at a new version and the backfill rebuilds agy_event_order from the restored rows. Nothing derived is restored from the original.,
+    #   comment=Final Neon restore commit in one small transaction: restores the original execution row (clearing forgotten) and resets agy_backfill (card=0, ordered=0, forgotten=0) so the card publisher and backfill rebuild derived state from the restored rows.,
     # ]
     def agy_reinstate_commit(self, host_uuid, record):
         """The restore's commit (P4 rev 2.8 §6.1 N1.3): ``record`` (the original's execution row, without
@@ -1883,7 +1883,7 @@ class Store:
 
     # @beacon[
     #   id=opc@Store.put,
-    #   slice_labels=opc-host-store,
+    #   slice_labels=opc-host-store,opc-data-map,
     #   kind=ast,
     #   comment=Write one keyed Claude operating record: batch session writes coalesce, session record hooks derive Catalog cards, and other journal writes derive agenda work in the same transaction; incident updates preserve immutable canonical v2 _event/detail, strip hydrated request_raw back to request_ref, and pass decoded current records to journal_hook. Commit outside a batch uses the same durability hook; cache and journal publication follow the committed outcome.,
     # ]
@@ -2976,7 +2976,7 @@ class Store:
     #   id=opc@Store.drop_inventory_duplicates,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N2 piece 1, one range per call: walks events downward by primary key from the 12-07 01:13Z restart's floor, 250 rows at a time, keeps the first (newest) observation_inventoried row met for each observation_id in a persisted side table and deletes every older row of a recorded id; each touched session's working_store revision, retired_through and retired_kinds record the loss (raw_events incomplete) and the global compacted_through advances, so a by-seq read answers event_not_retained. Cursor and counts persist in meta; the side table is dropped when the walk ends.,
+    #   comment=One 250-row downward step deduplicating legacy observation_inventoried rows below the store's recorded restart floor: keeps the newest row per observation_id in a persisted side table, deletes older duplicates, advances per-session working_store retirement metadata and global compacted_through so by-seq reads answer event_not_retained, and drops the side table when complete.,
     # ]
     def drop_inventory_duplicates(self, floor, *, limit=INVENTORY_DUPLICATES_RANGE, skip=None, defer_sync=True):
         """One downward range of the duplicate walk (P4 rev 2.7 §12 piece 1). ``floor``: the first sequence the
@@ -3069,7 +3069,7 @@ class Store:
     #   id=opc@Store.expire_finished_recovery,
     #   slice_labels=opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N2 piece 3, one observer_recoveries row per call after a rowid cursor: its last write (updated_at) and the agenda's own rule (agenda.derive owes nothing: publication confirmed or off, no open notice, transition released) are read by SQL from the stored body; a finished row 30 days past its last write is deleted. Answers the next cursor (None when the table is walked).,
+    #   comment=Examine one observer_recoveries row after a rowid cursor: reads updated_at and agenda completion state in SQL, deletes a finished row 30 days past its last write, and returns the next cursor (None at end of table).,
     # ]
     def expire_finished_recovery(self, after, now, *, keep=RECOVERY_KEEP_SECONDS):
         """One row of N2 piece 3 (P4 rev 2.7 §12). ``after`` is a rowid cursor; ``now`` wall-clock seconds. A row is

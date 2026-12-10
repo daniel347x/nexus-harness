@@ -685,7 +685,7 @@ def deliver_rule_request(cfg, request_id: str, *, steer_fn=None, wait_s: float =
 
 # @beacon[
 #   id=opc-memory@desk_steer_argv,
-#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Builds oc.sh steer argv for a Desk ruling: emits role:allocator for offered allocator own notices (refusing other role targets), socket:[ap:S] or session:<sid> with optional --fallback-program (and --socket for socket targets), or program:[ap:P], with zero --sid/--force (legacy steer --sid rows normalize to session:<sid> + --fallback-program).,
 # ]
@@ -726,6 +726,12 @@ def manager_argv(label, path):
     return ["--manager", "primary", "--desk", label.split("-")[1], "--asks", "--queue", "--file", str(path)]
 
 
+# @beacon[
+#   id=opc-memory@desk_send_state,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-data-questions,
+#   kind=ast,
+#   comment=Classify a Desk steer subprocess outcome from exit code and output text ('queued' -> queued, ok -> sent, ambiguous possible native send -> uncertain query-only, else retryable unsent failure).,
+# ]
 def send_state(rc, output):
     """Keep a possible native Send query-only; an unsent failure remains retryable."""
     if re.search(r"NOT confirmed|unknown Send outcome|receipt .* has state (?:consumption_)?unknown", output, re.I):
@@ -1347,7 +1353,7 @@ def ruling_files(cfg):
 
 # @beacon[
 #   id=opc-memory@desk_read_rulings,
-#   slice_labels=opc-memory,opc-desk-rulings,
+#   slice_labels=opc-memory,opc-desk-rulings,opc-data-questions,
 #   kind=ast,
 #   comment=Committed rulings at HEAD without locking; every selection reads blobs through one git cat-file --batch process (never per-file git show). Narrow ruling_id or ruling_ids lookups (cmd_fate, cmd_cards --open, cmd_explain, history --id) list only the named day folders; paths lookups (cmd_finish) read only those paths; uncached since_day reads list only day folders on or after since_day; general and windowed reads with cache_dir use desk-rulings.sqlite3 with uncached batch fallback and parse_ruling_file error collection.,
 # ]

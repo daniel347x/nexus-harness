@@ -197,6 +197,12 @@ def transaction(state_dir=None):
             doc[k] = state.get(k) if k != "window" else (state.get("window") or None)
 
 
+# @beacon[
+#   id=oc-inbox-agent@log_event,
+#   slice_labels=opc-data-map,
+#   kind=ast,
+#   comment=Append one permanent JSONL event record to ~/.local/state/opencode-companion/inbox-agent/log.jsonl (never rewritten) capturing each inbox arrival and disposition.,
+# ]
 def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
     """Append one history line to log.jsonl (never rewritten): what came in, what became of it, what went out."""
     entry = {"at": time.time() if now is None else now, "event": event, **fields}

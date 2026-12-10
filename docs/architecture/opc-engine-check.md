@@ -1,6 +1,6 @@
 # Engine minute check, background-job watch, and daily pass
 
-**Beacon tags:** `opc-engine` (16 curated symbols in `scripts/oc_engine.py`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
+**Beacon tags:** `opc-engine-check` (19 curated symbols in `scripts/oc_engine.py`, also in umbrella `opc-engine`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
 **Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 40 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
 
@@ -63,11 +63,7 @@ flowchart TB
 - **Omitted partial reading (`installed is None`)** — partial-world test fixtures only (`unit_state` always returns a boolean `installed` when `error` is absent) — returns silent `off` (`not read at this look`).
 - **Installed and deliberately disabled (`installed is True`, `active != 'active'`, `enabled not in ENABLED`)** returns silent `off` (`switched off (...)`), preserving any already-open outage in `advance()` without falsely announcing recovery.
 
-Scheduled jobs normally use their own `.timer`; `Job.timer` names a different schedule source when needed.
-`wsl-backup-library.service` is an `OnSuccess`-chained oneshot: its switch is `wsl-backup-daily.timer`, while its
-own service and journal supply installation and run outcomes. Idle `inactive` / `static` is normal, not a daemon
-outage. An inactive disabled parent timer is quiet; missing either the child service or parent timer still raises
-`UNINSTALLED`. Failure, recovery, calm and daily lateness use the same scheduled-job rules below.
+Scheduled jobs normally use `<name>.timer`; `Job.timer` lets a row name an explicit timer unit when needed (for example `wsl-backup-library` names its own `wsl-backup-library.timer`, so both its timer and service are checked independently like any other scheduled timer). An inactive disabled timer is quiet; missing either the service or timer still raises `UNINSTALLED`. Failure, recovery, calm and daily lateness use the same scheduled-job rules below.
 
 ```mermaid
 flowchart TB
@@ -99,7 +95,7 @@ flowchart TB
     Fault -- "no" --> Cont
     Cont -- "yes" --> OkSvc["state='ok' (running since active timestamp -> closes open outage / recovery)"]
 
-    TimerRuns["Own or parent timer active: journalctl job_runs() for this service (unit_last_run() fallback) + optional export_positions()"]
+    TimerRuns["Own or declared timer active: journalctl job_runs() for this service (unit_last_run() fallback) + optional export_positions()"]
     Cont -- "no (timer)" --> TimerRuns
     TimerCheck{"failing (15m, >=2 runs if <=1h else 1) or late/hung (every + max(every/4, 1h)) or stuck (1h)?"}
     TimerRuns --> TimerCheck
@@ -112,8 +108,7 @@ flowchart TB
 
 | Category | Count | Units in `JOBS` | Probe / verdict path |
 |---|---:|---|---|
-| System systemd timers | 15 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer` | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
-| System systemd chained oneshot | 1 | `wsl-backup-library` | `unit_state` (own service + parent `wsl-backup-daily.timer`), own `job_runs` / `unit_last_run`; no Library timer |
+| System systemd timers | 16 | `oc-export` (`bookmark=True`), `oc-vitals`, `oc-history-capture`, `oc-census`, `oc-history-sweep`, `oc-mem-ingest`, `oc-mem-claims`, `wsl-backup-15m`, `wsl-backup-1h`, `wsl-backup-6h`, `wsl-backup-daily`, `wsl-backup-library` (`timer="wsl-backup-library.timer"`), `wsl-backup-weekly`, `oc-archive-daily`, `oc-engine-daily`, `oc-optimizer` | `unit_state` (service + timer), `job_runs` (with `unit_last_run` fallback), `export_positions` for `oc-export` |
 | System systemd services | 3 | `oc-tripwire`, `oc-memory-cap-watch`, `cloudflared` (vendor) | `unit_state` (service active + `NRestarts`) |
 | User systemd timers | 6 | `usage-db-sample`, `usage-db-build`, `usage-db-backup`, `oc-strands`, `oc-upgrade-watch`, `oc-base-warm` | `unit_state(user=True)` (`XDG_RUNTIME_DIR`), `job_runs(user=True)` |
 | User systemd services | 1 | `oc-phone-links` | `unit_state(user=True)` |
@@ -130,9 +125,7 @@ permission errors remain failures. The existing `send()` path tells the primary 
 the Cloudflare backup door `https://mgr.example-app.test/m`. This is conversation delivery, not an external phone push,
 and an App outage can make both App doors unreadable. See `docs/REFERENCE.md`, *The engine check*.
 
-`wsl-backup-daily.service` runs the daily base and local Git set, then starts `wsl-backup-library.service` via
-`OnSuccess=` (split `1893df7e`), under the Library unit's own 3-hour limit. The minute check watches both services'
-results independently; `oc.sh backup status` also reads the Library receipts and service result.
+`wsl-backup-daily.service` (`wsl-backup-daily.timer` at 05:15, 1-hour limit) runs the daily base and local Git set, while `wsl-backup-library.service` runs on its own independent `wsl-backup-library.timer` (05:35, 3-hour `TimeoutStartSec=10800`, waiting up to 3600 s on `run.lock`) with no `OnSuccess=` chaining. The minute check watches both timers and services independently; `oc.sh backup status` reads `receipts/health.json` and all six backup service states.
 
 ### `native-surface` row (`oc_native.reading()`)
 

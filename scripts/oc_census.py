@@ -574,7 +574,7 @@ def _workflowy_primary():
 #   id=oc-census@measure,
 #   slice_labels=opc-stores,opc-backup,
 #   kind=ast,
-#   comment=Measure the one P4 limits table at idle priority: SQLite headers (incl. store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, incl. ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' records (S1/S4/S8/M1/S10/S11 runtime:prune/C11.1/S6), backup units and vitals, the backup's own receipts/health.json unaccounted count (backup:unaccounted; missing or unreadable reads unknown, never a false clear) and the shared decision ledger tree (store:backup-decisions). Slow 9P outside-root lines report cached weekly figures with their dates instead of stalling the daily run.,
+#   comment=Measure the limits table (config/census.json) at idle I/O priority: SQLite 100-byte headers (including store:neon-index with saved .db count and health.antigravity.native), hardlink-deduped folder walks bounded by default 200k or per-line ceiling (e.g. store:runtime-source at 2M, ~/oc-worktrees, store:claude-side, memory vectors/state), process RSS, journalctl disk usage, owners' status records, backup units and vitals, backup receipts/health.json unaccounted count (backup:unaccounted; missing/unreadable reads unknown), and store:backup-decisions. Slow 9P outside-root lines report cached weekly figures with dates instead of stalling the daily run.,
 # ]
 def measure(config, *, home=None, proc=None, now=None, sources=None, previous=None, repo=None,
             walk_ceiling=WALK_ENTRY_CEILING):
@@ -1115,7 +1115,7 @@ def _causes(line, now, baseline):
 #   id=oc-census@judge,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report; unobserved legs read pending activation. Folders past their walk ceiling (default 200,000 or per-line ceiling) read partial and raise walk_ceiling once; S10 lines check nexus:write/nexus:view and temporary_in_git; S11 runtime:prune checks staleness, failure and week-long worktrees_unknown. Windowed stores check their rule, slow stores alone check growth and projection; unknown never clears an open cause. Only a literal after_arrival true on the line enters item detail.,
+#   comment=Judge each limits line by its way and observed activation clock, retaining keyed causes in the report while unobserved legs read pending activation. Folders past their walk ceiling read partial and raise walk_ceiling once; export lines check nexus:write/nexus:view and temporary_in_git; runtime:prune checks staleness, failure, and week-long worktrees_unknown. Windowed stores check their rule, slow stores check growth and projection, and unknown never clears an open cause; only literal after_arrival true enters item detail.,
 # ]
 def judge(config, measured, *, previous=None, history=(), now=None):
     """Derive keyed causes and the intake detail, including only an explicitly declared arrival flag."""
@@ -1350,7 +1350,7 @@ def tables(line, *, backup_config=None, cache=None):
 #   id=oc-census@weekly_outside,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Measure P4 section 4.4 weekly outside-root 9P folders (oc-scratch, E: worktrees, C:\tmp, Workflowy daemon, and E: nexus-data before S10.5) at idle priority under the 200,000-entry walk ceiling, outside the daily two-minute census run.,
+#   comment=Measure weekly outside-root 9P folders (oc-scratch, E: worktrees, C:\tmp, Workflowy daemon, and E: nexus-data when configured on E:) at idle priority under the 200,000-entry walk ceiling, outside the daily census run.,
 # ]
 def weekly_outside(config, *, home=None, now=None, walk_ceiling=WALK_ENTRY_CEILING):
     home = Path(home or Path.home())

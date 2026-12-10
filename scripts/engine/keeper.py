@@ -343,6 +343,12 @@ class Keeper:
         one."""
         policy.load()
 
+    # @beacon[
+    #   id=engine@Keeper._settle,
+    #   slice_labels=opc-engine,opc-data-questions,
+    #   kind=ast,
+    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start/action keys to Switchboard.settle and message keys to Door.settle; rows already settled as 'pending' are not re-selected.,
+    # ]
     def _settle(self, now: float) -> list[str]:
         gone = self.world.get("gone") or _gone
         said = []
@@ -505,7 +511,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces (P3 E3.2 + E3.1): runs at most ONE retention step or ONE hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, Meta's session index, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries in one BEGIN IMMEDIATE transaction with eligibility checked inside the deleting transaction, resuming past its last examined key, restarting at end of range (never on the clock), and sleeping an hour after a zero-delete cycle. Each role's queue.edit prune, policy.prune, seats:offers (batch.prune_offer_folders), Switchboard.housekeeping, Meta._history_facts and Meta's stepped kinds-and-carriers pass each run in a pass of their own; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""
