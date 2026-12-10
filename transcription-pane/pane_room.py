@@ -73,6 +73,29 @@ def drain_sessions(room: Room, *, page_size: int = DRAIN_PAGE, **kwargs) -> tupl
         cursor = ans["next_cursor"]
 
 
+# @beacon[
+#   id=opc-room-api@pane_room.drain_programs,
+#   slice_labels=opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Read every program page from Room, discarding partial results on any failed page or a repeated cursor so a caller never mistakes a loop for complete coverage.,
+# ]
+def drain_programs(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every indexed program page, discarding partial results on failure or a repeated cursor."""
+    items, cursor, seen_cursors = [], None, set()
+    while True:
+        ans = room.programs(limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans.get("items") or ())
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        next_cursor = ans["next_cursor"]
+        if next_cursor == cursor or next_cursor in seen_cursors:
+            return [], ans
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+
+
 def drain_socket(room: Room, handle: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
     """Read every socket member page, discarding partial results on failure."""
     items, cursor = [], None

@@ -99,7 +99,12 @@ def _session_data(view):
             "problems": list(view.problems), "accounting_owner": view.accounting_owner,
             "turn_live": work.get("turn_live"), "settled": work.get("settled"),
             "process_kept": lifecycle.get("process_kept"), "socket_occupied": lifecycle.get("socket_occupied", True),
-            "watched_count": view.watched_count, "assessment": view.assessment}
+            "watched_count": view.watched_count, "assessment": view.assessment,
+            # W1-F2b: its own Conductor tenure row (None unless the registry binds it), the typed identity, and its
+            # typed fork source ("conductor" for a Conductor's self-fork, never promoted).
+            "tenure": dict(view.tenure) if isinstance(view.tenure, dict) else None,
+            "conductor_n": view.conductor_n, "is_conductor": bool(view.is_conductor),
+            "fork_source": view.fork_source}
 
 
 def _program_data(view):

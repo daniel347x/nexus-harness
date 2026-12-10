@@ -101,6 +101,17 @@ def _number(value) -> int | None:
     return value if type(value) is int and 1 <= value <= 999 else None
 
 
+def _drain_error(answer, error, fallback: str) -> str:
+    """One concrete reader message from a failed Room drain: its error message, the exception, or the fallback."""
+    if isinstance(answer, dict):
+        failure = answer.get('error')
+        if isinstance(failure, dict) and isinstance(failure.get('message'), str) and failure['message'].strip():
+            return failure['message']
+    if error is not None and str(error).strip():
+        return str(error)
+    return fallback
+
+
 def _text(value, limit=4096) -> str | None:
     return value.strip()[:limit] if isinstance(value, str) and value.strip() else None
 
@@ -156,7 +167,7 @@ def _freestanding(metadata):
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; typed model providerID travels beside display model; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
+#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) is Meta's or Room's answer where it has a value (placed: oc_meta.places and Room's canonical session data, spec VXED27 §5 M13), else the stamp's own reading, its parent by Meta's rule (rules.started_by; a plain child its parentID), field by field, so a session Meta indexes but cannot place keeps its stamp's place and never drops into the freestanding forest. A Room Conductor (placed.is_conductor, never a fork) carries top-level kind conductor and its Room conductorN even when the native agent and metadata kind are unset. A Conductor fork (fork_source conductor) is a seat row marked conductorFork, never a Conductor. Stored session titles stay whole without a character crop; typed model providerID travels beside display model; other display-field limits and clocks stay separate, busy is the caller's live augmentation.,
 # ]
 def opencode_row(info, by_id, placed=None) -> dict | None:
     """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
@@ -231,13 +242,18 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
     else:
         own = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
         parent = started_by(info, own.get("launched_by"))
-    if placed:   # Meta's answer, field by field where it has a value (spec VXED27 §5 M13); else the stamp's stays
+    if placed:   # Meta's or Room's answer, field by field where it has a value (spec VXED27 §5 M13); else the stamp's stays
         core, n = _core(placed.get("program")), _number(placed.get("conductor_n"))
         if core:
             row["program"] = core
         if n is not None:
             row["conductorN"] = n
             row.pop("numberSource", None)
+        own_meta = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+        if (placed.get("is_conductor") is True and not row.get("conductorFork")
+                and own_meta.get("fork_source") != "conductor"):
+            # Room's canonical Conductor identity wins over an absent native agent/metadata kind; never a fork.
+            row["kind"] = "conductor"
         if _identity(placed.get("parent")):
             parent = placed["parent"]
     if _identity(parent):
@@ -467,6 +483,8 @@ class OpenCodePrograms:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self._room_unknown: frozenset[str] = frozenset()
+        self._running_cores: frozenset[str] = frozenset()  # Room programs running=True, for the week unit rule
+        self._room_store_id: tuple[str, int, int] | None = None  # the Room store a successful snapshot came from
         self.refreshing = False
         # The first inventory read is single-flight: concurrent callers with nothing cached wait for its publication
         # instead of each draining the same store (the 22-thread stampede behind the 2026-12-10 CPU peg).
@@ -549,14 +567,24 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; every drain asks its whole inventory in large pane_room.DRAIN_PAGE pages and the selected ids' canonical states come from one batched Room.sessions_by_id read. HTTP outages degrade Room rows, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and carrying its bare running cores for the week unit rule, and emitting an honest observation (status, asOf, coverage, reasons); every drain asks its whole inventory in large pane_room.DRAIN_PAGE pages and the selected ids' canonical states come from one batched Room.sessions_by_id read. HTTP outages degrade Room rows, a failed or duplicate-cursor program drain keeps the session-derived programs and the prior running cores so pre-window members stay visible while naming the failure, an established Room store that disappears fails closed for the locked publisher to retain its cache, and failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
+        now, programs_error = float(self.clock()), None
+        with self.lock:
+            established = self._room_store_id is not None
+            prior_running = self._running_cores
         room = None
         try:
             room = pane_room.open_room()
             if room is None:
+                if established:
+                    # A Room store this reader already read cannot silently become native rows: fail closed so the
+                    # publisher retains the Room-owned cache (sessions, Conductor kind/number, running cores).
+                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                            "room_error": 'established Room store unavailable',
+                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
                 try:
                     sessions = self._list(limit, full=full)
                     busy = self._busy(GLANCE_TIMEOUT)
@@ -568,37 +596,77 @@ class OpenCodePrograms:
                     rows = project_turn_truth(program_rows(sessions, busy, places=self._placed(sessions)), views)
                     return {
                         "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock()},
+                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock(),
+                                   "observation": {"status": 'stale' if rows else 'unknown', "asOf": now,
+                                                   "coverage": {"opencode": 'unknown'},
+                                                   "reasons": ['Room store unavailable']}},
                         "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
                         "full_scan": bool(self._last_list_full), "room_error": None,
+                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
                     }
                 except Unavailable as error:
                     return {
                         "result": {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                                   "error": str(error), "sessions": []},
+                                   "error": str(error), "sessions": [],
+                                   "observation": {"status": 'unknown', "asOf": now,
+                                                   "coverage": {"opencode": 'unknown'},
+                                                   "reasons": list(dict.fromkeys(
+                                                       ['Room store unavailable', str(error)]))}},
                         "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
+                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
                     }
+            store_id = pane_room.store_identity()
             try:
                 room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=pane_room.DRAIN_PAGE)
                 if not pane_room.drain_ok(oc_ans):
                     error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
                     message = error.get('message') if isinstance(error, dict) else str(error) if error else None
                     return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": message or "Room OpenCode inventory drain failed"}
+                            "room_error": message or "Room OpenCode inventory drain failed",
+                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
             except pane_room.ROOM_READ_ERRORS as error:
                 return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                        "room_error": str(error) or "Room OpenCode inventory drain failed"}
+                        "room_error": str(error) or "Room OpenCode inventory drain failed",
+                        "running_cores": prior_running, "programs_error": None, "room_store_id": None}
             room_by_id = {item['id']: item for item in room_items
                           if isinstance(item, dict) and isinstance(item.get('id'), str)}
             recent_cutoff = self.clock() - 86400
-            progs = sorted({
+            progs = {
                 item['program'] for item in room_by_id.values()
                 if isinstance(item.get('program'), str) and item['program'] and (
-                    item.get('phase') in ('starting', 'running', 'waiting')
+                    item.get('turn_live') is True or item.get('phase') in session_card.LIVE_PHASES
                     or (isinstance(ts := (item.get('recency') or item.get('created') or 0), (int, float))
                         and ts >= recent_cutoff)
                 )
-            })
+            }
+            # A program Room reports running keeps its members here whatever their age, including a Conductor
+            # that started long before the recent cutoff; a failed drain never hides that failure as healthy.
+            running: set[str] = set()
+            try:
+                prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
+            except pane_room.ROOM_READ_ERRORS as error:
+                prog_items, prog_ans = [], None
+                programs_error = _drain_error(None, error, 'Room programs drain failed')
+            else:
+                if (pane_room.drain_ok(prog_ans)
+                        and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                    progs.update(item['program'] for item in prog_items
+                                 if isinstance(item, dict) and isinstance(item.get('program'), str)
+                                 and item['program'])
+                    running.update(core for item in prog_items
+                                   if isinstance(item, dict) and (core := _core(item.get('program'))))
+                else:
+                    programs_error = _drain_error(prog_ans, None, 'Room programs drain failed')
+            if programs_error:
+                # A failed running-program drain keeps the prior cores and their pre-window members visible; only
+                # a clean drain (or the first-ever snapshot) replaces them, and the publisher keeps the prior set.
+                running.update(prior_running)
+                progs.update(f'[ap:{core}]' for core in prior_running)
+            running.update(core for item in room_by_id.values()
+                           if isinstance(item, dict) and item.get('turn_live') is True
+                           and (core := _core(item.get('program'))))
+            running_cores = frozenset(running)
+            progs = sorted(progs)
             for prog in progs:
                 try:
                     _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
@@ -637,6 +705,15 @@ class OpenCodePrograms:
                 entry = dict(places.get(sid) or {})
                 if isinstance(item.get('program'), str) and item['program']:
                     entry['program'] = item['program']
+                tenure = item.get('tenure')
+                n = _number(item.get('conductor_n'))
+                if n is None and isinstance(tenure, dict):
+                    n = _number(tenure.get('number'))
+                if n is not None:
+                    entry['conductor_n'] = n
+                if item.get('is_conductor') is True or (
+                        isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
+                    entry['is_conductor'] = True
                 if isinstance(item.get('parent'), str) and item['parent']:
                     entry['parent'] = item['parent']
                 if entry:
@@ -647,12 +724,32 @@ class OpenCodePrograms:
                                     if (item.get('state') or 'unknown') == 'unknown')
             views = self.room(list(by_id)) if self.room is not None else room_by_id
             rows = project_turn_truth(program_rows(list(by_id.values()), native_busy - unknown_ids, places=places), views)
+            state = (oc_ans.get('coverage') or {}).get('opencode') or 'unknown'
+            reasons = []
+            if state != 'ok':
+                stale = [r for r in (oc_ans.get('stale') or ())
+                         if isinstance(r, str) and r.startswith('opencode:')]
+                reasons.extend(stale or [f'opencode: {state}'])
+            if http_degraded:
+                reasons.append(str(http_degraded))
+            if programs_error:
+                reasons.append(str(programs_error))
+            reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
+            if state == 'ok' and not http_degraded and not programs_error:
+                status = 'current'
+            elif not rows and (state in ('silent', 'unknown') or http_degraded or programs_error):
+                status = 'unknown'
+            else:
+                status = 'stale'
             return {
                 "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": rows,
                            "read": len(by_id), "observedAt": self.clock(),
-                           **({"httpDegraded": http_degraded} if http_degraded else {})},
+                           **({"httpDegraded": http_degraded} if http_degraded else {}),
+                           "observation": {"status": status, "asOf": now,
+                                           "coverage": {"opencode": state}, "reasons": reasons}},
                 "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
-                "full_scan": True, "room_error": None,
+                "full_scan": True, "room_error": None, "running_cores": running_cores,
+                "programs_error": programs_error, "room_store_id": store_id,
             }
         finally:
             pane_room.close_room(room)
@@ -661,7 +758,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._publish_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census.,
+    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; it commits the Room store identity on a successful Room snapshot and only a clean running-program drain replaces the running cores. Failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census, and never leave a retained or unavailable result claiming a current observation under roomDegraded.,
     # ]
     def _publish_snapshot(self, snap: dict) -> dict:
         """Commit one coherent generation; Room drain failures retain the cache current at commit time."""
@@ -669,17 +766,40 @@ class OpenCodePrograms:
         with self.lock:
             if snap['room_error'] is not None:
                 if self.cached is not None and self.cached[1].get('status') == 'complete':
-                    retained = {**self.cached[1], 'roomDegraded': snap['room_error']}
+                    prev = self.cached[1]
+                    prev_obs = prev.get('observation') if isinstance(prev.get('observation'), dict) else {}
+                    prev_as_of = prev_obs.get('asOf')
+                    prev_coverage = prev_obs.get('coverage')
+                    retained = {**prev, 'roomDegraded': snap['room_error'],
+                                'observation': {
+                                    'status': 'stale',
+                                    'asOf': (float(prev_as_of) if isinstance(prev_as_of, (int, float))
+                                             and not isinstance(prev_as_of, bool) else float(now)),
+                                    'coverage': {'opencode': (prev_coverage or {}).get('opencode', 'unknown')
+                                                 if isinstance(prev_coverage, dict) else 'unknown'},
+                                    'reasons': list(dict.fromkeys(
+                                        [r for r in (prev_obs.get('reasons') or ())
+                                         if isinstance(r, str) and r.strip()] + [snap['room_error']]))}}
                     self.cached = (now, retained)
                     return retained
                 result = {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                          "error": snap['room_error'], "sessions": []}
+                          "error": snap['room_error'], "sessions": [],
+                          "observation": {'status': 'unknown', 'asOf': float(now),
+                                          'coverage': {'opencode': 'unknown'},
+                                          'reasons': [snap['room_error']]}}
                 self.cached = (now, result)
                 self._room_unknown = frozenset()
+                self._running_cores = frozenset()
                 return result
             result = snap['result']
             self.cached = (now, result)
             self._room_unknown = snap['unknown_ids']
+            if not snap.get('programs_error'):
+                # Only a clean running-program drain replaces the cores; a failed one keeps the prior set so
+                # pre-window running members stay visible in view=week.
+                self._running_cores = snap.get('running_cores', frozenset())
+            if snap.get('room_store_id') is not None:
+                self._room_store_id = snap['room_store_id']
             if result.get('status') != 'complete':
                 return result
             self.universe.publish('opencode', snap['evidence'])
@@ -709,7 +829,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently. The first read is single-flight: concurrent callers with nothing cached wait for one publication instead of each draining the store. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
+    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently, admitting every running program's unit in week whatever its members' age. The first read is single-flight: concurrent callers with nothing cached wait for one publication instead of each draining the store. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
     # ]
     def programs(self, view='all') -> dict:
         """Project a coherent Room snapshot with unknown precedence, preserving the picker's all scope."""
@@ -767,6 +887,7 @@ class OpenCodePrograms:
             result = dict(self.cached[1])
             result['refreshing'] = self.refreshing
             unknown_ids = self._room_unknown
+            running_cores = self._running_cores
             if result.get('status') == 'complete':
                 result['sessions'] = [
                     {**row, 'nativeWaiting': row['id'] in owners,
@@ -782,6 +903,8 @@ class OpenCodePrograms:
         result['windowDays'] = window
         if evidence is not None:
             units, assignment = self.universe.project(view, now * 1000, opencode=evidence)
+            if view == 'week' and running_cores:
+                units = units | {f'program:{core}' for core in running_cores}
             result['sessions'] = [row for row in result['sessions']
                                   if assignment['opencode:' + row['id']] in units]
         return result
