@@ -35,7 +35,7 @@ import sqlite3
 import time
 from typing import Any, Callable, Iterator
 
-from ..store import ProgError, ProgNotMigrated, Store, Tx
+from ..store import ProgConflict, ProgError, ProgInvalidRecord, ProgNotFound, ProgNotMigrated, Store, Tx
 
 from .schema import (
     PROG_SCHEMA,
@@ -54,18 +54,6 @@ QUEUE_META_KEY = "seal_queue_meta"
 
 _AP = re.compile(r"^\[ap:[A-Za-z0-9]{2,}\]$")
 _CORE = re.compile(r"^[A-Za-z0-9]{2,}$")
-
-
-class ProgNotFound(ProgError, LookupError):
-    """A program record that does not exist."""
-
-
-class ProgConflict(ProgError):
-    """A compare-and-set version mismatch or an illegal transition: the enclosing transaction rolls back."""
-
-
-class ProgInvalidRecord(ProgError, ValueError):
-    """A malformed handle, kind, subkind, ending or JSON payload."""
 
 
 def _canon_program(value: Any) -> str:

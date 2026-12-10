@@ -177,6 +177,18 @@ class ProgNotMigrated(ProgError):
     ``engine.store`` with no ``engine.prog`` import and no circular ``msg → prog`` import."""
 
 
+class ProgNotFound(ProgError, LookupError):
+    """A program record that does not exist."""
+
+
+class ProgConflict(ProgError):
+    """A compare-and-set version mismatch or an illegal transition: the enclosing transaction rolls back."""
+
+
+class ProgInvalidRecord(ProgError, ValueError):
+    """A malformed handle, kind, subkind, ending or JSON payload."""
+
+
 class OnceRefused(StoreError):
     """A second act on a once-only key: it was already acted on, or another process holds its intent."""
 
