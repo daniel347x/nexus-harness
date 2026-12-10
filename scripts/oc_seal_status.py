@@ -99,24 +99,50 @@ def marked_quick(text: str, iface: dict | None = None) -> bool:
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus YAML-parsed policy and quick_state (and marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
+#   comment=One root reader for status and automatic quick sealing: identity diagnostics plus Room policy's kind/policy when a program handle is supplied (else the note's own policy fence) and the note's quick_state (marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
 # ]
-def parse_root(note: str | None) -> dict:
-    """Pure root identity and lifecycle, shared by pick, admission and seal.
+def parse_root(note: str | None, *, program: str | None = None) -> dict:
+    """Root identity and lifecycle, shared by pick, admission and seal.
 
     Every scan here reads many roots and none of them acts on rows; the rows are the root's live rows only, never a
     registry archive read from inside a parser. A caller that needs the full history (a seal checks every session)
     hydrates it with `oc_registry.read_registry` on its own open client. A missing identity is diagnostic, not an
     invitation to invent authorization. quick_candidate includes broken quick records so discovery reports them
-    before admission, rather than silently dropping them or promising a seal. `pause` is Dan's pause record as the
-    root holds it (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
+    before admission, rather than silently dropping them or promising a seal. With a `program` handle Room.policy is
+    the one kind/policy authority (cold-reading Workflowy when unindexed, with no root fallback); without one, a
+    note-only caller reads the note's own `policy:` fence. `pause` is Dan's pause record as the root holds it
+    (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
     (``pause_hold``, the scan): whether it is in force is Program Core's answer, never this reader's."""
-    from oc_common import quick_policy, registry_from_note
+    from oc_common import extract_yaml_block, registry_from_note
     from engine.meta import rules
     import oc_records_check as records
     text = unescape(note)
     iface, rows = registry_from_note(text, history=False)
-    quick = quick_policy(text)
+    pol = None
+    if program is not None:
+        try:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                pdata = (room.policy(program).get("data") or {})
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 — policy is unknown, never re-read from a root stub
+            pdata = {}
+        is_quick = (pdata.get("kind") == "quick")
+        pol = pdata.get("policy") if is_quick and isinstance(pdata.get("policy"), dict) else None
+    else:
+        block = extract_yaml_block(text, "policy") or {}
+        pol = block.get("policy") if isinstance(block.get("policy"), dict) else None
+        is_quick = isinstance(pol, dict) and str(pol.get("profile") or "").strip() == "quick"
+    qs = None
+    if is_quick:
+        block = extract_yaml_block(text, "policy") or {}
+        qs = block.get("quick_state") if isinstance(block.get("quick_state"), dict) else None
+        if qs is None:
+            qs = (extract_yaml_block(text, "quick_state") or {}).get("quick_state")
+        if not isinstance(qs, dict):
+            qs = {}
     identity_error = None
     if iface is None:
         blocks = records.check_note(text, keys=["program_interface"])
@@ -125,15 +151,16 @@ def parse_root(note: str | None) -> dict:
                           "program_interface must be a mapping" if blocks else "missing program_interface block")
     first = text.lstrip().partition("\n")[0].casefold()
     promoted = ("promot" in first and "full procedure" in first) or ("[ap:qe4rxd]" in first and "governs" in first)
-    broken = records.summary(records.check_note(text, keys=["policy", "quick_state"])) if not quick else ""
+    broken = records.summary(records.check_note(text, keys=["policy", "quick_state"])) if not is_quick else ""
     marked = marked_quick(text, iface)
-    candidate = not promoted and bool((quick and quick[1].get("state") == "done") or (marked and broken))
+    quick_ok = bool(is_quick and isinstance(qs, dict))
+    candidate = not promoted and bool((quick_ok and qs.get("state") == "done") or (marked and broken))
     quick_error = (f"quick program records do not parse: {broken}" if marked and broken else
                    identity_error if candidate else None)
-    done = bool(candidate and quick and not quick_error)
-    return {'program': iface is not None, 'kind': 'quick' if quick else 'full',
-            'quick_state': quick[1] if quick else None, 'pointer': (iface or {}).get('seal') or None,
-            'rows': rows, 'policy': quick[0] if quick else None, 'identity_error': identity_error,
+    done = bool(candidate and quick_ok and not quick_error)
+    return {'program': iface is not None, 'kind': 'quick' if is_quick else 'full',
+            'quick_state': qs if is_quick else None, 'pointer': (iface or {}).get('seal') or None,
+            'rows': rows, 'policy': pol if is_quick else None, 'identity_error': identity_error,
             'quick_candidate': candidate, 'done_quick': done,
             'quick_error': quick_error or (None if done else "the root is not a done quick program"),
             'pause': rules.pause_record(text)}
@@ -255,7 +282,7 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
                 roots[core] = {'version': (versions or {}).get(core), 'root': root, 'read_at': clock()}
         else:
             root = entry['root']
-        parsed = None if root['error'] else parse_root(root['note'])
+        parsed = None if root['error'] else parse_root(root['note'], program=f'[ap:{core}]')
         card = cards.get(core)
         pause = None
         if programs is not None:
@@ -295,7 +322,8 @@ async def seal_notes(entries: dict, wf, *, clock=time.time) -> list[dict]:
     rows = []
     for core, entry in entries.items():
         root = await read_root(wf, f'[ap:{core}]')
-        seal = entry.get('seal') or (parse_root(root['note'])['pointer'] if not root['error'] else None)
+        seal = entry.get('seal') or (parse_root(root['note'], program=f'[ap:{core}]')['pointer']
+                                     if not root['error'] else None)
         note = await read_root(wf, seal) if seal else {'error': 'unreadable', 'archived': None}
         if not note['error']:
             sealed = _seal_state(note['note'])

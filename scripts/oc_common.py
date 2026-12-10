@@ -1010,6 +1010,34 @@ def run_bounded(work: Any, seconds: float) -> Any:
 
 
 # @beacon[
+#   id=oc-common@call_bounded,
+#   slice_labels=opc-basic,opc-optimizer-clock,
+#   kind=ast,
+#   comment=Runs synchronous fn() on a daemon thread for at most seconds and raises TimeoutError without letting a late call hold the process open at atexit.,
+# ]
+def call_bounded(fn, seconds: float):
+    """Execute synchronous fn() on a daemon thread for at most `seconds`, raising TimeoutError without blocking atexit."""
+    import threading
+    box: dict = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 — re-raised on caller thread
+            box["error"] = e
+        finally:
+            done.set()
+    thread = threading.Thread(target=run, daemon=True, name="call-bounded")
+    thread.start()
+    if not done.wait(seconds):
+        raise TimeoutError(f"no reply within {seconds:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+# @beacon[
 #   id=oc-common@cached_children,
 #   slice_labels=opc-basic,
 #   kind=ast,

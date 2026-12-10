@@ -793,9 +793,10 @@ def registry_pointer(interface) -> str:
 #   id=oc-view@program_records,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (live plus archived rows when the caller passes the already-resolved interface) · StageConfiguration · a quick root's job and quick_state · seal; any structural surprise is records: unknown, never a guess.,
+#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (live plus archived rows when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal; any structural surprise is records: unknown, never a guess.,
 # ]
-def program_records(note: str, interface: dict | None = None) -> str:
+def program_records(note: str, interface: dict | None = None, *, program: str | None = None,
+                    policy_data: dict | None = None) -> str:
     """The pointer line from a program root note, from its two YAML blocks only.
 
     `seed.skyview.handle`, `seed.stage_configuration.handle` and `seal` are the Program Interface's own fields; the
@@ -805,7 +806,10 @@ def program_records(note: str, interface: dict | None = None) -> str:
 
     ``interface`` is an already-resolved program_interface (live and archived rows merged by `oc_registry`): the
     async records probe passes it so a root whose newest row has closed still names that row's Briefs, and this
-    pure function never starts a nested history read. Without it the line is the root's own rows, as before."""
+    pure function never starts a nested history read. Without it the line is the root's own rows, as before.
+    ``policy_data`` is Room.policy's data envelope; when it is absent and ``program`` is given, Room is asked once.
+    The live StageConfiguration comes from its stage_config_handle; only a note-only call with neither program nor
+    policy_data shows the root seed's pointer, and a differing historical seed stays named as seed_sc."""
     try:
         if interface is None:
             status, block = extract_yaml_block_status(note or "", "program_interface")
@@ -818,17 +822,34 @@ def program_records(note: str, interface: dict | None = None) -> str:
         rows = interface.get("sessions") if isinstance(interface.get("sessions"), list) else []
         newest = max((row for row in rows if isinstance(row, dict)), key=_record_number, default={})
         briefs = _record_briefs(newest)
+        if policy_data is None and program:
+            try:
+                from engine.room import Room
+                room = Room.open()
+                try:
+                    policy_data = room.policy(program).get("data") or {}
+                finally:
+                    room.store.close()
+            except Exception:  # noqa: BLE001 — a display line degrades, never a note heuristic
+                policy_data = None
+        seed_sc = _record_handle(seed.get("stage_configuration"))
+        live_sc = _record_handle((policy_data or {}).get("stage_config_handle"))
+        live_authority = policy_data is not None or bool(program)
         parts = [
             "SkyView " + (_record_handle(seed.get("skyview")) or "none"),
             "Briefs " + (" ".join(briefs[:RECORDS_BRIEFS]) or "none")
             + (f" +{len(briefs) - RECORDS_BRIEFS} more" if len(briefs) > RECORDS_BRIEFS else ""),
-            "StageConfiguration " + (_record_handle(seed.get("stage_configuration")) or "none"),
+            "StageConfiguration " + ((live_sc or "none") if live_authority else (seed_sc or "none")),
         ]
-        from oc_common import quick_policy
-        quick = quick_policy(note)
-        if quick:
+        if live_authority and seed_sc and seed_sc != live_sc:
+            parts.append("seed_sc " + seed_sc)
+        if (policy_data or {}).get("kind") == "quick":
             from oc_running import brief
-            policy, state = quick
+            policy = (policy_data or {}).get("policy")
+            policy = policy if isinstance(policy, dict) else {}
+            state = ((extract_yaml_block(note, "quick_state") or {}).get("quick_state")
+                     or (extract_yaml_block(note, "policy") or {}).get("quick_state") or {})
+            state = state if isinstance(state, dict) else {}
             parts.append("job " + (_record_handle(policy.get("job")) or "none"))
             parts.append("quick " + brief(state.get("state") or "unknown", 40))
         parts.append("seal " + (_record_handle(interface.get("seal")) or "none"))
@@ -927,7 +948,7 @@ async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
                         interface = None
                     else:
                         total += extra
-                result[handle] = program_records(note, interface=interface)
+                result[handle] = program_records(note, interface=interface, program=handle)
 
     total = 0
     if wanted:
@@ -1103,7 +1124,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
-    from oc_common import policy_maps, quick_policy
+    from oc_common import policy_maps
     from oc_registry import live_registry, read_registry, state_node
     info: dict[str, Any] = {
         "handle": program,
@@ -1158,13 +1179,26 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
                 "interface: (no program_interface block in root note — legacy program or not seeded)"
             )
         # A QUICK PROGRAM ([ap:XUWU84]) keeps its configuration and its one state in the root note: no ConductorState,
-        # no Ledger. Its policy and quick_state are the header. Quick or full is the one test (spec [ap:VXED27] §5:
-        # oc_common.quick_policy, behind Meta's kind).
-        found = quick_policy(root_note)
-        quick = found is not None
+        # no Ledger. Its policy and quick_state are the header. Quick or full is Room's kind (spec [ap:VXED27] §5).
+        prog_data, pol_data = {}, {}
+        try:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                prog_data = room.program(program).get("data") or {}
+                pol_data = room.policy(program).get("data") or {}
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 — a display read degrades with no kind, never a note heuristic
+            prog_data, pol_data = {}, {}
+        quick = (pol_data.get("kind") == "quick") or (prog_data.get("kind") == "quick")
         info["quick"] = quick
         if quick:
-            qpol, qs = found
+            qpol = pol_data.get("policy") if isinstance(pol_data.get("policy"), dict) else {}
+            qs = ((extract_yaml_block(root_note, "quick_state") or {}).get("quick_state")
+                  or (extract_yaml_block(root_note, "policy") or {}).get("quick_state") or {})
+            if not isinstance(qs, dict):
+                qs = {}
             info["state_lines"].append(
                 f"QUICK PROGRAM: route={qpol.get('route')} · job={qpol.get('job')} · worker={qpol.get('worker')} · "
                 f"maps={policy_maps(qpol)}"

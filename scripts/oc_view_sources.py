@@ -35,7 +35,6 @@ import re
 import sqlite3
 
 from oc_archive_inventory import HandleIndex
-from oc_common import quick_policy, registry_from_note
 from oc_view import extract_yaml_block
 
 
@@ -736,36 +735,61 @@ async def _titles(wf, symbols, program, notes):
     return resolved
 
 
+# @beacon[
+#   id=oc-view-sources@stage_source,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Part A's source from Room.policy: a quick program returns its policy block, a full one the StageConfiguration its stage_config_handle names (packet copy first, else one wf read); no seed.stage_configuration re-promotion and no quick_policy fallback.,
+# ]
 async def _stage_source(packet, wf, index, notes):
-    """(parsed Part A source, its handle or None): a quick program's `policy:` block from the root note; else the
-    StageConfiguration the root's program_interface seed names (as oc_preflight finds it), whole from the packet when
-    it carries it, else read through `wf`."""
+    """(parsed Part A source, its handle or None): a quick program's `policy:` block from Room.policy; else the
+    StageConfiguration Room's `stage_config_handle` names, whole from the packet when it carries it, else read
+    through `wf`. The root note stays a parse input only; a self-pointing seed is never re-promoted to policy."""
     root_note = _root_note(packet)
-    if quick_policy(root_note) is not None:
-        return policy_entries(root_note), None
-    interface = registry_from_note(root_note, history=False)[0] or {}
-    seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
-    value = seed.get("stage_configuration")
-    handle = _handle(value.get("handle") if isinstance(value, dict) else value)
-    target = index.resolve(handle) if handle else None
-    if handle and target and target["id"] == (packet or {}).get("program"):
-        return policy_entries(root_note), None
-    if not handle:
-        if extract_yaml_block(root_note, "policy"):
-            return policy_entries(root_note), None
-        return _parsed(None, "none", ()), None
-    note = next((item["text"] for item in (packet or {}).get("items") or []
-                 if target and item.get("id") == target["id"] and item.get("full") and isinstance(item.get("text"), str)), None)
-    if note is None:
+    prog_handle = _handle((packet or {}).get("handle"))
+    if not prog_handle and (packet or {}).get("program"):
+        found = index.resolve((packet or {}).get("program"))
+        prog_handle = (found or {}).get("ap_id") if isinstance(found, dict) else None
+    pdata = {}
+    if prog_handle:
         try:
-            if hasattr(wf, "read_note"):
-                _, note = await wf.read_note(handle)
-            else:
-                text = await wf.read_note_text(handle)
-                note = (text.split("\n", 1)[1] if text.startswith(BANNER) else text).partition("\n")[2]
-        except Exception as error:  # noqa: BLE001
-            return _parsed(None, "stage_configuration", (), f"it could not be read ({_crop(error, 160)})"), handle
-    return stage_entries(note), handle
+            from engine.room import Room
+            room = Room.open()
+            try:
+                pol_ans = room.policy(prog_handle)
+            finally:
+                room.store.close()
+            pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+        except Exception:  # noqa: BLE001 — an unreadable store never re-promotes the seed
+            pdata = {}
+    handle = _handle(pdata.get("stage_config_handle"))
+    pol_dict = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else None
+    kind = pdata.get("kind")
+    if kind == "quick" or pdata.get("policy_source") in ("quick_policy", "root_policy", "seed_stub"):
+        return (_parsed(pol_dict, "policy", POLICY_LINES, None)
+                if isinstance(pol_dict, dict) else policy_entries(root_note)), None
+    if handle:
+        target = index.resolve(handle)
+        if target and target["id"] == (packet or {}).get("program"):
+            return (_parsed(pol_dict, "policy", POLICY_LINES, None)
+                    if isinstance(pol_dict, dict) else policy_entries(root_note)), None
+        note = next((item["text"] for item in (packet or {}).get("items") or []
+                     if target and item.get("id") == target["id"] and item.get("full") and isinstance(item.get("text"), str)), None)
+        if note is None:
+            try:
+                if hasattr(wf, "read_note"):
+                    _, note = await wf.read_note(handle)
+                else:
+                    text = await wf.read_note_text(handle)
+                    note = (text.split("\n", 1)[1] if text.startswith(BANNER) else text).partition("\n")[2]
+            except Exception as error:  # noqa: BLE001
+                if isinstance(pol_dict, dict):
+                    return _parsed(pol_dict, "stage_configuration", ("cast", "standing_tabs"), None), handle
+                return _parsed(None, "stage_configuration", (), f"it could not be read ({_crop(error, 160)})"), handle
+        return stage_entries(note), handle
+    if isinstance(pol_dict, dict):
+        return _parsed(pol_dict, "policy", POLICY_LINES, None), None
+    return _parsed(None, "none", ()), None
 
 
 def _identity_key(row):
