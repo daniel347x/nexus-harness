@@ -293,6 +293,35 @@ _BASE_GENERATION_FIELDS = (
 _STALE_CARD_CODES = frozenset(('read_unavailable', 'card1_missing', 'card_stale', 'card_pending'))
 
 
+def _valid_conductor_n(room_item) -> int | None:
+    """One Room item's Conductor number when it is a real registry number (never a bool or a stamp)."""
+    if not isinstance(room_item, dict):
+        return None
+    tenure = room_item.get('tenure')
+    for value in (room_item.get('conductor_n'),
+                  tenure.get('number') if isinstance(tenure, dict) else None):
+        if type(value) is int and 1 <= value <= 999:
+            return value
+    return None
+
+
+def _program_core(handle) -> str | None:
+    """The bare six-character core of one program handle, or None for anything else."""
+    found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', handle.strip()) if isinstance(handle, str) else None
+    return found.group(1) if found else None
+
+
+def _drain_reason(answer, error, fallback: str) -> str:
+    """One concrete reader message from a failed Room drain: its error message, the exception, or the fallback."""
+    if isinstance(answer, dict):
+        failure = answer.get('error')
+        if isinstance(failure, dict) and isinstance(failure.get('message'), str) and failure['message'].strip():
+            return failure['message']
+    if error is not None and str(error).strip():
+        return str(error)
+    return fallback
+
+
 def _card_to_record(card, base=None, *, now=None):
     """Project one card/1 into the host record shape consumed by ClaudeFacade (P3 W2.1/W2.2).
 
@@ -659,6 +688,10 @@ class ClaudeList:
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
         self.room_coverage = {}
+        self._running_program_cores: set[str] = set()  # Room programs running=True, refreshed with each program drain
+        self._room_error: str | None = None            # the last concrete lap-level Room read failure, cleared by a clean lap
+        self._programs_error: str | None = None        # the last program-drain failure, cleared only by a clean program drain
+        self._room_observed_at: float | None = None    # the last successful Room observation behind the snapshot
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
@@ -877,6 +910,15 @@ class ClaudeList:
         parent = room_item.get('parent')
         if isinstance(parent, str) and parent:
             place['parent'] = parent
+        n = _valid_conductor_n(room_item)
+        if n is not None:
+            place['conductor_n'] = n
+        tenure = room_item.get('tenure')
+        if room_item.get('is_conductor') is True or (
+                isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
+            place['is_conductor'] = True
+        if isinstance(tenure, dict):
+            place['tenure'] = dict(tenure)
         return place or None
 
     def _apply_room_place(self, sid: str, room_item: dict) -> None:
@@ -895,7 +937,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._room_to_record,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
     # ]
     @staticmethod
     def _room_to_record(item: dict) -> dict:
@@ -932,6 +974,23 @@ class ClaudeList:
                 if v is not None},
             'account': {}, '_room_state': rstate,
         }
+        tenure = item.get('tenure')
+        is_cond = (item.get('is_conductor') is True or (
+            isinstance(tenure, dict) and tenure.get('role') == 'conductor')) and item.get('kind') != 'fork'
+        n = _valid_conductor_n(item)
+        if is_cond:
+            out['role'] = 'conductor'
+            out['labels']['kind'] = 'conductor'
+            out['_room_is_conductor'] = True
+            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
+            if n is not None:
+                out['labels']['conductor_n'] = n
+                out['labels']['registry_n'] = n
+                out['_room_conductor_n'] = n
+        elif n is not None:
+            # A non-Conductor keeps its own role and only learns which Conductor it belongs to.
+            out['labels']['conductor_n'] = n
+            out['_room_conductor_n'] = n
         if rstate == 'ended':
             out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
                        own_turn='idle', state='exited', phase='gone')
@@ -963,7 +1022,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._merge_room_host,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, and mutates no input records or follower maps.,
+    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
     # ]
     def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
         """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
@@ -1021,6 +1080,23 @@ class ClaudeList:
                 out[key] = base_room[key]
             else:
                 out.pop(key, None)
+        # Room's Conductor identity governs; the native wire role (Neon's stamped 'worker') never wins over it.
+        tenure = room_item.get('tenure')
+        room_is_cond = (room_item.get('is_conductor') is True or (
+            isinstance(tenure, dict) and tenure.get('role') == 'conductor')) and room_item.get('kind') != 'fork'
+        n = _valid_conductor_n(room_item)
+        if room_is_cond and not was_fork and labels.get('fork_source') != 'conductor':
+            out['role'] = 'conductor'
+            labels['kind'] = 'conductor'
+            out['_room_is_conductor'] = True
+            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
+            if n is not None:
+                labels['conductor_n'] = n
+                labels['registry_n'] = n
+                out['_room_conductor_n'] = n
+        elif n is not None:
+            out['_room_conductor_n'] = n
+            labels.setdefault('conductor_n', n)
         return out
 
     # @beacon[
@@ -1167,7 +1243,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, drains the running-program set beside the inventory, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and marks its observation stale, a clean inventory clears the lap-level error, a failed or duplicate-cursor program drain retains the prior running cores and is reported apart from a Room read failure, and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1176,6 +1252,7 @@ class ClaudeList:
             room = pane_room.open_room()
             if room is None:
                 if self.room_store_id is not None:
+                    self._room_error = 'established Room store unavailable'
                     raise ReaderError(502, 'read-failure', 'established Room store unavailable')
             else:
                 store_id = pane_room.store_identity()
@@ -1196,7 +1273,26 @@ class ClaudeList:
                 except pane_room.ROOM_READ_ERRORS:
                     agy_items, agy_ans = [], None
                 if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                    self._room_error = 'Room inventory drain failed'
                     raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                # The inventory succeeded: this fill's lap-level Room read is clean even if the program drain below fails.
+                self._room_error = None
+                try:
+                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
+                except pane_room.ROOM_READ_ERRORS as error:
+                    # A program-drain failure never aborts a full fill: the prior running set stays and the
+                    # observation reports stale until a later drain succeeds.
+                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
+                else:
+                    if (pane_room.drain_ok(prog_ans)
+                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                        self._running_program_cores = {
+                            core for item in prog_items if isinstance(item, dict)
+                            and (core := _program_core(item.get('program')))}
+                        self._programs_error = None
+                        self._room_observed_at = float(self.clock())
+                    else:
+                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
@@ -1271,6 +1367,7 @@ class ClaudeList:
                 self.room_store_id = store_id
                 self.room_cursor = int(probe['data']['head'])
                 self.room_coverage = dict(cc_ans.get('coverage') or {})
+                self._room_observed_at = float(self.clock())
                 touched.update(previous)
                 return
         finally:
@@ -1360,7 +1457,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._membership,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Close views over canonical projected evidence and Room program or exact session edges; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
+    #   comment=Close views over canonical projected evidence and Room program or exact session edges, admitting every running Room program's sessions into week whatever their age; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
     # ]
     def _membership(self, views, touched, force, *, room_full_fill=False):
         """Close program and parent edges without caching failed Room reads as covered."""
@@ -1370,6 +1467,10 @@ class ClaudeList:
             other = f.universe._rows['opencode']
             idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
         settings = f.universe.settings
+        running_cores = set(self._running_program_cores) | {
+            core for item in self._room_items.values()
+            if isinstance(item, dict) and item.get('turn_live') is True
+            and (core := _program_core(item.get('program')))}
         other_input = (id(other), int(now // 60))
         if self.other_input != other_input:
             # Activity timestamps moving inside the same window do not change
@@ -1381,7 +1482,8 @@ class ClaudeList:
             self.other_signature = tuple(sorted(by_key.items()))
             self.other_input = other_input
         inputs = (frozenset(pins), frozenset(ledger), self.other_signature, id(idle_cc), id(idle_oc),
-                  frozenset(views), int(now // 60), self.health.get('list_window_days'))
+                  frozenset(views), int(now // 60), self.health.get('list_window_days'),
+                  frozenset(running_cores))
         changed = force or inputs != self.inputs
         new_signatures = {}
         for execution in touched:
@@ -1392,7 +1494,8 @@ class ClaudeList:
             signature = (r['program'], r['parent_key'], r['manager'], r['live'],
                          r['last_at'] >= (now - settings.view_window_days * 86400) * 1000,
                          r['last_at'] >= (now - settings.view_wide_window_days * 86400) * 1000,
-                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])))
+                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])),
+                          r['program'] in running_cores)
             changed |= signature != self.signatures.get(execution)
             new_signatures[execution] = signature
         if not changed:
@@ -1410,6 +1513,8 @@ class ClaudeList:
         wanted_ids = {view: set(pinned_ids) for view in window_views}
         wanted_cores = {view: {key[len('program:'):] for key in pins if key.startswith('program:')}
                         for view in window_views}
+        if 'week' in wanted_cores:
+            wanted_cores['week'].update(running_cores)
         requested_ids = set(self.ids)
         requested_programs = set(self.programs)
         from universe import universe, unit_keys
@@ -1423,6 +1528,8 @@ class ClaudeList:
                 cc, oc = (*evidence, *idle_cc), (*other, *idle_oc)
                 assignments[view] = unit_keys((*cc, *oc))
                 selected[view] = universe(view, now * 1000, cc, oc, ledger, pins, settings=settings)
+                if view == 'week' and running_cores:
+                    selected[view] = selected[view] | {f'program:{core}' for core in running_cores}
                 wanted_cores[view].update(unit[len('program:'):] for unit in selected[view]
                                           if unit.startswith('program:'))
                 wanted_ids[view].update(r['parent_key'].split(':', 1)[1] for r in evidence
@@ -1868,7 +1975,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A successful coverage read stamps the observation time and the once-a-minute program drain keeps the running set current, retaining the prior cores on failure and never adding a second full inventory fill. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -1888,6 +1995,7 @@ class ClaudeList:
                     room = pane_room.open_room()
                     if room is None:
                         if self.room_store_id is not None:
+                            self._room_error = 'established Room store unavailable'
                             raise ReaderError(502, 'read-failure', 'established Room store unavailable')
                         is_room = False
                     else:
@@ -1911,14 +2019,17 @@ class ClaudeList:
                                 try:
                                     ans = room.changes(since=since, limit=100)
                                 except pane_room.ROOM_READ_ERRORS as error:
+                                    self._room_error = 'Room changes drain failed'
                                     raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
                                 if (not pane_room.drain_ok(ans)
                                         or (ans.get('coverage') or {}).get('store') == 'silent'
                                         or not isinstance(ans.get('data'), dict)):
+                                    self._room_error = 'Room changes drain failed'
                                     raise ReaderError(502, 'read-failure', 'Room changes drain failed')
                                 data = ans['data']
                                 head = data.get('head')
                                 if type(head) is not int:
+                                    self._room_error = 'Room changes returned invalid head'
                                     raise ReaderError(502, 'read-failure', 'Room changes returned invalid head')
                                 if data.get('reset') is True or head < since:
                                     refill = True
@@ -1937,14 +2048,17 @@ class ClaudeList:
                                 next_int = None
                                 if next_cur is not None:
                                     if isinstance(next_cur, bool):
+                                        self._room_error = 'Room changes returned invalid cursor'
                                         raise ReaderError(502, 'read-failure', 'Room changes returned invalid cursor')
                                     try:
                                         next_int = int(next_cur)
                                     except (TypeError, ValueError) as error:
+                                        self._room_error = 'Room changes returned invalid cursor'
                                         raise ReaderError(
                                             502, 'read-failure', 'Room changes returned invalid cursor') from error
                                 if ans.get('has_more'):
                                     if next_int is None or next_int <= since:
+                                        self._room_error = 'Room changes cursor did not advance'
                                         raise ReaderError(
                                             502, 'read-failure', 'Room changes cursor did not advance')
                                     since = pending_cursor = next_int
@@ -1962,6 +2076,30 @@ class ClaudeList:
                                             if pane_room.drain_ok(coverage_answer) else {})
                                 if coverage.get('store') == 'silent':
                                     coverage = {}  # a failed coverage read is unknown, not a failed event drain
+                                if (pane_room.drain_ok(coverage_answer)
+                                        and (coverage_answer.get('coverage') or {}).get('store') != 'silent'):
+                                    self._room_observed_at = float(self.clock())
+                                    self._room_error = None  # this lap's Room reads are clean: recover at once
+                                else:
+                                    self._room_error = 'Room coverage read failed'
+                                if self.minute != int(now // 60):
+                                    # Once a minute, not every one-second lap. Refill laps skip this: _fill
+                                    # has just drained the running programs, and this lap never does a second fill.
+                                    try:
+                                        prog_items, prog_ans = pane_room.drain_programs(
+                                            room, running=True, page_size=200)
+                                    except pane_room.ROOM_READ_ERRORS as error:
+                                        self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
+                                    else:
+                                        if (pane_room.drain_ok(prog_ans)
+                                                and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                                            self._running_program_cores = {
+                                                core for item in prog_items if isinstance(item, dict)
+                                                and (core := _program_core(item.get('program')))}
+                                            self._programs_error = None
+                                        else:
+                                            self._programs_error = _drain_reason(
+                                                prog_ans, None, 'Room programs drain failed')
                                 for sid, held in tuple(self.rows.items()):
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                     current = coverage.get(backend, 'unknown')
@@ -2445,6 +2583,42 @@ class ClaudeList:
             return row
         return entry.row
 
+    def _observation(self, snapshot):
+        """Honest endpoint observation: this App's backends only, with every degraded state named, never hidden."""
+        host_st = self.host_status(snapshot)
+        coverage = {}
+        for backend in ('claude', 'antigravity'):
+            entry = self.room_coverage.get(backend)
+            if isinstance(entry, dict):
+                state = entry.get('state')
+            else:
+                state = entry
+            coverage[backend] = str(state) if state else 'unknown'
+        observed = self._room_observed_at
+        if observed is None:
+            rows_as_of = snapshot.host.get('rowsAsOf') if isinstance(snapshot.host, dict) else None
+            observed = rows_as_of if rows_as_of is not None else self.clock()
+        reasons = [f'{backend}: {coverage[backend]}'
+                   for backend in ('claude', 'antigravity') if coverage[backend] != 'ok']
+        room_errors = [e for e in (self._room_error, self._programs_error)
+                       if isinstance(e, str) and e.strip()]
+        reasons.extend(room_errors)
+        if host_st.get('state') in ('stalled', 'not-answering', 'error'):
+            reasons.append(f"host: {host_st['state']}")
+        reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
+        has_rows = next(iter(snapshot.records.items()), None) is not None
+        if (coverage['claude'] == 'ok' and coverage['antigravity'] == 'ok'
+                and not room_errors
+                and host_st.get('state') not in ('stalled', 'not-answering', 'error')):
+            status = 'current'
+        elif not has_rows and (room_errors or (
+                coverage['claude'] in ('silent', 'unknown')
+                and coverage['antigravity'] in ('silent', 'unknown'))):
+            status = 'unknown'
+        else:
+            status = 'stale'
+        return {'status': status, 'asOf': float(observed), 'coverage': coverage, 'reasons': reasons}
+
     def _envelope(self, snapshot, view, **fields):
         settings = self.facade.universe.settings
         window = (settings.view_window_days if view == 'week' else settings.view_wide_window_days
@@ -2453,7 +2627,7 @@ class ClaudeList:
         return envelope(diagnostics=[], listWindowDays=window,
                         hostLoad={k: load.get(k) for k in ('rows_behind_sets', 'loop_lag_ms_max_60s')}
                         if isinstance(load, dict) else None,
-                        host=self.host_status(snapshot), **fields)
+                        host=self.host_status(snapshot), observation=self._observation(snapshot), **fields)
 
     def _full(self, snapshot, view, workspace, cursor=None):
         observation = snapshot  # current host facts remain independent of a pinned row version
@@ -3567,7 +3741,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._display_role,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar role badge and grouping from the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
+    #   comment=Sidebar role badge and grouping from Room's Conductor identity first, then the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
     # ]
     @staticmethod
     def _display_role(record):
@@ -3581,6 +3755,8 @@ class ClaudeFacade:
         role = str(record.get('role') or '').lower()
         if labels.get('fork_source') == 'conductor':
             return 'conductor-fork'
+        if record.get('_room_is_conductor') is True:
+            return 'conductor'
         if role == 'manager':
             return 'manager'
         if role == 'conductor' or labels.get('kind') == 'conductor':
@@ -3607,7 +3783,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; the title prefix is only the fallback when neither Meta nor the labels give a number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A Room Conductor (placed.is_conductor or _room_is_conductor, never a fork) keeps kind conductor and its Room registry number over a stale launch label. A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; the title prefix is only the fallback when neither Meta nor the labels give a number. Display only.,
     # ]
     @staticmethod
     def _lineage(record, placed=None):
@@ -3638,8 +3814,10 @@ class ClaudeFacade:
                 return None
             core = None
         fork = labels.get('fork_source') == 'conductor'   # a Conductor's fork of itself: the Conductor at work
+        is_conductor = (not fork) and (placed.get('is_conductor') is True
+                                       or record.get('_room_is_conductor') is True or role == 'conductor')
         kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
-        kind = 'seat' if fork else 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
+        kind = 'seat' if fork else 'conductor' if is_conductor else 'helper' if role == 'helper' else kind or 'seat'
         lineage = {'program': core, 'kind': kind} if core else {'kind': kind}
         if fork:
             lineage['conductorFork'] = True
@@ -3648,10 +3826,15 @@ class ClaudeFacade:
             return value if type(value) is int and 1 <= value <= 999 else None
 
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        # Field by field: Meta's number where it has one, else the typed launch labels (never parsed from title).
+        # Field by field: Meta's or Room's number where it has one, else the typed launch labels (never parsed from
+        # title); a Room Conductor's own number wins over a stale launch label.
         n = number(placed.get('conductor_n'))
         if n is None:
+            n = number(record.get('_room_conductor_n'))
+        if n is None:
             n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
+        if n is None and kind == 'conductor':
+            n = number(labels.get('conductor_n'))
         if n is not None:
             lineage['conductorN'] = n
         parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
