@@ -786,19 +786,22 @@ def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
 #   id=opc@session_card.socket_occupied,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Socket writer exclusion over card/1 for all three runtimes; an absent process releases only with proof and unknown is occupied.,
+#   comment=Socket writer exclusion over card/1 for all three runtimes; an absent process releases only with proof and no unreleased generation, and unknown is occupied.,
 # ]
 def socket_occupied(card):
     """Whether a writer may still hold the session's socket (§3.3; ``oc_agy.socket_occupied``'s rule, now one function
-    for three runtimes). Unknown is occupied: a card that is not current, an absent process without proof, a process
-    whose owner is unknown (today's rule: an owner neither owned nor gone occupies), and any other state whose turn,
-    inputs, tasks, wake and coverage are not positively empty."""
+    for three runtimes). Unknown is occupied: a card that is not current, an absent process without proof or with a
+    generation release still outstanding (``process.unreleased_generations > 0``: a proved-absent owner does not free
+    a socket no generation released), a process whose owner is unknown (today's rule: an owner neither owned nor gone
+    occupies), and any other state whose turn, inputs, tasks, wake and coverage are not positively empty."""
     if _not_current(card):
         return True
     if card.get('forgotten'):
         return False
     process = _get(card, 'process', 'state')
     if process == 'absent':
+        if _count(_get(card, 'process', 'unreleased_generations')) > 0:
+            return True
         return _get(card, 'process', 'absence_proved') is not True
     if process == 'unknown':
         return True

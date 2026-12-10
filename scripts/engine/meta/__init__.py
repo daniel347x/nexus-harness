@@ -1708,8 +1708,9 @@ class Meta:
     def _live(self, sessions=(), *, rows: dict | None = None, silent=None):
         """→ ``live(session) → True | False | None``, the one liveness the rule reads (``rules.conductor_now``): None
         while its backend reads silent (``silent``; in the step, this pass's silent feeds; else the index's), else
-        stored-card lifecycle (including live A1 reclassification): starting/open/closed are resumable,
-        ended is not; missing row/state/card is unknown.
+        the card-derived lifecycle (including live A1 reclassification): starting/open/closed are resumable,
+        ended is not; a missing row or card is unknown, and a row whose stored classification was never written
+        derives it from its card exactly as ``Meta._program_view`` reads it, never a second authority.
         No source I/O occurs here."""
         ids = [s for s in dict.fromkeys(sessions) if s]
         known = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {}
@@ -1726,7 +1727,7 @@ class Meta:
                 return None
             r = known.get(session)
             state = _lifecycle_read(r, {}) if r else None
-            if not r or r.get("state") is None or state is None:
+            if not r or state is None:
                 return None
             return state in ("starting", "open", "closed")
         return live

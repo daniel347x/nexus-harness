@@ -260,6 +260,14 @@ def test_socket_occupancy_rows():
     assert oc_agy.socket_occupied(record) is True
 
 
+def test_an_unreleased_generation_keeps_the_socket_after_a_proved_absence():
+    """A proved-absent owner does not free a socket when a generation release is still outstanding."""
+    assert sc.socket_occupied(neon_card(
+        process={'state': 'absent', 'absence_proved': True, 'unreleased_generations': 1})) is True
+    assert sc.socket_occupied(neon_card(
+        process={'state': 'absent', 'absence_proved': True, 'unreleased_generations': 0})) is False
+
+
 # ------------------------------------------------------------------------------------------------ Claude and OpenCode
 
 CLAUDE_BASE = {'execution_id': CC, 'generation': 1, 'owner': 'host', 'state': 'ready', 'last_input_uuid': MID,

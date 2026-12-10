@@ -917,6 +917,33 @@ def test_w1_f1_room_programs_status_rows(status, records, phase, want):
     assert data["paused"] is (want == "paused")
 
 
+def test_w1_f3_holds_derives_lifecycle_for_a_directly_indexed_row():
+    """§6.1: a row indexed without a stored classification reads one lifecycle; holds and program agree on it."""
+    store = make_meta_store(programs=[{"handle": P, "kind": "full"}])
+    card = make_card1(N, lifetime_class="conductor", program=P)
+    with store.write("meta") as tx:
+        index.put_sessions(tx, [{"id": N, "backend": "antigravity", "program": P, "tracked": 1,
+                                 "facts": {"card1": card}}])
+        index.put_tenures(tx, P, [{"number": 1, "session": N}])
+    room = room_over(store)
+    held = room.holds(f"program:{P}", session=N, index_only=True)
+    assert (held["data"]["ok"], held["data"]["holder_session"], held["error"]) == (True, N, None)
+    holder = room.program(P, index_only=True)["data"]["holder"]
+    assert (holder["session"], holder["state"], holder["status"]) == (N, "open", "live")
+
+
+def test_w1_f3_active_conductor_blocker_treats_an_unreleased_generation_as_occupied():
+    """§6.2: (closed, False, True) blocks; a proved absence does not free a socket no generation released."""
+    card = make_card1(C, owner_gone=True, occupied=True, lifetime_class="conductor", program=P)
+    store = make_meta_store(sessions=[card], programs=[{"handle": P, "kind": "full"}],
+                           tenures=[{"program": P, "number": 1, "session": C}])
+    room = room_over(store)
+    data = room.session(C, index_only=True)["data"]
+    assert (data["state"], data["turn_live"], data["socket_occupied"]) == ("closed", False, True)
+    answer = room.active_conductor_blocker(P, index_only=True, fresh=False)
+    assert (answer["data"]["blocked"], answer["data"]["code"]) == (True, "holder_socket_occupied")
+
+
 def test_w1_f1_room_holds_program_active_retired_unknown_and_sealed(monkeypatch):
     from oc_room import exit_code
     store = conductor_store()
