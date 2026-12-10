@@ -267,29 +267,9 @@ def _ledger_merge(source, library):
 
 
 def _ledger_step(settings, state_root, row):
-    source = state_root / _relative('seals')
-    path = Path(settings.mark_path('seals'))
-    with mark_files.locked(settings.mark_lock('seals')):
-        row['step'] = 'read source'
-        try:
-            source_bytes = source.read_bytes()
-        except FileNotFoundError:
-            row['status'], row['wsl_entries'] = 'no source', 0
-            return
-        row['step'] = 'read Library'
-        try:
-            library_bytes = path.read_bytes()
-        except FileNotFoundError:
-            library_bytes = None
-        row['step'] = 'merge'
-        merged, incoming, current, added = _ledger_merge(source_bytes, library_bytes)
-        row.update(wsl_entries=incoming, library_before=current, library_after=current + added,
-                   taken_from_wsl=added, wsl_changes_applied=added)
-        if merged != library_bytes:
-            row['step'] = 'Library publish attempted; ledger has no base'
-            mark_files.publish(path, merged)
-            row['changed'] = True
-        row['status'], row['step'] = 'merged', 'complete'
+    """The seal ledger left the Library's files for the engine store (W4-B): nothing to merge or publish."""
+    row.update(status='skipped', step='retired', wsl_entries=0, library_before=0, library_after=0,
+               changed=False, base_changed=False)
 
 
 def _fresh_start(settings, row, clock):
@@ -335,7 +315,7 @@ def _print_row(row):
 #   id=oc_marks@cutover,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Re-runnable three-way mark cut-over under the WSL run/store locks: strict source/Library/base snapshots, Library-first verified publication, exact raw bases and stable ledger merge. Reports partial publication errors for convergent re-run, never writes old WSL files; --no-lineage then plain finalizes, --fresh-start reads no legacy source.,
+#   comment=Re-runnable three-way mark cut-over under the WSL run/store locks: strict source/Library/base snapshots, Library-first verified publication, exact raw bases and stable ledger merge. Reports partial publication errors for convergent re-run, never writes old WSL files; --no-lineage then plain finalizes, --fresh-start reads no legacy source. The seals step is retired: seal records live in the engine store's prog_records, so it reports skipped and never reads, publishes or recreates the retired ledger file.,
 # ]
 def cutover(settings=None, *, from_state=None, no_lineage=False, fresh_start=False, clock=time.time):
     """Merge marks once per snapshot, preserving Library edits and old WSL bytes.

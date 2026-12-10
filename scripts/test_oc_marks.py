@@ -14,7 +14,6 @@ import oc_marks as marks
 import mark_files
 from oc_history_settings import load
 from oc_pins import SessionPins
-import oc_seal_ledger
 
 
 KEY = 'program:ABC123'
@@ -108,10 +107,12 @@ def test_m1_every_wsl_only_store_arrives_in_order(env, capsys):
     assert read(env, 'view_roots') == roots('node:ap:ROOT01')
     card = Path(env.settings.mark_path('cards')) / 'ABC123.json'
     assert card.read_bytes() == (env.state / marks._relative('cards') / 'ABC123.json').read_bytes()
-    assert Path(env.settings.mark_path('seals')).read_bytes() == (env.state / marks._relative('seals')).read_bytes()
+    # W4-B retired the seals step: its records live in the engine store, so the file is never read or published.
+    assert row(env, 'seals')['status'] == 'skipped' and not row(env, 'seals')['changed']
+    assert not Path(env.settings.mark_path('seals')).exists()
     assert [entry['store'] for entry in last_run(env)['stores']] == list(marks.STORE_ORDER)
     assert all(entry['wsl_entries'] == 1 and entry['library_before'] == 0 and entry['library_after'] == 1
-               for entry in last_run(env)['stores'])
+               for entry in last_run(env)['stores'] if entry['store'] != 'seals')
     assert not Path(env.settings.mark_path('bookmarks')).exists()
     assert not list(env.library.rglob('*.lock'))
     assert not (env.base / marks._relative('seals')).exists()
@@ -242,38 +243,23 @@ def test_m8_old_wsl_files_stay_byte_identical(env):
     assert after == before
 
 
-@pytest.mark.parametrize('case', ['absent', 'ordered', 'out-of-order'])
-def test_m9_ledger_stable_merge_exact_absent_and_file_order(env, case):
-    if case == 'absent':
-        incoming = (seal('ABC123', 30) + seal('ABC123', 30)).replace('\n', '\r\n').encode()
-        current = None
-    elif case == 'ordered':
-        incoming = (seal('ABC123', 10) + '{"note":"inherits","at":"not numeric"}\n' + seal('OTHER1', 30)).encode()
-        current = (seal('ABC123', 20) + seal('THIRD1', 40)).encode()
-    else:
-        incoming = (seal('ABC123', 30) + seal('OTHER1', 5) + '{"note":"inherits"}\n').encode()
-        current = (seal('LIB001', 20) + seal('LIB002', 35)).encode()
+def test_m9_ledger_is_retired_and_never_read_or_published(env, capsys):
+    """W4-B: the seal records moved to the engine store; the cutover's seals step reads and publishes no file."""
+    incoming = (seal('ABC123', 30) + seal('ABC123', 30)).replace('\n', '\r\n').encode()
     source(env, 'seals', raw=incoming)
-    if current is not None:
-        library(env, 'seals', raw=current)
+    target = Path(env.settings.mark_path('seals'))
+    assert not target.exists()
     assert run(env) == 0
-    path = Path(env.settings.mark_path('seals'))
-    merged = path.read_bytes()
-    if current is None:
-        assert merged == incoming
-    else:
-        lines = merged.decode().splitlines()
-        for sequence in (incoming.decode().splitlines(), current.decode().splitlines()):
-            positions = [lines.index(line) for line in sequence]
-            assert positions == sorted(positions)
-        if case == 'ordered':
-            assert [at for _, at in marks._ledger_lines(merged)] == [10, 10, 20, 30, 40]
-            assert oc_seal_ledger.read()['ABC123']['at'] == 20
-        else:
-            assert len(lines) == 5  # no line is lost to a clock backstep
+    assert not target.exists()
+    entry = row(env, 'seals')
+    assert entry['status'] == 'skipped' and entry['step'] == 'retired'
+    assert (entry['wsl_entries'], entry['taken_from_wsl'], entry['wsl_changes_applied']) == (0, 0, 0)
+    assert not entry['changed'] and not entry['base_changed'] and entry['conflicts'] == []
+    assert not (env.base / marks._relative('seals')).exists()
+    assert (env.state / marks._relative('seals')).read_bytes() == incoming   # the old WSL file is untouched
     assert run(env) == 0
-    assert path.read_bytes() == merged
-    assert row(env, 'seals')['taken_from_wsl'] == 0
+    assert row(env, 'seals')['status'] == 'skipped' and not row(env, 'seals')['changed']
+    assert not target.exists()
 
 
 def test_m10_lineage_only_after_source_merge_and_plain_pass(env):

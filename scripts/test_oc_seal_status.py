@@ -17,6 +17,18 @@ def quick_root(state='done', seal=None, escaped=False):
 FULL_ROOT = '```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  sessions: []\n```\n'
 
 
+@pytest.fixture(autouse=True)
+def isolated_engine(tmp_path_factory, monkeypatch):
+    """The seal records live in the engine store: keep every scan off the live one and past the cutover gate."""
+    engine = tmp_path_factory.mktemp("engine")
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
+    from engine.store import Store
+    import engine.prog as prog
+    with Store.open() as store:
+        prog.ensure(store)
+        prog.ProgRecords(store).mark_migrated()
+
+
 @pytest.mark.parametrize("shape, done, problem", [
     ("ordinary", True, None), ("escaped", True, None), ("minimum legacy", True, None),
     ("missing", False, "missing program_interface"), ("malformed", False, "program_interface does not parse"),

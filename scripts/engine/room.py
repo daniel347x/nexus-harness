@@ -23,7 +23,8 @@ from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
 from .seats.tenures import Hold, Tenure
-from .store import Store, StoreError
+from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
+from .store import ProgNotMigrated, Store, StoreError
 
 
 def _query(method):
@@ -32,6 +33,16 @@ def _query(method):
     def read(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
+        except ProgNotMigrated as error:
+            return self._answer(
+                coverage={**self.meta._coverage(), "prog": "migration_pending"},
+                error=("prog_migration_pending", str(error)))
+        except ProgNotFound as error:
+            return self._answer(error=("not_found", str(error)))
+        except ProgConflict as error:
+            return self._answer(error=("conflict", str(error)))
+        except ProgInvalidRecord as error:
+            return self._answer(error=("invalid_argument", str(error)))
         except (NoSuchSession, NoSuchProgram, NoSuchSocket) as error:
             return self._answer(error=("not_found", str(error)))
         except ValueError as error:
@@ -475,7 +486,7 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons.,
+    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons; its scheduled_wait is the open typed wait from prog_records when that schema is present and migrated, and null otherwise.,
     # ]
     @_query
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
@@ -490,7 +501,13 @@ class Room:
         data = _program_data(view)
         allocator = self.allocator(p)
         data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
-                    work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records)
+                    work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records,
+                    scheduled_wait=None)
+        # The typed scheduled wait is a program record (W4-B): a store with no prog_meta, or one still awaiting its
+        # cutover gate, projects no wait here — never a guessed one from a retired file.
+        if self._has_table("prog_meta") and ProgRecords.is_migrated(self.store):
+            wait = ProgRecords.open_scheduled_wait(self.store, p)
+            data["scheduled_wait"] = wait.body if wait is not None else None
         # Additive mailbox projections (W2-A §6.7): only this detail answer carries them (Room.programs() rows keep
         # their exact key set), and they are read-only counts plus the overdue ids a Manager acts on.
         messages_waiting = {"count": 0, "overdue": 0, "overdue_ids": []}
@@ -560,6 +577,106 @@ class Room:
         return self._answer(data=data, items=items, coverage=view.coverage, more=more, cursor=next_cursor,
                             stale=[*session_stale, *([reading.why] if unknown else [])],
                             error=("unknown_coverage", reading.why) if unknown else None)
+
+    # @beacon[
+    #   id=engine-room@Room.prog_records,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=One program's program records as a narrow keyset page (default limit 20, opaque cursor carrying the last row's program kind and id), read strictly from the store Room was opened with and never written; an unmigrated store answers prog_migration_pending instead of an empty list.,
+    # ]
+    @_query
+    def prog_records(self, program: str, *, kind: str | None = None, open_only: bool = False,
+                     limit: int = 20, cursor: str | None = None) -> dict:
+        """One program's records, oldest key first, paged by an opaque keyset cursor."""
+        p = _handle(program)
+        limit = _limit(limit)
+        after = _uncursor("prog_records", cursor)
+        if after is not None:
+            if not (isinstance(after, list) and len(after) == 3 and all(isinstance(value, str) for value in after)):
+                raise ValueError("invalid cursor for this question")
+            after = tuple(after)
+        rows, more = ProgRecords.list_records(self.store, p, kind=kind, open_only=open_only,
+                                              limit=limit, after=after)
+        return self._answer(items=[row.to_dict() for row in rows], more=more,
+                            cursor=_cursor("prog_records", [rows[-1].program, rows[-1].kind, rows[-1].id])
+                            if more and rows else None)
+
+    # @beacon[
+    #   id=engine-room@Room.seal,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=One program's current seal record read by primary key: whether it is sealed or reopened, its outcome via oc_seal_ledger.outcome, its seal handle and original sealed_at, and the whole record; a pre-cutover store answers prog_migration_pending, never sealed=False.,
+    # ]
+    @_query
+    def seal(self, program: str) -> dict:
+        """The program's current seal record, its state and its one outcome rule."""
+        import oc_seal_ledger
+        p = _handle(program)
+        entry = ProgRecords.seal_get(self.store, p)
+        state = (entry or {}).get("state")
+        return self._answer(data={"program": p, "sealed": bool(entry and state != "reopened"),
+                                  "reopened": bool(entry and state == "reopened"), "state": state,
+                                  "outcome": oc_seal_ledger.outcome(entry),
+                                  "seal_ap": (entry or {}).get("seal"),
+                                  "sealed_at": (entry or {}).get("sealed_at"), "entry": entry})
+
+    # @beacon[
+    #   id=engine-room@Room.seals,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=Every program's current seal record as a core-ordered keyset page (default limit 20), active only unless include_reopened; one store query per page and an unmigrated store answers prog_migration_pending instead of an empty list.,
+    # ]
+    @_query
+    def seals(self, *, include_reopened: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """Every current seal record, core-ordered and paged; reopened programs only when asked for."""
+        limit = _limit(limit)
+        since = _uncursor("seals", cursor)
+        if since is not None and not isinstance(since, str):
+            raise ValueError("invalid cursor for this question")
+        entries = (ProgRecords.seals_latest(self.store) if include_reopened
+                   else ProgRecords.seals_active(self.store))
+        rows = [{"core": core, "program": f"[ap:{core}]", **entry}
+                for core, entry in sorted(entries.items()) if since is None or core > since]
+        return self._answer(items=rows[:limit], more=len(rows) > limit,
+                            cursor=_cursor("seals", rows[limit - 1]["core"]) if len(rows) > limit else None)
+
+    # @beacon[
+    #   id=engine-room@Room.seal_preview,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=Everything sealing this program now would settle, read-only inside one snapshot: the current seal, open typed waits, the open conductor tenure, pending messages and wakes, in-flight messages, open Docket decisions and their active Desk cards; an unmigrated store answers prog_migration_pending.,
+    # ]
+    @_query
+    def seal_preview(self, program: str) -> dict:
+        """What sealing would settle now; never a write."""
+        p = _handle(program)
+        return self._answer(data=ProgRecords.preview_seal(self.store, p).to_dict())
+
+    # @beacon[
+    #   id=engine-room@Room.seal_queue,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=The Manager App's Seal Queue as a narrow keyset page: the global pause and counters plus queued/running entries when active_only (default limit 20, cursor by queued_at and id); consumed by oc_carry_forward.seal_all_busy, and an unmigrated or unreadable store answers an error, never an idle queue.,
+    # ]
+    @_query
+    def seal_queue(self, *, active_only: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """The Seal Queue's global facts and its entry page."""
+        limit = _limit(limit)
+        after = _uncursor("seal_queue", cursor)
+        if after is not None:
+            if not (isinstance(after, list) and len(after) == 2 and isinstance(after[0], (int, float))
+                    and not isinstance(after[0], bool) and isinstance(after[1], str)):
+                raise ValueError("invalid cursor for this question")
+            after = (float(after[0]), after[1])
+        result = ProgRecords.seal_queue_status(self.store, active_only=active_only, limit=limit, after=after)
+        entries, more = result["entries"], bool(result["has_more"])
+        token = None
+        if more and entries:
+            last = entries[-1]
+            token = _cursor("seal_queue", [float(last.get("queued_at") or 0.0), str(last.get("id") or "")])
+        return self._answer(data={"paused": result["paused"], "deadlines": result["deadlines"],
+                                  "docks": result["docks"], "entries": entries},
+                            items=entries, more=more, cursor=token)
 
     # @beacon[
     #   id=engine-room@allocator,
