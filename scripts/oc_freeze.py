@@ -30,7 +30,8 @@ import sys
 from zoneinfo import ZoneInfo
 
 import oc_history_settings
-from oc_archive_inventory import DOCK_TAGS, WORKING, decode_record, inventory_row, leading_ap, title, unix_time
+from oc_archive_inventory import (CONDUCTOR_HISTORY, DOCK_TAGS, WORKING, decode_record, inventory_row,
+                                  is_conductor_history, leading_ap, title, unix_time)
 from oc_common import cap_line, cap_list, prose_flag
 from oc_registry import ARCHIVE_KEY
 
@@ -269,7 +270,7 @@ def is_working_notes(row, root_id):
 #   id=oc-freeze@fixture_marks,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The companion's fixture identities: root control records (ConductorState, Ledger, card, Program Seal, the typed Conductor sessions archive, prog-ledger) and SkyViews keep their subtree; Doctrine-pointers and Working-notes placement is connective; standing Briefs at any depth. The base of control_records (§5.2), for the work-day reader and the sweep; the cut reads none of it (A-2).,
+#   comment=The companion's fixture identities: root control records (ConductorState, Ledger, card, Program Seal, the typed Conductor sessions archive, prog-ledger) and SkyViews keep their subtree; Doctrine-pointers, Working-notes and Conductor-history placement is connective; standing Briefs at any depth. The base of control_records (§5.2), for the work-day reader and the sweep; the cut reads none of it (A-2).,
 # ]
 def fixture_marks(row, root_id):
     """Keep writable control fixtures, including registry history, without planning descendants."""
@@ -280,7 +281,8 @@ def fixture_marks(row, root_id):
                 title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
                 re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
             marks.append(("fixture", "subtree"))
-        if title(row).startswith("📚 Doctrine pointers") or is_working_notes(row, root_id):
+        if (title(row).startswith("📚 Doctrine pointers") or is_working_notes(row, root_id)
+                or is_conductor_history(row, root_id)):
             marks.append(("placement_fixture", "connective"))
         if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
             marks.append(("fixture", "subtree"))
@@ -295,7 +297,7 @@ def fixture_marks(row, root_id):
 #   id=oc-freeze@control_records,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=§5.2's control records from the program's inventory → {id: extent}: fixture_marks (subtree, or connective for the Working-notes and Doctrine-pointers placements, which hold only the node itself), the StageConfiguration and Development-artifacts root records, and the prog-report family. Writes there never make a work day, and the sweep never freezes them.,
+#   comment=§5.2's control records from the program's inventory → {id: extent}: fixture_marks (subtree, or connective for the Working-notes, Doctrine-pointers and Conductor-history placements, which hold only the node itself), the StageConfiguration and Development-artifacts root records, and the prog-report family. Writes there never make a work day, and the sweep never freezes them.,
 # ]
 def control_records(rows, root_id):
     """{node id: 'subtree' | 'connective'} for every control record in the program's rows."""
@@ -312,8 +314,8 @@ def control_records(rows, root_id):
 
 
 async def placement(wf, handle):
-    """§4.1 (rev 2): the Toolkit placement a node holds, or None: a program's Working-notes or Doctrine-pointers
-    container, a direct child of a #prog-root (only the companion knows a placement, A-6)."""
+    """§4.1 (rev 2): the Toolkit placement a node holds, or None: a program's Working-notes, Doctrine-pointers or
+    Conductor-history container, a direct child of a #prog-root (only the companion knows a placement, A-6)."""
     try:
         reply = json.loads(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full",
                                                                "metrics": False, "markers": False}))
@@ -328,6 +330,8 @@ async def placement(wf, handle):
     node = inventory_row({**rows[-1], "note": None})
     if is_working_notes(node, parent.get("id")):
         return "Working notes"
+    if is_conductor_history(node, parent.get("id")):
+        return "Conductor history"
     if title(node).startswith("📚 Doctrine pointers"):
         return "Doctrine pointers"
     return None
@@ -1141,7 +1145,7 @@ def parser():
 #   id=oc-freeze@run,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: frozen prints group counts (ripe vs waiting), anomalies, and top 20 ripe roots via oc_common.cap_list (--all lists every root; --json keeps full data); release also accepts bare program cores, stamps its App device beside --by and uses the seal queue's JSON reply when requested. freeze refuses, before the call, a program's Working-notes or Doctrine-pointers placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
+#   comment=The commands behind oc.sh freeze | unfreeze | frozen | pin | unpin | release: frozen prints group counts (ripe vs waiting), anomalies, and top 20 ripe roots via oc_common.cap_list (--all lists every root; --json keeps full data); release also accepts bare program cores, stamps its App device beside --by and uses the seal queue's JSON reply when requested. freeze refuses, before the call, a program's Working-notes, Doctrine-pointers or Conductor-history placement (§4.1 rev 2); a daemon without the verbs is named and nothing is changed.,
 # ]
 async def run(args, wf):
     if args.command == "frozen":

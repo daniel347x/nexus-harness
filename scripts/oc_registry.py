@@ -284,6 +284,34 @@ def state_node(root, rows):
 
 
 # @beacon[
+#   id=oc-registry@history_dock_handle,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=The program's bounded #pinned Conductor history Dock handle from the read-only SQLite baton (Room.program conductor_history_dock): None cleanly when no store exists, before cutover, or when the program has none; a supplied Room is reused and never closed.,
+# ]
+def history_dock_handle(program: str, *, room=None) -> str | None:
+    """The bounded Conductor history Dock handle, or None (no store, no cutover, or no Dock).
+
+    Strictly a read: a lazily opened `Room` is a `Store.reader()` and is closed here; a caller-supplied
+    `room` stays the caller's. Every failure (no engine store, an unmigrated schema, an unknown program)
+    is the clean pre-cutover None, never an exception."""
+    opened = room is None
+    try:
+        if opened:
+            from engine.room import Room
+            room = Room.open()
+        answer = room.program(program, index_only=True)
+        data = answer.get("data") if isinstance(answer, dict) and answer.get("ok") else None
+        value = data.get("conductor_history_dock") if isinstance(data, dict) else None
+        return str(value) if value else None
+    except Exception:  # noqa: BLE001 — no store, no cutover or an unknown program: nothing to project
+        return None
+    finally:
+        if opened and room is not None:
+            room.store.close()
+
+
+# @beacon[
 #   id=oc-registry@state_record,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
