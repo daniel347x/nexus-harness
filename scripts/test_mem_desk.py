@@ -2,8 +2,11 @@
 (engine.desk writes, DeliverySeam delivery and the retirement of the Git/Store-3 paths) lives in
 scripts/test_desk_d2_acceptance.py (P2/P5)."""
 from copy import deepcopy
+import hashlib
 import json
+import os
 from pathlib import Path
+import time
 
 import pytest
 
@@ -687,3 +690,342 @@ def test_run_first_message_carries_the_conversation_and_saves_what_the_desk_saw(
     assert kwargs["extra_labels"] == {"run": run["run_id"], "desk": run["desk_label"]}
     assert desk.store.read("SELECT COUNT(*) FROM desk_run_items")[0][0] == 1
     assert not (directory / "run.json").exists() and not (directory / "cards.json").exists()
+
+
+# ------------------------------------------------------------------ D-2 Chain 1 r1 · CLI/store/health regressions (WO-1..WO-6)
+
+
+def _wo_delivery(desk, rid):
+    rows = desk.store.read("SELECT * FROM desk_deliveries WHERE ruling_id=?", (rid,))
+    assert rows, "no delivery row was written"
+    return dict(rows[0])
+
+
+def _wo_state(desk, key):
+    return desk.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))[0][0]
+
+
+def _wo_notice(desk, run="DK-20261202-110000"):
+    rows = desk.store.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", ("notice:" + run,))
+    assert rows, "no card notice was written"
+    return dict(rows[0])
+
+
+def _wo_counting_steer(sends):
+    def steer(argv, on_dispatch=None):
+        sends.append(list(argv))
+        if on_dispatch is not None:
+            on_dispatch({"conversation": "cc-target", "backend": "claude", "message_id": "m-wo"})
+        return 0, "delivered"
+    return steer
+
+
+@pytest.mark.parametrize("outcome", ["settled", "going-ahead", "decided", "returned", "to-manager"])
+def test_wo1_cmd_rule_composes_live_delivery_with_allocated_id(tmp_path, cfg, desk, db, draft, outcome):
+    draft["outcome"] = outcome
+    if outcome == "to-manager":
+        draft["recommend"] = "Proceed."
+    seed_run(desk, refs=(draft["item"],))
+    draft_file = tmp_path / "draft.yaml"
+    draft_file.write_text(formats._dump(draft), encoding="utf-8")
+    delivered = {}
+
+    def capture_steer(argv, on_dispatch=None):
+        body = Path(argv[argv.index("--file") + 1]).read_text(encoding="utf-8")
+        delivered["body"] = body
+        on_dispatch({"conversation": "cc-target", "backend": "claude", "message_id": "m-1",
+                     "message_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
+        return 0, "delivered"
+
+    assert oc_desk.cmd_rule(args("rule", "--run", "DK-20261202-110000", "--file", str(draft_file)),
+                            cfg, caller_details=caller(), steer_fn=capture_steer,
+                            ingest=lambda _cfg: {"started": None}, db=db, desk=desk) == 0
+    rid = desk.store.read("SELECT ruling_id FROM desk_rulings")[0][0]
+    row, body = _wo_delivery(desk, rid), delivered["body"]
+    for text in (row["message_text"], body):
+        assert f"[desk:{rid}]" in text and f"[/desk:{rid}]" in text
+        assert "allocated by Desk" not in text
+    assert row["message_sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if outcome == "to-manager":
+        for text in (row["message_text"], body):
+            assert f"ID: {rid}" in text
+            assert f"When done: oc.sh desk close {rid} --note-file F" in text
+
+
+@pytest.mark.parametrize("offered", [False, True])
+def test_wo2_delayed_launch_receipt_never_reopens_finished_run(tmp_path, cfg, desk, offered, monkeypatch):
+    from engine.desk import DeliverySeam
+    from engine.seats import Seats, queue
+
+    monkeypatch.setattr(oc_desk, "conversation_feed", lambda _cfg, _programs: "FEED")
+    eid = "cc-wo2-seat"
+    batch_file = tmp_path / "batch.json"
+    batch_file.write_text(json.dumps({
+        "format": "desk-batch/1", "batch": "B0001", "source": "engine" if offered else "hand",
+        "items": [{"ref": "B0001.1", "text": "Question?", "program": "[ap:PROGAA]",
+                   "sender": "Conductor", "at": records.iso(NOW)}]}), encoding="utf-8")
+    flags = ()
+    if offered:
+        Seats(desk.store)
+        with queue.edit(desk.store, "inbox") as doc:
+            doc["batches"]["B0001"] = {"id": "B0001", "state": "pending", "created_at": NOW / 1000,
+                                       "desk": {"state": "offering", "token": "wo2-tok",
+                                                "refs": {"B0001.1": 1}}}
+        flags = ("--offer-role", "inbox", "--offer-batch", "B0001", "--offer-token", "wo2-tok")
+    seen = {}
+
+    def start_seat(kind, path, first, **kwargs):
+        first(eid)
+        run_id = desk.store.read("SELECT run_id FROM desk_runs")[0][0]
+        seed_ruling(desk, run=run_id, ref="B0001.1", outcome="to-dan")
+        desk.finish_run(run_id, card_notice_payload={"message_text": "Card waiting."}, now_ms=NOW + 1)
+        seen["run_id"] = run_id
+        return {"execution_id": eid}
+
+    assert oc_desk.cmd_run(args("run", "--batch-file", str(batch_file), *flags, "--json"), cfg,
+                           start_seat=start_seat, caller_details=caller(), desk=desk,
+                           new_execution_id=(lambda: eid) if offered else None) == 0
+    run_id = seen["run_id"]
+    row = dict(desk.store.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))[0])
+    assert row["state"] == "finished" and row["finished_at_ms"] is not None
+    assert row["desk_session"] == eid
+    if offered:
+        assert row["offer_accepted_at_ms"] is not None
+
+    def ok_steer(argv, on_dispatch=None):
+        on_dispatch({"conversation": "cc-mgr", "backend": "claude", "message_id": "m-notice"})
+        return 0, "delivered"
+
+    assert DeliverySeam(desk, steer_fn=ok_steer).deliver("notice:" + run_id).state == "delivered"
+
+
+def test_wo4_cmd_cards_excludes_wiped_in_text_and_json(cfg, desk, capsys):
+    states = (("answered", "close"), ("confirmed", "confirm"), ("overruled", "overrule"), ("wiped", "wipe"))
+    refs = tuple(f"B1.{n}" for n in range(1, len(states) + 2))
+    seed_run(desk, refs=refs)
+    rulings = {"active": seed_ruling(desk, ref=refs[0], outcome="to-dan")}
+    for index, (state, command) in enumerate(states, 1):
+        rulings[state] = seed_ruling(desk, ref=refs[index], outcome="to-dan")
+    for state, command in states:
+        desk.record_fate(rulings[state]["id"], command, actor_kind="manager", now_ms=NOW + 1)
+
+    assert oc_desk.cmd_cards(args("cards", "--open"), cfg, desk=desk) == 0
+    opened = capsys.readouterr().out
+    assert rulings["active"]["id"] in opened and rulings["wiped"]["id"] not in opened
+    assert oc_desk.cmd_cards(args("cards"), cfg, desk=desk) == 0
+    text = capsys.readouterr().out
+    for state in ("active", "answered", "confirmed", "overruled"):
+        assert rulings[state]["id"] in text
+    assert rulings["wiped"]["id"] not in text
+    assert oc_desk.cmd_cards(args("cards", "--json"), cfg, desk=desk) == 0
+    ids = [row["id"] for row in json.loads(capsys.readouterr().out)]
+    for state in ("active", "answered", "confirmed", "overruled"):
+        assert rulings[state]["id"] in ids
+    assert rulings["wiped"]["id"] not in ids
+
+
+def test_wo5_cmd_deliver_handles_delivery_fenced_cleanly(cfg, desk, capsys):
+    seed_run(desk)
+    ruling = seed_ruling(desk, outcome="settled")
+    delivery = _wo_delivery(desk, ruling["id"])
+    sends = []
+
+    def superseding_steer(argv, on_dispatch=None):
+        desk.record_fate(ruling["id"], "close", actor_kind="manager", now_ms=NOW + 1)
+        on_dispatch({"conversation": "cc-target", "backend": "claude", "message_id": "m-1",
+                     "message_sha256": delivery["message_sha256"]})
+        sends.append(argv)
+
+    assert oc_desk.cmd_deliver(args("deliver", delivery["delivery_key"], "--json"), cfg,
+                               desk=desk, steer_fn=superseding_steer) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["state"] == "superseded" and payload["noop"] is True
+    assert sends == []
+    assert _wo_state(desk, delivery["delivery_key"]) == "superseded"
+
+
+def test_wo5_cmd_finish_handles_delivery_fenced_and_completes_finish(cfg, desk, capsys, monkeypatch):
+    monkeypatch.setattr(oc_desk.claude_crunch, "desk_reports_auto", lambda: True)
+    cfg["desk_reports"] = {"dock": "[ap:DOCK]", "for": ["to-dan"]}
+    seed_run(desk)
+    card = seed_ruling(desk, outcome="to-dan")
+    sends, spawned = [], []
+
+    def sweeper_steer(argv, on_dispatch=None):
+        desk.record_fate(card["id"], "close", actor_kind="manager", now_ms=NOW + 1)
+        on_dispatch({"conversation": "cc-mgr", "backend": "claude", "message_id": "m-notice"})
+        sends.append(argv)
+
+    def spawn(argv, **kwargs):
+        spawned.append((list(argv), dict(kwargs)))
+
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000"), cfg,
+                              caller_details=caller(), steer_fn=sweeper_steer, spawn=spawn,
+                              desk=desk) == 0
+    output = capsys.readouterr().out
+    assert _wo_notice(desk)["state"] == "superseded"
+    assert sends == []
+    assert any("explain" in argv for argv, _ in spawned)
+    assert "notice superseded" in output
+
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000", "--json"), cfg,
+                              caller_details=caller(), steer_fn=sweeper_steer, spawn=spawn,
+                              desk=desk) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "finished"
+    assert sends == []
+
+
+def test_wo6_cmd_rule_retry_partition(tmp_path, cfg, desk, db, draft, monkeypatch):
+    from engine.desk import DeliverySeam
+    from engine.door import Door
+    from engine.seats import Seats
+    from test_engine_seats import FakeBackend
+
+    def seeded(run, ref):
+        seed_run(desk, run=run, refs=(ref,))
+        ruling = seed_ruling(desk, run=run, ref=ref, outcome="settled")
+        key = "ruling:" + ruling["id"]
+        before = dict(desk.store.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,))[0])
+        return key, before
+
+    def call(run, ref, *, steer=None, look_fn=None, seats=None, tag="retry"):
+        path = tmp_path / f"{tag}.yaml"
+        path.write_text(formats._dump({**draft, "item": ref}), encoding="utf-8")
+        return oc_desk.cmd_rule(args("rule", "--run", run, "--file", str(path)), cfg,
+                                caller_details=caller(), steer_fn=steer,
+                                ingest=lambda _c: {"started": None}, db=db, desk=desk,
+                                look_fn=look_fn, seats=seats)
+
+    # legacy_imported: loud refusal, no send.
+    key, _ = seeded("DK-WO6-LEGACY", "B6.1")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET legacy_imported=1, state='pending' WHERE delivery_key=?", (key,))
+    assert call("DK-WO6-LEGACY", "B6.1", steer=lambda *a, **k: pytest.fail("legacy retry must not send")) == 1
+
+    # uncertain with a readable exact receipt: query-only reconcile, no resend.
+    key, before = seeded("DK-WO6-UNC", "B6.2")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='uncertain', dispatched_session='cc-target',"
+                   " dispatched_backend='claude', dispatched_message_id='msg-u1' WHERE delivery_key=?", (key,))
+    calls, sends = [], []
+
+    def look_delivered(session, message_id):
+        calls.append((session, message_id))
+        return {"state": "delivered", "text": before["message_text"]}
+
+    assert call("DK-WO6-UNC", "B6.2", steer=_wo_counting_steer(sends), look_fn=look_delivered) == 0
+    assert calls == [("cc-target", "msg-u1")] and sends == [] and _wo_state(desk, key) == "delivered"
+
+    # dispatched with a readable exact receipt settles; an absent receipt leaves it unresolved at exit 1.
+    key, before = seeded("DK-WO6-DISP", "B6.3")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='dispatched', dispatched_session='cc-target',"
+                   " dispatched_backend='claude', dispatched_message_id='msg-d1' WHERE delivery_key=?", (key,))
+    calls, sends = [], []
+    assert call("DK-WO6-DISP", "B6.3", steer=_wo_counting_steer(sends), look_fn=look_delivered) == 0
+    assert calls == [("cc-target", "msg-d1")] and sends == [] and _wo_state(desk, key) == "delivered"
+    key, _ = seeded("DK-WO6-ABSENT", "B6.4")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='dispatched', dispatched_session='cc-target',"
+                   " dispatched_backend='claude', dispatched_message_id='msg-d2' WHERE delivery_key=?", (key,))
+    sends = []
+    assert call("DK-WO6-ABSENT", "B6.4", steer=_wo_counting_steer(sends),
+                look_fn=lambda session, message_id: {"state": "absent", "text": None}) == 1
+    assert sends == [] and _wo_state(desk, key) == "dispatched"
+
+    # a live claim is left alone and never reported as success.
+    key, _ = seeded("DK-WO6-LIVE", "B6.5")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='claimed', claim_pid=?, claim_start_ticks=?,"
+                   " first_claimed_at_ms=?, claimed_at_ms=? WHERE delivery_key=?",
+                   (os.getpid(), str(oc_desk.proc_start_time(os.getpid())), NOW, NOW, key))
+    sends = []
+    assert call("DK-WO6-LIVE", "B6.5", steer=_wo_counting_steer(sends)) == 1
+    assert sends == [] and _wo_state(desk, key) == "claimed"
+
+    # a dead direct claim is reclaimed and delivered once.
+    key, _ = seeded("DK-WO6-DEAD", "B6.6")
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='claimed', claim_pid=999999, claim_start_ticks='0',"
+                   " first_claimed_at_ms=?, claimed_at_ms=? WHERE delivery_key=?",
+                   (int(time.time() * 1000), int(time.time() * 1000), key))
+    sends = []
+    assert call("DK-WO6-DEAD", "B6.6", steer=_wo_counting_steer(sends)) == 0
+    assert len(sends) == 1 and _wo_state(desk, key) == "delivered"
+
+    # a dead standing_role claim is recovered through DeliverySeam, not re-sent blindly.
+    key, before = seeded("DK-WO6-STAND", "B6.7")
+    rid = before["ruling_id"]
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET route_kind='standing_role', target_address='role:allocator',"
+                   " door_key=?, state='claimed', claim_pid=999999, claim_start_ticks='0',"
+                   " first_claimed_at_ms=?, claimed_at_ms=? WHERE delivery_key=?",
+                   ("desk:ruling:" + rid, int(time.time() * 1000), int(time.time() * 1000), key))
+    backend = FakeBackend("claude")
+    seats = Seats(desk.store, door=Door(desk.store, {"claude": backend}))
+    seats.hand_over("allocator", to="cc-alloc-1", ending="adopted", tell=False)
+    recovered = []
+    original = DeliverySeam.recover_standing_claim
+
+    def spy(self, delivery_key, **kwargs):
+        recovered.append(delivery_key)
+        return original(self, delivery_key, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DeliverySeam, "recover_standing_claim", spy)
+        assert call("DK-WO6-STAND", "B6.7", seats=seats) == 0
+    assert recovered == [key] and _wo_state(desk, key) == "delivered"
+
+
+def test_wo6_cmd_finish_retry_partition(cfg, desk, monkeypatch):
+    monkeypatch.setattr(oc_desk.claude_crunch, "desk_reports_auto", lambda: False)
+    spawn = lambda *a, **kw: None
+    seed_run(desk)
+    seed_ruling(desk, outcome="to-dan")
+    sends = []
+
+    def failing_steer(argv, on_dispatch=None):
+        sends.append(argv)
+        return 1, "NOT SENT: transient failure"
+
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000"), cfg,
+                              caller_details=caller(), steer_fn=failing_steer, spawn=spawn, desk=desk) == 1
+    run = dict(desk.store.read("SELECT * FROM desk_runs")[0])
+    assert run["state"] == "finished"
+    original = run["finished_at_ms"]
+    notice = _wo_notice(desk)
+    assert notice["state"] == "failed" and notice["dispatched_message_id"] is None
+
+    delivered = []
+
+    def ok_steer(argv, on_dispatch=None):
+        delivered.append(argv)
+        on_dispatch({"conversation": "cc-mgr", "backend": "claude", "message_id": "m-n2"})
+        return 0, "delivered"
+
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000"), cfg,
+                              caller_details=caller(), steer_fn=ok_steer, spawn=spawn, desk=desk) == 0
+    assert _wo_notice(desk)["state"] == "delivered" and len(delivered) == 1
+    assert dict(desk.store.read("SELECT * FROM desk_runs")[0])["finished_at_ms"] == original
+
+    delivered.clear()
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000"), cfg,
+                              caller_details=caller(), steer_fn=ok_steer, spawn=spawn, desk=desk) == 0
+    assert delivered == []
+
+    before = _wo_notice(desk)
+    with desk.store.write("desk") as tx:
+        tx.execute("UPDATE desk_deliveries SET state='uncertain', dispatched_session='cc-mgr',"
+                   " dispatched_backend='claude', dispatched_message_id='msg-n1' WHERE delivery_key=?",
+                   (before["delivery_key"],))
+    looked, delivered = [], []
+
+    def look(session, message_id):
+        looked.append((session, message_id))
+        return {"state": "delivered", "text": before["message_text"]}
+
+    assert oc_desk.cmd_finish(args("finish", "--run", "DK-20261202-110000"), cfg,
+                              caller_details=caller(), steer_fn=ok_steer, spawn=spawn, desk=desk,
+                              look_fn=look) == 0
+    assert looked == [("cc-mgr", "msg-n1")] and delivered == []
+    assert _wo_notice(desk)["state"] == "delivered"

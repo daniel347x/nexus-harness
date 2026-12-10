@@ -1181,3 +1181,114 @@ def test_wrapper_writes_started_stdout_stderr_and_exit_atomically(tmp_path, monk
     assert exit_info["code"] == 0
     assert '"format":"desk-run/1"' in stdout
     assert "--offer-token tok-123 --offer-role inbox --offer-batch B0001" in stderr
+
+
+# ------------------------------------------------------------------ D-2 Chain 1 r1 · WO-3 canonical JSON envelope
+
+def test_wo3_cmd_run_json_emits_canonical_desk_run_1_envelope(tmp_path, monkeypatch):
+    monkeypatch.setattr(oc_desk, "conversation_feed", lambda _cfg, _programs: "FEED")
+    at = "2026-12-07T12:00:00Z"
+
+    def run_json(words, cfg, **kwargs):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = oc_desk.cmd_run(_desk_args(*words), cfg, caller_details=_caller(), **kwargs)
+        return rc, out.getvalue()
+
+    # (a) normal hand start: a canonical desk-run/1 record, classified accepted.
+    cfg = _make_desk_cfg(tmp_path / "hand")
+    hand_batch = tmp_path / "hand.json"
+    _write_json(hand_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "hand",
+                             "items": [{"ref": "B0001.1", "text": "Question?", "program": PROGRAM,
+                                        "sender": "Conductor", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(hand_batch), "--json"), cfg,
+                       start_seat=lambda kind, d, first, **kw: {"execution_id": "cc-hand"})
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "running"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "accepted" and outcome["items"] == [1]
+
+    # (a) normal offered start: the same envelope and an accepted outcome.
+    s, _backend = _disk_seated(tmp_path / "offered")
+    hold(s, ASK, at=T0)
+    assert _advance(s, T0 + 900) == "B0001 composed (1 item)"
+    spawn, _ = _record_spawn()
+    assert _advance(s, T0 + 901, spawn=spawn) is None
+    offered = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]
+
+    def start_offered(kind, d, first, **kw):
+        eid = kw["new_execution_id"]()
+        first(eid)
+        return {"execution_id": eid}
+
+    rc, out = run_json(("run", "--batch-file", str(Path(offered["dir"]) / "batch.json"), "--json",
+                        "--offer-token", offered["token"], "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "offered-cfg"), start_seat=start_offered,
+                       engine_store=s.store)
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "running"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "accepted" and outcome["items"] == [1]
+
+    # (b) claim_offer returns "none": exit 0, none accepted (never failed).
+    s2, _ = _disk_seated(tmp_path / "none")
+    hold(s2, ASK, at=T0)
+    assert _advance(s2, T0 + 900) == "B0001 composed (1 item)"
+    with queue.edit(s2.store, "inbox") as doc:
+        doc["batches"]["B0001"]["desk"] = {"state": "offering", "token": "wo3-none",
+                                           "refs": {"B0001.1": 1}}
+    none_batch = tmp_path / "none.json"
+    _write_json(none_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "engine",
+                             "items": [{"ref": "B0001.9", "text": "Question?", "program": PROGRAM,
+                                        "sender": "Conductor", "at": at}]})
+    started = []
+    rc, out = run_json(("run", "--batch-file", str(none_batch), "--json", "--offer-token", "wo3-none",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "none-cfg"),
+                       start_seat=lambda *a, **kw: started.append(1) or {"execution_id": "cc-never"},
+                       engine_store=s2.store)
+    assert rc == 0 and started == []
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "none accepted"
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "none accepted"
+
+    # (c) SeatError exit 3: a record with why, classified not started.
+    from oc_claude import SeatError
+    s3, _ = _disk_seated(tmp_path / "seaterror")
+    hold(s3, ASK, at=T0)
+    assert _advance(s3, T0 + 900) == "B0001 composed (1 item)"
+    with queue.edit(s3.store, "inbox") as doc:
+        doc["batches"]["B0001"]["desk"] = {"state": "offering", "token": "wo3-quota",
+                                           "refs": {"B0001.1": 1}}
+    quota_batch = tmp_path / "quota.json"
+    _write_json(quota_batch, {"format": "desk-batch/1", "batch": "B0001", "source": "engine",
+                              "items": [{"ref": "B0001.1", "text": ASK["text"], "program": PROGRAM,
+                                         "sender": "Conductor", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(quota_batch), "--json", "--offer-token", "wo3-quota",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "quota-cfg"),
+                       start_seat=lambda *a, **kw: (_ for _ in ()).throw(SeatError("No quota.")),
+                       engine_store=s3.store)
+    assert rc == 3
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["why"]
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "not started"
+
+    # (d) all-role-target early exit: exit 0, none accepted with the item's why preserved.
+    role_batch = tmp_path / "role.json"
+    _write_json(role_batch, {"format": "desk-batch/1", "batch": "B0001",
+                             "items": [{**TO_ALLOCATOR, "ref": "B0001.1", "at": at}]})
+    rc, out = run_json(("run", "--batch-file", str(role_batch), "--json", "--offer-token", "wo3-role",
+                        "--offer-role", "inbox", "--offer-batch", "B0001"),
+                       _make_desk_cfg(tmp_path / "role-cfg"))
+    assert rc == 0
+    record = batch._desk_record(out)
+    assert record and record["format"] == "desk-run/1" and record["state"] == "none accepted"
+    entry = record["items"][0]
+    assert entry["ref"] == "B0001.1" and entry["accepted"] is False and "role target" in entry["why"]
+    outcome = batch._outcome(rc, out, "", {"B0001.1": 1})
+    assert outcome["state"] == "none accepted" and "role target" in outcome["why"]

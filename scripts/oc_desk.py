@@ -302,11 +302,42 @@ def _offer_spec(args) -> dict | None:
     return {"role": role, "batch": bid, "token": token}
 
 
+def _desk_run_items_view(run_items, *, none_accepted: bool = False) -> list[dict]:
+    out = []
+    for item in run_items:
+        accepted = False if none_accepted else bool(item.get("accepted"))
+        entry = {"ref": item["ref"], "accepted": accepted}
+        if not accepted:
+            why = item.get("why") or item.get("unaccepted_why") or (
+                "no offered items accepted" if none_accepted else None)
+            if why:
+                entry["why"] = why
+        out.append(entry)
+    return out
+
+
+def _desk_run_record(row: dict, run_items, reply_lines, *, none_accepted: bool = False) -> dict:
+    rec = {
+        "format": "desk-run/1",
+        "run": row["run_id"],
+        "desk": row["desk_label"],
+        "session": row.get("desk_session"),
+        "state": row["state"],
+        "batch": row.get("batch_id"),
+        "items": _desk_run_items_view(run_items, none_accepted=none_accepted),
+        "reply_lines": [] if none_accepted else list(reply_lines),
+        "desk_session": row.get("desk_session"),
+    }
+    if row.get("why") is not None:
+        rec["why"] = row["why"]
+    return rec
+
+
 # @beacon[
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json).,
+#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record (format, run, desk, session, state, batch, item ref/accepted/why, reply_lines, desk_session, why), and a late launcher receipt records its session without moving a run that already left starting.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None, desk=None):
@@ -326,8 +357,8 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
         for item in batch["items"]:
             target = target_of(item)
             if target.get("role") and not _desk_accepts_role(item, target):
-                run_items.append({**item, "accepted": False,
-                                  "unaccepted_why": f"role target ({target['role']}): answered by the Manager as before"})
+                why = f"role target ({target['role']}): answered by the Manager as before"
+                run_items.append({**item, "accepted": False, "why": why, "unaccepted_why": why})
             else:
                 run_items.append({**item, "accepted": True})
         if args.dry_run:
@@ -337,8 +368,8 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
             return 0
         if offer_in is not None and not any(item["accepted"] for item in run_items):
             emit({"format": "desk-run/1", "run": None, "desk": None, "session": None,
-                  "state": "none accepted", "batch": batch.get("batch"), "items": run_items,
-                  "reply_lines": []}, args)
+                  "state": "none accepted", "batch": batch.get("batch"),
+                  "items": _desk_run_items_view(run_items), "reply_lines": [], "desk_session": None}, args)
             return 0
         label = d.allocate_desk_label()
         run_id = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -378,13 +409,13 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                 why = ("offer claim failed: batch moved before launch" if claimed is False
                        else "no offered items accepted")
                 row = d.update_run_state(run_id, "withdrawn" if claimed is False else "none accepted", why=why)
-                emit({**row, "reply_lines": reply_lines}, args)
+                emit(_desk_run_record(row, run_items, reply_lines, none_accepted=(claimed == "none")), args)
                 if not args.json and claimed is False:
                     print("WITHDRAWN: " + why, file=sys.stderr)
                 return 1 if claimed is False else 0
 
         def with_id(seat_eid):
-            d.update_run_state(run_id, "starting", desk_session=seat_eid)
+            d.update_run_state(run_id, "starting", desk_session=seat_eid, only_from=("starting",))
             return first_message(batch, run_id, label, path, cfg, modes, seat_eid, feed)
 
         launch_kwargs = {**cfg["seats"]["desk"], "extra_labels": {"run": run_id, "desk": label}}
@@ -403,7 +434,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                 seats_batch.release_offer(d.store, role=offer["role"], batch_id=offer["batch"],
                                           token=offer["token"], run=run_id, why=str(error), exit_code=3)
             row = d.update_run_state(run_id, "failed", why=str(error))
-            emit({**row, "reply_lines": reply_lines}, args)
+            emit(_desk_run_record(row, run_items, reply_lines), args)
             return 3
         if offer is not None:
             from engine.seats import batch as seats_batch
@@ -411,15 +442,17 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                                                 token=offer["token"], run=run_id)
             if accepted:
                 row = d.update_run_state(run_id, "running", desk_session=seat["execution_id"],
-                                         offer_accepted_at_ms=int(time.time() * 1000))
+                                         offer_accepted_at_ms=int(time.time() * 1000),
+                                         only_from=("starting",))
             else:
                 row = d.update_run_state(run_id, "withdrawn",
                                          why="offer was withdrawn before launch completed")
-                emit({**row, "reply_lines": reply_lines}, args)
+                emit(_desk_run_record(row, run_items, reply_lines), args)
                 return 1
         else:
-            row = d.update_run_state(run_id, "running", desk_session=seat["execution_id"])
-        emit({**row, "reply_lines": reply_lines}, args)
+            row = d.update_run_state(run_id, "running", desk_session=seat["execution_id"],
+                                     only_from=("starting",))
+        emit(_desk_run_record(row, run_items, reply_lines), args)
         if not args.json:
             print("\n".join(reply_lines))
         return 0
@@ -486,11 +519,42 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
     return {"started": unit}
 
 
+_TERMINAL_DELIVERY_STATES = ("delivered", "logged", "queued", "superseded", "resolved_legacy")
+_UNRESOLVED_DELIVERY_STATES = ("failed", "uncertain", "dispatched", "claimed")
+
+
+def _advance_cli_delivery(d: Desk, delivery_row: dict, *, seats=None, steer_fn=None,
+                          look_fn=None, standing_fn=None) -> tuple[str, bool]:
+    """Advance one delivery row by its exact durable state; returns (final_state, refused_legacy)."""
+    key = delivery_row["delivery_key"]
+    state = delivery_row["state"]
+    if delivery_row.get("legacy_imported") == 1:
+        return state, True
+    if state in _TERMINAL_DELIVERY_STATES:
+        return state, False
+    seam = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
+    try:
+        if state in ("dispatched", "uncertain"):
+            return seam.reconcile(key).state, False
+        if state == "claimed":
+            if process_alive(delivery_row.get("claim_pid"), delivery_row.get("claim_start_ticks")) is True:
+                return "claimed", False
+            if delivery_row.get("route_kind") == "standing_role":
+                return seam.recover_standing_claim(key).state, False
+            return seam.deliver(key).state, False
+        if state in ("pending", "failed") and delivery_row.get("dispatched_message_id") is None:
+            return seam.deliver(key).state, False
+        return state, False
+    except DeliveryFenced:
+        state_rows = d.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))
+        return (state_rows[0][0] if state_rows else state), False
+
+
 # @beacon[
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, composes the ruling and its voice message, and lets Desk.commit_ruling allocate the DR id atomically (a withdrawn offer exits 1). Delivery then runs outside the database transaction through DeliverySeam, and one detached level-5 ingest starts only when a new ruling was created.,
+#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id and compose the voice message with it atomically inside the one transaction (a withdrawn offer exits 1). Delivery then runs outside the database transaction through DeliverySeam's state partition: a legacy imported row refuses loudly, terminal rows are idempotent, dispatched or uncertain rows reconcile query-only, a live claim is left alone, and dead or pending work is delivered or recovered with DeliveryFenced caught cleanly. One detached level-5 ingest starts only when a new ruling was created.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -535,7 +599,7 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
         to, voice = (("primary", "asks") if outcome == "to-manager" else
                      (to_addr, "writes" if outcome == "returned" else "rules, under " + DESK_PERMISSION))
         day = datetime.now(timezone.utc).strftime("%Y%m%d")
-        placeholder_id = f"DR-{day}-NNN" if args.dry_run else "allocated by Desk"
+        placeholder_id = f"DR-{day}-NNN" if args.dry_run else None
         ruling_payload = records.build_ruling(
             draft, evaluation, item, ruling_id=placeholder_id, desk=run["desk_label"], run=run["run_id"],
             session=run.get("desk_session") or "starting", to=to, label=f"{run['desk_label']} {voice}")
@@ -545,15 +609,16 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
             ruling_payload.pop("attention", None)
         else:
             ruling_payload["attention"] = priority
-        message = records.compose_message(ruling_payload)
         if args.dry_run:
+            message = records.compose_message(ruling_payload)
             emit({"ruling": placeholder_id, "outcome": outcome, "bar_met": evaluation.bar_met,
                   "sent": "none", "level5_ingest": None, "dry_run": True, "message": message}, args)
             return 0
+        compose = lambda rid: records.compose_message({**ruling_payload, "id": rid})
         delivery = None
         if outcome == "to-manager":
             delivery = {"target_address": "role:primary", "voice_label": run["desk_label"],
-                        "message_text": message}
+                        "message_builder": compose}
         elif outcome in ("settled", "going-ahead", "decided", "returned"):
             if addr.get("role"):
                 if not _desk_accepts_role(item, addr):
@@ -570,7 +635,7 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
                 route_kind = "direct_steer"
             delivery = {"target_address": target_address, "route_kind": route_kind,
                         "fallback_program": fallback_program, "voice_label": run["desk_label"],
-                        "message_text": message}
+                        "message_builder": compose}
         try:
             ruling_dict, delivery_row, created_new = d.commit_ruling(
                 run["run_id"], draft["item"], ruling_payload, delivery=delivery)
@@ -579,17 +644,12 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
             return 1
         sent = "none"
         if delivery_row is not None:
-            sent = delivery_row["state"]
-            if sent in ("pending", "failed") and delivery_row["dispatched_message_id"] is None:
-                try:
-                    seam_result = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn,
-                                               standing_fn=standing_fn).deliver(delivery_row["delivery_key"])
-                except DeliveryFenced:
-                    state_rows = d.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?",
-                                              (delivery_row["delivery_key"],))
-                    sent = state_rows[0][0] if state_rows else delivery_row["state"]
-                else:
-                    sent = seam_result.state
+            sent, refused_legacy = _advance_cli_delivery(
+                d, delivery_row, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
+            if refused_legacy:
+                print(f"REFUSED: imported legacy delivery {delivery_row['delivery_key']} cannot be auto-sent; "
+                      "resolve explicitly with oc.sh desk resolve-delivery")
+                return 1
         l5 = None
         if created_new:
             try:
@@ -599,14 +659,14 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
                 l5 = {"started": None, "error": str(error)}
         emit({"ruling": ruling_dict["id"], "outcome": ruling_dict["outcome"],
               "bar_met": ruling_dict.get("bar_met"), "sent": sent, "level5_ingest": l5}, args)
-        return 1 if sent in ("failed", "uncertain") else 0
+        return 1 if sent in _UNRESOLVED_DELIVERY_STATES else 0
 
 
 # @beacon[
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, sends the one card notice through DeliverySeam outside the transaction, and spawns the detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed).,
+#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and advances the one card notice through the shared delivery state partition (legacy refusal, terminal no-op, query-only reconcile, dead or pending delivery, DeliveryFenced caught with the durable state re-read) before spawning the detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and an unbound failed notice is requeued only while cards or shown information still hold.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, engine_store=None,
                seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -650,11 +710,12 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
             return 1
         notice_state = None
         if notice is not None:
-            notice_state = notice["state"]
-            if notice_state in ("pending", "failed") and notice["dispatched_message_id"] is None:
-                seam_result = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn,
-                                           standing_fn=standing_fn).deliver(notice["delivery_key"])
-                notice_state = seam_result.state
+            notice_state, refused_legacy = _advance_cli_delivery(
+                d, notice, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
+            if refused_legacy:
+                print(f"REFUSED: imported legacy notice {notice['delivery_key']} cannot be auto-sent; "
+                      "resolve explicitly with oc.sh desk resolve-delivery")
+                return 1
         owed = bool(finished_run.get("explain_enrolled_at_ms")) and not finished_run.get("explain_done_at_ms")
         paused = owed and not claude_crunch.desk_reports_auto()
         if owed and not paused:
@@ -680,7 +741,7 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
         else:
             print(_finish_line(finished_run, items=items, cards=len(cards), shown=len(shown),
                                paused=paused, notice_state=notice_state))
-        return 1 if notice_state in ("failed", "uncertain") else 0
+        return 1 if notice_state in _UNRESOLVED_DELIVERY_STATES else 0
 
 
 def _finish_line(run, *, items=0, cards=0, shown=0, paused=False, notice_state=None):
@@ -1283,7 +1344,7 @@ def cmd_resolve_delivery(args, cfg, *, caller_details=None, look_fn=None, standi
 #   id=opc-memory@cmd_deliver,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Blocker B2's `oc.sh desk deliver <delivery_key>`, entered only through the exact live protocol gate: a missing, imported, terminal or superseded delivery is a quiet noop; a live claim is left alone; pending or failed work is delivered, a dead standing claim recovered and dispatched or uncertain work reconciled query-only, all through DeliverySeam.,
+#   comment=Blocker B2's `oc.sh desk deliver <delivery_key>`, entered only through the exact live protocol gate: a missing, imported, terminal or superseded delivery is a quiet noop; a live claim is left alone; pending or failed work is delivered, a dead standing claim recovered and dispatched or uncertain work reconciled query-only, all through DeliverySeam. A DeliveryFenced outcome is a clean exit 0 noop carrying the re-read durable delivery state, never a propagated failure.,
 # ]
 def cmd_deliver(args, cfg, *, desk=None, seats=None, steer_fn=None, look_fn=None, standing_fn=None) -> int:
     """Advance one Desk delivery exactly by its durable state, never sending twice."""
@@ -1297,20 +1358,26 @@ def cmd_deliver(args, cfg, *, desk=None, seats=None, steer_fn=None, look_fn=None
             emit({"delivery_key": key, "state": row["state"] if row else "absent", "noop": True}, args)
             return 0
         seam = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
-        if row["state"] in ("pending", "failed"):
-            outcome = seam.deliver(key)
-        elif row["state"] == "claimed":
-            if process_alive(row["claim_pid"], row["claim_start_ticks"]) is True:
-                emit({"delivery_key": key, "state": "claimed", "noop": True, "detail": "claim still alive"}, args)
-                return 0
-            if row["route_kind"] == "standing_role":
-                outcome = seam.recover_standing_claim(key)
-            else:
+        try:
+            if row["state"] in ("pending", "failed"):
                 outcome = seam.deliver(key)
-        elif row["state"] in ("dispatched", "uncertain"):
-            outcome = seam.reconcile(key)
-        else:
-            outcome = seam.reconcile(key)
+            elif row["state"] == "claimed":
+                if process_alive(row["claim_pid"], row["claim_start_ticks"]) is True:
+                    emit({"delivery_key": key, "state": "claimed", "noop": True, "detail": "claim still alive"}, args)
+                    return 0
+                if row["route_kind"] == "standing_role":
+                    outcome = seam.recover_standing_claim(key)
+                else:
+                    outcome = seam.deliver(key)
+            elif row["state"] in ("dispatched", "uncertain"):
+                outcome = seam.reconcile(key)
+            else:
+                outcome = seam.reconcile(key)
+        except DeliveryFenced as exc:
+            state_rows = d.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))
+            current_state = state_rows[0][0] if state_rows else row["state"]
+            emit({"delivery_key": key, "state": current_state, "detail": str(exc), "noop": True}, args)
+            return 0
         emit({"delivery_key": key, "state": outcome.state, "detail": outcome.detail, "noop": False}, args)
         return 0
 

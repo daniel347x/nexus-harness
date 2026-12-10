@@ -191,7 +191,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Finish never requeues a bound notice; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Delivery bodies are composed with the allocated ruling id inside the commit transaction when a caller supplies a builder; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and never requeues a bound or legacy notice; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -270,7 +270,8 @@ class Desk:
 
     def open_cards(self, *, include_all_cards: bool = False) -> list[dict]:
         if include_all_cards:
-            return self._read(PARENT_SQL + " WHERE outcome IN ('to-dan','to-manager') ORDER BY written_at_ms, ruling_id")
+            return self._read(PARENT_SQL + " WHERE r.outcome IN ('to-dan','to-manager') AND r.state != 'wiped'"
+                              " ORDER BY r.written_at_ms, r.ruling_id")
         return self._read(OPEN_CARDS_SQL)
 
     def settled_since(self, since_ms: int) -> list[dict]:
@@ -364,17 +365,31 @@ class Desk:
                     inbox_n=item.get("inbox_n"), program_ap=item.get("program", item.get("program_ap")),
                     sender=item.get("sender", item.get("from")), reply_address=item.get("reply_address"),
                     asked_at_ms=_ms(item.get("at", item.get("asked_at_ms"))), decision_id=item.get("decision_id"),
-                    accepted=int(item.get("accepted", True)), unaccepted_why=item.get("unaccepted_why"),
+                    accepted=int(item.get("accepted", True)),
+                    unaccepted_why=item.get("unaccepted_why", item.get("why")),
                     item_payload_json=_json(item)))
             return dict(tx.execute("SELECT * FROM desk_runs WHERE run_id=?", (run_id,)).fetchone())
 
     def update_run_state(self, run_id: str, state: str, *, desk_session: str | None = None,
                          why: str | None = None, offer_accepted_at_ms: int | None = None,
+                         only_from: Sequence[str] | None = None,
                          now_ms: int | None = None) -> dict:
+        """Set a run's state; ``only_from`` makes that state transition monotonic (a late launcher receipt never reopens)."""
         with self.store.write("desk") as tx:
-            tx.execute("UPDATE desk_runs SET state=?, desk_session=COALESCE(?,desk_session), why=COALESCE(?,why),"
-                       " offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?) WHERE run_id=?",
-                       (state, desk_session, why, offer_accepted_at_ms, run_id))
+            if only_from is None:
+                tx.execute("UPDATE desk_runs SET state=?, desk_session=COALESCE(?,desk_session), why=COALESCE(?,why),"
+                           " offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?) WHERE run_id=?",
+                           (state, desk_session, why, offer_accepted_at_ms, run_id))
+            else:
+                allowed = tuple(only_from)
+                if allowed:
+                    state_sql = "CASE WHEN state IN (" + ",".join("?" for _ in allowed) + ") THEN ? ELSE state END"
+                    args = (*allowed, state, desk_session, why, offer_accepted_at_ms, run_id)
+                else:
+                    state_sql, args = "state", (desk_session, why, offer_accepted_at_ms, run_id)
+                tx.execute(f"UPDATE desk_runs SET state={state_sql}, desk_session=COALESCE(?,desk_session),"
+                           " why=COALESCE(?,why), offer_accepted_at_ms=COALESCE(offer_accepted_at_ms,?)"
+                           " WHERE run_id=?", args)
             return self._run_row(tx, run_id)
 
     def _run_row(self, tx, run_id):
@@ -506,11 +521,20 @@ class Desk:
         target = "role:primary" if kind == "card_notice" else payload["target_address"]
         route = ("direct_steer" if kind in ("card_notice", "ruling_to_manager") else
                  payload.get("route_kind", "standing_role" if target.startswith("role:") else "direct_steer"))
-        message = payload["message_text"]
+        builder = payload.get("message_builder")
+        if callable(builder):
+            message = builder(rid)
+            sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        elif callable(payload.get("message_text")):
+            message = payload["message_text"](rid)
+            sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
+        else:
+            message = payload["message_text"]
+            sha = payload.get("message_sha256") or hashlib.sha256(message.encode("utf-8")).hexdigest()
         _insert(tx, "desk_deliveries", dict(delivery_key=key, run_id=run_id, ruling_id=rid, kind=kind,
             route_kind=route, door_key="desk:" + key if route == "standing_role" else None,
             target_address=target, fallback_program=payload.get("fallback_program"), voice_label=payload.get("voice_label"),
-            message_text=message, message_sha256=payload.get("message_sha256") or hashlib.sha256(message.encode("utf-8")).hexdigest(),
+            message_text=message, message_sha256=sha,
             state="pending", created_at_ms=at, updated_at_ms=at))
         return dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchone())
 
@@ -578,24 +602,34 @@ class Desk:
 
     def finish_run(self, run_id: str, *, enroll_explain: bool = False, card_notice_payload: dict | None = None,
                    confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None]:
-        """Finish all accepted items and enroll cards or shown information; a bound notice stays query-only."""
+        """Finish all accepted items and enroll cards or shown information; a bound notice stays query-only.
+
+        An already-finished run is an idempotent retry: no offer check, no issuance gate, no run rewrite; only an
+        unbound non-legacy failed notice is reset to pending when cards or shown information still hold."""
         at = _now(now_ms)
-        self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
+        with self.store.read_snapshot() as snap:
+            rows = snap.read("SELECT state FROM desk_runs WHERE run_id=?", (run_id,))
+            already_finished = bool(rows and rows[0]["state"] == "finished")
+        if not already_finished:
+            self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
         with self.store.write("desk") as tx:
-            self._issuance_gate(tx, run_id)
-            if tx.execute("SELECT 1 FROM desk_run_items WHERE run_id=? AND accepted=1 AND ruling_id IS NULL LIMIT 1",
-                          (run_id,)).fetchone():
-                raise ValueError(f"Desk run {run_id} still has accepted items without rulings")
-            tx.execute("UPDATE desk_runs SET state='finished', finished_at_ms=?,"
-                       " explain_enrolled_at_ms=CASE WHEN ? THEN COALESCE(explain_enrolled_at_ms,?)"
-                       " ELSE explain_enrolled_at_ms END WHERE run_id=?", (at, enroll_explain, at, run_id))
+            run = self._run_row(tx, run_id)
+            if run["state"] != "finished":
+                self._issuance_gate(tx, run_id)
+                if tx.execute("SELECT 1 FROM desk_run_items WHERE run_id=? AND accepted=1 AND ruling_id IS NULL LIMIT 1",
+                              (run_id,)).fetchone():
+                    raise ValueError(f"Desk run {run_id} still has accepted items without rulings")
+                tx.execute("UPDATE desk_runs SET state='finished', finished_at_ms=?,"
+                           " explain_enrolled_at_ms=CASE WHEN ? THEN COALESCE(explain_enrolled_at_ms,?)"
+                           " ELSE explain_enrolled_at_ms END WHERE run_id=?", (at, enroll_explain, at, run_id))
             key = "notice:" + run_id
             rows = tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchall()
             notice = dict(rows[0]) if rows else None
             if card_notice_payload is not None and tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone():
                 if notice is None:
                     notice = self._new_delivery(tx, key, run_id, None, "card_notice", card_notice_payload, at)
-                elif notice["state"] == "failed" and notice["dispatched_message_id"] is None:
+                elif (notice["state"] == "failed" and notice["dispatched_message_id"] is None
+                      and not notice["legacy_imported"]):
                     tx.execute("UPDATE desk_deliveries SET state='pending', updated_at_ms=? WHERE delivery_key=?",
                                (at, key))
                     notice = dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchone())
