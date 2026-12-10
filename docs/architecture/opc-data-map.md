@@ -9,7 +9,8 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 
 **Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
 here on 2026-12-07, and the joined W1-G close/release authority delta shown below (R1 engine ledger, R2 host, Syncer
-and App actuators). This is the system as it actually runs, landed `Room` reads and remaining gaps included; it draws
+and App actuators); the Desk rows and diagram reflect the post-D-4 cutover (live `desk_*` in `engine.sqlite3`,
+2026-12-10). This is the system as it actually runs, landed `Room` reads and remaining gaps included; it draws
 no unbuilt future proposals. The other inventory paths retain their recorded baseline; joined publication and resident
 activation are separate. Row counts, sizes and growth live in the program's inventory ([ap:8J9OSE]), not here.
 
@@ -26,7 +27,7 @@ flowchart LR
         AGY["Antigravity CLI (Neon)"]
         CLI["oc.sh launch / seat / room / steer / ask<br/>(oc_launch.bind_row, oc_room, oc_steer, oc_ask)"]
         KEEP["oc-engine keeper, 5 s<br/>(Meta.step, Close.step, Seats, Switchboard, Door)"]
-        DESK["Desk seat + oc_desk<br/>(MemoryWriter)"]
+        DESK["Desk seat + oc_desk<br/>(engine.desk)"]
         HIST["oc_history.capture (15 min)"]
         UDB["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)"]
         APP["Manager App :9911<br/>(marks, notes, stars, seal queue)"]
@@ -74,9 +75,9 @@ flowchart LR
     end
 
     subgraph DSK["Desk rulings and cards"]
-        RUL[("nexus-data memory/rulings/**/DR-*.md,<br/>open-cards.json, memory/desk-modes.yaml (truth)")]
-        RCACHE[("~/.cache memory/desk-rulings.sqlite3 (rebuildable cache)")]
-        RUNS[("memory/desk/runs/DK-*/run.json ·<br/>memory/desk/requests/active/ (delivery queue)")]
+        RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items · desk_deliveries ·<br/>desk_modes · desk_seq_log · desk_counters")]
+        RUNS[("memory/desk/runs/DK-*/ scratch (never scanned)<br/>· requests/active/ for non-Desk kinds")]
+        RULARC[("nexus-data memory/archive/rulings-pre-db/ ·<br/>desk-modes-pre-db.yaml (read-only pre-D-4)")]
     end
 
     subgraph MRK["Dan's marks, notes and views"]
@@ -146,7 +147,6 @@ flowchart LR
     NAT -.->|"ServerOpenCode feed"| META
     META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
-    RUL -.-> RCACHE
     RUL -.-> IDX
     HISTDB -.-> IDX
 ```
@@ -232,7 +232,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    SEND["oc.sh steer --queue<br/>(the Desk always queues: oc_desk.steer_argv)"] --> RES["Seats.resolve (engine/seats/address.py)<br/>+ logical reresolve callback per lap & pre-admission"]
+    SEND["oc.sh steer --queue"] --> RES["Seats.resolve (engine/seats/address.py)<br/>+ logical reresolve callback per lap & pre-admission"]
     RES -->|"cc- / agy-"| HQ[["claude_queue / agy_queue: held in process memory;<br/>watches turn/card and re-resolves logical target per lap<br/>(follows live handovers across backends; refuses retired/sealed)"]]
     RES -->|"ses_"| OQ[["OpenCode server queue for that ses_ id<br/>(delivery=queue)"]]
     HQ -->|"target retired / sealed"| REF["REFUSED while waiting: nothing sent"]
@@ -242,7 +242,7 @@ flowchart LR
     NOTE["oc.sh steer --note"] --> DIG[("sb_digest: untaken until the next send<br/>to that program's Conductor")]
     WAKE["Desk one-shot wake (hand-made)"] --> TIMER[("desk-wakes/*.sh + systemd user timer:<br/>a fixed [ap:PROG] in a script; no code owns it")]
     ASKQ["oc.sh ask"] --> ASKS[("asks/MID.json (answered or not)")]
-    DRUL["oc_desk.cmd_rule"] --> STATE[("requests/active/ durable delivery queue +<br/>ruling file sent.state via send_state ('queued' text match)")]
+    DRUL["oc_desk.cmd_rule"] --> STATE[("engine.desk one atomic desk transaction:<br/>desk_rulings + desk_deliveries, delivered by DeliverySeam")]
     SWEEP["oc_strands.sweep (2 min)"] --> SLED[("strands/ledger.json: wake saved before send,<br/>reconciled and retried by its exact message id")]
 ```
 
@@ -276,12 +276,13 @@ flowchart LR
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
-| Desk | `nexus-data/memory/rulings/YYYY/MM/DD/DR-*.md`, `open-cards.json`, `memory/desk-modes.yaml`; `~/.cache/opencode-companion/memory/desk-rulings.sqlite3`; `memory/desk/runs/DK-*/` and `requests/active/` | one ruling / open index / mode config / cached row / Desk run / delivery request | truth / cache / truth for run & queue | `MemoryWriter`, `oc_desk` |
+| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
+| Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `ManagerLibrary/app-marks/*.json`, `round-reads/`, `item-favorites/` | one star, pin, note, name, view, tag or read mark | truth | Manager App (`SessionPins`, `ItemStars`, `RoundReads`, `SessionNames`) |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` | one standing-role tenure / duty / coverage / waited-on mark | truth | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
-| Program designs | `docket_*` tables | none: the Docket is designed, not built | — | — |
+| Program designs | `docket_*` tables | none: the Docket is designed only | — | — |
 
 ## 5. What the slices select
 
@@ -298,5 +299,4 @@ flowchart LR
   `start_conductor_fork`, `oc_manager_fork.start_conductor`, `oc_engage.conductor_card`, `oc_view_now.window_inventory`
   and `program_sessions`, `oc_running.collect_running`, `oc_claude_view.conversation`, `oc_freeze.live_sessions`,
   `oc_sessions.programs_from_meta`, `oc_standing.read_session`, `ClaudeList._fill`, `oc_steer.claude_queue`,
-  `agy_queue` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`, `oc_desk.steer_argv`,
-  `send_state` and `read_rulings`.
+  `agy_queue` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`.
