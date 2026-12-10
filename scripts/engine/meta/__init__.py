@@ -79,7 +79,7 @@ from workflowy_invocation import missed_since, pass_mark
 
 from ..store import Store
 from . import feeds as _feeds
-from . import index, items as watch_items, kinds, records as record_kinds, rules, vocab
+from . import index, items as watch_items, kinds, policy, records as record_kinds, rules, vocab
 from . import closes as close_state
 from .holds import decider
 from .views import (INCOMPLETE, UNKNOWN, ChangeEvent, Changes, Overview, ProgramCard, ProgramView, Reading,
@@ -1257,6 +1257,27 @@ class Meta:
                "promoted": old.get("promoted"), "status": _quick_state(note) or old.get("status"),
                "registry": rows, "read_at": now, "version": int(old.get("version") or 0), "updated_at": now,
                "records": records}
+        # W1-F3: the authoritative policy is resolved from this same read (read-only toward Workflowy), and a
+        # transient unreadable source keeps the last good cached policy as explicitly stale rather than losing it.
+        try:
+            resolved = policy.fresh_policy(self.feeds["records"], handle, root=root, now=now)
+        except Exception as error:  # noqa: BLE001 — a policy read never fails the program row
+            resolved = policy._fail(handle, "workflowy_unreadable", now, f"{type(error).__name__}: {error}")
+        if resolved.get("policy_coverage") == "workflowy_unreadable" and old.get("policy_json") is not None:
+            row.update({key: old.get(key) for key in (
+                "stage_config_handle", "policy_source", "policy_json", "policy_revision",
+                "superseded_root_policy", "policy_as_of")})
+            row.update(policy_coverage="stale_workflowy_unreadable",
+                       policy_last_error=resolved.get("policy_last_error"))
+        else:
+            row.update(stage_config_handle=resolved.get("stage_config_handle"),
+                       policy_source=resolved.get("policy_source"),
+                       policy_json=resolved.get("policy"),
+                       policy_coverage=resolved.get("policy_coverage"),
+                       policy_revision=resolved.get("policy_revision"),
+                       superseded_root_policy=int(bool(resolved.get("superseded_root_policy"))),
+                       policy_as_of=resolved.get("policy_as_of"))
+            row["policy_last_error"] = resolved.get("policy_last_error")
         if not first and old and held.get("pause") != pause:
             out.events.append(("pause.changed", now, {"program": handle, "now": pause, "before": held.get("pause")}))
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
@@ -1273,8 +1294,65 @@ class Meta:
         out.touched.add(handle)
         return row
 
+    # @beacon[
+    #   id=engine-meta@Meta.seed_program_policy,
+    #   slice_labels=opc-program-core,opc-room-api,
+    #   kind=ast,
+    #   comment=Seed a brand-new program's authoritative policy at launch (quick_policy, seed_stub or root_policy) into meta_programs through the one SQLite writer, so Room.policy(index_only=True) reads it before the first keeper pass; never Workflowy-writing and never a fallback after a failed fresh read.,
+    # ]
+    def seed_program_policy(self, program: str, *, kind: str, root_note: str,
+                            now: float | None = None) -> dict:
+        """Resolve and cache one launch's policy immediately (SQLite-only; no Workflowy write)."""
+        program = rules.program_handle(program) or str(program)
+        resolved = policy.resolve_policy_docs(program_handle=program, root_note=root_note, kind_hint=kind)
+        return self.upsert_program_policy(program, resolved=resolved, now=now)
+
+    # @beacon[
+    #   id=engine-meta@Meta.upsert_program_policy,
+    #   slice_labels=opc-program-core,opc-room-api,
+    #   kind=ast,
+    #   comment=The sole meta_programs policy writer inside Meta: commit an already-resolved policy under store.write('meta') for launch seeding and oc_policy adoption, preserving the program kind when unresolved and never touching Workflowy.,
+    # ]
+    def upsert_program_policy(self, program: str, *, resolved: dict,
+                              superseded_root_policy: int | None = None,
+                              now: float | None = None) -> dict:
+        """Cache one already-resolved policy; the only ``meta_programs`` policy write."""
+        program = rules.program_handle(program) or str(program)
+        stamp = self.clock() if now is None else float(now)
+        as_of = resolved.get("policy_as_of")
+        as_of = stamp if as_of is None else float(as_of)
+        superseded = (resolved.get("superseded_root_policy") if superseded_root_policy is None
+                      else superseded_root_policy)
+        index.ensure(self.store)
+        with self.store.write("meta") as tx:
+            index.upsert_program_policy(
+                tx, handle=program, core=_core(program), kind=resolved.get("kind"),
+                stage_config_handle=resolved.get("stage_config_handle"),
+                policy_source=resolved.get("policy_source"), policy_json=resolved.get("policy"),
+                policy_coverage=resolved.get("policy_coverage"),
+                policy_revision=resolved.get("policy_revision"),
+                superseded_root_policy=int(bool(superseded)), policy_as_of=as_of,
+                policy_last_error=resolved.get("policy_last_error"), now=stamp)
+        return {**resolved, "program": program, "superseded_root_policy": int(bool(superseded)),
+                "policy_as_of": as_of}
+
+    def _fresh_policy(self, program: str) -> dict:
+        """Read one program's policy from live records now, strictly read-only (SQLite and Workflowy)."""
+        program = rules.program_handle(program) or str(program)
+        return policy.fresh_policy(self.feeds["records"], program, now=self.clock())
+
     def _read_registry(self, handle: str, out: "_Plan", now: float) -> None:
-        root = self.feeds["records"].root(handle)
+        try:
+            root = self.feeds["records"].root(handle)
+        except Exception as error:
+            # The root read failed: keep the last good policy explicitly stale (never lose it to a transient outage).
+            old = index.program(self.store, handle)
+            if old and old.get("policy_json") is not None:
+                out.programs[handle] = {
+                    **old, "policy_coverage": "stale_workflowy_unreadable",
+                    "policy_last_error": f"{type(error).__name__}: {error}", "updated_at": now}
+                out.touched.add(handle)
+            raise
         if root is not None:
             self._program_row(handle, root, out, now)
 
@@ -2308,7 +2386,7 @@ class Meta:
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage.,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage, with each tenure carrying its four-cause unknown_reason.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False) -> ProgramView:
@@ -2322,14 +2400,23 @@ class Meta:
         read = {m["id"]: m for m in members}
         live = self._live([t.get("session") for t in snap.get("tenures") or []], rows=read, silent=silent)
         def tenure(t):
-            c = read.get(t.get("session")) or index.session(self.store, t.get("session")) or {}
+            sid = t.get("session")
+            raw_c = read.get(sid) if sid else None
+            if raw_c is None and sid:
+                raw_c = index.session(self.store, sid)
+            c = raw_c or {}
             projected = _lifecycle_read(c, coverage)
             if projected is not None and projected != c.get("state"):
                 c = _lifecycle(c, prior=c, now=self.clock())
+            backend = rules.backend_of(sid) if sid else None
+            unknown_reason = ("backend_unreadable" if backend in silent else
+                              "session_not_indexed" if raw_c is None else
+                              "card_missing" if _card(raw_c) is None else
+                              "lifecycle_unknown" if _lifecycle_read(raw_c, coverage) is None else None)
             return {**t, "live": live(t["session"]) if t.get("session") else None,
                     "lifecycle_state": _lifecycle_read(c, coverage), "state_at": c.get("state_at"),
                     "state_source": c.get("state_source"), "phase": _canonical_phase(c, coverage),
-                    "end_reason": c.get("end_reason")}
+                    "end_reason": c.get("end_reason"), "unknown_reason": unknown_reason}
         tenures = tuple(tenure(t) for t in snap.get("tenures") or [])
         newest = max((int(t.get("number") or 0) for t in tenures if t.get("session")), default=0)
         current_ids = {t["session"] for t in tenures if t.get("session") and int(t.get("number") or 0) == newest}
@@ -3176,9 +3263,14 @@ def _any_silent(read: dict) -> bool:
 
 def _above(line: dict) -> str | None:
     """The node directly above a journal line's target, from its ``ancestors`` (the write journal lists them from the
-    top, ending with the target itself); None when the line does not say."""
+    top, ending with the target itself); None when the line does not say. A transport fixture that lists only the
+    ancestors above the target (its last entry is not the target) names its parent by that last entry."""
     chain, target = line.get("ancestors") or [], line.get("target")
-    return chain[-2] if target and len(chain) >= 2 and chain[-1] == target else None
+    if not target:
+        return None
+    if len(chain) >= 2 and chain[-1] == target:
+        return chain[-2]
+    return chain[-1] if chain else None
 
 
 def _load(text):

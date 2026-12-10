@@ -1,0 +1,155 @@
+"""Workflowy-writing policy orchestration (W1-F3 §6.1.2, rev 3 C1).
+
+This module owns the two effects that need a Workflowy write while the authoritative policy becomes a
+separate ``StageConfiguration``:
+
+* ``adopt_stage_configuration`` — the explicit ``oc.sh room policy set`` command;
+* ``cleanup_superseded_root_stub`` — the shared, idempotent removal of an obsolete root ``policy:`` fence.
+
+Nothing here names a ``meta_*`` table or opens a SQLite transaction: the cache is written only through
+``Meta.upsert_program_policy``.  The pure resolution and the exact edit calculation live in
+``engine.meta.policy``; this module is the transport layer around them.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from engine.meta import Meta, rules
+from engine.meta import policy as authority
+from engine.room import Room
+
+
+def _canonical(value) -> str | None:
+    return rules._ap_in(value)
+
+
+async def _note(wf, handle: str) -> str:
+    """One exact note through the Workflowy client, or the adapter's own error."""
+    _name, note = await wf.read_note(handle)
+    return note or ""
+
+
+def _stage_configuration_edit(note: str, handle: str) -> tuple[str, str] | None:
+    """The one-line change setting ``conductor_state.stage_configuration``; None when already exact."""
+    wanted = f"stage_configuration: {json.dumps(handle)}"
+    lines = (note or "").splitlines(keepends=True)
+    for line in lines:
+        if re.match(r"^\s*stage_configuration\s*:", line):
+            indent = line[:len(line) - len(line.lstrip())]
+            replacement = f"{indent}{wanted}" + ("\n" if line.endswith("\n") else "")
+            return (line, replacement) if line != replacement else None
+    for index, line in enumerate(lines):
+        if re.match(r"^conductor_state\s*:\s*$", line.rstrip("\r\n")):
+            break
+    else:
+        return None
+    indent = "  "
+    replacement = f"{indent}{wanted}\n"
+    return ("", replacement)
+
+
+async def _edit(wf, handle: str, old: str, new: str) -> None:
+    await wf.call("node", "edit", {"node_handle": handle, "note_search": old, "note_replace": new})
+
+
+async def _state_handle(wf, program: str, root_note: str) -> tuple[str | None, bool]:
+    """(handle, pinned): ``program_interface.state`` when pinned, else the one titled root child."""
+    from oc_view import extract_yaml_block
+
+    parsed = extract_yaml_block(root_note, "program_interface") or {}
+    interface = parsed.get("program_interface") if isinstance(parsed, dict) else None
+    pointer = _canonical((interface or {}).get("state")) if isinstance(interface, dict) else None
+    if pointer:
+        return pointer, True
+    children = await wf.children(program)
+    titled = [child for child in children
+              if "ConductorState ·" in str(child.get("name") or "")]
+    if len(titled) == 1:
+        return _canonical(titled[0].get("ap_id") or titled[0].get("id")), False
+    return None, False
+
+
+# @beacon[
+#   id=oc-policy@cleanup_superseded_root_stub,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=The shared idempotent effect that removes only a superseded root policy fence through one exact node.edit, delegating eligibility and the byte-exact block to engine.meta.policy; a self-handle fixture root, a quick program or an already-clean root is a no-op.,
+# ]
+async def cleanup_superseded_root_stub(wf, program: str, stage_config_handle: str) -> dict:
+    """Remove one obsolete root ``policy:`` fence; idempotent, and never touches interface/pause/prose."""
+    program = rules.program_handle(program) or str(program)
+    root_note = await _note(wf, program)
+    edit = authority.compute_superseded_root_stub_edit(root_note, program, stage_config_handle)
+    if edit is None:
+        return {"program": program, "changed": False}
+    old, new = edit
+    await _edit(wf, program, old, new)
+    return {"program": program, "changed": True}
+
+
+# @beacon[
+#   id=oc-policy@adopt_stage_configuration,
+#   slice_labels=opc-program-core,opc-room-api,
+#   kind=ast,
+#   comment=The hold-fenced explicit policy adoption: validate the live StageConfiguration with zero writes on doubt, set ConductorState.stage_configuration, cache the resolved policy through Meta.upsert_program_policy, then remove only the superseded root stub; never opens a meta table or falls back to the historical seed pointer.,
+# ]
+async def adopt_stage_configuration(store, wf, program: str, stage_config_handle: str, *,
+                                    caller: str | None = None) -> dict:
+    """Adopt one distinct live StageConfiguration for a program the caller holds."""
+    from engine.meta import calling_session
+
+    program = rules.program_handle(program) or str(program)
+    config = _canonical(stage_config_handle)
+    if config is None:
+        raise ValueError("expected a StageConfiguration [ap:CORE] handle")
+    caller = caller or calling_session()
+    if not caller:
+        raise PermissionError("policy adoption needs a calling Conductor session")
+    held = Room.over(store).holds(f"program:{program}", session=caller, index_only=True)
+    if ((held.get("data") or {}).get("ok")) is not True:
+        refusal = (held.get("data") or {}).get("refusal") or (held.get("error") or {}).get("message")
+        raise PermissionError(f"the caller does not hold program {program}: {refusal or 'refused'}")
+
+    root_note = await _note(wf, program)
+    state_handle, pinned = await _state_handle(wf, program, root_note)
+    if not state_handle:
+        raise RuntimeError(f"program {program} has no single ConductorState")
+    state_note = await _note(wf, state_handle)
+
+    try:
+        config_note = await _note(wf, config)
+    except Exception as error:  # noqa: BLE001 — a missing/unreadable authority is a refusal, never a fallback
+        raise RuntimeError(f"StageConfiguration {config} could not be read: {error}") from error
+    resolved = authority.resolve_policy_docs(
+        program_handle=program, root_note=root_note,
+        conductor_state_doc={"stage_configuration": config}, stage_config_handle=config,
+        stage_config_note=config_note)
+    if resolved.get("policy_coverage") != "ok":
+        raise RuntimeError(resolved.get("policy_last_error") or
+                           f"StageConfiguration {config} is not authoritative")
+
+    edit = _stage_configuration_edit(state_note, config)
+    if edit is not None:
+        old, new = edit
+        if old:
+            await _edit(wf, state_handle, old, new)
+        else:   # no stage_configuration line yet: insert it inside the conductor_state mapping
+            anchor = next((line for line in state_note.splitlines(keepends=True)
+                           if re.match(r"^conductor_state\s*:\s*$", line.rstrip("\r\n"))), None)
+            if anchor is None:
+                raise RuntimeError(f"ConductorState {state_handle} has no conductor_state mapping")
+            await _edit(wf, state_handle, anchor, anchor + new)
+    if not pinned:
+        from oc_registry import _state_edit
+
+        pointer = _state_edit(root_note, state_handle)
+        if pointer is not None:
+            await _edit(wf, program, *pointer)
+
+    Meta(store).upsert_program_policy(program, resolved=resolved, superseded_root_policy=0,
+                                      now=time.time())
+    cleanup = await cleanup_superseded_root_stub(wf, program, config)
+    return {"program": program, "stage_config_handle": config, "policy_source": "stage_config",
+            "policy": resolved.get("policy"), "cleanup": cleanup}
