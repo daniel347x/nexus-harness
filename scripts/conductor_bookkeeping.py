@@ -2954,9 +2954,11 @@ async def _context(program, runtime):
         policy = data["policy"]
     elif state["kind"] == "full":
         handle = state["value"].get("stage_configuration")
-        _require(handle, "The current StageConfiguration is not named.", code="state_invalid")
-        _, policy_note = await wf.read_note(handle)
-        policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+        if handle:
+            _, policy_note = await wf.read_note(handle)
+            policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+        if not isinstance(policy, dict):
+            policy = _record(root_note, "policy")
     else:
         policy = _record(root_note, "policy")
     _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
