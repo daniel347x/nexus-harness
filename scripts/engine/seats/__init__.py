@@ -25,9 +25,10 @@ from .clock import Refused
 from .handover import Handover
 from .health import Health
 from .roles import ELECT_FALLBACK, Roles, load
-from .tenures import Hold, HandoverConflict, Tenure
+from .tenures import Hold, HandoverConflict, Tenure, TenureConflict, TenureError, TenureNotFound
 
-__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "Handover", "Health", "Delivery", "Resolved",
+__all__ = ["Seats", "Tenure", "Hold", "HandoverConflict", "TenureError", "TenureNotFound", "TenureConflict",
+           "Handover", "Health", "Delivery", "Resolved",
            "ResolveStatus", "Unheld", "Refused", "Roles", "load", "OnceCancelled"]
 KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries and findings leave the store after this
 
@@ -36,7 +37,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert).,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds by scope (a program:[ap:P] Conductor tenure and '' standing roles; the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert).,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -51,10 +52,13 @@ class Seats:
         """Seats on the live store (``Store.open()``) and the shipped declarations."""
         return cls(Store.open(), roles)
 
-    def holder(self, role: str) -> Tenure | None:
+    def holder(self, role: str, *, scope: str = "") -> Tenure | None:
         """The role's current tenure, or None. An elected role no page holds is held through its fallback (the
-        watch: the inbox's holder), so its duties reach whoever holds that now."""
-        found = tenures.holder(self.store, self.roles, role)
+        watch: the inbox's holder), so its duties reach whoever holds that now. ``scope`` names a program's
+        Conductor tenure (`program:[ap:P]`) or a standing role ('', the default)."""
+        found = tenures.holder(self.store, self.roles, role, scope=scope)
+        if scope:
+            return found
         through = self._through(role)
         if found is None and through is not None:
             return tenures.holder(self.store, self.roles, through)
@@ -97,12 +101,15 @@ class Seats:
         injected index reading, so askers share one evaluator without a host read)."""
         return _health.health(self, role, now=now, check_host=check_host, alive=alive, holder_live=holder_live)
 
-    def holds(self, role: str, session: str) -> Hold:
-        """Whether ``session`` holds ``role`` now (an elected role through its fallback); else the refusal line."""
-        hold = tenures.holds(self.store, self.roles, role, session)
+    def holds(self, role: str, session: str, *, scope: str = "") -> Hold:
+        """Whether ``session`` holds ``role`` now (an elected role through its fallback); else the refusal line.
+        ``scope`` names a program's Conductor tenure (`program:[ap:P]`) or a standing role ('', the default)."""
+        hold = tenures.holds(self.store, self.roles, role, session, scope=scope)
+        if scope:
+            return hold
         through = self._through(role)
         if hold.current is None and through is not None:
-            return Hold(role, session, hold.tenure, tenures.holder(self.store, self.roles, through))
+            return Hold("", role, session, hold.tenure, tenures.holder(self.store, self.roles, through))
         return hold
 
     # @beacon[

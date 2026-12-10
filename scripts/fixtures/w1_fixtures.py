@@ -94,11 +94,37 @@ def make_meta_store(*, sessions=(), programs=(), tenures=(), seats_tenures=(), h
         for row in tenures:
             grouped.setdefault(row["program"], []).append(row)
         for program, rows in grouped.items():
-            index.put_tenures(tx, program, rows)
+            if hasattr(index, "put_tenures"):
+                index.put_tenures(tx, program, rows)
     with store.write("seats") as tx:
+        # Program tenure fixtures also land in the one authority: history for the older rows, and only the newest
+        # live row open, beside the standing tenures below (W4-A P1 cross-unit fixture compatibility).
+        existing = {(r["scope"], r["role"], r["number"], r["sub_ordinal"])
+                    for r in tx.execute("SELECT scope, role, number, sub_ordinal FROM seats_tenures").fetchall()}
+        for program, rows in grouped.items():
+            newest_open = None
+            for row in sorted(rows, key=lambda r: r.get("number") or 0, reverse=True):
+                if row.get("number") is not None and row.get("state") not in ("stopped", "ended"):
+                    newest_open = row["number"]
+                    break
+            for row in sorted(rows, key=lambda r: r.get("number") or 0):
+                number = row.get("number")
+                key = (f"program:{program}", "conductor", number, "")
+                if number is None or key in existing or not row.get("session"):
+                    continue
+                tx.execute(
+                    "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, page, "
+                    "state, started_at, ended_at, source, version, briefs_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"program:{program}", "conductor", number, "", f"Conductor -{number:03d}", row["session"],
+                     rules.backend_of(row["session"]), row.get("page"),
+                     "open" if number == newest_open else "ended", row.get("started_at", now),
+                     row.get("ended_at"), "backfill", 1, "[]"))
+                existing.add(key)
         for row in seats_tenures:
-            row = {"number": 1, "title": "Fixture holder", "backend": rules.backend_of(row["session"]),
-                   "started_at": now, **row}
+            row = {"scope": "", "sub_ordinal": "", "number": 1, "title": "Fixture holder",
+                   "backend": rules.backend_of(row["session"]),
+                   "state": "ended" if row.get("ended_at") is not None else "open", "source": "handover",
+                   "version": 1, "briefs_json": "[]", "started_at": now, **row}
             columns = tuple(row)
             tx.execute(f"INSERT INTO seats_tenures({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
                        tuple(row.values()))
