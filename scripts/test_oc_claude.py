@@ -1081,6 +1081,25 @@ def test_status_and_info_views(tmp_path, monkeypatch):
     assert "RESULT TEXT" in "\n".join(tailed)
 
 
+def test_info_prints_one_neutral_doctrine_drift_line_and_stays_silent_without_one(tmp_path):
+    base = {"kind": "seat", "quick": True, "title": "t"}
+    for extra, shown in (({"prompt_drift": "quick-worker:one, worker-only:two"},
+                          "quick-worker:one, worker-only:two"),
+                         ({"prompt_drift": ""}, None), ({}, None)):
+        host = FakeHost(tmp_path, live(labels={**base, **extra}))
+        eid = eid_of()
+        done_receipt(host, eid)
+        informed = []
+        oc_claude.info(eid, host=host, out=informed.append)
+        drift = [line for line in informed if "DOCTRINE DRIFT" in line]
+        assert len(drift) == (1 if shown else 0)
+        if shown:
+            assert shown in drift[0]
+            assert "one or more prompt overrides or worker-only markers failed to match cleanly" in drift[0]
+            assert "test_claude_doctrine_drift.py" in drift[0]
+            assert "kept the OpenCode wording" not in drift[0]
+
+
 # ------------------------------------------------------------------------------------ a real host
 
 _FIXTURE_HOST_MAIN = """

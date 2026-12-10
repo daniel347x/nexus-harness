@@ -1235,6 +1235,12 @@ def _tail_unavailable_reason(error: Exception) -> str:
     return first or type(error).__name__
 
 
+# @beacon[
+#   id=oc-agy@info,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Concise status formatter for one Antigravity execution (phase, deduplicated reasons, socket/program/model/generation/times, context, fork/error/work/delivery, last message only when --tail > 0), with the neutral doctrine-drift line from the already-loaded prompt_drift label; raw record, delivery and context dumps stay behind --diagnostics.,
+# ]
 def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print,
          tail: int = 0, diagnostics: bool = False) -> dict | None:
     """Concise status formatter for an Antigravity execution; raw host diagnostics require diagnostics=True."""
@@ -1289,6 +1295,9 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         if active_hm != "—" and active_hm != last_in:
             bits.append(f"active {active_hm}")
     out("   " + " · ".join(bits))
+    if labels.get("prompt_drift"):
+        out(f"   ⚠️  DOCTRINE DRIFT at launch: {labels['prompt_drift']} (one or more prompt overrides or worker-only "
+            f"markers failed to match cleanly; see launch log or test_claude_doctrine_drift.py)")
     ctx = record.get("context")
     if ctx is None and record.get("generation") is not None:
         try:
@@ -1388,6 +1397,8 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         out("--- diagnostics ---")
         out(f"native id {record.get('native_session_id') or 'unknown'} · socket {record.get('socket')} · "
             f"generation {record.get('generation')} · cwd {record.get('cwd')}")
+        if labels.get("prompt_drift"):
+            out(f"prompt_drift: {labels['prompt_drift']}")
         for key in ("choices", "hook_coverage", "last_input_uuid", "pending_message_uuids", "work", "usage"):
             out(f"{key}: {json.dumps(record.get(key), ensure_ascii=False)}")
         report = record.get("delivery")

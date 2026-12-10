@@ -1560,7 +1560,7 @@ def _dedupe_reasons(reasons) -> list[str]:
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…` stays a fast gap observer and prints concise status (phase, deduplicated reasons, socket/program/model/context, actual login vs different new-work default, fork/escalation/pipe warnings, last message only when --tail > 0); raw labels and quota diagnostics stay behind --diagnostics.,
+#   comment=`info cc-…` stays a fast gap observer and prints concise status (phase, deduplicated reasons, socket/program/model/context, actual login vs different new-work default, fork/escalation/pipe warnings, the neutral doctrine-drift line from the already-loaded prompt_drift label, last message only when --tail > 0); raw labels and quota diagnostics stay behind --diagnostics.,
 # ]
 def info(execution_id: str, *, tail: int = 0, host: HostConnection | None = None,
          turn=None, out: Callable = print, diagnostics: bool = False) -> dict:
@@ -1616,8 +1616,8 @@ def info(execution_id: str, *, tail: int = 0, host: HostConnection | None = None
     if record.get("settings_unverified"):
         out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
     if labels.get("prompt_drift"):
-        out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
-            f"wording): {labels['prompt_drift']}")
+        out(f"   ⚠️  DOCTRINE DRIFT at launch: {labels['prompt_drift']} (one or more prompt overrides or worker-only "
+            f"markers failed to match cleanly; see launch log or test_claude_doctrine_drift.py)")
     conn = host
     if conn is None:
         try:

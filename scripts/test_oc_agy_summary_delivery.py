@@ -196,6 +196,36 @@ def test_info_is_concise_by_default_and_diagnostics_shows_every_result_and_the_c
     assert row["delivery"].get("results") is None   # display only: the host's record is not rewritten
 
 
+def test_info_prints_one_neutral_doctrine_drift_line_and_surfaces_it_in_diagnostics():
+    for drift in ("quick-worker:one", "worker-only:two"):
+        row = base_record({"required_incomplete": False, "complete": True, "hook_coverage_known": True,
+                           "observation_pending": False, "total_results": 0, "incomplete_result_ids": [],
+                           "incomplete_result_ids_count": 0, "states": {}})
+        row["labels"] = {"title": "t", "prompt_drift": drift}
+        turn = TurnEnd("attention", evidence={"record": row})
+        concise = []
+        oc_agy.info(EID, turn=turn, out=concise.append)
+        lines = [line for line in concise if "DOCTRINE DRIFT" in line]
+        assert len(lines) == 1 and drift in lines[0]
+        assert "one or more prompt overrides or worker-only markers failed to match cleanly" in lines[0]
+        assert "test_claude_doctrine_drift.py" in lines[0]
+        assert "kept the OpenCode wording" not in lines[0]
+        detailed = []
+        oc_agy.info(EID, host=H1Host(row, []), turn=turn, out=detailed.append, diagnostics=True)
+        assert f"prompt_drift: {drift}" in detailed
+
+
+def test_info_is_silent_when_prompt_drift_is_absent_or_empty():
+    for labels in ({}, {"title": "t"}, {"title": "t", "prompt_drift": ""}):
+        row = base_record({"required_incomplete": False, "complete": True, "hook_coverage_known": True,
+                           "observation_pending": False, "total_results": 0, "incomplete_result_ids": [],
+                           "incomplete_result_ids_count": 0, "states": {}})
+        row["labels"] = labels
+        out = []
+        oc_agy.info(EID, turn=TurnEnd("attention", evidence={"record": row}), out=out.append)
+        assert not any("DOCTRINE DRIFT" in line for line in out)
+
+
 def test_info_from_a_held_turn_always_reads_delivery_pages(monkeypatch):
     row, results = h1_record(), h1_results()
     # Even if a legacy dict carries a stale `results` key, post-R7 info connects and reads `delivery` pages.
