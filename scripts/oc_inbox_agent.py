@@ -1670,9 +1670,11 @@ def render_event(e: dict) -> str:
 
 
 # Program Core's records that this log never shows (they are read by meta changes and the state machine, never news for
-# the Manager): a pause's record (U03), the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) and the hold step's (E1.5)
+# the Manager): a pause's record (U03), the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3), the hold step's (E1.5) and
+# W4-E's two follower notifications (a program's summary bundle changed; a program Conductor tenure opened or ended)
 RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten",
-               "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
+               "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
+               "program.changed", "tenure.changed")
 DEFAULT_LOG_SINCE = "6h"
 DEFAULT_LOG_LIMIT = 50
 # High-volume Program Core / Switchboard journal kinds omitted from default `inbox_agent log` so recent inbox activity

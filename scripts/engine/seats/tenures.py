@@ -233,6 +233,14 @@ def _norm_scope_role(roles: Roles, scope, role) -> tuple[str, str, object | None
     return canon, "conductor", None
 
 
+def _program_from_scope(scope: str) -> str | None:
+    """The program handle of a canonical ``program:[ap:CORE]`` scope, else None (a standing role)."""
+    if isinstance(scope, str) and scope.startswith("program:"):
+        prog = scope[len("program:"):]
+        return prog if prog else None
+    return None
+
+
 def _norm_sub_ordinal(value) -> str:
     if value in (None, ""):
         return ""
@@ -375,7 +383,7 @@ def holds(store: Store, roles: Roles, role: str, session: str, *, scope: str = "
 #   id=engine-seats@tenures_bind,
 #   slice_labels=opc-engine,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=The one transactional holder writer for standing roles and program Conductors: validate every input and the Neon standing policy before any SQL, compare-and-set expect/expect_session, assign MAX(number)+1, close the predecessor at version+1, insert the new open tenure at version 1, and commit a program handover notice through the injected mail_send in the same ('seats','msg') transaction. Requires adopted numbers above MAX; any failure rolls everything back.,
+#   comment=The one transactional holder writer for standing roles and program Conductors: validate every input and the Neon standing policy before any SQL, compare-and-set expect/expect_session, assign MAX(number)+1, close the predecessor at version+1, insert the new open tenure at version 1, and commit a program handover notice through the injected mail_send in the same ('seats','msg') transaction. Requires adopted numbers above MAX; any failure rolls everything back. W4-E: a program:* scope also records one tenure.changed event (program, scope, role, number) in that same transaction; standing roles record none.,
 # ]
 def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str, number: int | None = None,
          sub_ordinal: str = "", title: str | None = None, page: str | None = None, dock_ap: str | None = None,
@@ -466,6 +474,9 @@ def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str, number: 
                  authority, norm_action, norm_human, model, variant))
         except sqlite3.IntegrityError as error:
             raise TenureConflict(f"{role}: cannot bind tenure {assigned}: {error}") from None
+        prog = _program_from_scope(canon)
+        if prog is not None:
+            cur_tx.event("tenure.changed", at=at, program=prog, scope=canon, role=role, number=assigned)
         if canon.startswith("program:") and mail_send is not None and handover_notice:
             program = canon[len("program:"):]
             mail_send(tx=cur_tx, key=f"handover:{canon}:{assigned}", kind="notice", when="now",
@@ -482,7 +493,7 @@ def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str, number: 
 #   id=engine-seats@tenures_end,
 #   slice_labels=opc-engine,opc-program-core,opc-addressing,
 #   kind=ast,
-#   comment=Close the open tenure of a standing role or program Conductorship under compare-and-set expect/expect_session, ending it with the given ending and version+1 in one transaction; a missing open tenure is TenureNotFound and a racing write is TenureConflict, both with zero writes.,
+#   comment=Close the open tenure of a standing role or program Conductorship under compare-and-set expect/expect_session, ending it with the given ending and version+1 in one transaction; a missing open tenure is TenureNotFound and a racing write is TenureConflict, both with zero writes. W4-E: a program:* scope also records one tenure.changed event (program, scope, role, number) in that same transaction; standing roles record none.,
 # ]
 def end(store: Store, roles: Roles, *, scope: str, role: str, expect: int | None = None,
         expect_session: str | None = None, ending: str = "ended", now: float | None = None,
@@ -515,6 +526,10 @@ def end(store: Store, roles: Roles, *, scope: str, role: str, expect: int | None
             (at, ending, canon, role, current["number"], current["sub_ordinal"], current["version"]))
         if closed.rowcount != 1:
             raise TenureConflict(f"{role}: the open tenure changed while ending it; nothing changed")
+        prog = _program_from_scope(canon)
+        if prog is not None:
+            cur_tx.event("tenure.changed", at=at, program=prog, scope=canon, role=role,
+                         number=int(current["number"]))
         row = cur_tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
                              (canon, role, current["number"], current["sub_ordinal"])).fetchone()
         return _tenure(row)

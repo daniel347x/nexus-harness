@@ -222,6 +222,8 @@ class SessionView:
     accounting_owner: str | None = None
     watched_count: int = 0
     assessment: dict | None = None
+    # the typed fork birth boundary Room projects from the session row (W4-E); None unless a fork stamp names it
+    fork_at: float | None = None
 
 
 @dataclass(frozen=True)

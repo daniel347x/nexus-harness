@@ -97,6 +97,8 @@ ENGINE_SCHEMA: tuple = (
      "held_presentations INTEGER NOT NULL DEFAULT 0, "
      "recorded_at REAL NOT NULL, "
      "details_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(details_json)))",),
+    # 6 · W4-E P1: the change-follower query — Room.changes(kinds=…) filters (kind, id) under one index
+    ("CREATE INDEX IF NOT EXISTS engine_events_kind_id ON engine_events(kind, id)",),
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -108,9 +110,11 @@ RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in o
 # machine reads, each close and forget with its typed decider (engine.meta.holds.decider) beside its proof; records only,
 # never rung and never in the inbox's log. hold.admitted, hold.released, hold.refused, hold.orphaned (P3 [ap:Y1I5DT]
 # E1.5): the hold step's acts and its orphan, records only likewise.
+# program.changed (W4-E P1): a program's materialized summary bundle changed, written inside Meta.step's own transaction.
 META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed", "conductor.seated", "conductor.gone",
                      "pause.changed", "session.closed", "session.captured", "session.forgotten",
-                     "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
+                     "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
+                     "program.changed")
 # The Switchboard's verdicts and decisions: unit 1's turn-end verdicts (names and meanings unchanged; seat.failed, a
 # turn that ended on an error its backend recorded, joined them: [ap:Q6S2S2]), a rule's timer, a commitment's change and
 # an action's outcome.
@@ -127,12 +131,16 @@ STRAND_KINDS: tuple = ("strand.recorded",)
 # transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
 PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
                                "prog.seal_request_changed")
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + PROG_KINDS
+# The seats' notification (W4-E P1 §5.1): a program Conductor tenure opened or ended, written by the seats package
+# alone beside its own rows in the same transaction; standing roles emit none.
+SEATS_KINDS: tuple[str, ...] = ("tenure.changed",)
+EVENT_KINDS: tuple = (META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + SEATS_KINDS + PROG_KINDS)
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
-                 **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("prog",) for k in PROG_KINDS}}
+                 **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("seats",) for k in SEATS_KINDS},
+                 **{k: ("prog",) for k in PROG_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -414,7 +422,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. W4-E P1 adds META_KINDS' "program.changed", SEATS_KINDS' "tenure.changed" (written by seats) and the additive engine_events_kind_id index on engine_events(kind, id). Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,

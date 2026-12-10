@@ -1396,7 +1396,10 @@ def auto_outcome(card: dict | None) -> str:
 # a pause is in force is pause_now's answer. This file is the only reader Program Core has (§2.1, guard: the block's
 # words appear nowhere else but the writer and oc_records_check).
 PAUSE_KEYS = ("paused_at", "by", "via", "why", "ref", "unpaused_at", "unpaused_by", "unpaused_via")
-PAUSE_ENDS = ("unpause", "seal", "resume", "work")      # what ends a pause; the earliest wins, a tie in this order
+PAUSE_ENDS = ("unpause", "seal", "resume", "work", "until")   # what ends a pause; the earliest wins, a tie in this order
+# The scheduled-wait grace (W4-E §6.2): the second boundary after a wait's due_at, matching program_cards.QUIET_GRACE = 600
+# without importing it — due_at + this is when an unmarked due wait reads overdue.
+QUIET_GRACE_S: float = 600.0
 _PAUSE_LINE = re.compile(r"^program_pause[ \t]*:", re.M)
 _FENCE = re.compile(r"^[ \t]*```(.*)$")
 # A program's own work (§5.2 (b)): sessions its Conductor or oc.sh launch starts with the program's own launch stamp
@@ -1441,6 +1444,13 @@ def _utc_seconds(value) -> float | None:
     else:
         return None
     return moment.timestamp()
+
+
+def _epoch_or_utc(value) -> float | None:
+    """An epoch second (a finite int/float, never a bool) or an ISO 8601 UTC instant; None for neither."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if math.isfinite(value) else None
+    return _utc_seconds(value)
 
 
 def _utc_text(seconds) -> str:
@@ -1524,17 +1534,19 @@ def pause_record(root_note: str | None) -> dict | None:
 #   id=engine-meta@pause_now,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U03 (2UPBBM §5.2, §6.4): THE one rule for whether a program is paused, pure over Dan's record (pause_record's) and three record times Program Core read; it reads no present moment, so no age, idle span or silence ends or starts a pause. None: never paused; {unknown: why}: the record cannot be read; else {in_force, since, by, via, why, ref, ended}: ended by an unpause written in the record, or by a seal (the latest seal index line's sealed_at, a reopen line's included), a resume (the 📇 card's resumed_at) or real work (worked_at) recorded in a later whole second than since; several: the earliest. Program Core's _program_view is its one caller.,
+#   comment=U03 (2UPBBM §5.2, §6.4): THE one rule for whether a program is paused, pure over Dan's record (pause_record's) and three record times Program Core read; it reads no present moment, so no age, idle span or silence ends or starts a pause. None: never paused; {unknown: why}: the record cannot be read; else {in_force, since, by, via, why, ref, ended}: ended by an unpause written in the record, or by a seal (the latest seal index line's sealed_at, a reopen line's included), a resume (the 📇 card's resumed_at) or real work (worked_at) recorded in a later whole second than since; several: the earliest. W4-E: an opt-in record until (epoch or ISO) adds the 'until' key and, at an explicit now, ends the pause as by=until; a record without until answers exactly as before. Program Core's _program_view is its one caller.,
 # ]
 def pause_now(record: dict | None, *, sealed_at: float | None = None, resumed_at: float | None = None,
-              worked_at: float | None = None) -> dict | None:
+              worked_at: float | None = None, now: float | None = None) -> dict | None:
     """Whether a pause is in force (§5.2): None when the program was never paused (no record); ``{"unknown": why}``
     when its record cannot be read; else ``{in_force, since, by, via, why, ref, ended}``: ``since`` the pause's start
-    and ``ended`` None or ``{"by": unpause | seal | resume | work, "at"}``, both in epoch seconds. Ended by the unpause
-    the record holds, or by a seal (``sealed_at``: the latest seal index line's, a reopen line's included), a resume
-    (``resumed_at``: the 📇 card's stamp) or real work (``worked_at``: its newest record of work) that falls in a later
-    whole second than ``since``; more than one: the earliest. Pure over what it is handed, so nothing in it depends on
-    the present moment."""
+    and ``ended`` None or ``{"by": unpause | seal | resume | work | until, "at"}``, both in epoch seconds. Ended by the
+    unpause the record holds, or by a seal (``sealed_at``: the latest seal index line's, a reopen line's included), a
+    resume (``resumed_at``: the 📇 card's stamp) or real work (``worked_at``: its newest record of work) that falls in
+    a later whole second than ``since``; more than one: the earliest. An opt-in record ``until`` (W4-E) is read as an
+    epoch or ISO instant and ends the pause at ``now`` once reached; ``until`` is returned beside the seven keys only
+    when the record carries it, so a U03 record without it answers exactly as before. Pure over what it is handed, so
+    nothing in it depends on the present moment."""
     if record is None:
         return None
     if not isinstance(record, dict) or record.get("problem"):
@@ -1551,10 +1563,50 @@ def pause_now(record: dict | None, *, sealed_at: float | None = None, resumed_at
     for by, at in (("seal", sealed_at), ("resume", resumed_at), ("work", worked_at)):
         if isinstance(at, (int, float)) and not isinstance(at, bool) and math.floor(at) > math.floor(since):
             ends.append((by, float(at)))
+    until = None
+    if record.get("until") is not None:
+        until = _epoch_or_utc(record["until"])
+        if until is None:
+            return {"unknown": "has invalid until as a UTC epoch or ISO 8601 time"}
+        if (now is not None and isinstance(now, (int, float)) and not isinstance(now, bool)
+                and float(now) >= until):
+            ends.append(("until", until))
     ended = min(ends, key=lambda end: (end[1], PAUSE_ENDS.index(end[0]))) if ends else None
-    return {"in_force": ended is None, "since": since, "by": record.get("by"), "via": record.get("via"),
-            "why": record.get("why"), "ref": record.get("ref"),
-            "ended": {"by": ended[0], "at": ended[1]} if ended else None}
+    result = {"in_force": ended is None, "since": since, "by": record.get("by"), "via": record.get("via"),
+              "why": record.get("why"), "ref": record.get("ref"),
+              "ended": {"by": ended[0], "at": ended[1]} if ended else None}
+    if record.get("until") is not None:
+        result["until"] = until
+    return result
+
+
+# @beacon[
+#   id=engine-meta@compute_next_transition_at,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Pure dual-boundary rule (W4-E): the earliest strictly future UTC epoch boundary that changes a program's canonical bundle — an in-force pause's until, and an open scheduled_event wait's due_at and due_at + QUIET_GRACE_S (600 s) — or None; it reads no clock and never returns a boundary already crossed, so T -> T+600 -> NULL advances cleanly.,
+# ]
+def compute_next_transition_at(pause: Mapping[str, Any] | None, scheduled_wait: Mapping[str, Any] | None,
+                               now: float) -> float | None:
+    """The earliest strictly future transition boundary (> now) over an in-force timed pause and an open wait."""
+    moment = float(now)
+    candidates = []
+    if isinstance(pause, Mapping) and pause.get("in_force") and pause.get("until") is not None:
+        until = _epoch_or_utc(pause["until"])
+        if until is not None and until > moment:
+            candidates.append(until)
+    if (isinstance(scheduled_wait, Mapping) and scheduled_wait.get("ended") is None
+            and scheduled_wait.get("ended_at") is None
+            and scheduled_wait.get("wait_kind") in (None, "scheduled_event")
+            and scheduled_wait.get("due_at") is not None):
+        due = _epoch_or_utc(scheduled_wait["due_at"])
+        if due is not None:
+            if due > moment:
+                candidates.append(due)
+            overdue_at = due + QUIET_GRACE_S
+            if overdue_at > moment:
+                candidates.append(overdue_at)
+    return min(candidates) if candidates else None
 
 
 def program_work(session: dict, program: str, *,
