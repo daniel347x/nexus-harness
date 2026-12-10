@@ -270,3 +270,33 @@ def test_a_recorded_response_keeps_only_the_attempt_that_reached_opencode(tmp_pa
     assert meta["end"] == {"phase": "normal_end", "upstream_eof": True, "read_error": None}
     assert w.base == {"exchange_id": "e:1"} and [c[0] for c in calls] == ["response", "chunk", "response", "chunk",
                                                                            "end"]
+
+
+# --- round 3's last arm: LongCat 2.5, run after Go's monthly reset (2026-12-10) ------------------------------------
+def test_longcat_runs_with_no_level_because_its_route_has_none():
+    assert models.MODEL_ARMS["longcat25-max"] == {"providerID": "opencode-go", "id": "longcat-2.5", "variant": None}
+    assert models.session_model("longcat25-max") == {"providerID": "opencode-go", "id": "longcat-2.5"}
+    assert models.session_model("ds-max") == {"providerID": "opencode-go", "id": "deepseek-v4.1-flash",
+                                              "variant": "max"}
+    assert models.PRICES[("opencode-go", "longcat-2.5")] == ((0.30, 0.006, 0.0, 1.20), None)
+
+
+def test_catalog_entry_takes_a_no_variant_arm_and_refuses_a_level_the_route_lacks(tmp_path):
+    class Api:
+        def __init__(self, model_id, variants):
+            self.model_id, self.variants = model_id, variants
+
+        def call(self, method, path, body=None, params=None, timeout=120):
+            return 200, {"data": [{"providerID": "opencode-go", "id": self.model_id, "variants": self.variants}]}
+
+    class Run:
+        out = tmp_path
+
+    entry = models.catalog_entry(Run(), Api("longcat-2.5", []), "longcat25-max")   # no level to ask for: accepted
+    assert entry["variants"] == [] and json.loads((tmp_path / "model-entry.json").read_text())["id"] == "longcat-2.5"
+    try:
+        models.catalog_entry(Run(), Api("deepseek-v4.1-flash", []), "ds-max")      # a level the route lacks stops it
+    except RuntimeError as e:
+        assert "offers the levels" in str(e)
+    else:
+        raise AssertionError("a named level the route does not offer must raise before anything is sent")

@@ -107,6 +107,12 @@ MODEL_ARMS = {
     # DECISION [ap:CGEI56] Addendum 2 (Dan, 2026-11-27): GPT-6 Astra at high on the box's ChatGPT grant, standard tier,
     # as round 2's astra62-high with only the model changed (round 2's astra6-medium stays as it is)
     "astra6-high": {"providerID": "openai", "id": "gpt-6-astra", "variant": "high"},
+    # round 3's omitted arm (DECISION [ap:CGEI56] Addendum 1; [ap:DSDNC6] still owed it), run after Go's monthly pool
+    # reset 2026-12-10 18:16 UTC: Meituan LongCat 2.5 on OpenCode Go. Its Go card offers reasoning as a toggle only
+    # (`effort_updates: false`) and the catalog lists no variants, so there is no level to name: reasoning is on by
+    # default, and that default is the highest level the route accepts. `variant: None` means the session's model is
+    # sent without one, exactly as a person selecting the model gets it.
+    "longcat25-max": {"providerID": "opencode-go", "id": "longcat-2.5", "variant": None},
 }
 _TOP = "the highest level OpenCode's catalog offers it on OpenRouter"
 ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier model",       # carried on every run label
@@ -121,7 +127,10 @@ ARM_NOTES = {"musesparkopen-max": "Meta Muse Spark Open, not Meta's premier mode
              "gemini4hydrogen-max": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)",
              "gemini4argon-max": f"high: {_TOP} (its levels: low, medium, high)",
              "gemini4carbon-max": f"high: {_TOP} (its levels: low, medium, high)",
-             "gemini4neon-max": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)"}
+             "gemini4neon-max": f"xhigh: {_TOP} (its levels: low, medium, high, xhigh)",
+             "longcat25-max": "thinking: its route offers no levels at all (Go's card: reasoning supported, "
+                              "toggle only, effort_updates false; the catalog lists no variants), so reasoning is "
+                              "on by default and that default is its highest"}
 # provider → (upstream host, auth header) for the static keys the box's proxy substitutes
 KEYED = {
     "anthropic": ("api.anthropic.com", "x-api-key"),
@@ -146,6 +155,7 @@ PRICES = {
     ("openai", "gpt-6.1-sol"): ((2.0, 0.10, 0.0, 10.0), (4.0, 0.20, 0.0, 15.0)),
     ("openai", "gpt-6-astra"): ((10.0, 1.0, 0.0, 50.0), (20.0, 2.0, 0.0, 75.0)),
     ("openai", "gpt-5.6-sol"): ((5.0, 0.50, 0.0, 30.0), (10.0, 1.0, 0.0, 45.0)),
+    ("opencode-go", "longcat-2.5"): ((0.30, 0.006, 0.0, 1.20), None),   # Go's own model card and models.dev, 12-10
 }
 LONG_CONTEXT = 272_000
 USD_PER_CHATGPT_POINT = (12.0, 14.0)
@@ -271,7 +281,8 @@ def write_provider_keys(run: box.Run) -> Path:
 
 def catalog_entry(run: box.Run, api: OpenCodeAPI, arm: str) -> dict:
     """The arm's model as the box's own OpenCode lists it (levels, limits, prices), kept as out/model-entry.json; an
-    arm whose model or level the box's catalog does not offer stops here, before anything is sent."""
+    arm whose model or level the box's catalog does not offer stops here, before anything is sent. An arm with no
+    variant asks for no level (LongCat 2.5: reasoning on by default, the route offering no levels at all)."""
     model = MODEL_ARMS[arm]
     end, entry, code = time.time() + 300, None, None
     while entry is None and time.time() < end:
@@ -289,10 +300,15 @@ def catalog_entry(run: box.Run, api: OpenCodeAPI, arm: str) -> dict:
     if entry is None:
         raise RuntimeError(f"the box's catalog has no {model['providerID']}/{model['id']} (GET /api/model → {code})")
     levels = [v.get("id") for v in entry.get("variants") or []]
-    if model["variant"] not in levels:
+    if model.get("variant") is not None and model["variant"] not in levels:
         raise RuntimeError(f"{model['providerID']}/{model['id']} offers the levels {levels}, not {model['variant']}")
     write_json(run.out / "model-entry.json", entry)
     return entry
+
+
+def session_model(arm: str) -> dict:
+    """The arm as the session's model: provider and id, and the level only when its route has one to name."""
+    return {k: v for k, v in MODEL_ARMS[arm].items() if v is not None}
 
 
 def import_rebuilt(run: box.Run, api: OpenCodeAPI, arm: str) -> str:
@@ -311,7 +327,7 @@ def import_rebuilt(run: box.Run, api: OpenCodeAPI, arm: str) -> str:
     catalog_entry(run, api, arm)
     cut = read_json(REBUILT)
     info = dict(cut["info"])
-    info["model"] = dict(MODEL_ARMS[arm])
+    info["model"] = session_model(arm)
     code, r = api.call("POST", "/api/experimental/session/import",
                        {"info": info, "messages": cut["messages"], "location": {"directory": str(box.QUICK_WORKER)}},
                        timeout=600)
