@@ -145,7 +145,7 @@ def yq(value) -> str:
 #   role=root_note_text,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Compose the unchanged quick root or a ready job seed with its caller and optional shape Brief, one live reservation and the minimal full policy stub. Both carry the job's optional SkyView and ordered maps; oc_launch binds row 001 and the full Conductor writes its StageConfiguration.,
+#   comment=Compose the unchanged quick root or a ready job seed with its caller and optional shape Brief, one live reservation and the minimal full policy stub carrying seed_stub: true, so the birth is indexable at once. Both carry the job's optional SkyView and ordered maps; oc_launch binds row 001 and the full Conductor writes its StageConfiguration.,
 # ]
 def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles: list[str], worker: str,
                    fork_from: str | None, before: str | None, authority: str, state: str,
@@ -202,6 +202,7 @@ def root_note_text(*, root: str, job: str, parent: str, route: str, map_handles:
             "policy:\n"
             f"  program: {yq(root)}\n"
             "  profile: minimal\n"
+            "  seed_stub: true\n"
             "  fixtures: root-note\n"
             f"  job: {yq(job)}\n"
             f"  map: {yq(map_handles[0] if map_handles else None)}\n"
@@ -572,6 +573,27 @@ async def write_root(root: str, note: str, *, purpose: str, owed=None, by: str =
         await write_birth(wf, root, purpose=purpose, owed=owed, by=by, kind='full' if full else 'quick')
 
 
+# @beacon[
+#   id=oc-quick@seed_program_policy,
+#   slice_labels=opc-program-core,opc-room-api,
+#   kind=ast,
+#   comment=Seed a brand-new root's authoritative policy into the engine at birth through Meta's sole policy writer, so Room.policy(index_only=True) answers before the keeper's first pass; an unreadable or absent engine is one warning on stderr, never a failed or half-written launch.,
+# ]
+def seed_program_policy(program: str, *, kind: str, root_note: str) -> None:
+    """Cache this root's policy immediately after the root note is written (SQLite only; no Workflowy write)."""
+    try:
+        from engine.meta import Meta
+        from engine.store import Store
+        store = Store.open()
+        try:
+            Meta(store).seed_program_policy(program, kind=kind, root_note=root_note)
+        finally:
+            store.close()
+    except Exception as error:  # noqa: BLE001 — the root is already written; the keeper will index it too
+        print(f"⚠️ {program}: the program policy row was not seeded "
+              f"({' '.join(str(error).split())[:160]})", file=sys.stderr)
+
+
 # ----------------------------------------------------------------------------- main
 
 
@@ -697,7 +719,7 @@ def conductor_launch_fence() -> None:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and write its first-child card before launching the Conductor. A Conductor caller must still hold its own program before the first write. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
+#   comment=Validate the launch before writes, create the root and job, start a fresh or fork worker when requested, then acknowledge the canonical root note and seed its policy row at birth before writing the first-child card and launching the Conductor. A Conductor caller must still hold its own program before the first write. Full launches start no worker; dry runs write nothing and all routes retain the structured launch receipt.,
 # ]
 def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) -> int:
 
@@ -879,6 +901,8 @@ def _run_quick(ap: argparse.ArgumentParser, a: argparse.Namespace, rec: dict) ->
                           skyview=skyview,
                           **({"full": True, "brief": a.brief_handle, "launcher": launcher} if a.full else {}))
     asyncio.run(write_root(root, note, purpose=a.purpose, owed=a.owed, by=a.card_by, full=a.full))
+    # The keeper's first pass is seconds away; the new root's policy is answerable from this moment on.
+    seed_program_policy(root, kind="full" if a.full else "quick", root_note=note)
     if worker_limit:
         import oc_receipt
         rec.update(outcome="failed", bound=False, ignited=False,

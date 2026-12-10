@@ -107,7 +107,6 @@ from pathlib import Path
 from oc_common import (
     Workflowy,
     ap_core,
-    extract_yaml_block,
     find_yaml_key,
     row_backend,
     row_session_id,
@@ -1183,103 +1182,10 @@ def check_claude_host(r: Report) -> None:
 
 
 # @beacon[
-#   id=oc-preflight@other_busy_conductors,
-#   slice_labels=opc-room-api,opc-addressing,
-#   kind=ast,
-#   comment=Read every other bound Conductor through fresh Room session evidence before the one-active check. Unknown remains a cannot-verify blocker; native Neon socket occupancy and Claude stopped-background warnings remain action diagnostics, never a second lifecycle reader.,
-# ]
-def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, status_ok: bool,
-                          status: dict) -> list[tuple[str, str]]:
-    """Check other bound rows with fresh Room state and the existing native action diagnostics."""
-    found: list[tuple[str, str]] = []
-    others = [x for x in rows if row_binding(x) and x is not live_row
-              and row_backend(x) in ("opencode", "claude", "antigravity")]
-    import oc_meta
-    answers, room_problem = {}, ""
-    try:
-        with oc_meta.open_room() as room:
-            answers = {row_session_id(x): room.session(row_session_id(x), fresh=True, index_only=False)
-                       for x in others}
-    except Exception as error:  # noqa: BLE001 — cannot verify idle, never a quiet proof
-        room_problem = str(error) or type(error).__name__
-    records: dict | None = None
-    problem = ""
-    if any(row_backend(x) == "claude" for x in others):
-        try:
-            from claude_headless.client import ask_inventory, list_all
-            # A report: one fast attempt, never a wait. A host that cannot be read — a missing socket included — leaves
-            # every Claude-bound row UNKNOWN, never "no such session".
-            host = oc_claude.connect(require_seats=False, wait=False)
-            call = lambda method, **params: host.call(method, wait=False, **params)  # noqa: E731
-            if oc_backend.asks_questions(host):
-                ids = list(dict.fromkeys(row_session_id(x) for x in others if row_backend(x) == "claude"))
-                found_records = [rec for start in range(0, len(ids), 500) for rec in oc_backend.question_pages(
-                    ask_inventory, call, "ids", ids[start:start + 500], fields="record")]
-            else:
-                found_records = list_all(call, all=True)
-            records = {rec.get("execution_id"): rec for rec in found_records}
-        except oc_backend.SeatError as e:
-            problem = str(e).lstrip("❌ ").splitlines()[0][:160]
-    agy_host = None
-    agy_problem = ""
-    if any(row_backend(x) == "antigravity" for x in others):
-        try:
-            import oc_agy
-            agy_host = oc_agy.connect(wait=False)
-        except (oc_backend.SeatError, OSError) as e:
-            agy_problem = str(e).lstrip("❌ ").splitlines()[0][:160]
-    for x in others:
-        sid, label = row_session_id(x), f"registry -{int(x.get('number') or 0):03d} {row_session_id(x)}"
-        backend = row_backend(x)
-        suffix = {"claude": " (Claude Code)", "antigravity": " (Antigravity)"}.get(backend, "")
-        answer = answers.get(sid) or {}
-        data, error = answer.get("data") or {}, answer.get("error") or {}
-        token = oc_meta._room_status_token(answer)
-        if room_problem or token == "unknown":
-            detail = room_problem or error.get("message") or "unknown canonical session state"
-            found.append((label + suffix, f"the {backend} source cannot say idle: unknown ({detail})"))
-            continue
-        if error.get("code") == "not_found" or data.get("state") == "ended" or data.get("phase") == "gone":
-            continue
-        busy = token in ("starting", "busy", "bg-wait", "recovering")
-        if backend == "antigravity":
-            if agy_host is None:
-                found.append((label + " (Antigravity)", f"the Antigravity host cannot say ({agy_problem})"))
-                continue
-            try:
-                import oc_agy
-                rec = oc_agy.state(agy_host, sid)
-            except (oc_backend.SeatError, OSError) as e:
-                found.append((label + " (Antigravity)",
-                              f"the Antigravity host cannot say ({str(e).lstrip('❌ ').splitlines()[0][:160]})"))
-                continue
-            if rec is not None:
-                busy = busy or oc_agy.socket_occupied(rec)
-                if busy:
-                    detail = "; ".join(rec.get("reasons") or ())[:160] or data.get("phase") or "socket occupied"
-                    found.append((label + " (Antigravity)", detail))
-        elif backend == "claude":
-            if records is None:
-                found.append((label + suffix, f"the Claude host cannot say ({problem})"))
-            elif busy or (sid in records and oc_backend.seat_busy(records[sid])):
-                rec = records.get(sid) or {}
-                # Native occupancy is a pre-admission marker; Room alone owns session work truth.
-                from oc_launch import stopped_background_warning
-                warning = stopped_background_warning(x, rec, rows)
-                if warning:
-                    print(f"⚠️ {warning}")
-                    continue
-                found.append((label + suffix, "; ".join(oc_claude.busy_reasons(rec)) or data["phase"]))
-        elif busy:
-            found.append((label, f"{token} on OpenCode"))
-    return found
-
-
-# @beacon[
 #   id=oc-preflight@prior_session,
 #   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=Resolve the fresh Room holder off-loop and match its exact authored row, preserving the own-Conductor exemption. Read fresh Room phase before native occupancy or busy diagnostics; unknown still blocks, and every other bound row retains the one-active check.,
+#   comment=Ask Room.active_conductor_blocker once, off-loop and fresh, for the one active-Conductor verdict: a retired tenure is a non-blocking drain, an active or socket-occupied holder (or unreadable coverage) refuses, and the calling Conductor of this program is not counted. No private Claude, Antigravity or OpenCode busy probe remains.,
 # ]
 async def prior_session(r: Report, program: str, rows: list[dict], *, model: str | None, oc_up: bool, by_id: dict,
                         sessions: list[dict], status_ok: bool, status: dict) -> None:
@@ -1300,64 +1206,44 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
         elif not model and bound and row_backend(bound[-1]) == "antigravity":
             r.antigravity.append(f"registry -{int(bound[-1].get('number') or 0):03d} is an Antigravity Conductor "
                                  "(a successor presumably too: pass --model to say otherwise)")
-        import oc_meta
-        from engine.meta.rules import ConductorUnknown
+        # One active-Conductor rule (W1-F3 §6.2.2): Room owns the predicate; a retired tenure only drains, an active
+        # or occupied holder blocks, and unknown coverage refuses. No private Claude/Antigravity/OpenCode probe remains.
         who = oc_managers.caller_identity()
-        try:
-            holder = await asyncio.to_thread(oc_meta.room_holder, program)
-            live_row = next((x for x in rows if row_session_id(x) == holder[0]
-                             and int(x.get("number") or 0) == holder[1]), None) if holder else None
-            why = "Meta names a holder absent from these authored rows" if holder and live_row is None else ""
-        except ConductorUnknown as e:
-            backend = row_backend(bound[-1]) if bound else None
-            source = {"claude": "Claude", "antigravity": "Antigravity"}.get(backend)
-            live_row, why = None, f"UNKNOWN: " + (f"the {source} host cannot say: {e}" if source else str(e))
-        own_row = (live_row and who.get("kind") == "conductor"
-                   and str(who.get("program") or "").strip().casefold() == program.strip().casefold()
-                   and who.get("conversation") == row_session_id(live_row))
-        if own_row:
-            r.note(f"prior conductor -{int(live_row.get('number') or 0):03d} is the caller "
-                   "(this program's own Conductor): not counted")
-        elif live_row is None and why.startswith(("UNKNOWN", "Meta names")):
-            r.bad("prior conductor session", why[:200])
-        elif not live_row:
-            r.ok("prior conductor session idle", "no registry row has a live session on the server")
-        else:
-            sid = row_session_id(live_row)
-            backend = row_backend(live_row)
-            suffix = {"claude": " (Claude Code)", "antigravity": " (Antigravity)"}.get(backend, "")
-            label = f"prior conductor -{int(live_row.get('number') or 0):03d} {sid}"
-            def read_prior():
-                with oc_meta.open_room() as room:
-                    return room.session(sid, fresh=True, index_only=False)
+        caller_sid = (who.get("conversation")
+                      if who.get("kind") == "conductor"
+                      and str(who.get("program") or "").strip().casefold() == program.strip().casefold()
+                      else None)
+
+        def read_active_blocker() -> dict:
+            from engine.room import Room
+            room = Room.open()
             try:
-                answer = await asyncio.to_thread(read_prior)
-                data = answer.get("data") or {}
-                token = oc_meta._room_status_token(answer)
-                busy = token in ("unknown", "starting", "busy", "bg-wait", "recovering")
-                detail = (answer.get("error") or {}).get("message") or data.get("phase") or "unknown"
-                if backend == "antigravity":
-                    import oc_agy
-                    host = oc_agy.connect(wait=False)
-                    rec = oc_agy.state(host, sid)
-                    if rec is None:
-                        busy, detail = True, "the Antigravity host cannot say: no record for this session"
-                    elif data.get("state") != "ended":
-                        busy = busy or oc_agy.socket_occupied(rec)
-                        detail = "; ".join(rec.get("reasons") or ())[:160] or detail
-                elif backend == "claude":
-                    native = oc_claude.status(sid)
-                    detail = "; ".join(native.get("reasons") or ())[:160] or detail
-                elif busy and token != "unknown":
-                    kids = [s for s in sessions if s.get("parentID") == sid and status.get(s["id"], "idle") != "idle"]
-                    detail = f"{len(kids)} live worker(s) — do not seat a successor while it may still be running"
-                (r.bad if busy else r.ok)(f"{label}{suffix} {data.get('phase') or 'unknown'}", detail)
-            except Exception as e:  # noqa: BLE001 — native diagnostics or canonical evidence unread
-                source = {"claude": "Claude", "antigravity": "Antigravity"}.get(backend, "OpenCode")
-                r.bad(f"{label}{suffix} status", f"the {source} host cannot say: {str(e).splitlines()[0][:160]}")
-        # one active Conductor across all backends: an older row of any kind may still be running
-        for label, why in await asyncio.to_thread(other_busy_conductors, rows, live_row, by_id, status_ok, status):
-            r.bad(f"older conductor {label} still running", f"{why[:160]} — no second active Conductor")
+                return room.active_conductor_blocker(program, caller_session=caller_sid, fresh=True)
+            finally:
+                room.store.close()
+        try:
+            ans = await asyncio.to_thread(read_active_blocker)
+        except Exception as e:  # noqa: BLE001 — an unreadable guard is a failure, never a pass
+            r.bad("prior conductor session",
+                  f"Room active_conductor_blocker could not be read: {str(e).splitlines()[0][:160]}")
+            return
+        bdata = (ans.get("data") or {}) if isinstance(ans, dict) else {}
+        blocked = bdata.get("blocked")
+        code = bdata.get("code") or "unknown_coverage"
+        why = bdata.get("reason") or (ans.get("error") or {}).get("message") or code
+        holder = bdata.get("holder") or {}
+        label = (f"prior conductor -{int(holder.get('number') or 0):03d} {holder['session']} [{code}]"
+                 if holder.get("session") else f"prior conductor session [{code}]")
+        for draining in bdata.get("retired_draining") or ():
+            r.note(f"retired conductor {draining.get('session')} draining "
+                   f"({draining.get('state')}/{draining.get('phase')})",
+                   "retired tenure does not block launch")
+        if blocked is True or blocked is None:
+            r.bad(label, f"{why[:160]} — no second active Conductor")
+        elif code == "caller_is_holder":
+            r.note(label, "(this program's own Conductor): not counted")
+        else:
+            r.ok(label, why[:160])
 
 
 # @beacon[
@@ -1365,7 +1251,7 @@ async def prior_session(r: Report, program: str, rows: list[dict], *, model: str
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, note a code policy whose tests key is absent, validate cast rows including registered host-only native quick aliases against the Antigravity host, and let the current Conductor preflight its own program without counting itself.,
+#   comment=Report launch readiness without writes: retain existing checks, resolve only handle-shaped authority, take the authoritative policy and StageConfiguration handle from one fresh Room.policy read (never the root seed pointer) and note a superseded root stub, validate cast rows including registered host-only native quick aliases against the Antigravity host, and let the current Conductor preflight its own program without counting itself.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     r = Report()
@@ -1481,13 +1367,35 @@ async def run(args: argparse.Namespace) -> int:
             try:
                 root_name, root_note = await wf.read_note(program)
                 iface, rows = registry_from_note(root_note)
+                # W1-F3 §6.1.4: Room is the one policy authority; the root's `seed.stage_configuration` pointer is
+                # not read as authority here. A fresh read is explicit so preflight judges the live answer.
+                def read_room_policy() -> dict:
+                    from engine.room import Room
+                    room = Room.open()
+                    try:
+                        return room.policy(program, fresh=True)
+                    finally:
+                        room.store.close()
+                try:
+                    pol_ans = await asyncio.to_thread(read_room_policy)
+                except Exception as error:  # noqa: BLE001 — an unreadable authority is reported, never a fallback
+                    pol_ans = {"ok": False, "data": {},
+                               "error": {"code": "unknown_coverage",
+                                         "message": str(error).splitlines()[0][:160]}}
+                pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+                if pol_ans.get("ok") is False:
+                    r.bad("program policy", f"{pdata.get('policy_coverage') or 'unknown'}: "
+                                            f"{pdata.get('policy_last_error') or (pol_ans.get('error') or {}).get('message') or 'unreadable'}")
+                if pdata.get("superseded_root_policy_present"):
+                    r.note("superseded root policy stub present",
+                           f"authoritative StageConfiguration is {pdata.get('stage_config_handle')}; the next "
+                           "launch, bookkeeping step or policy-set strips the root stub")
                 if iface is None:
                     r.bad("program root resolves", f"{root_name[:80]} — no program_interface block (legacy / not seeded)")
                 else:
                     seed = iface.get("seed") if isinstance(iface.get("seed"), dict) else {}
                     r.ok("program root resolves", f"{root_name[:80]} · seed.state={seed.get('state')} · {len(rows)} registry rows")
-                    sc = seed.get("stage_configuration")
-                    sc_handle = sc.get("handle") if isinstance(sc, dict) else sc
+                    sc_handle = pdata.get("stage_config_handle")
                     if sc_handle:
                         ok, detail = await resolve_handle(wf, str(sc_handle))
                         (r.ok if ok else r.bad)(f"StageConfiguration {sc_handle} resolves", detail)
@@ -1541,7 +1449,7 @@ async def run(args: argparse.Namespace) -> int:
                                 r.bad("StageConfiguration seats readable", str(e))
                         if ok:
                             sc_read = True
-                            policy = (extract_yaml_block(sc_note, "policy") or {}).get("policy")
+                            policy = pdata.get("policy")
                             if isinstance(policy, dict) and policy.get("working_directory") and "tests" not in policy:
                                 r.note("tests absent: a code program needs tests; prose work writes tests: null")
                             prompt_author_sel = selection_from_note(sc_note, "prompt_author")
@@ -1562,7 +1470,7 @@ async def run(args: argparse.Namespace) -> int:
                                 attachments = sa
                                 attachments_source = "StageConfiguration.standing_attachments"
                     else:
-                        r.note("no StageConfiguration handle in seed", "skipping standing_tabs")
+                        r.note("no StageConfiguration handle in the program policy", "skipping standing_tabs")
             except Exception as e:  # noqa: BLE001
                 r.bad("program root resolves", str(e)[:160])
 
