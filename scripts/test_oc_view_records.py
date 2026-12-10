@@ -101,6 +101,41 @@ def session(sid, title="task", updated=0, parent=None, md=None, agent="sol"):
             "time": {"updated": updated, "created": 1}}
 
 
+class Room:
+    """Room's answers as one test plays them (P6: Room is the one policy authority; the seed is history)."""
+
+    def __init__(self, kind="full", policy=None, error=None):
+        self.kind, self.policy_data, self.error = kind, policy, error
+        self.store = SimpleNamespace(close=lambda: None)
+
+    def program(self, handle, **kwargs):
+        if self.error:
+            raise self.error
+        return {"ok": True, "data": {"kind": self.kind}, "coverage": {"workflowy": "ok"}}
+
+    def policy(self, handle, **kwargs):
+        if self.error:
+            raise self.error
+        return {"ok": True, "data": {"kind": self.kind, "policy": self.policy_data,
+                                     "policy_source": "quick_policy" if self.kind == "quick" else "stage_config",
+                                     "stage_config_handle": None}}
+
+
+@contextlib.contextmanager
+def room_over(room):
+    from engine.room import Room as EngineRoom
+    with patch.object(EngineRoom, "open", classmethod(lambda cls: room)):
+        yield
+
+
+def quick_policy_data(note=QUICK_NOTE):
+    """Room.policy's data envelope for a quick program: its kind and the root note's own policy block."""
+    from oc_common import extract_yaml_block
+    policy = (extract_yaml_block(note, "policy") or {}).get("policy")
+    return {"kind": "quick", "policy": policy if isinstance(policy, dict) else {},
+            "policy_source": "quick_policy", "stage_config_handle": None}
+
+
 class Cache:
     """A Workflowy stand-in that only knows the cache-only scry the records reader is allowed to make."""
 
@@ -129,9 +164,12 @@ class Parsing(unittest.TestCase):
             "records: SkyView [ap:SKY001] · Briefs [ap:BRIEF1] [ap:BRIEF2] · StageConfiguration [ap:AGWJPZ] · seal none")
 
     def test_quick_program_job_and_state_and_no_skyview(self):
+        # Room's policy is the one authority (P6): a quick program has no StageConfiguration and its job comes from
+        # Room, so the root's historical seed stays named as seed_sc rather than re-promoted.
         self.assertEqual(
-            V.program_records(QUICK_NOTE),
-            "records: SkyView none · Briefs none · StageConfiguration [ap:ROOT01] · job [ap:JOB001] · quick running · seal none")
+            V.program_records(QUICK_NOTE, policy_data=quick_policy_data()),
+            "records: SkyView none · Briefs none · StageConfiguration none · seed_sc [ap:ROOT01] · "
+            "job [ap:JOB001] · quick running · seal none")
 
     def test_seal_is_a_pointer_and_seed_null_is_none_not_a_guess(self):
         note = ('```yaml\nprogram_interface:\n  seed: null\n  seal: "[ap:SEAL01]"\n  sessions: []\n'
@@ -173,7 +211,13 @@ class Parsing(unittest.TestCase):
 class Reads(unittest.TestCase):
     def test_one_scry_per_distinct_root_and_no_live_read(self):
         cache = Cache({"[ap:PROG01]": FULL_NOTE, "[ap:PROG02]": QUICK_NOTE})
-        with patch.object(V, "Workflowy", lambda **kwargs: cache):
+        policies = {"[ap:PROG01]": {"kind": "full", "policy": None, "stage_config_handle": None},
+                    "[ap:PROG02]": quick_policy_data()}
+        room = SimpleNamespace(
+            store=SimpleNamespace(close=lambda: None),
+            program=lambda handle, **kw: {"ok": True, "data": {"kind": policies[handle]["kind"]}},
+            policy=lambda handle, **kw: {"ok": True, "data": policies[handle]})
+        with patch.object(V, "Workflowy", lambda **kwargs: cache), room_over(room):
             records, notes = asyncio.run(V.read_program_records(
                 ["[ap:PROG01]", "[ap:PROG01]", "[AP:PROG02]", "[ap:MISSING]"]))
         self.assertEqual([call[2]["root_handle"] for call in cache.calls], ["[ap:PROG01]", "[ap:PROG02]", "[ap:MISSING]"])
@@ -473,8 +517,8 @@ class Parser(unittest.TestCase):
 
 
 class QuickOrFull(unittest.TestCase):
-    """`oc.sh view`'s quick-or-full header is the one test (spec [ap:VXED27] §5: oc_common.quick_policy, the root's
-    policy.profile, behind Meta's kind), no inline copy of it: what that test says, load_program shows."""
+    """`oc.sh view`'s quick-or-full header is the one test: Room's kind (spec [ap:VXED27] §5, P6 — no note
+    heuristic behind it), what that test says, load_program shows."""
 
     class WF:
         async def read_note(self, handle):
@@ -485,34 +529,43 @@ class QuickOrFull(unittest.TestCase):
             return []
 
     def test_the_header_follows_the_one_test(self):
-        import oc_common
-        info = asyncio.run(V.load_program(self.WF(), "[ap:PROG01]"))
+        with room_over(Room(kind="quick", policy={"route": "fresh", "job": None, "worker": None})):
+            info = asyncio.run(V.load_program(self.WF(), "[ap:PROG01]"))
         self.assertTrue(info["quick"])
         self.assertTrue(any(l.startswith("QUICK PROGRAM: route=fresh") for l in info["state_lines"]))
         self.assertIn("  state: running", info["state_lines"])
-        with patch.object(oc_common, "quick_policy", lambda note: None):   # the one test says full
+        with room_over(Room(kind="full")):          # Room's one kind test says full
             info = asyncio.run(V.load_program(self.WF(), "[ap:PROG01]"))
         self.assertFalse(info["quick"])
         self.assertFalse(any(l.startswith("QUICK PROGRAM:") for l in info["state_lines"]))
 
 class SealState(unittest.TestCase):
-    """`oc.sh view` shows the seal's STATE (oc_seal_status.sealed_now), never the pointer's presence."""
+    """`oc.sh view` shows the seal's STATE (oc_seal_status.sealed_now), Room's one lifecycle answer (P6), never the
+    pointer note's own contents: the pointer is named, and only Room decides whether it is sealed."""
 
     class WF:
-        def __init__(self, pointer, seal_note):
-            self.pointer, self.seal_note, self.reads = pointer, seal_note, []
+        def __init__(self, pointer):
+            self.pointer, self.reads = pointer, []
 
         async def read_note(self, handle):
             self.reads.append(handle)
-            if handle == "[ap:SEAL01]":
-                if isinstance(self.seal_note, Exception):
-                    raise self.seal_note
-                return "🔒 Program Seal", self.seal_note
             return ("[ap:PROG01] Program",
                     f"```yaml\nprogram_interface:\n  seeded_by: human\n  seal: {self.pointer}\n  sessions: []\n```")
 
         async def children(self, handle):
             return []
+
+    def room(self, *, sealed=False, error=None):
+        """Room's program answer with the canonical lifecycle (the seal's one authority)."""
+        def program(handle, **kwargs):
+            if error:
+                raise error
+            return {"ok": True, "data": {"kind": "full", "pause": {},
+                                         "lifecycle": {"sealed": True, "seal": "[ap:SEAL01]"} if sealed
+                                                      else {"sealed": False}},
+                    "coverage": {"workflowy": "ok"}}
+        return SimpleNamespace(store=SimpleNamespace(close=lambda: None), program=program,
+                               policy=lambda handle, **kw: {"ok": True, "data": {"kind": "full", "policy": None}})
 
     def seal_line(self, wf):
         info = asyncio.run(V.load_program(wf, "[ap:PROG01]"))
@@ -520,21 +573,25 @@ class SealState(unittest.TestCase):
 
     def test_sealed_reopened_dock_sealed_and_unreadable(self):
         import oc_seal_ledger
-        sealed = "```yaml\nprogram_seal:\n  state: sealed\n```"
-        wf = self.WF('"[ap:SEAL01]"', sealed)
-        self.assertEqual(self.seal_line(wf), "[ap:SEAL01]")
-        self.assertEqual(wf.reads, ["[ap:PROG01]", "[ap:SEAL01]"])          # one extra read: pointer, no index line
-        wf = self.WF('"[ap:SEAL01]"', sealed.replace("sealed", "reopened"))
-        self.assertEqual(self.seal_line(wf), "none (unsealed; pointer [ap:SEAL01])")
-        self.assertEqual(self.seal_line(self.WF("null", sealed)), "none")
-        self.assertTrue(self.seal_line(self.WF('"[ap:SEAL01]"', RuntimeError("down"))).startswith("unknown ("))
+        wf = self.WF('"[ap:SEAL01]"')
+        with room_over(self.room(sealed=True)):
+            self.assertEqual(self.seal_line(wf), "[ap:SEAL01]")
+        self.assertEqual(wf.reads, ["[ap:PROG01]"])                # Room answers the state; no seal note is read
+        with room_over(self.room()):
+            self.assertEqual(self.seal_line(self.WF('"[ap:SEAL01]"')), "none (unsealed; pointer [ap:SEAL01])")
+        with room_over(self.room()):
+            self.assertEqual(self.seal_line(self.WF("null")), "none")
+        with room_over(self.room(error=RuntimeError("down"))):
+            self.assertTrue(self.seal_line(self.WF('"[ap:SEAL01]"')).startswith("unknown ("))
         oc_seal_ledger.append("PROG01", 1, "[ap:SEAL02]", "oc_seal")     # sealed in the seals Dock: no pointer
-        wf = self.WF("null", sealed)
-        self.assertEqual(self.seal_line(wf), "[ap:SEAL02]")
-        self.assertEqual(wf.reads, ["[ap:PROG01]"])                         # the index answers; no extra read
+        wf = self.WF("null")
+        with room_over(self.room(sealed=True)):
+            self.assertEqual(self.seal_line(wf), "[ap:SEAL02]")
+        self.assertEqual(wf.reads, ["[ap:PROG01]"])                # the index answers; the seal note is never read
         oc_seal_ledger.append("PROG01", 1, "[ap:SEAL01]", "oc_seal", state="reopened")
-        self.assertEqual(self.seal_line(self.WF('"[ap:SEAL01]"', sealed.replace("sealed", "reopened"))),
-                         "none (unsealed; pointer [ap:SEAL01])")
+        with room_over(self.room()):
+            self.assertEqual(self.seal_line(self.WF('"[ap:SEAL01]"')),
+                             "none (unsealed; pointer [ap:SEAL01])")
 
 
 if __name__ == "__main__":

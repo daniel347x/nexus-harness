@@ -900,22 +900,35 @@ def test_a_conductor_owning_watches_reads_running_on_both_runtimes_and_the_manag
     owner_sb = Switchboard(live, Seats(), Meta(), world={"note": lambda h: ""})
     owner_sb.on(by="test", why="a fixture program", program=P)
     claude, opencode = "cc-b0000000-0000-4000-8000-00000000000b", "ses_ocowner00000000000000000"
-    record = {"execution_id": claude, "owner": "host", "state": "ready", "native_session_state": "idle",
-              "last_input_uuid": "u1"}
+    import session_card
+    # The card is the one phase authority (P7): a bare host record no longer infers a phase, so the fixture supplies
+    # the card itself -- alive, idle, its work covered -- which reads done until a watch holds it.
+    record = session_card.card(id=claude, runtime="claude", process={"state": "alive"}, turn={"state": "idle"},
+                               work={"coverage": "complete", "wake": "none"})
+    assert record["format"] == "card/1" and session_card.phase(record) == "done"
     monkeypatch.setattr(oc_seat, "oc_get", lambda path, **kw: {})
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
     monkeypatch.setattr(oc_seat, "own_shells", lambda sid, session=None: [])
+    import seat_turn
+    monkeypatch.setattr(seat_turn, "_fresh_opencode", lambda sid: session_card.card(
+        id=sid, runtime="opencode", process={"state": "alive"}, turn={"state": "idle"},
+        work={"coverage": "complete", "wake": "none"}))          # the OpenCode server's observation, doubled
+    from engine.switchboard import owned_watch_counts
+    # Meta writes this count into the index row's facts (O2's `_claim`); the test has no Meta pass, so the reader
+    # under test gets the Switchboard's own number live -- the same source, read when the index row would be built.
+    monkeypatch.setattr(seat_turn, "_watched", lambda sid: owned_watch_counts(
+        store=live, meta=owner_sb.meta, session=sid).get(sid, 0))
     assert oc_claude._read_turn(claude, record=record).phase == "done"         # nothing owned: a clean stop
-    assert oc_seat._turn_end(opencode).phase == "done"
+    assert seat_turn.turn_end(opencode).phase == "done"
     rows = [owner_sb.watch("ses_helper", owner=f"session:{s}", program=P, now=T0) for s in (claude, opencode)]
     turn = oc_claude._read_turn(claude, record=record)
-    assert turn.phase == "waiting" and turn.reasons == ("1 open Switchboard watch(es)",)
-    phase, _, why, _ = oc_seat.wait_phase(opencode)
-    assert phase == "waiting" and "1 open Switchboard watch(es)" in why and oc_seat._turn_end(opencode).phase == "waiting"
+    assert turn.phase == "waiting" and "1 open Switchboard watch(es)" in " ".join(turn.reasons)
+    opencode_turn = seat_turn.turn_end(opencode)
+    assert opencode_turn.phase == "waiting" and "1 open Switchboard watch(es)" in " ".join(opencode_turn.reasons)
     for row in rows:
         W.close_row(live, row["id"])
-    assert oc_claude._read_turn(claude, record=record).phase == "done" and oc_seat._turn_end(opencode).phase == "done"
+    assert oc_claude._read_turn(claude, record=record).phase == "done" and seat_turn.turn_end(opencode).phase == "done"
     # … and a Conductor's turn that ends waiting on its watches is logged by the Manager on duty's watch, never rung
     sb, store, meta, seats = board()
     W.register(store, key="PROG01", target=COND, program=P, conductor=True, now=T0 - 100)
