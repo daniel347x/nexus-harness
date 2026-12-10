@@ -766,10 +766,10 @@ def _is_prewrite_refused_agy_receipt(receipt: dict | None) -> bool:
 #   id=engine@AgyAdapter,
 #   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup and idle admission with typed busy refusals and no uncertain replay. Forward generation-keyed close admission through the same frozen host RPC as Claude without adding a lifecycle policy. Prepared delivery beside the keyed send gates the same way (a closed frontend resumes only on the caller's resume grant, through oc_agy.resume_frontend with reopen=False) and carries mail_meta onto the native receipt.,
+#   comment=Keep legacy keyed sends idle-only; prepared when=now admits active mid-turn inputs while when=idle preserves idle-only admission, exact receipts and typed pre-input busy refusals. Closed prepared frontends resume only on the caller's grant through oc_agy.resume_frontend with reopen=False; mail_meta stays separate on the native receipt. Lifecycle forwarding and look-only uncertain outcomes remain unchanged.,
 # ]
 class AgyAdapter:
-    """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
+    """Native delivery: legacy send stays idle-only; prepared now inputs admit active mid-turn delivery."""
     backend = "antigravity"
     once_per_id = False   # a native input is bound to one UUID; a second under it is never taken
 
@@ -818,14 +818,15 @@ class AgyAdapter:
     #   id=engine@AgyAdapter.send_prepared,
     #   slice_labels=opc-engine,opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Deliver one prepared body to an exact Neon execution: exact receipt first (a pre-input rollback is not evidence), then a closed frontend resumes only through oc_agy.resume_frontend with reopen=False and typed resume_failed, then the same idle gate as the keyed send, then deliver with only_if_idle and mail_meta. A lost or unknown reply is look-only, never a replay.,
+    #   comment=Deliver one prepared body to an exact Neon execution: exact receipt first, closed frontend resume only with reopen=False, idle-only when=idle or active mid-turn when=now through the shared card gate, then deliver with the matching only_if_idle and mail_meta. A lost or unknown reply remains look-only, never a replay; legacy keyed sends stay idle-only.,
     # ]
     def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
                       mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
-        """Admit one exact prepared input; a closed execution is resumed only under ``resume=True``."""
+        """Admit prepared now inputs mid-turn or idle inputs at their gate; resume a closed execution only if granted."""
         import oc_agy
         import oc_backend
         import oc_steer
+        idle_only = when == "idle"
         try:
             host = oc_agy.connect(wait=False)
             old = oc_agy.call(host, "receipt", execution_id=session, message_uuid=message_id)
@@ -844,16 +845,42 @@ class AgyAdapter:
                     record = oc_agy.wait_ready(host, session)
                 except oc_backend.SeatError as error:
                     return Native("refused", f"resume failed: {_one_line(error)}", code=RESUME_FAILED)
-            verdict, reason = oc_steer.agy_gate(record, manager=True)
+            if idle_only:
+                verdict, reason = oc_steer.agy_gate(record, manager=True)
+                if verdict == "wait":
+                    return Native("refused", f"busy: {reason}", code=SEND_BUSY)
+                if verdict == "refuse":
+                    return Native("refused", f"refuse: {reason}")
+            else:
+                from claude_headless import antigravity
+                owner, state = record.get("owner"), record.get("state")
+                if owner != "owned":
+                    return Native("refused", f"native owner is {owner or 'unavailable'}")
+                if record.get("durability") != "verified":
+                    return Native("refused", "native logging durability is not verified")
+                if record.get("start_failure") or state in ("launch_failed", "launch_blocked", "closing failed start"):
+                    return Native("refused", f"its launch did not complete ({state or 'start_failure'})")
+                if state in ("closing", "closed"):
+                    return Native("refused", f"not_ready: native frontend is {state}")
+                choices = record.get("choices")
+                if (state in ("launching", "initializing", "registered", "starting") or record.get("ready") is False
+                        or record.get("setup_complete") is False
+                        or (isinstance(choices, dict) and choices.get("verified") is False)):
+                    return Native("refused", "not_ready: native frontend is not ready yet", code=SEND_BUSY)
+                if state != "ready":
+                    return Native("refused", f"state {state}, owner {owner}")
+                blocker = antigravity.idle_blocker(record, include_tasks=False, only_if_idle=False)
+                if blocker is not None:
+                    code, detail = blocker
+                    if code in ("own_turn", "pending_input", "wake_due", "retry", "bg_rpc_open",
+                                "episode_open", "not_ready", "closing"):
+                        return Native("refused", f"busy ({code}): {detail}", code=SEND_BUSY)
+                    return Native("refused", f"refuse ({code}): {detail}")
         except Exception as error:  # noqa: BLE001 — no Send was attempted
             return Native("refused", f"the Antigravity host could not be read before the send: {_one_line(error)}")
-        if verdict == "wait":
-            return Native("refused", f"busy: {reason}", code=SEND_BUSY)
-        if verdict == "refuse":
-            return Native("refused", f"refuse: {reason}")
         try:
             receipt = oc_agy.deliver(host, session, record["generation"], message, message_id, stamp=stamp,
-                                     only_if_idle=True,
+                                     only_if_idle=idle_only,
                                      mail_meta=dict(mail_meta) if mail_meta is not None else None)
         except oc_backend.SeatBusy as busy:
             reason = busy.reason or (busy.extra or {}).get("reason") or "busy"
