@@ -434,8 +434,9 @@ def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_forc
     doubled = paused_root() + pause_block()
     core_over(monkeypatch, note=doubled, indexed=False)
     unknown = asyncio.run(st.pause_hold('PROG01', doubled))
-    assert unknown['since'] is None and unknown['why'].startswith('paused as far as can be told: its pause block is '
-                                                                  'doubled (2 blocks)')
+    assert unknown['since'] is None and unknown['confirmed'] is False
+    assert 'Program Core could not answer' in unknown['why']
+    assert 'its pause block is doubled (2 blocks)' in unknown['why']
 
     def refuse(**_):
         raise RuntimeError('the live Meta is never opened')

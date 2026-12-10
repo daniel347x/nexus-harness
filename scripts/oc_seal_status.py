@@ -358,7 +358,8 @@ async def program_core(core: str, *, fresh: bool):
     if (answer.get('ok') is not True or error or
             isinstance(data, dict) and data.get('status') == 'UNKNOWN' or
             fresh and workflowy in ('silent', 'stale', 'unknown', 'not_offered')):
-        why = error.get('message') or (
+        pause_problem = (data.get('pause') or {}).get('unknown') if isinstance(data, dict) else None
+        why = error.get('message') or (f'its pause block {pause_problem}' if pause_problem else None) or (
             f'Workflowy coverage is {workflowy}' if fresh and workflowy in
             ('silent', 'stale', 'unknown', 'not_offered') else 'Room program status or coverage is unknown')
         raise RuntimeError(why)

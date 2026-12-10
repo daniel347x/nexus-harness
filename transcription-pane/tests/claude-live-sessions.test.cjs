@@ -996,7 +996,8 @@ test('WO-3 fast OpenCode activity publishes Room changes without an inventory or
   assert.equal(f.api.state.activity.get('s:'+row.id).own,'quiet','raw active cannot override Room done');
   projection={projected:true,phase:'unknown',turn_live:null};await f.api.pollOpenCodeActivity();
   assert.equal(f.api.state.activity.get('s:'+row.id).own,'quiet','raw active cannot replace unknown coverage');
-  assert.ok(f.ocRequests.every(url=>url==='/api/opencode/activity'));
+  assert.equal(f.ocRequests.filter(url=>url==='/api/opencode/activity').length,3);
+  assert.equal(f.ocRequests.some(url=>url.startsWith('/api/opencode/programs')),false);
 });
 
 for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged arrivals, short flip and ten-minute reset on '+(sidebarOnly?'phone':'desktop'),()=>{
