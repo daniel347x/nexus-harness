@@ -9,15 +9,20 @@ import base64
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
+import hashlib
 import json
+from pathlib import Path
+import re
 import sqlite3
 import time
 
+from proc_witness import boot_id, witness_matches
 import session_card
 from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_state, format_coverage
+from .prog.boom import Boom, BoomNotMigrated
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
@@ -27,7 +32,7 @@ from .store import Store, StoreError
 
 
 def _query(method):
-    """Keep argument, missing-target and unavailable-store failures in the same answer envelope."""
+    """Keep argument, missing-target, pre-cutover Boom and unavailable-store failures in the same answer envelope."""
     @wraps(method)
     def read(self, *args, **kwargs):
         try:
@@ -36,6 +41,9 @@ def _query(method):
             return self._answer(error=("not_found", str(error)))
         except ValueError as error:
             return self._answer(error=("invalid_argument", str(error)))
+        except BoomNotMigrated as error:   # subclasses ProgNotMigrated, itself a StoreError: caught first
+            return self._answer(coverage={"prog": "migration_pending"},
+                                error=("boom_migration_pending", str(error)))
         except (StoreError, sqlite3.Error, OSError) as error:
             return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
                                 stale=[f"store: {error}"], error=("unknown_coverage", str(error)))
@@ -189,11 +197,160 @@ def _program_data(view):
                        "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
 
 
+# ----------------------------------------------------------------------------- Boom read facade (W4-C §5.4)
+
+_HEX_PREFIX = re.compile(r"[0-9a-f]{8,32}")
+
+
+def _boom_retry_eligibility(retry_eligible_at, now: float) -> dict:
+    """The one retry projection every Boom reader shows: automatic eligibility, the exact cooldown, the explicit path."""
+    cooldown = retry_eligible_at is not None and float(now) < float(retry_eligible_at)
+    return {"automatic_eligible": not cooldown,
+            "retry_eligible_at": float(retry_eligible_at) if retry_eligible_at is not None else None,
+            "failed_cooldown_active": cooldown,
+            "explicit_refresh_allowed": True}
+
+
+def _boom_answer_at(value) -> float:
+    """One stored ``answeredAt`` as a sortable float; an unreadable value sorts last instead of failing the answer."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _boom_aliases(store, program_uuid: str) -> list[str]:
+    """Every registered display alias of one program, in normalized order."""
+    return [row["alias_raw"] for row in store.read(
+        "SELECT alias_raw FROM prog_boom_aliases WHERE program_uuid = ? ORDER BY alias_norm", (program_uuid,))]
+
+
+def _resolve_boom_program_inner(store, handle: str) -> tuple[dict | None, tuple[str, str] | None]:
+    """The alias → programs → ``meta_programs`` cascade over read storage; ambiguity is refused, never guessed."""
+    text = str(handle or "").strip()
+    if not text:
+        raise ValueError("program handle is required")
+    norm = text.lower()
+    rows = store.read(
+        "SELECT p.* FROM prog_boom_aliases a JOIN prog_boom_programs p ON p.program_uuid = a.program_uuid "
+        "WHERE a.alias_norm = ?", (norm,))
+    if rows:
+        found = rows[0]
+        return ({"program_uuid": found["program_uuid"], "program": found["program"],
+                 "aliases": _boom_aliases(store, found["program_uuid"]), "source": "aliases"}, None)
+    rows = store.read("SELECT * FROM prog_boom_programs WHERE program_uuid = ? OR lower(program) = ?",
+                      (norm, norm))
+    if not rows and _HEX_PREFIX.fullmatch(norm):
+        rows = store.read("SELECT * FROM prog_boom_programs WHERE program_uuid LIKE ?", (norm + "%",))
+    if len(rows) > 1:
+        return (None, ("invalid_argument", f"ambiguous program prefix {handle!r}"))
+    if rows:
+        found = rows[0]
+        return ({"program_uuid": found["program_uuid"], "program": found["program"],
+                 "aliases": _boom_aliases(store, found["program_uuid"]), "source": "programs"}, None)
+    rows = store.read("SELECT handle, core, root_id FROM meta_programs "
+                      "WHERE lower(handle) = ? OR lower(core) = ? OR lower(root_id) = ?", (norm, norm, norm))
+    if not rows and _HEX_PREFIX.fullmatch(norm):
+        rows = store.read("SELECT handle, core, root_id FROM meta_programs WHERE lower(root_id) LIKE ?",
+                          (norm + "%",))
+    if len(rows) > 1:
+        return (None, ("invalid_argument", f"ambiguous program prefix {handle!r}"))
+    if rows and rows[0]["root_id"]:
+        root = str(rows[0]["root_id"]).lower()
+        return ({"program_uuid": root, "program": rows[0]["handle"],
+                 "aliases": [rows[0]["handle"], root], "source": "meta_programs"}, None)
+    return (None, ("not_found", f"no boom program matches {handle!r}"))
+
+
+def _project_boom_run(row, *, waiters=(), current_boot_id=None, operation_id=None,
+                      retry_eligibility=None) -> dict:
+    """One ``prog_boom_runs`` row as readers see it: typed columns, live witnesses, and detail_json provenance in Python."""
+    detail = json.loads(row["detail_json"] or "{}")
+    if not isinstance(detail, dict):
+        detail = {}
+    coverage_detail = json.loads(row["coverage_detail_json"]) if row["coverage_detail_json"] else None
+    owner_alive = bool(row["owner_pid"] is not None and witness_matches(
+        {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
+        current_boot_id=current_boot_id) is True)
+    live_waiter_count = sum(
+        1 for waiter in waiters
+        if witness_matches({"pid": waiter["pid"], "start_ticks": waiter["start_token"],
+                            "boot_id": waiter["boot_id"]}, current_boot_id=current_boot_id) is True)
+    if retry_eligibility is None:
+        retry_eligibility = _boom_retry_eligibility(row["retry_eligible_at"], time.time())
+    return {
+        "run_id": row["run_id"], "runId": row["run_id"],
+        "program_uuid": row["program_uuid"], "program": row["program"], "account_key": row["account_key"],
+        "is_standing": bool(row["is_standing"]), "record_id": row["record_id"],
+        "request_sha256": row["request_sha256"], "mode": row["mode"], "kind": row["kind"],
+        "route": row["route"], "state": row["state"], "no_generation": bool(row["no_generation"]),
+        "publish_retries": row["publish_retries"], "config_model": row["config_model"],
+        "config_effort": row["config_effort"], "config_policy": row["config_policy"],
+        "no_chinese": bool(row["no_chinese"]), "refresh": bool(row["refresh"]),
+        "full_owed": bool(row["full_owed"]), "owner_pid": row["owner_pid"],
+        "owner_start": row["owner_start"], "owner_boot_id": row["owner_boot_id"],
+        "owner_alive": owner_alive, "live_waiter_count": live_waiter_count,
+        "gatherer_session": row["gatherer_session"], "gatherer_socket": row["gatherer_socket"],
+        "gatherer_state": row["gatherer_state"], "gatherer_completed_at": row["gatherer_completed_at"],
+        "manifest_path": row["manifest_path"], "manifest_sha256": row["manifest_sha256"],
+        "manifest_bytes": row["manifest_bytes"], "writer_kind": row["writer_kind"],
+        "writer_model": row["writer_model"], "writer_effort": row["writer_effort"],
+        "writer_seconds": row["writer_seconds"], "actual_tokens": row["actual_tokens"],
+        "writer_state": row["writer_state"], "writer_completed_at": row["writer_completed_at"],
+        "generation_path": row["generation_path"], "generation_sha256": row["generation_sha256"],
+        "publication_state": row["publication_state"], "published_at": row["published_at"],
+        "failed_stage": row["failed_stage"], "error_code": row["error_code"],
+        "error_detail": row["error_detail"], "coverage_status": row["coverage_status"],
+        "is_partial": bool(row["is_partial"]), "coverage_detail": coverage_detail,
+        "quota_refused": bool(row["quota_refused"]), "retry_eligible_at": row["retry_eligible_at"],
+        "caller_session": row["caller_session"], "caller_runtime": row["caller_runtime"],
+        "started_at": row["started_at"], "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"], "version": row["version"], "detail": detail,
+        "operation_id": operation_id, "retry_eligibility": retry_eligibility,
+        "keepUnder": detail.get("keepUnder", detail.get("keep_under", [])),
+        "joined": detail.get("joined", []),
+        "humanJoined": bool(detail.get("humanJoined", detail.get("human_joined", False))),
+    }
+
+
+def _read_permanent_questions(program_uuid: str) -> list[dict]:
+    """The permanent question history from ``questions/<record_id>.json`` alone, newest answered first.
+
+    Those files outlive ``reclaim_step``'s account-row deletion and ``prune_runs_step``'s run deletion, so this is the
+    one place a reclaimed answer still reads. A corrupt record, or one failing its own stored checksum, is reported
+    on its row, never dropped as if the question never existed.
+    """
+    import oc_view_cache  # Dynamic: tests and the App move ROOT at runtime; never bound at import.
+    folder = Path(oc_view_cache.ROOT) / program_uuid / "questions"
+    if not folder.is_dir():
+        return []
+    rows: list[dict] = []
+    for path in sorted(folder.glob("*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        if not isinstance(record, dict) or not all(
+                isinstance(record.get(key), str) for key in ("runId", "question", "answer")):
+            rows.append({"runId": path.stem, "program": program_uuid, "question": None, "answer": None,
+                         "answeredAt": 0, "error": f"corrupt question record: {path.name}"})
+            continue
+        for field in ("sha256", "answerSha256", "answer_sha256"):
+            stored = record.get(field)
+            if isinstance(stored, str) and stored and stored.lower() != hashlib.sha256(
+                    record["answer"].encode("utf-8")).hexdigest():
+                record = {**record, "error": "checksum_mismatch"}
+                break
+        rows.append(record)
+    rows.sort(key=lambda row: (_boom_answer_at(row.get("answeredAt")), str(row.get("runId") or "")), reverse=True)
+    return rows
+
+
 # @beacon[
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, and the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write; only Room.program adds messages_waiting and inherited_reviews.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, and the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write; only Room.program adds messages_waiting and inherited_reviews; the Boom facade (resolve_boom_program, boom, boom_run, boom_runs) reads prog_boom_* strictly through Store.read_snapshot, projects retry eligibility and live owner/waiter witnesses, and fails closed with boom_migration_pending before migrated_v2_at.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -1241,3 +1398,174 @@ class Room:
                  | {"mail_id": f"M-{r['message']}"} for r in page]
         next_cursor = _cursor("mail_inherited", int(page[-1]["message"])) if more else None
         return self._answer(data={"open_only": bool(open_only)}, items=items, more=more, cursor=next_cursor)
+
+    # ------------------------------------------------------------------ Boom (W4-C §5.4: strictly read-only)
+
+    # @beacon[
+    #   id=engine-room@Room.resolve_boom_program,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Resolve one Boom program from SQLite alone: prog_boom_aliases, then prog_boom_programs (UUID, program string or a unique 8-32 hex prefix), then meta_programs; an ambiguous prefix is invalid_argument, a total miss not_found, and every answer waits for migrated_v2_at (boom_migration_pending before it).,
+    # ]
+    @_query
+    def resolve_boom_program(self, handle: str) -> dict:
+        """Resolve a Boom program by alias, program string, UUID/prefix, or `meta_programs`; zero Workflowy I/O."""
+        Boom.require_migrated(self.store)
+        with self.store.read_snapshot() as snapshot:
+            data, error = _resolve_boom_program_inner(snapshot, handle)
+        if error is not None:
+            return self._answer(coverage={"prog": "ok"}, error=error)
+        return self._answer(data=data, coverage={"prog": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.boom,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=One program's Boom state in a single read snapshot: its program record, standing account, latest standing run, exact retry_eligibility, optional verified body_path text (SHA-256 checked read-only; a mismatch answers corrupt_blob and never returns bytes), up to 20 recent runs with live owner and waiter witnesses, and the permanent questions/<record_id>.json history that outlives reclaimed account rows and pruned runs.,
+    # ]
+    @_query
+    def boom(self, handle: str, *, include_runs: bool = False, include_questions: bool = False,
+             body: bool = False) -> dict:
+        """One program's standing account, latest run, optional recent runs, verified body and permanent questions."""
+        Boom.require_migrated(self.store)
+        now = float(self.clock())
+        cur_boot = boot_id()
+        with self.store.read_snapshot() as snapshot:
+            resolved, error = _resolve_boom_program_inner(snapshot, handle)
+            if error is not None:
+                return self._answer(coverage={"prog": "ok"}, error=error)
+            program_uuid = resolved["program_uuid"]
+            programs = snapshot.read("SELECT * FROM prog_boom_programs WHERE program_uuid = ?", (program_uuid,))
+            standing_rows = snapshot.read(
+                "SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND is_standing = 1", (program_uuid,))
+            latest_rows = snapshot.read(
+                "SELECT * FROM prog_boom_runs WHERE program_uuid = ? AND is_standing = 1 "
+                "ORDER BY started_at DESC, run_id DESC LIMIT 1", (program_uuid,))
+            latest = latest_rows[0] if latest_rows else None
+            latest_waiters = (snapshot.read("SELECT * FROM prog_boom_waiters WHERE run_id = ?", (latest["run_id"],))
+                              if latest is not None else [])
+            recent = (snapshot.read("SELECT * FROM prog_boom_runs WHERE program_uuid = ? "
+                                    "ORDER BY started_at DESC, run_id DESC LIMIT 20", (program_uuid,))
+                      if include_runs else [])
+            waiters_by_run: dict[str, list] = {}
+            if recent:
+                marks = ",".join("?" for _ in recent)
+                for waiter in snapshot.read(
+                        "SELECT * FROM prog_boom_waiters WHERE run_id IN (" + marks + ")",
+                        tuple(item["run_id"] for item in recent)):
+                    waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
+        standing = standing_rows[0] if standing_rows else None
+        body_text = None
+        if body is True and standing is not None and standing["body_path"]:
+            try:
+                raw = Path(standing["body_path"]).read_bytes()
+            except OSError:
+                raw = None
+            if raw is None or hashlib.sha256(raw).hexdigest() != standing["body_sha256"]:
+                return self._answer(coverage={"prog": "ok"}, error=(
+                    "corrupt_blob", f"body sha256 mismatch or missing for {standing['published_run_id']}"))
+            body_text = raw.decode("utf-8")
+        data = {"program_uuid": program_uuid, "program": resolved["program"], "aliases": resolved["aliases"],
+                "source": resolved["source"],
+                "program_record": dict(programs[0]) if programs else None,
+                "account": dict(standing) if standing is not None else None,
+                "latest_run": (_project_boom_run(
+                    latest, waiters=latest_waiters, current_boot_id=cur_boot,
+                    retry_eligibility=_boom_retry_eligibility(latest["retry_eligible_at"], now))
+                    if latest is not None else None),
+                "retry_eligibility": _boom_retry_eligibility(
+                    standing["retry_eligible_at"] if standing is not None else None, now)}
+        if body_text is not None:
+            data["body"] = body_text
+        if include_runs:
+            data["runs"] = [_project_boom_run(
+                item, waiters=waiters_by_run.get(item["run_id"], ()), current_boot_id=cur_boot,
+                retry_eligibility=_boom_retry_eligibility(item["retry_eligible_at"], now)) for item in recent]
+        if include_questions:
+            data["questions"] = _read_permanent_questions(program_uuid)
+        return self._answer(data=data, coverage={"prog": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.boom_run,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=One Boom run resolved by run_id or by operation_id, with every typed stage column, the live owner_alive and live_waiter_count witnesses from proc_witness, the account's retry_eligibility, and keepUnder/joined/humanJoined unpacked from detail_json in Python; an unknown id is not_found and a pre-cutover store is boom_migration_pending.,
+    # ]
+    @_query
+    def boom_run(self, run_or_op_id: str) -> dict:
+        """One run by `run_id` or `operation_id`, with live owner/waiter witnesses and its stage states."""
+        Boom.require_migrated(self.store)
+        ident = str(run_or_op_id or "").strip()
+        if not ident:
+            raise ValueError("run_id or operation_id is required")
+        now = float(self.clock())
+        cur_boot = boot_id()
+        with self.store.read_snapshot() as snapshot:
+            rows = snapshot.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (ident,))
+            operation_id = None
+            if rows:
+                op_rows = snapshot.read(
+                    "SELECT operation_id FROM prog_boom_operations WHERE run_id = ? "
+                    "ORDER BY created_at DESC LIMIT 1", (ident,))
+                operation_id = op_rows[0]["operation_id"] if op_rows else None
+            else:
+                rows = snapshot.read(
+                    "SELECT r.*, o.operation_id AS _op_id FROM prog_boom_operations o "
+                    "JOIN prog_boom_runs r ON r.run_id = o.run_id WHERE o.operation_id = ?", (ident,))
+                operation_id = rows[0]["_op_id"] if rows else None
+            if not rows:
+                return self._answer(coverage={"prog": "ok"},
+                                    error=("not_found", f"no boom run or operation {ident!r}"))
+            run = rows[0]
+            waiters = snapshot.read("SELECT * FROM prog_boom_waiters WHERE run_id = ?", (run["run_id"],))
+            account = snapshot.read(
+                "SELECT retry_eligible_at FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
+                (run["program_uuid"], run["account_key"]))
+            retry_at = account[0]["retry_eligible_at"] if account else None
+        return self._answer(data=_project_boom_run(
+            run, waiters=waiters, current_boot_id=cur_boot, operation_id=operation_id,
+            retry_eligibility=_boom_retry_eligibility(retry_at, now)), coverage={"prog": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.boom_runs,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Page one program's Boom runs newest first by the total order (started_at, run_id) with an opaque boom_runs keyset cursor; each row is the same typed projection boom_run returns, resolved from SQLite alone and failing closed as boom_migration_pending before migrated_v2_at.,
+    # ]
+    @_query
+    def boom_runs(self, handle: str, *, limit: int = 20, cursor: str | None = None) -> dict:
+        """Page a program's runs, newest `(started_at, run_id)` first, with an opaque keyset cursor."""
+        Boom.require_migrated(self.store)
+        _limit(limit)
+        key = _uncursor("boom_runs", cursor)
+        if key is not None and not (
+                isinstance(key, list) and len(key) == 2 and isinstance(key[0], (int, float))
+                and not isinstance(key[0], bool) and isinstance(key[1], str)):
+            raise ValueError("invalid cursor for this question")
+        now = float(self.clock())
+        cur_boot = boot_id()
+        with self.store.read_snapshot() as snapshot:
+            resolved, error = _resolve_boom_program_inner(snapshot, handle)
+            if error is not None:
+                return self._answer(coverage={"prog": "ok"}, error=error)
+            where, args = ["program_uuid = ?"], [resolved["program_uuid"]]
+            if key is not None:
+                where.append("(started_at < ? OR (started_at = ? AND run_id < ?))")
+                args.extend([float(key[0]), float(key[0]), key[1]])
+            rows = snapshot.read("SELECT * FROM prog_boom_runs WHERE " + " AND ".join(where)
+                                 + " ORDER BY started_at DESC, run_id DESC LIMIT ?", (*args, limit + 1))
+            waiters_by_run: dict[str, list] = {}
+            if rows:
+                marks = ",".join("?" for _ in rows)
+                for waiter in snapshot.read(
+                        "SELECT * FROM prog_boom_waiters WHERE run_id IN (" + marks + ")",
+                        tuple(item["run_id"] for item in rows)):
+                    waiters_by_run.setdefault(waiter["run_id"], []).append(waiter)
+        more = len(rows) > limit
+        items = [_project_boom_run(item, waiters=waiters_by_run.get(item["run_id"], ()),
+                                   current_boot_id=cur_boot,
+                                   retry_eligibility=_boom_retry_eligibility(item["retry_eligible_at"], now))
+                 for item in rows[:limit]]
+        next_cursor = _cursor("boom_runs", [items[-1]["started_at"], items[-1]["run_id"]]) if more else None
+        return self._answer(data={"program_uuid": resolved["program_uuid"], "program": resolved["program"]},
+                            items=items, coverage={"prog": "ok"}, more=more, cursor=next_cursor)

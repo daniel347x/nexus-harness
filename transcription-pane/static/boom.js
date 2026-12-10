@@ -55,7 +55,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomModel,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list, exact-answer and cast slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest skips only pane reuse; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending; an ask carries its answer/research agent choices only when chosen, and the same words with a different cast are a new operation. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
+  //   comment=Boom's DOM-free model keeps independent list, standing-account, question-list, exact-answer and cast slots with last-good data and request ordering. Program snapshots never move backwards. Fetch latest re-reads the standing account; rebuild and ask are separate asynchronous bridge operations with stable request ids, observed without resending, and their operation receipts live in SQLite so a restarted pane can resume the poll; an ask carries its answer/research agent choices only when chosen, and the same words with a different cast are a new operation. Question answers never replace the standing account and late work never changes another program or a newer question choice.,
   // ]
   function createModel({transport, clock = () => Date.now(), onChange = () => {}} = {}) {
     const slots = new Map(), state = {all: false, selected: null, offset: 0, slots, choices: new Map(), operations: new Map(), choiceVersion: 0};
@@ -179,7 +179,7 @@ const opcBoom = (() => {
   //   id=opc-pane@boomMount,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
+  //   comment=Mount Boom in a host element with independent list and program panes. A program has a two-choice Refresh menu, live standing-account age, every stored question newest first and an exact-answer view. A failed account build names the stage and typed error code from the payload, and the standing account spells out the failed-build cooldown: automatic Fetch the latest waits until its retry time while Run a new standing account is available immediately, also in the menu tooltips. Ask opens the shared program-only question composer in the outer editor when available, with this program's fresh cast list for its model and thinking-level pickers; bridge operations are observed asynchronously while shown. Existing list, host opener, View history and Manager targeting remain separate; narrow and wide hosts use the same controls.,
   // ]
   function mount(host, options = {}) {
     const doc = host.ownerDocument || document, win = doc.defaultView || globalThis;
@@ -341,23 +341,47 @@ const opcBoom = (() => {
       return box;
     }
     const text = (cls, value) => { const n = el('div', 'boom-md ' + (cls || '')); markdown(n, String(value ?? '')); return n; };
+    // A failed build names the stage that failed, the typed code and the words the CLI recorded; the retry line
+    // keeps the two actions apart: Fetch the latest is the automatic path and honours the failed-build cooldown,
+    // while Run a new standing account is explicit and available immediately.
+    const FAILED_STAGE = {gatherer: 'Gatherer failed', writer: 'Writer failed', publication: 'Publication failed',
+      owner: 'Background owner stopped', launch: 'Launch failed', probe: 'Probe failed', render: 'Render failed'};
+    function buildFailure(update) {
+      const stage = FAILED_STAGE[update?.failedStage] || 'Account build failed';
+      const code = update?.errorCode ? ' (' + update.errorCode + ')' : '';
+      return stage + code + (update?.error ? ': ' + update.error : '.');
+    }
+    function cooldownLine(eligibility) {
+      if (!eligibility || !(eligibility.failedCooldownActive || eligibility.automaticEligible === false)) return '';
+      const until = known(eligibility.retryEligibleAt) ? ' until ' + clockText(eligibility.retryEligibleAt, model.now()) : '';
+      return 'Automatic Fetch the latest waits for its failed-build cooldown' + until +
+        '; Run a new standing account is available immediately.';
+    }
     function summaryBlock(summary, asOf) {
       if (!summary) return block('summary', 'Standing account', null, [el('div', 'boom-dim', 'No standing account in this snapshot.')]);
+      const body = [], update = summary.update;
       if (summary.status === 'ready') {
         const how = [summary.cached ? 'from the summary cache' : 'newly written', [summary.model, summary.effort].filter(Boolean).join(' · '),
           typeof summary.seconds === 'number' ? summary.seconds.toFixed(1) + ' s' : ''].filter(Boolean).join(' · ');
         const cachedAge = summary.cache?.ageSeconds;
         const accountAt = typeof cachedAge === 'number' && Number.isFinite(cachedAge) && known(asOf) ? asOf - cachedAge * 1000 : summary.at;
         const meta = el('span'); meta.append('written ' + clockText(summary.at, model.now()) + ' · ', age(accountAt));
-        const body = [text('boom-summary', summary.text || ''), el('div', 'boom-prov', how)];
-        if (summary.update) body.push(el('div', summary.update.state === 'failed' ? 'boom-error' : 'boom-note',
-          summary.update.state === 'failed' ? 'The latest account build failed: ' + (summary.update.error || 'no reason recorded') + '. This is the earlier account.'
-            : summary.update.state === 'ready' ? 'The account build is ready.' : 'A newer account is being built · ' + summary.update.state + '.'));
+        body.push(text('boom-summary', summary.text || ''), el('div', 'boom-prov', how));
+        if (update) body.push(el('div', update.state === 'failed' ? 'boom-error' : 'boom-note',
+          update.state === 'failed' ? 'The latest account build failed: ' + buildFailure(update) + ' This is the earlier account.'
+            : update.state === 'ready' ? 'The account build is ready.' : 'A newer account is being built · ' + update.state + '.'));
+        const cooldown = cooldownLine(summary.retryEligibility);
+        if (cooldown) body.push(el('div', 'boom-note', cooldown));
         return block('summary', 'Standing account', meta, body);
       }
       const said = {disabled: 'Summary off for this view.', skipped: 'Summary skipped' + (summary.error ? ': ' + summary.error : '.'),
         unavailable: 'Summary unavailable' + (summary.error ? ': ' + summary.error : '.')}[summary.status] || 'Summary: ' + summary.status;
-      return block('summary', 'Standing account', summary.status, [el('div', summary.status === 'unavailable' ? 'boom-warn' : 'boom-dim', said)]);
+      body.push(el('div', summary.status === 'unavailable' ? 'boom-warn' : 'boom-dim', said));
+      if (update) body.push(el('div', update.state === 'failed' ? 'boom-error' : 'boom-note',
+        update.state === 'failed' ? buildFailure(update) : 'A newer account is being built · ' + update.state + '.'));
+      const cooldown = cooldownLine(summary.retryEligibility);
+      if (cooldown) body.push(el('div', 'boom-note', cooldown));
+      return block('summary', 'Standing account', summary.status, body);
     }
     function cardBlock(card) {
       if (!card) return block('card', 'Card', null, [el('div', 'boom-dim', '📇 No card yet.')]);
@@ -416,7 +440,17 @@ const opcBoom = (() => {
         r.setAttribute('aria-haspopup', 'menu'); r.setAttribute('aria-expanded', String(ui.menu === 'refresh'));
         if (s?.pending) r.dataset.busy = 'true';
         const menu = el('div', 'boom-menu'); menu.setAttribute('role', 'menu'); menu.hidden = ui.menu !== 'refresh';
-        menu.append(button('boom-menu-item', 'Fetch the latest', 'fetch-program'), button('boom-menu-item', 'Run a new standing account', 'rebuild-program'));
+        // The two actions mean different things under an active failed-build cooldown: Fetch the latest is the
+        // automatic path that must wait it out, while Run a new standing account is explicit and starts now.
+        const eligibility = entry?.detail?.summary?.retryEligibility, cooldown = !!(eligibility?.failedCooldownActive);
+        const until = known(eligibility?.retryEligibleAt) ? ' until ' + clockText(eligibility.retryEligibleAt, model.now()) : '';
+        menu.append(
+          button('boom-menu-item', 'Fetch the latest', 'fetch-program',
+            cooldown ? 'Fetch the latest: the automatic build waits out the failed-build cooldown' + until + '.'
+              : 'Fetch the latest account and question list.'),
+          button('boom-menu-item', 'Run a new standing account', 'rebuild-program',
+            cooldown ? 'Run a new standing account now: available immediately, and it bypasses the automatic cooldown.'
+              : 'Run a new standing account now.'));
         for (const item of menu.children) item.setAttribute('role', 'menuitem');
         wrap.append(r, menu); parts.push(wrap);
       }

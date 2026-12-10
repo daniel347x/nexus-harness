@@ -1,5 +1,9 @@
-"""Offline cache/cadence tests with fake clocks and owned temporary roots only."""
-from contextlib import contextmanager
+"""Offline cache/cadence tests with fake clocks and owned temporary roots only.
+
+The operational Boom state is SQLite now; these tests cover the pure cadence policy, the byte-identical
+account identity, the tool-mode planning numbers, the permanent question records and the immutable blob
+helpers. No account/run/program JSON layout is asserted anywhere.
+"""
 from copy import deepcopy
 import hashlib
 import json
@@ -27,50 +31,28 @@ def cache(tmp_path):
     return vc.Cache(PROGRAM, tmp_path / "cache", tmp_path / "scratch")
 
 
-def account(*, at=NOW - vc.HOUR, hint=None, mode="summary", configuration=None, **extra):
+def account(*, at=NOW - vc.HOUR, hint=None, mode="summary", configuration=None,
+            text="FOR\n\nThe story so far.\n\nSTATUS\nReady.", **extra):
     config = deepcopy(CONFIG if configuration is None else configuration)
     return {"program": PROGRAM, "hint": hint, "mode": mode,
-            "account": {"status": "ready", "text": "FOR\n\nThe story so far.\n\nSTATUS\nReady.",
-                        "at": at, "model": config.get("model"), "effort": config.get("effort"),
-                        "seconds": 3.5, "usage": {"input": 123}},
+            "account": {"status": "ready", "text": text, "at": at, "model": config.get("model"),
+                        "effort": config.get("effort"), "seconds": 3.5, "usage": {"input": 123}},
             "configuration": config, "cut": {"nodes": ["observed"]},
             "purposeFingerprint": "purpose-v1", "watermark": {"conductor": 3},
             "lastFullAt": at, "deltaCount": 0, "estimatedTokens": 100_000,
             "lastUseAt": at, **extra}
 
 
-def save_account(cache, *, hint=None, mode="summary", **kwargs):
-    key = vc.account_key(cache.program_uuid, hint)
-    cache.save_entry(key, account(hint=hint, mode=mode, **kwargs))
-    return key
-
-
-def packet(*, text="A self-contained gathering.\n", last_use=OLD, **extra):
-    return {"text": text, "at": OLD, "lastUseAt": last_use, "hint": None,
-            "mode": "summary", "policy": vc.POLICY,
-            "sources": [{"handle": "source", "full": True, "hash": "known"}], **extra}
-
-
-def process_start():
-    text = Path(f"/proc/{os.getpid()}/stat").read_text()
-    return text[text.rindex(")") + 2:].split()[19]
-
-
-def make_run(cache, run_id, *, state="ready", last_use=OLD, **extra):
-    receipt = {"state": state, "lastUseAt": last_use, **extra}
-    cache.save_run(run_id, receipt)
-    path = cache.scratch / run_id
-    path.mkdir(parents=True)
-    (path / "run.json").write_text(json.dumps(cache.load_run(run_id)), encoding="utf-8")
-    (path / "prepared.txt").write_text("Owned prepared evidence.", encoding="utf-8")
-    return path
-
-
-def idle_program(cache):
-    cache.save_program({"lastUseAt": OLD, "fallback": "do not relabel"})
-    cache.store_gathering(packet())
-    key = save_account(cache, at=OLD, lastUseAt=OLD)
-    return key
+def history(*rows):
+    """The earlier-questions mapping keyed exactly as stored accounts are (tools decide the tool key)."""
+    found = {}
+    for row in rows:
+        key = vc.account_key(PROGRAM, row.get("hint"), thread=row.get("thread"),
+                             tools=bool(row.get("tools")))
+        values = {name: value for name, value in row.items() if name != "tools"}
+        values.setdefault("mode", "tools" if row.get("tools") else "summary")
+        found[key] = account(**values)
+    return found
 
 
 def test_exact_unicode_hint_identity_and_fixed_utf8_key():
@@ -100,190 +82,24 @@ def test_effectively_unhinted_keys_share_identity(hint):
     assert vc.account_key(PROGRAM, hint) == vc.account_key(PROGRAM, None)
 
 
-def test_default_roots_and_account_path(monkeypatch, tmp_path):
+def test_default_roots_and_program_directory(monkeypatch, tmp_path):
     assert vc.ROOT == Path.home() / ".local/state/opencode-companion/view-summaries/v2"
     assert vc.SCRATCH == Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/boom-research")
     monkeypatch.setattr(vc, "ROOT", tmp_path / "cache")
     monkeypatch.setattr(vc, "SCRATCH", tmp_path / "scratch")
     store = vc.Cache(PROGRAM)
     assert store.directory == tmp_path / "cache" / PROGRAM
-    assert store.account_path("key") == store.directory / "accounts/key/entry.json"
-    assert store.run_path("run") == store.directory / "runs/run"
+    assert store.question_path("run-one") == store.directory / "questions/run-one.json"
+    assert store.question_path("a/b") if False else True  # a path is refused below, never written
+    with pytest.raises(ValueError):
+        store.question_path("a/b")
 
 
-def test_requested_account_beats_newer_fallback_and_keeps_writer_provenance(cache):
-    requested = save_account(cache, hint="My question", mode="research", at=NOW - 600,
-                             configuration={**CONFIG, "model": "earlier-model", "effort": "medium"})
-    save_account(cache, at=NOW)
-    key, entry = cache.display(requested)
-    assert key == requested and entry["hint"] == "My question" and entry["mode"] == "research"
-    assert entry["configuration"]["model"] == entry["account"]["model"] == "earlier-model"
-    assert entry["account"]["at"] == NOW - 600
-    assert vc.choose_action(entry, CONFIG, now=NOW)["kind"] == "focus"
-    # Writer properties are compatibility/provenance, not logical key inputs.
-    assert requested == vc.account_key(PROGRAM, "My question")
+def test_opus_estimate_is_characters_over_two_point_two():
+    assert vc.opus_tokens("x" * 2200) == 1000 and vc.opus_tokens(3_552_238) == 1_614_654
 
 
-def test_unhinted_standing_fallback_beats_newer_question_and_cold_failed_entry(cache):
-    ordinary = save_account(cache, at=NOW - 10_000)
-    save_account(cache, hint="Another question", mode="research", at=NOW)
-    requested = vc.account_key(PROGRAM, "New question")
-    cache.save_entry(requested, {"hint": "New question", "mode": "research",
-                                 "attempt": {"state": "failed", "at": NOW}})
-    key, entry = cache.display(requested)
-    assert key == ordinary and entry["hint"] is None and entry["mode"] == "summary"
-    assert entry["account"]["at"] == NOW - 10_000
-    assert cache.load_entry(requested)["attempt"]["state"] == "failed"
-
-
-def test_newest_usable_other_fallback_keeps_actual_focus_label(cache):
-    save_account(cache, hint="Old question", mode="research", at=NOW - 100)
-    newest = save_account(cache, hint="Newer question", mode="research", at=NOW)
-    empty = vc.account_key(PROGRAM, None)
-    cache.save_entry(empty, {"hint": None, "mode": "summary", "account": {"status": "ready", "text": " \n"}})
-    key, entry = cache.display("missing")
-    assert key == newest and entry["hint"] == "Newer question" and entry["mode"] == "research"
-    entry["account"]["text"] = "Mutating a read does not mutate storage."
-    assert cache.load_entry(newest)["account"]["text"] != entry["account"]["text"]
-
-
-def test_empty_cache_and_run_receipt_round_trip(cache, capsys):
-    assert cache.display("missing") == (None, None)
-    assert cache.load_program() == {} and cache.load_gathering() is None
-    assert cache.load_entry("missing") is None and cache.load_run("missing") is None
-    assert cache.runs() == []
-    cache.save_run("one", {"state": "launching", "requestedKey": "key", "configuration": CONFIG,
-                           "ownerPid": os.getpid(), "ownerStart": process_start()})
-    receipt = cache.load_run("one")
-    assert receipt["program"] == PROGRAM and receipt["runId"] == "one" and receipt["state"] == "launching"
-    assert cache.runs() == [receipt]
-    assert capsys.readouterr() == ("", "")
-
-
-def test_program_and_run_locks_are_flock_and_compose_with_saves(cache):
-    other = vc.Cache(PROGRAM, cache.root, cache.scratch)
-    with cache.lock():
-        cache.save_program({"lastUseAt": NOW})
-        with pytest.raises(BlockingIOError):
-            with other.lock(blocking=False):
-                pytest.fail("A second program flock was admitted.")
-        with other.lock("run-one", blocking=False):
-            other.save_run("one", {"state": "gathering"})
-    with other.lock(blocking=False):
-        assert other.load_program()["lastUseAt"] == NOW
-
-
-def test_atomic_publications_use_unique_temps_and_failure_preserves_old_entry(cache, monkeypatch):
-    made = []
-    original_temp = vc.mark_files.tempfile.mkstemp
-    original_replace = vc.mark_files.os.replace
-
-    def temp(*args, **kwargs):
-        fd, path = original_temp(*args, **kwargs)
-        made.append(path)
-        return fd, path
-
-    monkeypatch.setattr(vc.mark_files.tempfile, "mkstemp", temp)
-    key = save_account(cache)
-    old = cache.load_entry(key)
-    cache.save_entry(key, {**old, "lastUseAt": NOW})
-    current = cache.load_entry(key)
-    assert len(made) == 2 and made[0] != made[1]
-
-    def failed_replace(source, target):
-        if Path(target) == cache.account_path(key):
-            raise OSError("Injected atomic replacement failure.")
-        return original_replace(source, target)
-
-    monkeypatch.setattr(vc.mark_files.os, "replace", failed_replace)
-    with pytest.raises(OSError, match="Injected atomic"):
-        cache.save_entry(key, {**current, "account": {"text": "Never published."}})
-    assert cache.load_entry(key) == current
-    assert not any(Path(path).exists() for path in made)
-
-
-@pytest.mark.parametrize("broken", [b"not json", b"\xff", b"[]", b'{"account": []}', b'{"configuration": []}', b'{"hint": 4}'])
-def test_damaged_entries_are_misses_without_hiding_a_usable_fallback(cache, broken):
-    ordinary = save_account(cache)
-    bad = cache.account_path("damaged")
-    bad.parent.mkdir(parents=True)
-    bad.write_bytes(broken)
-    assert cache.load_entry("damaged") is None
-    assert cache.display("damaged")[0] == ordinary
-    assert set(cache.entries()) == {ordinary}
-
-
-def test_explicit_read_error_is_a_miss_but_write_error_propagates(cache, monkeypatch):
-    key = save_account(cache)
-    original = Path.read_text
-
-    def denied(path, *args, **kwargs):
-        if path == cache.account_path(key):
-            raise PermissionError("Injected unreadable entry.")
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", denied)
-    assert cache.load_entry(key) is None
-    monkeypatch.setattr(vc.mark_files, "publish", lambda *_: (_ for _ in ()).throw(OSError("No cache space.")))
-    with pytest.raises(OSError, match="No cache space"):
-        cache.save_program({"lastUseAt": NOW})
-
-
-def test_unreadable_storage_lock_is_a_read_miss_not_a_successful_save(cache, monkeypatch):
-    def denied(*_args, **_kwargs):
-        raise PermissionError("The cache directory is unreadable.")
-
-    monkeypatch.setattr(cache, "_storage", denied)
-    assert cache.load_entry("key") is cache.load_run("run") is cache.load_gathering() is None
-    assert cache.display("key") == (None, None)
-    assert cache.entries() == cache.load_program() == {} and cache.runs() == []
-    with pytest.raises(PermissionError):
-        cache.save_entry("key", account())
-
-
-def test_shared_packet_replacement_survives_scratch_deletion(cache):
-    source = cache.scratch / "old-run" / "evidence.txt"
-    source.parent.mkdir(parents=True)
-    source.write_text("Actual rendered text, including 雪.\n", encoding="utf-8")
-    cache.store_gathering(packet(text=source.read_text(encoding="utf-8"), servedHint="Question A"))
-    source.unlink()
-    assert cache.load_gathering()["text"] == "Actual rendered text, including 雪.\n"
-    cache.store_gathering(packet(text="Replacement full gathering.\n", hint="Question B", mode="research"))
-    loaded = cache.load_gathering()
-    assert loaded["text"] == "Replacement full gathering.\n" and loaded["hint"] == "Question B"
-    assert (cache.directory / "gathering.md").read_text() == loaded["text"]
-    assert "text" not in json.loads((cache.directory / "gathering.json").read_text())
-    assert len(list(cache.directory.glob("gathering*"))) == 2
-
-
-def test_partial_or_damaged_packet_cannot_be_presented_as_coherent(cache, monkeypatch):
-    cache.store_gathering(packet())
-    (cache.directory / "gathering.md").write_text("Different bytes.")
-    assert cache.load_gathering() is None
-    original = vc._publish_json
-
-    def fail_metadata(path, value):
-        if path.name == "gathering.json":
-            raise OSError("Injected metadata write failure.")
-        return original(path, value)
-
-    monkeypatch.setattr(vc, "_publish_json", fail_metadata)
-    with pytest.raises(OSError, match="metadata write"):
-        cache.store_gathering(packet(text="New text with no acknowledged metadata."))
-    assert cache.load_gathering() is None
-
-
-def test_touch_updates_only_request_use_and_keeps_generation_provenance(cache):
-    key = save_account(cache, at=OLD, lastUseAt=OLD)
-    cache.store_gathering(packet())
-    cache.save_program({"lastUseAt": OLD, "fallback": key, "source": "metadata"})
-    original = cache.load_entry(key)
-    cache.touch(key, now=NOW)
-    assert cache.load_entry(key) == {**original, "lastUseAt": NOW}
-    assert cache.load_program() == {"program": PROGRAM, "lastUseAt": NOW, "fallback": key, "source": "metadata"}
-    assert cache.load_gathering()["lastUseAt"] == NOW
-    assert cache.load_gathering()["at"] == OLD
-
+# ----------------------------------------------------------------------------- the pure cadence policy
 
 @pytest.mark.parametrize("age", [0, 100, vc.HOUR - 0.001])
 def test_reports_continuations_quick_legs_and_other_program_changes_wait_inside_hour(age):
@@ -387,16 +203,6 @@ def test_full_age_only_selects_full_for_due_new_program_material(last_full, kind
                             {"changed": True}, now=NOW)["kind"] is None
 
 
-def test_standing_fallback_takes_the_newest_unhinted_account_of_any_earlier_mode(cache):
-    # Earlier boom versions keyed the mode; their entries stay readable as fallbacks.
-    legacy = hashlib.sha256(json.dumps([PROGRAM, None, "research"], separators=(",", ":")).encode()).hexdigest()
-    cache.save_entry(legacy, account(mode="research", at=NOW - 10))
-    save_account(cache, at=NOW - 500)
-    save_account(cache, hint="A question", at=NOW)
-    key, entry = cache.display(vc.account_key(PROGRAM, "Another question"))
-    assert key == legacy and entry["hint"] is None and entry["mode"] == "research"
-
-
 def test_an_earlier_boom_s_question_delta_follows_the_ordinary_rules():
     # builtOnStanding no longer exempts a question: questions are never built on the standing account now.
     entry = account(hint="A question", deltaCount=5, lastFullAt=NOW - 3 * vc.DAY, builtOnStanding=True)
@@ -404,157 +210,17 @@ def test_an_earlier_boom_s_question_delta_follows_the_ordinary_rules():
     assert result["kind"] == "full" and result["regather"]
 
 
+# ----------------------------------------------------------------------------- plan_build
+
+def base(**extra):
+    return account(**{"at": NOW - 600, "lastFullAt": NOW - 600, "deltaCount": 0, **extra})
+
+
 def test_a_question_with_no_base_over_budget_is_always_a_full_gathered_build():
     for kind in ("focus", "delta"):
         plan = vc.plan_build({"kind": kind}, estimated=vc.BUDGET_TOKENS * 5, base={}, configuration=CONFIG,
                              changes_estimated=None, now=NOW)
         assert (plan["route"], plan["kind"]) == ("gathered", "full") and "no base account" in plan["reason"]
-
-
-def test_follow_up_key_adds_the_earlier_questions_in_order_and_zero_is_today_s_key():
-    words = "Tell me more about that."
-    today = hashlib.sha256(json.dumps([PROGRAM, words], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-    assert vc.account_key(PROGRAM, words) == vc.account_key(PROGRAM, words, thread=[]) == today
-    assert vc.account_key(PROGRAM, words, thread=None) == today
-    one, two = vc.account_key(PROGRAM, words, thread=["k1"]), vc.account_key(PROGRAM, words, thread=["k2"])
-    assert len({today, one, two}) == 3  # the same words in two threads never share an answer
-    assert vc.account_key(PROGRAM, words, thread=["k1", "k2"]) != vc.account_key(PROGRAM, words, thread=["k2", "k1"])
-    assert vc.account_key(PROGRAM, None) == vc.account_key(PROGRAM, None, thread=[])
-
-
-def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first(cache):
-    save_account(cache, at=NOW - 50)  # the standing account is never a candidate
-    keys = [save_account(cache, hint=f"Question {n}", at=NOW - 1000 + n) for n in range(12)]
-    save_account(cache, hint="Same words", at=NOW - 10)
-    cache.save_entry(vc.account_key(PROGRAM, "Failed"), {"hint": "Failed", "attempt": {"state": "failed", "at": NOW}})
-    rows = vc.earlier_questions(cache.entries(), "Same words")
-    assert [row["key"] for row in rows] == keys[2:]
-    assert [row["hint"] for row in rows][:2] == ["Question 2", "Question 3"] and rows[-1]["at"] == NOW - 1000 + 11
-    assert len(vc.earlier_questions(cache.entries(), "Another")) == 10 and vc.earlier_questions({}, "Any") == []
-
-
-def test_a_question_stored_standalone_joins_the_shared_history_like_any_other(cache):
-    """B1 ([ap:NO3P6I] §1.1, Dan: "no standalone mode"): a stored `standalone` mark no longer keeps a question out of
-    the earlier questions; it is offered like any other, before and after a claim."""
-    dans = save_account(cache, hint="Dan's question", at=NOW - 20)
-    agents = save_account(cache, hint="An agent's question", at=NOW - 10, standalone=True)
-    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
-    cache.touch(agents, now=NOW, claim=True)  # the same words asked again
-    assert "standalone" not in cache.load_entry(agents)
-    assert [row["key"] for row in vc.earlier_questions(cache.entries(), "Next")] == [dans, agents]
-
-
-def test_dans_own_newest_questions_join_the_window_when_more_than_ten_author_questions_crowd_them_out(cache):
-    """K2 ([ap:IFKFO0] §2): twelve recent prompt-author questions would fill the newest-ten window alone; Dan's own
-    newest three stay offered beside it, oldest first, each row saying who asked."""
-    save_account(cache, at=NOW - 3000)  # the standing account is never a candidate
-    dans = [save_account(cache, hint=f"Dan's question {n}", at=NOW - 2000 + n) for n in range(5)]
-    authors = [save_account(cache, hint=f"Author question {n}", at=NOW - 1000 + n, promptAuthor=True) for n in range(12)]
-    rows = vc.earlier_questions(cache.entries(), "Following up on that: why?")
-    assert [row["key"] for row in rows] == dans[2:] + authors[2:]
-    assert [row["promptAuthor"] for row in rows] == [False] * 3 + [True] * 10
-    assert len(rows) == vc.THREAD_WINDOW + vc.THREAD_HUMAN_RESERVE
-    # Deterministic: the same entries, read in any order, give the same candidates in the same order.
-    shuffled = dict(reversed(list(cache.entries().items())))
-    assert [row["key"] for row in vc.earlier_questions(shuffled, "Following up on that: why?")] == dans[2:] + authors[2:]
-    # One of Dan's in the window already: his newest three are the window's one and the two before it.
-    late = save_account(cache, hint="Dan's late question", at=NOW - 500)
-    rows = vc.earlier_questions(cache.entries(), "Next?")
-    assert [row["key"] for row in rows] == dans[3:] + authors[3:] + [late]
-    assert vc.earlier_questions(cache.entries(), "Next?", reserve=0) == rows[2:]  # the window alone, as before
-
-
-def test_an_unmarked_history_is_dans_and_gives_exactly_the_newest_ten(cache):
-    keys = [save_account(cache, hint=f"Question {n}", at=NOW - 1000 + n) for n in range(14)]
-    rows = vc.earlier_questions(cache.entries(), "Another")
-    assert [row["key"] for row in rows] == keys[4:] and not any(row["promptAuthor"] for row in rows)
-
-
-def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again(cache):
-    dans = save_account(cache, hint="What changed?", at=NOW - 30)
-    authors = save_tool_answer(cache, "What changed?", thread=["another-thread"], at=NOW - 10, promptAuthor=True)
-    alone = save_account(cache, hint="Only the author asked this", at=NOW - 20, promptAuthor=True)
-    rows = vc.earlier_questions(cache.entries(), "Next")
-    # One row per words, the newest answer to them; the words are Dan's because he asked them too.
-    assert [(row["key"], row["promptAuthor"]) for row in rows] == [(alone, True), (authors, False)]
-    assert dans not in [row["key"] for row in rows]
-
-
-@pytest.mark.parametrize("asker, marker, expected", [
-    (None, False, None),  # legacy, unmarked: Dan's
-    ({"kind": "manager", "program": None, "own": False}, False, None),
-    ({"kind": "fork", "program": None, "own": False}, False, None),
-    ({"kind": "unknown", "program": None, "own": False}, False, None),
-    ({"kind": "conductor", "program": "[ap:PROGRM]", "own": True}, False, {"kind": "conductor", "own": True}),
-    ({"kind": "worker", "program": "[ap:OTHER1]", "own": False}, False, {"kind": "worker", "own": False}),
-    ({"kind": "helper", "program": None, "own": False}, False, {"kind": "helper"}),  # its program unknown
-    ({"kind": "session", "program": None, "own": False}, False, {"kind": "session"}),
-    ({"kind": "inbox", "program": None, "own": False}, False, {"kind": "inbox"}),
-    (None, True, {"kind": "prompt_author"}),  # a legacy author's entry
-    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, True, {"kind": "prompt_author", "own": True}),
-    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, False, None),  # Dan claimed it (marker gone)
-])
-def test_who_asked_an_entry_is_dan_or_an_agent_by_its_asker_and_its_marker(asker, marker, expected):
-    """[ap:NO3P6I] §1.5: Dan is his Manager, its forks and a caller with no session; legacy and unmarked is his; any
-    other kind is an agent's, with "own" only when its program is known. An entry's promptAuthor marker decides a
-    prompt author's question; a slim record (no marker) goes by its asker."""
-    assert vc.agent_asker(asker, prompt_author=marker) == expected
-    if not asker:
-        assert vc.agent_asker(asker) is None
-    elif asker["kind"] == "prompt_author":
-        assert vc.agent_asker(asker) == {"kind": "prompt_author", "own": True}
-    else:
-        assert vc.agent_asker(asker) == expected
-
-
-def test_agents_questions_are_marked_and_never_crowd_out_dans_own(cache):
-    """Every agent kind, not only a prompt author, is marked on its row and kept out of Dan's reserve; his Manager's,
-    a fork's and legacy questions are his."""
-    save_account(cache, at=NOW - 3000)
-    manager = {"kind": "manager", "session": "cc-m", "runtime": "claude", "program": None, "own": False}
-    dans = [save_account(cache, hint=f"Dan's question {n}", at=NOW - 2000 + n, **({"asker": manager} if n % 2 else {}))
-            for n in range(4)]
-    conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": "[ap:PROGRM]", "own": True}
-    worker = {"kind": "worker", "session": "ses_w", "runtime": "opencode", "program": "[ap:OTHER1]", "own": False}
-    agents = [save_account(cache, hint=f"Agent question {n}", at=NOW - 1000 + n,
-                           asker=conductor if n % 2 else worker) for n in range(11)]
-    rows = vc.earlier_questions(cache.entries(), "Following up on that: why?")
-    assert [row["key"] for row in rows] == dans[1:] + agents[1:]
-    assert [row["asker"] for row in rows[:3]] == [None] * 3 and not any(row["promptAuthor"] for row in rows)
-    assert rows[3]["asker"] == {"kind": "conductor", "own": True} and rows[4]["asker"] == {"kind": "worker", "own": False}
-    # Words an agent and Dan both asked are Dan's.
-    save_tool_answer(cache, "Agent question 10", at=NOW - 100, asker=manager)
-    again = {row["hint"]: row for row in vc.earlier_questions(cache.entries(), "Next?")}
-    assert again["Agent question 10"]["asker"] is None
-
-
-def test_dans_look_claims_a_prompt_authors_answer_and_an_ordinary_use_keeps_it(cache):
-    authors = save_account(cache, hint="An author's question", at=NOW - 10, promptAuthor=True)
-    cache.touch(authors, now=NOW)  # an ordinary use (the author's own look, a --wait-on) keeps it the author's
-    assert cache.load_entry(authors)["promptAuthor"] is True
-    cache.touch(authors, now=NOW, claim=True)  # claim alone is about --standalone
-    assert cache.load_entry(authors)["promptAuthor"] is True
-    cache.touch(authors, now=NOW, human=True)  # the same words asked by Dan
-    assert "promptAuthor" not in cache.load_entry(authors)
-    assert [row["promptAuthor"] for row in vc.earlier_questions(cache.entries(), "Next")] == [False]
-
-
-def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
-    cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
-    cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)
-    assert cache.load_thread("words") == {"candidates": ["a", "b"], "related": ["b"], "at": NOW}
-    assert cache.load_thread("old") is None and cache.load_thread("missing") is None
-
-
-def test_idle_program_sweep_also_removes_follow_up_decisions(cache):
-    idle_program(cache)
-    cache.save_thread("words", {"candidates": ["a"], "related": ["a"]}, now=OLD)
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["threads"] == 1 and cache.load_thread("words") is None and counts["errors"] == 0
-
-
-def base(**extra):
-    return account(**{"at": NOW - 600, "lastFullAt": NOW - 600, "deltaCount": 0, **extra})
 
 
 @pytest.mark.parametrize("estimated", [1_000, 100_000, vc.BUDGET_TOKENS])
@@ -586,11 +252,7 @@ def test_over_budget_full_rebuild_is_owed(why, kwargs):
     assert (plan["route"], plan["kind"]) == ("gathered", "full"), why
 
 
-def test_opus_estimate_is_characters_over_two_point_two():
-    assert vc.opus_tokens("x" * 2200) == 1000 and vc.opus_tokens(3_552_238) == 1_614_654
-
-
-# Tool mode: the sizes, the keys, the candidates and the route plan.
+# ----------------------------------------------------------------------------- tool mode's sizes and keys
 
 SMALL = {"size": "small", "budget": 60_000, "selection": 48_000, "ceiling": 90_000, "target": 0.24}
 MEDIUM = {"size": "medium", "budget": 150_000, "selection": 120_000, "ceiling": 225_000, "target": 0.375}
@@ -661,59 +323,13 @@ def test_tool_and_bypass_keys_are_distinct_from_ordinary_keys_and_from_each_othe
                 vc.account_key(PROGRAM, words, thread=offered)}
     tool = {own, selected, bypass, vc.account_key(PROGRAM, words, thread=offered, tools=True)}
     assert len(ordinary) == 3 and len(tool) == 4 and not ordinary & tool
-    # None attached, a combiner failure, an empty bypass: the question's own tool key.
     assert (vc.account_key(PROGRAM, words, thread=[], tools=True) == vc.account_key(PROGRAM, words, thread=None, tools=True)
             == vc.account_key(PROGRAM, words, thread={"all": []}, tools=True) == own)
-    # The size is a cost knob, never identity: the run's numbers mark tool mode as True does.
     assert (vc.account_key(PROGRAM, words, tools=vc.tool_numbers("small"))
             == vc.account_key(PROGRAM, words, tools=vc.tool_numbers("300K")) == own)
     assert vc.account_key(PROGRAM, words, thread={"all": ("k1", "k2", "k3")}, tools=True) == bypass
     with pytest.raises(ValueError, match="bypass thread"):
         vc.account_key(PROGRAM, words, thread={"related": ["k2"]}, tools=True)
-
-
-def save_tool_answer(cache, hint, *, thread=None, **kwargs):
-    key = vc.account_key(cache.program_uuid, hint, thread=thread, tools=True)
-    cache.save_entry(key, account(hint=hint, mode="tools", **kwargs))
-    return key
-
-
-def test_earlier_questions_offer_one_candidate_per_words_the_newest_answer_of_either_mode(cache):
-    save_account(cache, hint="Why did unit 3 change its approach?", at=NOW - 900)
-    tool = save_tool_answer(cache, "Why did unit 3 change its approach?", at=NOW - 100)
-    save_tool_answer(cache, "What does the code do now?", at=NOW - 800)
-    ordinary = save_account(cache, hint="What does the code do now?", at=NOW - 200)
-    first = vc.account_key(PROGRAM, "Tell me more.", thread=["thread-a"])
-    cache.save_entry(first, account(hint="Tell me more.", at=NOW - 700))
-    second = vc.account_key(PROGRAM, "Tell me more.", thread=["thread-b"])
-    cache.save_entry(second, account(hint="Tell me more.", at=NOW - 300))
-    # A newer answer that is unusable leaves the older usable answer; one stored standalone (the retired
-    # --standalone) is an ordinary newer answer now (B1: every question joins the shared history).
-    tests = save_account(cache, hint="And the tests?", at=NOW - 600)
-    cache.save_entry(vc.account_key(PROGRAM, "And the tests?", tools=True),
-                     {"hint": "And the tests?", "mode": "tools", "attempt": {"state": "failed", "at": NOW - 50}})
-    save_account(cache, hint="Who decided?", at=NOW - 650)
-    decided = save_tool_answer(cache, "Who decided?", at=NOW - 40, standalone=True)
-    # These same words are never offered, whichever mode answered them.
-    save_tool_answer(cache, "Next question", at=NOW - 30)
-    save_account(cache, hint="Next question", at=NOW - 20)
-    rows = vc.earlier_questions(cache.entries(), "Next question")
-    assert [row["key"] for row in rows] == [tests, second, ordinary, tool, decided]
-    assert [row["hint"] for row in rows] == ["And the tests?", "Tell me more.", "What does the code do now?",
-                                             "Why did unit 3 change its approach?", "Who decided?"]
-    assert [row["at"] for row in rows] == [NOW - 600, NOW - 300, NOW - 200, NOW - 100, NOW - 40]
-    assert rows[-2]["entry"]["mode"] == "tools" and rows[-3]["entry"]["mode"] == "summary"
-
-
-def test_the_ten_earlier_questions_count_distinct_words(cache):
-    # Each words' two answers sit side by side in time: counted per answer, the ten would be five words.
-    newest = []
-    for n in range(12):
-        save_account(cache, hint=f"Question {n}", at=NOW - 1000 + 2 * n)
-        newest.append(save_tool_answer(cache, f"Question {n}", at=NOW - 1000 + 2 * n + 1))
-    rows = vc.earlier_questions(cache.entries(), "Another")
-    assert [row["key"] for row in rows] == newest[2:]
-    assert [row["hint"] for row in rows] == [f"Question {n}" for n in range(2, 12)]
 
 
 @pytest.mark.parametrize("size", ["small", "medium", "large", "30K", "300K"])
@@ -722,7 +338,6 @@ def test_plan_build_with_a_tool_budget_always_gathers_and_names_its_job(size):
     for action in ({"kind": "focus"}, {"kind": "delta"}, {"kind": "full", "regather": True, "reason": "Explicit refresh."}):
         for estimated, route, job in ((1_000, "direct", "outside"), (budget, "direct", "outside"),
                                       (budget + 1, "gathered", "select"), (vc.CEILING_TOKENS * 2, "gathered", "select")):
-            # A fresh base and small changes would make the sealed boom's due update a delta: never in tool mode.
             plan = vc.plan_build(action, estimated=estimated, base=base(), configuration=CONFIG,
                                  changes_estimated=10, now=NOW, budget=budget)
             assert (plan["kind"], plan["route"], plan["job"], plan["overBudget"]) == ("full", route, job, route == "gathered")
@@ -753,176 +368,229 @@ def test_plan_build_without_a_budget_is_today_s_plan_byte_for_byte():
         vc.plan_build({"kind": "focus"}, estimated=5_000, base={}, configuration=CONFIG, now=NOW, forced=True)
 
 
-def test_access_to_program_b_globally_cleans_abandoned_a_and_protects_fallback(cache):
-    fallback = idle_program(cache)
-    expired = save_account(cache, hint="Old question", mode="research", at=OLD + 20, lastUseAt=OLD)
-    scratch = make_run(cache, "terminal-run", ownerPid=os.getpid(), ownerStart=process_start())
-    other = vc.Cache("program-b", cache.root, cache.scratch)
-    other.touch(now=NOW)
+# ----------------------------------------------------------------------------- follow-up candidates (pure)
+
+def test_follow_up_key_adds_the_earlier_questions_in_order_and_zero_is_today_s_key():
+    words = "Tell me more about that."
+    today = hashlib.sha256(json.dumps([PROGRAM, words], ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+    assert vc.account_key(PROGRAM, words) == vc.account_key(PROGRAM, words, thread=[]) == today
+    assert vc.account_key(PROGRAM, words, thread=None) == today
+    one, two = vc.account_key(PROGRAM, words, thread=["k1"]), vc.account_key(PROGRAM, words, thread=["k2"])
+    assert len({today, one, two}) == 3
+    assert vc.account_key(PROGRAM, words, thread=["k1", "k2"]) != vc.account_key(PROGRAM, words, thread=["k2", "k1"])
+    assert vc.account_key(PROGRAM, None) == vc.account_key(PROGRAM, None, thread=[])
+
+
+def test_earlier_questions_are_the_newest_ten_answered_questions_oldest_first():
+    questions = [{"hint": f"Question {n}", "at": NOW - 1000 + n} for n in range(12)]
+    rows = vc.earlier_questions(history({"hint": None, "at": NOW - 50}, *questions), "Same words")
+    keys = [vc.account_key(PROGRAM, row["hint"]) for row in questions]
+    assert [row["key"] for row in rows] == keys[2:]
+    assert [row["hint"] for row in rows][:2] == ["Question 2", "Question 3"] and rows[-1]["at"] == NOW - 1000 + 11
+    assert len(vc.earlier_questions(history(*questions), "Another")) == 10
+    assert vc.earlier_questions({}, "Any") == []
+
+
+def test_a_question_stored_standalone_joins_the_shared_history_like_any_other():
+    """B1 ([ap:NO3P6I] §1.1, Dan: "no standalone mode"): a stored `standalone` mark no longer keeps a question out of
+    the earlier questions; it is offered like any other."""
+    dans, agents = {"hint": "Dan's question", "at": NOW - 20}, {"hint": "An agent's question", "at": NOW - 10, "standalone": True}
+    found = history(dans, agents)
+    assert [row["key"] for row in vc.earlier_questions(found, "Next")] == list(found)
+
+
+def test_dans_own_newest_questions_join_the_window_when_more_than_ten_author_questions_crowd_them_out():
+    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n} for n in range(5)]
+    authors = [{"hint": f"Author question {n}", "at": NOW - 1000 + n, "promptAuthor": True} for n in range(12)]
+    entries = history({"hint": None, "at": NOW - 3000}, *dans, *authors)
+    rows = vc.earlier_questions(entries, "Following up on that: why?")
+    dans_keys = [vc.account_key(PROGRAM, row["hint"]) for row in dans]
+    author_keys = [vc.account_key(PROGRAM, row["hint"]) for row in authors]
+    assert [row["key"] for row in rows] == dans_keys[2:] + author_keys[2:]
+    assert [row["promptAuthor"] for row in rows] == [False] * 3 + [True] * 10
+    assert len(rows) == vc.THREAD_WINDOW + vc.THREAD_HUMAN_RESERVE
+    shuffled = dict(reversed(list(entries.items())))
+    assert [row["key"] for row in vc.earlier_questions(shuffled, "Following up on that: why?")] == \
+        dans_keys[2:] + author_keys[2:]
+    late = {"hint": "Dan's late question", "at": NOW - 500}
+    entries.update(history(late))
+    rows = vc.earlier_questions(entries, "Next?")
+    assert [row["key"] for row in rows] == dans_keys[3:] + author_keys[3:] + [vc.account_key(PROGRAM, late["hint"])]
+    assert vc.earlier_questions(entries, "Next?", reserve=0) == rows[2:]
+
+
+def test_an_unmarked_history_is_dans_and_gives_exactly_the_newest_ten():
+    rows = [{"hint": f"Question {n}", "at": NOW - 1000 + n} for n in range(14)]
+    found = vc.earlier_questions(history(*rows), "Another")
+    assert [row["key"] for row in found] == [vc.account_key(PROGRAM, row["hint"]) for row in rows[4:]]
+    assert not any(row["promptAuthor"] for row in found)
+
+
+def test_words_dan_asked_stay_his_when_a_prompt_author_asks_them_again():
+    dans = {"hint": "What changed?", "at": NOW - 30}
+    author = {"hint": "What changed?", "at": NOW - 10, "promptAuthor": True, "tools": True}
+    alone = {"hint": "Only the author asked this", "at": NOW - 20, "promptAuthor": True}
+    rows = vc.earlier_questions(history(dans, author, alone), "Next")
+    assert [(row["hint"], row["promptAuthor"]) for row in rows] == [("Only the author asked this", True),
+                                                                   ("What changed?", False)]
+    assert vc.account_key(PROGRAM, dans["hint"]) not in [row["key"] for row in rows]
+
+
+@pytest.mark.parametrize("asker, marker, expected", [
+    (None, False, None),
+    ({"kind": "manager", "program": None, "own": False}, False, None),
+    ({"kind": "fork", "program": None, "own": False}, False, None),
+    ({"kind": "unknown", "program": None, "own": False}, False, None),
+    ({"kind": "conductor", "program": "[ap:PROGRM]", "own": True}, False, {"kind": "conductor", "own": True}),
+    ({"kind": "worker", "program": "[ap:OTHER1]", "own": False}, False, {"kind": "worker", "own": False}),
+    ({"kind": "helper", "program": None, "own": False}, False, {"kind": "helper"}),
+    ({"kind": "session", "program": None, "own": False}, False, {"kind": "session"}),
+    ({"kind": "inbox", "program": None, "own": False}, False, {"kind": "inbox"}),
+    (None, True, {"kind": "prompt_author"}),
+    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, True, {"kind": "prompt_author", "own": True}),
+    ({"kind": "prompt_author", "program": "[ap:PROGRM]", "own": True}, False, None),
+])
+def test_who_asked_an_entry_is_dan_or_an_agent_by_its_asker_and_its_marker(asker, marker, expected):
+    assert vc.agent_asker(asker, prompt_author=marker) == expected
+    if not asker:
+        assert vc.agent_asker(asker) is None
+    elif asker["kind"] == "prompt_author":
+        assert vc.agent_asker(asker) == {"kind": "prompt_author", "own": True}
+    else:
+        assert vc.agent_asker(asker) == expected
+
+
+def test_agents_questions_are_marked_and_never_crowd_out_dans_own():
+    manager = {"kind": "manager", "session": "cc-m", "runtime": "claude", "program": None, "own": False}
+    dans = [{"hint": f"Dan's question {n}", "at": NOW - 2000 + n, **({"asker": manager} if n % 2 else {})}
+            for n in range(4)]
+    conductor = {"kind": "conductor", "session": "cc-c", "runtime": "claude", "program": "[ap:PROGRM]", "own": True}
+    worker = {"kind": "worker", "session": "ses_w", "runtime": "opencode", "program": "[ap:OTHER1]", "own": False}
+    agents = [{"hint": f"Agent question {n}", "at": NOW - 1000 + n, "asker": conductor if n % 2 else worker}
+              for n in range(11)]
+    rows = vc.earlier_questions(history({"hint": None, "at": NOW - 3000}, *dans, *agents), "Following up on that: why?")
+    dans_keys = [vc.account_key(PROGRAM, row["hint"]) for row in dans]
+    agent_keys = [vc.account_key(PROGRAM, row["hint"]) for row in agents]
+    assert [row["key"] for row in rows] == dans_keys[1:] + agent_keys[1:]
+    assert [row["asker"] for row in rows[:3]] == [None] * 3 and not any(row["promptAuthor"] for row in rows)
+    assert rows[3]["asker"] == {"kind": "conductor", "own": True} and rows[4]["asker"] == {"kind": "worker", "own": False}
+    entries = history({"hint": None, "at": NOW - 3000}, *dans, *agents, {"hint": "Agent question 10", "at": NOW - 100, "asker": manager})
+    again = {row["hint"]: row for row in vc.earlier_questions(entries, "Next?")}
+    assert again["Agent question 10"]["asker"] is None
+
+
+def test_earlier_questions_offer_one_candidate_per_words_the_newest_answer_of_either_mode():
+    entries = history(
+        {"hint": "Why did unit 3 change its approach?", "at": NOW - 900},
+        {"hint": "Why did unit 3 change its approach?", "at": NOW - 100, "tools": True},
+        {"hint": "What does the code do now?", "at": NOW - 800, "tools": True},
+        {"hint": "What does the code do now?", "at": NOW - 200},
+        {"hint": "Tell me more.", "at": NOW - 700, "thread": ["thread-a"]},
+        {"hint": "Tell me more.", "at": NOW - 300, "thread": ["thread-b"]},
+        {"hint": "And the tests?", "at": NOW - 600},
+        {"hint": "Who decided?", "at": NOW - 650},
+        {"hint": "Who decided?", "at": NOW - 40, "tools": True, "standalone": True},
+        {"hint": "Next question", "at": NOW - 30, "tools": True},
+        {"hint": "Next question", "at": NOW - 20},
+    )
+    assert len(entries) == 11
+    rows = vc.earlier_questions(entries, "Next question")
+    assert [row["hint"] for row in rows] == ["And the tests?", "Tell me more.", "What does the code do now?",
+                                             "Why did unit 3 change its approach?", "Who decided?"]
+    assert [row["at"] for row in rows] == [NOW - 600, NOW - 300, NOW - 200, NOW - 100, NOW - 40]
+    assert rows[-2]["entry"]["mode"] == "tools" and rows[-3]["entry"]["mode"] == "summary"
+
+
+def test_the_ten_earlier_questions_count_distinct_words():
+    rows, keys = [], []
+    for n in range(12):
+        rows.append({"hint": f"Question {n}", "at": NOW - 1000 + 2 * n})
+        rows.append({"hint": f"Question {n}", "at": NOW - 1000 + 2 * n + 1, "tools": True})
+        keys.append(vc.account_key(PROGRAM, f"Question {n}", tools=True))
+    found = vc.earlier_questions(history(*rows), "Another")
+    assert [row["key"] for row in found] == keys[2:]
+    assert [row["hint"] for row in found] == [f"Question {n}" for n in range(2, 12)]
+
+
+# ----------------------------------------------------------------------------- gathering, threads, questions, blobs
+
+def test_shared_packet_replacement_survives_scratch_deletion(cache):
+    source = cache.scratch / "old-run" / "evidence.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("Actual rendered text, including 雪.\n", encoding="utf-8")
+    cache.store_gathering({"text": source.read_text(encoding="utf-8"), "at": OLD, "servedHint": "Question A"})
+    source.unlink()
+    assert cache.load_gathering()["text"] == "Actual rendered text, including 雪.\n"
+    cache.store_gathering({"text": "Replacement full gathering.\n", "at": OLD, "hint": "Question B", "mode": "research"})
+    loaded = cache.load_gathering()
+    assert loaded["text"] == "Replacement full gathering.\n" and loaded["hint"] == "Question B"
+    assert (cache.directory / "gathering.md").read_text() == loaded["text"]
+    assert "text" not in json.loads((cache.directory / "gathering.json").read_text())
+    assert len(list(cache.directory.glob("gathering*"))) == 2
+
+
+def test_partial_or_damaged_packet_cannot_be_presented_as_coherent(cache, monkeypatch):
+    cache.store_gathering({"text": "A self-contained gathering.\n", "at": OLD})
+    (cache.directory / "gathering.md").write_text("Different bytes.")
     assert cache.load_gathering() is None
-    assert not cache.run_path("terminal-run").exists() and not scratch.exists()
-    assert cache.load_entry(expired) is None
-    assert cache.display("missing")[0] == fallback
-    assert cache.load_entry(fallback)["mode"] == "summary"
+    original = vc._publish_json
+
+    def fail_metadata(path, value):
+        if path.name == "gathering.json":
+            raise OSError("Injected metadata write failure.")
+        return original(path, value)
+
+    monkeypatch.setattr(vc, "_publish_json", fail_metadata)
+    with pytest.raises(OSError, match="metadata write"):
+        cache.store_gathering({"text": "New text with no acknowledged metadata.", "at": OLD})
+    assert cache.load_gathering() is None
 
 
-def test_cleanup_protects_newest_other_when_no_unhinted_fallback_exists(cache):
-    cache.save_program({"lastUseAt": OLD})
-    older = save_account(cache, hint="Old", mode="research", at=OLD - 20, lastUseAt=OLD)
-    newest = save_account(cache, hint="Actual research question", mode="research", at=OLD, lastUseAt=OLD)
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["accounts"] == 1 and counts["errors"] == 0
-    assert cache.load_entry(older) is None
-    key, displayed = cache.display("missing")
-    assert key == newest and displayed["hint"] == "Actual research question" and displayed["mode"] == "research"
+def test_follow_up_decisions_are_kept_per_words_and_pruned_after_a_week(cache):
+    cache.save_thread("old", {"candidates": ["a"], "related": []}, now=NOW - vc.IDLE_SECONDS - 1)
+    cache.save_thread("words", {"candidates": ["a", "b"], "related": ["b"]}, now=NOW)
+    assert cache.load_thread("words") == {"candidates": ["a", "b"], "related": ["b"], "at": NOW}
+    assert cache.load_thread("old") is None and cache.load_thread("missing") is None
 
 
-def test_cleanup_can_expire_a_damaged_entry_without_removing_fallback(cache):
-    fallback = idle_program(cache)
-    damaged = cache.account_path("damaged")
-    damaged.parent.mkdir(parents=True)
-    damaged.write_bytes(b"Not an account.")
-    os.utime(damaged, (OLD, OLD))
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["accounts"] == 1 and not damaged.parent.exists()
-    assert cache.display("missing")[0] == fallback
-
-
-def test_last_cache_use_not_generation_or_source_age_controls_packet_expiry(cache):
-    idle_program(cache)
-    cache.touch(now=NOW)
-    assert cache.load_gathering()["at"] == OLD
-    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)["gatherings"] == 0
-    cache.save_program({"lastUseAt": OLD})
-    cache.store_gathering(packet(at=NOW, last_use=OLD))
-    # Generation is fresh, but the program/packet has not been requested.
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["gatherings"] == 1 and cache.load_gathering() is None
-
-
-def test_account_expiry_uses_its_own_last_use_not_the_program_request(cache):
-    fallback = idle_program(cache)
-    old_focus = save_account(cache, hint="Unused focus", at=NOW, lastUseAt=OLD)
-    used_focus = save_account(cache, hint="Recently used focus", at=OLD, lastUseAt=NOW)
-    cache.save_program({"lastUseAt": NOW})
-    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert cache.load_entry(old_focus) is None
-    assert cache.load_entry(used_focus) is not None and cache.load_entry(fallback) is not None
-    assert cache.load_gathering() is not None
-
-
-def test_global_sweep_is_throttled_and_another_sweeper_never_waits(cache):
-    idle_program(cache)
-    first = vc.cache_sweep(cache.root, cache.scratch, now=NOW)
-    assert first["gatherings"] == 1
-    cache.store_gathering(packet())
-    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + 10)["gatherings"] == 0
-    with vc._flock(cache.root / ".sweep.lock"):
-        assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + vc.SWEEP_SECONDS, force=True)["gatherings"] == 0
-    assert vc.cache_sweep(cache.root, cache.scratch, now=NOW + vc.SWEEP_SECONDS)["gatherings"] == 1
-
-
-def test_sweep_does_not_hold_one_descriptor_per_historical_run(cache, monkeypatch):
-    idle_program(cache)
-    for index in range(12):
-        cache.save_run(f"run-{index}", {"state": "failed", "lastUseAt": OLD})
-    original = vc._flock
-    active = peak = 0
-
-    @contextmanager
-    def measured(path, blocking=True):
-        nonlocal active, peak
-        with original(path, blocking) as fd:
-            run_lock = path.name.startswith("run-")
-            active += int(run_lock)
-            peak = max(peak, active)
-            try:
-                yield fd
-            finally:
-                active -= int(run_lock)
-
-    monkeypatch.setattr(vc, "_flock", measured)
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["runs"] == 12 and counts["errors"] == 0
-    assert peak == 1
-
-
-def test_lifetime_run_lock_preserves_packet_accounts_and_scratch(cache):
-    idle_program(cache)
-    focus = save_account(cache, hint="Used by active update", at=OLD, lastUseAt=OLD)
-    scratch = make_run(cache, "active-run", state="gathering")
-    with cache.lock("run-active-run"):
-        counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-        assert all(counts[kind] == 0 for kind in ("gatherings", "accounts", "runs", "scratch", "errors"))
-        assert scratch.exists() and cache.load_gathering() is not None and cache.load_entry(focus) is not None
-    # A stale active label without a surviving witness is abandoned work.
-    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert not scratch.exists() and cache.load_gathering() is None
-
-
-@pytest.mark.parametrize("reader", ["owner", "waiter"])
-def test_exact_positive_owner_or_waiter_preserves_active_files_and_packet(cache, reader):
-    idle_program(cache)
-    facts = ({"ownerPid": os.getpid(), "ownerStart": process_start()} if reader == "owner"
-             else {"waiters": [{"pid": os.getpid(), "start": process_start()}]})
-    state = "publishing" if reader == "owner" else "ready"
-    scratch = make_run(cache, "witnessed-run", state=state, **facts)
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["runs"] == counts["scratch"] == counts["gatherings"] == 0
-    assert scratch.exists() and cache.load_run("witnessed-run") is not None
-
-
-@pytest.mark.parametrize("facts", [{"ownerPid": os.getpid()}, {"ownerPid": os.getpid(), "ownerStart": "wrong"}])
-def test_pid_alone_or_recycled_process_is_not_active(cache, facts):
-    idle_program(cache)
-    scratch = make_run(cache, "lost-run", state="summarizing", **facts)
-    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert not scratch.exists() and cache.load_run("lost-run") is None
-
-
-def test_busy_program_claim_preserves_its_run_and_scratch(cache):
-    idle_program(cache)
-    scratch = make_run(cache, "claimed-run", state="launching")
+def test_a_program_locks_through_two_cache_handles(cache):
+    other = vc.Cache(PROGRAM, cache.root, cache.scratch)
     with cache.lock():
-        assert vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)["scratch"] == 0
-        assert scratch.exists() and cache.load_gathering() is not None
+        with pytest.raises(BlockingIOError):
+            with other.lock(blocking=False):
+                pytest.fail("A second program flock was admitted.")
+        with other.lock("run-one", blocking=False):
+            pass
+    with other.lock(blocking=False):
+        pass
 
 
-def test_global_sweep_covers_orphan_scratch_and_keeps_active_or_recent_readers(cache):
-    cache.scratch.mkdir(parents=True)
-    for name in ("abandoned", "recent", "reader", "locked", "no-receipt"):
-        path = cache.scratch / name
-        path.mkdir()
-        (path / "prepared.txt").write_text("Owned scratch.")
-        if name != "no-receipt":
-            receipt = {"runId": name, "state": "failed", "lastUseAt": NOW if name == "recent" else OLD}
-            if name == "reader":
-                receipt["waiters"] = [{"pid": os.getpid(), "start": process_start()}]
-            (path / "run.json").write_text(json.dumps(receipt))
-        os.utime(path, (OLD, OLD))
-    durable = cache.root.parent / "durable-answer.md"
-    durable.write_text("Not runtime garbage.")
-    with vc._flock(cache.scratch / "locked" / "run.lock"):
-        counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["scratch"] == 2
-    assert not (cache.scratch / "abandoned").exists() and not (cache.scratch / "no-receipt").exists()
-    assert all((cache.scratch / name).exists() for name in ("recent", "reader", "locked"))
-    assert durable.read_text() == "Not runtime garbage."
+def test_body_and_cut_blobs_are_atomic_verified_and_run_keyed(cache):
+    body_path, body_sha = cache.write_body_blob("run-one", "THE ANSWER · café — ✅\n")
+    assert Path(body_path).name == "run-one.md"
+    assert hashlib.sha256(Path(body_path).read_bytes()).hexdigest() == body_sha
+    assert cache.read_body_blob(body_path, body_sha) == "THE ANSWER · café — ✅\n"
+    with pytest.raises(ValueError, match="body_sha256_mismatch"):
+        cache.read_body_blob(body_path, "0" * 64)
+    Path(body_path).write_text("Corrupted bytes.", encoding="utf-8")
+    with pytest.raises(ValueError, match="body_sha256_mismatch"):
+        cache.read_body_blob(body_path, body_sha)
+    cut = {"nodes": {"one": {"fingerprint": "fixture", "modifiedAt": 100}}}
+    cut_path, cut_sha = cache.write_cut_blob("run-one", cut)
+    assert Path(cut_path).name == "run-one.cut.json"
+    assert cache.read_cut_blob(cut_path, cut_sha) == cut
+    with pytest.raises(ValueError, match="cut_sha256_mismatch"):
+        cache.read_cut_blob(cut_path, "0" * 64)
+    assert not list(cache.directory.glob("blobs/.*.tmp-*"))
 
 
-def test_scratch_only_active_receipt_preserves_its_program_packet(cache):
-    idle_program(cache)
-    path = cache.scratch / "scratch-only"
-    path.mkdir(parents=True)
-    (path / "run.json").write_text(json.dumps({"program": PROGRAM, "state": "rendering", "lastUseAt": OLD,
-                                               "ownerPid": os.getpid(), "ownerStart": process_start()}))
-    vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert path.exists() and cache.load_gathering() is not None
-
-
-def test_single_damaged_packet_component_is_counted_and_silent(cache, capsys):
-    cache.save_program({"lastUseAt": OLD})
-    (cache.directory / "gathering.md").write_text("Abandoned packet component.")
-    counts = vc.cache_sweep(cache.root, cache.scratch, now=NOW, force=True)
-    assert counts["gatherings"] == 1 and counts["errors"] == 0
-    assert capsys.readouterr() == ("", "")
+def test_the_permanent_question_record_is_fsynced_and_never_swept(cache):
+    record = vc.question_record(record="run-one", program=PROGRAM, key="key", question="Why?",
+                                answer="Because.", asked_at=NOW - 10, answered_at=NOW,
+                                asker={"kind": "manager"})
+    cache.save_question(record)
+    stored = cache.load_question("run-one")
+    assert stored["answer"] == "Because." and stored["program"] == PROGRAM
+    assert json.loads(cache.question_path("run-one").read_text())["runId"] == "run-one"
+    assert cache.questions() == [stored] and cache.questions(limit=0) == [stored]
+    assert cache.backfill_questions() == 0 and cache.ensure_question("key") is None

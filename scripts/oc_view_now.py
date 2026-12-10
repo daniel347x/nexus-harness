@@ -1721,7 +1721,7 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Builds one shared NOW snapshot with live rows, History names and trimmed programs, and program reach. All-program -v expands all needs_you programs plus running programs capped at VERBOSE_SHOWN (min VERBOSE_MIN_RUNNING; --all lifts); named -v expands every named program. Account observation shows the cached perspective and live messages while the common owner handles eligible replacements.,
+#   comment=Builds one shared NOW snapshot with live rows, History names and trimmed programs, and program reach. All-program -v expands all needs_you programs plus running programs capped at VERBOSE_SHOWN (min VERBOSE_MIN_RUNNING; --all lifts); named -v expands every named program. Account observation shows the cached perspective and live messages while the common owner handles eligible replacements; a parsed --operation-id is forwarded with the observation request.,
 # ]
 async def build_now(args) -> NowSnapshot:
     """Build one NOW observation, with immediate account projection and detached replacements, never a model wait."""
@@ -1784,7 +1784,9 @@ async def build_now(args) -> NowSnapshot:
                                            combiner_model=getattr(args, "combiner_model", None),
                                            **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}),
                                            **({"prompt_author": True} if getattr(args, "prompt_author", False) else {}),
-                                           keep_under=getattr(args, "keep_under", None))
+                                           keep_under=getattr(args, "keep_under", None),
+                                           **({"operation_id": args.operation_id}
+                                              if getattr(args, "operation_id", None) is not None else {}))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))
@@ -2060,10 +2062,11 @@ def wait_on_line(pending, seconds, manager: dict | None = None) -> str:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Collect and project the same text or machine snapshot; --wait includes a cached standing account's active check or replacement, and the final observation collects completed receipts without starting them again. Still active runs retain the normal observation and owner recovery path. Unfinished waits lead with the exact re-arm; only proven Manager text can end cleanly while pending, and its foreground wait stops at 30 s. JSON keeps stderr diagnostics and never checks Manager identity.,
+#   comment=Collect and project the same text or machine snapshot; --wait includes a cached standing account's active check or replacement, and the final observation collects completed receipts without starting them again. Still active runs retain the normal observation and owner recovery path. Unfinished waits lead with the exact re-arm; only proven Manager text can end cleanly while pending, and its foreground wait stops at 30 s. JSON keeps stderr diagnostics and never checks Manager identity. A pre-cutover BoomNotMigrated refusal is re-raised, never flattened into a failed observation.,
 # ]
 async def run_now(args) -> int:
     """Use one observation path for both projections, also when collecting finished waits."""
+    from engine.prog.boom import BoomNotMigrated
     machine = getattr(args, "json", False)
     wait = getattr(args, "wait", None)
     unfinished, manager, failed = [], None, []
@@ -2095,6 +2098,8 @@ async def run_now(args) -> int:
                                                if run.get("mode") == "summary" and run.get("state") in TERMINAL}
                     args.refresh = False
                     snapshot = await build_now(args)
+    except BoomNotMigrated:
+        raise
     except Exception as error:  # noqa: BLE001 — a valid machine request still has one explicit failure envelope
         if not machine:
             if isinstance(error, ValueError):

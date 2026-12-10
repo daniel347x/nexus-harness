@@ -34,10 +34,11 @@ def parser():
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
-                 "programs", "holds", "health", "allocator", "close", "closes", "hold", "release-hold"):
+                 "programs", "holds", "health", "allocator", "close", "closes", "hold", "release-hold",
+                 "boom", "boom-run"):
         p = verbs.add_parser(name, parents=[common])
         if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds",
-                    "close", "hold", "release-hold"):
+                    "close", "hold", "release-hold", "boom", "boom-run"):
             p.add_argument("target")
         if name == "close":
             p.add_argument("--mode", choices=("automatic", "handover", "operator", "force", "final", "setup_cleanup"),
@@ -106,6 +107,10 @@ def parser():
         if name == "changes":
             p.add_argument("--since", type=int, default=0)
             p.add_argument("--kinds", nargs="*")
+        if name == "boom":
+            p.add_argument("--runs", action="store_true")
+            p.add_argument("--include-questions", action="store_true", dest="include_questions")
+            p.add_argument("--body", action="store_true")
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -291,6 +296,11 @@ def dispatch(room, args):
         return _mail_withdraw(room, a)
     if verb == "answer":
         return _mail_answer(room, a)
+    if verb == "boom":
+        return room.boom(a["target"], include_runs=a["runs"], include_questions=a["include_questions"],
+                         body=a["body"])
+    if verb == "boom-run":
+        return room.boom_run(a["target"])
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
 
@@ -465,10 +475,18 @@ def _allocator_import(room, args):
                         error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
-def exit_code(answer):
+def exit_code(answer, verb=None):
     code = (answer.get("error") or {}).get("code")
     if code == "invalid_argument":
         return 2
+    if code in ("boom_migration_pending", "prog_migration_pending"):
+        return 75
+    if code == "not_found":
+        # Boom's readers keep the established 4; every other question's not_found stays the generic 1 (`me` with no
+        # calling session, the case test_engine_room.py pins). A direct call without a verb answers 4.
+        return 4 if verb is None or verb in ("boom", "boom-run") else 1
+    if code == "conflict":
+        return 5
     if code in ("unknown_coverage", "unauthorized") or \
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
@@ -490,7 +508,39 @@ def present(answer, verb):
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
-    if verb == "programs" and answer.get("items") is not None:
+    if verb == "boom" and data:
+        lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
+                     f" · via {data.get('source') or '?'} · as of {at}")
+        account = data.get("account") or {}
+        run = data.get("latest_run") or {}
+        lines.append(f"standing · {account.get('last_attempt_state') or 'none'}"
+                     f" · published {account.get('published_run_id') or 'none'}"
+                     f" · run {run.get('run_id') or 'none'} · {run.get('state') or 'none'}")
+        eligibility = data.get("retry_eligibility") or {}
+        if eligibility.get("failed_cooldown_active") and eligibility.get("retry_eligible_at") is not None:
+            retry = f"cooldown until {_at(eligibility['retry_eligible_at'])}"
+        else:
+            retry = "automatic eligible"
+        lines.append(f"retry · {retry} · explicit refresh allowed")
+        if "runs" in data:
+            lines.append(f"runs · {len(data.get('runs') or [])} listed")
+        if "questions" in data:
+            lines.append(f"questions · {len(data.get('questions') or [])} remembered")
+        if data.get("body") is not None:
+            lines.append(f"body · {len(data['body'])} chars")
+    elif verb == "boom-run" and data:
+        owner = "live" if data.get("owner_alive") else "not live"
+        lines.append(f"{data.get('run_id') or '?'} · {data.get('program') or '?'}"
+                     f" · {data.get('state') or 'unknown'} · publication {data.get('publication_state') or '?'}"
+                     f" · owner {owner} · waiters {data.get('live_waiter_count')} · as of {at}")
+        lines.append(f"gatherer {data.get('gatherer_state') or 'none'} · writer {data.get('writer_state') or 'none'}"
+                     f" · {data.get('config_model') or '?'}/{data.get('config_effort') or '?'}")
+        if data.get("failed_stage") or data.get("error_code"):
+            detail = f" · {data['error_detail']}" if data.get("error_detail") else ""
+            lines.append(f"failure · {data.get('failed_stage') or '?'} · {data.get('error_code') or '?'}{detail}")
+        if data.get("operation_id"):
+            lines.append(f"operation {data['operation_id']}")
+    elif verb == "programs" and answer.get("items") is not None:
         for row in answer["items"]:
             head = row.get("holder") or {}
             who = (f"Conductor -{head['number']:03d}" if head.get("number") is not None else
@@ -619,7 +669,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state, while the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -642,7 +692,7 @@ def main(argv=None):
         if room is not None:
             room.store.close()
     print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
-    return exit_code(answer)
+    return exit_code(answer, verb)
 
 
 if __name__ == "__main__":
