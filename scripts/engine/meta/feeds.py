@@ -951,14 +951,22 @@ class LibraryJournal:
         return self._journal().read(cursor)
 
 
+def raw_mirror_rows(note: str | None) -> list[dict]:
+    """The raw root ``program_interface.sessions`` rows as the mirror holds them, with no registry reader or archive walk."""
+    from oc_view import extract_yaml_block
+    interface = (extract_yaml_block(note or "", "program_interface") or {}).get("program_interface")
+    rows = interface.get("sessions") if isinstance(interface, dict) else None
+    return [dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
 # @beacon[
 #   id=engine-meta@WorkflowyRecords,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
+#   comment=Adapt roots, the raw root mirror, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
 # ]
 class WorkflowyRecords:
-    """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
+    """A program's records through the Workflowy client (reads only: ``node.read``, the raw root mirror, a
     headings-only child listing), and its 📇 card from the Library's local file."""
 
     _cards = None
@@ -1011,12 +1019,15 @@ class WorkflowyRecords:
         return self._run(work)
 
     def registry(self, handle: str, note: str | None = None) -> list[dict]:
-        from oc_registry import read_registry
+        """The root's raw ``program_interface.sessions`` rows: the authored mirror, parsed as written.
 
-        async def work(wf):
-            text = note if note is not None else (await wf.read_note(handle))[1]
-            return (await read_registry(wf, text, history=True))[1]
-        return self._run(work)
+        Reads only the root note when ``note`` is not supplied and never imports ``oc_registry`` or walks archives.
+        """
+        if note is None:
+            async def work(wf):
+                return (await wf.read_note(handle))[1]
+            note = self._run(work)
+        return raw_mirror_rows(note)
 
     def children(self, handle: str) -> list[dict]:
         """The root's direct children as the port names them (``id``, like ``root``): the cache listing calls a node's
