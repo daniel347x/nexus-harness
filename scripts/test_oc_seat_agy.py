@@ -397,8 +397,10 @@ def test_backend_resume_capability_fact():
     assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is True
 
 
-def test_fresh_quick_and_collection(host, capsys, monkeypatch):
-    assert oc_seat.main(["quick", "--agent", ALIAS, "--socket", SOCKET, "--program", PROGRAM,
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_fresh_quick_and_collection(host, capsys, monkeypatch, effort):
+    alias = f"quick-neon-{effort}"
+    assert oc_seat.main(["quick", "--agent", alias, "--socket", SOCKET, "--program", PROGRAM,
                          "--map", "[ap:MAP001]", "[ap:MAP002]", "--title", "CLI task",
                          "--row", "IMPL.primary", "--line", "P2 ordinary CLI", "--no-wait"]) == 0
     eid = eid_of(host)
@@ -408,7 +410,7 @@ def test_fresh_quick_and_collection(host, capsys, monkeypatch):
                                                  as_said="as your instructions say",
                                                  map_handles=["[ap:MAP001]", "[ap:MAP002]"],
                                                  attachment=oc_agy.result_instructions(first["result_boundary"]))
-    assert row["agent"] == ALIAS and row["model"] == "gemini-4-neon" and row["effort"] == "xhigh"
+    assert row["agent"] == alias and row["model"] == "gemini-4-neon" and row["effort"] == effort
     assert row["system_prompt"] == "Complete doctrine fixture\nNative overlay fixture\n"
     assert json.loads(row["labels"]["prompt_manifest"])["sources"][0]["sha256"] == "2" * 64
     assert json.loads(row["labels"]["native_context_reference"])["planning_reference"] == 498303

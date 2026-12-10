@@ -622,18 +622,21 @@ def test_full_runtime_admission_never_reads_a_worker(monkeypatch):
         native.assert_called_once_with(parse_model_ref("openai/gpt-6.1-sol#high"))
 
 
-def test_native_worker_runtime_admission_uses_the_host_not_an_installed_agent(monkeypatch):
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_native_worker_runtime_admission_uses_the_host_not_an_installed_agent(monkeypatch, effort):
     import oc_agy
     seen = []
     monkeypatch.setattr(oc_agy, "connect", lambda **kw: seen.append(kw) or object())
     monkeypatch.setattr(oc_seat, "agent_model", lambda *_a: pytest.fail("native alias has no agent file"))
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda *_a, **_k: pytest.fail("not an OpenCode worker"))
     monkeypatch.setattr(oc_quick, "validate_claude_conductor", lambda *_a, **_k: None)
-    assert oc_quick.check_runtimes("quick-neon-xhigh", "anthropic/claude-opus-5-5", "xhigh") == "antigravity"
+    assert oc_quick.check_runtimes(f"quick-neon-{effort}", "anthropic/claude-opus-5-5", "xhigh") == "antigravity"
     assert seen == [{"wait": False}]
 
 
-def test_antigravity_conductor_admission_probes_host_skips_opencode_catalog_and_refuses_bad_choice(monkeypatch, capsys):
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_antigravity_conductor_admission_probes_host_skips_opencode_catalog_and_refuses_bad_choice(
+        monkeypatch, capsys, effort):
     import oc_agy
     import oc_backend
     seen = []
@@ -641,15 +644,15 @@ def test_antigravity_conductor_admission_probes_host_skips_opencode_catalog_and_
     opencode_calls = []
     monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: opencode_calls.append((ref, kw)))
     # Full program (no worker) with Neon Conductor: admits via agy_launch_choice + oc_agy.connect, zero OpenCode catalog calls
-    assert oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "xhigh") is None
+    assert oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", effort) is None
     assert seen == [{"wait": False}] and opencode_calls == []
     # Quick program with OpenCode worker + Neon Conductor: only worker hits OpenCode catalog
-    assert oc_quick.check_runtimes("quick-sol61-fast-high", "antigravity/gemini-4-neon", "xhigh") == "opencode"
+    assert oc_quick.check_runtimes("quick-sol61-fast-high", "antigravity/gemini-4-neon", effort) == "opencode"
     assert len(opencode_calls) == 1 and opencode_calls[0][1]["agent"] == "quick-sol61-fast-high"
     # Unsupported variant is refused loudly before OpenCode catalog
     opencode_calls.clear()
     with pytest.raises(SystemExit) as refused:
-        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "high")
+        oc_quick.check_runtimes(None, "antigravity/gemini-4-neon", "low")
     assert refused.value.code == oc_backend.EXIT_ERROR and opencode_calls == []
     assert "gemini-4-neon" in capsys.readouterr().err
     # Failed host probe refuses loudly with EXIT_NO_HOST, never falls back to OpenCode

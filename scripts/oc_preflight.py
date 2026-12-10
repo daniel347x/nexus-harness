@@ -516,6 +516,12 @@ def claude_route(agent: str) -> tuple[str, str]:
         return "opencode", text
 
 
+# @beacon[
+#   id=oc-preflight@thinking_level_check,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Validate each cast or seat level on its existing backend; native aliases inherit their registered effort when no level is supplied and explicit model or variant levels must still match that alias.,
+# ]
 def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool, model: str = "") -> None:
     """One cast/seat row's thinking level against its agent file or registered host-only native quick alias
     (config/native-quick-workers.json). Never fatal unless registration is missing or the model/level is invalid: a
@@ -524,7 +530,7 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
     named (❌ otherwise: a Claude seat's level is fixed at launch) and admitted by the Claude launch. A registered
     host-only native quick alias (e.g. quick-neon-xhigh) requires no agents/agent/<agent>.md file: it is recorded in
     r.antigravity (so the Antigravity host capability is checked) and its model and level are validated through
-    oc_backend.agy_launch_choice against the alias's registered pair."""
+    oc_backend.agy_launch_choice against the alias's registered pair, inheriting its effort when no level is named."""
     try:
         native = oc_backend.native_quick_worker(agent)
     except (OSError, ValueError, TypeError, AttributeError) as e:
@@ -549,7 +555,7 @@ def thinking_level_check(r, label: str, agent: str, variant: str, *, seat: bool,
             return
         target_model = (model or "").strip() or f"{backend}/{reg_model}"
         try:
-            choice = oc_backend.agy_launch_choice(target_model, variant or None)
+            choice = oc_backend.agy_launch_choice(target_model, variant or None, inherited_variant=reg_effort)
         except oc_backend.SeatError as e:
             r.bad(f"{label} Antigravity launch", str(e).lstrip("❌ ").splitlines()[0][:220])
             return

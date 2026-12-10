@@ -60,6 +60,18 @@ def seats(program, ladder="builders"):
     return [row["seat"] for row in program["ladders"][ladder]["seats"]]
 
 
+@pytest.mark.parametrize("effort", ["xhigh", "high"])
+def test_native_levels_resolve_independently_in_both_launch_modes(agents, effort):
+    catalog = compile.SeatCatalog(agents)
+    alias = f"quick-neon-{effort}"
+    declared = {"agent": alias, "seat": f"gemini-4-neon@{effort}",
+                "model": "antigravity/gemini-4-neon", "pool": "neon", "launch": ["quick", "conductor"]}
+    for name in (alias, f"neon-{effort}", f"gemini-4-neon@{effort}"):
+        assert catalog.resolve(name) == [declared]
+        for mode in ("quick", "conductor"):
+            assert catalog.resolve(name, launch=mode) == [{**declared, "launch": mode}]
+
+
 def test_native_alias_compiles_conductor_and_quick_launch_modes(statements, agents):
     import oc_backend
 

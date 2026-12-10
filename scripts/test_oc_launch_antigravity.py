@@ -454,13 +454,14 @@ def test_b2_agy_binding_replaces_null_sid_and_parses_through_row_binding():
     assert oc_launch.model_from_binding(oc_launch.binding_line(note, 2)) == (MODEL, VARIANT)
 
 
-def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(agy_env, monkeypatch):
+@pytest.mark.parametrize("variant", ["xhigh", "high"])
+def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(agy_env, monkeypatch, variant):
     monkeypatch.setattr(oc_agy, "new_execution_id", lambda: AGY_2)
     # OpenCode being completely unavailable must not block an Antigravity Conductor launch
     monkeypatch.setattr(oc_launch, "oc_sessions", lambda: (_ for _ in ()).throw(RuntimeError("opencode down")))
     agy_env.wf.note = quick_root_note()
 
-    code, out = run_launch(seeded=True, resume=False, quick=True, target=0.80, json=True)
+    code, out = run_launch(seeded=True, resume=False, quick=True, target=0.80, json=True, variant=variant)
     assert code == 0, out
     assert f"sid: {AGY_2}" in out
     assert "Antigravity" in out and "row -001 (" in out and "bound" in out
@@ -480,7 +481,7 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
     lp = launch_calls[0]
     assert lp["host_uuid"] == AGY_2[4:]
     assert lp["model"] == "gemini-4-neon"
-    assert lp["effort"] == "xhigh"
+    assert lp["effort"] == variant
     assert lp["agent"] == "conductor"
     assert lp["program"] == PROG
     assert lp["socket"] is None
@@ -509,11 +510,13 @@ def test_b2_full_launch_flow_enforces_mou3w0_label_contract_and_binds_execution(
     assert len(rows) == 1
     assert oc_binding.row_binding(rows[0]) == ("antigravity", AGY_2)
     assert "opencode_session_id" not in rows[0]
+    assert oc_launch.model_from_binding(oc_launch.binding_line(agy_env.wf.note, 1)) == (MODEL, variant)
 
 
-def test_b2_dry_run_writes_nothing_and_does_not_call_launch_or_opencode(agy_env):
+@pytest.mark.parametrize("variant", ["xhigh", "high"])
+def test_b2_dry_run_writes_nothing_and_does_not_call_launch_or_opencode(agy_env, variant):
     agy_env.wf.note = quick_root_note()
-    code, out = run_launch(seeded=True, resume=False, quick=True, dry_run=True)
+    code, out = run_launch(seeded=True, resume=False, quick=True, dry_run=True, variant=variant)
     assert code == 0
     assert "DRY RUN" in out
     assert "backend: ANTIGRAVITY" in out
@@ -575,22 +578,28 @@ def test_b2_busy_agy_conductor_refuses_second_launch_until_idle(agy_env):
     assert not agy_env.wf.writes
 
 
-def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_over(agy_env, monkeypatch):
+@pytest.mark.parametrize("base_effort, requested, expected", [
+    ("xhigh", None, "xhigh"),
+    ("high", None, "high"),
+    ("xhigh", "high", "high"),
+])
+def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_over(
+        agy_env, monkeypatch, base_effort, requested, expected):
     """Fresh-successor handover works even before KAGHVA Piece D adds Meta's Antigravity feed."""
-    agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running"))
+    agy_env.wf.note = root_note(agy_row(1, AGY_1, state="running", variant=base_effort))
     agy_env.host.add_record(
-        AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82,
+        AGY_1, phase="running", own_turn="running", fully_idle=False, context_target=0.82, effort=base_effort,
     )
     monkeypatch.setattr(oc_agy, "new_execution_id", lambda: AGY_2)
 
-    code, out = run_launch(self_resume=True, resume=True, authority=None, model=None, variant=None, target=None)
+    code, out = run_launch(self_resume=True, resume=True, authority=None, model=None, variant=requested, target=None)
     assert code == 0, out
     assert "predecessor row -001 stopped" in out
     assert f"sid: {AGY_2}" in out
-    # Successor inherited model, variant and context_target from the agy- predecessor
+    # Successor inherits the predecessor's model and target; an explicit variant overrides inheritance.
     launch_call = next(p for op, p in agy_env.host.calls if op == "launch")
     assert launch_call["model"] == "gemini-4-neon"
-    assert launch_call["effort"] == "xhigh"
+    assert launch_call["effort"] == expected
     assert launch_call["context_target"] == 0.82
     assert "kind" not in launch_call["labels"]
     assert launch_call["labels"]["standing_role"] == "conductor"
@@ -598,6 +607,7 @@ def test_b2_self_resume_from_agy_predecessor_inherits_model_target_and_hands_ove
     _, live_rows = oc_common.registry_from_note(agy_env.wf.note, history=False)
     assert len(live_rows) == 1 and live_rows[0]["number"] == 2
     assert oc_binding.row_binding(live_rows[0]) == ("antigravity", AGY_2)
+    assert oc_launch.model_from_binding(oc_launch.binding_line(agy_env.wf.note, 2)) == (MODEL, expected)
 
 
 def test_b2_self_resume_refuses_when_newest_agy_predecessor_is_gone(agy_env, monkeypatch):
