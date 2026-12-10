@@ -1044,7 +1044,7 @@ def claude_phase_steps(s: dict, use_cache: bool = True) -> tuple[list[dict], str
 # writing) has no separate clock and stays `other`.
 
 AGY_PREFIX = "agy-"
-AGY_STEPS_VERSION = 4                        # hooks.bin + events v2 usage/outputBytes enrichment, capability and source identity
+AGY_STEPS_VERSION = 5                        # 4: hooks.bin + events v2 usage/outputBytes; 5: each invocation's clock.checkpoints
 AGY_TOOLS ={"run_command": "bash", "read_file": "read", "view_file": "read", "write_file": "write",
              "edit_file": "edit", "list_dir": "list", "grep_search": "grep", "find_by_name": "glob"}
 AGY_RESULT_DATA = "BEGIN TOOL RESULT DATA"   # a large tool result delivered in parts as user-role data, not a human turn
@@ -1151,6 +1151,8 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
     DONE PLANNER_RESPONSE/MODEL row lies in the hook-bounded native interval with zero CHECKPOINT or non-DONE
     PLANNER_RESPONSE collisions and (for tool-calling invocations) zero PLANNER_RESPONSE rows in (S_min, S_max].
     Never guesses from equal counts and never fabricates 0.
+    Every invocation also gets `clock.checkpoints`: how many native CHECKPOINT steps (Antigravity's own compactions)
+    its conversation had accumulated by that invocation's end, so a job segment's compactions are the counter's rise.
     """
     generic_by_key: dict[tuple[int, str, int, str], dict] = {}
     rows_by_conv: dict[tuple[int, str], list[dict]] = {}
@@ -1196,6 +1198,7 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
             by_conv.setdefault((gen, conv), []).append((st, meta, matched_generic_steps))
 
     missing_usage_seen = False
+    checkpoints_so_far = 0      # conversations are met in step order: each one's count continues the last one's
     for conv_key, entries in by_conv.items():
         conv_rows = rows_by_conv.get(conv_key, [])
         planners = [r for r in conv_rows if (r.get("native_type"), r.get("native_source")) == ("PLANNER_RESPONSE", "MODEL")]
@@ -1223,6 +1226,17 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
             return "no_usage", p, None
 
         n_entries = len(entries)
+        # A checkpoint belongs to the invocation whose native window holds it: everything from an invocation's own
+        # initial_num_steps up to the next invocation's. An invocation without that number shares its successor's count.
+        ordered, after, ahead = sorted(checkpoints), [len(checkpoints)] * n_entries, len(checkpoints)
+        for back in range(n_entries - 1, -1, -1):
+            after[back] = ahead           # walking back: `ahead` is still the count before this entry's successor
+            own_init = entries[back][1].get("initial_num_steps")
+            if type(own_init) is int and own_init >= 0:
+                ahead = min(ahead, sum(1 for cp in ordered if cp < own_init))
+        for pos, (st, _meta, _matched) in enumerate(entries):
+            st.setdefault("clock", {})["checkpoints"] = checkpoints_so_far + after[pos]
+        checkpoints_so_far += len(checkpoints)
         for idx, (st, meta, matched_steps) in enumerate(entries):
             init_steps = meta.get("initial_num_steps")
             has_calls = bool(meta.get("calls"))
@@ -1285,14 +1299,15 @@ def _enrich_agy_steps(steps: list[dict], rows: list[dict], *, usage_offered: boo
 #   id=oc-telemetry@agy_steps,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE paged oc_agy.events_all stored-host read: exact 4-tuple GENERIC outputBytes upgrades retained-original sizes, and A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing. Cache identity includes AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5); transient offline/order_pending degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
+#   comment=Read every Neon generation's hook payloads from its own hooks.bin by the retained native-hook event's offset and bytes and enrich them from ONE paged oc_agy.events_all stored-host read: exact 4-tuple GENERIC outputBytes upgrades retained-original sizes, A1 hook-bounded interval pairing attaches committed DONE PLANNER_RESPONSE occupancy (occ) without equal-count guessing, and each invocation's clock.checkpoints counts the native CHECKPOINT compactions so far. Cache identity includes AGY_STEPS_VERSION, host antigravity_events_usage capability, order_epoch and records_version (A5); transient offline/order_pending degradations keep hooks.bin timings with agy_events_unavailable and never poison disk cache.,
 # ]
 def agy_steps(s: dict, use_cache: bool = True, *, events_reader=None, usage_state: str | None = None) -> tuple[list[dict], str | None]:
     """One hooks.bin path for open and closed generations, enriched from stored host `events` v2 (A1, A5).
 
     The stored execution record supplies the execution root; stored host `events` v2 supplies exact retained-original
-    `outputBytes` and optional committed `DONE` planner `usage`. Transiently degraded reads (`offline`, `order_pending`,
-    `epoch_changed`) keep hooks.bin timings with `agy_events_unavailable` and are never persisted to disk cache.
+    `outputBytes`, optional committed `DONE` planner `usage`, and the native CHECKPOINT count each invocation's
+    `clock.checkpoints` carries. Transiently degraded reads (`offline`, `order_pending`, `epoch_changed`) keep
+    hooks.bin timings with `agy_events_unavailable` and are never persisted to disk cache.
     """
     path = Path(s["host_db"]) if s.get("host_db") else HOST_DB
     if not path.exists():
@@ -3195,20 +3210,51 @@ def probe(inv: Inventory, s: dict) -> tuple | None:
         return None
 
 
+def segment_checkpoints(steps: list[dict], a: int, b: int) -> tuple[int, list[dict]]:
+    """(native CHECKPOINTs inside the job segment steps[a:b], that segment's model responses from before the first of
+    them). A CHECKPOINT is Antigravity's own compaction: _enrich_agy_steps leaves each invocation's running count in
+    clock.checkpoints, so the segment's count is that counter's rise from the last assistant step before it to the
+    last one inside it. No step carrying the counter (every other backend, or events that were unavailable) reads as
+    zero compactions, and every response counts as preceding them."""
+    def counter(position: int) -> int | None:
+        step = steps[position]
+        value = step.get("clock").get("checkpoints") if step["k"] == "assistant" and isinstance(step.get("clock"), dict) else None
+        return value if type(value) is int else None
+    before = next((v for v in map(counter, range(a - 1, -1, -1)) if v is not None), None)
+    counts = [v for v in map(counter, range(a, b)) if v is not None]
+    base = before if before is not None else min(counts, default=0)
+    pre = []
+    for position in range(a, b):
+        step = steps[position]
+        if step["k"] != "assistant" or not step.get("occ"):
+            continue
+        at = counter(position)
+        if at is not None and at > base:
+            break
+        pre.append(step)
+    return (max(0, counts[-1] - base) if counts else 0), pre
+
+
 def basic_records(s: dict, steps: list[dict]) -> list[dict]:
     """Role-free facts per job segment, for a session the rules do not classify: context at its first and last model
-    response and its wall clock, from its fork point when forked (same segment split; no boundaries or phases)."""
+    response and its wall clock, from its fork point when forked (same segment split; no boundaries or phases); also
+    the segment's peak (`peak`: its largest response before the first compaction inside it) and how many native
+    compactions fell inside it (`compactions`), which the pane's row line shows when either matters."""
     steps = own_steps(s, steps)
     out = []
     label = job_label(s.get("title", ""))
     for n, (a, b) in enumerate(segment_bounds(steps) if steps else []):
         occs = [x for x in steps[a:b] if x["k"] == "assistant" and x.get("occ")]
         t0 = steps[a]["t"]
+        compactions, pre = segment_checkpoints(steps, a, b)
+        peak = max(pre, key=lambda x: x["occ"]) if pre else None
         out.append({"key": f"{s['sid']}#{n}", "segment": n, "kind": "follow_up" if n else "fresh",
                     "label": f"+{n} follow-up" if n else label,
                     "start": {"idx": steps[a]["i"], "t": t0, "tokens": occs[0]["occ"] if occs else None},
                     "end": {"idx": steps[b - 1]["i"], "t": max(x["t"] for x in steps[a:b]) or t0,
-                            "tokens": occs[-1]["occ"] if occs else None}})
+                            "tokens": occs[-1]["occ"] if occs else None},
+                    "peak": {"idx": peak["i"], "t": peak["t"], "tokens": peak["occ"]} if peak else None,
+                    "compactions": compactions})
     return out
 
 
@@ -3245,11 +3291,18 @@ def pane_chain(r: dict, live: bool = False) -> str:
     return f"{' → '.join(parts)} ⚑{len(r['flags'])}"
 
 
+PEAK_PERCENT = 115   # a run's peak is shown between its first and last context only when it exceeds this percentage of the
+                      # last figure (compared as integers: exactly 115% is still an ordinary run)
+
+
 def pane_texts(r: dict) -> tuple[str | None, str | None]:
     """(full, short) text of one run (job segment), without the pane's 'so far' or resume mark. full: an implementer's
     CLI fields (the labelled long form of the row's detail); short: the row's own line, the boundary chain with each
     stretch's minutes beside the moment it ended at (pane_chain). Any other role, both: context at the run's first →
-    last response and its wall clock. (None, None) before the first model response."""
+    last response and its wall clock, byte for byte as before for an ordinary run; a run that peaked above PEAK_PERCENT
+    of where it ended, or that Antigravity compacted (clock.checkpoints rose), shows that peak between the two, ⚡
+    marking the recorded compactions: `context 36.5 → peak 509 ⚡ → 121 KT · 18 min` (a run compacted before any
+    response of its own was recorded shows the ⚡ alone). (None, None) before the first model response."""
     def n(tokens):
         return kt(tokens).removesuffix(" KT")
     if "boundaries" in r:
@@ -3257,7 +3310,16 @@ def pane_texts(r: dict) -> tuple[str | None, str | None]:
     if r["start"]["tokens"] is None and r["end"]["tokens"] is None:
         return None, None
     dur = (r["end"]["t"] - r["start"]["t"]) if r["end"]["t"] and r["start"]["t"] else None
-    text = f"context {n(r['start']['tokens'])} → {n(r['end']['tokens'])} KT · {minutes(dur)} min"
+    peak, compactions = (r.get("peak") or {}).get("tokens"), r.get("compactions") or 0
+    middle = ""
+    if peak is not None and peak > r["start"]["tokens"]:      # a peak that is the first figure is already shown
+        if compactions:
+            middle = f" → peak {n(peak)} ⚡"
+        elif r["end"]["tokens"] is not None and peak * 100 > r["end"]["tokens"] * PEAK_PERCENT:
+            middle = f" → peak {n(peak)}"
+    elif compactions:
+        middle = " → ⚡"
+    text = f"context {n(r['start']['tokens'])}{middle} → {n(r['end']['tokens'])} KT · {minutes(dur)} min"
     return text, text
 
 
@@ -3266,7 +3328,9 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
     """One session for the pane: its role, whether its phases were classified, and per run (job segment: the fresh
     start, then each follow-up, oldest first) the row line (short), the long form (full), the CLI-style line (label
     first) and every ⚑ flag and note text. GPT, Claude and helper runs get the same --phases window calculation;
-    native resume generations can add individual stream.runs, and absent host recordings say unavailable."""
+    native resume generations can add individual stream.runs, and absent host recordings say unavailable. A role-free
+    run also carries peakTokens (its largest response before any compaction inside it) and compactions (the native
+    CHECKPOINTs inside it)."""
     stream = pane_stream_phases(s, steps) if steps is not None and (
         is_gpt(s) or s.get("backend") == "claude" or role == "HELPER" or listed_role(s) == "HELPER") else None
     segs = []
@@ -3276,6 +3340,7 @@ def pane_entry(s: dict, role: str | None, role_src: str | None, recs: list[dict]
         segs.append({"key": r["key"], "segment": r["segment"], "kind": r["kind"], "label": r["label"],
                      "tStart": r["start"]["t"] or None, "tEnd": r["end"]["t"] or None,
                      "startTokens": r["start"]["tokens"], "endTokens": r["end"]["tokens"], "full": full, "short": short,
+                     "peakTokens": (r.get("peak") or {}).get("tokens"), "compactions": r.get("compactions") or 0,
                      "shortLive": short_live, "shortDone": short,
                      "line": None if full is None else full if full.startswith(r["label"]) else f"{r['label']} · {full}",
                      "flags": [f["text"] for f in r.get("flags", [])], "notes": [f["text"] for f in r.get("notes", [])],

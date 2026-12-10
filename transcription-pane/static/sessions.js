@@ -417,17 +417,40 @@
     // The context figure rides the same page responses as the conversation; it is the
     // last completed model call's prompt (input + cache read + cache creation, no output)
     // with its honest as-of time, or an explicit unknown — never a byte ratio or a guess.
+    // A Gemini 4 Neon (Antigravity) readout carries planning_reference.tokens (498,303: the highest occupancy whose
+    // recall was verified intact) and advisory (its landing target): its agents plan against the reference, not the
+    // 1 MiB window the host reports, and native compaction empties the context near 512K whatever that window says.
+    // The share is taken of the reference when the readout has one, else of the reported window; never an assumed one.
+    function contextWindow(readout) {
+      const reference=readout?.planning_reference?.tokens;
+      if(Number.isSafeInteger(reference) && reference>0)return reference;
+      return Number.isSafeInteger(readout?.window_tokens) && readout.window_tokens>0 ? readout.window_tokens : null;
+    }
+    function contextCompacted(readout) {
+      return Number.isSafeInteger(readout?.context_epoch) && readout.context_epoch>0;
+    }
+    // A measured Neon figure's hover line: what its share is of, the window the host reported and the advisory
+    // landing target. '' for every other session, so their hover is byte for byte what it was.
+    function contextNote(readout) {
+      if(!readout || typeof readout!=='object' || readout.state!=='measured' || contextWindow(readout)!==readout.planning_reference?.tokens)return '';
+      const reference=readout.planning_reference.tokens,advisory=readout.advisory && typeof readout.advisory==='object' ? readout.advisory : {};
+      const reported=Number.isSafeInteger(readout.window_tokens) && readout.window_tokens>0 ? readout.window_tokens : null;
+      const target=Number.isSafeInteger(advisory.target_tokens) && advisory.target_tokens>0 ? advisory.target_tokens : null;
+      return ' · share of the Neon planning reference '+tokenCount(reference)+' tokens (native compaction fires near 512K)'+
+        (reported?' · reported window '+reported.toLocaleString('en-US')+' tokens ('+(reported>=1000000?(reported/1000000).toFixed(2)+'M':tokenCount(reported))+')':'')+
+        (target?' · advisory landing target '+tokenCount(target)+' tokens ('+Math.round(100*target/reference)+'%)':'');
+    }
     function contextText() {
       const readout=state.contextReadout;
       if(!state.session || !readout || typeof readout!=='object')return '';
       if(readout.state==='measured' && Number.isSafeInteger(readout.occupancy_tokens) && readout.occupancy_tokens>=0) {
         // Measured tokens are shown even when the native window is not available yet;
         // the fraction appears only with a real window, never an assumed one.
-        const window=Number.isSafeInteger(readout.window_tokens) && readout.window_tokens>0 ? readout.window_tokens : null;
-        const percent=window? ' ('+Math.round(100*readout.occupancy_tokens/window)+'%)' : '';
+        const window=contextWindow(readout);
+        const percent=window? ' ('+Math.min(100,Math.round(100*readout.occupancy_tokens/window))+'%)' : '';
         const at=typeof readout.measured_at==='number' && Number.isFinite(readout.measured_at) && readout.measured_at>0
           ? ' · as of '+new Date(readout.measured_at*1000).toTimeString().slice(0,5) : '';
-        return ' · context '+tokenCount(readout.occupancy_tokens)+(window?' / '+tokenCount(window)+percent:'')+at;
+        return ' · context '+tokenCount(readout.occupancy_tokens)+(window?' / '+tokenCount(window)+percent:'')+at+(contextCompacted(readout)?' · ⚡ compacted':'');
       }
       const reason=typeof readout.reason==='string'&&readout.reason?': '+readout.reason.slice(0,160):'';
       return ' · context unknown'+reason;
@@ -436,7 +459,7 @@
     //   id=opc-pane@contextGauge,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The status bar's context pie: keeps the last measured Claude figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. A validated OpenCode Manager shows its own per-Manager server readback (measured or unknown-window, with basis and as-of) and never a Claude figure; an unvalidated OpenCode conversation shows its latest job segment's tokens from the Programs pane's telemetry entry (state.tele, read at paint time; tokens only, the entry has no window), else unknown.,
+    //   comment=The status bar's context pie: keeps the last measured Claude figure by the viewer's stable conversation identity across reissued handles/generations, never another session or subagent. A validated OpenCode Manager shows its own per-Manager server readback (measured or unknown-window, with basis and as-of) and never a Claude figure; an unvalidated OpenCode conversation shows its latest job segment's tokens from the Programs pane's telemetry entry (state.tele, read at paint time; tokens only, the entry has no window), else unknown. A Gemini 4 Neon figure takes its share of the readout's planning_reference tokens, not the reported 1 MiB window, and its hover says so.,
     // ]
     function contextGauge() {
       const node=$('context-gauge');if(!node)return;
@@ -466,12 +489,12 @@
         return set(window?'true':'tokens',title,percent);
       }
       if(!known)return set('false','Context: no figure known yet'+(session && typeof readout?.reason==='string' && readout.reason?' ('+readout.reason.slice(0,160)+')':''),null);
-      const tokens=known.occupancy_tokens,window=Number.isSafeInteger(known.window_tokens) && known.window_tokens>0 ? known.window_tokens : null;
+      const tokens=known.occupancy_tokens,window=contextWindow(known);
       const at=typeof known.measured_at==='number' && Number.isFinite(known.measured_at) && known.measured_at>0 ? ' · as of '+clock(known.measured_at) : '';
       const stale=known!==readout && readout?.state!=='measured' ? ' · newest read unknown'+(readout?.reason?': '+String(readout.reason).slice(0,120):'')+' (showing the last known figure)' : '';
       const percent=window ? Math.min(100,100*tokens/window) : null;
       const title='Context '+tokens.toLocaleString('en-US')+' tokens'+(window?' of '+window.toLocaleString('en-US')+' ('+percent.toFixed(1)+'%)':' · window unknown')+
-        at+' · last completed model call (input + cache)'+(known.source?' · '+known.source:'')+stale;
+        at+' · last completed model call (input + cache)'+(known.source?' · '+known.source:'')+stale+contextNote(known);
       set(window?'true':'tokens',title,percent);
     }
     // @beacon[
@@ -559,7 +582,9 @@
       contextGauge();
       banner.dataset.context=state.contextReadout?.state || 'none';
       const evidence=typeof state.contextReadout?.label==='string'?state.contextReadout.label:'';
-      banner.title=evidence?fullLabel+'\n'+evidence:fullLabel;
+      // A Neon figure's hover adds what its share is of (the planning reference, the reported window, the landing target).
+      const note=contextNote(state.contextReadout);
+      banner.title=evidence?fullLabel+'\n'+evidence:fullLabel;if(note)banner.title+='\n'+note;
     }
     // A host session halted for a usage-limit lockout (quota-halt.js words it): {halt,line} from liveOf's newest
     // record of this generation, else null. A Manager's line says Send reconnects it; any other role's, its Conductor.
@@ -4320,14 +4345,21 @@
         (entry.role==='unknown'?'No role named in its records':ROLE_TITLE(entry.role))+': phases are not classified for this role yet; context at its first and last response and the wall clock only');
       if(entry.streamPhases)lines.push(entry.backend==='claude'?STREAM_LEGEND_CLAUDE:entry.role==='HELPER'?STREAM_LEGEND_GPT.replace(/^GPT/,'OpenCode helper'):STREAM_LEGEND_GPT);
       if(entry.streamPhases)lines.push(STREAM_TOOLS_NOTE);
-      for(const seg of entry.segments){if(seg.line)lines.push(seg.line);for(const stream of teleStreams(seg))if(stream.full)lines.push('  '+stream.full);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
+      for(const seg of entry.segments){
+        if(seg.line)lines.push(seg.line);
+        // A run the agent compacted (oc_telemetry basic_records: compactions, peakTokens) says what the row's ⚡ stands for.
+        if(Number.isSafeInteger(seg.compactions) && seg.compactions>0 && Number.isSafeInteger(seg.endTokens))
+          lines.push('  · ⚡ '+(Number.isSafeInteger(seg.peakTokens) && Number.isSafeInteger(seg.startTokens) && seg.peakTokens>seg.startTokens
+            ? 'peak '+tokenCount(seg.peakTokens)+' tokens before '+seg.compactions+' native compaction'+(seg.compactions===1?'':'s')+' · '+tokenCount(seg.endTokens)+' after'
+            : seg.compactions+' native compaction'+(seg.compactions===1?'':'s')+' before this run\'s first recorded response · '+tokenCount(seg.endTokens)+' after'));
+        for(const stream of teleStreams(seg))if(stream.full)lines.push('  '+stream.full);for(const f of seg.flags || [])lines.push('  ⚑ '+f);for(const n of seg.notes || [])lines.push('  · '+n);}
       return lines.join('\n');
     }
     // @beacon[
     //   id=opc-pane@teleSpan,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared gray telemetry grid: context moments per job plus GPT/Claude phase lines (native resume generations separately), with tests/other tools, helper waits and honest recording-unavailable lines. Phase chips wrap from the moments' column; hover/tap preserves each exact run's active shares, clock/buffering/mixed-work flags and CLI command.,
+    //   comment=Shared gray telemetry grid: context moments per job plus GPT/Claude phase lines (native resume generations separately), with tests/other tools, helper waits and honest recording-unavailable lines. Phase chips wrap from the moments' column; hover/tap preserves each exact run's active shares, clock/buffering/mixed-work flags, CLI command, and a compacted run's peak, compaction count and the context after it.,
     // ]
     function teleSpan(sid,busy) {
       const entry=state.tele.get(sid),segs=Array.isArray(entry?.segments)?entry.segments:[];
@@ -4420,7 +4452,8 @@
       ['p',[['b','GPT sessions'],' have a second line under each run: minutes and shares of ',['b','wall time'],', e.g. ',['code','wall · wait 2.4m 7% · think 1.6m 5% · write 2.5m 8% · tools 1.4m 4% · helpers 24m 75%'],'. ',['b','wait'],' is waiting for the model\'s first output, ',['b','think'],' its thinking, ',['b','write'],' writing its tool calls, ',['b','tools'],' its own tools running. ',['b','helpers'],' separates blocking seat waits and idle gaps tied by shell ID to a successful background seat-wait completion; concurrent own work is never helper idle. ',['b','idle'],' (unmatched gaps) and ',['b','other'],' (inside-step text, tails, unknown time) appear from 5%. Hover/tap adds shares of ',['b','active time'],' (wall minus helpers and idle, including inside-step other), the blocking/background split and the exact ',['code','oc.sh telemetry --sid … --phases'],' command. Mixed wait/work shells cannot be split and remain tools with a flag; missing completion receipts stay idle. Running steps are not extrapolated.']],
       ['p',[['b','Claude sessions'],' have the same second line, measured from retained host streams: ',['b','wait'],' is the successful attempt\'s first output, with retries separate; ',['b','think window'],' is the native thinking-block interval, excluding witnessed narration, not pure compute; ',['b','write stream'],' is observed tool-block start to input stop (buffering can hide earlier generation); ',['b','tools elapsed'],' is dispatch to result, not tool-body-only. Resume generations have separate lines. Missing host recordings show ',['code','phases unavailable · no host stream recording'],'. Hover/tap names native/arrival clock disagreements and other ambiguities.']],
       ['p',[['b','Tests and other tools'],': ',STREAM_TOOLS_NOTE]],
-      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show ',['code','context A → B KT · N min'],' on each run\'s context line. Their worker job-context phases are not classified; supported GPT/Claude and OpenCode-helper stream timing is the second line. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']]];
+      ['p',[['b','Other roles'],' (Conductors, recons, helpers, auditors) show ',['code','context A → B KT · N min'],' on each run\'s context line. Their worker job-context phases are not classified; supported GPT/Claude and OpenCode-helper stream timing is the second line. A fork starts at its own launch message: A includes the base material it inherited, but its minutes and growth exclude the base\'s work.']],
+      ['p',[['b','A peak in that line'],' (',['code','context 36.5 → peak 509 ⚡ → 121 KT · 18 min'],'): the context rose to the peak before it came down to the last figure. ',['b','⚡'],' marks a compaction the agent itself recorded (Gemini 4 Neon\'s does this near 512 KT, whatever window it reports), so the last figure is what remained afterwards and is no measure of how full the run was; without ⚡ the drop was seen but no compaction was recorded. The tap or pointer view gives the peak, the count and the context after it.']]];
     function teleKey() {
       const box=$('telemetry-key');if(!box || box.children?.length)return;
       const runs=(node,parts)=>{for(const part of typeof parts==='string'?[parts]:parts)node.append(typeof part==='string'?element('span',part):element(part[0],part[1]));return node;};
