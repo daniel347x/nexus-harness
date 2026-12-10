@@ -20,6 +20,9 @@ from program_cards import GROUPS, QUIET_GRACE, core_of, group
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
 _CARD_FILE = re.compile(r'[A-Z0-9]{6}\.json')
 _UNMARKED = object()
+# Room.programs rebuilds the canonical program views for every page it answers, so the drain asks for the whole
+# listing in one page (2,000 programs; a store larger than that still pages, and correctness never depends on it).
+_DRAIN_PAGE = 2000
 _REMOTE_FS = frozenset({'9p', 'drvfs', 'cifs', 'fuse.drvfs'})
 _fs_type_lock = threading.Lock()
 _fs_type_cache: dict[int, str] = {}
@@ -472,12 +475,13 @@ def _normalize_seals(seals):
 def _drain_room_programs(room) -> dict[str, dict] | None:
     """Every Room.programs page by core, or None when any page cannot be read.
 
-    Pages the canonical program listing to the end and normalizes each item into the cards
-    builder's fields; one failed or silent page discards the whole walk, so a partial program
-    answer is never published. Room read errors propagate to the caller."""
+    Pages the canonical program listing to the end in large internal pages (Room.programs rebuilds every
+    program view per page, so the drain asks for the whole listing in one) and normalizes each item into the
+    cards builder's fields; one failed or silent page discards the whole walk, so a partial program answer is
+    never published. Room read errors propagate to the caller."""
     out, cursor = {}, None
     while True:
-        page = room.programs(limit=100, cursor=cursor, include_sealed=True)
+        page = room.programs(limit=_DRAIN_PAGE, cursor=cursor, include_sealed=True)
         if not pane_room.drain_ok(page):
             return None
         for item in page.get('items') or []:

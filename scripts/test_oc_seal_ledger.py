@@ -174,3 +174,34 @@ def test_l3_library_read_keeps_file_order_and_skips_bad_lines(ledger_path):
     last = {**first, 'sealed_at': 20, 'at': 50}
     ledger_path.write_text(json.dumps(first) + '\n{broken\n' + json.dumps(last) + '\n')
     assert ledger.read() == {'ABC123': last}
+
+
+def test_get_reads_one_core_from_the_same_cache_and_returns_a_copy(ledger_path):
+    """A single-program lookup pays one entry, never a copy of the whole ledger, and never leaks the cache."""
+    ledger.append('5CKYAT', 100001, '[ap:ABC123]', 'oc_seal')
+    ledger.append('OTHER1', 30000, None, 'backfill')
+    ledger.append('5CKYAT', 10000, None, 'backfill')
+    found = ledger.get('5CKYAT')
+    assert found['sealed_at'] == 10000 and ledger.get('MISSIN') is None
+    found['sealed_at'] = 50
+    original_open = Path.open
+
+    def cached(path, *args, **kwargs):
+        if path == ledger_path:
+            raise AssertionError('cache reread')
+        return original_open(path, *args, **kwargs)
+
+    with patch.object(Path, 'open', autospec=True, side_effect=cached):
+        assert ledger.get('5CKYAT')['sealed_at'] == 10000 and ledger.latest()['OTHER1']['sealed_at'] == 30000
+    ledger.append('5CKYAT', 900, None, 'oc_seal')          # a newer line invalidates through the same cache
+    assert ledger.get('5CKYAT')['sealed_at'] == 900 and ledger.read()['5CKYAT']['sealed_at'] == 900
+
+
+def test_get_follows_the_settings_path_like_latest(ledger_path, tmp_path, monkeypatch):
+    ledger.append('5CKYAT', 1, None, 'backfill')
+    assert ledger.get('5CKYAT') is not None
+    other_config = tmp_path / 'other-settings.json'
+    other_config.write_text(json.dumps({'library_dir': str(tmp_path / 'other-library'),
+                                        'lock_dir': str(tmp_path / 'locks')}))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(other_config))
+    assert ledger.get('5CKYAT') is None and ledger.latest() == {}
