@@ -3754,13 +3754,10 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             try:
                                 if fork_at is None:
-                                    from engine.meta import index as meta_index
-                                    from engine.meta.rules import fork_boundary_epoch
-                                    idx_row = meta_index.session(room.store, "cc-" + uid)
-                                    if isinstance(idx_row, dict):
-                                        facts = idx_row.get("facts")
-                                        src = (facts or idx_row) if isinstance(facts, dict) else idx_row
-                                        fork_at = fork_boundary_epoch(src)
+                                    s_ans = room.session(f"cc-{uid}", index_only=True)
+                                    if (isinstance(s_ans, dict) and s_ans.get("ok")
+                                            and isinstance(s_ans.get("data"), dict)):
+                                        fork_at = s_ans["data"].get("fork_at")
                                 items, ans = pane_room.drain_turns(room, f"cc-{uid}", page_size=100, body=False)
                                 if pane_room.drain_ok(ans):
                                     turn_facts = turn_facts_from_room_turns(
@@ -7105,8 +7102,7 @@ def main(argv: list[str] | None = None) -> int:
     _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     httpd.program_card_snapshot = pane_program_cards.SnapshotBuilder(
         _program_cards, _session_universe.pins, _session_universe,
-        pauses=lambda cores: pane_program_cards.pauses(httpd, _program_cards, _session_universe.pins,
-            _session_universe, default_reader=_pause_reader, default_scan=_seal_scan),
+        pauses=None,  # the builder's own incremental Room program snapshot carries every canonical pause
         seals=lambda: pane_program_cards.seal_block(httpd, default_queue=_seal_queue, default_scan=_seal_scan)).start()
     httpd.pane_sampler = PaneSampler().start()  # the pane-sampler thread: every route timed, stacks past one core
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)

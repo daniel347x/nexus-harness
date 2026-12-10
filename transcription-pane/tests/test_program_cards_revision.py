@@ -67,20 +67,22 @@ def pane():
     cards, pins = Cards(2000), Pins(2000)
     evidence = Evidence(pins, 2000)
     seals = {'sealed': {}, 'reopened': [], 'queue': None, 'scan_as_of': None}
+    room_programs = {}
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     httpd.program_cards, httpd.session_pins, httpd.session_universe = cards, pins, evidence
     # Base compatibility is test-only: the acceptance query itself must fail before the implementation.
     builder_type = getattr(pane_program_cards, 'SnapshotBuilder', None)
     builder = None
     if builder_type is not None:
-        builder = builder_type(cards, pins, evidence, seals=lambda: deepcopy(seals), interval=3600).start()
+        builder = builder_type(cards, pins, evidence, seals=lambda: deepcopy(seals),
+                               programs=lambda: room_programs, interval=3600).start()
         httpd.program_card_snapshot = builder
         builder.refresh(wait=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     with patch.object(server.Handler, '_seal_block', lambda self: deepcopy(seals)):
         yield SimpleNamespace(httpd=httpd, cards=cards, pins=pins, evidence=evidence,
-                              seals=seals, builder=builder)
+                              seals=seals, builder=builder, room_programs=room_programs)
     httpd.shutdown()
     httpd.server_close()
     thread.join(5)
@@ -171,8 +173,9 @@ def test_only_changed_cores_are_projected_and_quiet_laps_keep_the_revision(pane)
         assert get(pane)[1]['revision'] == revision
         pane.cards.values['P00001']['title'] = 'The changed card'
         pane.pins.values['program:P00002']['mark'] = 'keep'
-        pane.evidence.rows[3]['live'] = False
-        pane.evidence.sealed['P00004'] = {'sealed_at': 3, 'outcome': 'completed'}
+        pane.room_programs['P00003'] = {'turn_live': False, 'quiet_since': None, 'pause': None, 'lifecycle': None}
+        pane.room_programs['P00004'] = {'turn_live': False, 'quiet_since': None, 'pause': None,
+                                        'lifecycle': {'sealed': 'completed'}}
         pane.builder.refresh(wait=True)
         assert project.call_count == 4
     assert get(pane)[1]['revision'] != revision

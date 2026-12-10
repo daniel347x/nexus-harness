@@ -98,8 +98,7 @@ def cards_rig(tmp_path, monkeypatch):
 
     owner = SimpleNamespace(seal_queue=queue, seal_scan=scan, pause_reader=program_cards.pauses, meta_db_path=db_path)
     room_programs = {}
-    # Reset module caches so this isolated fixture starts clean.
-    pane_program_cards._engine_pause_cache = pane_program_cards._EnginePauseCache()
+    # Reset the seal cache so this isolated fixture starts clean.
     with pane_program_cards._seal_cache_lock:
         pane_program_cards._seal_cache['mark'] = pane_program_cards._UNMARKED
 
@@ -180,7 +179,7 @@ def test_builder_rebuilds_immediately_on_any_tracked_input_change(cards_rig):
     assert ans['program']['group'] == 'paused'
     rev = ans['revision']
 
-    # 5. Unrelated write in engine.sqlite3 bumps PRAGMA data_version but skips meta.program() / snapshot()
+    # 5. An unrelated write in engine.sqlite3 journals no program-card event and skips meta.program() / snapshot()
     from engine.meta import Meta, index as meta_index
     with rig.engine_store.write('meta') as tx:
         meta_index.put_sessions(tx, [{'id': 'cc-unrelated', 'backend': 'claude', 'program': '[ap:PROG01]',
