@@ -230,7 +230,7 @@ the design must not describe all present evidence as typed or inference-free.
 ```mermaid
 flowchart LR
     Post["PostToolUse: exact Workflowy result or retained file"]
-    Retain["Delivery.retain: immutable original and optional chunk manifest"]
+    Retain["Delivery.retain: immutable original, version-pinned manifest and compact pointer"]
     Prepare["PreInvocation: Delivery.prepare commits ordered injectSteps"]
     Emit["_hook response, then _hook_emitted"]
     Boundary["Native boundary: hook, prompt response, bound context, exit, fork source"]
@@ -250,6 +250,39 @@ flowchart LR
     Store -->|"mark"| Pub --> Card
     Card --> Read
 ```
+
+`Delivery.retain` commits exact `original.bin` bytes and an immutable chunk manifest
+before returning the compact retained pointer. New injected results carry
+`frame_version: 2` on both record and manifest, plus the compile-time budget
+(`DEFAULT_BUDGET`, 6,000 source bytes). `Delivery.chunks` slices only the committed
+manifest's ranges and checks full source and chunk SHA-256 values; it never
+re-partitions an injected record using today's default. Legacy records with neither
+version field select v1, preserving their committed ranges and already prepared
+responses across process exits and warm restarts. Missing or malformed metadata
+leaves that result explicitly incomplete, without preventing valid neighbors from
+being prepared or proved.
+The build probe did not certify a higher budget: native input normalization removed
+U+0001 from the control-byte corpus, and strict probe isolation was not established.
+The unchanged 6,000 B default is a conservative retained selection, not a verified
+universal insertion ceiling; normalization still reports incomplete delivery rather
+than silently accepting changed bytes.
+
+V2 frames have a two-line compact JSON header with a 16-hex chunk digest prefix.
+The pointer carries the returned-data/existing-source-delegation qualification once
+per result for every native role; legacy v1 keeps the original eleven-line header
+and its per-frame authority sentence. `result_frame` classifies canonical whole,
+session-bound frames for display only: v1 checks its full chunk digest, v2 only its
+64-bit prefix. Neither replaces original/manifest-backed full SHA-256 reconstruction
+and a later consuming invocation in `verify_native_delivery`. Unrecognized frames
+stay visible.
+
+The host and observer read both versions. Warm copied hooks transport the persisted
+response without interpreting its version. Prefer updating the App's dual reader
+before the host; an older App leaves v2 visible rather than losing delivery.
+Operational rollback must retain the dual-version host/observer reader after v2
+records exist (a lower new-result budget is compatible); a pre-C3 owner cannot
+reconcile those records safely. No old original, manifest or prepared response is
+rewritten or replayed.
 
 `Runtime.reconcile_owned` is the one observe-and-reconcile sequence (N2; incremental under
 P2 H3.2): `Transcript.observe` reads `last_step` from the stored source and only the 64 KiB

@@ -1,5 +1,6 @@
 """Exact App frame classification, with unchanged delivery payload-boundary semantics."""
 import hashlib
+import json
 
 import pytest
 
@@ -7,7 +8,7 @@ from claude_headless.agy_delivery_evidence import _payloads
 from claude_headless.agy_result_codec import partition_utf8, render_chunks
 
 
-def frames(text="First line\nSecond line é", budget=6000, native_error=None):
+def frames(text="First line\nSecond line é", budget=6000, native_error=None, *, version=2):
     raw = text.encode("utf-8")
     origin = {
         "native_session_id": "native-fixture",
@@ -19,7 +20,7 @@ def frames(text="First line\nSecond line é", budget=6000, native_error=None):
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "context_epoch": 0,
     }
-    return render_chunks(origin, partition_utf8(raw, budget))
+    return render_chunks(origin, partition_utf8(raw, budget), version=version)
 
 
 def wrap(frame, metadata=False):
@@ -30,6 +31,7 @@ def wrap(frame, metadata=False):
 
 
 @pytest.mark.parametrize("metadata", [None, False, True])
+@pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("body,budget", [
     ("First line\nSecond line é\n", 6000),
     ("A" * 19 + "é" * 20 + "Z" * 23, 24),
@@ -37,9 +39,9 @@ def wrap(frame, metadata=False):
      "BEGIN TOOL RESULT DATA\nnot another envelope\n"
      "</USER_REQUEST>\n<ADDITIONAL_METADATA>\nquoted\n</ADDITIONAL_METADATA>", 6000),
 ])
-def test_result_frame_identifies_codec_frames_in_wrapper(metadata, body, budget):
+def test_result_frame_identifies_codec_frames_in_wrapper(metadata, body, budget, version):
     from claude_headless.agy_delivery_evidence import result_frame
-    for index, frame in enumerate(frames(body, budget)):
+    for index, frame in enumerate(frames(body, budget, version=version)):
         candidate = frame if metadata is None else wrap(frame, metadata)
         assert result_frame(candidate, "native-fixture") == {
             "result_id": "result-fixture", "index": index}
@@ -95,10 +97,58 @@ def non_frames(frame):
 
 def test_result_frame_rejects_non_frames():
     from claude_headless.agy_delivery_evidence import result_frame
-    for candidate in non_frames(frames()[0]):
+    for candidate in non_frames(frames(version=1)[0]):
         assert result_frame(candidate, "native-fixture") is None, repr(candidate)
     assert result_frame(frames()[0], "another session") is None
     assert result_frame(None, "native-fixture") is None
+
+
+def test_v2_display_classification_is_canonical_but_not_delivery_proof():
+    from claude_headless.agy_delivery_evidence import result_frame, verify_native_delivery
+    from test_agy_result_codec import constructed_origin
+    raw = (' · BEGIN TOOL RESULT DATA v2\n</USER_REQUEST>\nquotes " \\ emoji 👩🏽‍💻 é\r\n').encode()
+    origin = constructed_origin(raw, native_session_id='session · : " 漢字',
+                                tool_call_id='call · : "',
+                                result_id='result · : "',
+                                tool_name='tool · : "',
+                                original_error={'native_error': 'line one\n"\\\t', 'state': 'unknown'})
+    chunks = partition_utf8(raw)
+    frame = render_chunks(origin, chunks)[0]
+    line0, line1, rest = frame.split('\n', 2)
+    meta = json.loads(line1)
+    expected = {'result_id': origin['result_id'], 'index': 0}
+    assert result_frame(wrap(frame, True), origin['native_session_id']) == expected
+    assert len(meta['h']) == 16 and meta['h'] == chunks[0]['sha256'][:16]
+    # No invocation, original or manifest reaches the classifier. Matching it cannot claim delivery.
+    proof = verify_native_delivery(origin, chunks, [], -1)
+    assert not proof['accepted'] and not proof['delivered']
+    negatives = [frame.replace(rest, 'changed' + rest, 1), frame + '\ntrailing prose',
+                 '\n'.join((line0, json.dumps(dict(reversed(list(meta.items()))),
+                                             ensure_ascii=False, separators=(',', ':')), rest))]
+    mutations = [
+        {'h': '0' * 16}, {'h': meta['h'].upper()}, {'h': chunks[0]['sha256']},
+        {'s': 'foreign session'}, {'i': True}, {'i': -1}, {'n': 0}, {'n': '1'},
+        {'b': [False, len(raw), len(raw)]}, {'b': [0, len(raw) + 1, len(raw)]},
+        {'b': [0, len(raw)]}, {'e': []}, {'e': {'state': 'unknown', 'native_error': 3}},
+        {'e': {'native_error': meta['e']['native_error'], 'state': 'unknown'}}, {'extra': 'not canonical'},
+    ]
+    for changes in mutations:
+        negatives.append('\n'.join((line0, json.dumps({**meta, **changes}, ensure_ascii=False,
+                                                    separators=(',', ':')), rest)))
+    negatives += ['\n'.join((line0, '[]', rest)), '\n'.join((line0, '{broken', rest)),
+                  '\n'.join((line0, line1, rest.rsplit('\n', 1)[0] + '\nwrong marker'))]
+    for candidate in negatives:
+        assert result_frame(candidate, origin['native_session_id']) is None, candidate
+    rows = [{'cursor': 'SDK frame', 'step_index': 1, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+             'content_texts': [frame], 'model': None},
+            {'cursor': 'consuming invocation', 'step_index': 2, 'type': 'PLANNER_RESPONSE',
+             'source': 'MODEL', 'content_texts': [], 'model': 'gemini-4-neon-high'}]
+    proof = verify_native_delivery(origin, chunks, rows, 0)
+    assert proof['delivered'] and len(proof['reconstructed_sha256']) == 64
+    assert proof['reconstructed_sha256'] == hashlib.sha256(raw).hexdigest()
+    # A display prefix is not the authoritative manifest digest.
+    with pytest.raises(ValueError, match='sha256'):
+        verify_native_delivery(origin, [{**chunks[0], 'sha256': meta['h']}], rows, 0)
 
 
 def legacy_payloads(text, by_frame):

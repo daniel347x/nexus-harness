@@ -10,8 +10,8 @@ whole (``agy_delivery_evidence`` reuses ``render_chunks`` for that one envelope 
     code-point boundary. The ``text`` values re-encoded concatenate to ``raw`` byte for byte: CRLF,
     trailing newlines, quotes, combining marks, emoji modifiers, joiners and zero-width characters
     survive; a grapheme may cross a range, a code point never does. Empty input is ``[]``.
-``render_chunks(origin, chunks)`` -> ``[frame, ...]``
-    The §3.5.2 envelope for each range, in order. The origin and the manifest must agree with the
+``render_chunks(origin, chunks, version=2)`` -> ``[frame, ...]``
+    Compact v2 or persisted legacy v1 envelopes in order. The origin and manifest must agree with the
     supplied text; a disagreement raises ``ValueError`` and nothing is repaired.
 
 The binding origin is ``{native_session_id, tool_call_id, result_id, tool_name, original_error,
@@ -26,7 +26,10 @@ import hashlib
 import json
 
 DEFAULT_BUDGET = 6000
+FRAME_VERSION = 2
+SUPPORTED_FRAME_VERSIONS = (1, 2)
 BEGIN = "BEGIN TOOL RESULT DATA"
+BEGIN_V2 = "BEGIN TOOL RESULT DATA v2"
 END = "END TOOL RESULT DATA"
 SEPARATOR = " · "
 SOURCE_AUTHORITY = (
@@ -124,7 +127,7 @@ def _error_line(error):
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def _header(origin, error_line, chunk, count):
+def _header_v1(origin, error_line, chunk, count):
     """The eleven fixed lines that precede a range's text."""
     return "\n".join((
         BEGIN,
@@ -141,21 +144,34 @@ def _header(origin, error_line, chunk, count):
     ))
 
 
+def _header_v2(origin, chunk, count):
+    """Canonical compact display metadata; full hashes stay in the committed manifest."""
+    meta = {
+        "s": origin["native_session_id"], "c": origin["tool_call_id"],
+        "r": origin["result_id"], "t": origin["tool_name"],
+        "e": {key: origin["original_error"][key] for key in ERROR_KEYS},
+        "i": chunk["index"], "n": count,
+        "b": [chunk["start"], chunk["end"], origin["source_bytes"]],
+        "h": chunk["sha256"][:16],
+    }
+    return BEGIN_V2 + "\n" + json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
+
+
 def _end_marker(result_id, index):
     return f"{END}{SEPARATOR}{result_id}{SEPARATOR}{index}"
 
 
 # @beacon[
-#   id=opc@agy_result_codec.partition_utf8,
-#   slice_labels=opc-basic,
+#   id=opc-neon-host@partition_utf8,
+#   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Split valid UTF-8 tool-result bytes into ordered ranges of at most budget source bytes on code-point boundaries; each range carries index start end sha256 and text and the texts re-encode to the exact original; empty input is an empty list and a budget too small for the next code point raises rather than splitting bytes.,
+#   comment=Split valid UTF-8 tool-result bytes into ordered ranges of at most budget source bytes (default is the build-probe-selected DEFAULT_BUDGET) on code-point boundaries; each range carries index start end sha256 and text and the texts re-encode to the exact original; empty input is an empty list.,
 # ]
 def partition_utf8(raw: bytes, budget: int = DEFAULT_BUDGET) -> list[dict]:
     """Return ``[{index, start, end, sha256, text}, ...]`` covering ``raw`` exactly, or raise ValueError.
 
-    ``budget`` is a positive ``int`` count of source bytes (the contract default is 6,000: a tested
-    segmentation size, not a result, page, line or context limit). The end of a range moves back only
+    ``budget`` is a positive ``int`` count of source bytes (the default is selected by the build
+    probe, not a result, page, line or context limit). The end of a range moves back only
     to a code-point boundary; a range that could not hold one code point is an input error.
     """
     if not isinstance(raw, bytes):
@@ -179,22 +195,25 @@ def partition_utf8(raw: bytes, budget: int = DEFAULT_BUDGET) -> list[dict]:
 
 
 # @beacon[
-#   id=opc@agy_result_codec.render_chunks,
+#   id=opc-neon-host@render_chunks,
 #   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Validate one tool result's origin and exact UTF-8 manifest, then render reversible identity-bound data frames without storage or delivery state; mismatched source bytes are neither normalized nor repaired.,
+#   comment=Validate one tool result's origin and exact UTF-8 manifest, then render reversible identity-bound data frames at version=2 (compact JSON header) or legacy version=1 (11-line header) without storage or delivery state; mismatched source bytes are neither normalized nor repaired.,
 # ]
-def render_chunks(origin: dict, chunks: list[dict]) -> list[str]:
-    """Return one exact §3.5.2 frame per range, in order (``[]`` for an empty source).
+def render_chunks(origin: dict, chunks: list[dict], *, version: int = FRAME_VERSION) -> list[str]:
+    """Return one exact v2 or legacy v1 frame per range (``[]`` for an empty source).
 
     Every frame carries the native conversation, tool call, result and tool identities, the error
-    provenance, its own index, byte range and hashes, the source-authority sentence, the range's text
-    verbatim, and the result/index-specific end marker. Source text cannot change the origin or the
-    manifest: a mismatch is a ``ValueError``.
+    provenance, index, byte range, verbatim source text and result/index-specific end marker.
+    V2 carries a 16-hex display prefix; v1 keeps full header hashes and source authority.
+    Both validate full source and chunk digests before rendering; a mismatch is a ``ValueError``.
     """
+    if not _is_int(version) or version not in SUPPORTED_FRAME_VERSIONS:
+        raise ValueError("unsupported tool result frame version")
     origin = _validated_origin(origin)
     chunks = _validated_chunks(origin, chunks)
     error_line = _error_line(origin["original_error"])
     count = len(chunks)
-    return [_header(origin, error_line, chunk, count) + "\n" + chunk["text"] + "\n"
+    return [(_header_v2(origin, chunk, count) if version == 2 else
+             _header_v1(origin, error_line, chunk, count)) + "\n" + chunk["text"] + "\n"
             + _end_marker(origin["result_id"], chunk["index"]) for chunk in chunks]

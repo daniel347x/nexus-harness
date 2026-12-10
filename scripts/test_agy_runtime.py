@@ -817,6 +817,89 @@ def test_callback_response_ownership_and_emission_are_not_acceptance(tmp_path, r
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('fault', ['missing manifest', 'malformed chunks', 'missing origin'])
+@pytest.mark.parametrize('phase', ['preparation', 'reconciliation'])
+def test_missing_or_malformed_manifest_is_reported_per_result(tmp_path, fault, phase):
+    """Production hook's pre-event reconciliation and prepare both preserve valid neighbors."""
+    async def scenario():
+        store = Store(tmp_path / 'metadata-store')
+        try:
+            record = record_at(tmp_path)
+            record.update(state='ready', own_turn='running', tasks={'coverage': 'complete', 'items': []})
+            runtime = Runtime(SimpleNamespace(store=store, changed=asyncio.Event(), syncer=None))
+            session = Native(runtime, record, None, None)
+            session.binding = 'private metadata test binding'
+            record['context_binding_hash'] = sha(session.binding.encode())
+            runtime.sessions[record['host_uuid']] = session
+            prefix = [
+                {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+                 'content': 'synthetic task'}, model_row(1),
+                {'step_index': 2, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+                 'content': 'first retained pointer'},
+                {'step_index': 3, 'status': 'DONE', 'type': 'GENERIC', 'source': 'MODEL',
+                 'content': 'second retained pointer'},
+            ]
+            reference = source_at(tmp_path, record, prefix)
+            session.last_hook_reference = reference
+            session.delivery.retain(post(tmp_path, record, b'a' * 14000, call='bad call', step=2), 0)
+            session.delivery.retain(post(tmp_path, record, b'b' * 14000, call='good call', step=3), 0)
+            bad, good = session.delivery.results()
+            session.save()
+
+            def corrupt():
+                current = store.agy_get('result', session.sid, bad['result_id'])
+                if fault == 'missing manifest':
+                    current.pop('manifest')
+                elif fault == 'malformed chunks':
+                    current['manifest']['chunks'] = {'not': 'a chunk list'}
+                else:
+                    current.pop('tool_name')
+                session.delivery.put(current)
+
+            if phase == 'preparation':
+                corrupt()
+            pre = {**reference, 'hookEventName': 'PreInvocation', 'initialNumSteps': 4, 'invocationNum': 1}
+            planned = await runtime.hook(execution_id=record['execution_id'], generation=1,
+                                         binding=session.binding, raw=json.dumps(pre), instance_id='prepare metadata')
+            response = json.loads(planned['response_text'])
+            assert response.get('injectSteps'), {
+                'response': planned, 'results': session.delivery.results(),
+                'source': session.transcript.source(), 'hooks': store.agy_records('hook', session.sid)}
+            planned_ids = [json.loads(item['userMessage'].split('\n', 2)[1])['r']
+                           for item in response['injectSteps']]
+            expected_ids = {good['result_id']} if phase == 'preparation' else {bad['result_id'], good['result_id']}
+            assert set(planned_ids) == expected_ids
+            if phase == 'reconciliation':
+                corrupt()
+            suffix = [
+                {'step_index': i, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
+                 'content': item['userMessage']} for i, item in enumerate(response['injectSteps'], 4)]
+            invocation = 4 + len(suffix)
+            # Preserve the committed prefix and append actual fixture input frames, not new plans.
+            with Path(reference['transcriptPath']).open('ab') as file:
+                file.write(b''.join((json.dumps(row) + '\n').encode() for row in [*suffix, model_row(invocation)]))
+            after = {**reference, 'hookEventName': 'PostInvocation', 'initialNumSteps': invocation, 'invocationNum': 1}
+            await runtime.hook(execution_id=record['execution_id'], generation=1, binding=session.binding,
+                               raw=json.dumps(after), instance_id='reconcile metadata')
+            bad_now = store.agy_get('result', session.sid, bad['result_id'])
+            good_now = store.agy_get('result', session.sid, good['result_id'])
+            assert bad_now['state'] == 'incomplete' and bad_now['residency'] == 'unknown'
+            assert bad_now['reason'].startswith('delivery metadata unavailable: ')
+            assert ('committed chunk manifest is missing' if fault == 'missing manifest' else
+                    'invalid committed chunk manifest') in bad_now['reason']
+            assert good_now['state'] == 'delivered' and good_now['proof']['delivered']
+            assert good_now['proof']['reconstructed_sha256'] == sha(b'b' * 14000)
+            compact = session.delivery.report(compact=True)
+            assert compact['required_incomplete'] and not compact['complete']
+            assert compact['incomplete_result_ids'] == [bad['result_id']]
+            assert compact['results'][0]['reason'] == bad_now['reason'] and 'proof' not in compact['results'][0]
+            hooks = store.agy_records('hook', session.sid)
+            assert all(hook['state'] == 'observed' for hook in hooks), hooks
+        finally:
+            store.db.close()
+    asyncio.run(scenario())
+
+
 def test_one_workflowy_injector_preserves_eager_and_lazy_lexical_arguments(tmp_path):
     async def scenario():
         rig = Harness(tmp_path)

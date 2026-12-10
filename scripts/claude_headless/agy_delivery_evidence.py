@@ -61,7 +61,8 @@ reordered step is refused. Other origins' frames are simply not this origin's.
 import hashlib
 import json
 
-from .agy_result_codec import (BEGIN, SOURCE_AUTHORITY, _end_marker, _error_line, _header,
+from .agy_result_codec import (BEGIN, BEGIN_V2, FRAME_VERSION, SOURCE_AUTHORITY, _HEX,
+                               _end_marker, _error_line, _header_v1, _header_v2,
                                _is_digest, _is_int, _validated_origin, render_chunks)
 
 USER_REQUEST_OPEN = "<USER_REQUEST>\n"
@@ -143,19 +144,49 @@ def _payloads(text, by_frame):
 #   id=opc-manager@result_frame,
 #   slice_labels=opc-manager,opc-conversation,
 #   kind=ast,
-#   comment=Identify exactly one whole codec-rendered BEGIN TOOL RESULT DATA frame of a given native session at the payload boundary. Parse all eleven header lines, re-render through the codec's _header and _end_marker, and check the body's byte length and digest. Anything else is not a frame; the App collapses only identified rows' text.,
+#   comment=Classify a whole session-bound v1 or v2 codec frame for display folding by canonical envelope and byte length plus the full v1 chunk digest or 64-bit v2 prefix; this is not original-backed delivery proof, and an unrecognized frame stays visible.,
 # ]
 def result_frame(text, native_session_id):
     """Classify one whole codec frame at the existing payload boundary, without reading delivery state.
 
-    Parsing never supplies a weaker grammar: the validated origin and range must re-render every
-    header line and the final marker exactly. The intervening body is data, including embedded
-    markers or wrapper tags. A failed candidate leaves the App's original metadata text visible.
+    Both versions require the canonical envelope and exact byte length. V1 checks its full
+    chunk digest; v2 checks only a 64-bit display prefix, not original identity or delivery.
+    Embedded markers are data. Failed candidates leave the original text visible.
     """
     if not isinstance(text, str):
         return None
     for payload in _payload_candidates(text):
         try:
+            if payload.startswith(BEGIN_V2 + "\n"):
+                line0, line1, rest = payload.split("\n", 2)
+                body, marker = rest.rsplit("\n", 1)
+                meta = json.loads(line1)
+                if not isinstance(meta, dict) or set(meta) != {"s", "c", "r", "t", "e", "i", "n", "b", "h"}:
+                    continue
+                index, count, bounds, prefix = meta["i"], meta["n"], meta["b"], meta["h"]
+                if (not _is_int(index) or not _is_int(count) or not isinstance(bounds, list)
+                        or len(bounds) != 3 or not all(_is_int(value) for value in bounds)
+                        or not isinstance(prefix, str) or len(prefix) != 16
+                        or not all(char in _HEX for char in prefix)):
+                    continue
+                start, end, source_bytes = bounds
+                origin = _validated_origin({
+                    "native_session_id": meta["s"], "tool_call_id": meta["c"],
+                    "result_id": meta["r"], "tool_name": meta["t"], "original_error": meta["e"],
+                    # Shape validation only: no authoritative source digest occurs in a v2 frame.
+                    "source_bytes": source_bytes, "source_sha256": "0" * 64, "context_epoch": 0,
+                })
+                if (origin["native_session_id"] != native_session_id or not 0 <= index < count
+                        or not 0 <= start < end <= source_bytes):
+                    continue
+                chunk = {"index": index, "start": start, "end": end, "sha256": prefix + "0" * 48}
+                if (line0 + "\n" + line1 != _header_v2(origin, chunk, count)
+                        or marker != _end_marker(origin["result_id"], index)):
+                    continue
+                raw = body.encode("utf-8")
+                if len(raw) == end - start and hashlib.sha256(raw).hexdigest()[:16] == prefix:
+                    return {"result_id": origin["result_id"], "index": index}
+                continue
             lines = payload.split("\n", 11)
             if len(lines) != 12 or lines[0] != BEGIN or lines[10] != SOURCE_AUTHORITY:
                 continue
@@ -183,7 +214,7 @@ def result_frame(text, native_session_id):
                     or not 0 <= start < end <= origin["source_bytes"] or not _is_digest(chunk_sha)):
                 continue
             chunk = {"index": index, "start": start, "end": end, "sha256": chunk_sha}
-            if (header != _header(origin, _error_line(origin["original_error"]), chunk, count)
+            if (header != _header_v1(origin, _error_line(origin["original_error"]), chunk, count)
                     or marker != _end_marker(origin["result_id"], index)):
                 continue
             raw = body.encode("utf-8")
@@ -252,11 +283,12 @@ def _invocation(row):
 #   id=opc@agy_delivery_evidence.verify_native_delivery,
 #   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Pure exact-range delivery proof over normalized native rows after a watermark; prefer typed payloads with a flagged USER_REQUEST wrapper fallback, distinguish acceptance from a later consuming invocation, and retain checkpoint and recovered-prefix evidence.,
+#   comment=Pure exact-range delivery proof over normalized native rows after a watermark for version=2 or legacy version=1 frames; prefer typed payloads with a flagged USER_REQUEST wrapper fallback, distinguish acceptance from a later consuming invocation, and retain checkpoint and recovered-prefix evidence.,
 # ]
-def verify_native_delivery(origin: dict, chunks: list[dict], rows: list[dict], after_step: int) -> dict:
-    """Return the ten-key proof described in the module docstring; never reads, waits or writes."""
-    frames = render_chunks(origin, chunks)  # one envelope definition; validates origin and manifest
+def verify_native_delivery(origin: dict, chunks: list[dict], rows: list[dict], after_step: int,
+                           *, version: int = FRAME_VERSION) -> dict:
+    """Prove exact v2 or legacy v1 delivery with full hashes; never reads, waits or writes."""
+    frames = render_chunks(origin, chunks, version=version)  # validates full origin and manifest hashes
     if not _is_int(after_step):
         raise ValueError("after_step must be an integer native step index")
     rows = _validated_rows(rows)
