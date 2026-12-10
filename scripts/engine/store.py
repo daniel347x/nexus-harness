@@ -18,7 +18,8 @@ What a caller learns:
   declared modules' prefixes: ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard), ``alloc_``, ``desk_``,
   ``msg_``, ``strand_``. Anything else is refused with ``WriteRefused`` and the transaction rolls back. A write
   whose modules all lie inside the open transaction's declared set nests into it as a child ``Tx`` scoped to
-  those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused.
+  those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused. A migration's
+  own steps, and only inside ``store.schema()``, may also drop its module's own prefixed tables and indexes.
 - ``store.read(sql, args)``: rows; a read never writes.
 - ``with store.read_snapshot() as snap:`` one read-only WAL snapshot across statements; nested snapshots join it,
   and one inside a write reads that transaction without ending it. Writes and once-only acts cannot enter a snapshot.
@@ -62,7 +63,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand", "dk", "prog")  # each writes only tables named "<module>_…"
 RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
@@ -122,12 +123,16 @@ MSG_KINDS: tuple = ("mail.sent", "mail.delivered", "mail.withdrawn", "mail.retur
                     "review_presentation_retry")
 # The strand's loss record: strand.recorded, written by the strand package alone.
 STRAND_KINDS: tuple = ("strand.recorded",)
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS
+# The program records' facts (W4-B §2.1): each written by the prog package alone, beside its own rows in one
+# transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
+PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
+                               "prog.seal_request_changed")
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + PROG_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
-                 **{k: ("strand",) for k in STRAND_KINDS}}
+                 **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("prog",) for k in PROG_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -147,6 +152,9 @@ _WRITES = {
     sqlite3.SQLITE_REINDEX: (0,),   # SQLite asks it of every index a CREATE INDEX builds
     sqlite3.SQLITE_ALTER_TABLE: (1,),
 }
+# A migration may drop only its own module-prefixed tables and indexes, and only inside Store.schema(): these actions
+# stay refused in every ordinary store.write() (the shipped tests pin that).
+_SCHEMA_WRITES = {sqlite3.SQLITE_DROP_TABLE: (0,), sqlite3.SQLITE_DROP_INDEX: (0, 1)}
 
 
 class StoreError(Exception):
@@ -155,6 +163,18 @@ class StoreError(Exception):
 
 class WriteRefused(StoreError):
     """A write outside the writing module's own tables, or any write through ``read``: nothing was written."""
+
+
+class ProgError(StoreError):
+    """The base of every ``engine.prog`` error (W4-B): the program records' domain failure, said plainly."""
+
+
+class ProgNotMigrated(ProgError):
+    """The program records are not migrated yet (``prog_meta['records_migrated_at']`` unset): every writer and every
+    replacement reader refuses with zero side effects (CLI exit 75, App HTTP 503), never an empty answer.
+
+    Defined here, not in ``engine.prog``, so ``Watches.step`` and ``MailWorker.deliver`` import it from
+    ``engine.store`` with no ``engine.prog`` import and no circular ``msg → prog`` import."""
 
 
 class OnceRefused(StoreError):
@@ -394,7 +414,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -410,6 +430,7 @@ class Store:
         self._tx: Tx | None = None
         self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
+        self._in_schema = False   # set only while Store.schema() applies a migration's steps
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
@@ -461,6 +482,7 @@ class Store:
         store._mode, store._denied, store._tx = _READ_ONLY, None, None
         store._read_tx = None
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
+        store._in_schema = False
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
         return store
@@ -518,9 +540,13 @@ class Store:
             with self.write(module) as tx:
                 row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
                 version = row[0] if row else 0
-                for step in steps[version:]:
-                    for statement in ([step] if isinstance(step, str) else step):
-                        tx.execute(statement)
+                self._in_schema = True
+                try:
+                    for step in steps[version:]:
+                        for statement in ([step] if isinstance(step, str) else step):
+                            tx.execute(statement)
+                finally:
+                    self._in_schema = False
                 if version < wanted:
                     self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
                               "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
@@ -722,8 +748,14 @@ class Store:
         if mode is _READ_ONLY:
             return self._deny("a read never writes")
         names = _WRITES.get(action)
+        if names is None and getattr(self, "_in_schema", False):
+            names = _SCHEMA_WRITES.get(action)
         if names is None:
             return self._deny("only inserts, updates, deletes and additive DDL on the module's own tables")
+        if (db_name == "temp" and getattr(self, "_in_schema", False)
+                and isinstance(arg1, str) and arg1.startswith("sqlite_")):
+            # SQLite's own temp-schema bookkeeping while a migration's ALTER TABLE renames a module table.
+            return sqlite3.SQLITE_OK
         if db_name not in (None, "main"):
             return self._deny(f"the store has one database (not {db_name})")
         args = (arg1, arg2)

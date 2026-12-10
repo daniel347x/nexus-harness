@@ -60,9 +60,10 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
-          "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
+          "msg": "msg", "strand": "strand", "prog": "prog"}  # engine/<package>/ → the module its code writes as
 # The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the mailbox's four
-# sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror pair ("msg", "desk"). No other
+# sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror pair ("msg", "desk"), then by
+# W4-B P1 with the program records' three pairs (its wait+wake transaction and its atomic four-module seal). No other
 # pair is declared; a unit adds its own pair only by landing it here.
 OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("strand", "msg"),
@@ -72,6 +73,9 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("msg", "seats"),
     ("sb", "msg"),
     ("alloc", "msg"),
+    ("prog", "msg"),
+    ("prog", "seats"),
+    ("prog", "dk"),
 })
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
@@ -1215,11 +1219,13 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1: the mailbox and the Strand own their code, and the allowlist is exactly the seven declared pairs."""
-    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
+    """§6.1: the mailbox, the Strand and the program records own their code, and the allowlist is exactly the ten
+    declared pairs (W4-B P1 added the program records' three)."""
+    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["prog"] == "prog"
     assert OUTBOX_WRITES == frozenset({
         ("strand", "msg"), ("desk", "msg"), ("msg", "desk"), ("seats", "msg"),
         ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
     })
 
 

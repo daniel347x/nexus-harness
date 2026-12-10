@@ -22,7 +22,9 @@ def test_the_launch_prompt_is_filled_from_the_role_template():
     first = fill(template, title="Allocator-001", predecessor=None)
     assert first == ("You are **Allocator-001**, Dan's allocator: your page is " + PAGE_SLOT +
                      ". Your predecessor: " + FIRST + ". Read your job page.")
-    predecessor = Tenure("allocator", 1, "Allocator-001", ALLOCATOR_ID, "claude", "[ap:9RVJM0]", 1.0)
+    predecessor = Tenure(scope="", role="allocator", number=1, sub_ordinal="", title="Allocator-001",
+                         session=ALLOCATOR_ID, backend="claude", page="[ap:9RVJM0]", dock_ap=None,
+                         record_dock_uuid=None, state="ended", started_at=1.0)
     later = fill(template, title="Allocator-002", predecessor=predecessor, carry="Two items wait; 5 runs.")
     assert later.startswith("You are **Allocator-002**, Dan's allocator: your page is {{new session page}}. "
                             "Your predecessor: Allocator-001 (page [ap:9RVJM0]).")
