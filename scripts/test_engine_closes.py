@@ -472,6 +472,52 @@ def test_async_pending_admissions_are_transport_pacing_not_persisted_slots():
     assert health_summary(store)["closes_in_flight"]["claude"] == 4 and len(door.futures) == 4
 
 
+@pytest.mark.parametrize("status", ["admitted", "already_closing"])
+@pytest.mark.parametrize("published_closing", [False, True])
+@pytest.mark.parametrize("requested_at", [None, T0 - 1])
+def test_prior_preemption_never_discards_a_readmitted_async_close_receipt(status, published_closing, requested_at):
+    """An unsettled explicit close cannot hide a lost receipt by automatic readmission in Step C."""
+    class Deferred(Actuator):
+        def __init__(self):
+            super().__init__()
+            self.futures = []
+        def begin_close(self, sid, **params):
+            self.calls.append((sid, params))
+            future = Future()
+            self.futures.append(future)
+            return future
+    card = close_card("cc-readmitted-future")
+    card["settled_since"] = None
+    store, meta, close, door = closer([card], actuator=Deferred())
+    row = admit(close, card["id"])
+    close._response(row, {"status": "preempted", "code": "close_preempted:held"}, T0)
+    card["close"] = {"state": "none", "generation": 1, "close_id": row["close_id"],
+                     "requested_at": requested_at, "preempted": "close_preempted:held"}
+    admit(close, card["id"], now=T0 + 1)
+    step(close, T0 + 1)  # Launch the new request before the old card is published.
+    assert len(door.calls) == 1 and len(close._pending) == 1
+    if published_closing:
+        current = copy.deepcopy(card)
+        current["close"] = {"state": "closing", "generation": 1, "close_id": row["close_id"],
+                            "requested_at": T0 + 1}
+        replace_card(store, current)
+        step(close, T0 + 2)
+        assert for_session(store, card["id"])[0]["state"] == "terminating"
+    replace_card(store, card)
+    key = (card["id"], 1)
+    future = close._pending[key]
+    step(close, T0 + 3)
+    assert close._pending.get(key) is future and not future.done()
+    assert for_session(store, card["id"])[0]["state"] == ("terminating" if published_closing else "admitted")
+    future.set_result({"status": status, "generation": 1, "close_id": row["close_id"]})
+    step(close, T0 + 4)
+    assert for_session(store, card["id"])[0]["state"] == "terminating"
+    assert close._pending == {} and len(door.calls) == 1
+    step(close, T0 + 5)  # The same stale card must remain harmless after consuming the receipt.
+    assert for_session(store, card["id"])[0]["state"] == "terminating"
+    assert len(door.calls) == 1
+
+
 def test_close_queries_never_ensure_or_write_even_before_the_schema(tmp_path):
     from engine.meta import closes
     path = tmp_path / FILE_NAME
@@ -1033,10 +1079,47 @@ def test_reconcile_accepts_only_pre_effect_nonclosing_preemption(effect, host_st
     store, meta, close, door = closer([card])
     row = _cas(store, admit(close, card["id"]), state="terminating", terminate_started_at=T0)
     card["close"] = {"state": host_state, "generation": 1, "close_id": row["close_id"],
-                     "preempted": "close_preempted:held", "effect_started": effect}
+                     "requested_at": T0, "preempted": "close_preempted:held", "effect_started": effect}
     replace_card(store, card)
     result = close._reconcile(row, meta._coverage(), T0 + 1)
     assert result["state"] == ("cancelled" if cancelled else "terminating")
+
+
+@pytest.mark.parametrize("state", ["admitted", "terminating"])
+@pytest.mark.parametrize("requested_at", [None, T0 - 1, T0, T0 + 1])
+def test_reconcile_preemption_witness_must_belong_to_the_current_admission(state, requested_at):
+    from engine.meta.closes import _cas
+    card = close_card("cc-attempt-evidence")
+    store, meta, close, door = closer([card])
+    row = admit(close, card["id"])
+    if state == "terminating":
+        row = _cas(store, row, state=state, terminate_started_at=T0)
+    card["close"] = {"state": "none", "generation": 1, "close_id": row["close_id"],
+                     "requested_at": requested_at, "preempted": "close_preempted:held"}
+    replace_card(store, card)
+    result = close._reconcile(row, meta._coverage(), T0 + 2)
+    fresh = requested_at is not None and requested_at >= T0
+    assert result["state"] == ("cancelled" if fresh else state)
+    if fresh:
+        assert result["finished_by"] == "preempted" and result["last_error"] == "close_preempted:held"
+
+
+@pytest.mark.parametrize("already_witnessed", [False, True])
+def test_reconcile_absence_takes_precedence_over_even_a_fresh_preemption(already_witnessed):
+    from engine.meta.closes import _cas
+    card = close_card("cc-absence-before-preemption")
+    store, meta, close, door = closer([card])
+    row = admit(close, card["id"])
+    if already_witnessed:
+        row = _cas(store, row, state="process_absent", absence_proved=1, process_absent_at=T0)
+    card["close"] = {"state": "none", "generation": 1, "close_id": row["close_id"],
+                     "requested_at": T0 + 1, "preempted": "close_preempted:held"}
+    card["process"].update(state="absent", absence_proved=True)
+    card["release"] = {"generation": 1, "outstanding": [], "released_at": T0 + 1}
+    replace_card(store, card)
+    result = close._reconcile(row, meta._coverage(), T0 + 2)
+    assert result["state"] == "released" and result["absence_proved"] == 1
+    assert result["last_error"] is None and result["finished_by"] != "preempted"
 
 
 @pytest.mark.parametrize("unknown_work", [False, True])
@@ -1380,6 +1463,78 @@ def test_joined_preempted_receipt_survives_an_intermediate_closing_publication(t
                 replace_card(store, host_card(host, session))
                 await joined_pass(host, close, now=T0 + 5)
                 assert for_session(store, card["id"])[0]["state"] == "released"
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("retry_mode", ["force", "operator", "handover", "automatic"])
+def test_joined_prior_preemption_cannot_cancel_readmission_queued_behind_four_slots(
+        tmp_path, monkeypatch, mode, retry_mode):
+    """Keep the actual old host card while the retried generation waits for a runtime slot."""
+    from engine.meta.closes import _cas
+    mode("group")
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, "queued retry after preemption")
+            mature(session)
+            full = [close_card(f"cc-occupied-{n}") for n in range(4)]
+            for busy in full:
+                busy["settled_since"] = None
+            card = host_card(host, session)
+            original = host.syncer.durable
+            entered, leave = asyncio.Event(), asyncio.Event()
+            async def fence(*args, **kwargs):
+                if kwargs.get("session") is session and session.record.get("close", {}).get("close_id"):
+                    entered.set()
+                    await leave.wait()
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(host.syncer, "durable", fence)
+            async with joined(host, monkeypatch, [*full, card]) as (store, meta, close, door, room):
+                admit(close, card["id"], mode="automatic")
+                await joined_pass(host, close)
+                await asyncio.wait_for(entered.wait(), 3)
+                session.record["holds"] = [sc.hold("stays", "first attempt hold", admitted_at=time.time(),
+                                                   admitted_by=decider("dan", "fixture"))]
+                leave.set()
+                await until(lambda: session.record.get("close", {}).get("preempted") is not None)
+                replace_card(store, host_card(host, session))
+                await settle_transport(host, close)
+                assert for_session(store, card["id"])[0]["state"] == "cancelled"
+                await until(lambda: not host.close_tasks and not session.writer_busy)
+                monkeypatch.setattr(host.syncer, "durable", original)
+                for busy in full:
+                    _cas(store, admit(close, busy["id"]), state="terminating", terminate_started_at=T0)
+                session.record["holds"] = []
+                mature(session)
+                session.settled_since = session.record["settled_since"]
+                session.update()
+                stale = host_card(host, session)
+                assert stale["close"]["state"] == "none" and stale["close"]["preempted"]
+                replace_card(store, stale)
+                # Production uses the same wall clock in both owners. Put this readmission
+                # strictly after the actual first host attempt, not the fixture's fixed T0.
+                retried = admit(close, card["id"], mode=retry_mode, dispatch=True, now=time.time())
+                assert retried["state"] == "admitted" and not close._pending
+                for offset in (1, 2, 3):
+                    await joined_pass(host, close, now=T0 + offset)
+                    [queued] = for_session(store, card["id"])
+                    assert queued["state"] == "admitted"
+                    assert queued["mode"] == retry_mode and queued["admitted_at"] == retried["admitted_at"]
+                    assert not close._pending and health_summary(store)["closes_in_flight"]["claude"] == 4
+                free = full[0]
+                free["process"].update(state="absent", absence_proved=True)
+                free["release"] = {"generation": 1, "outstanding": [], "released_at": T0 + 4}
+                replace_card(store, free)
+                dispatched = await joined_pass(host, close, now=T0 + 4)
+                assert dispatched["dispatched"] == 1 and (card["id"], 1) in close._pending
+                await settle_transport(host, close, now=T0 + 5)
+                await until(lambda: session.record.get("release", {}).get("released_at") is not None)
+                replace_card(store, host_card(host, session))
+                await joined_pass(host, close, now=T0 + 6)
+                [released] = for_session(store, card["id"])
+                assert released["state"] == "released" and released["generation"] == 1
+                assert released["mode"] == retry_mode and not close._pending
+                assert released["released_at"] is not None and released["release_outstanding"] == []
     asyncio.run(scenario())
 
 

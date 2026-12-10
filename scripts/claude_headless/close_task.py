@@ -123,10 +123,10 @@ def close_gate(session, mode, *, admitted=False):
 #   id=opc@close_task.preflight,
 #   slice_labels=opc-session-lifecycle,opc-host-core,
 #   kind=ast,
-#   comment=Before the first native effect recheck the fresh card with the canonical mode mapping and pure oracle. An effect, retained signal intent or Claude EOF makes escalation irrevocable; only a pre-effect refusal restores readiness and stamps preemption.,
+#   comment=Before the first native effect recheck the fresh card with the canonical mode mapping and pure oracle. An effect, retained signal intent or Claude EOF makes escalation irrevocable; a pre-effect refusal rolls back the unwritten channel control before returning typed preemption.,
 # ]
 def preflight(session):
-    """Gate only the first effect under command_lock; an irreversible close must finish escalating."""
+    """Gate the first effect under command_lock and roll back unwritten controls; irreversible work escalates."""
     closing = session.record.get('close') or {}
     if not closing.get('close_id'):
         return True
@@ -137,16 +137,48 @@ def preflight(session):
     gate = close_gate(session, closing['mode'], admitted=True)
     if gate['ok'] or closing['mode'] in ('force', 'final', 'setup_cleanup'):
         return True
-    code = 'close_preempted:' + gate['code']
-    closing['preempted'] = code
-    if not closing.get('effect_started'):
-        session.record['state'] = closing.get('prior_state', 'ready')
-        closing.update(state='none', step=None)
-    _save(session)
+    preempt(session, 'close_preempted:' + gate['code'])
+    return False
+
+
+# @beacon[
+#   id=opc@close_task.preempt,
+#   slice_labels=opc-session-lifecycle,opc-host-core,
+#   kind=ast,
+#   comment=Roll back one pre-effect close under command_lock: retire only its unwritten Claude end-session control and cache, restore readiness or the storage-release target, and resolve typed preemption before persisting the control and session together. Never used after a native effect.,
+# ]
+def preempt(session, code, *, closing=None, state=None):
+    """One rollback for preflight refusal and non-force writer failure, never an irreversible close."""
+    record = session.record
+    closing = closing if closing is not None else record['close']
+    closing.update(state='none', step=None, preempted=code)
+    record.update(close=closing, close_reason=None)
+    state = state if state is not None else closing.get('prior_state', 'ready')
+    if getattr(session, 'infrastructure_error', None):
+        record['state_before_infrastructure_error'] = state
+    else:
+        record['state'] = state
+    request_id = None
+    if not _neon(session):
+        process = session.process
+        end = getattr(process, 'end_request', None) or {}
+        request_id = getattr(session, '_close_control_id', None) or end.get('request_id')
+        if process is not None and hasattr(process, 'end_request'):
+            process.end_request = None
+        session._close_control_id = None
+        record['pending_control_requests'] = [
+            rid for rid in record.get('pending_control_requests') or () if rid != request_id]
     future = getattr(session, '_close_effect', None)
     if future is not None and not future.done():
         future.set_result('preempted')
-    return False
+    store = _store_of(session)
+    with _batch(store):
+        if request_id is not None and store is not None:
+            control = store.get('controls', session.sid, request_id)
+            if control is not None and control.get('status') == 'pending':
+                control.update(status='withheld', reason=code)
+                store.put('controls', session.sid, control, request_id)
+        _save(session)
 
 
 def effect_started(session, *, acknowledge=True):

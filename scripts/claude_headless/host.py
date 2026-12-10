@@ -1099,7 +1099,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One FIFO stdin writer retaining storage and permission fences. Engine closes resolve every withheld or failed effect: pre-effect non-force work returns typed preemption, while forced or irreversible closes escalate without fabricating EOF or bypassing durability for native writes. Legacy recovery stays unchanged.,
+    #   comment=One FIFO stdin writer retaining storage and permission fences. Pre-effect non-force closes retire their unwritten end-session control through the shared rollback before returning typed preemption; forced or irreversible failures escalate without fabricating EOF or bypassing durability. Legacy recovery stays unchanged.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -1133,8 +1133,9 @@ class NativeSession:
         a session whose facts warrant ready gets today's record update, the same call, fields and order.
 
         Engine close futures always resolve on withheld or failed input. Before any effect, non-force admission
-        returns typed durability preemption and restores readiness as its storage-release target. Forced or already
-        irreversible closes retain their identity and escalate directly; no native write bypasses the storage fence,
+        returns typed durability preemption, retires its unwritten channel control and restores readiness as its
+        storage-release target. Forced or already irreversible closes retain their identity and escalate directly;
+        no native write bypasses the storage fence,
         and a failed write never fabricates the journaled EOF event."""
         channel = getattr(self, 'on_channels', False)
         if channel:
@@ -1160,21 +1161,15 @@ class NativeSession:
                 return
             closing = copy.deepcopy(closing or self.record.get('close') or {})
             irreversible = closing.get('effect_started') or closing.get('signal_intents') or self.input_ended.is_set()
-            if irreversible or closing.get('mode') in ('force', 'final', 'setup_cleanup'):
-                self.record['close'] = closing
-                future.set_result('fallback_terminate')
-            else:
-                closing.update(state='none', step=None, preempted='close_preempted:durability_unavailable')
-                self.record.update(close=closing, close_reason=None,
-                                   state_before_infrastructure_error=readiness())
-                if not self.infrastructure_error:
-                    self.record['state'] = readiness()
-                if channel:
-                    self.process.end_request = None
-                future.set_result('preempted')
             # Resolve before any persistence: even a store that cannot write must not strand the waiter.
             try:
-                close_task._save(self)
+                if irreversible or closing.get('mode') in ('force', 'final', 'setup_cleanup'):
+                    self.record['close'] = closing
+                    future.set_result('fallback_terminate')
+                    close_task._save(self)
+                else:
+                    close_task.preempt(self, 'close_preempted:durability_unavailable',
+                                       closing=closing, state=readiness())
             except Exception:
                 self.record['incident_unpersisted'] = True
 

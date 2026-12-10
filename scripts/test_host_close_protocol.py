@@ -326,3 +326,121 @@ def test_claude_post_write_failure_resolves_without_fabricating_journaled_eof(tm
             await until(lambda: session.record.get('release', {}).get('released_at') is not None)
             await until(lambda: not host.close_tasks)
     asyncio.run(scenario())
+
+
+def assert_unwritten_close_rolled_back(session, code, request_id=None):
+    """Check live and persisted rollback, not just the caller's preempted receipt."""
+    assert session.process.end_request is None
+    assert getattr(session, '_close_control_id', None) is None
+    assert session.record['pending_control_requests'] == []
+    stored = session.store.get('sessions', session.sid)
+    assert stored['pending_control_requests'] == []
+    for record in (session.record, stored):
+        assert record['close']['state'] == 'none' and record['close']['step'] is None
+        assert record['close']['preempted'] == code
+        assert not record['close'].get('effect_started')
+    if request_id is not None:
+        control = session.store.get('controls', session.sid, request_id)
+        assert control['subtype'] == 'end_session' and control['status'] == 'withheld'
+    assert not session.input_ended.is_set() and session.process.returncode is None
+    assert not session.store.db.execute(
+        "SELECT 1 FROM events WHERE sid=? AND kind='stdin_closed'", (session.sid,)).fetchone()
+    assert not [frame for frame in seen(session)
+                if (frame.get('request') or {}).get('subtype') == 'end_session']
+
+
+@pytest.mark.parametrize('retry_mode', ['automatic', 'operator', 'handover', 'force'])
+@pytest.mark.parametrize('boundary', ['close_fence', 'end_fence'])
+def test_claude_pre_effect_preemption_rolls_back_control_and_allows_same_generation_retry(
+        tmp_path, monkeypatch, mode, retry_mode, boundary):
+    """Real channels: even preemption inside the durable write callback leaves a fresh close possible."""
+    from test_engine_closes import mature
+    mode('group')
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, 'preempt the unwritten close')
+            mature(session)
+            generation = session.generation
+            original = host.syncer.durable
+            entered, leave = asyncio.Event(), asyncio.Event()
+            request_ids = []
+            async def fence(*args, **kwargs):
+                if (kwargs.get('session') is session and session.record.get('close', {}).get('close_id')
+                        and (kwargs.get('intent') is not None) == (boundary == 'end_fence')):
+                    if session.process.end_request is not None:
+                        request_ids.append(session.process.end_request['request_id'])
+                    entered.set()
+                    await leave.wait()
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(host.syncer, 'durable', fence)
+            asked = asyncio.create_task(host.close_session(**request(session.record, 'automatic')))
+            await asyncio.wait_for(entered.wait(), 3)
+            session.record['holds'] = [hold('stays', 'late pre-effect hold', admitted_at=time.time(),
+                admitted_by={'kind': 'dan', 'ref': 'fixture', 'attested': False})]
+            session.update()
+            leave.set()
+            answer = await asyncio.wait_for(asked, 3)
+            assert answer['status'] == 'preempted' and answer['code'] == 'close_preempted:held'
+            await until(lambda: not host.close_tasks and not session.writer_busy)
+            assert_unwritten_close_rolled_back(session, answer['code'], request_ids[0] if request_ids else None)
+            assert len(request_ids) == int(boundary == 'end_fence')
+            monkeypatch.setattr(host.syncer, 'durable', original)
+            session.record['holds'] = []
+            mature(session)
+            session.settled_since = session.record['settled_since']
+            session.update()
+            gate = close_task.close_gate(session, 'automatic')
+            assert gate['ok'] is True, gate
+            retry = await asyncio.wait_for(host.close_session(**request(session.record, retry_mode)), 3)
+            assert retry['status'] == 'admitted' and session._close_effect.done()
+            await until(lambda: session.record.get('release', {}).get('released_at') is not None)
+            ends = [frame for frame in seen(session) if (frame.get('request') or {}).get('subtype') == 'end_session']
+            assert len(ends) == 1 and ends[0]['request_id'] not in request_ids
+            assert session.generation == generation and session.process.returncode is not None
+            assert session.record['release']['outstanding'] == []
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('retry_mode', ['automatic', 'operator', 'handover', 'force'])
+def test_claude_end_fence_storage_failure_retires_unwritten_control_before_retry(
+        tmp_path, monkeypatch, mode, retry_mode):
+    """The real non-force writer failure is recoverable on the same live channel generation."""
+    from test_engine_closes import mature
+    mode('group')
+    async def scenario():
+        async with hosted(tmp_path) as host:
+            session = await launch(host, tmp_path)
+            await send(session, 'fail the unwritten close fence')
+            mature(session)
+            generation = session.generation
+            original, request_ids = host.syncer.durable, []
+            async def failed_fence(*args, **kwargs):
+                if (kwargs.get('session') is session and kwargs.get('intent') is not None
+                        and session.record.get('close', {}).get('close_id')):
+                    request_ids.append(session.process.end_request['request_id'])
+                    raise OSError('host_durability_unhealthy: injected end fence failure')
+                return await original(*args, **kwargs)
+            monkeypatch.setattr(host.syncer, 'durable', failed_fence)
+            answer = await asyncio.wait_for(host.close_session(**request(session.record, 'operator')), 3)
+            assert answer['status'] == 'preempted' and answer['code'] == 'close_preempted:durability_unavailable'
+            await until(lambda: not host.close_tasks and not session.writer_busy)
+            assert len(request_ids) == 1 and session.infrastructure_error == 'OSError'
+            assert_unwritten_close_rolled_back(session, answer['code'], request_ids[0])
+            monkeypatch.setattr(host.syncer, 'durable', original)
+            session.clear_infrastructure_error('isolated end fence repaired')
+            await until(lambda: not session.collection_in_progress and not session.control_tasks
+                        and not session.record.get('pending_control_requests') and not session.writer_busy)
+            mature(session)
+            session.settled_since = session.record['settled_since']
+            session.update()
+            gate = close_task.close_gate(session, 'automatic')
+            assert gate['ok'] is True, gate
+            retry = await asyncio.wait_for(host.close_session(**request(session.record, retry_mode)), 3)
+            assert retry['status'] == 'admitted' and session._close_effect.done()
+            await until(lambda: session.record.get('release', {}).get('released_at') is not None)
+            ends = [frame for frame in seen(session) if (frame.get('request') or {}).get('subtype') == 'end_session']
+            assert len(ends) == 1 and ends[0]['request_id'] != request_ids[0]
+            assert session.generation == generation and session.process.returncode is not None
+            assert session.record['release']['outstanding'] == []
+    asyncio.run(scenario())

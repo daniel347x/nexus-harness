@@ -274,10 +274,10 @@ def project_assessment(assessment, rows):
 #   id=engine-meta-closes@Close,
 #   slice_labels=opc-session-lifecycle,opc-engine,
 #   kind=ast,
-#   comment=Own per-generation close admission reconciliation and release receipts. Re-admit cancelled automatic work through the fresh host gate, keep synchronous actuator RPCs outside write transactions, and count only terminating generations toward each runtime cap. Reads never ensure a schema.,
+#   comment=Own per-generation close admission reconciliation and release receipts. Re-admit through the fresh host gate without treating an earlier attempt as current preemption or discarding pending transport receipts; keep synchronous RPCs outside write transactions and count only terminating generations toward each runtime cap. Reads never ensure a schema.,
 # ]
 class Close:
-    """One durable authority; transport pacing lives only in this instance, never in another DB state."""
+    """One durable authority with attempt-qualified preemption; pending transport receipts retain custody."""
 
     ensure = staticmethod(ensure)
     list = staticmethod(list)
@@ -370,6 +370,7 @@ class Close:
         return [_row(r) for r in rows]
 
     def _reconcile(self, row, coverage, now):
+        """Reconcile exact-generation evidence; only this admission's host attempt can preempt it."""
         sid, generation = row["session_id"], row["generation"]
         source = index.session(self.store, sid)
         card = ((source or {}).get("facts") or {}).get("card1")
@@ -385,12 +386,23 @@ class Close:
             facts = source.get("facts") or {}
             same = _generation(card) == generation
             closing = card.get("close") or {}
+            release = _release(card, facts, generation)
+            process = card.get("process") or {}
+            absent = (same and (process.get("absence_proved") is True or
+                      process.get("state") in ("absent", "none") or bool(card.get("forgotten"))))
+            # release.previous is an exit checklist for that exact older generation.
+            absent = absent or (not same and release is not None)
+            requested_at = closing.get("requested_at")
+            # close_id identifies a generation, not a retry. The host's retained
+            # attempt timestamp must belong to this admission, and an outstanding
+            # dispatch owns its exact response even if a newer card is published first.
             if (same and not row["absence_proved"] and closing.get("close_id") == row["close_id"]
+                    and not absent and (sid, generation) not in self._pending
+                    and type(requested_at) in (int, float) and requested_at >= row["admitted_at"]
                     and closing.get("preempted") and not closing.get("effect_started")
                     and closing.get("state") != "closing"):
                 return _cas(self.store, row, state="cancelled", finished_by="preempted",
                             last_witness_at=now, last_error=closing["preempted"]) or row
-            release = _release(card, facts, generation)
             changes.update(last_witness_at=now, owner_uncertain=int((card.get("process") or {}).get("state") == "unknown"),
                            last_error="close_stuck:timeout_60s" if row["state"] == "close_stuck" else None)
             if not same and release is None:
@@ -399,11 +411,6 @@ class Close:
                 # A no-process OpenCode card says nothing about retirement of its shells.
                 changes["last_error"] = None
             else:
-                process = card.get("process") or {}
-                absent = (same and (process.get("absence_proved") is True or
-                          process.get("state") in ("absent", "none") or bool(card.get("forgotten"))))
-                # release.previous is an exit checklist for that exact older generation.
-                absent = absent or (not same and release is not None)
                 if absent:
                     changes.update(absence_proved=1, state="process_absent", last_error=None,
                                    process_absent_at=row["process_absent_at"] or now,
@@ -512,10 +519,10 @@ class Close:
     #   id=engine-meta-closes@Close.step,
     #   slice_labels=opc-session-lifecycle,opc-engine,
     #   kind=ast,
-    #   comment=Advance bounded close and candidate pages, including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Reconcile only pre-effect cancellation and exact release witnesses; pending receipts survive closing publications without rolling absence or timeout backward.,
+    #   comment=Advance bounded close and candidate pages including cancelled generations eligible for automatic readmission diagnostics or zero-slot seed readback. Reconcile only the current attempt's pre-effect cancellation and exact release witnesses; pending receipts take precedence over stale preemption cards without rolling absence or timeout backward.,
     # ]
     def step(self, *, now=None, host_health=None, read_watches=None):
-        """Level-triggered A–E pass; cancelled generations re-enter selection, not a permanent exemption."""
+        """Level-triggered A–E pass; stale prior-attempt cards never cancel queued work or pending receipts."""
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         index.ensure(self.store)
