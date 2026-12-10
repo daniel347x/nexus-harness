@@ -1010,7 +1010,7 @@ async def carry(args, wf, started, report, out=print):
                                 "(the current primary, an open sub-session, the 🔒 Seals Dock, ARCHIVES, Residue, the "
                                 "Board)"))
 
-    known = status.known_cores() | set(ledger.read())
+    known = (await status.program_cores()) | set(ledger.read())
     roots_cores = {sealed.core_of(block.records[i]) for i in find_roots(block, known)} - {None}
     from oc_pins import SessionPins
     from program_cards import ProgramCards

@@ -500,7 +500,7 @@ async def archive_batch(wf, args, export_pending):
 
     settings = cut.oc_history_settings.load()
     selected = await selected_cores(wf, args.program)
-    known = status.known_cores() if selected is None else selected
+    known = (await status.program_cores()) if selected is None else selected
     entries = ledger.read()
     open_cores = sorted(known - entries.keys())
     cards = ProgramCards().all(open_cores)

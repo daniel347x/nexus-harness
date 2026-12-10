@@ -423,11 +423,37 @@ def test_every_clone_is_accounted_even_when_one_prevents_parent_removal(clone):
     assert all(r["status"] == "kept" and "enclosing root kept" in r["detail"] for r in clones)
 
 
+def room_now(env):
+    """A real Room over this fake daemon as it is NOW: Room's inventory carries ``env.state['known']``, its records read
+    the current nodes and seal index, and a fresh program read answers for every AP-cored node."""
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    from engine.room import Room
+    import oc_common
+    import oc_seal_ledger
+    from fixtures.w1_fixtures import T0, make_meta_store
+    records = MemoryRecords()
+    for handle, node in env.wf.nodes.items():
+        core = oc_common.ap_core(node.get("name") or "") or oc_common.ap_core(handle)
+        if not core:
+            continue
+        records.roots[f"[ap:{core}]"] = {"id": handle, "name": node["name"], "note": node["note"],
+                                         "registry": [], "children": []}
+    records.seals = {f"[ap:{core}]": entry for core, entry in oc_seal_ledger.read().items()}
+    store = make_meta_store(programs=[
+        {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}}
+        for core in sorted(env.state.get("known", []))])
+    meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
+                                    "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
+                clock=lambda: T0)
+    return Room.over(store, meta=meta, clock=lambda: T0)
+
+
 @pytest.fixture
 def clone_env(env, monkeypatch):
     """Exercise actual evidence loading against the seal fake; never real Workflowy/hosts/Library."""
-    import oc_seal_status
-    monkeypatch.setattr(oc_seal_status, "known_cores", lambda: set(env.state.get("known", [])))
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(env)))
     monkeypatch.setattr(dev, "live_directories", lambda: env.state.get("live", []))
     original = env.wf.call
     calls = []
@@ -608,3 +634,12 @@ def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clo
     assert clone_env.run() == 0
     row = reply(capsys)["development_artifacts"]["paths"][0]
     assert row["clones"][0]["status"] == "kept" and "OTHER1" in row["clones"][0]["detail"]
+
+
+def test_clone_evidence_reads_room_programs_and_never_needs_known_cores(clone_env):
+    """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; the evidence's program inventory is
+    Room's paginated read, and the clone tests in this file read it through no known_cores patch at all."""
+    import asyncio
+    import oc_seal_status
+    assert hasattr(oc_seal_status, 'known_cores') is False
+    assert asyncio.run(oc_seal_status.program_cores()) == set(clone_env.state.get('known', []))

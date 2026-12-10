@@ -97,8 +97,9 @@ oc.sh export timer --install | --on | --off | --status
   marks each known program a line touches (a write whose target carries `#prog-root` adds a new program at once), and
   exports each one quiet for two minutes, or waiting fifteen. Only the records the journal names are rendered again; the
   README index, `CARD.md` and the artifacts every time. Once a night (the first tick at or after 03:00 Eastern) and on
-  `--sweep`: **the sweep** renders every live program found from the Library (`oc_seal_status.known_cores`: History's
-  units, stars, cards), skipping roots tagged `#git--none`, plus every exported Dock; rebuilds `STARRED.md` from the
+  `--sweep`: **the sweep** renders every live program Room's indexed inventory lists
+  (`oc_seal_status.program_cores`, sealed programs included), skipping roots tagged `#git--none`, plus every exported
+  Dock; rebuilds `STARRED.md` from the
   App's ★ and 📌 files; and spawns idle-priority `git gc --auto --quiet` after releasing `run.lock` (outside both
   `run.lock` and `writer.lock`). At the end of each run, when `view_repository` is configured and not paused,
   `publish_view` fast-forwards the read-only E: clone and writes `view_head`, `view_behind_s`, and `view_blocked` into

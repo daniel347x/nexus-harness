@@ -1028,11 +1028,11 @@ class Exporter:
 
     # ------------------------------------------------------------------ the nightly sweep
     async def discover(self) -> list[Unit]:
-        """Every live program from the Library (History's units, ★ and cards) with no tag, a root tagged #git--none
-        skipped; plus every Dock already exported."""
+        """Every live program Room's indexed inventory lists (sealed ones included: a sealed root not yet archived still
+        exports), a root tagged #git--none skipped; plus every Dock already exported."""
         import oc_seal_status
         found = []
-        for core in sorted(oc_seal_status.known_cores()):
+        for core in sorted(await oc_seal_status.program_cores(include_sealed=True)):
             root = await self.source.read_root(f"[ap:{core}]")
             if root.get("error") or root.get("archived") or not root.get("id"):
                 continue
