@@ -82,6 +82,13 @@ class SessionNotesStore(unittest.TestCase):
         # Versions are the stored (normalised) texts: the pre-normalisation submission is not a version now.
         assert {'one', 'two\nthree\nfour'} <= {v['text'] for v in store.note_versions(KEY)['versions']}
 
+    def test_an_unchanged_save_is_idempotent(self):
+        store = SessionNotes(clock=lambda: 1)
+        first = store.set_note(KEY, 'same text')
+        store.clock = lambda: 9
+        assert store.set_note(KEY, 'same text') == first  # pinned_at and noted both stay
+        assert store.note_versions(KEY)['current'] == 'same text'
+
     def test_the_limit_and_the_type(self):
         store = SessionNotes()
         store.set_note(KEY, 'x' * NOTE_LIMIT)
