@@ -88,8 +88,8 @@ def outcome(entry) -> str | None:
     return 'stopped' if entry.get('outcome') == 'stopped' else 'completed'
 
 
-def latest() -> dict[str, dict]:
-    """Read the Library index, latest line in file order winning (not the largest clock); reopen lines kept."""
+def _entries() -> dict[str, dict]:
+    """The shared mtime/size-cached entries (path identity included); callers copy what they hand out."""
     global _cache_path, _cache_stamp, _cache
     path = Path(oc_history_settings.load().mark_path('seals'))
     with _lock:
@@ -98,7 +98,7 @@ def latest() -> dict[str, dict]:
             stamp = (stat.st_mtime_ns, stat.st_size)
         except OSError:
             _cache_path, _cache_stamp, _cache = path, None, {}
-            return {}
+            return _cache
         if path != _cache_path or stamp != _cache_stamp:
             entries = {}
             try:
@@ -113,4 +113,21 @@ def latest() -> dict[str, dict]:
             except (OSError, ValueError):
                 entries = {}
             _cache_path, _cache_stamp, _cache = path, stamp, entries
-        return {core: dict(entry) for core, entry in _cache.items()}
+        return _cache
+
+
+def latest() -> dict[str, dict]:
+    """Read the Library index, latest line in file order winning (not the largest clock); reopen lines kept."""
+    return {core: dict(entry) for core, entry in _entries().items()}
+
+
+# @beacon[
+#   id=opc-history@oc_seal_ledger.get,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=One core's latest seal-index line from the same reader cache latest() uses (a copy, never all entries): a single-program read pays no 770-entry copy. Reopen lines kept; latest() and read() are unchanged.,
+# ]
+def get(core: str) -> dict | None:
+    """One core's latest line (a copy), or None; shares ``latest()``'s cache and invalidation."""
+    entry = _entries().get(core)
+    return dict(entry) if entry is not None else None

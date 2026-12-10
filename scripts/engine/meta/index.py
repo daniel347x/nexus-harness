@@ -313,6 +313,41 @@ def legs(store, program: str) -> list[dict]:
                                    (program,))]
 
 
+def legs_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed leg grouped by program, each program's in ``legs()``' own order, from one read (a listing's
+    batch, never one query per program)."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, "SELECT * FROM meta_legs WHERE program IS NOT NULL ORDER BY program, dispatched_at, socket"):
+        out.setdefault(r["program"], []).append(_row(r))
+    return out
+
+
+_SESSION_LIST_COLUMNS = ("id", "backend", "program", "socket", "parent", "kind", "role", "place", "line", "leg",
+                         "title", "created", "recency", "phase", "phase_at", "archived", "busy", "facts",
+                         "updated_at", "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason")
+
+
+def sessions_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed session with a program grouped by that handle, each program's in ``sessions(program=)``' own
+    order, from one read of only the columns a program view reads."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, f"SELECT {','.join(_SESSION_LIST_COLUMNS)} FROM meta_sessions "
+                          "WHERE program IS NOT NULL ORDER BY program"):
+        out.setdefault(r["program"], []).append(_row(r))
+    for rows in out.values():          # the per-program order sessions(program=) answers with: age desc, id desc
+        rows.sort(key=lambda r: r["id"], reverse=True)
+        rows.sort(key=lambda r: -(r["recency"] if r.get("recency") is not None else (r.get("created") or 0)))
+    return out
+
+
+def tenures_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed tenure grouped by program, each program's in ``tenures()``' own number order, from one read."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, "SELECT * FROM meta_tenures ORDER BY program, number"):
+        out.setdefault(r["program"], []).append(dict(r))
+    return out
+
+
 def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:
     """Legs in ``statuses`` whose status was never taken from their socket's note (``noted`` NULL), newest first, at
     most ``limit``, none named in ``skip``: the step's rehydration reads them (``Meta._rehydrate``)."""
