@@ -130,15 +130,16 @@ def read_look(store, program):
 
 # @beacon[
 #   id=engine-alloc@Allocator,
-#   slice_labels=opc-allocator,opc-engine,
+#   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Own allocator policy and look writes with codecs, version CAS and event receipts. File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
+#   comment=Own allocator policy and look writes with codecs, version CAS and event receipts, plus the Allocator-owned policy and message outbox (set_policy_and_notify) in one literal ("alloc", "msg") transaction. File and memory factories keep engine storage opening inside this package, separate from callers' operational SQLite journals. Readers never initialize schema or scrape legacy records.,
 # ]
 class Allocator:
     """The sole writer of allocator policy and observed look closures."""
 
-    def __init__(self, store):
+    def __init__(self, store, *, mail=None):
         self.store = store
+        self.mail = mail
         ensure(store)
 
     @classmethod
@@ -156,6 +157,20 @@ class Allocator:
     def set_policy(self, program, *, state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
                    role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(), lines_cap=UNSET,
                    line_summary=UNSET, source, updated_by, expect_version=None, now=None):
+        """Write one policy change in its own ``alloc`` transaction; → the stored row."""
+        with self.store.write("alloc") as tx:
+            return self._apply_policy_in_tx(
+                tx, program, state=state, closed_families=closed_families, add_closed=add_closed,
+                remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
+                extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
+                line_summary=line_summary, source=source, updated_by=updated_by,
+                expect_version=expect_version, now=now)
+
+    def _apply_policy_in_tx(self, tx, program, *, state=UNSET, closed_families=UNSET, add_closed=(),
+                            remove_closed=(), role_seats=UNSET, set_seats=None, extra_seats=UNSET,
+                            add_extra=(), lines_cap=UNSET, line_summary=UNSET, source, updated_by,
+                            expect_version=None, now=None):
+        """Apply one validated policy change on the caller's open transaction and journal its event."""
         program = canonical_program(program)
         if source not in SOURCES:
             raise ValueError(f"unknown policy source: {source}")
@@ -164,45 +179,83 @@ class Allocator:
         at = _number(time.time() if now is None else now, "now")
         added = _strings(add_closed, "add_closed", allowed=FAMILIES)
         removed = _strings(remove_closed, "remove_closed", allowed=FAMILIES)
-        with self.store.write("alloc") as tx:
-            old = read_policy(self.store, program)
-            version = old["version"] if old else 0
-            if expect_version is not None and expect_version != version:
-                raise ConflictError(f"{program}: expected version {expect_version}, found {version}")
-            row = dict(old or {"program": program, "state": "active", "closed_families": [], "role_seats": {},
-                               "extra_seats": [], "lines_cap": None, "line_summary": None})
-            for key, value in (("state", state), ("closed_families", closed_families), ("role_seats", role_seats),
-                               ("extra_seats", extra_seats), ("lines_cap", lines_cap), ("line_summary", line_summary)):
-                if value is not UNSET:
-                    row[key] = value
-            if row["state"] not in STATES:
-                raise ValueError(f"unknown policy state: {row['state']}")
-            row["closed_families"] = sorted((set(_strings(row["closed_families"], "closed_families",
-                                                         allowed=FAMILIES)) | set(added)) - set(removed))
-            row["role_seats"] = _seats({**_seats(row["role_seats"]), **_seats(set_seats or {})})
-            row["extra_seats"] = sorted(set(_strings(row["extra_seats"], "extra_seats"))
-                                        | set(_strings(add_extra, "add_extra")))
-            cap = row["lines_cap"]
-            if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
-                raise ValueError("lines_cap must be a nonnegative integer or null")
-            if row["line_summary"] is not None and not isinstance(row["line_summary"], str):
-                raise ValueError("line_summary must be text or null")
-            row.update(source=source, updated_by=updated_by, updated_at=at, version=version + 1)
-            keys = tuple(row)
-            values = tuple(_dump(row[k]) if k in JSON_FIELDS else row[k] for k in keys)
-            if old:
-                changed = tx.execute("UPDATE alloc_program_policy SET "
-                    + ",".join(f"{k}=?" for k in keys if k != "program")
-                    + " WHERE program=? AND version=?",
-                    tuple(v for k, v in zip(keys, values) if k != "program") + (program, version)).rowcount
-                if changed != 1:
-                    raise ConflictError(f"{program}: policy changed before update")
-            else:
-                tx.execute(f"INSERT INTO alloc_program_policy ({','.join(keys)}) "
-                           f"VALUES ({','.join('?' for _ in keys)})", values)
-            tx.event("alloc.policy_changed", at=at, program=program, subject=program,
-                     before=old, policy=row)
+        old = read_policy(self.store, program)
+        version = old["version"] if old else 0
+        if expect_version is not None and expect_version != version:
+            raise ConflictError(f"{program}: expected version {expect_version}, found {version}")
+        row = dict(old or {"program": program, "state": "active", "closed_families": [], "role_seats": {},
+                           "extra_seats": [], "lines_cap": None, "line_summary": None})
+        for key, value in (("state", state), ("closed_families", closed_families), ("role_seats", role_seats),
+                           ("extra_seats", extra_seats), ("lines_cap", lines_cap), ("line_summary", line_summary)):
+            if value is not UNSET:
+                row[key] = value
+        if row["state"] not in STATES:
+            raise ValueError(f"unknown policy state: {row['state']}")
+        row["closed_families"] = sorted((set(_strings(row["closed_families"], "closed_families",
+                                                     allowed=FAMILIES)) | set(added)) - set(removed))
+        row["role_seats"] = _seats({**_seats(row["role_seats"]), **_seats(set_seats or {})})
+        row["extra_seats"] = sorted(set(_strings(row["extra_seats"], "extra_seats"))
+                                    | set(_strings(add_extra, "add_extra")))
+        cap = row["lines_cap"]
+        if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
+            raise ValueError("lines_cap must be a nonnegative integer or null")
+        if row["line_summary"] is not None and not isinstance(row["line_summary"], str):
+            raise ValueError("line_summary must be text or null")
+        row.update(source=source, updated_by=updated_by, updated_at=at, version=version + 1)
+        keys = tuple(row)
+        values = tuple(_dump(row[k]) if k in JSON_FIELDS else row[k] for k in keys)
+        if old:
+            changed = tx.execute("UPDATE alloc_program_policy SET "
+                + ",".join(f"{k}=?" for k in keys if k != "program")
+                + " WHERE program=? AND version=?",
+                tuple(v for k, v in zip(keys, values) if k != "program") + (program, version)).rowcount
+            if changed != 1:
+                raise ConflictError(f"{program}: policy changed before update")
+        else:
+            tx.execute(f"INSERT INTO alloc_program_policy ({','.join(keys)}) "
+                       f"VALUES ({','.join('?' for _ in keys)})", values)
+        tx.event("alloc.policy_changed", at=at, program=program, subject=program, before=old, policy=row,
+                 module="alloc")
         return row
+
+    # @beacon[
+    #   id=engine-alloc@Allocator.set_policy_and_notify,
+    #   slice_labels=opc-allocator,opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Commit one allocator policy change and its program message in ONE literal ("alloc", "msg") outbox transaction behind Mail.require_live: the policy row and Mail.send(tx=tx) land together and any failure rolls both tables back.,
+    # ]
+    def set_policy_and_notify(self, program, *, message_body: str, message_key: str,
+                              kind: str = "steer", when: str = "now",
+                              sender: str = "role:allocator", sender_actor: str = "allocator",
+                              sender_class: str = "standing_role", author_kind: str = "agent_steer",
+                              authority: str = "system", policy_kinds=(),
+                              mail=None,
+                              state=UNSET, closed_families=UNSET, add_closed=(), remove_closed=(),
+                              role_seats=UNSET, set_seats=None, extra_seats=UNSET, add_extra=(),
+                              lines_cap=UNSET, line_summary=UNSET,
+                              source, updated_by, expect_version=None, now=None) -> tuple[dict, dict]:
+        """Write one policy change and enqueue its program message atomically; → (policy row, message row)."""
+        mail_obj = mail if mail is not None else self.mail
+        if mail_obj is None:
+            from ..msg import Mail
+            from ..seats import Seats
+            Mail.ensure(self.store)
+            mail_obj = Mail(self.store, Seats(self.store))
+        mail_obj.require_live()
+        prog = canonical_program(program)
+        with self.store.write(("alloc", "msg")) as tx:
+            policy = self._apply_policy_in_tx(
+                tx, prog, state=state, closed_families=closed_families, add_closed=add_closed,
+                remove_closed=remove_closed, role_seats=role_seats, set_seats=set_seats,
+                extra_seats=extra_seats, add_extra=add_extra, lines_cap=lines_cap,
+                line_summary=line_summary, source=source, updated_by=updated_by,
+                expect_version=expect_version, now=now)
+            message = mail_obj.send(
+                key=message_key, kind=kind, when=when, sender=sender, recipient=f"program:{prog}",
+                program=prog, body=message_body, authority=authority, sender_actor=sender_actor,
+                sender_class=sender_class, author_kind=author_kind, policy_kinds=policy_kinds,
+                wake_landed=False, tx=tx)
+            return policy, message
 
     def record_look(self, scope, *, hard_accounts, closed_routes, watch_accounts, look_at, expect_version=None):
         scope = _scope(scope)

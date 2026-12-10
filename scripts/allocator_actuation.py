@@ -23,10 +23,12 @@ prompt, rate limit, session control or real launch path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -210,34 +212,66 @@ def policy_receipt(handle, change, message, delivery, *, test=False) -> dict:
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Sends one formatted message as Seat allocator through the registry-resolved steer command with --allocator; preserves exact receipts and never resends. A confirmed delivery also writes alloc_program_policy through the Allocator, so a refused policy write is reported after the send, never retried as a resend. _steer_receipt parses both compact and legacy steer receipts and classifies backend across Claude (cc-), Antigravity/Neon (agy-), and OpenCode (ses_) via rules.backend_of.,
+#   comment=Commits one allocator decision's policy change and its Mail steer together through Allocator.set_policy_and_notify (one literal ("alloc", "msg") outbox transaction, Mail.require_live first): no subprocess steer, no native message write and no post-send policy receipt; a StoreError or MailNotLive propagates with both tables rolled back, and the receipt reports the message pending.,
 # ]
 def send_steer(program, decision, *, test=False, record=True) -> dict:
-    """Send once as Seat allocator with --allocator, never with a borrowed session identity.
+    """Commit one allocator decision's policy and its message through the Allocator's atomic outbox.
 
-    sent_at is the UTC command-submission time when a receipt confirms acceptance;
-    started_at and finished_at bound the actual send. The textual steer command
-    does not print the host's exact UTC send timestamp. A queued receipt proves
-    acceptance, not that the Conductor has read it. stdout retains every byte of
-    the command's printed labelled message and receipt; a record failure is
-    separate from delivery. Timeouts preserve any output already received.
-    The delivered change also reaches alloc_program_policy (source allocator_seat); its line form
-    is kept as display text only, and a policy failure is reported beside a delivered receipt.
+    The message and its policy row follow the same change mapping, so a steer can never leave
+    without its policy row (or the reverse). There is no launcher subprocess and no second
+    post-send commit; a refused mailbox or a failed write rolls both tables back and raises.
+    ``test`` enqueues the steer only, leaving the policy untouched. ``record`` is accepted for
+    callers' compatibility; the one transaction already records the decision.
     """
     from oc_allocator_loop import compose_steer
     handle, _ = _program(program)
     change = _change(program, decision)
     message = ("TEST: no action needed\n" if test else "") + compose_steer(change)
-    result = _invoke(["steer", handle, "--allocator", "--asks", "--file", "-"] + (["--record"] if record else []), message)
-    result.update(_steer_receipt(result, record))
-    result.update(program=handle, message=message, test=test,
-                  sent_at=result["started_at"] if result["delivery_state"] in
-                  ("delivered", "acknowledged", "queued", "pending", "accepted") else None,
-                  sent_at_basis="UTC command submission time; the host's exact send time is not printed")
-    result.update(policy_receipt(handle, change, message, result, test=test))
-    if result.get("policy_error"):
-        result["error"] = "; ".join(part for part in (result.get("error"), result["policy_error"]) if part)
-    return result
+    fields = {"line_summary": message}
+    if change.get("verb") == "pause":
+        fields["state"] = "paused"
+    else:
+        fields["state"] = "active"
+    if "lines" in change:
+        fields["lines_cap"] = int(change["lines"])
+    seats = {}
+    for roles, chosen in (change.get("seats") or {}).items():
+        rows = chosen if isinstance(chosen, list) else [chosen]
+        agent = next((str(row.get("agent")) for row in rows
+                      if isinstance(row, dict) and row.get("agent")), None)
+        if agent:
+            for role in (part.strip() for part in str(roles).split(",")):
+                if role:
+                    seats[role] = agent
+    if change.get("conductor"):
+        seats["conductor"] = str(change["conductor"])
+    if seats:
+        fields["set_seats"] = seats
+    msg_key = (f"alloc:seat:{handle}:"
+               f"{hashlib.sha256(message.encode('utf-8')).hexdigest()[:12]}:{int(time.time() * 1000)}")
+    from engine.alloc import Allocator
+    with Allocator.open() as alloc:
+        if test:
+            mail = alloc.mail
+            if mail is None:
+                from engine.msg import Mail
+                from engine.seats import Seats
+                Mail.ensure(alloc.store)
+                mail = Mail(alloc.store, Seats(alloc.store))
+            mail.require_live()
+            msg = mail.send(key=msg_key, kind="steer", when="now", sender="role:allocator",
+                            recipient=f"program:{handle}", program=handle, body=message,
+                            authority="system", sender_actor="allocator", sender_class="standing_role",
+                            author_kind="agent_steer", wake_landed=False)
+            policy = None
+        else:
+            policy, msg = alloc.set_policy_and_notify(
+                handle, message_body=message, message_key=msg_key, kind="steer", when="now",
+                source="allocator_seat", updated_by="allocator_seat", **fields)
+    return {"exit_code": 0, "delivery_state": "pending", "program": handle, "message": message,
+            "mail_id": f"M-{msg['id']}", "message_id": msg["id"],
+            "policy_state": "not requested" if test else "written", "policy": policy,
+            "test": test, "sent_at": _utc(), "record": bool(record)}
 
 
 def _role(row) -> tuple[str, str]:

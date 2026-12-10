@@ -17,13 +17,15 @@ their notices, and both restarts (`--warm` and the guarded one) hand the daemon 
 (opencode_server.replace_service), which keeps the shells and their notices; a crash, a reboot, and a restart whose
 handoff was unavailable still end them and hold the notice.
 
-One sweep finds both from OpenCode's own records and sends each owner one notice, as the lost completion would have
-woken it: the live job list (`GET /api/experimental/job`: a shell job settled but never notified, `cancelled` while
-its durable row still says `running`) and the inbox (`session_inbox`: a held background-shell notice on an idle
-session). It is cause-agnostic: whatever ended the shells, the evidence is the same. A durable ledger keyed by the
-job id (the same id in both records) wakes each loss once, and every notice carries a caller-chosen native msg_ id
-recorded before it is sent, so a lost reply is resent with the same id and never delivered twice. Unreadable
-evidence means no action. Delivery is OpenCode's own prompt route; nothing is killed, restarted or replayed.
+One sweep finds both from OpenCode's own records and wakes each owner once, as the lost completion would have: the
+live job list (`GET /api/experimental/job`: a shell job settled but never notified, `cancelled` while its durable row
+still says `running`) and the inbox (`session_inbox`: a held background-shell notice on an idle session). It is
+cause-agnostic: whatever ended the shells, the evidence is the same. The engine store is the one record: each loss is
+a `strand_losses` row and each owner's notice is a pending `msg_messages` row committed with it in ONE
+`("strand", "msg")` outbox transaction, so a repeat sweep finds the jobs already recorded and wakes nobody twice;
+any failure rolls both tables back. The sweep refuses to act until the mailbox authority is live
+(`Mail.require_live`; the CLI exits 75 before that). Unreadable evidence means no action. Delivery is the mailbox's;
+nothing is killed, restarted or replayed.
 
     oc.sh strands                 # report: background work OpenCode ended without telling its owner (read-only)
     oc.sh strands --wake          # the sweep: notify each owner once (what the timer and the restart scripts run)
@@ -32,26 +34,23 @@ evidence means no action. Delivery is OpenCode's own prompt route; nothing is ki
 
 restart_oc_server.sh runs the sweep itself after a config reload and after every restart (after_lifecycle), so a
 planned restart wakes its strands at once; the timer covers everything else (a crash, a delayed location teardown).
-A normal sweep prints nothing; each notice sent prints one line. State: ~/.local/state/opencode-companion/strands/.
+A normal sweep prints nothing; each notice sent prints one line. State: ~/.local/state/opencode-companion/strands/ (the detector's last.json only).
 """
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
-import fcntl
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
 import sys
 import time
-from typing import Callable, Iterator
-import urllib.error
+from typing import Callable
 from zoneinfo import ZoneInfo
 
 sys.dont_write_bytecode = True
@@ -71,7 +70,7 @@ EASTERN = ZoneInfo("America/New_York")
 
 
 def _is_connection_refused(error: BaseException | None) -> bool:
-    """True when an exception or its wrapped urllib/cause chain is ECONNREFUSED."""
+    """True when an exception or its wrapped cause chain is ECONNREFUSED."""
     seen: set[int] = set()
     cur: object = error
     while cur is not None and id(cur) not in seen:
@@ -188,13 +187,6 @@ def busy_sessions(get: Callable) -> set[str]:
     return {row["id"] for row in rows if row.get("id")}
 
 
-def message_id(now_ms: float) -> str:
-    """A native msg_ id chosen before the send (oc_client.new_message_id: OpenCode's ascending form), so a resend
-    after a lost reply is the same input, admitted once."""
-    from oc_client import new_message_id
-    return new_message_id(now_ms)
-
-
 def clock(ms: float) -> str:
     return datetime.fromtimestamp(ms / 1000, EASTERN).strftime("%H:%M %Z")
 
@@ -228,74 +220,12 @@ def compose(losses: list[Loss]) -> str:
     return "\n".join(lines)
 
 
-class Ledger:
-    """The sweep's durable memory: every loss it has seen (by job id) and every notice it has sent (by msg_ id).
-    Written atomically (temp file, fsync, rename) before each send, under the caller's flock."""
-
-    def __init__(self, path: Path, data: dict | None = None):
-        self.path = path
-        self.data = data or {"version": 1, "entries": {}, "wakes": {}}
-
-    @classmethod
-    def load(cls, path: Path) -> "Ledger | None":
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
-            data = None
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict) or not isinstance(data.get("wakes"), dict):
-            raise Unreadable(f"strand ledger {path} is damaged; move it aside to start a new one")
-        return cls(path, data)
-
-    @property
-    def entries(self) -> dict:
-        return self.data["entries"]
-
-    @property
-    def wakes(self) -> dict:
-        return self.data["wakes"]
-
-    def save(self) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        with tmp.open("w", encoding="utf-8") as handle:
-            json.dump(self.data, handle, indent=1, sort_keys=True)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
-        directory = os.open(self.path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-
-    def note(self, loss: Loss, status: str, now_ms: float, wake: str | None = None) -> None:
-        self.entries[loss.key] = {"session": loss.session, "cause": loss.cause, "status": status,
-                                  "at": loss.at_ms, "noted": int(now_ms), **({"wake": wake} if wake else {})}
-
-    def prune(self, present: set[str], now_ms: float) -> None:
-        """Forget entries whose evidence is gone and that are older than KEEP_S, and settled notices as old."""
-        for key in [k for k, e in self.entries.items() if k not in present and now_ms - e.get("noted", 0) > KEEP_S * 1000]:
-            del self.entries[key]
-        for mid in [m for m, w in self.wakes.items() if w.get("status") != "pending"
-                    and now_ms - w.get("sent", 0) > KEEP_S * 1000]:
-            del self.wakes[mid]
-
-
-@contextmanager
-def locked(state: Path) -> Iterator[None]:
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / "ledger.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
 class OpenCode:
     """The sweep's whole contact with OpenCode, injectable for tests."""
 
     def __init__(self, db: Path | None = None):
-        from oc_client import oc_get, oc_prompt, prompt_evidence
-        self.get, self._prompt, self._evidence = oc_get, oc_prompt, prompt_evidence
+        from oc_client import oc_get
+        self.get = oc_get
         self.db = db or opencode_db()
 
     def losses(self, now_ms: float, grace_s: float) -> list[Loss]:
@@ -303,30 +233,6 @@ class OpenCode:
 
     def busy(self) -> set[str]:
         return busy_sessions(self.get)
-
-    def send(self, sid: str, text: str, mid: str) -> str:
-        """delivered (durably admitted under our id: an idle session runs it, a busy one takes it at its next step;
-        the first admission of an id wins, so a resend is never a second input) · gone (no such session) · failed.
-        The notice carries its send stamp (kind restart, sender oc_strands) in the prompt's metadata."""
-        import oc_stamp
-        stamp, _ = oc_stamp.send_stamp(kind="restart", sender="oc_strands", sender_kind="script")
-        try:
-            code, item = self._prompt(sid, text, delivery="steer", id=mid, metadata={"stamp": stamp})
-        except (OSError, urllib.error.URLError, TimeoutError):
-            return "failed"
-        if code == 404:
-            return "gone"
-        if code != 200 or not isinstance(item, dict) or item.get("id") != mid:
-            return "failed"
-        return "delivered"
-
-    def evidence(self, sid: str, mid: str) -> str:
-        try:
-            state, _ = self._evidence(sid, mid)
-        except Exception:  # noqa: BLE001
-            return "unknown"
-        return state
-
 
 @dataclass
 class Report:
@@ -338,76 +244,80 @@ class Report:
 
 # @beacon[
 #   id=oc-strands@sweep,
-#   slice_labels=opc-basic,opc-data-map,
+#   slice_labels=opc-basic,opc-data-map,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Run one oc-strands pass over OpenCode sessions: settles earlier wake ledger entries, detects lost-shell sessions from Room and held_notices, records wake messages in strands/ledger.json before sending, reconciles by exact message id, and writes strands/last.json (report-only when wake=False).,
+#   comment=Run one oc-strands pass over OpenCode sessions: detects lost-shell sessions from the job list, held_notices and Room's busy sessions, then records each owner's losses and one notice in ONE atomic ("strand", "msg") outbox transaction through Strand.record_losses_and_notify behind Mail.require_live (idempotent by job key, zero orphans on failure), and writes strands/last.json (report-only when wake=False).,
 # ]
 def sweep(*, wake: bool = True, quiet: bool = False, out: Callable[[str], None] = print,
           opencode: OpenCode | None = None, now: Callable[[], float] = time.time, state: Path = STATE,
           grace_s: float = GRACE_S, baseline_all: bool = False) -> Report:
-    """One pass. Report-only (wake=False) reads and writes nothing. With wake: settle earlier notices by their exact
-    id (resending a missing one with the same id), then send each owner of new losses one notice. A reload loss is
+    """One pass. Report-only (wake=False) writes no engine row. With wake: refuse until Mail is live, then commit
+    each owner's new losses and their one notice in ONE ("strand", "msg") outbox transaction. A reload loss is
     delivered whatever the owner is doing (a busy session reads it at its next step, as the lost notice would have
     been); a held restart notice needs a wake only when its owner is idle (a busy one drains its own inbox). With no
-    ledger yet, losses older than FIRST_RUN_FRESH_S (all of them with baseline_all) are recorded as found, not sent."""
+    recorded loss yet, losses older than FIRST_RUN_FRESH_S (all of them with baseline_all) are recorded as found,
+    not sent."""
     opencode = opencode or OpenCode()
-    now_ms = now() * 1000
+    now_s = float(now())
+    now_ms = now_s * 1000
     losses = opencode.losses(now_ms, grace_s)
     if not wake:
         return Report(losses, [])
-    with locked(state):
-        ledger = Ledger.load(state / "ledger.json")
-        first = ledger is None
-        ledger = ledger or Ledger(state / "ledger.json")
+    from engine.msg import Mail
+    from engine.seats import Seats
+    from engine.store import Store
+    from engine.strand import Strand
+    with Store.open() as store:
+        Mail.ensure(store)
+        Strand.ensure(store)
+        mail = Mail(store, Seats(store), clock=now)
+        mail.require_live()
+        strand = Strand(store, mail=mail, clock=now)
+        known = {row["job"] for row in store.read("SELECT job FROM strand_losses")}
+        first = not known
         report = Report(losses, [], first_run=first)
-        for mid, notice in list(ledger.wakes.items()):
-            if notice.get("status") != "pending":
-                continue
-            seen = opencode.evidence(notice["session"], mid)
-            if seen == "missing":
-                seen = opencode.send(notice["session"], notice["text"], mid)
-            if seen in ("delivered", "pending", "gone"):
-                notice["status"] = "gone" if seen == "gone" else "delivered"
-                for key in notice.get("keys", []):
-                    if key in ledger.entries:
-                        ledger.entries[key]["status"] = "gone" if seen == "gone" else "woken"
-        fresh = [loss for loss in losses if loss.key not in ledger.entries]
+        fresh = [loss for loss in losses if loss.key not in known]
         if first:
             old = [loss for loss in fresh if baseline_all or now_ms - loss.at_ms > FIRST_RUN_FRESH_S * 1000]
-            for loss in old:
-                ledger.note(loss, "found", now_ms)
+            for sid, mine in _owner_groups(old).items():
+                strand.record_losses_and_notify(_loss_rows(mine, now_s), session=sid,
+                                                notice_body=None, notice_key=None, now=now_s)
             report.baseline = len(old)
-            fresh = [loss for loss in fresh if loss not in old]
+            old_keys = {loss.key for loss in old}
+            fresh = [loss for loss in fresh if loss.key not in old_keys]
         busy = opencode.busy() if fresh else set()
-        owners: dict[str, list[Loss]] = {}
-        for loss in fresh:
-            owners.setdefault(loss.session, []).append(loss)
-        for sid, mine in list(owners.items())[:MAX_WAKES]:
+        for sid, mine in list(_owner_groups(fresh).items())[:MAX_WAKES]:
             if sid in busy and all(loss.cause == "restart" for loss in mine):
                 continue
-            mid, text = message_id(now() * 1000), compose(mine)
-            for loss in mine:
-                ledger.note(loss, "pending", now_ms, wake=mid)
-            ledger.wakes[mid] = {"session": sid, "keys": [loss.key for loss in mine], "text": text,
-                                 "status": "pending", "sent": int(now_ms)}
-            ledger.save()                                   # the intent is durable before anything is sent
-            result = opencode.send(sid, text, mid)
-            if result in ("delivered", "pending", "gone"):
-                ledger.wakes[mid]["status"] = "gone" if result == "gone" else "delivered"
-                for loss in mine:
-                    ledger.entries[loss.key]["status"] = "gone" if result == "gone" else "woken"
-            if result != "gone":
-                report.sent.append((sid, mid, len(mine)))
-                causes = sorted({loss.cause for loss in mine})
-                out(f"🔁 strand sweep: notified {sid} of {len(mine)} background shell(s) ended by an OpenCode "
-                    f"{' and '.join(causes)} ({mid}{'' if result != 'failed' else ', send not confirmed: retried next sweep'})")
-        ledger.prune({loss.key for loss in losses}, now_ms)
-        ledger.save()
+            digest = hashlib.sha256("|".join(sorted(loss.key for loss in mine)).encode("utf-8")).hexdigest()[:12]
+            notice_key = f"strand:{sid}:{digest}"
+            text = compose(mine)
+            result = strand.record_losses_and_notify(
+                _loss_rows(mine, now_s), session=sid, notice_body=text, notice_key=notice_key, now=now_s)
+            notice = result["notice"]
+            report.sent.append((sid, f"M-{notice['id']}", len(mine)))
+            causes = " and ".join(sorted({loss.cause for loss in mine}))
+            out(f"🔁 strand sweep: notified {sid} of {len(mine)} background shell(s) ended by an OpenCode "
+                f"{causes} (M-{notice['id']})")
         if first and report.baseline and not quiet:
             out(f"First strand sweep: {report.baseline} earlier loss(es) recorded as found, not notified "
                 f"(older than {FIRST_RUN_FRESH_S / 3600:.0f} h or baseline): `oc.sh strands` lists them.")
     write_last(state, report, None)
     return report
+
+
+def _owner_groups(losses: list[Loss]) -> dict[str, list[Loss]]:
+    """The losses one owner's one notice covers, in first-seen order."""
+    owners: dict[str, list[Loss]] = {}
+    for loss in losses:
+        owners.setdefault(loss.session, []).append(loss)
+    return owners
+
+
+def _loss_rows(losses: list[Loss], now_s: float) -> list[dict]:
+    """The rows Strand.record_losses_and_notify stores for one owner group."""
+    return [{"job": loss.key, "cause": loss.cause, "lost_at": float(loss.at_ms) / 1000.0, "noted_at": now_s}
+            for loss in losses]
 
 
 def write_last(state: Path, report: Report | None, error: str | None) -> None:
@@ -441,17 +351,28 @@ def after_lifecycle(what: str, *, out: Callable[[str], None] = print, sleep: Cal
         out(f"Strand sweep after the {what}: notified {len(report.sent)} session(s) whose background shells it ended.")
 
 
-def render(report: Report, ledger: Ledger | None, busy: set[str] | None) -> str:
+def recorded_statuses() -> dict[str, str]:
+    """The Strand's recorded status per job id, read-only; {} when the store is absent or pre-Strand."""
+    from engine.store import Store, default_path
+    if not Path(default_path()).is_file():
+        return {}
+    try:
+        with Store.reader() as store:
+            return {row["job"]: row["status"] for row in store.read("SELECT job, status FROM strand_losses")}
+    except Exception:  # noqa: BLE001 — the read-only report never fails on an absent or pre-Strand store
+        return {}
+
+
+def render(report: Report, statuses: dict[str, str], busy: set[str] | None) -> str:
     if not report.losses:
         return "No background shell is waiting on a notice OpenCode will not deliver."
-    handled = sum(1 for loss in report.losses if ledger and loss.key in ledger.entries)
+    handled = sum(1 for loss in report.losses if loss.key in statuses)
     lines = [f"{len(report.losses)} background shell(s) OpenCode ended without telling their owner"
              + (f" ({handled} already notified or recorded by the sweep: see the status column):" if handled else ":")]
     for loss in sorted(report.losses, key=lambda item: item.at_ms):
-        entry = (ledger.entries.get(loss.key) if ledger else None) or {}
         owner = "busy" if busy and loss.session in busy else "idle" if busy is not None else "?"
         lines.append(f"  {clock(loss.at_ms)} · {loss.cause} · {loss.state} · {loss.session} ({owner}) · "
-                     f"{entry.get('status', 'new')} · {loss.key} · {head(loss.command, 90)}")
+                     f"{statuses.get(loss.key, 'new')} · {loss.key} · {head(loss.command, 90)}")
     return "\n".join(lines)
 
 
@@ -468,7 +389,7 @@ def install() -> int:
         "[Timer]\nOnBootSec=2min\nOnUnitActiveSec=2min\nAccuracySec=15s\n\n"
         "[Install]\nWantedBy=timers.target\n", encoding="utf-8")
     report = sweep(wake=True, baseline_all=True)        # today's losses are recorded as found, never notified
-    print(f"Ledger ready: {report.baseline} earlier loss(es) recorded as found.")
+    print(f"Baseline recorded: {report.baseline} earlier loss(es) recorded as found.")
     for cmd in (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", f"{UNIT}.timer"]):
         done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if done.returncode != 0:
@@ -499,7 +420,7 @@ def status() -> int:
 #   id=oc-strands@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Strand sweep CLI: report (read-only) the background shells OpenCode ended without notifying their owner, --wake notifies each owner once from a durable ledger with caller-chosen msg ids, --install/--status the every-2-minute systemd user timer.,
+#   comment=Strand sweep CLI: report (read-only) the background shells OpenCode ended without notifying their owner, --wake commits each owner's losses and one notice in ONE ("strand", "msg") outbox transaction behind Mail.require_live (exit 75 before the mailbox is live), --install/--status the every-2-minute systemd user timer.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -511,20 +432,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quiet", action="store_true", help="print only the notices sent (the timer's mode)")
     parser.add_argument("--json", action="store_true", help="report as JSON")
     args = parser.parse_args(argv)
-    if args.install:
-        return install()
-    if args.uninstall:
-        return uninstall()
-    if args.status:
-        return status()
+    from engine.msg import MailNotLive
     try:
+        if args.install:
+            return install()
+        if args.uninstall:
+            return uninstall()
+        if args.status:
+            return status()
         if args.wake:
             sweep(wake=True, quiet=args.quiet)
             return 0
         opencode = OpenCode()
         report = sweep(wake=False, opencode=opencode)
         busy = opencode.busy()
-        ledger = Ledger.load(STATE / "ledger.json")
+        statuses = recorded_statuses()
+    except MailNotLive as error:
+        write_last(STATE, None, str(error)[:300])
+        print(f"strand sweep: the mailbox is not live, nothing sent: {error}", file=sys.stderr)
+        return 75
     except Unreadable as error:
         if args.wake:
             write_last(STATE, None, str(error)[:300])
@@ -533,10 +459,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"strand sweep: OpenCode's records are unreadable, nothing done: {error}", file=sys.stderr)
         return 1
     if args.json:
-        print(json.dumps([dict(asdict(loss), status=((ledger.entries.get(loss.key) if ledger else None) or {})
-                               .get("status", "new"), owner_busy=loss.session in busy) for loss in report.losses]))
+        print(json.dumps([dict(asdict(loss), status=statuses.get(loss.key, "new"),
+                               owner_busy=loss.session in busy) for loss in report.losses]))
     else:
-        print(render(report, ledger, busy))
+        print(render(report, statuses, busy))
     return 0
 
 
