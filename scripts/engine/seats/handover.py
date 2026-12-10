@@ -7,8 +7,9 @@ a role's holder; this module adds the steps around it.
    (``oc.sh seat quick --row … --target … --no-wait``, as the agents' ``launch`` did).
 2. **Commit**: one store transaction, a compare-and-swap on the tenure read in step 1 (``expect``), so a handover that
    raced this one leaves this start reported, never a second holder.
-3. **Tell**: one stand-down line to the predecessor through the Door (the one message a retired holder is ever sent);
-   the successor's first wake is its launch prompt itself (read your job page, then ``oc.sh standing holder ‹role›``).
+3. **Tell**: one stand-down line to the predecessor through the injected Mail (the one message a retired holder is
+   ever sent); the successor's first wake is its launch prompt itself (read your job page, then ``oc.sh standing
+   holder ‹role›``).
 
 The template's blanks are ``{number}`` (the new tenure's title, ``Inbox-037``), ``{page}`` (the new page's own
 handle) and ``{predecessor}`` (``Inbox-036 (page [ap:R4DHI2])``, or a first holder's line). A holder's short note for
@@ -53,7 +54,7 @@ class Handover:
     predecessor: Tenure | None
     agent: str | None = None
     pick: str | None = None
-    told: object = None            # the Door's receipt for the stand-down line (None: no predecessor, or not told)
+    told: object = None            # the stand-down line's Mail state (None: no predecessor, or not told)
 
     def __getattr__(self, name):   # the new tenure's fields read through (role, number, title, session, page …)
         if name.startswith("__"):
@@ -141,11 +142,23 @@ def stand_down(seats, role: str, *, now: float | None = None, tell: bool = True)
 
 
 def _tell(seats, tenure: Tenure, text: str, *, key: str):
-    """The one line a retiring holder is sent; a failure is reported, never undoes the handover."""
+    """The one line a retiring holder is sent through the injected Mail; a failure is reported, never undoes the
+    handover. → the Mail message's state, the word the CLI prints."""
     try:
-        return seats.door.send(tenure.session, text, key=key, label=STANDING_SENDER)
+        return _mail(seats).send(key=key, kind="notice", when="now", sender="engine",
+                                 recipient=f"session:{tenure.session}", body=text, authority="system",
+                                 sender_actor="engine", sender_class="system", author_kind="system_notice",
+                                 wake_landed=False)["state"]
     except Exception as error:  # noqa: BLE001 — the commit stands; its verbs are refused either way
         return f"not told: {' '.join(str(error).split())[:200]}"
+
+
+def _mail(seats):
+    """The injected Mail every migrated Seats sender uses; never an import of the mailbox in this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
 
 
 # ---------------------------------------------------------------------------------------------- the real world

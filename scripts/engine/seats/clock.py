@@ -8,8 +8,8 @@ last wake's key), so a reading never reconstructs a due time from anything else 
 
 The keeper's two clock steps (the duty-kind registry, ``duties.step``):
 
-- ``wake``: a ``wake`` duty due now is sent to the role's holder AT THAT MOMENT, through the Door, with the duty's text
-  and the once-only key ``‹role›:‹duty›:‹due_at›``. A due time is woken once; if the role changes hands after the wake
+- ``wake``: a ``wake`` duty due now is sent to the role's holder AT THAT MOMENT, through the injected Mail, with the
+  duty's text and the once-only key ``‹role›:‹duty›:‹due_at›``. A due time is woken once; if the role changes hands after the wake
   and before ``done``, the new holder is woken (``…@‹session›``); the same holder is reminded once ten minutes after its
   wake and then once a period, and woken again when its wake predates a reboot. A duty never set is first due one
   period after its holder started (never in the past).
@@ -109,7 +109,7 @@ def done(seats, role: str, name: str, *, session: str, next_s: float | None = No
 #   id=engine-seats@wake,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's step for a wake duty (§13.1, symptom 4): when due, the duty's text goes to the role's holder AT THAT MOMENT through the Door (idle; once-only key role:duty:due_at), never to a session remembered at the last wake. Woken and not done: a new holder is woken again (…@session), the same one is reminded ten minutes after its wake and then once a period, and woken again when its wake predates the boot. A due wake whose key already reached a predecessor (the keeper stopped after the Door's outcome, before the duty row, and the role changed hands: address.elsewhere) wakes the holder now under …@session, never recording it woken from the predecessor's receipt. A duty never set is first due one period after its holder started.,
+#   comment=The keeper's step for a wake duty (§13.1, symptom 4): when due, the duty's text goes to the role's holder AT THAT MOMENT through the injected Mail (idle; once-only key role:duty:due_at), never to a session remembered at the last wake. Woken and not done: a new holder is woken again (…@session), the same one is reminded ten minutes after its wake and then once a period, and woken again when its wake predates the boot. A due wake whose key already reached a predecessor (the keeper stopped after the send, before the duty row, and the role changed hands: address.elsewhere) wakes the holder now under …@session, never recording it woken from the predecessor's receipt. A duty never set is first due one period after its holder started.,
 # ]
 def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, **_) -> str | None:
     """One pass of a ``wake`` duty → what it sent, or None."""
@@ -156,7 +156,7 @@ def wake(seats, role: str, duty_, *, now: float, boot_at: float | None = None, *
 #   id=engine-seats@retry_arrivals,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Retry inbox arrivals whose initial idle-only send hit a busy holder (arrival_retry on state=='new' items): sends through the Door to the role's holder NOW at RETRY_AFTER (30 s) intervals under role:arrive:N@holder.session, clears arrival_retry once delivered/pending/uncertain, and skips items already disposed of.,
+#   comment=Retry inbox arrivals whose initial idle-only send hit a busy holder (arrival_retry on state=='new' items): sends through the injected Mail to the role's current holder under role:arrive:N@holder.session, clears arrival_retry once enqueued, and skips items already disposed of or without a body.,
 # ]
 def retry_arrivals(seats, role: str, *, now: float) -> str | None:
     """Retry any ``new`` queue item queued behind a busy-holder refusal, targeting the role's current holder."""
@@ -177,29 +177,26 @@ def retry_arrivals(seats, role: str, *, now: float) -> str | None:
         n = int(item["n"])
         retry = item["arrival_retry"]
         body = retry.get("body")
-        label = retry.get("label")
-        if not isinstance(body, str) or not body.strip() or not label:
+        if not isinstance(body, str) or not body.strip():
             with queue.edit(seats.store, role) as d:
                 cur = (d.get("items") or {}).get(str(n))
                 if cur:
                     cur.pop("arrival_retry", None)
             continue
         key = f"{role}:arrive:{n}@{holder.session}"
-        receipt = seats.door.send(holder.session, body, key=key, label=label, when="idle")
+        message = _mail(seats).send(key=key, kind="relay", when="idle", sender="engine",
+                                    recipient=f"role:{role}", body=body, authority="system",
+                                    sender_actor="engine", sender_class="system",
+                                    author_kind="system_notice", wake_landed=False)
         with queue.edit(seats.store, role) as d:
             cur = (d.get("items") or {}).get(str(n))
             if not cur or cur.get("state") != "new" or not isinstance(cur.get("arrival_retry"), dict):
                 continue
-            if receipt.state == "refused":
-                cur["arrival_retry"]["retry_at"] = now + RETRY_AFTER
-                cur["arrival_retry"]["reason"] = receipt.detail
-                notes.append(f"{role}:arrive 📥{n} for {holder.title} waits: {receipt.detail[:120]}")
-            else:
-                cur.pop("arrival_retry", None)
-                cur["session"] = holder.session
-                if receipt.message_id:
-                    cur["message_id"] = receipt.message_id
-                notes.append(f"{role}:arrive 📥{n} → {holder.title} ({receipt.state})")
+            cur.pop("arrival_retry", None)
+            cur["session"] = holder.session
+            if message["id"]:
+                cur["message_id"] = message["id"]
+            notes.append(f"{role}:arrive 📥{n} → {holder.title} ({message['state']})")
     return "; ".join(notes) or None
 
 
@@ -207,7 +204,7 @@ def retry_arrivals(seats, role: str, *, now: float) -> str | None:
 #   id=engine-seats@nudge,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The keeper's step for a nudge duty (§12.1, §13.3, Amendment B): first retries any new queue item waiting on a busy-holder arrival retry (retry_arrivals, every RETRY_AFTER 30 s), then while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox. A watch item a rule already ended (its default's how is None) is skipped: it stays in the queue and never nudges futilely; an inbox item carries no default key, so no inbox item is ever skipped.,
+#   comment=The keeper's step for a nudge duty (§12.1, §13.3, Amendment B): first retries any new queue item whose arrival retry is due (retry_arrivals, through the injected Mail), then while the role's queue holds items still new past after (the inbox's undisposed, 20 minutes), its holder NOW is told which (📥N and since when), once per after that the oldest has waited, so an item a retiring holder never saw reaches its successor; past twice that the batch carries it as not seen by the inbox. A watch item a rule already ended (its default's how is None) is skipped: it stays in the queue and never nudges futilely; an inbox item carries no default key, so no inbox item is ever skipped.,
 # ]
 def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
     """One pass of a ``nudge`` duty → what it sent, or None."""
@@ -235,19 +232,23 @@ def nudge(seats, role: str, duty_, *, now: float, **_) -> str | None:
 
 
 def _send(seats, role, name, holder, key, text, *, now, woken: bool, again: int = 0) -> str:
-    from .handover import STANDING_SENDER
-    receipt = seats.door.send(holder.session, text, key=key, label=STANDING_SENDER, when="idle")
+    message = _mail(seats).send(key=key, kind="wake", when="idle", sender="engine", recipient=f"role:{role}",
+                                body=text, authority="system", sender_actor="engine", sender_class="system",
+                                author_kind="system_notice", wake_landed=False)
     with seats.store.write("seats") as tx:
-        if receipt.state == "refused":
-            row = tx.execute("SELECT detail FROM seats_duties WHERE role=? AND duty=?", (role, name)).fetchone()
-            detail = json.loads(row["detail"]) if row and row["detail"] else {}
-            write(tx, role, name, detail={**detail, "retry_at": now + RETRY_AFTER})
-            return f"{role}:{name} for {holder.title} waits: {receipt.detail[:120]}"
-        fields = {"detail": {"sent": key, "again": again, "receipt": receipt.state}}
+        fields = {"detail": {"sent": key, "again": again, "receipt": message["state"]}}
         if woken:
             fields.update(state="woken", woken_session=holder.session, last_woken_at=now)
         write(tx, role, name, **fields)
-    return f"{role}:{name} → {holder.title} ({receipt.state})"
+    return f"{role}:{name} → {holder.title} ({message['state']})"
+
+
+def _mail(seats):
+    """The injected Mail every migrated Seats sender uses; never an import of the mailbox in this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
 
 
 def _hhmm(ts) -> str:
