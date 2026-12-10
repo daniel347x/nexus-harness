@@ -35,7 +35,7 @@ import re
 import sqlite3
 
 from oc_archive_inventory import HandleIndex
-from oc_common import quick_policy, registry_from_note
+from oc_common import quick_policy
 from oc_view import extract_yaml_block
 
 
@@ -743,7 +743,7 @@ async def _stage_source(packet, wf, index, notes):
     root_note = _root_note(packet)
     if quick_policy(root_note) is not None:
         return policy_entries(root_note), None
-    interface = registry_from_note(root_note, history=False)[0] or {}
+    interface = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface") or {}
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     value = seed.get("stage_configuration")
     handle = _handle(value.get("handle") if isinstance(value, dict) else value)
