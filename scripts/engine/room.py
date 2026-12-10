@@ -18,6 +18,7 @@ from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_sess
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_state, format_coverage
+from .mark import MarkAddressError, MarkMigrationPendingError, MarkNotFoundError
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
@@ -32,6 +33,12 @@ def _query(method):
     def read(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
+        except MarkMigrationPendingError as error:
+            return self._answer(error=("mark_migration_pending", str(error)))
+        except MarkNotFoundError as error:
+            return self._answer(error=("not_found", str(error)))
+        except MarkAddressError as error:
+            return self._answer(error=("invalid_argument", str(error)))
         except (NoSuchSession, NoSuchProgram, NoSuchSocket) as error:
             return self._answer(error=("not_found", str(error)))
         except ValueError as error:
@@ -136,7 +143,7 @@ def _program_data(view):
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence and Store.reader never migrates.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; health joins queue readings with close and release evidence and Store.reader never migrates. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -1014,3 +1021,247 @@ class Room:
                                   "reset": bool(since > 0 and floor is not None and since < floor - 1)},
                             items=items, coverage={"store": "ok"}, more=more,
                             cursor=str(items[-1]["id"] if more else head))
+
+    # ------------------------------------------------------------------ marks, notes and views (read-only)
+
+    def _require_marks_migrated(self) -> None:
+        """Fail closed until the one-time JSON import recorded mark_meta.migrated_at."""
+        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mark_meta'"):
+            raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
+        rows = self.store.read("SELECT value FROM mark_meta WHERE key='migrated_at'")
+        if not rows or not rows[0]["value"]:
+            raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
+
+    @staticmethod
+    def _mark_item(row) -> dict:
+        return {"id": int(row["id"]), "subject": row["subject"], "kind": row["kind"],
+                "value": row["value"], "meta": json.loads(row["meta_json"]),
+                "set_at": float(row["set_at"]),
+                "cleared_at": float(row["cleared_at"]) if row["cleared_at"] is not None else None,
+                "version": int(row["version"])}
+
+    @staticmethod
+    def _note_item(row) -> dict:
+        return {"id": int(row["id"]), "subject": row["subject"], "subject_kind": row["subject_kind"],
+                "subject_id": row["subject_id"], "text": row["text"],
+                "captured_sha256": row["captured_sha256"], "created_at": float(row["created_at"]),
+                "updated_at": float(row["updated_at"]),
+                "noted_at": float(row["noted_at"]) if row["noted_at"] is not None else None,
+                "state": row["state"], "version": int(row["version"])}
+
+    @staticmethod
+    def _part_item(row) -> dict:
+        return {"seq": int(row["seq"]), "kind": row["kind"],
+                "authorship_source": row["authorship_source"], "text": row["text"],
+                "source_refs": json.loads(row["source_refs_json"])}
+
+    @staticmethod
+    def _view_item(row) -> dict:
+        return {"view_id": row["view_id"], "root_kind": row["root_kind"], "root_ref": row["root_ref"],
+                "render_spec": json.loads(row["render_spec_json"]), "root_title": row["root_title"],
+                "root_description": row["root_description"], "saved": bool(row["saved"]),
+                "saved_at": float(row["saved_at"]) if row["saved_at"] is not None else None,
+                "saved_device": row["saved_device"],
+                "last_opened_at": float(row["last_opened_at"]) if row["last_opened_at"] is not None else None,
+                "last_device": row["last_device"], "created_at": float(row["created_at"]),
+                "updated_at": float(row["updated_at"]),
+                "cleared_at": float(row["cleared_at"]) if row["cleared_at"] is not None else None,
+                "version": int(row["version"])}
+
+    @staticmethod
+    def _id_cursor(kind, cursor):
+        value = _uncursor(kind, cursor)
+        if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
+            raise ValueError("invalid cursor for this question")
+        return value
+
+    @staticmethod
+    def _text_cursor(kind, cursor):
+        value = _uncursor(kind, cursor)
+        if value is not None and not isinstance(value, str):
+            raise ValueError("invalid cursor for this question")
+        return value
+
+    # @beacon[
+    #   id=engine-room@Room.marks,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read mark rows read-only and narrow by default (20 per page, id keyset, active only unless include_cleared) with optional kind, exact subject or subject-prefix filters and tag definitions; fails closed with mark_migration_pending before the one-time import recorded migrated_at.,
+    # ]
+    @_query
+    def marks(self, *, kind=None, subject=None, subject_prefix=None, include_cleared=False,
+              include_tag_defs=False, limit=20, cursor=None) -> dict:
+        """Mark rows by kind, exact subject or subject prefix, one deterministic page at a time."""
+        self._require_marks_migrated()
+        limit = _limit(limit)
+        after = self._id_cursor("marks", cursor)
+        where, args = [], []
+        if kind is not None:
+            if not isinstance(kind, str) or not kind:
+                raise ValueError("kind must be a non-empty string")
+            where.append("kind=?")
+            args.append(kind)
+        if subject is not None:
+            where.append("subject=?")
+            args.append(subject)
+        if subject_prefix is not None:
+            if not isinstance(subject_prefix, str) or not subject_prefix:
+                raise ValueError("subject_prefix must be a non-empty string")
+            where.append("substr(subject, 1, ?)=?")
+            args.extend((len(subject_prefix), subject_prefix))
+        if not include_cleared:
+            where.append("cleared_at IS NULL")
+        if after is not None:
+            where.append("id > ?")
+            args.append(after)
+        sql = "SELECT * FROM mark_marks" + (f" WHERE {' AND '.join(where)}" if where else "")
+        rows = self.store.read(sql + " ORDER BY id ASC LIMIT ?", (*args, limit + 1))
+        more, selected = len(rows) > limit, rows[:limit]
+        items = [self._mark_item(row) for row in selected]
+        data = None
+        if include_tag_defs:
+            data = {"tag_defs": [
+                {"tag_id": row["tag_id"], "name": row["name"], "color": row["color"],
+                 "created_at": float(row["created_at"]), "updated_at": float(row["updated_at"]),
+                 "cleared_at": float(row["cleared_at"]) if row["cleared_at"] is not None else None,
+                 "version": int(row["version"])}
+                for row in self.store.read(
+                    "SELECT * FROM mark_tag_defs WHERE cleared_at IS NULL ORDER BY tag_id")]}
+        return self._answer(data=data, items=items, coverage={"store": "ok"}, more=more,
+                            cursor=_cursor("marks", items[-1]["id"]) if (more and items) else None)
+
+    # @beacon[
+    #   id=engine-room@Room.notes,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read note rows read-only and narrow by default (20 per page, id keyset, live notes with words, captured omitted) with state/subject/kind filters, optional parts, and the deleted tombstone kept visible because its deletion contract empties its text.,
+    # ]
+    @_query
+    def notes(self, *, subject=None, subject_kind=None, state="live", include_empty=False,
+              include_parts=False, limit=20, cursor=None) -> dict:
+        """Note rows by state, subject or kind; captured bodies stay off the list."""
+        self._require_marks_migrated()
+        limit = _limit(limit)
+        if state not in ("live", "deleted", "all"):
+            raise ValueError("state must be live, deleted or all")
+        after = self._id_cursor("notes", cursor)
+        where, args = [], []
+        if state != "all":
+            where.append("state=?")
+            args.append(state)
+        if subject is not None:
+            where.append("subject=?")
+            args.append(subject)
+        if subject_kind is not None:
+            where.append("subject_kind=?")
+            args.append(subject_kind)
+        if not include_empty:
+            # A deleted note is a tombstone: its deletion contract empties the text, so the empty-note
+            # filter hides wordless live notes only and never the row `--state deleted` exists to show.
+            where.append("(state='deleted' OR length(trim(text)) > 0)")
+        if after is not None:
+            where.append("id > ?")
+            args.append(after)
+        sql = "SELECT * FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
+        rows = self.store.read(sql + " ORDER BY id ASC LIMIT ?", (*args, limit + 1))
+        more, selected = len(rows) > limit, rows[:limit]
+        items = [self._note_item(row) for row in selected]
+        if include_parts and items:
+            ids = [item["id"] for item in items]
+            parts = {}
+            for row in self.store.read(
+                    f"SELECT * FROM mark_note_parts WHERE note_id IN ({','.join('?' for _ in ids)}) "
+                    "ORDER BY note_id, seq", tuple(ids)):
+                parts.setdefault(int(row["note_id"]), []).append(self._part_item(row))
+            for item in items:
+                item["parts"] = parts.get(item["id"], [])
+        return self._answer(items=items, coverage={"store": "ok"}, more=more,
+                            cursor=_cursor("notes", items[-1]["id"]) if (more and items) else None)
+
+    @_query
+    def note(self, subject_kind: str, subject_id: str, *, include_parts: bool = True,
+             include_captured: bool = False) -> dict:
+        """One note by kind and id; the captured body only on an explicit request."""
+        self._require_marks_migrated()
+        if not isinstance(subject_kind, str) or not subject_kind:
+            raise ValueError("subject_kind must be a non-empty string")
+        if not isinstance(subject_id, str) or not subject_id:
+            raise ValueError("subject_id must be a non-empty string")
+        rows = self.store.read("SELECT * FROM mark_notes WHERE subject_kind=? AND subject_id=?",
+                               (subject_kind, subject_id))
+        if not rows:
+            raise MarkNotFoundError(f"no note for {subject_kind}:{subject_id}")
+        row = rows[0]
+        data = self._note_item(row)
+        if include_captured:
+            data["captured"] = row["captured"]
+        if include_parts:
+            data["parts"] = [self._part_item(part) for part in self.store.read(
+                "SELECT * FROM mark_note_parts WHERE note_id=? ORDER BY seq", (row["id"],))]
+        return self._answer(data=data, coverage={"store": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.views,
+    #   slice_labels=opc-room-api,opc-marks,
+    #   kind=ast,
+    #   comment=Read saved and recent view rows read-only and narrow by default (20 per page, cleared rows excluded, view_id keyset) with optional saved and recently-opened filters; never migrates and never touches Workflowy.,
+    # ]
+    @_query
+    def views(self, *, saved=None, recent=False, limit=20, cursor=None) -> dict:
+        """View rows, saved and/or recently opened, one deterministic page."""
+        self._require_marks_migrated()
+        limit = _limit(limit)
+        after = self._text_cursor("views", cursor)
+        where, args = ["cleared_at IS NULL"], []
+        if saved is not None:
+            where.append("saved=?")
+            args.append(1 if saved else 0)
+        if recent:
+            where.append("last_opened_at IS NOT NULL")
+        if after is not None:
+            where.append("view_id > ?")
+            args.append(after)
+        rows = self.store.read("SELECT * FROM mark_views WHERE " + " AND ".join(where)
+                               + " ORDER BY view_id ASC LIMIT ?", (*args, limit + 1))
+        more, selected = len(rows) > limit, rows[:limit]
+        items = [self._view_item(row) for row in selected]
+        return self._answer(items=items, coverage={"store": "ok"}, more=more,
+                            cursor=_cursor("views", items[-1]["view_id"]) if (more and items) else None)
+
+    @_query
+    def view(self, view_id: str) -> dict:
+        """One view by its opaque id."""
+        self._require_marks_migrated()
+        if not isinstance(view_id, str) or not view_id:
+            raise ValueError("view_id must be a non-empty string")
+        rows = self.store.read("SELECT * FROM mark_views WHERE view_id=?", (view_id,))
+        if not rows:
+            raise MarkNotFoundError(f"no view {view_id}")
+        return self._answer(data=self._view_item(rows[0]), coverage={"store": "ok"})
+
+    @_query
+    def mark_history(self, *, entity_kind=None, entity_id=None, limit=20, cursor=None) -> dict:
+        """The newest mark_history evidence first, filtered by entity."""
+        self._require_marks_migrated()
+        limit = _limit(limit)
+        after = self._id_cursor("mark_history", cursor)
+        where, args = [], []
+        if entity_kind is not None:
+            where.append("entity_kind=?")
+            args.append(entity_kind)
+        if entity_id is not None:
+            where.append("entity_id=?")
+            args.append(entity_id)
+        if after is not None:
+            where.append("id < ?")
+            args.append(after)
+        sql = "SELECT * FROM mark_history" + (f" WHERE {' AND '.join(where)}" if where else "")
+        rows = self.store.read(sql + " ORDER BY id DESC LIMIT ?", (*args, limit + 1))
+        more, selected = len(rows) > limit, rows[:limit]
+        items = [{"id": int(row["id"]), "entity_kind": row["entity_kind"],
+                  "entity_id": row["entity_id"], "action": row["action"],
+                  "version": int(row["version"]), "operation_id": row["operation_id"],
+                  "payload": json.loads(row["payload_json"]), "recorded_at": float(row["recorded_at"])}
+                 for row in selected]
+        return self._answer(items=items, coverage={"store": "ok"}, more=more,
+                            cursor=_cursor("mark_history", items[-1]["id"]) if (more and items) else None)
