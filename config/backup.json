@@ -359,7 +359,7 @@
         "daily": true
       },
       "restore": {
-        "in_place_enabled": false,
+        "in_place_enabled": true,
         "units": [
           "oc-engine.service"
         ],
