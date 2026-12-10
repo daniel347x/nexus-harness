@@ -8,7 +8,7 @@ them.
 Pure: no I/O, no clock read, no host object. ``agy_reads.card_body`` calls ``neon_card`` in the publisher's worker
 thread; the Catalog's card body gains ``card1`` from ``claude_card`` in H2.1-wire.
 """
-from session_card import card, decider, lifetime_class
+from session_card import card, decider, epoch_seconds, lifetime_class, prompt_input_tokens
 
 from .settlement import _settlement_holds, owner_proved_gone
 
@@ -46,11 +46,132 @@ def _forgotten(record):
     return {'at': at, 'decider': found if isinstance(found, dict) else decider('unknown')}
 
 
+def _public_account(raw):
+    """The card's public account stamp: identity, label and an optional int epoch, never ``config_dir``."""
+    if not isinstance(raw, dict):
+        return None
+    identity, label = raw.get('identity'), raw.get('label')
+    if not isinstance(identity, str) or not identity or not isinstance(label, str) or not label:
+        return None
+    built = {'identity': identity, 'label': label}
+    if type(raw.get('epoch')) is int:
+        built['epoch'] = raw['epoch']
+    return built
+
+
+def _display_fields(record, *, is_neon=False):
+    """The session's own display facts (cwd, actual model/effort, Workflowy readiness), or None when unstated."""
+    choices = record.get('choices') if is_neon and isinstance(record.get('choices'), dict) else {}
+    cwd = record.get('cwd') if isinstance(record.get('cwd'), str) else None
+    model = (record.get('actual_model') or (choices.get('model') if is_neon else None)
+             or (record.get('model') if is_neon else None))
+    effort = (record.get('actual_effort') or (choices.get('effort') if is_neon else None)
+              or (record.get('effort') if is_neon else None))
+    model = model if isinstance(model, str) and model else None
+    effort = effort if isinstance(effort, str) and effort else None
+    ready = record.get('workflowy_ready') if type(record.get('workflowy_ready')) is bool else None
+    if cwd is None and model is None and effort is None and ready is None:
+        return None
+    return {'cwd': cwd, 'actual_model': model, 'actual_effort': effort, 'workflowy_ready': ready}
+
+
+# @beacon[
+#   id=opc-session-lifecycle@card_writer._claude_context,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Measure a Claude card's prompt-input occupancy from the last completed model call of the current generation with one formula, input plus both cache figures and never output, and read unknown when that call is absent.,
+# ]
+def _claude_context(record):
+    """One typed context record for a Claude session; unknown when this generation has no completed model call."""
+    generation = record.get('generation') if type(record.get('generation')) is int else None
+    call = record.get('last_completed_model_call')
+    call = call if isinstance(call, dict) else None
+    windows = record.get('context_windows') if isinstance(record.get('context_windows'), dict) else {}
+    same_generation = call is not None and call.get('generation') == generation
+    model = (call.get('model') if same_generation else None) or record.get('actual_model') \
+        or record.get('requested_model') or record.get('model')
+    model = model if isinstance(model, str) and model else None
+    window = windows.get(model) if model else None
+    if not (type(window) is int and window > 0):
+        window = next((value for value in windows.values() if type(value) is int and value > 0), None)
+    used = prompt_input_tokens(call.get('usage')) if same_generation else None
+    if type(used) is int and used >= 0:
+        message_id = call.get('message_id')
+        return {'state': 'measured', 'generation': generation, 'occupancy_tokens': used,
+                'window_tokens': window, 'measured_at': epoch_seconds(call.get('measured_at')),
+                'model': model, 'message_id': message_id if isinstance(message_id, str) and message_id else None,
+                'source': 'claude_host', 'reason': None}
+    return {'state': 'unknown', 'generation': generation, 'occupancy_tokens': None, 'window_tokens': window,
+            'measured_at': None, 'model': model, 'message_id': None, 'source': 'claude_host',
+            'reason': 'no completed model call in current generation'}
+
+
+# @beacon[
+#   id=opc-neon-host@card_writer._neon_context,
+#   slice_labels=opc-session-lifecycle,opc-neon-host,
+#   kind=ast,
+#   comment=Carry Neon's stored context report onto card/1 as one bounded typed record: measured native occupancy and window when ok, unknown with an immediately cleared fraction after compaction or a tombstone, and the planning reference and advisory compacted to public numbers.,
+# ]
+def _neon_context(ctx, record):
+    """One typed context record for a Neon session from its stored report, never a fresh observation."""
+    report = ctx if isinstance(ctx, dict) else {}
+    generation = report.get('generation') if type(report.get('generation')) is int else (
+        record.get('generation') if type(record.get('generation')) is int else None)
+    raw_window = report.get('reported_window') if 'reported_window' in report else record.get('reported_window')
+    window = raw_window if type(raw_window) is int and raw_window > 0 else None
+    compact = {}
+    reference = report.get('planning_reference')
+    if isinstance(reference, dict) and type(reference.get('tokens')) is int and reference['tokens'] > 0:
+        kept = {'tokens': reference['tokens']}
+        for key in ('clean_recall', 'first_checkpoint'):
+            if type(reference.get(key)) is int and reference[key] > 0:
+                kept[key] = reference[key]
+        source = reference.get('source')
+        if isinstance(source, str) and source:
+            kept['source'] = source[:48]
+        compact['planning_reference'] = kept
+    advisory = report.get('advisory')
+    if isinstance(advisory, dict):
+        kept = {key: advisory[key] for key in
+                ('target_fraction', 'target_tokens', 'preparation_fraction', 'strong_landing_fraction',
+                 'fraction_used') if key in advisory}
+        if kept:
+            compact['advisory'] = kept
+    if report.get('ok') is True and type(report.get('occupancy')) is int and report['occupancy'] >= 0:
+        invocation = report.get('invocation') if isinstance(report.get('invocation'), dict) else {}
+        measured_at = epoch_seconds(report.get('as_of'))
+        if measured_at is None:
+            measured_at = epoch_seconds(report.get('arrival_at'))
+        if measured_at is None:
+            measured_at = epoch_seconds(report.get('source_timestamp'))
+        model = invocation.get('model') or report.get('model') or record.get('model')
+        step = invocation.get('step_index')
+        cursor = invocation.get('cursor')
+        message_id = (cursor if isinstance(cursor, str) and cursor
+                      else f'step:{step}' if type(step) is int else None)
+        out = {'state': 'measured', 'generation': generation, 'occupancy_tokens': report['occupancy'],
+               'window_tokens': window, 'measured_at': measured_at,
+               'model': model if isinstance(model, str) and model else None,
+               'message_id': message_id, 'source': 'neon_host', 'reason': None}
+    else:
+        if 'advisory' in compact:
+            compact['advisory']['fraction_used'] = None
+        reason = report.get('reason')
+        model = report.get('model') or record.get('model')
+        out = {'state': 'unknown', 'generation': generation, 'occupancy_tokens': None,
+               'window_tokens': window, 'measured_at': None,
+               'model': model if isinstance(model, str) and model else None,
+               'message_id': None, 'source': 'neon_host',
+               'reason': reason if isinstance(reason, str) and reason else 'no completed native invocation yet'}
+    out.update(compact)
+    return out
+
+
 # @beacon[
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance and the force-close latch. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
+#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance, the force-close latch and the public account/display/context facts. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -70,7 +191,9 @@ def claude_card(record, *, live):
     ``unknown`` when it is not resident; ``session_card.from_claude_row`` applies the same rule to the live column at
     read time. Launch failures carry additive ``has_run_dir`` evidence; launch blocks keep their existing detail.
     The stored generation release checklist, including previous generations, passes through unchanged.
-    The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure."""
+    The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure.
+    The account is projected publicly (identity, label, optional int epoch, never ``config_dir`` or credentials); the
+    session's own display facts and its measured-or-unknown prompt-input context are additive fields only."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]
@@ -170,13 +293,14 @@ def claude_card(record, *, live):
         id=record.get('execution_id'), runtime='claude', native_id=record.get('native_uuid'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
-        account=None, operator_force_closed=record.get('operator_force_closed') or None,
+        account=_public_account(record.get('account')), operator_force_closed=record.get('operator_force_closed') or None,
         process=process, turn=turn, episode=episode, work=work,
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
         settled_since=settled_since, close=record.get('close'), release=record.get('release'),
         holds=record.get('holds') or (),
         items=record.get('items') or (), faults=faults, forgotten=_forgotten(record),
         unknown=['outcome'] if episode['outcome'] == 'unknown' else (),
+        display=_display_fields(record, is_neon=False), context=_claude_context(record),
         store={'kind': 'host_claude', 'identity': None})
 
 
@@ -218,9 +342,9 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence. Carry exact generation release and previous checklists through Meta without another host RPC.,
+#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence; an absent process never reads a running turn and a non-admitted mid-turn exit of its own generation is named as a fault. Carry the public account with epoch and the stored context report bounded as evidence.,
 # ]
-def neon_card(record, *, source, delivery=None):
+def neon_card(record, *, source, delivery=None, context=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
 
     ``source`` is the generation's stored row (``Transcript.source``'s one keyed read), not a transcript. An idle
@@ -234,7 +358,11 @@ def neon_card(record, *, source, delivery=None):
     boundary with no lost capture. Host terminal task states map to ended; all other host statuses map to running,
     preserving ended entries, end reasons and coverage. The constructors own the shape, list caps and defaults; this
     writer only maps facts, including the full optional force-close latch and consumed-input UUID mirror dedup.
-    The stored generation release checklist, including previous generations, passes through unchanged."""
+    The stored generation release checklist, including previous generations, passes through unchanged.
+    An absent process can never read a running turn: ``turn.state`` is ``idle`` and a non-admitted mid-turn exit
+    (``own_turn`` running, close not already closed, no force latch) is named by a ``turn_interrupted_by_exit``
+    fault. The account is projected publicly (identity, label, optional int epoch), and ``context`` (the stored
+    ``agy_context.context_report``) becomes one bounded typed context record; both are evidence, never admission."""
     from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, never_turned_record, terminal_error
 
     source = source if isinstance(source, dict) else {}
@@ -273,6 +401,8 @@ def neon_card(record, *, source, delivery=None):
         'transport': 'channels' if record.get('channels') is not None else 'pipe' if witness else None}
     turn_state = ('in_progress' if record.get('own_turn') == 'running' else
                   'idle' if record.get('own_turn') == 'idle' else 'unknown')
+    if process_state == 'absent':
+        turn_state = 'idle'   # a lost process owns no turn; an interrupted one is a fault, never a live turn
     pending = list(dict.fromkeys([*(record.get('pending_inputs') or ()),
                                   *(record.get('pending_message_uuids') or ())]))
     raw_unconsumed = record.get('unconsumed_inputs')
@@ -353,6 +483,15 @@ def neon_card(record, *, source, delivery=None):
         if not permanent_obs_failure and transient_obs_pending:
             unknown.append('observation_pending')
     faults = []
+    if process_state == 'absent':
+        closing = record.get('close') if isinstance(record.get('close'), dict) else {}
+        interrupted = (record.get('turn_interrupted_by_exit') is True
+                       and record.get('turn_interrupted_by_exit_generation') in (None, generation))
+        if (interrupted
+                or (record.get('own_turn') == 'running' and closing.get('state') != 'closed'
+                    and not record.get('operator_force_closed'))):
+            faults.append({'code': 'turn_interrupted_by_exit',
+                           'detail': 'native process exited while own_turn was running'})
     if error:
         faults.append({'code': 'terminal_error', 'detail': error['message']})
     if record.get('native_model_mismatch'):
@@ -383,11 +522,7 @@ def neon_card(record, *, source, delivery=None):
                 faults.append({'code': 'delivery_incomplete',
                                'detail': delivery.get('reason') or 'delivery is incomplete'})
     raw_account = record.get('account')
-    account = ({'identity': raw_account['identity'], 'label': raw_account['label']}
-               if isinstance(raw_account, dict)
-               and isinstance(raw_account.get('identity'), str) and raw_account['identity']
-               and isinstance(raw_account.get('label'), str) and raw_account['label']
-               else None)
+    account = _public_account(raw_account)
     labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
     return card(
         id=record.get('execution_id'), runtime='neon', native_id=record.get('native_session_id'), generation=generation,
@@ -400,4 +535,5 @@ def neon_card(record, *, source, delivery=None):
         settled_since=record.get('settled_since'), close=record.get('close'), release=record.get('release'),
         holds=record.get('holds') or (),
         items=record.get('items') or (), faults=faults, forgotten=record.get('forgotten'), unknown=unknown,
+        display=_display_fields(record, is_neon=True), context=_neon_context(context, record),
         store={'kind': 'host_neon', 'identity': None})
