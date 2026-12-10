@@ -283,13 +283,22 @@ def apply_names(rows, names):
 
 
 def next_session_number(config_path=OC_CONFIG, *, stamped=()):
-    """Next numeric Manager-Session integer: one above the highest typed stamp, or 1."""
+    """Next numeric Manager-Session integer: one above Room's primary holder or the highest typed stamp, or 1.
+
+    The number comes from Room's primary standing holder (`Room.holder("primary")`), never the
+    legacy `.oc_config.json` at ``config_path`` — the parameter stays only for caller compatibility."""
     numbers = []
     try:
-        stamp = json.loads(Path(config_path).read_text(encoding='utf-8')).get('manager_session')
-        if re.fullmatch(r'[0-9]{1,6}', str(stamp)):
-            numbers.append(int(stamp))
-    except (OSError, ValueError, AttributeError):
+        from engine.room import Room
+        room = Room.open()
+        try:
+            answer = room.holder("primary", index_only=True)
+        finally:
+            room.store.close()
+        held = answer.get("data") if isinstance(answer, dict) else None
+        if answer.get("ok") and isinstance(held, dict) and held.get("number") is not None:
+            numbers.append(int(held["number"]))
+    except Exception:
         pass
     for value in stamped:
         text = str(value).strip() if value is not None else ''
@@ -301,7 +310,7 @@ def next_session_number(config_path=OC_CONFIG, *, stamped=()):
 def next_session_name(names=(), labels=(), config_path=OC_CONFIG, *, stamped=()):
     """Default name: one above the highest stamped Manager-Session number.
 
-    Sources: the Manager scripts' ``.oc_config.json`` ``manager_session`` stamp and any typed numeric
+    Sources: Room's primary standing holder (`Room.holder("primary")`) and any typed numeric
     ``manager_session`` launch labels supplied in ``stamped``. Free-text session names and transcript
     labels are never regex-parsed. Dan can edit the default name.
     """

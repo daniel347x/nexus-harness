@@ -37,8 +37,6 @@ import time
 from oc_archive_inventory import HandleIndex, inventory_from_scry, inventory_row
 from oc_binding import row_binding
 from opencode_parts import has_parts, message_parts, with_parts
-from oc_common import registry_from_note
-from oc_registry import ARCHIVE_KEY, live_registry, read_registry, state_record
 from oc_view import (_record_briefs, _record_handle, _record_number, extract_yaml_block, registry_pointer)
 from workflowy_read import split_node_read
 
@@ -66,6 +64,7 @@ CONSOLIDATION_STATUS = re.compile(r"\b(accepted|DRAFT|PARTIAL|HOLD)\b")
 COVERS = re.compile(r"\bcovers\s+(.+?)\s+·\s+rev\b", re.I)
 # Dan's Authorization of a program, by its title: `✅ Authorization ·`, `🔏 AUTHORIZATION —`, `📜 Authorization ·`.
 AUTHORIZATION_TITLE = re.compile(r"^\W*authori[sz]ation\b", re.I)
+STATE_TITLE = re.compile(r"^\W*ConductorState(?:\s*·|\s*$)")  # `⚙️ ConductorState · …`; the emoji is optional
 CLASSES = ("purpose", "skyview", "brief", "assignment", "report", "decision", "plan", "scope",
            "ledger", "state", "human", "working", "quick_leg", "leg", "consolidation", "program", "messages", "card",
            "stage", "authorization")
@@ -139,11 +138,11 @@ def _normal_registry(interface):
 def _registry_fixture(row):
     """True for the untagged Conductor sessions archive fixture child (bare `conductor_sessions_archive:` note).
 
-    It backs the registry whose closed rows it holds: rendered as a story working note it would duplicate every
-    Conductor row and make each compaction a packet change, so selection drops it. Its rows still reach the packet
-    through the shared reader's merged registry."""
+    Its rows now live in seats_tenures; rendered as a story working note it would duplicate every
+    Conductor row and make each compaction a packet change, so selection drops it. Pure and import-free:
+    a skip classifier only, never a reader."""
     note = row.get("note")
-    return isinstance(note, str) and note.lstrip().startswith(ARCHIVE_KEY + ":")
+    return isinstance(note, str) and note.lstrip().startswith("conductor_sessions_archive:")
 
 
 def _answer_node(row):
@@ -176,15 +175,103 @@ def without_answers(rows):
     return kept
 
 
-async def _full_registry(wf, rows):
-    """(interface with archived rows, its rows) for the program's own root row in `rows`.
+# @beacon[
+#   id=oc-view-story@all_room_tenures,
+#   slice_labels=opc-basic,opc-room-api,
+#   kind=ast,
+#   comment=Read every seats_tenures row of one program's Conductor line from Room, following next_cursor past its default 20-row page and projecting the registry-row shape _normal_registry reads; newest-first pages come back oldest number first and an unbound reservation keeps no execution binding.,
+# ]
+def _all_room_tenures(program: str) -> list[dict]:
+    """Every seats_tenures row of one program's Conductor line, oldest number first.
 
-    A complete scry already carries the untagged Conductor sessions archive fixture, so the merged registry costs
-    no second read; a root naming a fixture outside this inventory reads it once (`oc_registry.read_registry`,
-    revision-cached). A named archive that cannot be read raises `RegistryError`: callers must say so."""
-    root = rows[0] if rows else {}
-    root_note = (root or {}).get("note") or ""
-    return await read_registry(wf, root_note, inventory=rows)
+    Room pages newest-first at its own default limit (20), so only the next_cursor drain reaches a
+    24-tenure program's older Briefs. The projection is the registry-row shape `_normal_registry`
+    reads (`report` is the row's `report_ap`; `execution` only for a bound session, so an unbound
+    reservation stays a reservation)."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows: list[dict] = []
+        cursor, seen = None, set()
+        while True:
+            ans = room.tenures(program, cursor=cursor, index_only=True)
+            if not ans.get("ok") or ans.get("error"):
+                error = ans.get("error")
+                message = error.get("message") if isinstance(error, dict) else str(error or "")
+                raise RuntimeError(message or "Room.tenures unreadable")
+            rows.extend(ans.get("items") or [])
+            if not ans.get("has_more"):
+                break
+            cursor = ans.get("next_cursor")
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+    finally:
+        room.store.close()
+    ordered = sorted(rows, key=lambda row: (int(row.get("number") or 0), str(row.get("sub_ordinal") or "")))
+    out: list[dict] = []
+    for tenure in ordered:
+        session = tenure.get("session")
+        bound = isinstance(session, str) and bool(session)
+        out.append({
+            "number": int(tenure.get("number") or 0),
+            "session": session,
+            "report": tenure.get("report_ap"),
+            "briefs": list(tenure.get("briefs") or []),
+            "authority": tenure.get("authority"),
+            "entry_action": tenure.get("entry_action"),
+            "human_present": tenure.get("human_present"),
+            "state": "running" if tenure.get("tenure_state") == "open" else "stopped",
+            "execution": ({"backend": tenure.get("backend"), "id": session,
+                           "model": tenure.get("model"), "variant": tenure.get("variant")}
+                          if bound else None),
+        })
+    return out
+
+
+# @beacon[
+#   id=oc-view-story@state-record,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read the program's one ConductorState without the retired registry authority: the root's program_interface.state pointer or the single exact titled root child, decoded; ambiguous identity or unreadable YAML is an error rather than another state page or a native session verdict.,
+# ]
+def _state_record(root, rows):
+    """{'node', 'state', 'pointer', 'source', 'error'}: the program's one ConductorState, decoded (§9.2).
+
+    The pointer is the root's program_interface.state; with no pointer it is the one root child titled
+    `⚙️ ConductorState ·`. Ambiguous identity is an error, never a fall through to another page."""
+    from oc_archive_inventory import HandleIndex, decode_record, title
+    interface = ((extract_yaml_block((root or {}).get("note") or "", "program_interface") or {})
+                 .get("program_interface") or {})
+    pointer = interface.get("state") or None
+    node, source, error = None, None, None
+    if pointer:
+        index = HandleIndex(rows)
+        found = index.candidates(str(pointer))
+        if len(found) != 1:
+            source = "pointer"
+            error = (f"the state pointer {pointer} resolves to "
+                     + (f"{len(found)} nodes" if found else "no node") + " of the program")
+        else:
+            node, source = index.rows[found[0]], "pointer"
+    else:
+        named = [row for row in rows
+                 if row.get("parent_id") == (root or {}).get("id") and STATE_TITLE.match(title(row))]
+        if len(named) > 1:
+            source = "title"
+            error = ("two root children are titled ⚙️ ConductorState ·: "
+                     + ", ".join(row.get("ap_id") or str(row.get("id") or row.get("uuid") or "")[:8]
+                                 for row in named))
+        elif named:
+            node, source = named[0], "title"
+    state = None
+    if node is not None:
+        state = decode_record(node.get("note"), "conductor_state")
+        if state is None:
+            error = ("the ConductorState "
+                     + (node.get("ap_id") or str(node.get("id") or node.get("uuid") or "")[:8])
+                     + " does not parse")
+    return {"node": node, "state": state, "pointer": pointer, "source": source, "error": error}
 
 
 def _sessions(value):
@@ -709,9 +796,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     root = next((row for row in rows if row.get("parent_id") not in row_ids), rows[0] if rows else None)
     root_note = (root or {}).get("note") or ""
     if not interface:
-        # history=False: the caller passes the shared reader's merged interface; a bare row list cannot read the
-        # archive, and a selection must never start I/O of its own.
-        interface = registry_from_note(root_note, history=False)[0] or {}
+        # The caller passes Room's complete registry as interface["sessions"]; a bare row list cannot
+        # read the root mirror's own rows, and a selection must never start I/O of its own.
+        interface = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface") or {}
     registry = _normal_registry(interface)
     policy, quick = _block(root_note, "policy"), _block(root_note, "quick_state")
     # quick_state commonly shares policy's YAML fence; the shared reader handles either placement.
@@ -733,9 +820,9 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     stage_handle = _record_handle(seed.get("stage_configuration"))
     seed_ids = {hit["id"] for key in ("master_spec", "masterspec", "ledger", "conductor_state")
                 if (handle := _record_handle(seed.get(key))) and (hit := index.resolve(handle))}
-    # The one live ConductorState (MasterSpec §9.2, oc_registry.state_record): the root's program_interface.state
+    # The one live ConductorState (MasterSpec §9.2, `_state_record`): the root's program_interface.state
     # pointer, else the one root child titled ⚙️ ConductorState ·. Every other one is a copy.
-    live_state = ((state_record(root, rows)["node"] or {}).get("id")) if root else None
+    live_state = ((_state_record(root, rows)["node"] or {}).get("id")) if root else None
     # Read by reference, a record is current only when the seed or the live ConductorState declares it.
     live_record = _block(index.rows[live_state].get("note"), "conductor_state") if live_state in index.rows else {}
     declared = seed_ids | {hit["id"] for key in ("master_spec", "ledger") for handle in _references(live_record.get(key))
@@ -1771,7 +1858,7 @@ def packet_toc(bundle, *, text=None, path=None, toc_path=None, budget=TOC_BUDGET
 #   id=oc-view-story@gather_program,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated live-only cached scry of the root (an archived root is archive-served whole) plus missing durable references; archived subtrees under a live root are never read back in full (Conversation view's units archived for size made the archive-inclusive read 161M characters): one metadata-only archive-inclusive peek names each as a deliberate omission (coverage omissions, the packet's Source qualifications), so a program with none keeps its packet byte for byte; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is the shared full projection (live root rows merged with the untagged archive fixture the root names, taken from this same scry when it is there, else one revision-cached read; an unreadable fixture is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
+#   comment=Background collector uses the existing fresh-socket large-response HTTP client for one uncapped validated live-only cached scry of the root (an archived root is archive-served whole) plus missing durable references; archived subtrees under a live root are never read back in full (Conversation view's units archived for size made the archive-inclusive read 161M characters): one metadata-only archive-inclusive peek names each as a deliberate omission (coverage omissions, the packet's Source qualifications), so a program with none keeps its packet byte for byte; preserves whole evidence source cuts and qualified packet reuse without refreshes or model calls; with changes_cut it also attaches the deterministic changes since a base account's cut from the same rows (its blocks C0001 …); earlier_records=True (both modes: tool mode and, by Dan's ruling 1, the standing account) also finds the program's earlier-record Docks (the cut ledger first, then the root note's own earlier-record lines, then the root's siblings by title and note) and scries each whole, archive-inclusive, into the same packet as the program's own history, each row marked with its Dock (never a current overlay; the table of contents' origin) (result["earlierRecords"]); False keeps the packet byte for byte; the registry is Room's complete tenure history (every cursor page, oldest number first; an unreadable Room is a visible missing entry, never a partial registry); the boom's 🧾 Answer nodes are left out of the inventory (without_answers).,
 # ]
 async def gather_program(program, *, wf=None, card=None, sessions=None, previous_cut=None, packet=None,
                          regather=False, delta=False, current=None, changes_cut=None, earlier_records=False):
@@ -1788,9 +1875,9 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     earlier-record Docks `oc.sh archive_cut` left beside the root, as the
     program's own records placed after the root and before its live rows, with
     ``result["earlierRecords"]`` and one source-qualification line naming them.
-    The registry is the shared full projection: the root's live rows plus its
-    untagged Conductor sessions archive fixture, read from this same scry when the
-    root names it, so historical reports, Briefs and Conductor numbers stay whole.
+    The registry is Room's complete tenure history (every cursor page, oldest number
+    first), so historical reports, Briefs and Conductor numbers stay whole even when
+    the root mirror's own `sessions:` list is empty.
     The root's scry is live-only: an archive planted under a live root (a unit
     "archived whole for size") is not read back in full on every gather. One
     metadata-only, archive-inclusive peek finds each such subtree, and the packet
@@ -1830,13 +1917,16 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
             rows = [root]
         except Exception as root_error:
             missing.append({"handle": program, "class": "program", "reason": str(root_error), "pending": True})
+    parsed = ((extract_yaml_block((rows[0] if rows else {}).get("note") or "", "program_interface") or {})
+              .get("program_interface"))
+    interface = parsed if isinstance(parsed, dict) else {}
     try:
-        interface, _all_rows = await _full_registry(wf, rows)
-        interface = interface or {}
-    except Exception as error:  # RegistryError included: a partial registry is never shown silently
-        interface = live_registry((rows[0] if rows else {}).get("note") or "")[0] or {}
+        interface["sessions"] = _all_room_tenures(program)
+    except Exception as error:  # Room unavailable: a partial registry is never shown silently
+        interface = {key: interface[key] for key in ("state", "seed", "seal") if key in interface}
+        interface["sessions"] = []
         missing.append({"handle": program, "class": "registry",
-                        "reason": f"Conductor sessions archive unreadable: {error}", "pending": True})
+                        "reason": f"Room tenures unreadable: {error}", "pending": True})
     earlier, earlier_notes = [], []
     if earlier_records and rows:
         known_ids = {row["id"] for row in rows}
