@@ -2460,29 +2460,44 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer. The snapshot's source/error/observation carry the merged feed status: live while no feed is stale or unknown, stale while rows are held under a degraded feed, unavailable when nothing is cached and both feeds are unknown; absent observations stay live.,
+    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer. The snapshot's source/error/observation carry the merged feed status: live while no feed is stale or unknown; stale while rows are held under a degraded feed or the App's own 15 s local evidence has expired (host inventory age, a host row's unknown/stale activity, or a stale OpenCode observation); unavailable when nothing is cached and both feeds are unknown. An absent server observation with fresh local evidence stays live.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
       const tree=state.tree,now=Date.now()/1000;
       if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
-      // One feed-status merge: an explicit server observation from either reader outranks local age;
-      // an absent observation (an older server, or the legacy fixtures) never degrades anything.
+      // One feed-status merge: an explicit server observation from either reader outranks local age, and the
+      // App's own expired evidence still degrades the snapshot; absent observation with fresh evidence stays live.
       const claudeObs=state.claudeObservation,ocObs=state.opencodeObservation;
       const hostFail=!!(state.hostActivityFailure && state.hostActivityFailure.at>(state.inventoryAt || 0));
+      // Local evidence ages out even when no server observation names it: the same 15 s rule the row helpers
+      // use (hostActivityFailure / sidebarActivity / ocEvidence) applies to the whole Running snapshot.
+      const nowMs=Date.now(),local=[];
+      if(state.inventoryAt>0 && nowMs-state.inventoryAt>OC_EVIDENCE_MS)local.push('last observation stale; refreshing');
+      else {
+        const hostRows=[...(tree?tree.byId.values():[])].filter(it=>it.backend==='claude' && it.row?.source==='host').map(it=>it.row)
+          .concat((state.sidebarRoots || []).filter(row=>row?.source==='host'));
+        if(hostRows.some(row=>hostActivityFailure(row)) || (state.activity instanceof Map && [...state.activity.values()].some(entry=>entry.unknown===true)))
+          local.push('last observation stale; refreshing');
+      }
+      const ocAt=[state.ocActivity?.observedAt,state.oc?.observedAt].filter(v=>typeof v==='number' && Number.isFinite(v));
+      if(state.oc.rows.length>0 && (!ocAt.length || nowMs-Math.max(...ocAt)>OC_EVIDENCE_MS))
+        local.push('last observation stale; refreshing');
       let combinedObs=null;
-      if(claudeObs || ocObs || hostFail) {
+      if(claudeObs || ocObs || hostFail || local.length) {
         const coverage={...(claudeObs?.coverage || {}),...(ocObs?.coverage || {})};
         const times=[claudeObs?.asOf,ocObs?.asOf].filter(v=>typeof v==='number' && Number.isFinite(v));
         const reasons=[...new Set([...(Array.isArray(claudeObs?.reasons)?claudeObs.reasons:[]),
           ...(Array.isArray(ocObs?.reasons)?ocObs.reasons:[]),
-          ...(hostFail && state.hostActivityFailure?.error?[state.hostActivityFailure.error]:[])])]
+          ...(hostFail && state.hostActivityFailure?.error?[state.hostActivityFailure.error]:[]),
+          ...local])]
           .filter(reason=>typeof reason==='string' && reason);
         const status=claudeObs?.status==='unknown' || ocObs?.status==='unknown'?'unknown':
-          claudeObs?.status==='stale' || ocObs?.status==='stale' || hostFail?'stale':
+          claudeObs?.status==='stale' || ocObs?.status==='stale' || hostFail || local.length?'stale':
           typeof claudeObs?.status==='string' || typeof ocObs?.status==='string'?'current':null;
-        if(status)combinedObs={status,asOf:times.length?Math.max(...times):null,coverage,reasons};
+        if(status)combinedObs={status,asOf:times.length?Math.max(...times):
+          (state.inventoryAt?state.inventoryAt/1000:null),coverage,reasons};
       }
       const error=combinedObs?combinedObs.reasons.join('; ') || state.hostActivityFailure?.error || 'Room observation degraded':null;
       const noCachedData=!state.inventoryAt && !state.inventory.length && !state.oc.rows.length;

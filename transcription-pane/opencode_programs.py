@@ -478,6 +478,7 @@ class OpenCodePrograms:
         self.cached: tuple[float, dict] | None = None
         self._room_unknown: frozenset[str] = frozenset()
         self._running_cores: frozenset[str] = frozenset()  # Room programs running=True, for the week unit rule
+        self._room_store_id: tuple[str, int, int] | None = None  # the Room store a successful snapshot came from
         self.refreshing = False
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.sessions_by_id = {}
@@ -556,15 +557,24 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and carrying its bare running cores for the week unit rule, and emitting an honest observation (status, asOf, coverage, reasons); HTTP outages degrade Room rows and a failed or duplicate-cursor program drain keeps the session-derived programs while naming the failure, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence, admitting every running Room program's members and carrying its bare running cores for the week unit rule, and emitting an honest observation (status, asOf, coverage, reasons); HTTP outages degrade Room rows, a failed or duplicate-cursor program drain keeps the session-derived programs and the prior running cores so pre-window members stay visible while naming the failure, an established Room store that disappears fails closed for the locked publisher to retain its cache, and failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
         now, programs_error = float(self.clock()), None
+        with self.lock:
+            established = self._room_store_id is not None
+            prior_running = self._running_cores
         room = None
         try:
             room = pane_room.open_room()
             if room is None:
+                if established:
+                    # A Room store this reader already read cannot silently become native rows: fail closed so the
+                    # publisher retains the Room-owned cache (sessions, Conductor kind/number, running cores).
+                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                            "room_error": 'established Room store unavailable',
+                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
                 try:
                     sessions = self._list(limit, full=full)
                     busy = self._busy(GLANCE_TIMEOUT)
@@ -582,7 +592,7 @@ class OpenCodePrograms:
                                                    "reasons": ['Room store unavailable']}},
                         "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
                         "full_scan": bool(self._last_list_full), "room_error": None,
-                        "running_cores": frozenset(),
+                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
                     }
                 except Unavailable as error:
                     return {
@@ -593,18 +603,21 @@ class OpenCodePrograms:
                                                    "reasons": list(dict.fromkeys(
                                                        ['Room store unavailable', str(error)]))}},
                         "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
-                        "running_cores": frozenset(),
+                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
                     }
+            store_id = pane_room.store_identity()
             try:
                 room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=200)
                 if not pane_room.drain_ok(oc_ans):
                     error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
                     message = error.get('message') if isinstance(error, dict) else str(error) if error else None
                     return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": message or "Room OpenCode inventory drain failed"}
+                            "room_error": message or "Room OpenCode inventory drain failed",
+                            "running_cores": prior_running, "programs_error": None, "room_store_id": None}
             except pane_room.ROOM_READ_ERRORS as error:
                 return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                        "room_error": str(error) or "Room OpenCode inventory drain failed"}
+                        "room_error": str(error) or "Room OpenCode inventory drain failed",
+                        "running_cores": prior_running, "programs_error": None, "room_store_id": None}
             room_by_id = {item['id']: item for item in room_items
                           if isinstance(item, dict) and isinstance(item.get('id'), str)}
             recent_cutoff = self.clock() - 86400
@@ -634,6 +647,11 @@ class OpenCodePrograms:
                                    if isinstance(item, dict) and (core := _core(item.get('program'))))
                 else:
                     programs_error = _drain_error(prog_ans, None, 'Room programs drain failed')
+            if programs_error:
+                # A failed running-program drain keeps the prior cores and their pre-window members visible; only
+                # a clean drain (or the first-ever snapshot) replaces them, and the publisher keeps the prior set.
+                running.update(prior_running)
+                progs.update(f'[ap:{core}]' for core in prior_running)
             running.update(core for item in room_by_id.values()
                            if isinstance(item, dict) and item.get('turn_live') is True
                            and (core := _core(item.get('program'))))
@@ -721,6 +739,7 @@ class OpenCodePrograms:
                                            "coverage": {"opencode": state}, "reasons": reasons}},
                 "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
                 "full_scan": True, "room_error": None, "running_cores": running_cores,
+                "programs_error": programs_error, "room_store_id": store_id,
             }
         finally:
             pane_room.close_room(room)
@@ -729,7 +748,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._publish_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census, and never leave a retained or unavailable result claiming a current observation under roomDegraded.,
+    #   comment=The sole inventory commit point swaps rows unknown IDs scan time and universe evidence under one lock; it commits the Room store identity on a successful Room snapshot and only a clean running-program drain replaces the running cores. Failed Room drains retain the complete cache and its evidence or report unavailable without publishing an empty census, and never leave a retained or unavailable result claiming a current observation under roomDegraded.,
     # ]
     def _publish_snapshot(self, snap: dict) -> dict:
         """Commit one coherent generation; Room drain failures retain the cache current at commit time."""
@@ -765,7 +784,12 @@ class OpenCodePrograms:
             result = snap['result']
             self.cached = (now, result)
             self._room_unknown = snap['unknown_ids']
-            self._running_cores = snap.get('running_cores', frozenset())
+            if not snap.get('programs_error'):
+                # Only a clean running-program drain replaces the cores; a failed one keeps the prior set so
+                # pre-window running members stay visible in view=week.
+                self._running_cores = snap.get('running_cores', frozenset())
+            if snap.get('room_store_id') is not None:
+                self._room_store_id = snap['room_store_id']
             if result.get('status') != 'complete':
                 return result
             self.universe.publish('opencode', snap['evidence'])

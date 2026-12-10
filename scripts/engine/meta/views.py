@@ -227,6 +227,9 @@ class SessionView:
     # its base's number). ``current`` is registry order (the program's newest bound number), never liveness.
     tenure: dict | None = None
     is_conductor: bool = False
+    # W1-F2b: the typed fork source its launch facts carry (``conductor`` for a Conductor's own fork); None otherwise.
+    # Display consumers use it to keep a self-fork out of the Conductor slot without promoting or guessing.
+    fork_source: str | None = None
 
 
 @dataclass(frozen=True)
