@@ -68,9 +68,9 @@ def cli_world(tmp_path, monkeypatch):
         async def manager_state(**kwargs):
             caller = kwargs.get("who") or w.identity
             conversations = {
-                MANAGER: {"id": MANAGER, "backend": "claude", "numbers": ["111"], "status": "idle",
-                          "title": "Manager-Session-111", "created": T0 - 100, "updated": T0,
-                          "recency": T0, "time": {"created": (T0 - 100) * 1000, "updated": T0 * 1000}},
+                MANAGER: oc_managers.conversation(
+                    MANAGER, "claude", {"numbers": ["111"], "title": "Manager-Session-111"},
+                    "idle", False, T0),
             }
             inbox = {"status": "covering", "session": INBOX, "backend": "claude", "title": "Inbox-001",
                      "page": "[ap:W2BI01]", "reason": "Local indexed holder observations"}

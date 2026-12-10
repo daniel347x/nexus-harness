@@ -74,6 +74,10 @@ class Facts:
         return {name: {"state": "ok"} for name in
                 ("claude", "antigravity", "opencode", "workflowy", "index")}
 
+    def _coverage(self):
+        """Room reads the same local source coverage through Meta's reader contract."""
+        return self.coverage()
+
     def session(self, sid, **kwargs):
         conductor = sid == self.conductor or sid == CONDUCTOR
         manager = sid == MANAGER
