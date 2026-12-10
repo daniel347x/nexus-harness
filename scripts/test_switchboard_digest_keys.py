@@ -39,3 +39,59 @@ def test_attach_prepare_and_take_are_safe_noops_over_the_kept_table():
     rows = store.read("SELECT * FROM sb_digest")
     assert [r["id"] for r in rows] == [kept] and rows[0]["taken_key"] is None
     assert [r["id"] for r in digest.queued(store, P)] == [kept]        # read-safe, still queued for W2-C
+
+
+def _live_board(store):
+    """The Switchboard on a real mailbox at the live cutover: P1's one gate, flipped the acceptance way."""
+    from engine.msg import Mail
+    from engine.switchboard import Switchboard
+    Mail.ensure(store)
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    sb = Switchboard(store)
+    sb.mail = Mail(store)
+    return sb
+
+
+def test_queue_note_enqueues_one_idempotent_with_next_note():
+    """P4's replacement: the Switchboard's own line is a real note/with_next Mail row, once per key, no digest row."""
+    store = Store.memory()
+    digest.ensure(store)
+    sb = _live_board(store)
+    first = sb._queue_note(P, "a Switchboard line", key="sb:probe:1", about="probe", now=T0)
+    again = sb._queue_note(P, "a Switchboard line", key="sb:probe:1", about="probe", now=T0)
+    assert first > 0 and again == first
+    row, = store.read("SELECT * FROM msg_messages")
+    assert (row["id"], row["kind"], row["when"], row["recipient"], row["program"], row["about"],
+            row["wake_landed"]) == (first, "note", "with_next", f"program:{P}", P, "probe", 0)
+    assert store.read("SELECT * FROM sb_digest") == []
+
+
+def test_tell_off_switch_queues_a_with_next_note_through_the_injected_mail():
+    """The off switch's line is a real note/with_next row, not a digest line that returns 0."""
+    store = Store.memory()
+    digest.ensure(store)
+    sb = _live_board(store)
+    got = sb.returns._tell(P, "The scheduled start could not run.", event=7, rule="probe", key="u2:probe:1", now=T0)
+    row, = store.read("SELECT * FROM msg_messages")
+    assert got["queued"] == row["id"] and row["kind"] == "note" and row["when"] == "with_next"
+    assert row["recipient"] == f"program:{P}" and row["key"] == "u2:probe:1"
+    assert store.read("SELECT * FROM sb_digest") == []
+
+
+def test_fork_delta_queues_a_with_next_note_through_the_injected_mail(monkeypatch):
+    """The fork lane's one mechanical delta is a real note/with_next row under its fork key."""
+    import engine.switchboard.conductor_forks as forks
+    store = Store.memory()
+    digest.ensure(store)
+    sb = _live_board(store)
+    monkeypatch.setattr(forks, "_row", lambda store, action_id: None)
+    row = {"id": 9, "program": P, "evidence": {
+        "control": {"page": "[ap:PAGE01]", "attempt": 1, "decided": "3", "wake": "delivered"},
+        "operation_receipt": {"outcome": "done", "operation": "op-1"},
+        "returns": [{"return_id": "R-1"}], "started": ["[ap:WORK01]"]}}
+    did = forks.ForkLane(sb)._publish_delta(row)
+    msg, = store.read("SELECT * FROM msg_messages")
+    assert did == msg["id"] and msg["key"] == "fork:9:delta" and msg["kind"] == "note"
+    assert msg["when"] == "with_next" and msg["recipient"] == f"program:{P}"
+    assert store.read("SELECT * FROM sb_digest") == []

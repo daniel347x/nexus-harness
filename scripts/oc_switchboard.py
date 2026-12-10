@@ -155,8 +155,10 @@ def _print_status(out: dict, *, show_all: bool = False) -> None:
 
 def _message_verb(a) -> int:
     """U2's request-file verbs: validate JSON before opening the store, then call the existing ReturnLanes owner.
-    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json."""
+    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json. The note
+    verb refuses pre-cutover with exit 75 before any Workflowy capture, from the mailbox opened here (Guard 2)."""
     from conductor_return_rules import ReturnRuleError
+    from engine.msg import MailNotLive
     from engine.switchboard import Switchboard, return_lanes
     as_json = a.verb in ("return-message", "return-message-receipt") or a.json
 
@@ -169,6 +171,8 @@ def _message_verb(a) -> int:
             raise ReturnRuleError(f"The request file {a.file} could not be read as JSON ({type(error).__name__}).",
                                   code="malformed_rule", field="file") from None
         sb = Switchboard.open()
+        if sb.mail is None:
+            sb.mail = _mail_for(sb.store, sb.seats)
         by = _caller() or "terminal"
         if a.verb == "return-arm":
             got = sb.returns.arm(request, by=by)
@@ -180,7 +184,7 @@ def _message_verb(a) -> int:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
                                       code="malformed_rule", field="id")
             got = sb.returns.note(request, by=by)
-            say(got, f"🗒️ note {got['note']} {got['state']} · queued as digest {got['digest_id']} · frozen")
+            say(got, f"🗒️ note {got['note']} {got['state']} · queued as Mail M-{got['digest_id']} (with_next) · frozen")
         elif a.verb == "return-message":
             got = sb.returns.prepare_message(request, by=by)
             say(got, "")
@@ -188,6 +192,13 @@ def _message_verb(a) -> int:
             got = sb.returns.take_message(request, by=by)
             say(got, "")
         return 0
+    except MailNotLive:
+        message = "NOT LIVE: Mail cutover_state is not live; nothing recorded or queued (exit 75)."
+        if as_json:
+            print(json.dumps({"refused": message, "code": "mail_not_live"}))
+        else:
+            print(message, file=sys.stderr)
+        return 75
     except ReturnRuleError as refused:
         say({"refused": str(refused), "code": getattr(refused, "code", None), "field": getattr(refused, "field", None)},
             f"REFUSED: {refused}. Nothing changed.")

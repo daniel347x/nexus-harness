@@ -656,3 +656,91 @@ def the_batch_goes_out(seats, at):
 
 def admitted(adapter):
     return [n for n in adapter.seen.values() if n.state == "delivered"]
+
+
+# ================================================================== W2-B Chain 1 Track C (WO-7, WO-8): the mailbox's
+# pre-cutover gate and the nudge-only Conductor turn
+
+
+def _live_mail(store):
+    """A real mailbox at the mailbox authority's live cutover: P1's one gate, flipped the way the acceptance does."""
+    from engine.msg import Mail
+    Mail.ensure(store)
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    return Mail(store)
+
+
+def _episode_source():
+    """One running program as Room's listing and detail give it, with no admitted input named (WO-8's fallback)."""
+    return {"program": P, "status": "running", "quiet_since": 1.0,
+            "holder": {"session": A, "state": "open", "status": "live"},
+            "records": {"card": {"state": "running"}}, "work_facts": {},
+            "turn_live": False, "active_sessions": [], "open_legs": []}
+
+
+def test_episodes_and_scheduled_waits_write_nothing_before_cutover(monkeypatch):
+    """WO-7: with the cutover still (0, 'pre_cutover') the episodes and the wait reconciliation touch no mailbox row,
+    mutate no episode and report no error."""
+    store = Store.memory()
+    W.ensure(store)
+    from engine.msg import Mail
+    Mail.ensure(store)                       # the mailbox tables exist, still at (0, 'pre_cutover')
+    mail = Mail(store)
+    assert mail.cutover_status() == (0, "pre_cutover")
+    watch = W.Watches(store)
+    watch.mail = mail
+    monkeypatch.setattr(watch, "_episode_source", lambda: [_episode_source()])
+    report = {"did": [], "errors": []}
+    watch._episodes(601, report)             # the grace opens the row; the mailbox is not live
+    opened = dict(store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (P,))[0])
+    assert opened["conductor_notice_id"] is None and opened["manager_escalated_at"] is None
+    with store.write("sb") as tx:            # an episode already asked for its notice, before the cutover
+        tx.execute("UPDATE sb_unsettled_episodes SET conductor_notice_id='M-1', conductor_notified_at=1100 "
+                   "WHERE program=?", (P,))
+    before = dict(store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (P,))[0])
+    watch._episodes(4000, report)            # past +3600 s: no escalation, no message, no episode mutation
+    assert dict(store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (P,))[0]) == before
+    assert report["errors"] == [] and store.read("SELECT * FROM msg_messages") == []
+    touched = []
+    monkeypatch.setattr(watch, "_wait_candidates", lambda: touched.append("candidates") or [P])
+    watch._reconcile_waits(4000, report)     # the gate returns before the flock, the card or any message
+    assert touched == [] and report["errors"] == [] and store.read("SELECT * FROM msg_messages") == []
+
+
+def test_nudge_only_live_turn_keeps_the_episode_and_still_escalates_at_3600(monkeypatch):
+    """WO-8: the admitted input is resolved ONLY from the mailbox; the Conductor's own nudge turn is no settlement;
+    the +3600 s Manager escalation still goes out, and a newer non-nudge delivered line closes the episode."""
+    store = Store.memory()
+    W.ensure(store)
+    mail = _live_mail(store)
+    watch = W.Watches(store)
+    watch.mail = mail
+    source = _episode_source()               # no last_admitted_input_id: the SQLite fallback must resolve it
+    monkeypatch.setattr(watch, "_episode_source", lambda: [source])
+    report = {"did": [], "errors": []}
+    watch._episodes(601, report)
+    opened = dict(store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (P,))[0])
+    nudge = mail.send(key="probe:nudge", kind="notice", when="now", sender="engine", recipient=f"program:{P}",
+                      program=P, body="The Conductor's own nudge.", authority="system", sender_actor="engine",
+                      sender_class="system", author_kind="system_notice", wake_landed=False)
+    mail.settle(nudge["id"], attempt_id=None, state="delivered", delivered_to=COND, native_message_id="msg_nudge")
+    with store.write("sb") as tx:
+        tx.execute("UPDATE sb_unsettled_episodes SET conductor_notice_id=?, conductor_notified_at=? WHERE program=?",
+                   (f"M-{nudge['id']}", 1800.0, P))
+    source.update(turn_live=True, active_sessions=[A])   # the holder's own live turn, ended on its notice
+    watch._episodes(1901, report)
+    kept = dict(store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (P,))[0])
+    assert (kept["episode_quiet_since"], kept["opened_at"], kept["conductor_notice_id"]) == (
+        1.0, opened["opened_at"], f"M-{nudge['id']}")
+    assert report["errors"] == []
+    watch._episodes(4000, report)            # +3600 s: one Manager escalation, once
+    escalation = [dict(r) for r in store.read(
+        "SELECT * FROM msg_messages WHERE key LIKE 'unsettled-idle-escalate:%'")]
+    assert len(escalation) == 1 and escalation[0]["recipient"] == "manager"
+    newer = mail.send(key="probe:activity", kind="note", when="with_next", sender="engine", recipient=f"program:{P}",
+                      program=P, body="New admitted work.", authority="system", sender_actor="engine",
+                      sender_class="system", author_kind="system_notice", wake_landed=False)
+    mail.settle(newer["id"], attempt_id=None, state="delivered", delivered_to=COND, native_message_id="msg_new")
+    watch._episodes(4001, report)            # a newer non-nudge delivered line is genuine activity: it closes
+    assert store.read("SELECT * FROM sb_unsettled_episodes") == []
