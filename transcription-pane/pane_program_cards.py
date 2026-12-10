@@ -11,10 +11,10 @@ import time
 from types import MappingProxyType
 import uuid
 
-import oc_history_settings
 import oc_seal_ledger
 import pane_room
-from engine.store import Store
+from engine.prog import ProgRecords
+from engine.store import ProgNotMigrated, Store
 from program_cards import GROUPS, QUIET_GRACE, core_of, group
 
 PAUSE_FIELDS = ('since', 'by', 'via', 'why', 'underlying')   # the cards answer's pauses block (U03 2UPBBM §6.8)
@@ -61,36 +61,50 @@ def _is_remote_fs(path):
 
 
 def _cards_mark(cards):
-    """Cheap change mark for a ProgramCards folder, or _UNMARKED for an in-memory stub."""
+    """File change mark for a ProgramCards folder plus the O(1) SQLite local-section witness.
+
+    A folder-less in-memory stub has no store-backed local sections and answers _UNMARKED without opening a store.
+    A real cards folder first reads prog_records(kind IN wait|milestone|stop|resume) through a read-only Store, so a
+    resume/stop/typed_wait/milestone written to SQLite invalidates the projection even when program-cards/CORE.json
+    keeps identical bytes; an unmigrated store propagates ProgNotMigrated (never _UNMARKED, never an empty mark).
+    """
     folder = getattr(cards, 'folder', None)
     if folder is None:
         return _UNMARKED
+    with Store.reader() as reader:
+        sql_witness = ProgRecords.change_witness(reader, kinds=('wait', 'milestone', 'stop', 'resume'))
     try:
         st = os.stat(folder)
     except FileNotFoundError:
-        return ('missing', str(folder))
+        file_mark = ('missing', str(folder))
     except OSError:
+        file_mark = _UNMARKED
+    else:
+        dir_stamp = (str(folder), st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+        # ProgramCards._save publishes via temp-file + os.replace, which updates dir_stamp on every write.
+        # On 9p/DrvFs (/mnt/e), statting hundreds of card files costs ~2.8 s; dir_stamp alone costs ~4 ms.
+        # On fast local filesystems (ext4/tmpfs, including tests that overwrite files in-place), include file stamps.
+        if _is_remote_fs(folder):
+            file_mark = dir_stamp
+        else:
+            files = []
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if _CARD_FILE.fullmatch(entry.name):
+                            try:
+                                est = entry.stat()
+                                files.append((entry.name, est.st_mtime_ns, est.st_size, est.st_ino))
+                            except OSError:
+                                continue
+            except OSError:
+                file_mark = _UNMARKED
+            else:
+                files.sort()
+                file_mark = (dir_stamp, tuple(files))
+    if file_mark is _UNMARKED:
         return _UNMARKED
-    dir_stamp = (str(folder), st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
-    # ProgramCards._save publishes via temp-file + os.replace, which updates dir_stamp on every write.
-    # On 9p/DrvFs (/mnt/e), statting hundreds of card files costs ~2.8 s; dir_stamp alone costs ~4 ms.
-    # On fast local filesystems (ext4/tmpfs, including tests that overwrite files in-place), include file stamps.
-    if _is_remote_fs(folder):
-        return dir_stamp
-    files = []
-    try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if _CARD_FILE.fullmatch(entry.name):
-                    try:
-                        est = entry.stat()
-                        files.append((entry.name, est.st_mtime_ns, est.st_size, est.st_ino))
-                    except OSError:
-                        continue
-    except OSError:
-        return _UNMARKED
-    files.sort()
-    return (dir_stamp, tuple(files))
+    return (file_mark, sql_witness)
 
 
 def _pins_mark(pins):
@@ -124,12 +138,18 @@ def _is_default_fn(fn, module, qualname):
     return getattr(fn, '__module__', None) == module and getattr(fn, '__qualname__', None) == qualname
 
 
+def require_prog_migrated(store=None):
+    """Fail closed (ProgNotMigrated) until prog_meta['records_migrated_at'] is set; strictly read-only."""
+    if store is not None:
+        return ProgRecords.require_migrated(store)
+    with Store.reader() as reader:
+        return ProgRecords.require_migrated(reader)
+
+
 def _seals_ledger_stamp():
-    try:
-        path = Path(oc_history_settings.load().mark_path('seals'))
-    except Exception:  # noqa: BLE001
-        return _UNMARKED
-    return (str(path), _file_stamp(path))
+    """O(1) SQLite witness of the seal rows: PRAGMA data_version + the seal records' updated_at/count."""
+    with Store.reader() as reader:
+        return ProgRecords.change_witness(reader, kinds=('seal',))
 
 
 def _ledger_mark(evidence):
@@ -142,10 +162,15 @@ def _ledger_mark(evidence):
 def _queue_mark(queue):
     if queue is None:
         return None
-    path = getattr(queue, 'path', None)
-    if path is None or not _is_default_fn(getattr(type(queue), 'status', None), 'seal_queue', 'SealQueue.status'):
+    if not _is_default_fn(getattr(type(queue), 'status', None), 'seal_queue', 'SealQueue.status'):
         return _UNMARKED
-    return (id(queue), str(path), _file_stamp(path))
+    q_store = getattr(queue, '_store', None)
+    if q_store is not None:
+        witness = ProgRecords.change_witness(q_store, kinds=('seal_request',))
+    else:
+        with Store.reader() as reader:
+            witness = ProgRecords.change_witness(reader, kinds=('seal_request',))
+    return (id(queue), witness)
 
 
 def _scan_as_of(scan):

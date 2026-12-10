@@ -177,6 +177,7 @@ STATIC = HERE / "static"
 sys.path.insert(0, str(HERE))
 from claude_reader import ClaudeReader, ReaderError, envelope  # noqa: E402
 sys.path.insert(0, str(HERE.parent / "scripts"))
+from engine.store import ProgNotMigrated  # noqa: E402  (the fail-closed program-records cutover gate)
 import published_source  # noqa: E402
 from oc_client import OPENCODE_BASE, auth_header  # noqa: E402  (the one OpenCode client: base URL + password)
 from glimpse_client import GlimpseClient, GlimpseError  # noqa: E402  (oc_view owns daemon URL/token lookup)
@@ -5146,11 +5147,28 @@ class Handler(BaseHTTPRequestHandler):
         return pane_program_cards.pauses(self.server, cards, pins, evidence, core,
                                          default_reader=_pause_reader, default_scan=_seal_scan)
 
+    def _prog_migration_pending(self, error):
+        """The one cutover refusal: HTTP 503 + Retry-After 5, never an empty cards/queue/sealed answer."""
+        body = json.dumps(
+            {'schemaVersion': 1, 'status': 'prog_migration_pending',
+             'error': {'code': 'prog_migration_pending', 'message': str(error)}},
+            ensure_ascii=False, separators=(',', ':'),
+        ).encode('utf-8')
+        self.send_response(503)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Retry-After', '5')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+            self._reply_bytes = (getattr(self, '_reply_bytes', None) or 0) + len(body)
+
     # @beacon[
     #   id=opc-pane@Handler._program_seal_route,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=The /m-guarded seal route: GET the queue; POST queues Seal, Release or Revoke release (single or batch), ⏸ Pause or ▶ Unpause (U03: one program, never a batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after the queue's own pause or forgets shown rows. It never runs a script itself: the one SealQueue worker does.,
+    #   comment=The /m-guarded seal route: GET the queue from prog_records(kind='seal_request') via the SQLite SealQueue; POST queues Seal, Release or Revoke release (single or batch), ⏸ Pause or ▶ Unpause (U03: one program, never a batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after the queue's own pause or forgets shown rows. ProgNotMigrated before records_migrated_at answers HTTP 503 prog_migration_pending with Retry-After: 5 and zero cards/queue/sealed keys, never an empty queue. It never runs a script itself: the one SealQueue worker does.,
     # ]
     def _program_seal_route(self, query):
         """Seal, Release, Pause, their Undo, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
@@ -5207,6 +5225,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ToolError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': 'request', 'error': str(error)})
+        except ProgNotMigrated as error:
+            return self._prog_migration_pending(error)
         except OSError:
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'seal queue unavailable'})
 
@@ -5214,7 +5234,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,opc-marks,opc-programs,
     #   kind=ast,
-    #   comment=The guarded local card API reads the one builder publication by revision and at most 100 cores per page; its seals share that revision and no request joins evidence. Clear all uses the published group and never clears a paused program. Deliberate fresh alone heals through Workflowy and wakes the same builder; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a store failure.,
+    #   comment=The guarded local card API reads the one builder publication by revision and at most 100 cores per page; its seals share that revision and no request joins evidence. Before any read (including ?core= and /progress) require_prog_migrated proves prog_meta['records_migrated_at'], and ProgNotMigrated answers HTTP 503 prog_migration_pending with Retry-After: 5, never the builder's initial empty publication. Clear all uses the published group and never clears a paused program. Deliberate fresh alone heals through Workflowy and wakes the same builder; progress stays local. Lossless Clear/restar and full-entry Undo retain operationId reconciliation and never seal. A departed response client is not a store failure.,
     # ]
     def _program_cards_route(self, path, query):
         """Revisioned card pages, local progress, one bounded fresh read, and lossless Clear/Undo."""
@@ -5246,6 +5266,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('limit must be a positive integer')
                 except ValueError as error:
                     raise ReaderError(400, 'schema', str(error)) from error
+                pane_program_cards.require_prog_migrated(
+                    getattr(getattr(self.server, 'seal_queue', None), '_store', None))
                 checked = None
                 if 'fresh' in q:
                     checked = pane_program_cards.fresh(cards, core,
@@ -5268,6 +5290,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('at most 64 cores')
                 except ValueError as error:
                     raise ReaderError(400, 'schema', str(error)) from error
+                pane_program_cards.require_prog_migrated(
+                    getattr(getattr(self.server, 'seal_queue', None), '_store', None))
                 return self._json(200, pane_program_cards.progress(cards, cores))
             if path not in ('/api/program-cards/clear', '/api/program-cards/restore'):
                 raise ReaderError(404, 'missing', 'unknown card route')
@@ -5323,6 +5347,8 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
             return  # The answer's client left; do not relabel it as a store failure.
+        except ProgNotMigrated as error:
+            return self._prog_migration_pending(error)
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'card or pin store unavailable'})
 

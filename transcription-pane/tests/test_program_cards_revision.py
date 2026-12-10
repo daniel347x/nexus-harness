@@ -17,10 +17,13 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import pane_program_cards
+from engine.prog import ProgRecords, ensure as ensure_prog
+from engine.store import Store
+import seal_queue
 
 
 class Cards:
-    def __init__(self, count):
+    def __init__(self, count, folder=None):
         self.values = {
             f'P{n:05d}': {
                 'core': f'P{n:05d}', 'title': f'Program {n}', 'kind': 'quick',
@@ -31,6 +34,7 @@ class Cards:
             }
             for n in range(count)
         }
+        self.folder = folder
         self.reads = []
 
     def all(self):
@@ -64,8 +68,12 @@ class Evidence:
 
 @pytest.fixture
 def pane():
+    store = Store.open()
+    ensure_prog(store)
+    ProgRecords(store).mark_migrated()
     cards, pins = Cards(2000), Pins(2000)
     evidence = Evidence(pins, 2000)
+    room = {}
     seals = {'sealed': {}, 'reopened': [], 'queue': None, 'scan_as_of': None}
     httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
     httpd.program_cards, httpd.session_pins, httpd.session_universe = cards, pins, evidence
@@ -73,19 +81,21 @@ def pane():
     builder_type = getattr(pane_program_cards, 'SnapshotBuilder', None)
     builder = None
     if builder_type is not None:
-        builder = builder_type(cards, pins, evidence, seals=lambda: deepcopy(seals), interval=3600).start()
+        builder = builder_type(cards, pins, evidence, seals=lambda: deepcopy(seals),
+                               programs=lambda: room, interval=3600).start()
         httpd.program_card_snapshot = builder
         builder.refresh(wait=True)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     with patch.object(server.Handler, '_seal_block', lambda self: deepcopy(seals)):
-        yield SimpleNamespace(httpd=httpd, cards=cards, pins=pins, evidence=evidence,
-                              seals=seals, builder=builder)
+        yield SimpleNamespace(httpd=httpd, cards=cards, pins=pins, evidence=evidence, room=room,
+                              seals=seals, builder=builder, store=store)
     httpd.shutdown()
     httpd.server_close()
     thread.join(5)
     if builder is not None:
         builder.close()
+    store.close()
 
 
 def get(pane, **query):
@@ -171,8 +181,9 @@ def test_only_changed_cores_are_projected_and_quiet_laps_keep_the_revision(pane)
         assert get(pane)[1]['revision'] == revision
         pane.cards.values['P00001']['title'] = 'The changed card'
         pane.pins.values['program:P00002']['mark'] = 'keep'
-        pane.evidence.rows[3]['live'] = False
-        pane.evidence.sealed['P00004'] = {'sealed_at': 3, 'outcome': 'completed'}
+        # Program Core's Room answer (W1-F2) is the one source of liveness and lifecycle; change it there.
+        pane.room['P00003'] = {'turn_live': False}
+        pane.room['P00004'] = {'lifecycle': {'sealed': 'completed'}}
         pane.builder.refresh(wait=True)
         assert project.call_count == 4
     assert get(pane)[1]['revision'] != revision
@@ -216,3 +227,54 @@ def test_one_builder_thread_per_instance(pane):
 def test_invalid_page_parameters_keep_the_existing_schema_failure(pane):
     for query in ({'limit': 0}, {'limit': 'no'}, {'after': ''}, {'rev': ''}, {'core': 'P00000', 'after': 'P00001'}):
         assert get(pane, **query)[0] == 400
+
+
+def test_sqlite_witnesses_and_local_section_invalidation_without_p2_p3(tmp_path):
+    """P4 on the P1 records surface: the O(1) witnesses move on prog_records writes and the builder re-reads cards.
+
+    This proves P4's own half of the immutable `[SQLite invalidation]` case directly through `ProgRecords`, so the
+    P2/P3 peer-track join is the only remaining dependency of that case.
+    """
+    store = Store.open()
+    ensure_prog(store)
+    records = ProgRecords(store)
+    records.mark_migrated()
+    queue = seal_queue.SealQueue(store=store)
+    cards, pins = Cards(3, folder=tmp_path), Pins(3)
+    evidence = Evidence(pins, 3)
+    seals = {'sealed': {}, 'reopened': [], 'queue': None, 'scan_as_of': None}
+    builder = None
+    try:
+        builder = pane_program_cards.SnapshotBuilder(
+            cards, pins, evidence, seals=lambda: deepcopy(seals), interval=3600).start()
+        reads = []
+        real_all = cards.all
+        cards.all = lambda: (reads.append(threading.current_thread().name), real_all())[1]
+        builder.refresh(wait=True)
+        builder.refresh(wait=True)
+        assert len(reads) == 1, 'an unchanged SQLite witness must keep the published cache'
+        before = pane_program_cards._cards_mark(cards)
+        records.record_resume('[ap:P00000]', at=1.0, how='accepted')
+        assert pane_program_cards._cards_mark(cards) != before, 'resume did not move the cards witness'
+        builder.refresh(wait=True)
+        assert len(reads) == 2, 'the builder kept stale local card sections'
+        for change in (
+                lambda: records.record_stop('[ap:P00000]', at=2.0, identity=['D-1'], since=1.0, by='watch'),
+                lambda: records.upsert_decision_wait('[ap:P00000]', decision='D-1', ref='[ap:DEC001]',
+                                                     since=1.0, by='Manager'),
+                lambda: records.record_milestone('[ap:P00000]', name='Accepted', on='Unit 1', at=3.0,
+                                                 record='[ap:PROOF1]', by='Manager')):
+            before = pane_program_cards._cards_mark(cards)
+            change()
+            assert pane_program_cards._cards_mark(cards) != before
+        before = pane_program_cards._seals_ledger_stamp()
+        records.record_seal_entry('[ap:P00001]', sealed_at_ms=1000, seal_ap='[ap:SEAL01]', by='oc_seal')
+        assert pane_program_cards._seals_ledger_stamp() != before
+        before = pane_program_cards._queue_mark(queue)
+        queue.submit([{'core': 'P00002'}], via='app:phone')
+        assert pane_program_cards._queue_mark(queue) != before
+    finally:
+        if builder is not None:
+            builder.close()
+        queue.stop()
+        store.close()
