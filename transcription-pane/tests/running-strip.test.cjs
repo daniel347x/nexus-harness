@@ -399,16 +399,23 @@ test('partial live reads update listed rows but keep absent rows and their data 
   assert.equal(f.summary.textContent, '· 2');
 });
 
-test('unavailable and loading reads never hide or empty a live strip, change its summary, or start removals', () => {
+test('unavailable and loading reads keep a live strip mounted as stale with its count, diagnostic and no removals', () => {
   const f = fixture({snapshot: SNAP}), rows = [...f.list.children];
   rows[1].onfocus();
-  for (const snapshot of ['none', 'throws', {schemaVersion: 2, items: []}, {schemaVersion: 1, source: 'unavailable', items: []},
-    {schemaVersion: 1, source: 'loading', items: [program('p:NOISE1', 'quick', 'Not live yet')]}]) {
+  for (const [label, snapshot] of [['none', 'none'], ['throws', 'throws'], ['invalid schema', {schemaVersion: 2, items: []}],
+    ['unavailable', {schemaVersion: 1, source: 'unavailable', items: []}],
+    ['loading', {schemaVersion: 1, source: 'loading', items: [program('p:NOISE1', 'quick', 'Not live yet')]}]]) {
     f.state.snapshot = snapshot; f.advance(45_000);
-    assert.equal(f.box.hidden, false); assert.equal(f.list.hidden, false);
-    assert.deepEqual(f.list.children, rows); assert.equal(f.summary.textContent, '· 3');
+    assert.equal(f.box.hidden, false, label + ': a held strip stays mounted');
+    assert.equal(f.list.hidden, false, label + ': its rows stay listed');
+    assert.deepEqual(f.list.children, rows, label + ': the held rows keep their nodes and order');
+    assert.equal(f.box.dataset.source, 'stale', label + ': the strip is marked stale, never live');
+    assert.equal(f.summary.textContent, '· 3 · stale', label + ': the summary says how many and that it is stale');
+    assert.ok(f.summary.title, label + ': the tooltip carries the reason');
     assert.equal(f.card.hidden, false); assert.equal(f.card.children[0].textContent, 'Quick one');
   }
+  f.state.snapshot = SNAP; f.strip.tick();
+  assert.equal(f.box.dataset.source, 'live'); assert.equal(f.summary.textContent, '· 3'); assert.equal(f.summary.title, '');
   f.state.snapshot = live([SNAP.items[0]]); f.strip.tick();
   assert.deepEqual(f.list.children, rows, 'the hold starts with the first live absence, not the failed reads');
   f.advance(29_000); assert.deepEqual(f.list.children, rows);
