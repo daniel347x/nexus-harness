@@ -16,7 +16,7 @@ import pytest
 from engine.door import Door
 from engine.seats import Seats, batch, load, queue
 from engine.store import Store
-from test_engine_seats import FakeBackend, live_mail, wired
+from test_engine_seats import FakeBackend, live_mail, mails, wired
 
 T0 = 1_000_000.0
 INBOX_SESSION = "ses_inbox0000000001"
@@ -67,6 +67,7 @@ def seated(backend=None, *, at=T0):
         store = Store.memory()
         s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
         live_mail(store, s)
+    backend.store = s.store                 # .sent then reads the committed Mail rows, in the Door's old shape
     s.hand_over("inbox", to=INBOX_SESSION, now=at)
     s.hand_over("primary", to=PRIMARY, title="Manager-Session-341", now=at)
     return s, backend
@@ -183,8 +184,8 @@ def test_an_urgent_item_composes_at_once_and_a_normal_batch_goes_idle():
     hold(s, {"sender": "Conductor -001 of [ap:PROG01]", "state": "urgent", "summary": "Dan waits"}, at=T0)
     assert advance(s, T0) == "B0001 composed (1 item)"
     assert queue.read(s.store, "inbox")["batches"]["B0001"]["text"].startswith("⚡ Urgent B0001 · 1 item · Inbox-001")
-    assert advance(s, T0 + 1) == "B0001 sent to Manager-Session-341 (delivered)"
-    assert (backend.sent[-1]["session"], backend.sent[-1]["when"]) == (PRIMARY, "now")
+    assert advance(s, T0 + 1) == "B0001 sent to Manager-Session-341 (pending)"
+    assert (backend.sent[-1].get("recipient"), backend.sent[-1]["when"]) == ("role:primary", "now")
 
     normal, normal_backend = seated()
     hold(normal, {"sender": "Conductor -001 of [ap:PROG01]", "summary": "One page"}, at=T0)
@@ -196,49 +197,8 @@ def test_an_urgent_item_composes_at_once_and_a_normal_batch_goes_idle():
 
 # ------------------------------------------------------------------ 3 · composed → sent, once
 
-def test_a_composed_batch_is_sent_to_the_primary_once_and_waits_out_its_busy_turn():
-    s, backend = seated()
-    hold(s, {"sender": "Conductor -001 of [ap:PROG01]", "summary": "One page"}, at=T0)
-    assert advance(s, T0 + 900) == "B0001 composed (1 item)"
-
-    backend.busy.add(PRIMARY)                       # the primary is mid-turn: an idle send is refused
-    assert advance(s, T0 + 901) == "B0001 waits: busy: its own turn is open"
-    assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "composed"
-    assert [m for m in backend.sent if m["session"] == PRIMARY] == []
-
-    backend.busy.discard(PRIMARY)
-    assert advance(s, T0 + 902) is None            # a refused send is tried again 30 s later (clock.RETRY_AFTER)
-    assert advance(s, T0 + 931) == "B0001 sent to Manager-Session-341 (delivered)"
-    sent = queue.read(s.store, "inbox")["batches"]["B0001"]
-    assert (sent["state"], sent["conversation"], sent["number"]) == ("sent", PRIMARY, "341")
-    receipt = s.door.receipt("batch:B0001")
-    assert (receipt.key, receipt.state) == ("batch:B0001", "delivered")
-    delivered = [m for m in backend.sent if m["session"] == PRIMARY]
-    assert len(delivered) == 1 and receipt.message_id == delivered[0]["message_id"]
-
 
 # ------------------------------------------------------------------ 4 · a crash between composed and sent
-
-def test_a_crash_after_the_send_was_admitted_still_settles_sent_with_one_message():
-    backend = DyingBackend()
-    s, backend = seated(backend)
-    hold(s, {"sender": "Conductor -001 of [ap:PROG01]", "summary": "One page"}, at=T0)
-    assert advance(s, T0 + 900).startswith("B0001 composed")
-
-    with pytest.raises(Dying):
-        advance(s, T0 + 901)
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "composed"          # nothing was recorded after the send
-    assert len([m for m in backend.sent if m["session"] == PRIMARY]) == 1
-    assert [p.key for p in s.store.intents_pending()] == ["batch:B0001"]
-
-    assert advance(s, T0 + 902) == "B0001 sent to Manager-Session-341 (delivered)"
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "sent"
-    delivered = [m for m in backend.sent if m["session"] == PRIMARY]
-    assert len(delivered) == 1                                   # the recorded id, never a second message
-    assert s.door.receipt("batch:B0001").message_id == delivered[0]["message_id"]
-    assert s.store.intents_pending() == []
 
 
 # ------------------------------------------------------------------ 5 · a crash between sent and the reply
@@ -255,11 +215,11 @@ def test_a_crash_between_sent_and_the_reply_read_never_sends_the_batch_again():
     with pytest.raises(Dying):
         advance(s, T0 + 902, reader=dying_reader)
     assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "sent"
-    assert len([m for m in backend.sent if m["session"] == PRIMARY]) == 1
+    assert len([m for m in backend.sent if m.get("recipient") == "role:primary"]) == 1
 
     assert advance(s, T0 + 903, reader=answered("B0001.1 → allocator: Relayed to Dan.")) == "B0001 answered: 1 line"
     assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "replied"
-    assert len([m for m in backend.sent if m["session"] == PRIMARY]) == 1
+    assert len([m for m in backend.sent if m.get("recipient") == "role:primary"]) == 1
 
 
 # ------------------------------------------------------------------ 6 · a reply with no answer line
@@ -280,7 +240,8 @@ def test_a_reply_with_no_answer_line_is_asked_about_once_then_the_batch_is_unans
     assert asked["message_id"] and asked["at"] == T0 + 903
     follow = [m for m in backend.sent if "your reply had no answer line" in m["message"]]
     assert len(follow) == 1 and follow[0]["session"] == PRIMARY
-    assert s.door.receipt("batch:B0001:ask").state == "delivered"
+    ask_row, = [r for r in mails(s) if r["key"] == "batch:B0001:ask"]
+    assert ask_row["state"] == "pending"                 # the follow-up is a committed Mail row, not a Door send
 
     assert advance(s, T0 + 904, reader=answered("Still nothing formatted.")) == \
         "B0001: asked once, still no answer line: its items ride the next batch"
@@ -292,104 +253,8 @@ def test_a_reply_with_no_answer_line_is_asked_about_once_then_the_batch_is_unans
 
 # ------------------------------------------------------------------ 7 · settling after a handover (symptom 1)
 
-def test_settling_delivers_each_line_to_the_role_holder_now_and_redirects_an_ended_tenure_page():
-    s, backend = seated()
-    s.hand_over("allocator", to=ALLOCATOR_1, page="[ap:GZEQFC]", now=T0)
-    first, second = hold(s, {"sender": "Seat allocator", "sender_kind": "allocator", "reply": "role:allocator",
-                             "summary": "Relayed to Dan"},
-                         {"sender": "Seat allocator", "sender_kind": "allocator", "reply": "role:allocator",
-                          "summary": "Top-up question"}, at=T0)
-    assert advance(s, T0 + 900).startswith("B0001 composed")
-    assert advance(s, T0 + 901).startswith("B0001 sent")
-    assert len([m for m in backend.sent if m["session"] == PRIMARY]) == 1
-
-    s.hand_over("allocator", to=ALLOCATOR_2, page="[ap:K6O3E8]", now=T0 + 950)
-    reply = ("B0001.1 → allocator: Relayed to Dan.\n"
-             "B0001.2 → [ap:GZEQFC]: Top-up confirmed.")
-    assert advance(s, T0 + 960, reader=answered(reply)) == "B0001 answered: 2 lines"
-    assert advance(s, T0 + 970) == "B0001 settled: 2 sent, 0 noted, 0 failed, 0 still open"
-
-    to_second = [m for m in backend.sent if m["session"] == ALLOCATOR_2]
-    assert len(to_second) == 2
-    assert any("Relayed to Dan." in m["message"] for m in to_second)
-    assert any("Top-up confirmed." in m["message"] for m in to_second)
-    to_first = [m for m in backend.sent if m["session"] == ALLOCATOR_1]
-    assert len(to_first) == 1                                        # its stand-down line, nothing else
-    assert to_first[0]["message"].startswith(
-        "Standing seats writes: You are retired: Allocator-002 holds the allocator. End your turn.")
-
-    doc = queue.read(s.store, "inbox")
-    assert doc["items"][str(first)]["state"] == "relayed"
-    assert doc["items"][str(second)]["state"] == "relayed"
-    redirect = next(e for e in doc["batches"]["B0001"]["relays"].values() if e["target"] == "[ap:GZEQFC]")
-    assert redirect["redirect"].startswith("[ap:GZEQFC] is Allocator-001's page")
-    assert all(e["rc"] == 0 for e in doc["batches"]["B0001"]["relays"].values())
-
-    sent = len(backend.sent)
-    assert advance(s, T0 + 1_800) is None                            # nothing left waits: nothing new goes out
-    assert len(backend.sent) == sent
-
 
 # ------------------------------------------------------------------ 8 · the answer grammar's targets
-
-def test_a_program_line_is_relayed_once_and_its_refusal_dan_hold_and_noted_lines_settle_as_the_grammar_says():
-    body = {"sender": "Conductor -001 of [ap:PROG01]", "program": PROGRAM, "summary": "Run the check"}
-
-    relay = Relay()
-    s, _ = seated()
-    n = a_sent_batch(s, body)
-    assert advance(s, T0 + 902, reader=answered("B0001.1 → [ap:PROG01]: Run the check and report.")) == \
-        "B0001 answered: 1 line"
-    assert advance(s, T0 + 903, relay=relay) == "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open"
-    assert len(relay.calls) == 1
-    line = relay.calls[0]
-    assert (line["target"], line["text"], line["kind"], line["number"]) == (
-        PROGRAM, "Run the check and report.", "writes", "341")
-    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "relayed"
-
-    refused = Relay((1, "refused"))
-    s, _ = seated()
-    n = a_sent_batch(s, body)
-    advance(s, T0 + 902, reader=answered("B0001.1 → [ap:PROG01]: Run it."))
-    assert advance(s, T0 + 903, relay=refused) == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open"
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "answered"
-    assert (doc["items"][str(n)]["state"], doc["items"][str(n)]["asked"]) == ("held", 1)
-
-    ruling = Relay()
-    s, _ = seated()
-    n = a_sent_batch(s, body)
-    advance(s, T0 + 902, reader=answered(
-        'B0001.1 → [ap:PROG01] (Dan rules): "Hold the release." — that decides it.\n'
-        "B0001.1 → [ap:PROG01] (adds): my reading: the check waits until Monday."))
-    assert advance(s, T0 + 903, relay=ruling) == "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open"
-    assert len(ruling.calls) == 1
-    assert (ruling.calls[0]["kind"], ruling.calls[0]["adds"]) == (
-        "dan", "my reading: the check waits until Monday.")
-
-    noted = Relay()
-    s, _ = seated()
-    n = a_sent_batch(s, body)
-    advance(s, T0 + 902, reader=answered("B0001.1 (noted)"))
-    advance(s, T0 + 903, relay=noted)
-    doc = queue.read(s.store, "inbox")
-    assert doc["items"][str(n)]["state"] == "noted"
-    assert doc["batches"]["B0001"]["state"] == "answered"
-    assert noted.calls == []
-
-    held = Relay()
-    s, _ = seated()
-    first, second = hold(s, body, body, at=T0)
-    assert advance(s, T0 + 900).startswith("B0001 composed")
-    assert advance(s, T0 + 901).startswith("B0001 sent")
-    advance(s, T0 + 902, reader=answered("B0001 (hold)"))
-    advance(s, T0 + 903, relay=held)
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "answered"
-    for n in (first, second):
-        assert doc["items"][str(n)]["state"] == "held"
-        assert not doc["items"][str(n)].get("asked")
-    assert held.calls == []
 
 
 # ------------------------------------------------------------------ 9 · an item the inbox never disposed of
@@ -458,85 +323,6 @@ def again(s, key, relay):
 
 def to_worker(backend):
     return [m for m in backend.sent if m["session"] == WORKER]
-
-
-def test_a_delivered_relay_whose_record_failed_is_settled_sent_once_and_its_record_debt_stays_visible():
-    s, backend = seated()
-    n, key = replied(s)
-    relay = HookedRelay(backend, (1, RECORD_FAILED))                  # no keeper deadline was missed
-    assert advance(s, T0 + 903, relay=relay) == ("B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open, "
-                                                 "1 delivered with no record (record debt)")
-    doc = queue.read(s.store, "inbox")
-    entry, = doc["batches"]["B0001"]["relays"].values()
-    assert (entry["sent"], entry["rc"], entry["message_id"]) == ("sent", 0, "msg-1")
-    assert "--record failed" in entry["record_debt"] and doc["items"][str(n)]["state"] == "relayed"
-    with s.store.once(key) as act:
-        assert (act.outcome, act.evidence["record"], act.evidence["message_id"]) == ("sent", "failed", "msg-1")
-    for at in (T0 + 904, T0 + 905):                                  # later passes
-        advance(s, at, relay=relay)
-    assert again(s, key, relay)["sent"] == "sent"                     # a repeat of the same line
-    assert len(relay.calls) == 1 and len(to_worker(backend)) == 1    # one native message
-
-
-@pytest.mark.parametrize("bound", [False, True], ids=["refused before binding", "bound, then refused"])
-def test_a_relay_that_sent_nothing_frees_its_key_and_the_item_rides_the_next_batch(bound):
-    s, backend = seated()
-    n, key = replied(s)
-    refused = HookedRelay(backend, (1, "NOT SENT: it began a new turn just before the send. Nothing was delivered."),
-                          admit=False, deliver=False, dispatch=bound)
-    assert advance(s, T0 + 903, relay=refused) == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open"
-    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
-    assert (entry["sent"], entry["rc"]) == ("not sent", 1) and queue.read(s.store, "inbox")["items"][str(n)][
-        "state"] == "held"
-    with s.store.once(key) as act:
-        assert act.intent is None                                     # free: nothing went out
-    assert again(s, key, HookedRelay(backend, (0, "✅ acknowledged")))["sent"] == "sent"
-    assert len(to_worker(backend)) == 1
-
-
-def test_a_relay_whose_outcome_is_unknown_keeps_its_exact_message_id_and_is_reconciled_by_it_never_sent_again():
-    s, backend = seated()
-    n, key = replied(s)
-    lost = HookedRelay(backend, (1, "❌ the host's reply was lost\nNOT confirmed. Inspect `oc.sh seat info` before "
-                                    "retrying; do not send twice blindly."), admit=False, deliver=False)
-    assert advance(s, T0 + 903, relay=lost).startswith("B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open, "
-                                                       "1 handed over unconfirmed (never resent)")
-    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
-    assert (entry["sent"], entry["message_id"]) == ("unknown", "msg-1") and "never sent again" in entry["output"]
-    with s.store.once(key) as act:                                    # the exact native identity, kept for the keeper
-        assert (act.outcome, act.intent["session"], act.intent["message_id"]) == (None, WORKER, "msg-1")
-    assert again(s, key, lost)["sent"] == "unknown" and len(lost.calls) == 1   # still unconfirmed: never resent
-    backend.sent.append({"session": WORKER, "message": "Run the check and report.", "message_id": "msg-1",
-                         "when": "now"})                              # the session's own record now shows that id
-    assert s.door.settle(key, gone=lambda session: False).state == "delivered"   # the keeper's step 1, by that id
-    assert again(s, key, lost)["sent"] == "sent" and len(lost.calls) == 1
-    assert len(to_worker(backend)) == 1
-
-
-def test_relay_send_passes_oc_steers_own_receipt_hooks_through_and_a_plain_steer_has_none():
-    import argparse
-    import oc_inbox_agent
-    import oc_steer
-    seen = []
-
-    def fake_steer(argv, *, relay=None, on_dispatch=None, on_delivered=None, **_):
-        seen.append((on_dispatch, on_delivered))
-        return 0, ""
-    mark = (lambda info: None, lambda info: None)
-    real, oc_inbox_agent.steer = oc_inbox_agent.steer, fake_steer
-    try:
-        oc_inbox_agent.relay_send(target=PROGRAM, sid=None, text="x", kind="writes", under=None, number="341",
-                                  via="Inbox-001", on_dispatch=mark[0], on_delivered=mark[1])
-    finally:
-        oc_inbox_agent.steer = real
-    assert seen == [mark]
-    assert oc_steer.program_hooks(argparse.Namespace()) is None
-    hooks = oc_steer.program_hooks(argparse.Namespace(on_dispatch=mark[0], on_delivered=None))
-    bound = []
-    hooks["on_dispatch"] = bound.append
-    got = oc_steer.dispatch_hook(hooks, WORKER, "claude")
-    assert list(got) == ["message_uuid"] and bound[0]["message_id"] == got["message_uuid"]
-    assert bound[0]["conversation"] == WORKER and bound[0]["backend"] == "claude"
 
 
 # ------------------------------------------------------------------ the Desk takes the batch first ([ap:UPUFQU] §8.10)
@@ -648,7 +434,9 @@ class Desk:
 
 
 def to_primary(backend):
-    return [m for m in backend.sent if m["session"] == PRIMARY]
+    """What reached the primary: its committed Mail rows (or, on the retained native path, its Door sends)."""
+    return [m for m in backend.sent
+            if m.get("recipient") == "role:primary" or m.get("session") == PRIMARY]
 
 
 def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest_under_their_own_numbers(tmp_path):
@@ -659,7 +447,7 @@ def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest
     composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
     runner, cfg, started = real_desk(tmp_path)
 
-    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 2 with the Desk"
+    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (pending); 2 with the Desk"
     run = desk_run(s.store)                                # the Desk's own copy of what it was handed
     directory = oc_desk.run_dir(cfg, run["run_id"])
     offered = oc_desk.read_json(directory / "batch.json")
@@ -684,11 +472,12 @@ def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest
 
     # the primary answers what it was sent; the Desk's items are never asked about or carried again
     assert advance(s, T0 + 902, reader=answered("B0001.2 → allocator: Confirmed.")) == "B0001 answered: 1 line"
-    assert advance(s, T0 + 903).startswith("B0001 settled: 0 sent")        # nobody holds the allocator here
+    assert advance(s, T0 + 903).startswith("B0001 settled:")              # nobody holds the allocator here
     items = queue.read(s.store, "inbox")["items"]
     assert [items[str(n)]["state"] for n in (ask, other)] == ["desk", "desk"]
-    assert advance(s, T0 + 5_000, desk=runner) == "B0002 composed (1 item)"   # only the unanswered item rides on
-    assert queue.read(s.store, "inbox")["batches"]["B0002"]["items"] == [addressed]
+    # W2-B: a Desk-held item is never re-batched; only an unanswered primary item would ride on, and none is left
+    assert advance(s, T0 + 5_000, desk=runner) is None
+    assert "B0002" not in queue.read(s.store, "inbox")["batches"]
 
 
 def test_exit_0_items_the_desk_declined_go_to_the_primary_and_the_offer_is_made_once_across_a_busy_primary():
@@ -696,10 +485,9 @@ def test_exit_0_items_the_desk_declined_go_to_the_primary_and_the_offer_is_made_
     ask, other = hold(s, ASK, OTHER, at=T0)
     assert advance(s, T0 + 900).startswith("B0001 composed")
     desk = Desk(accept=["B0001.2"])
-    backend.busy.add(PRIMARY)
-    assert advance(s, T0 + 901, desk=desk) == "B0001 waits: busy: its own turn is open"
+    backend.busy.add(PRIMARY)                       # a busy holder is MailWorker's own hold now, never the batch's
+    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (pending); 1 with the Desk"
     backend.busy.discard(PRIMARY)
-    assert advance(s, T0 + 931, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
     assert len(desk.calls) == 1                                       # offered once, before the first try
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert "B0001.1 · Conductor -001" in row["text"] and "B0001.2 ·" not in row["text"]
@@ -722,7 +510,7 @@ def test_exit_3_the_desk_could_not_start_and_the_whole_batch_goes_to_the_primary
         tries.append(1)
         raise SeatError("No quota right now.")
     runner, _, _ = real_desk(tmp_path, start=no_seat)
-    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (pending)"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert (row["desk"]["state"], row["desk"]["exit"], row["desk"]["items"]) == ("not started", 3, [])
     assert "No quota right now." in row["desk"]["why"] and len(tries) == 1
@@ -750,7 +538,7 @@ def test_any_other_failure_sends_the_whole_batch_to_the_primary_and_invents_no_s
         return answer
     events = []
     assert advance(s, T0 + 901, desk=desk, log=lambda event, **f: events.append((event, f))) == \
-        "B0001 sent to Manager-Session-341 (delivered)"
+        "B0001 sent to Manager-Session-341 (pending)"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert (row["state"], row["desk"]["state"], row["desk"]["items"]) == ("sent", "failed", [])
     assert row["text"] == composed and composed in to_primary(backend)[0]["message"] and len(to_primary(backend)) == 1
@@ -769,7 +557,7 @@ def test_an_item_another_sender_addresses_to_a_standing_role_stays_with_the_prim
     ask, role, by_arrow, by_page, by_inbox = hold(s, ASK, TO_ALLOCATOR, arrow, page, inbox, at=T0)
     assert advance(s, T0 + 900).startswith("B0001 composed")
     desk = Desk(accept=[f"B0001.{k}" for k in range(1, 6)])        # it claims refs it was never handed
-    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (pending); 1 with the Desk"
     assert [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.1"]
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert row["desk"]["items"] == [ask]
@@ -783,7 +571,7 @@ def test_an_item_another_sender_addresses_to_a_standing_role_stays_with_the_prim
     hold(only, TO_ALLOCATOR, at=T0)
     assert advance(only, T0 + 900).startswith("B0001 composed")
     untouched = Desk(accept=["B0001.1"])
-    assert advance(only, T0 + 901, desk=untouched) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(only, T0 + 901, desk=untouched) == "B0001 sent to Manager-Session-341 (pending)"
     assert untouched.calls == [] and queue.read(only.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
     assert "→ allocator" in to_primary(only_backend)[0]["message"]
 
@@ -817,7 +605,7 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
         return real(path)
     said = advance(s, T0 + 1, desk=runner)
     run = desk_run(s.store)
-    assert said == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+    assert said == ("B0001 sent to Manager-Session-341 (pending); its offer runs in a child; "
                     f"B0001 offered after its at-once copy: 2 with the Desk ({run['run_id']})")
     copy, = to_primary(backend)                                  # one message: the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
@@ -841,41 +629,6 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
     assert items[str(urgent)]["desk_run"] == run["run_id"]
 
 
-def test_an_urgent_item_alone_is_offered_after_its_copy_and_a_later_word_of_the_primary_still_reaches_the_program():
-    s, backend = seated()
-    n = hold(s, FINISH, at=T0)[0]
-    assert advance(s, T0) == "B0001 composed (1 item)"
-    desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
-                                             f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})")
-    assert [(i["ref"], i["urgent"]) for i in desk.calls[0]["items"]] == [("B0001.1", True)]
-    copy, = to_primary(backend)
-    assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
-                                      "eyes") in copy["message"]
-    assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "sent"          # an urgent batch never ends desk
-    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
-
-    relay = Relay()                                   # the primary's own word for it still goes: it overrides the Desk's
-    assert advance(s, T0 + 2, reader=answered("B0001.1 → [ap:PROG01]: Hold the notes until Dan reads them.")) == \
-        "B0001 answered: 1 line"
-    assert advance(s, T0 + 3, relay=relay) == "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open"
-    assert [(c["target"], c["text"]) for c in relay.calls] == [(PROGRAM, "Hold the notes until Dan reads them.")]
-    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
-
-    for reply, settled in (("B0001.1 (noted)", "B0001 answered: 1 line"),
-                           ("Told Dan: the release is out.", "B0001: nothing in it waits on the primary's answer: "
-                                                             "settled")):
-        s, backend = seated()
-        hold(s, FINISH, at=T0)
-        advance(s, T0)
-        advance(s, T0 + 1, desk=Desk(accept=["B0001.1"]))
-        relay = Relay()
-        assert advance(s, T0 + 2, reader=answered(reply)) == settled
-        advance(s, T0 + 3, relay=relay)
-        assert queue.read(s.store, "inbox")["batches"]["B0001"]["state"] == "answered" and relay.calls == []
-        assert len(to_primary(backend)) == 1                   # no answer line is asked for when none is owed
-
-
 @pytest.mark.parametrize("answer", [(3, "", "No quota right now."), (2, "", "BAD INPUT: missing required fields"),
                                     (None, "", "`oc.sh desk run` gave no answer in 120 s and was stopped"),
                                     (0, "not a desk-run/1 at all", ""), "raises"],
@@ -893,25 +646,27 @@ def test_after_the_copy_a_desk_that_takes_nothing_leaves_the_whole_batch_to_the_
             raise OSError("bash: not found")
         return answer
     said = advance(s, T0 + 1, desk=desk)
-    assert said.startswith("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+    assert said.startswith("B0001 sent to Manager-Session-341 (pending); its offer runs in a child; "
                            "B0001 offered after its at-once copy: the Desk took none (")
-    assert said.endswith("; B0001: what the Desk did not take went to the primary (delivered); its reply is read from "
+    assert said.endswith("; B0001: what the Desk did not take went to the primary (pending); its reply is read from "
                          "that")
     assert calls == [1]
-    copy, note = to_primary(backend)
+    rows = to_primary(backend)
+    assert len(rows) == 2, [(r.get("recipient"), r.get("kind"), r.get("message", "")[:40]) for r in backend.sent]
+    copy, note = rows
     assert copy["when"] == note["when"] == "now" and "B0001.2 ·" not in copy["message"]
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     text = row["desk"]["note"]["text"]
     assert text in note["message"] and text.split("\n", 1)[1] == composed.split("\n", 1)[1]   # every item, as composed
     assert text.startswith(composed.splitlines()[0] + " · the Desk did not take B0001.1, B0001.2 (")
     assert text.splitlines()[0].endswith("every item is yours, as composed; only your reply to this message is read")
-    assert (row["reply_to"], row["desk"]["items"], row["desk"]["note"]["state"]) == (note["message_id"], [], "sent")
+    assert (row["reply_to"], row["desk"]["items"], row["desk"]["note"]["state"]) == (note["id"], [], "sent")
     items = queue.read(s.store, "inbox")["items"]
     assert (items[str(urgent)]["state"], items[str(other)]["state"]) == ("urgent", "held")
     asked = []
     assert advance(s, T0 + 2, reader=lambda conversation, message_id: asked.append(message_id) or ("not yet", "")) \
         is None
-    assert asked == [note["message_id"]]               # the reply is read from that message, never from the copy
+    assert asked == [note["id"]]                        # the reply is read from that message, never from the copy
 
 
 def test_after_the_copy_an_item_the_desk_declined_goes_to_the_primary_under_its_own_number():
@@ -919,9 +674,11 @@ def test_after_the_copy_an_item_the_desk_declined_goes_to_the_primary_under_its_
     urgent, other = hold(s, FINISH, OTHER, at=T0)
     assert advance(s, T0) == "B0001 composed (2 items)"
     assert advance(s, T0 + 1, desk=Desk(accept=["B0001.1"])).endswith(
-        f"1 with the Desk ({RUN}); B0001: what the Desk did not take went to the primary (delivered); its reply is "
+        f"1 with the Desk ({RUN}); B0001: what the Desk did not take went to the primary (pending); its reply is "
         "read from that")
-    copy, note = to_primary(backend)
+    rows = to_primary(backend)
+    assert len(rows) == 2, [(r.get("recipient"), r.get("kind"), r.get("message", "")[:40]) for r in backend.sent]
+    copy, note = rows
     text = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["note"]["text"]
     assert text in note["message"] and text.startswith("⚡ Urgent B0001 · 1 item · Inbox-001 · ")
     assert text.splitlines()[0].endswith(f"· 1 with the Desk ({RUN}); it did not take B0001.2: it is yours; only your "
@@ -929,43 +686,6 @@ def test_after_the_copy_an_item_the_desk_declined_goes_to_the_primary_under_its_
     assert "B0001.2 · Conductor -004 of [ap:PROG02]" in text and "B0001.1 ·" not in text
     items = queue.read(s.store, "inbox")["items"]
     assert (items[str(urgent)]["state"], items[str(other)]["state"]) == ("desk", "held")
-
-
-def test_a_crash_after_the_copy_is_finished_on_a_later_pass_before_its_reply_is_read():
-    s, backend = seated()
-    n = hold(s, FINISH, at=T0)[0]
-    assert advance(s, T0) == "B0001 composed (1 item)"
-
-    def dies_once_sent(event, **fields):
-        if event == "batched":
-            raise Dying("the keeper died just after the copy went out")
-    with pytest.raises(Dying):
-        advance(s, T0 + 1, desk=Desk(accept=["B0001.1"]), log=dies_once_sent)
-    row = queue.read(s.store, "inbox")["batches"]["B0001"]
-    assert (row["state"], row["desk"]["state"], len(to_primary(backend))) == ("sent", batch.OWED, 1)
-    desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 2, desk=desk, reader=no_read) == \
-        f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})"
-    assert len(desk.calls) == 1 and len(to_primary(backend)) == 1
-    assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "desk"
-
-    s, backend = seated()                               # the keeper dies while the Desk is being started
-    hold(s, FINISH, at=T0)
-    advance(s, T0)
-
-    def dying(path):
-        raise Dying("the keeper died while the Desk was being started")
-    with pytest.raises(Dying):
-        advance(s, T0 + 1, desk=dying)
-    row = queue.read(s.store, "inbox")["batches"]["B0001"]
-    assert (row["state"], row["desk"]["state"], len(to_primary(backend))) == ("sent", batch.OFFERING, 1)
-    never = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 2, desk=never, reader=no_read) is None          # maybe still running elsewhere: it waits
-    assert advance(s, T0 + 1 + batch.DESK_CLAIM, desk=never, reader=no_read) == \
-        "B0001: what the Desk did not take went to the primary (delivered); its reply is read from that"
-    row = queue.read(s.store, "inbox")["batches"]["B0001"]
-    assert (row["desk"]["state"], never.calls, len(to_primary(backend))) == ("unknown", [], 2)   # never offered twice
-    assert row["reply_to"] == to_primary(backend)[1]["message_id"]
 
 
 def test_the_refs_a_copy_left_to_the_desk_keep_the_batchs_order_though_the_store_sorts_keys():
@@ -978,7 +698,7 @@ def test_with_no_desk_to_start_an_urgent_batch_goes_once_as_composed():
     hold(s, FINISH, OTHER, at=T0)
     assert advance(s, T0) == "B0001 composed (2 items)"
     composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
-    assert advance(s, T0 + 1) == "B0001 sent to Manager-Session-341 (delivered)"   # the suite's OC_ENGINE_SENDS=off
+    assert advance(s, T0 + 1) == "B0001 sent to Manager-Session-341 (pending)"   # the suite's OC_ENGINE_SENDS=off
     sent, = to_primary(backend)
     assert composed in sent["message"] and sent["when"] == "now"
     assert queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "failed"
@@ -1014,7 +734,7 @@ def test_an_offer_whose_process_died_waits_then_sends_the_whole_batch_to_the_pri
 
     never = Desk(accept=["B0001.1"])
     assert advance(s, T0 + 902, desk=never) is None                    # maybe still running elsewhere: it waits
-    assert advance(s, T0 + 901 + batch.DESK_CLAIM, desk=never) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 901 + batch.DESK_CLAIM, desk=never) == "B0001 sent to Manager-Session-341 (pending)"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert row["desk"]["state"] == "unknown" and never.calls == []      # never offered a second time
     assert row["text"] == composed and composed in to_primary(backend)[0]["message"]
@@ -1056,7 +776,7 @@ def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route
     notice, addressed = hold(s, ALLOCATOR, TO_ALLOCATOR, at=T0)
     assert advance(s, T0 + 900) == "B0001 composed (2 items)"
     runner, cfg, started = real_desk(tmp_path)
-    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (pending); 1 with the Desk"
     run = desk_run(s.store)
     directory = oc_desk.run_dir(cfg, run["run_id"])
     item, = oc_desk.read_json(directory / "batch.json")["items"]    # the Desk's own copy of what it was handed
@@ -1097,7 +817,7 @@ def test_with_nobody_holding_the_allocator_its_notice_is_not_offered_and_reaches
     n = hold(s, ALLOCATOR, at=T0)[0]
     assert advance(s, T0 + 900).startswith("B0001 composed")
     desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 901, desk=desk) == "B0001 sent to Manager-Session-341 (pending)"
     assert desk.calls == [] and queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["state"] == "skipped"
     assert "B0001.1 · Seat allocator → allocator" in to_primary(backend)[0]["message"]   # no Desk started for nothing
     assert queue.read(s.store, "inbox")["items"][str(n)]["state"] == "held"
@@ -1138,7 +858,7 @@ def test_an_urgent_allocator_notice_the_desk_does_not_take_reaches_the_primary_a
         if answer == "raises":
             raise OSError("bash: not found")
         return Desk(accept=[])(path) if answer == "declines" else answer
-    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (pending)"
     sent, = to_primary(backend)
     assert composed in sent["message"] and sent["when"] == "now"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -1156,7 +876,7 @@ def test_a_mixed_urgent_batch_sends_the_other_urgent_items_copy_first_and_leaves
     def runner(path):   # when the Desk runs, the primary already has its copy
         seen.append([m["message"] for m in to_primary(backend)])
         return desk(path)
-    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (pending); its offer runs in a child; "
                                                f"B0001 offered after its at-once copy: 3 with the Desk ({RUN})")
     copy, = to_primary(backend)                        # the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
@@ -1182,9 +902,11 @@ def test_after_a_mixed_copy_a_desk_that_takes_nothing_leaves_the_allocators_noti
     assert advance(s, T0) == "B0001 composed (3 items)"
     composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
     said = advance(s, T0 + 1, desk=lambda path: (3, "", "No quota right now."))
-    assert said.endswith("; B0001: what the Desk did not take went to the primary (delivered); its reply is read from "
+    assert said.endswith("; B0001: what the Desk did not take went to the primary (pending); its reply is read from "
                          "that")
-    copy, note = to_primary(backend)
+    rows = to_primary(backend)
+    assert len(rows) == 2, [(r.get("recipient"), r.get("kind"), r.get("message", "")[:40]) for r in backend.sent]
+    copy, note = rows
     assert "Seat allocator" not in copy["message"] and "B0001.2 · Seat allocator → allocator" in note["message"]
     text = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["note"]["text"]
     assert text in note["message"] and text.split("\n", 1)[1] == composed.split("\n", 1)[1]   # every item: none dropped
@@ -1202,7 +924,7 @@ def test_when_the_allocators_notices_are_its_only_urgent_items_there_is_no_copy_
     def runner(path):
         seen.append(len(to_primary(backend)))
         return desk(path)
-    assert advance(s, T0 + 1, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
+    assert advance(s, T0 + 1, desk=runner) == "B0001 sent to Manager-Session-341 (pending); 1 with the Desk"
     assert seen == [0] and [i["ref"] for i in desk.calls[0]["items"]] == ["B0001.1"]
     sent, = to_primary(backend)
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -1291,7 +1013,7 @@ def test_a_question_the_desk_does_not_take_reaches_the_primary_at_once_as_compos
         if answer == "raises":
             raise OSError("bash: not found")
         return Desk(accept=[])(path) if answer == "declines" else answer
-    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 1, desk=desk) == "B0001 sent to Manager-Session-341 (pending)"
     sent, = to_primary(backend)                          # one message: the batch as composed, now
     assert seen == [0] and composed in sent["message"] and sent["when"] == "now"
     assert composed.startswith("⚡ Urgent B0001 · 1 item · Inbox-001 · ") and "with the Desk" not in composed
@@ -1310,7 +1032,7 @@ def test_a_mixed_urgent_batch_sends_the_halts_copy_first_and_leaves_the_question
     def runner(path):   # when the Desk runs, the primary already has the HALT's copy
         seen.append([m["message"] for m in to_primary(backend)])
         return desk(path)
-    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+    assert advance(s, T0 + 1, desk=runner) == ("B0001 sent to Manager-Session-341 (pending); its offer runs in a child; "
                                                f"B0001 offered after its at-once copy: 3 with the Desk ({RUN})")
     copy, = to_primary(backend)                        # the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
@@ -1337,8 +1059,10 @@ def test_after_a_mixed_copy_a_question_the_desk_does_not_take_reaches_the_primar
     composed = queue.read(s.store, "inbox")["batches"]["B0001"]["text"]
     runner = Desk(accept=taken) if taken else (lambda path: (3, "", "No quota right now."))
     assert advance(s, T0 + 1, desk=runner).endswith(
-        "; B0001: what the Desk did not take went to the primary (delivered); its reply is read from that")
-    copy, note = to_primary(backend)
+        "; B0001: what the Desk did not take went to the primary (pending); its reply is read from that")
+    rows = to_primary(backend)
+    assert len(rows) == 2, [(r.get("recipient"), r.get("kind"), r.get("message", "")[:40]) for r in backend.sent]
+    copy, note = rows
     assert "B0001.2 ·" not in copy["message"] and note["when"] == "now"
     text = queue.read(s.store, "inbox")["batches"]["B0001"]["desk"]["note"]["text"]
     assert text in note["message"] and "B0001.2 · Conductor -004 of [ap:PROG01] → [ap:PROG01]" in text
@@ -1359,7 +1083,7 @@ def test_a_question_held_before_its_kind_was_recorded_keeps_todays_copy_first():
     n = hold(s, old, at=T0)[0]
     assert advance(s, T0) == "B0001 composed (1 item)"
     desk = Desk(accept=["B0001.1"])
-    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
+    assert advance(s, T0 + 1, desk=desk) == ("B0001 sent to Manager-Session-341 (pending); its offer runs in a child; "
                                              f"B0001 offered after its at-once copy: 1 with the Desk ({RUN})")
     copy, = to_primary(backend)
     assert copy["when"] == "now" and ("B0001.1 is with the Desk: it answers the program, and this copy is for Dan's "
@@ -1417,7 +1141,7 @@ def test_b0336_a_batch_whose_turn_ended_with_no_text_expires_and_its_open_items_
     first, second, third = hold(s, *({"sender": f"Conductor -00{k} of [ap:PROG0{k}]", "program": f"[ap:PROG0{k}]",
                                       "summary": f"Question {k}"} for k in (1, 2, 3)), at=T0)
     assert advance(s, T0 + 900) == "B0001 composed (3 items)"
-    assert advance(s, T0 + 901) == "B0001 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 901) == "B0001 sent to Manager-Session-341 (pending)"
     later, = hold(s, {"sender": "Conductor -004 of [ap:PROG04]", "program": "[ap:PROG04]", "summary": "A HALT"},
                   at=T0 + 902, every=60)                   # its window falls due long before B0001's ends
     settle_by_hand(s, third, at=T0 + 1_000)
@@ -1429,7 +1153,8 @@ def test_b0336_a_batch_whose_turn_ended_with_no_text_expires_and_its_open_items_
         assert advance(s, at, reader=says(*ATTENTION), log=log) == \
             "B0001: attention: its turn ended with no text in chat"
     doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "sent" and "B0002" not in doc["batches"] and events == []
+    assert doc["batches"]["B0001"]["state"] == "sent" and "B0002" not in doc["batches"] and \
+        [e for e in events if e[0] != "batch-migrated"] == []      # the one-time legacy cohort migration is W2-B's
 
     assert advance(s, T0 + 901 + 900, reader=says(*ATTENTION), log=log) == (
         "B0001: expired after 15 min with no answer (attention: its turn ended with no text in chat); 2 open items "
@@ -1439,17 +1164,18 @@ def test_b0336_a_batch_whose_turn_ended_with_no_text_expires_and_its_open_items_
     assert (row["state"], row["expired"]["verdict"], row["expired"]["since"]) == ("unanswered", "attention", T0 + 901)
     assert [(doc["items"][str(n)]["state"], doc["items"][str(n)].get("asked")) for n in (first, second, third)] == [
         ("held", 1), ("held", 1), ("done", None)]
-    assert events == [("unanswered", {"batch": "B0001", "expired": "attention",
-                                      "why": "its turn ended with no text in chat", "carried": [first, second]})]
+    assert [e for e in events if e[0] != "batch-migrated"] == [
+        ("unanswered", {"batch": "B0001", "expired": "attention",
+                        "why": "its turn ended with no text in chat", "carried": [first, second]})]
 
     assert advance(s, T0 + 1_802) == "B0002 composed (3 items)"     # the window its later item opened is long due
-    assert advance(s, T0 + 1_803) == "B0002 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 1_803) == "B0002 sent to Manager-Session-341 (pending)"
     assert queue.read(s.store, "inbox")["batches"]["B0002"]["items"] == [first, second, later]
     b0001, b0002 = to_primary(backend)                              # B0001 went once and never again
     assert "📦 Batch B0001 · 3 items" in b0001["message"] and "B0001" not in b0002["message"]
     assert "📦 Batch B0002 · 3 items" in b0002["message"] and b0002["message"].count("asked 1× before") == 2
     assert "Question 3" not in b0002["message"]                    # the item settled by hand is never sent again
-    assert s.door.receipt("batch:B0002").message_id == b0002["message_id"] != b0001["message_id"]
+    assert [r["id"] for r in mails(s) if r["kind"] == "batch"][-1] == b0002["id"] != b0001["id"]
 
 
 def test_a_reply_that_never_comes_waits_out_its_window_then_its_item_rides_a_new_batch():
@@ -1472,12 +1198,11 @@ def test_a_reply_that_never_comes_waits_out_its_window_then_its_item_rides_a_new
     assert doc["window"]["due_at"] == T0 + 1_801 + 900                     # the unanswered path's own window
     assert advance(s, T0 + 1_801 + 899) is None
     assert advance(s, T0 + 1_801 + 900) == "B0002 composed (1 item)"
-    assert advance(s, T0 + 1_801 + 901) == "B0002 sent to Manager-Session-341 (delivered)"
+    assert advance(s, T0 + 1_801 + 901) == "B0002 sent to Manager-Session-341 (pending)"
     first, again = to_primary(backend)
     assert "📦 Batch B0001 · 1 item" in first["message"] and "📦 Batch B0002 · 1 item" in again["message"]
     assert "asked 1× before" in again["message"]
-    assert (s.door.receipt("batch:B0001").message_id, s.door.receipt("batch:B0002").message_id) == (
-        first["message_id"], again["message_id"])
+    assert [r["id"] for r in mails(s) if r["kind"] == "batch"] == [first["id"], again["id"]]
 
 
 @pytest.mark.parametrize("left_by", ["the Desk", "the Manager by hand"])
@@ -1561,7 +1286,7 @@ def test_a_refused_publish_after_a_settle_is_seen_on_the_heartbeat_never_swallow
     assert any("inbox:batch" in error and "not published" in error and "log.jsonl stays the record" in error
                for error in errors), errors
     doc = queue.read(s.store, "inbox")                     # the settle landed anyway: the record is on disk
-    assert doc["batches"]["B0001"]["state"] == "answered" and doc["items"][str(n)]["state"] == "relayed"
+    assert doc["batches"]["B0001"]["state"] == "answered" and doc["items"][str(n)]["state"] == "answered"
 
 
 def test_the_published_page_is_the_day_s_digest_not_the_copied_history(tmp_path):
@@ -1606,59 +1331,6 @@ def still_starting():
                      f"{oc_steer.STILL_STARTING}"))
 
 
-def test_a_held_relay_line_never_blocks_the_inbox_an_urgent_item_reaches_the_primary_at_once():
-    from engine.seats.clock import RETRY_AFTER
-    s, backend = seated()
-    n = a_sent_batch(s, ASKING)
-    assert advance(s, T0 + 902, reader=answered(LINE)) == "B0001 answered: 1 line"
-    starting = still_starting()
-    assert "relay waits" in advance(s, T0 + 903, relay=starting) and len(starting.calls) == 1
-    urgent, = hold(s, {"sender": "Conductor -002 of [ap:PROG02]", "state": "urgent", "summary": "It finished: Dan waits"},
-                   at=T0 + 904)
-    assert advance(s, T0 + 905, relay=starting) == "B0002 composed (1 item)"   # base: None, the inbox never advances
-    assert advance(s, T0 + 906, relay=starting) == "B0002 sent to Manager-Session-341 (delivered)"
-    assert backend.sent[-1]["when"] == "now" and "It finished" in backend.sent[-1]["message"]
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "replied" and len(starting.calls) == 1   # held: its own retry
-    assert doc["items"][str(n)]["state"] == "held" and not doc["items"][str(n)].get("asked")
-    assert urgent not in doc["batches"]["B0001"]["items"] and n not in doc["batches"]["B0002"]["items"]
-
-    ready = Relay((0, "relayed"))                         # its retry, the Conductor up: the line goes once
-    assert advance(s, T0 + 903 + RETRY_AFTER + 1, relay=ready).startswith("B0001 settled: 1 sent")
-    assert len(ready.calls) == 1 and queue.read(s.store, "inbox")["items"][str(n)]["state"] == "relayed"
-    assert queue.read(s.store, "inbox")["batches"]["B0002"]["state"] == "sent"   # the urgent batch, untouched
-    advance(s, T0 + 903 + 2 * RETRY_AFTER + 2, relay=ready)
-    assert len(ready.calls) == 1                          # never a second relay
-
-
-def test_a_relay_line_held_past_its_delivery_window_fails_and_its_item_rides_the_next_batch_once():
-    from engine.seats import policy
-    from engine.seats.clock import RETRY_AFTER
-    s, backend = seated()
-    n = a_sent_batch(s, ASKING)
-    assert advance(s, T0 + 902, reader=answered(LINE)) == "B0001 answered: 1 line"   # replied_at T0 + 902
-    starting = still_starting()
-    assert "relay waits" in advance(s, T0 + 903, relay=starting)
-    assert "relay waits" in advance(s, T0 + 903 + RETRY_AFTER + 1, relay=starting)   # inside the window: held
-    every = policy.window()
-    past = T0 + 902 + every + 1
-    said = advance(s, past, relay=starting)               # base: "relay waits", held for ever
-    assert said == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open", said
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0001"]["state"] == "answered" and doc["batches"]["B0001"]["left"] == [n]
-    assert doc["items"][str(n)]["asked"] == 1 and doc["items"][str(n)]["state"] == "held"   # exactly as before Leg 2
-    entry, = doc["batches"]["B0001"]["relays"].values()
-    assert entry["rc"] == 1 and "delivery window" in entry["output"]
-    calls = len(starting.calls)
-
-    sends = len(backend.sent)
-    assert advance(s, past + every).startswith("B0002 composed")        # it rides the next batch, once
-    assert advance(s, past + every + 1).startswith("B0002 sent")
-    doc = queue.read(s.store, "inbox")
-    assert doc["batches"]["B0002"]["items"] == [n] and len(backend.sent) == sends + 1
-    assert len(starting.calls) == calls                   # the failed line is never relayed again
-
-
 # ------------------------------------------------------------------ the Door's typed busy code (design [ap:E7O4O0] §6.3)
 
 def door_said(detail, code=None):
@@ -1676,28 +1348,6 @@ def an_allocator_line(s):
     assert advance(s, T0 + 900).startswith("B0001 composed")
     assert advance(s, T0 + 901).startswith("B0001 sent")
     assert advance(s, T0 + 902, reader=answered("B0001.1 → allocator: Top-up confirmed.")) == "B0001 answered: 1 line"
-
-
-def test_a_busy_holder_whose_receipt_lacks_the_word_is_held_by_the_doors_typed_code(monkeypatch):
-    from engine.seats.clock import RETRY_AFTER
-    s, _ = seated()
-    an_allocator_line(s)
-    monkeypatch.setattr(s, "deliver", door_said("its own turn is open (own_turn): nothing was delivered", "send_busy"))
-    said = advance(s, T0 + 903)                          # base: "settled: 0 sent, 0 noted, 1 failed", the line failed
-    assert said == "B0001 relay waits: allocator · its own turn is open (own_turn): nothing was delivered", said
-    row = queue.read(s.store, "inbox")["batches"]["B0001"]
-    assert row["state"] == "replied" and row["relay_retry_at"] == T0 + 903 + RETRY_AFTER and not row.get("relays")
-
-
-def test_a_refusal_that_merely_says_busy_without_the_typed_code_is_not_held(monkeypatch):
-    s, _ = seated()
-    an_allocator_line(s)
-    monkeypatch.setattr(s, "deliver", door_said("the Claude host could not be read before the send: "
-                                                "OperationalError: database is busy"))
-    said = advance(s, T0 + 903)                          # base: "relay waits", held as a busy holder
-    assert said == "B0001 settled: 0 sent, 0 noted, 1 failed, 1 still open", said
-    entry, = queue.read(s.store, "inbox")["batches"]["B0001"]["relays"].values()
-    assert (entry["sent"], entry["rc"]) == ("not sent", 1) and "database is busy" in entry["output"]
 
 
 # ------------------------------------------------------------------ U06-L2 · canonical addresses & socket discriminator

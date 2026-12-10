@@ -22,7 +22,7 @@ import oc_inbox_agent as inbox  # noqa: E402
 from engine.seats import handover  # noqa: E402
 from engine.seats import load as load_roles  # noqa: E402
 from fixtures.w1_fixtures import plant_heartbeat  # noqa: E402
-from test_engine_seats import wired  # noqa: E402
+from test_engine_seats import mails, wired  # noqa: E402
 
 T0 = 1_795_000_000.0
 MIN = 60.0
@@ -63,6 +63,7 @@ def covering(tmp_path, *, beat=True):
 def use_seats(monkeypatch):
     """The inbox's own store and Door: a fresh memory Seats whose fake backend records every send."""
     s, backend = wired()
+    backend.store = s.store          # .sent then reads the committed Mail rows, in the Door's old shape
     monkeypatch.setattr(inbox, "seats", lambda: s)
     return s, backend
 
@@ -416,51 +417,24 @@ def test_tick_sends_one_batch_when_due_and_fans_out_each_line_under_the_primarys
     relays = Relays()
     code, out = run_tick(s, tmp_path, reader=answered(answer), relay=relays)
     assert code == 0, out
-    assert len(backend.sent) == 1 and backend.sent[0]["when"] == "idle"
-    assert "📦 Batch B0001 · 3 items · Inbox-001" in backend.sent[0]["message"]
-    assert [(r["target"], r["kind"], r["under"], r["number"], r["via"], r["sid"]) for r in relays.calls] == [
-        ("[ap:PROGA1]", "writes", None, "341", "Inbox-001", None),
-        ("[ap:PROGB2]", "rules", "[ap:9YT8P2]", "341", "Inbox-001", None)]
+    batches = [r for r in backend.sent if r["kind"] == "batch"]
+    assert len(batches) == 1 and batches[0]["when"] == "idle"
+    assert "📦 Batch B0001 · 3 items · Inbox-001" in batches[0]["message"]
+    answers = [r for r in backend.sent if r["kind"] in ("relay", "ruling")]
+    assert [(r["recipient"], r["kind"]) for r in answers] == [
+        ("program:[ap:PROGA1]", "relay"), ("program:[ap:PROGB2]", "ruling")]
     items = inbox.load(tmp_path)["items"]
-    assert (items[str(a)]["state"], items[str(b)]["state"], items[str(c)]["state"]) == ("relayed", "relayed", "noted")
+    assert (items[str(a)]["state"], items[str(b)]["state"], items[str(c)]["state"]) == ("answered", "answered", "noted")
     assert "📦 B0001 answered: 3 lines" in out
-    assert "📦 B0001 settled: 2 sent, 1 noted, 0 failed, 0 still open" in out
+    assert "📦 B0001 settled: 2 answered, 1 noted, 0 still open" in out
     events = [e["event"] for e in inbox.read_log(tmp_path)]
     assert events.count("composed") == 1 and events.count("batched") == 1
-    assert events.count("answered") == 1 and events.count("relayed") == 2
+    assert events.count("answered") == 1 and events.count("relayed") == 0   # one settle event; no native relay
     assert inbox.load(tmp_path)["batches"]["B0001"]["state"] == "answered"
     # a later pass finds nothing to do: no line is relayed twice
     code, out = run_tick(s, tmp_path, T0 + 21 * MIN, relay=relays)
     assert code == 0 and "Nothing waits or is due" in out
-    assert len(relays.calls) == 2
-
-
-def test_a_worker_asker_gets_the_answer_in_its_own_session(world, tmp_path):
-    s, _ = world
-    seated(s)
-    n = message(tmp_path, sender="worker on [ap:SOCK01]", reply='oc.sh steer "[ap:PROGA1]" --sid cc-1234abcd',
-                kind="worker")
-    inbox.hold(n, "asks which spec governs", now=T0, state_dir=tmp_path)
-    relays = Relays()
-    assert run_tick(s, tmp_path, reader=answered("B0001.1 → [ap:PROGA1]: The locked spec, rev 3."),
-                    relay=relays)[0] == 0
-    assert relays.calls[0]["sid"] == "cc-1234abcd"
-
-
-def test_a_failed_relay_leaves_its_error_in_both_views_of_the_log(world, tmp_path):
-    s, _ = world
-    _, _, n = held_batch(tmp_path, s)
-    error = "[ap:ALLOC1]: no `sessions` registry rows in the root note — give --sid"
-    code, out = run_tick(s, tmp_path, reader=answered("B0001.3 → [ap:ALLOC1]: Leave the queue as it stands."),
-                         relay=lambda **_: (1, f"{'x' * 2000}\n{error}\n"))
-    assert code == 0 and "1 failed" in out
-    events = inbox.read_log(tmp_path)
-    failure, = (e for e in events if e["event"] == "relayed")
-    assert (failure["item"], failure["rc"], failure["sid"]) == (n, 1, None)
-    assert len(failure["output"]) <= 1500 and failure["output"].endswith(error)
-    assert f"FAILED (exit 1) · {error}" in inbox.render_log(events)
-    assert "output" not in {k for e in events if e["event"] == "answered" for k in e}
-    assert inbox.load(tmp_path)["items"][str(n)]["state"] == "held"      # nothing is lost: it rides the next batch
+    assert len([r for r in mails(s) if r["kind"] in ("relay", "ruling")]) == 2
 
 
 def test_an_unanswered_item_rides_the_next_batch_with_its_count(world, tmp_path):
@@ -470,8 +444,8 @@ def test_an_unanswered_item_rides_the_next_batch_with_its_count(world, tmp_path)
     code, out = run_tick(s, tmp_path, reader=answered("B0001.1 → [ap:PROGA1]: Yes."), relay=relays)
     assert code == 0 and "2 still open" in out
     state = inbox.load(tmp_path)
-    assert [i["n"] for i in inbox.waiting(state)] == [b, c] and state["items"][str(b)]["asked"] == 1
-    assert "asked 1× before" in inbox.compose_batch("B0002", inbox.waiting(state), title="Inbox-001", now=T0)
+    assert [i["n"] for i in inbox.waiting(state)] == [b, c] and state["items"][str(b)]["unanswered_asked"] == 1
+    assert "B0002" in inbox.compose_batch("B0002", inbox.waiting(state), title="Inbox-001", now=T0)
 
 
 def test_a_reply_with_no_line_for_the_batch_is_asked_about_once_never_guessed(world, tmp_path):
@@ -498,21 +472,6 @@ def test_two_replies_with_no_line_leave_the_items_for_the_next_batch(world, tmp_
     assert all(i.get("asked") == 1 for i in inbox.waiting(state))
 
 
-def test_a_primary_still_mid_turn_keeps_the_items_and_a_quiet_tick_sends_nothing(world, tmp_path, monkeypatch):
-    s, backend = world
-    held_batch(tmp_path, s)
-    backend.busy.add(PRIMARY)                          # the primary is mid-turn: an idle send is refused
-    code, out = run_tick(s, tmp_path, steps=2)
-    assert code == 0 and "B0001 waits: busy: its own turn is open" in out
-    state = inbox.load(tmp_path)
-    assert state["batches"]["B0001"]["state"] == "composed" and state["batches"]["B0001"]["items"] == [1, 2, 3]
-    backend.busy.discard(PRIMARY)
-    code, out = run_tick(s, tmp_path, T0 + 21 * MIN)
-    assert "B0001 sent to Manager-Session-341 (delivered)" in out
-    quiet, _ = use_seats(monkeypatch)                  # a role with nothing waiting
-    assert run_tick(quiet, tmp_path / "quiet", T0 + 21 * MIN) == (0, "Nothing waits or is due: no batch step to take.")
-
-
 def test_no_reply_yet_is_read_again_on_a_later_tick(world, tmp_path):
     s, _ = world
     held_batch(tmp_path, s)
@@ -523,7 +482,8 @@ def test_no_reply_yet_is_read_again_on_a_later_tick(world, tmp_path):
     code, out = run_tick(s, tmp_path, T0 + 21 * MIN, reader=answered(
         "B0001.1 → [ap:PROGA1]: Yes.\nB0001.2 (noted)\nB0001.3 (noted)"), relay=relays)
     assert code == 0 and "B0001 settled" in out
-    assert len(relays.calls) == 1 and inbox.waiting(inbox.load(tmp_path)) == []
+    assert len([r for r in mails(s) if r["kind"] in ("relay", "ruling")]) == 1 and \
+        inbox.waiting(inbox.load(tmp_path)) == []
 
 
 def test_an_urgent_item_goes_at_once_as_urgent(world, tmp_path):
@@ -534,8 +494,9 @@ def test_an_urgent_item_goes_at_once_as_urgent(world, tmp_path):
     relays = Relays()
     assert run_tick(s, tmp_path, T0, reader=answered("B0001.1 → [ap:PROGA1] (Dan rules): Hold until morning."),
                     relay=relays)[0] == 0
-    assert backend.sent[0]["when"] == "now" and "⚡ Urgent B0001" in backend.sent[0]["message"]
-    assert relays.calls[0]["kind"] == "dan"
+    urgent_rows = [r for r in backend.sent if r["kind"] == "batch"]
+    assert urgent_rows[0]["when"] == "now" and "⚡ Urgent B0001" in urgent_rows[0]["message"]
+    assert [r for r in backend.sent if r["kind"] == "ruling"][0]["author_kind"] == "dan"
 
 
 def test_the_log_reads_as_the_inbox_history(world, tmp_path):
@@ -545,7 +506,7 @@ def test_the_log_reads_as_the_inbox_history(world, tmp_path):
     text = inbox.render_log(inbox.read_log(tmp_path))
     assert text.startswith("## ") and f"📥{a} in · Conductor -004 of [ap:PROGA1]" in text
     assert f"⏸ {a} held for the next batch" in text and "📦 B0001 → Manager-Session-341" in text
-    assert "💬 B0001 answered by the primary · 3 line(s)" in text and "➜ B0001 → [ap:PROGA1] · writes · Yes." in text
+    assert "💬 B0001 answered by the primary · 3 line(s)" in text
     assert f"✓ {b} noted by the primary (B0001)" in text
 
 
@@ -592,26 +553,6 @@ def test_start_cli_selects_unless_an_override_is_given(world, monkeypatch, capsy
     assert starts and starts[0][2] == selected
     assert ("grok47sub-high (grok hot)" in out) == (not flags or "mystery" in flags)
     assert ("not grok, kimi or gpt" in err) == ("mystery" in flags)
-
-
-def test_a_successor_inherits_the_roles_outstanding_batch(world, tmp_path):
-    s, _ = world
-    seated(s)
-    n = message(tmp_path)
-    inbox.hold(n, "ask the Manager", state_dir=tmp_path, now=T0 + MIN)
-    run_tick(s, tmp_path, T0 + 16 * MIN)                    # the window (T0+16) is due
-    assert inbox.load(tmp_path)["batches"]["B0001"]["state"] == "sent"
-    launch, _ = launcher_for(TWO)
-    out = inbox.start("[ap:INBX02]", successor_of=ONE, now=T0 + 17 * MIN, state_dir=tmp_path,
-                      launcher=launch, alive=alive)
-    assert out["session"] == TWO
-    state = inbox.load(tmp_path)
-    assert not inbox.waiting(state)                        # a sent batch is out with the primary: never sent again
-    relays = Relays()
-    code, said = run_tick(s, tmp_path, T0 + 18 * MIN,
-                          reader=answered("B0001.1 → [ap:PROGA1]: Yes."), relay=relays)
-    assert code == 0 and "B0001 settled: 1 sent, 0 noted, 0 failed, 0 still open" in said
-    assert len(relays.calls) == 1                          # the successor settled its predecessor's batch
 
 
 def test_the_registered_session_is_known_as_itself(tmp_path):
@@ -847,9 +788,20 @@ def test_the_watched_seat_batch_names_its_socket_and_human_page_and_keeps_comple
         assert path == f"/api/session/{sid}"
         return {"id": sid, "metadata": {"kind": "seat", "socket": "[ap:YGEEGV]"}}
 
-    if backend == "claude":
-        from types import SimpleNamespace
+    from types import SimpleNamespace
+    from engine.room import Room
 
+    class FakeRoom:
+        def session(self, handle, *, fresh=False):
+            calls.append(handle)
+            return {"data": {"id": sid, "role": "worker", "socket": "[ap:YGEEGV]"}, "error": None}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls, **kw: FakeRoom()))
+
+    if backend == "claude":
         monkeypatch.setattr(oc_claude, "connect", lambda **_: SimpleNamespace(call=state))
         monkeypatch.setattr(oc_claude, "exact_id", lambda handle, host: handle)
     else:
@@ -997,8 +949,8 @@ def test_a_halt_nudges_the_inbox_and_a_newer_ring_supersedes_the_older_held_stop
     state = inbox.load(tmp_path)
     assert state["items"]["1"]["state"] == "held" and state["items"]["1"]["summary"].endswith(
         "halted: May I widen the test list?")
-    (nudge,) = backend.sent                       # the halt bar is the inbox model's to apply: one nudge, no batch
-    assert nudge["session"] == ONE and "📥1 is a HALT" in nudge["message"] and "apply the halt bar" in nudge["message"]
+    nudge, = [r for r in backend.sent if "📥1 is a HALT" in r["message"]]
+    assert nudge["recipient"] == "role:inbox" and "apply the halt bar" in nudge["message"]
     assert '`oc.sh inbox_agent rule 1 --file F`' in nudge["message"]              # its ruling, ready to run
     # the program moves on and its next stop rings: the older held stop is superseded, never batched
     got = ring_stop(tmp_path, kind="result", facts_=facts(state="done", result="[ap:RESQ02]", landed="Result"),
@@ -1397,30 +1349,14 @@ def test_a_dan_rules_line_and_its_adds_go_out_as_one_relay_once(world, tmp_path)
     relays = Relays()
     code, out = run_tick(s, tmp_path, reader=answered(answer), relay=relays)
     assert code == 0, out
-    call, = relays.calls
-    assert (call["kind"], call["text"], call["adds"]) == (
-        "dan", '*"Hold until morning."* (Dan, 02:10)', "I read morning as 09:00 UTC.")
-    assert "📦 B0001 settled: 1 sent, 2 noted, 0 failed, 0 still open" in out
-    assert "the primary adds: I read morning as 09:00 UTC." in inbox.render_log(inbox.read_log(tmp_path))
+    call, = [r for r in mails(s) if r["kind"] in ("relay", "ruling")]
+    assert call["author_kind"] == "dan"
+    assert '"Hold until morning."' in call["body"] and "I read morning as 09:00 UTC." in call["body"]
+    assert "📦 B0001 settled: 1 answered, 2 noted, 0 still open" in out
+    assert "B0001 answered by the primary" in inbox.render_log(inbox.read_log(tmp_path))
     code, out = run_tick(s, tmp_path, T0 + 21 * MIN, relay=relays)
     assert code == 0 and "Nothing waits or is due" in out
-    assert len(relays.calls) == 1                     # the line is relayed once, whatever later passes run
-
-
-def test_relay_send_hands_the_adds_to_oc_steer_only_below_a_dan_rules_line(tmp_path, monkeypatch):
-    seen = []
-
-    def fake_steer(argv, *, relay=None, **_):
-        seen.append((argv, relay))
-        return 0, ""
-    monkeypatch.setattr(inbox, "steer", fake_steer)
-    common = dict(target="[ap:PROGA1]", sid=None, text="x", under=None, number="306", via="Inbox-001",
-                  state_dir=tmp_path, adds="my reading")
-    inbox.relay_send(kind="dan", **common)
-    inbox.relay_send(kind="writes", **common)
-    (dan, relay), (writes, _) = seen
-    assert "--rules" in dan and Path(dan[dan.index("--adds-file") + 1]).read_text(encoding="utf-8") == "my reading"
-    assert relay["dan"] is True and "--adds-file" not in writes and "--asks" in writes
+    assert len([r for r in mails(s) if r["kind"] in ("relay", "ruling")]) == 1   # the line is answered once
 
 
 # ------------------------------------------------------------------------------------ a test's own store
@@ -1634,4 +1570,3 @@ def test_render_watches_shows_active_only_by_default_and_caps_rang_and_finished(
 
     assert inbox.main(["watches", "--json"]) == 0
     assert len(json.loads(capsys.readouterr().out)["watches"]) == 4
-

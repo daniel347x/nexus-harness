@@ -276,8 +276,8 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     assert s.holder("archivist") == second.tenure
     assert s.holds("archivist", A).refusal == "You are retired: Archivist-002 holds the archivist; end your turn."
     assert s.holder("inbox") is None   # the other roles are untouched by it
-    assert [m["session"] for m in backend.sent] == [A]   # the stand-down line, the one message a retired holder gets
-    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Archivist-002")
+    said, = told(s)                                      # the stand-down line: one committed Mail notice, never native
+    assert said[0] == f"session:{A}" and said[1].startswith("You are retired: Archivist-002")
 
     got = s.deliver("role:archivist", "Run one pass over the archive.", label="Seat allocator", key="arch:1")
     assert (got.state, got.session, got.resolved.redirect) == ("delivered", B, None)
@@ -285,7 +285,7 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     assert old_page.session == B and old_page.resolved.redirect.startswith(
         "[ap:ARCH01] is Archivist-001's page (handed over ") and old_page.resolved.redirect.endswith(
         "UTC); delivered to the archivist, Archivist-002.")
-    assert [m["session"] for m in backend.sent] == [A, B, B]
+    assert [m["session"] for m in backend.sent] == [B, B]       # the two role deliveries; the tell is a Mail row
 
     engine = SCRIPTS / "engine"
     assert [str(p) for p in engine.rglob("*.py") if "archivist" in p.read_text(encoding="utf-8").lower()] == []
@@ -299,9 +299,25 @@ class FakeBackend:
     def __init__(self, backend: str = "claude"):
         self.backend = backend
         self.ids = iter(range(1, 10_000))
-        self.sent: list[dict] = []
+        self.native: list[dict] = []     # what the Door actually sent on its own path
+        self.store = None                # a store makes .sent include the mailbox rows (W2-B)
         self.busy: set[str] = set()      # sessions mid-turn: an idle send to one is refused
         self.on_send = None
+
+    @property
+    def sent(self) -> list[dict]:
+        """What was sent, in the Door's old shape: the committed Mail rows first (when a store is attached), then
+        the native sends ``Seats.deliver``/``address.deliver`` still make. ``role:primary`` reads as the primary."""
+        rows = []
+        if self.store is not None:
+            for r in self.store.read("SELECT * FROM msg_messages ORDER BY id"):
+                recipient = str(r["recipient"])
+                who = recipient.removeprefix("session:")
+                rows.append({"id": r["id"], "session": who, "message": r["body"], "message_id": f"M-{r['id']}",
+                             "when": r["when"],
+                             "recipient": recipient, "kind": r["kind"], "state": r["state"],
+                             "author_kind": r["author_kind"], "delegation_ap": r["delegation_ap"]})
+        return rows + self.native
 
     def mint(self) -> str:
         return f"m{next(self.ids)}"
@@ -311,11 +327,11 @@ class FakeBackend:
             return Native("refused", "busy: its own turn is open")
         if self.on_send:
             self.on_send(session, message)
-        self.sent.append({"session": session, "message": message, "message_id": message_id, "when": when})
+        self.native.append({"session": session, "message": message, "message_id": message_id, "when": when})
         return Native("delivered", "fake delivered", message)
 
     def look(self, session, message_id):
-        hit = next((m for m in self.sent if m["message_id"] == message_id), None)
+        hit = next((m for m in self.native if m["message_id"] == message_id), None)
         return Native("delivered", "fake delivered", hit["message"]) if hit else None
 
 
@@ -366,6 +382,16 @@ def live_mail(store, s):
     return mail
 
 
+def mails(s):
+    """Every message the migrated senders committed, oldest first (W2-B's replacement for ``backend.sent``)."""
+    return s.store.read("SELECT * FROM msg_messages ORDER BY id")
+
+
+def told(s):
+    """The committed notice bodies and their recipients, as the Door would have been handed them."""
+    return [(str(r["recipient"]), r["body"]) for r in mails(s) if r["kind"] == "notice"]
+
+
 def wired(roles=None) -> tuple[Seats, FakeBackend]:
     store = Store.memory()
     backend = FakeBackend()
@@ -387,9 +413,9 @@ def test_a_prepared_handover_picks_the_seat_writes_the_page_from_the_template_st
                            "Your predecessor: Inbox-001 (page [ap:R4DHI2]).")
     assert page.endswith("## From your predecessor\n\nTwo items wait; B0141 is out.")
     assert s.holder("inbox").session == B and done.predecessor.session == A
-    assert [m["session"] for m in backend.sent] == [A]
-    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Inbox-002 holds the inbox. "
-                                                "End your turn.")
+    said, = told(s)
+    assert said[0] == f"session:{A}"
+    assert said[1].startswith("You are retired: Inbox-002 holds the inbox. End your turn.")
     assert s.holds("inbox", A).refusal == "You are retired: Inbox-002 holds the inbox; end your turn."
     named = s.hand_over("inbox", starter=FakeStarter(C), agent="quick-named-seat")
     assert (named.title, named.agent, named.pick) == ("Inbox-003", "quick-named-seat", "named")
@@ -400,7 +426,7 @@ def test_a_failed_start_changes_nothing_and_tells_no_one():
     s.hand_over("allocator", to=A, page="[ap:K6O3E8]")
     with pytest.raises(RuntimeError, match="nothing was registered"):
         s.hand_over("allocator", starter=FakeStarter(B, fail=True))
-    assert s.holder("allocator").session == A and backend.sent == []
+    assert s.holder("allocator").session == A and backend.sent == [] and mails(s) == []
 
 
 def test_a_handover_that_lost_a_race_names_the_session_it_started():
@@ -424,8 +450,8 @@ def test_a_stand_down_ends_the_tenure_tells_the_holder_and_the_role_reads_stoppe
     s.hand_over("allocator", to=A)
     ended = s.stand_down("allocator")
     assert (ended.ending, s.holder("allocator")) == ("stood_down", None)
-    assert backend.sent[-1]["message"].startswith("Standing seats writes: You are stood down: nobody holds the "
-                                                  "allocator now.")
+    said, = told(s)
+    assert said[1].startswith("You are stood down: nobody holds the allocator now.")
     plant_heartbeat(s.store, at=time.time())
     assert s.health("allocator").state == "stopped" and "stood down" in s.health("allocator").reason
     with pytest.raises(ValueError, match="nothing to stand down"):
@@ -447,7 +473,8 @@ def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_na
     assert s.resolve("[ap:K6O3E8]").redirect is None             # the holder's own page: no redirection line
     assert s.resolve("[ap:PROG01]").kind == "program"            # not a role's page: oc_steer relays it
     assert s.resolve("program:[ap:PROG01]").target == "[ap:PROG01]"
-    assert [m["session"] for m in backend.sent] == [A, B]        # A: only its stand-down line
+    assert [m["session"] for m in backend.sent] == [B]            # A's stand-down line is one Mail notice
+    assert [r[0] for r in told(s)] == [f"session:{A}"]
 
 
 def test_an_exact_antigravity_uuid_names_its_tenure_and_redirects_after_handover():
