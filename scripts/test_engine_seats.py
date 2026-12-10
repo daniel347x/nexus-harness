@@ -703,3 +703,73 @@ def test_a_mid_flight_handover_whose_successor_send_the_guard_cancels_names_the_
     assert s.door.receipt("race@2") is None              # the cancelled successor intent wrote no row
     again = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="again")
     assert (again.session, again.state) == (B, "delivered") and [m["session"] for m in backend.sent] == [A, B]
+
+
+# ------------------------------------------------------------------ W2-B Chain 1 · WO-5 across the resident producers
+
+def pre_cutover(store):
+    """The W2-C Step 4 restart window: the Mail is wired and the authority reads (0, 'pre_cutover')."""
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=0, text_value='pre_cutover' WHERE key='cutover_state'")
+
+
+def state_before(seats):
+    """Everything the pre-cutover producers must leave exactly as they found it."""
+    from engine.seats import health
+    health.coverage(seats.store)   # the coverage table is created on first use, so open it before the snapshot
+    doc = role_queue.read(seats.store, "inbox")
+    return {
+        "messages": [dict(r) for r in seats.store.read("SELECT * FROM msg_messages ORDER BY id")],
+        "duties": [dict(r) for r in seats.store.read("SELECT * FROM seats_duties ORDER BY role, duty")],
+        "coverage": [dict(r) for r in seats.store.read("SELECT * FROM seats_coverage ORDER BY role")],
+        "items": [dict(r) for r in seats.store.read("SELECT * FROM seats_items ORDER BY role, n")],
+        "queue": doc,
+        "replies": [dict(r) for r in seats.store.read("SELECT * FROM seats_batch_replies ORDER BY batch_id, item_id")],
+    }
+
+
+def test_wo5_clock_health_handover_recover_fail_closed_pre_cutover():
+    """W2-B WO-5 (F1's Seats half): before the cutover every resident producer — the clock's arrival retry and wake,
+    the coverage notice, a handover's tell, a recovery's now and later — calls require_live() first, so it writes no
+    Mail row and moves no duty, coverage, queue or item state, and Seats.step raises nothing into its report."""
+    from engine.seats import clock, handover, health, recover
+
+    T0 = 1_000_000.0
+    s, backend = wired()
+    s.hand_over("inbox", to=A, page="[ap:INBOXA]", tell=False, now=T0)
+    s.hand_over("primary", to=C, title="Manager-Session-341", ending="adopted", tell=False, now=T0)
+    s.hand_over("allocator", to=B, tell=False, now=T0)
+    pre_cutover(s.store)
+    retry = {"retry_at": T0, "body": "The item that hit a busy holder."}
+    n = role_queue.admit(s.store, "inbox", {"state": "new", "sender": "[ap:PROG01]", "text": "Finished.",
+                                            "summary": "Finished.", "unanswered_asked": 0,
+                                            "arrival_retry": retry}, now=T0)
+    held = role_queue.admit(s.store, "inbox", {"state": "held", "sender": "[ap:PROG02]", "text": "Two pages wait.",
+                                               "summary": "Two pages wait.", "unanswered_asked": 0}, now=T0)
+    with role_queue.edit(s.store, "inbox") as doc:
+        doc["window"] = {"opened_at": T0, "every": 900, "why": "test", "due_at": T0}
+    before = state_before(s)
+
+    assert clock.retry_arrivals(s, "inbox", now=T0 + 1) is None        # the arrival retry is untouched
+    assert clock._send(s, "inbox", "batch", s.holder("inbox"), "inbox:batch@x", "The batch is due.",
+                       now=T0 + 2, woken=True) == "inbox:batch: waits: Mail cutover_state is not live"
+    tenure = s.holder("inbox")
+    assert handover._tell(s, tenure, "You are retired. End your turn.", key="inbox:retired:1").startswith("not told:")
+    assert recover._now(s, "inbox", "It died.", tenure, "no heartbeat").startswith("not told:")
+    assert recover._later(s, "One line for the primary.", T0 + 3).startswith("not told:")
+    assert state_before(s) == before           # not one Mail row, duty, item or queue field moved
+    assert not [m for m in mails(s) if str(m["key"]).startswith("inbox:arrive:")]
+
+    did = health.coverage_step(s, now=T0 + 4)  # the revision is recorded and stays owed, the notice waits
+    assert did and "coverage revision" in did and "coverage notice" not in did
+    row, = s.store.read("SELECT * FROM seats_coverage WHERE role='watch'")
+    assert (row["owed"], row["told"], row["acknowledged_by"]) == (1, "{}", None)
+    assert mails(s) == []
+
+    plant_heartbeat(s.store, at=T0 + 60)       # the keeper's own pass: the wake and the batch are both due
+    clock.record_done(s.store, "allocator", "wake", next_at=T0 + 60, now=T0)
+    report = s.step(T0 + 61)
+    assert report["errors"] == []
+    assert mails(s) == []
+    assert any("waits: Mail cutover_state is not live" in line for line in report["did"])
+    assert role_queue.read(s.store, "inbox")["items"][str(n)]["arrival_retry"] == retry

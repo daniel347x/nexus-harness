@@ -145,10 +145,12 @@ def _tell(seats, tenure: Tenure, text: str, *, key: str):
     """The one line a retiring holder is sent through the injected Mail; a failure is reported, never undoes the
     handover. → the Mail message's state, the word the CLI prints."""
     try:
-        return _mail(seats).send(key=key, kind="notice", when="now", sender="engine",
-                                 recipient=f"session:{tenure.session}", body=text, authority="system",
-                                 sender_actor="engine", sender_class="system", author_kind="system_notice",
-                                 wake_landed=False)["state"]
+        mail = _mail(seats)
+        mail.require_live()   # W2-B WO-5: pre-cutover writes no Mail row; the tenure commit stands either way
+        return mail.send(key=key, kind="notice", when="now", sender="engine",
+                         recipient=f"session:{tenure.session}", body=text, authority="system",
+                         sender_actor="engine", sender_class="system", author_kind="system_notice",
+                         wake_landed=False)["state"]
     except Exception as error:  # noqa: BLE001 — the commit stands; its verbs are refused either way
         return f"not told: {' '.join(str(error).split())[:200]}"
 
