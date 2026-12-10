@@ -1,13 +1,16 @@
 """P0 #3 (2026-12-10): Room.listing_revision and the App followers that gate on it instead of PRAGMA data_version.
 
 The premise each test proves: an ``engine_heartbeat`` write (and any other write no listing can show) bumps
-``PRAGMA data_version`` but never moves ``Room.listing_revision``; a real ``meta_programs`` / ``meta_sessions`` /
-``meta_legs`` / ``meta_tenures`` write moves only its own witness and one refresh coalesces it; and the App's
-followers (the cards builder, its pause cache, the OpenCode inventory and activity refresh, the Claude list refill)
-do zero full drains and zero ``Room.programs`` / ``Room.sessions`` calls after their first read until such a write
-lands. A read-only Manager App request thread never calls ``Room.session`` per item.
-"""
+``PRAGMA data_version`` but never moves ``Room.listing_revision``; a real ``meta_programs`` / ``meta_sessions`` write
+moves only its own witness while a ``meta_legs`` / ``meta_tenures`` write moves BOTH (their line/leg and
+tenure/conductor projections ride session rows); and the App's followers (the cards builder, its pause cache, the
+OpenCode inventory and activity refresh, the Claude list refill) do zero full drains and zero ``Room.programs`` /
+``Room.sessions`` calls after their first read until such a write lands. The OpenCode inventory's running-program
+read has its own witness, a stale keeper heartbeat is disclosed instead of a fresh 'current', the envelope cache is
+keyed by store identity and never commits a failed read, and a read-only Manager App request thread never calls
+``Room.session`` per item."""
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -31,6 +34,7 @@ import pane_room  # noqa: E402
 from engine.meta import Meta, index  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.store import Store  # noqa: E402
+from fixtures.w1_fixtures import make_card1  # noqa: E402
 from oc_pins import SessionPins  # noqa: E402
 from program_cards import ProgramCards  # noqa: E402
 from universe import UniverseEvidence  # noqa: E402
@@ -43,9 +47,16 @@ def _session_id(n: int) -> str:
     return f'cc-00000000-0000-4000-8000-{n:012d}'
 
 
-def _seed(tmp_path: Path):
-    """A private engine store with one program, one member session and one leg (all real index writes)."""
-    path = tmp_path / 'engine' / 'engine.sqlite3'
+def _opencode_id(n: int) -> str:
+    return f'ses_{n:024d}'
+
+
+def _seed_at(directory: Path, *, heartbeat_at=None, feeds=()):
+    """A private engine store with one program, one member session and one leg (all real index writes).
+
+    ``feeds`` seeds those backend cursors as freshly read (coverage 'ok'); ``heartbeat_at`` plants the keeper's one
+    heartbeat row, so a test can tell a live keeper from a stale or never-run one."""
+    path = directory / 'engine' / 'engine.sqlite3'
     writer = Store.open(path)
     index.ensure(writer)
     with writer.write('meta') as tx:
@@ -56,18 +67,41 @@ def _seed(tmp_path: Path):
                                  'created': T0, 'state': 'open', 'phase': 'done'}])
         index.put_leg(tx, {'socket': '[ap:LEG001]', 'program': '[ap:PROG01]', 'line': 'build', 'leg': 1,
                            'title': 'Build', 'status': 'dispatched', 'dispatched_at': T0})
+        for backend in feeds:
+            index.set_cursor(tx, backend, '0', now=T0)
+    if heartbeat_at is not None:
+        with writer.write('engine') as tx:
+            tx.execute("INSERT OR REPLACE INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "
+                       "VALUES (1, 1, ?, ?, 1, '[]', '{}')", (heartbeat_at, heartbeat_at))
     return path, writer
 
 
-@pytest.fixture
-def engine(tmp_path, monkeypatch):
+def _seed(tmp_path: Path, **kwargs):
+    return _seed_at(tmp_path, **kwargs)
+
+
+def _engine_rig(tmp_path, monkeypatch, **seed):
     settings = replace(oc_history_settings.load(),
                        library_dir=str(tmp_path / 'library'), lock_dir=str(tmp_path / 'locks'),
                        archive_path=str(tmp_path / 'archive.sqlite3'))
     monkeypatch.setattr(oc_history_settings, 'load', lambda *a, **kw: settings)
-    path, writer = _seed(tmp_path)
-    yield SimpleNamespace(path=path, writer=writer, settings=settings, tmp_path=tmp_path)
-    writer.close()
+    path, writer = _seed(tmp_path, **seed)
+    return SimpleNamespace(path=path, writer=writer, settings=settings, tmp_path=tmp_path)
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    rig = _engine_rig(tmp_path, monkeypatch)
+    yield rig
+    rig.writer.close()
+
+
+@pytest.fixture
+def live_engine(tmp_path, monkeypatch):
+    """The same store with a fresh keeper heartbeat and one freshly read OpenCode feed: a 'current' baseline."""
+    rig = _engine_rig(tmp_path, monkeypatch, heartbeat_at=T0, feeds=('opencode',))
+    yield rig
+    rig.writer.close()
 
 
 def _heartbeat(writer, n: int):
@@ -108,6 +142,8 @@ def test_heartbeat_writes_move_data_version_but_never_the_listing_revision(engin
 
 
 def test_real_meta_writes_move_only_their_own_listing_witness(engine):
+    """A write moves the listings whose answer it changes: a program write the program listing, a session write the
+    session listing, and a leg/tenure write BOTH — its line/leg and tenure/conductor projections ride session rows."""
     room = Room.open()
     writer = engine.writer
     try:
@@ -115,12 +151,14 @@ def test_real_meta_writes_move_only_their_own_listing_witness(engine):
         with writer.write('meta') as tx:
             index.put_leg(tx, {'socket': '[ap:LEG002]', 'program': '[ap:PROG01]', 'status': 'dispatched'})
         moved = _revision(room)
-        assert moved['programs_rev'] != rev['programs_rev'] and moved['sessions_rev'] == rev['sessions_rev']
+        assert moved['programs_rev'] != rev['programs_rev'] and moved['sessions_rev'] != rev['sessions_rev'], \
+            'a leg projects onto its session rows too, so it advances both listings'
         rev = moved
         with writer.write('meta') as tx:
             index.put_tenures(tx, '[ap:PROG01]', [{'number': 1, 'session': _session_id(1), 'state': 'open'}])
         moved = _revision(room)
-        assert moved['programs_rev'] != rev['programs_rev'] and moved['sessions_rev'] == rev['sessions_rev']
+        assert moved['programs_rev'] != rev['programs_rev'] and moved['sessions_rev'] != rev['sessions_rev'], \
+            'a tenure binds its session row too, so it advances both listings'
         rev = moved
         with writer.write('meta') as tx:
             index.put_program(tx, {'handle': '[ap:PROG02]', 'core': 'PROG02', 'name': 'Program Two',
@@ -302,37 +340,209 @@ class _OpenCode:
         raise opencode_programs.Unavailable(f'unexpected {path}')
 
 
-def test_opencode_inventory_reuses_its_room_drain_until_the_session_revision_moves(engine):
-    clock = [T0]
-    counter = {'drains': 0}
-    original = pane_room.drain_sessions
+def _counting(originals, counts):
+    """A patch target that counts each call then delegates to its original."""
+    def make(name):
+        def call(obj, *args, **kwargs):
+            counts[name] += 1
+            return originals[name](obj, *args, **kwargs)
+        return call
+    return make
 
-    def counted(room, *args, **kwargs):
-        counter['drains'] += 1
-        return original(room, *args, **kwargs)
+
+def test_opencode_inventory_reuses_its_room_drain_until_the_session_revision_moves(live_engine):
+    clock = [T0]
+    notes = SimpleNamespace(counts={'sessions': 0, 'programs': 0, 'room_programs': 0},
+                            originals={'sessions': pane_room.drain_sessions,
+                                       'programs': pane_room.drain_programs,
+                                       'room_programs': Room.programs})
+    programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: clock[0],
+                                                  spawn=lambda work: work())
+    make = _counting(notes.originals, notes.counts)
+    with patch.object(pane_room, 'drain_sessions', make('sessions')), \
+            patch.object(pane_room, 'drain_programs', make('programs')), \
+            patch.object(Room, 'programs', make('room_programs')):
+        first = programs.programs()
+        assert first['status'] == 'complete'
+        drained = dict(notes.counts)
+        assert drained['sessions'] >= 1 and drained['programs'] >= 1 and drained['room_programs'] >= 1
+        for n in range(6):
+            _heartbeat(live_engine.writer, n)
+            clock[0] += 20.0
+            assert programs.programs()['status'] == 'complete'
+        assert notes.counts == drained, \
+            'an idle lap must read neither the session inventory nor the running-program listing again'
+        with live_engine.writer.write('meta') as tx:
+            index.put_sessions(tx, [{'id': _session_id(9), 'backend': 'opencode', 'created': T0,
+                                     'state': 'open'}])
+        clock[0] += 20.0
+        programs.programs()
+        assert notes.counts['sessions'] > drained['sessions'], 'a real session write must refresh the drain'
+        assert notes.counts['programs'] > drained['programs'], \
+            'the running-program witness carries both counters, so a session write moves it too'
+
+
+def test_opencode_running_program_read_recovers_after_a_failed_drain_and_merges_members(live_engine):
+    clock = [T0]
+    state = {'fail': False, 'drains': 0, 'members': []}
+    real_drain, real_members = pane_room.drain_programs, pane_room.drain_program_sessions
+
+    def drain(room, *args, **kwargs):
+        state['drains'] += 1
+        if state['fail']:
+            return [], {'ok': False, 'items': None, 'has_more': False, 'next_cursor': None,
+                        'error': {'code': 'read-failure', 'message': 'Room programs drain failed'}}
+        return real_drain(room, *args, **kwargs)
+
+    def members(room, handle, *args, **kwargs):
+        state['members'].append(handle)
+        return real_members(room, handle, *args, **kwargs)
 
     programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: clock[0],
                                                   spawn=lambda work: work())
+    with patch.object(pane_room, 'drain_programs', drain), \
+            patch.object(pane_room, 'drain_program_sessions', members):
+        first = programs.programs()
+        assert first['status'] == 'complete' and first['observation']['status'] == 'current'
+        assert programs._running_cores == frozenset({'PROG01'})
+        assert state['drains'] == 1
+        # A program write moves the witnessed counters; the failed drain names its failure and keeps the prior cores.
+        with live_engine.writer.write('meta') as tx:
+            index.put_program(tx, {'handle': '[ap:PROG01]', 'core': 'PROG01', 'root_id': 'root-1',
+                                   'name': 'Program One', 'kind': 'quick', 'status': 'running',
+                                   'records': {'pause': None}, 'version': 1, 'updated_at': T0})
+        state['fail'] = True
+        clock[0] += 20.0
+        failed = programs.programs()
+        assert state['drains'] == 2, 'a moved witness must read the running programs again'
+        assert programs._running_cores == frozenset({'PROG01'}), 'a failed drain keeps the prior cores'
+        assert failed['observation']['status'] != 'current'
+        assert any('drain failed' in reason for reason in failed['observation']['reasons']), failed['observation']
+        # The next clean lap reads again (the failed lap retired its witness) and merges the running program's members.
+        state['fail'] = False
+        state['members'].clear()
+        clock[0] += 20.0
+        recovered = programs.programs()
+        assert state['drains'] == 3
+        assert programs._running_cores == frozenset({'PROG01'})
+        assert '[ap:PROG01]' in state['members'], 'recovery must merge the running program members again'
+        assert recovered['observation']['status'] == 'current', recovered['observation']
+
+
+def test_opencode_snapshot_discloses_a_stale_keeper_without_a_drain_or_a_fresh_asof(live_engine):
+    clock = [T0]
+    notes = SimpleNamespace(counts={'sessions': 0, 'programs': 0, 'room_programs': 0},
+                            originals={'sessions': pane_room.drain_sessions,
+                                       'programs': pane_room.drain_programs,
+                                       'room_programs': Room.programs})
+    programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: clock[0],
+                                                  spawn=lambda work: work())
+    make = _counting(notes.originals, notes.counts)
+    with patch.object(pane_room, 'drain_sessions', make('sessions')), \
+            patch.object(pane_room, 'drain_programs', make('programs')), \
+            patch.object(Room, 'programs', make('room_programs')):
+        first = programs.programs()
+        observation = first['observation']
+        assert observation['status'] == 'current' and observation['coverage']['opencode'] == 'ok'
+        healthy_as_of = observation['asOf']
+        drained = dict(notes.counts)
+        clock[0] = T0 + 600.0          # zero DB writes: only the clock advances past STALE_AFTER
+        stale = programs.programs()
+        observation = stale['observation']
+        assert notes.counts == drained, 'a stale keeper lap must not drain sessions or read Room.programs again'
+    assert stale['status'] == 'complete'
+    assert observation['status'] == 'stale' and observation['coverage']['opencode'] == 'stale'
+    assert observation['reasons'] and all(isinstance(r, str) and r.strip() for r in observation['reasons'])
+    assert any('keeper' in reason for reason in observation['reasons']), observation['reasons']
+    assert observation['asOf'] == healthy_as_of, 'the stale lap preserves the last healthy observation timestamp'
+    assert {row['id'] for row in stale['sessions']} == {row['id'] for row in first['sessions']}
+
+
+def test_room_envelopes_never_commits_a_failed_batched_read_and_the_overlay_fails_closed(live_engine):
+    programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: T0, spawn=lambda work: work())
+    known, target, stranger = _opencode_id(70), _opencode_id(71), _opencode_id(72)
+    card = make_card1(known, program='[ap:PROG01]', phase='running', lifetime_class='job', role='worker',
+                      updated_at=T0)
+    with live_engine.writer.write('meta') as tx:
+        index.put_sessions(tx, [{'id': known, 'backend': 'opencode', 'program': '[ap:PROG01]',
+                                 'created': T0, 'recency': T0, 'state': 'open', 'facts': {'card1': card}}])
+    first = programs._room_envelopes([known])
+    assert first.get(known, {}).get('state') == 'open', first
+    revision = programs._room_rev
+    assert revision is not None and programs._room_env_store is not None
+    with live_engine.writer.write('meta') as tx:          # a real session write moves the witness
+        index.put_sessions(tx, [{'id': target, 'backend': 'opencode', 'program': '[ap:PROG01]',
+                                 'created': T0, 'recency': T0, 'state': 'open'}])
+    with patch.object(Room, 'sessions_by_id', side_effect=sqlite3.OperationalError('engine store went away')):
+        failed = programs._room_envelopes([known, target])
+    assert failed == {}, 'a moved witness serves nothing from the old cache'
+    assert programs._room_rev == revision, 'a failed batched read never commits the moved revision'
+    assert known in programs._room_cache, 'the prior witness and its cache stand instead of a partial commit'
+    result = {'status': 'complete', 'active': [known, target],
+              'sessions': [{'id': known}, {'id': target}]}
+    out = programs._overlay_activity_unknown(result)
+    assert out['active'] == [known], 'an unverified candidate is suppressed fail-closed'
+    assert out['sessions'] == [{'id': known}]
+    bare = {'status': 'complete', 'active': [known, stranger],
+            'sessions': [{'id': known}, {'id': stranger}]}
+    out = programs._overlay_activity_unknown(bare)
+    assert out['active'] == [known] and out['sessions'] == [{'id': known}], \
+        'a candidate the cache never proved is suppressed, never passed through as native busy'
+
+
+def test_room_envelopes_keys_its_cache_by_store_identity_at_the_same_revision(engine, tmp_path, monkeypatch):
+    programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: T0, spawn=lambda work: work())
+    known = _session_id(1)
+    first = programs._room_envelopes([known])
+    assert known in first
+    original_store, revision = programs._room_env_store, programs._room_rev
+    assert original_store is not None and revision is not None
+    second_path, second_writer = _seed_at(tmp_path / 'second')
     try:
-        with patch.object(pane_room, 'drain_sessions', counted):
-            first = programs.programs()
-            assert first['status'] == 'complete'
-            drained = counter['drains']
-            assert drained >= 1
-            for n in range(6):
-                _heartbeat(engine.writer, n)
-                clock[0] += 20.0
-                answer = programs.programs()
-                assert answer['status'] == 'complete'
-            assert counter['drains'] == drained, 'idle refreshes must not drain the Room inventory again'
-            with engine.writer.write('meta') as tx:
-                index.put_sessions(tx, [{'id': _session_id(9), 'backend': 'opencode', 'created': T0,
-                                         'state': 'open'}])
-            clock[0] += 20.0
-            programs.programs()
-            assert counter['drains'] > drained, 'a real session write must refresh the drain'
+        monkeypatch.setenv('OC_ENGINE_DIR', str(second_path.parent))   # a real replacement store, same counters
+        replacement = Room.open()
+        try:
+            assert _revision(replacement)['sessions_rev'] == revision, 'premise: the replacement has the same counter'
+        finally:
+            replacement.store.close()
+        reads = {'count': 0}
+        original = Room.sessions_by_id
+
+        def counted(room, *args, **kwargs):
+            reads['count'] += 1
+            return original(room, *args, **kwargs)
+
+        with patch.object(Room, 'sessions_by_id', counted):
+            after = programs._room_envelopes([known])
+            assert reads['count'] == 1, 'a replaced store at the same revision must invalidate the envelope cache'
+            assert known in after and programs._room_env_store != original_store
+            programs._room_envelopes([known])
+            assert reads['count'] == 1, 'the same witness reuses the cache without a read'
     finally:
-        pass
+        second_writer.close()
+
+
+def test_conductor_tenure_write_alone_reprojects_the_opencode_row(live_engine):
+    clock = [T0]
+    sid = _opencode_id(72)
+    card = make_card1(sid, program='[ap:PROG01]', phase='running', lifetime_class='job', role='worker',
+                      updated_at=T0)
+    with live_engine.writer.write('meta') as tx:
+        index.put_sessions(tx, [{'id': sid, 'backend': 'opencode', 'program': '[ap:PROG01]',
+                                 'created': T0, 'recency': T0, 'state': 'open', 'facts': {'card1': card}}])
+    programs = opencode_programs.OpenCodePrograms(request=_OpenCode(), clock=lambda: clock[0],
+                                                  spawn=lambda work: work())
+    first = programs.programs()
+    rows = {row['id']: row for row in first['sessions']}
+    assert rows[sid]['kind'] == 'seat' and 'conductorN' not in rows[sid], rows[sid]
+    with live_engine.writer.write('meta') as tx:      # a tenure alone: no put_sessions write
+        index.put_tenures(tx, '[ap:PROG01]', [{'number': 72, 'session': sid, 'state': 'running',
+                                               'since': None, 'until': None}])
+    clock[0] += 20.0
+    second = programs.programs()
+    rows = {row['id']: row for row in second['sessions']}
+    assert rows[sid]['kind'] == 'conductor', 'the tenure alone must reproject kind on the next refresh'
+    assert rows[sid]['conductorN'] == 72
 
 
 def test_opencode_activity_overlay_answers_from_the_revision_cache_without_a_room_read(engine):

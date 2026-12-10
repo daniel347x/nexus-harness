@@ -77,7 +77,9 @@ IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dro
 # these counters in the same transaction, so a reader proves "nothing it could show changed" with two primary-key
 # lookups instead of PRAGMA data_version, which ticks on the engine heartbeat and every desk/seat/allocator write.
 LISTING_PROGRAMS = "listing.programs"   # meta_programs, meta_legs, meta_tenures, the record kinds, a listing write
-LISTING_SESSIONS = "listing.sessions"   # meta_sessions, the close rows, a prune, a backend feed's coverage transition
+LISTING_SESSIONS = "listing.sessions"   # meta_sessions, the close rows, a prune, a backend feed's coverage transition,
+                                        # and meta_legs/meta_tenures: their line/leg and tenure/conductor projections
+                                        # ride every session row a cached session drain serves
 LISTING_FEEDS = (LISTING_PROGRAMS, LISTING_SESSIONS)
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_tenures")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
@@ -125,7 +127,9 @@ def advance(tx, feed: str) -> None:
     A counter, never a timestamp: a write that changes no row a listing can show does not call this, and two writes
     in one transaction still move it. ``LISTING_PROGRAMS`` covers programs, legs, tenures and the record kinds a leg's
     stored kind filters by; ``LISTING_SESSIONS`` covers session rows, close receipts, prunes and a backend feed's
-    coverage transitions (a silent or recovered feed projects its sessions unknown or known again)."""
+    coverage transitions (a silent or recovered feed projects its sessions unknown or known again). A leg or a tenure
+    write advances BOTH: its line/leg and tenure/conductor projections ride every session row a cached session drain
+    serves, so a session reader left on the old counter would serve pre-binding ``kind``/``conductorN``/``tenure``."""
     tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?, '1', 'ok') ON CONFLICT(feed) DO UPDATE SET "
                "cursor=CAST(CAST(meta_cursors.cursor AS INTEGER)+1 AS TEXT)",
                (feed,))
@@ -141,14 +145,15 @@ def cursor(store, feed: str) -> str | None:
 #   id=engine-meta-index@listing_revision,
 #   slice_labels=opc-engine,opc-room-api,opc-programs,
 #   kind=ast,
-#   comment=The listings' O(1) change witness, from two meta_cursors counters advanced in the same transaction as every write a program or session listing can show: programs, legs, tenures and record kinds; session rows, close receipts, prunes and a backend feed's coverage transitions. Never ticks on engine_heartbeat, desk, seat or allocator writes, so an idle reader proves nothing changed without PRAGMA data_version or a table scan.,
+#   comment=The listings' O(1) change witness, from two meta_cursors counters advanced in the same transaction as every write a program or session listing can show: programs, legs, tenures and record kinds; session rows, close receipts, prunes, a backend feed's coverage transitions, and the legs and tenures whose line/leg and tenure/conductor projections ride every session row. Never ticks on engine_heartbeat, desk, seat or allocator writes, so an idle reader proves nothing changed without PRAGMA data_version or a table scan.,
 # ]
 def listing_revision(store) -> dict:
     """What a program or session listing can show, as counters that move only when that changes.
 
     ``{present, programs_rev, sessions_rev, pauses_rev, combined}``: ``pauses_rev`` is the programs counter (a pause
-    lives in a program's own records) and ``combined`` is ``(programs_rev, sessions_rev)``. An absent index answers
-    ``present: False`` and zeros — nothing of it is listed. Two primary-key lookups, no scan and no schema write."""
+    lives in a program's own records) and ``combined`` is ``(programs_rev, sessions_rev)``. A leg or tenure write moves
+    both counters (both listings project it). An absent index answers ``present: False`` and zeros — nothing of it is
+    listed. Two primary-key lookups, no scan and no schema write."""
     if not present(store):
         return {"present": False, "programs_rev": 0, "sessions_rev": 0, "pauses_rev": 0, "combined": (0, 0)}
     held = {r["feed"]: r["cursor"] for r in
@@ -441,23 +446,40 @@ def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:
     return [_row(r) for r in rows if r["socket"] not in skip][:limit]
 
 
+# @beacon[
+#   id=engine-meta-index@put_leg,
+#   slice_labels=opc-engine,opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Upsert one indexed leg row and advance BOTH listing witnesses in the caller's meta transaction: a leg's line and number project onto its session rows, so a cached session listing is stale too, never only the program listing.,
+# ]
 def put_leg(tx, row: dict) -> None:
+    """Upsert one leg row; its line/leg project onto its session rows, so both listing witnesses advance."""
     cols = ",".join(LEG_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
                tuple(row.get(c) for c in LEG_COLUMNS))
     advance(tx, LISTING_PROGRAMS)
+    advance(tx, LISTING_SESSIONS)
 
 
 def tenures(store, program: str) -> list[dict]:
     return [dict(r) for r in _read(store, "SELECT * FROM meta_tenures WHERE program=? ORDER BY number", (program,))]
 
 
+# @beacon[
+#   id=engine-meta-index@put_tenures,
+#   slice_labels=opc-engine,opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Replace one program's tenure registry rows inside a transaction and advance BOTH listing witnesses: a tenure binds a session's tenure row, conductor number, is_conductor and kind (its session rows), and the program's own holder (its program rows).,
+# ]
 def put_tenures(tx, program: str, rows: list[dict]) -> None:
+    """Replace one program's tenure rows; a tenure's binding, number and role project onto its session rows, so both
+    listing witnesses advance (a cached session drain left on the old counter would serve pre-binding identity)."""
     tx.execute("DELETE FROM meta_tenures WHERE program=?", (program,))
     tx.executemany("INSERT INTO meta_tenures(program, number, session, state, since, until) VALUES (?,?,?,?,?,?)",
                    [(program, r["number"], r.get("session"), r.get("state"), r.get("since"), r.get("until"))
                     for r in rows])
     advance(tx, LISTING_PROGRAMS)
+    advance(tx, LISTING_SESSIONS)
 
 
 # ------------------------------------------------------------------ rebuild and housekeeping

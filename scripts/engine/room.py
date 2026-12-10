@@ -1025,3 +1025,23 @@ class Room:
     def listing_revision(self) -> dict:
         """What a program or session listing can show: counters that move only when that changes (never a heartbeat)."""
         return self._answer(data=index.listing_revision(self.store), coverage={"store": "ok"})
+
+    # @beacon[
+    #   id=engine-room@Room.keeper,
+    #   slice_labels=opc-room-api,opc-engine,opc-programs,
+    #   kind=ast,
+    #   comment=The keeper heartbeat's freshness from its one primary-key row (engine_heartbeat WHERE id=1, never a session or program scan): absent, last pass time, age and stale/silent state at the caller's clock, so an App follower reusing a cached listing never reports a dead keeper as current.,
+    # ]
+    @_query
+    def keeper(self, *, now: float | None = None) -> dict:
+        """Whether the keeper heartbeat is fresh enough for its feeds to read current, at ``now`` (default: this clock)."""
+        now = float(self.clock() if now is None else now)
+        rows = self.store.read("SELECT started_at, ended_at FROM engine_heartbeat WHERE id=1")
+        beat = rows[0] if rows else {}
+        at = (max(float(beat["started_at"] or 0), float(beat["ended_at"] or 0)) if rows else None)
+        age = None if at is None else now - at
+        state = "silent" if at is None else "stale" if age > STALE_AFTER else "ok"
+        why = None if state == "ok" else (
+            "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
+        return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
+                                  "stale": state != "ok", "why": why}, coverage={"store": "ok"})

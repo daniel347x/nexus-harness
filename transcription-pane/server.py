@@ -2860,7 +2860,7 @@ def _reaping_status(server_obj, facade):
         room_reader = getattr(server_obj, "reaping_health_reader", None)
         if callable(room_reader):
             room_health = room_reader()
-        else:
+        elif _reaping_reader is not None:
             reading = getattr(server_obj, "_room_health_reading", None)
             if reading is None:
                 reading = _RoomHealthReading()

@@ -73,6 +73,24 @@ def listing_revision(room) -> dict | None:
     return data if isinstance(data, dict) and data.get('present') else None
 
 
+# @beacon[
+#   id=opc-pane@keeper,
+#   slice_labels=opc-pane,opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Room's O(1) keeper-heartbeat freshness ({present, last_at, age_s, state, stale, why} from engine_heartbeat WHERE id=1, never a session or a program scan) for a follower reusing a cached listing: a dead or never-run keeper can never ride a cached snapshot as current. The caller's clock wins; None when Room cannot answer, so the caller fails closed.,
+# ]
+def keeper(room, *, now: float | None = None) -> dict | None:
+    """The keeper heartbeat's freshness, at ``now`` when given, or None when Room cannot answer it."""
+    if room is None:
+        return None
+    try:
+        answer = room.keeper(now=now)
+    except ROOM_READ_ERRORS:
+        return None
+    data = answer.get('data') if isinstance(answer, dict) and answer.get('ok') else None
+    return data if isinstance(data, dict) else None
+
+
 def drain_ok(ans: object) -> bool:
     """Distinguish a clean list, including an empty one, from unavailable coverage."""
     return isinstance(ans, dict) and bool(ans.get("ok")) and isinstance(ans.get("items"), list)
