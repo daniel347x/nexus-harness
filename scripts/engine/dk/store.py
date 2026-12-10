@@ -276,7 +276,7 @@ class Docket:
         parameters = inspect.signature(self.desk.record_fate).parameters
         kwargs = dict(note=body[:500], by_turn=by_turn, actor_kind=authority, actor_ref=actor_ref,
                       now_ms=round(ts * 1000))
-        if "tx" in parameters:
+        if "tx" in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
             kwargs["tx"] = tx
         return self.desk.record_fate(ruling_id, "close", **kwargs)
 
