@@ -16,9 +16,11 @@ What a caller learns:
   transaction, so its failure rolls the whole settlement back.
 - ``Mail.step(now)``: the keeper's bounded pass with ZERO native I/O — dead-custody classification, due pending
   selection and ``waiting_for`` maintenance, 15-minute overdue surfacing, the finite ``(cursor, H]`` handover wrap
-  scan with definite carry and proved-unadmitted notice-only rearm, and detached worker launches only.
+  scan with definite carry and proved-unadmitted notice-only rearm, then detached worker launches only, each runtime
+  launched independently so one runtime's failure never blocks the others.
 - ``Mail.prune_step(now, after)``: one bounded retention step — clear settled bodies at 30 days and prune child rows
-  at 90 days while keeping every message header/key tombstone and every protected row.
+  at 90 days while keeping every message header/key tombstone and every protected row; ``after`` is the phased cursor
+  ``(phase, settled_at, id)`` so a step that hits its act cap resumes exactly after the last row it acted on.
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ from ..seats import address
 from ..store import (
     RETENTION_DELETE_LIMIT,
     RETENTION_EXAMINE_LIMIT,
+    STORE_DIR_ENV,
     RetentionStep,
     Store,
     Tx,
@@ -234,7 +237,9 @@ class Mail:
             return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg_id,)).fetchone())
 
     def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None) -> dict:
-        """Withdraw a non-terminal message and fence its unmarked sending attempt; terminal rows are refused."""
+        """Withdraw a non-terminal message, fence its unmarked sending attempt and clear any pending look.
+
+        Terminal rows are refused."""
         with self._tx_ctx(tx) as cur_tx:
             row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
             if row is None:
@@ -251,6 +256,10 @@ class Mail:
             cur_tx.execute(
                 "UPDATE msg_attempts SET state='abandoned', version=version+1 "
                 "WHERE message=? AND state='sending' AND write_started_at IS NULL", (message_id,),
+            )
+            cur_tx.execute(
+                "UPDATE msg_attempts SET next_look_at=NULL, version=version+1 "
+                "WHERE message=? AND next_look_at IS NOT NULL", (message_id,),
             )
             cur_tx.event("mail.withdrawn", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
                          by=by, why=why, auto=bool(auto))
@@ -321,7 +330,8 @@ class Mail:
                 resolved_as = "withdrawn"
             cur_tx.execute(
                 "UPDATE msg_attempts SET state='resolved', resolved_as=?, resolved_by=?, resolved_why=?, "
-                "evidence=COALESCE(?, evidence), version=version+1 WHERE message=? AND state='uncertain'",
+                "evidence=COALESCE(?, evidence), next_look_at=NULL, version=version+1 "
+                "WHERE message=? AND state='uncertain'",
                 (resolved_as, by, why, ev_json, message_id),
             )
             cur_tx.event("mail.resolved", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
@@ -425,7 +435,7 @@ class Mail:
                     "admitted_at = CASE WHEN ? = 'delivered' THEN COALESCE(admitted_at, ?) ELSE admitted_at END, "
                     "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
                     "next_look_at = CASE WHEN ? IN ('consumed', 'not_consumed') "
-                    "OR ? IN ('withdrawn', 'returned') THEN NULL ELSE next_look_at END, "
+                    "OR ? IN ('withdrawn', 'returned', 'held', 'pending') THEN NULL ELSE next_look_at END, "
                     "version = version + 1 WHERE id = ?",
                     (attempt_state, state, ts, consumed_state, ts, consumed_state, state, attempt_id),
                 )
@@ -446,7 +456,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once, run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers.,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows (when='now' ahead of 'idle') and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once, run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
@@ -484,7 +494,8 @@ class Mail:
         # Phase 2 — select due pending rows and maintain waiting_for
         for row in self.store.read(
                 'SELECT * FROM msg_messages WHERE state = ? AND "when" IN (?, ?) AND due_at <= ? '
-                'AND (not_before IS NULL OR not_before <= ?) ORDER BY due_at, id LIMIT ?',
+                'AND (not_before IS NULL OR not_before <= ?) '
+                'ORDER BY CASE "when" WHEN \'now\' THEN 0 ELSE 1 END, due_at, id LIMIT ?',
                 ("pending", "now", "idle", ts, ts, ACTIVE_PAGE)):
             if self.seats is None:
                 continue
@@ -572,18 +583,31 @@ class Mail:
                 self._handover_high = 0
         # Phase 5 — due looks and detached runtime worker launches only (never inline delivery)
         for row in self.store.read(
-                "SELECT DISTINCT adapter FROM msg_attempts WHERE next_look_at IS NOT NULL AND next_look_at <= ? "
-                "AND adapter IN ('claude', 'opencode', 'antigravity')", (ts,)):
+                "SELECT DISTINCT a.adapter FROM msg_attempts a "
+                "JOIN msg_messages m ON m.id = a.message "
+                "WHERE a.next_look_at IS NOT NULL AND a.next_look_at <= ? "
+                "AND a.state IN ('admitted', 'uncertain') "
+                "AND m.state != 'held' "
+                "AND a.adapter IN ('claude', 'opencode', 'antigravity')", (ts,)):
             deliverable_runtimes.add(row["adapter"])
         for runtime in sorted(deliverable_runtimes):
             argv = ["/bin/bash", str(Path(__file__).resolve().parents[2] / "oc.sh"), "mail_worker",
                     "--runtime", runtime]
-            if self.spawn is not None:
-                self.spawn(argv, unit_name=f"oc-mail-{runtime}")
-            elif os.environ.get("OC_ENGINE_SENDS") != "off":
-                import oc_usage_wake
-                oc_usage_wake._SPAWN(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, unit_name=f"oc-mail-{runtime}")
+            try:
+                if self.spawn is not None:
+                    self.spawn(argv, unit_name=f"oc-mail-{runtime}")
+                elif os.environ.get("OC_ENGINE_SENDS") != "off":
+                    import oc_usage_wake
+                    launch: dict[str, Any] = {
+                        "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL, "unit_name": f"oc-mail-{runtime}",
+                        "start_new_session": True, "close_fds": True,
+                    }
+                    if self.store.path is not None:
+                        launch["env"] = {**os.environ, STORE_DIR_ENV: str(self.store.path.parent)}
+                    oc_usage_wake._SPAWN(argv, **launch)
+            except Exception:  # noqa: BLE001 — one runtime's worker already active never blocks the others
+                continue
         return {"dead_classified": dead_classified, "overdue_notices": overdue_notices,
                 "handover_scanned": handover_scanned, "launched": sorted(deliverable_runtimes)}
 
@@ -703,7 +727,7 @@ class Mail:
                     body=(f"Handover review required for M-{mid} (admitted to {message['delivered_to']} under "
                           f"receipt {message['native_message_id']}; consumption "
                           f"{message['consumed_state'] or 'unknown'}). Inspect M-{mid} and run "
-                          f"oc.sh room mail resolve-handover M-{mid} --resolution handled|moot."),
+                          f"oc.sh room mail resolve-handover M-{mid} --as handled|moot --evidence-file F."),
                     authority="system", sender_actor="engine", sender_class="system",
                     author_kind="system_notice", intended_session=owner_session, tx=tx)
                 active_notice_id = notice["id"]
@@ -737,10 +761,13 @@ class Mail:
                         tx.event("review_presentation_retry", at=ts, program=message["program"],
                                  session=owner_session, subject=f"M-{mid}", module="msg",
                                  notice=active_notice_id, key=notice_key)
-            tx.execute(
-                "UPDATE msg_handover_obligations SET owner_scope=?, owner_tenure=?, owner_session=?, notice=?, "
-                "version=version+1 WHERE message=? AND state='open'",
-                (owner_scope, owner_tenure, owner_session, active_notice_id, mid))
+            if obligation is None or (
+                    obligation["owner_scope"], obligation["owner_tenure"], obligation["owner_session"],
+                    obligation["notice"]) != (owner_scope, owner_tenure, owner_session, active_notice_id):
+                tx.execute(
+                    "UPDATE msg_handover_obligations SET owner_scope=?, owner_tenure=?, owner_session=?, notice=?, "
+                    "version=version+1 WHERE message=? AND state='open'",
+                    (owner_scope, owner_tenure, owner_session, active_notice_id, mid))
             tx.execute(
                 "UPDATE msg_messages SET state='withdrawn', why='review_owner_changed', settled_at=?, "
                 "waiting_for=NULL, version=version+1 WHERE about=? AND id != ? AND state='pending'",
@@ -748,8 +775,12 @@ class Mail:
 
     # ------------------------------------------------------------------ retention
 
-    def prune_step(self, now: float, after: tuple[float, int] | None = None) -> RetentionStep:
-        """One bounded retention step: clear 30-day settled bodies, prune 90-day child rows, keep every tombstone."""
+    def prune_step(self, now: float, after: tuple[int, float, int] | tuple[float, int] | None = None) -> RetentionStep:
+        """One bounded retention step: clear 30-day settled bodies, prune 90-day child rows, keep every tombstone.
+
+        ``after`` is the phased cursor ``(phase, settled_at, id)`` — phase 0 clears bodies, phase 1 prunes child rows —
+        and a legacy 2-tuple ``(settled_at, id)`` reads as phase 0. Each loop stops at the act cap strictly BEFORE it
+        examines or advances past another row, so no eligible row is ever skipped by the returned cursor."""
         body_cutoff = float(now) - BODY_RETENTION_S
         row_cutoff = float(now) - ROW_RETENTION_S
         reference_cutoff = float(now) - ROW_RETENTION_S
@@ -764,45 +795,66 @@ class Mail:
             "              AND (r.state NOT IN ('delivered','withdrawn','returned') OR r.settled_at IS NULL"
             "                   OR r.settled_at > ? OR (r.kind = 'ask' AND r.answered_by IS NULL))))"
         )
+        phase = 0
+        cursor_age: float | None = None
+        cursor_id: int | None = None
+        if after is not None:
+            if len(after) == 3:
+                phase = 1 if int(after[0]) == 1 else 0
+                cursor_age, cursor_id = float(after[1]), int(after[2])
+            else:
+                cursor_age, cursor_id = float(after[0]), int(after[1])
         examined = 0
         acted = 0
-        last_cursor = after
+        last_cursor = None if cursor_age is None else (phase, cursor_age, cursor_id)
         with self.store.write("msg") as tx:
             # 30-day body clear
-            where = ["m.settled_at IS NOT NULL", "m.settled_at <= ?", "m.body IS NOT NULL"]
-            args: list[Any] = [reference_cutoff, body_cutoff]
-            if after is not None:
-                where.append("(m.settled_at > ? OR (m.settled_at = ? AND m.id > ?))")
-                args.extend([float(after[0]), float(after[0]), int(after[1])])
-            args.append(RETENTION_EXAMINE_LIMIT)
-            for row in tx.execute(
-                    f"SELECT m.id, m.settled_at, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected "
-                    f"FROM msg_messages m WHERE {' AND '.join(where)} ORDER BY m.settled_at, m.id LIMIT ?",
-                    tuple(args)).fetchall():
-                examined += 1
-                last_cursor = (float(row["settled_at"]), int(row["id"]))
-                if row["_protected"] or acted >= RETENTION_DELETE_LIMIT:
-                    continue
-                tx.execute("UPDATE msg_messages SET body = NULL WHERE id = ?", (row["id"],))
-                tx.execute("UPDATE msg_attempts SET composed_body = NULL WHERE message = ?", (row["id"],))
-                acted += 1
+            if phase == 0:
+                where = ["m.settled_at IS NOT NULL", "m.settled_at <= ?", "m.body IS NOT NULL"]
+                args: list[Any] = [reference_cutoff, body_cutoff]
+                if cursor_age is not None:
+                    where.append("(m.settled_at > ? OR (m.settled_at = ? AND m.id > ?))")
+                    args.extend([cursor_age, cursor_age, cursor_id])
+                args.append(RETENTION_EXAMINE_LIMIT)
+                for row in tx.execute(
+                        f"SELECT m.id, m.settled_at, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected "
+                        f"FROM msg_messages m WHERE {' AND '.join(where)} ORDER BY m.settled_at, m.id LIMIT ?",
+                        tuple(args)).fetchall():
+                    if acted >= RETENTION_DELETE_LIMIT:
+                        break
+                    examined += 1
+                    last_cursor = (0, float(row["settled_at"]), int(row["id"]))
+                    if row["_protected"]:
+                        continue
+                    tx.execute("UPDATE msg_messages SET body = NULL WHERE id = ?", (row["id"],))
+                    tx.execute("UPDATE msg_attempts SET composed_body = NULL WHERE message = ?", (row["id"],))
+                    acted += 1
             # 90-day child-row prune, keeping every msg_messages header/key tombstone
             if examined < RETENTION_EXAMINE_LIMIT and acted < RETENTION_DELETE_LIMIT:
                 remaining = RETENTION_EXAMINE_LIMIT - examined
+                where = ["m.settled_at IS NOT NULL", "m.settled_at <= ?",
+                         "(m.stamp IS NOT NULL "
+                         " OR EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id) "
+                         " OR EXISTS (SELECT 1 FROM msg_records r WHERE r.message_id = m.id))"]
+                args = [reference_cutoff, row_cutoff]
+                if phase == 1 and cursor_age is not None:
+                    where.append("(m.settled_at > ? OR (m.settled_at = ? AND m.id > ?))")
+                    args.extend([cursor_age, cursor_age, cursor_id])
+                args.append(remaining)
                 for row in tx.execute(
-                        f"SELECT m.id, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected FROM msg_messages m "
-                        "WHERE m.settled_at IS NOT NULL AND m.settled_at <= ? "
-                        "AND (m.stamp IS NOT NULL "
-                        "     OR EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id) "
-                        "     OR EXISTS (SELECT 1 FROM msg_records r WHERE r.message_id = m.id)) "
-                        "ORDER BY m.settled_at, m.id LIMIT ?",
-                        (reference_cutoff, row_cutoff, remaining)).fetchall():
+                        f"SELECT m.id, m.settled_at, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected "
+                        f"FROM msg_messages m WHERE {' AND '.join(where)} ORDER BY m.settled_at, m.id LIMIT ?",
+                        tuple(args)).fetchall():
+                    if acted >= RETENTION_DELETE_LIMIT:
+                        break
                     examined += 1
-                    if row["_protected"] or acted >= RETENTION_DELETE_LIMIT:
+                    last_cursor = (1, float(row["settled_at"]), int(row["id"]))
+                    if row["_protected"]:
                         continue
                     tx.execute("DELETE FROM msg_attempts WHERE message = ?", (row["id"],))
                     tx.execute("DELETE FROM msg_records WHERE message_id = ?", (row["id"],))
                     tx.execute("UPDATE msg_messages SET body = NULL, stamp = NULL WHERE id = ?", (row["id"],))
                     acted += 1
         exhausted = examined < RETENTION_EXAMINE_LIMIT and acted < RETENTION_DELETE_LIMIT
-        return RetentionStep(examined=examined, deleted=acted, cursor=last_cursor, exhausted=exhausted)
+        return RetentionStep(examined=examined, deleted=acted, cursor=None if exhausted else last_cursor,
+                             exhausted=exhausted)
