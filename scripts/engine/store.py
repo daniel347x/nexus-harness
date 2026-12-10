@@ -62,7 +62,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand", "dk")  # each writes only tables named "<module>_…"
 RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
@@ -122,12 +122,15 @@ MSG_KINDS: tuple = ("mail.sent", "mail.delivered", "mail.withdrawn", "mail.retur
                     "review_presentation_retry")
 # The strand's loss record: strand.recorded, written by the strand package alone.
 STRAND_KINDS: tuple = ("strand.recorded",)
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS
+# The docket's decision facts (W3-A §6.1): one beat each in a decision's life, written by the dk package alone.
+DK_KINDS: tuple = ("decision.opened", "decision.answered", "decision.applied",
+                   "decision.closed", "decision.resume_paid")
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + DK_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
-                 **{k: ("strand",) for k in STRAND_KINDS}}
+                 **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("dk",) for k in DK_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -394,7 +397,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg, strand and dk: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows, the docket's five decision.* kinds among them. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,

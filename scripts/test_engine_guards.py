@@ -41,14 +41,17 @@ literal live-phase copies, non-live-to-settled formatting and direct zombie-blin
 Every new scanner is first exercised against a planted violation; inherited hits remain real failures.
 
 W2-A P1 ([ap:Z6W2VV] §6.1) adds the mailbox and Strand boundaries: each package owns its code, a declared
-multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` pair ``("strand", "msg")``,
-Seats imports neither ``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` pairs, Seats imports neither
+``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``. W3-A P1 ([ap:QRST2K] §8 P1)
+extends that to the docket: ``engine/dk/`` uses no SQL ``json_extract``, its ``Docket.step`` never resumes a
+program's cards, Seats imports no ``engine.dk``, and the ``[ap:T10QLX]`` §6.8–§6.10 constructs stay out of it.
 """
 from __future__ import annotations
 
 import ast
 import os
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -59,10 +62,17 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
-          "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
-# W2-A P1's closed cross-module outbox allowlist: the Strand's own loss record with its notice, and no other pair.
-# Later units add their own pair when they land; nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg")})
+          "msg": "msg", "strand": "strand", "dk": "dk"}  # engine/<package>/ → the module its code writes as
+# W2-A P1's closed cross-module outbox allowlist, with W3-A P1's docket pairs: the Strand's own loss record with its
+# notice, the docket's with the mailbox and the Desk both ways, and the Desk's with the mailbox. No other pair;
+# nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair beyond these.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
+    ("strand", "msg"),
+    ("dk", "msg"),
+    ("dk", "desk"),
+    ("desk", "dk"),
+    ("desk", "msg"),
+})
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -219,10 +229,10 @@ SEATS_META_SEAMS = frozenset({"address.py"})   # U06-L2 address resolver imports
 
 
 def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
-    """Seats' code importing ``engine.meta``, ``engine.switchboard``, ``engine.desk``, ``engine.msg`` or
-    ``engine.strand``, absolutely or relatively; Meta is permitted only in the exact files ``SEATS_META_SEAMS``
-    names (address.py, the read-only address resolver); the Switchboard, the Desk, the mailbox and the Strand are
-    nowhere (the mailbox reaches Seats only through the Store and the injected Door)."""
+    """Seats' code importing ``engine.meta``, ``engine.switchboard``, ``engine.desk``, ``engine.msg``,
+    ``engine.strand`` or ``engine.dk``, absolutely or relatively; Meta is permitted only in the exact files
+    ``SEATS_META_SEAMS`` names (address.py, the read-only address resolver); the Switchboard, the Desk, the mailbox,
+    the Strand and the docket are nowhere (the mailbox reaches Seats only through the Store and the injected Door)."""
     found = []
     for path in python_files(engine / "seats"):
         package = ["engine", *path.relative_to(engine).parts[:-1]]
@@ -236,8 +246,10 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 names = [base] + [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            banned = (("engine.switchboard", "engine.desk", "engine.msg", "engine.strand") if rel in SEATS_META_SEAMS
-                      else ("engine.meta", "engine.switchboard", "engine.desk", "engine.msg", "engine.strand"))
+            banned = (("engine.switchboard", "engine.desk", "engine.msg", "engine.strand", "engine.dk")
+                      if rel in SEATS_META_SEAMS
+                      else ("engine.meta", "engine.switchboard", "engine.desk", "engine.msg", "engine.strand",
+                            "engine.dk"))
             if any(n == m or n.startswith(m + ".") for n in names for m in banned):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
     return found
@@ -1205,9 +1217,10 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1: the mailbox and the Strand own their code, and ("strand", "msg") is W2-A's only cross-module pair."""
-    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
-    assert OUTBOX_WRITES == frozenset({("strand", "msg")})
+    """§6.1 with W3-A P1: each package owns its code, and the outbox is exactly the five directed pairs."""
+    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
+    assert OUTBOX_WRITES == frozenset({("strand", "msg"), ("dk", "msg"), ("dk", "desk"),
+                                       ("desk", "dk"), ("desk", "msg")})
 
 
 @pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",
@@ -1220,3 +1233,127 @@ def test_w2a_seats_never_imports_the_mailbox_or_the_strand(tmp_path, line):
     (seats / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     found = seats_imports_meta_or_switchboard(engine)
     assert found and all(item.startswith("seats/planted.py:1 ") for item in found)
+
+
+# ------------------------------------------------------------------ W3-A P1: the docket's static boundaries ([ap:QRST2K] §8 P1)
+
+DK_T10QLX_TOKENS = re.compile(r"\b(?:closes_on|told_at|listing)\b|role:review")
+
+
+def _is_cards_receiver(expr: ast.AST) -> bool:
+    """``cards``, ``the_cards``, ``self.cards``, ``program_cards`` …: a receiver that names the program's cards."""
+    if isinstance(expr, ast.Name):
+        return "card" in expr.id.lower()
+    if isinstance(expr, ast.Attribute):
+        return "card" in expr.attr.lower() or "card" in ast.unparse(expr.value).lower()
+    return False
+
+
+def dk_json_extract(engine: Path) -> list[str]:
+    """``scripts/engine/dk/`` never uses SQL ``json_extract`` predicates or indexes."""
+    found = []
+    folder = engine / "dk"
+    if not folder.exists():
+        return found
+    for path in python_files(folder):
+        rel = path.relative_to(engine).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if "json_extract" in line.lower():
+                found.append(f"{rel}:{lineno} uses json_extract")
+    return sorted(found)
+
+
+def dk_t10qlx_boundary_violations(engine: Path) -> list[str]:
+    """``scripts/engine/dk/`` keeps the ``[ap:T10QLX]`` §6.8–§6.10 constructs out: those waits are that program's own."""
+    found = []
+    folder = engine / "dk"
+    if not folder.exists():
+        return found
+    for path in python_files(folder):
+        rel = path.relative_to(engine).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if DK_T10QLX_TOKENS.search(line):
+                found.append(f"{rel}:{lineno} names a T10QLX §6.8–§6.10 construct")
+    return sorted(found)
+
+
+def dk_step_calls_card_resume(engine: Path) -> list[str]:
+    """A ``Docket.step`` that reaches a program's cards to resume them: the keeper owns that call, never the docket."""
+    found = []
+    folder = engine / "dk"
+    if not folder.exists():
+        return found
+    for path in python_files(folder):
+        rel = path.relative_to(engine).as_posix()
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.ClassDef) and node.name == "Docket"):
+                continue
+            for member in node.body:
+                if not (isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name == "step"):
+                    continue
+                for inner in ast.walk(member):
+                    if (isinstance(inner, ast.ImportFrom) and inner.module
+                            and inner.module.split(".")[-1] == "program_cards"
+                            and any(alias.name == "resume" for alias in inner.names)):
+                        found.append(f"{rel}:{inner.lineno} imports resume from program_cards inside step")
+                    if (isinstance(inner, ast.Call) and isinstance(inner.func, ast.Attribute)
+                            and inner.func.attr == "resume" and _is_cards_receiver(inner.func.value)):
+                        found.append(f"{rel}:{inner.lineno} calls resume on a cards receiver inside step")
+    return sorted(found)
+
+
+def test_w3a_dk_never_uses_json_extract(tmp_path):
+    """The docket keeps its hot predicates in columns, never in SQL ``json_extract``."""
+    sample = tmp_path / "engine"
+    assert dk_json_extract(sample) == []
+    target = sample / "dk" / "planted.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("SQL = \"SELECT json_extract(refs_json, '$.x') FROM dk_decisions\"\n", encoding="utf-8")
+    assert dk_json_extract(sample) == ["dk/planted.py:1 uses json_extract"]
+    assert dk_json_extract(ENGINE) == []   # the repository as it is
+
+
+def test_w3a_dk_preserves_t10qlx_boundary(tmp_path):
+    """§6.8–§6.10 stay that program's own: no docket file names their constructs."""
+    sample = tmp_path / "engine"
+    assert dk_t10qlx_boundary_violations(sample) == []
+    target = sample / "dk" / "planted.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("COLUMNS = ('closes_on', 'told_at', 'listing')\nROLE = 'role:review'\n", encoding="utf-8")
+    assert dk_t10qlx_boundary_violations(sample) == [
+        "dk/planted.py:1 names a T10QLX §6.8–§6.10 construct",
+        "dk/planted.py:2 names a T10QLX §6.8–§6.10 construct",
+    ]
+    assert dk_t10qlx_boundary_violations(ENGINE) == []   # the repository as it is
+
+
+def test_w3a_docket_step_never_calls_program_cards_resume(tmp_path):
+    """``Docket.step`` never resumes a program's cards itself; the keeper owns that call."""
+    sample = tmp_path / "engine"
+    assert dk_step_calls_card_resume(sample) == []
+    called = sample / "dk" / "store.py"
+    called.parent.mkdir(parents=True, exist_ok=True)
+    called.write_text(
+        "from program_cards import resume\n\n\nclass Docket:\n    def step(self, now=None):\n"
+        "        self.cards.resume('program')\n", encoding="utf-8")
+    imported = sample / "dk" / "store2.py"
+    imported.write_text(
+        "class Docket:\n    def step(self):\n        from program_cards import resume\n        return resume\n",
+        encoding="utf-8")
+    assert dk_step_calls_card_resume(sample) == sorted([
+        "dk/store.py:6 calls resume on a cards receiver inside step",
+        "dk/store2.py:3 imports resume from program_cards inside step",
+    ])
+    assert dk_step_calls_card_resume(ENGINE) == []   # the repository as it is
+
+
+@pytest.mark.parametrize("line", ["import engine.dk", "from engine import dk", "from ..dk import Docket"])
+def test_w3a_seats_never_imports_dk(tmp_path, line):
+    """Guard 2 over the docket: Seats reaches it through the Store and the injected Door, never an import."""
+    engine = tmp_path / "engine"
+    seats = engine / "seats"
+    seats.mkdir(parents=True)
+    (seats / "planted.py").write_text(f"{line}\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(item.startswith("seats/planted.py:1 ") for item in found)
+    assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
