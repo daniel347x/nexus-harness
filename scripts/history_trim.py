@@ -20,12 +20,12 @@ import sqlite3
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 
 import oc_history as history
 import oc_client
 import oc_history_settings
 import oc_seal_ledger
-from oc_pins import SessionPins
 from claude_headless.catalog.rules import program_of as list_program, recency as list_recency
 from claude_headless.settlement import owner_proved_gone
 from opencode_programs import _core
@@ -1789,11 +1789,102 @@ def _program_trim_state(wanted, workflowy_factory):
     return out
 
 
+def _mark_page_rows(page):
+    """The rows of one Room mark page, in whichever container the read returns them."""
+    data = page.get("data", page) if isinstance(page, dict) else page
+    if isinstance(data, dict):
+        for name in ("rows", "marks", "notes", "items", "results"):
+            if isinstance(data.get(name), list):
+                return data[name]
+        items = page.get("items") if isinstance(page, dict) else None
+        return items if isinstance(items, list) else []
+    return data if isinstance(data, list) else []
+
+
+def _page_more(page):
+    """Whether one Room mark page names another page after it."""
+    data = page.get("data") if isinstance(page, dict) else None
+    marker = page.get("has_more", page.get("more")) if isinstance(page, dict) else None
+    if marker is None and isinstance(data, dict):
+        marker = data.get("has_more", data.get("more"))
+    return bool(marker)
+
+
+def _page_cursor(page):
+    """The cursor one Room mark page names for the next page."""
+    data = page.get("data") if isinstance(page, dict) else None
+    for holder in (page, data):
+        if isinstance(holder, dict):
+            for name in ("next_cursor", "cursor"):
+                if holder.get(name) is not None:
+                    return holder[name]
+    return None
+
+
+def _raise_mark_page(page):
+    """Fail closed on one refused Room mark page; a pending migration keeps its own error."""
+    from engine.mark import MarkMigrationPendingError
+    error = page.get("error") if isinstance(page, dict) else None
+    code = error.get("code") if isinstance(error, dict) else error
+    message = error.get("message") if isinstance(error, dict) else page.get("message")
+    if code == "mark_migration_pending" or message == "mark_migration_pending":
+        raise MarkMigrationPendingError(message or "mark_migration_pending")
+    raise RuntimeError(message or code or "the mark store could not be read")
+
+
+def _page_refused(page):
+    """True when one Room page reports a refusal (a page without ``ok`` is not refused)."""
+    if not isinstance(page, dict):
+        return False
+    return page.get("ok") is False or bool(page.get("error"))
+
+
+# @beacon[
+#   id=history-trim@_room_pins,
+#   slice_labels=opc-history,opc-stores,opc-trim,
+#   kind=ast,
+#   comment=The trim policy's active stars and Keeps read only through Room, paged to the last page and converted to the wire-key pin document R1 to R7 consume. A refused page raises MarkMigrationPendingError instead of falling back to an empty or JSON document, so an unmigrated store blocks every trim rather than trimming everything.,
+# ]
+def _room_pins():
+    """The active star/Keep standing document via Room.marks only; an unmigrated store fails closed."""
+    from engine.mark import addresses
+    from engine.room import Room
+    room = Room.open()
+    try:
+        pinned, kept = {}, set()
+        for kind in ('star', 'keep'):
+            cursor = None
+            while True:
+                page = room.marks(kind=kind, limit=100, cursor=cursor)
+                if _page_refused(page):
+                    _raise_mark_page(page)
+                for row in _mark_page_rows(page):
+                    subject = row.get('subject')
+                    if not isinstance(subject, str):
+                        continue
+                    if kind == 'keep':
+                        kept.add(subject)
+                    elif subject.startswith(('program:', 'session:')):
+                        pinned[addresses.to_wire(subject)] = {'pinned_at': row.get('set_at')}
+                if not _page_more(page):
+                    break
+                cursor = _page_cursor(page)
+        for subject in kept:
+            if not subject.startswith(('program:', 'session:')):
+                continue
+            wire = addresses.to_wire(subject)
+            if wire in pinned:
+                pinned[wire]['mark'] = 'keep'
+        return {'state': 'ok', 'pins': pinned, 'path': str(room.store.path or ''), 'detail': ''}
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=history-trim@plan,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The shared R1 to R7 policy consumes normalized adapter inventories and evidence. Keep, program or session stars, persist, current work, program references, closure and verified backups retain their holds; the seven-day activation grace is unchanged. One-key now bypasses age only. The core contains no runtime branch.,
+#   comment=The shared R1 to R7 policy consumes normalized adapter inventories and evidence. Keep, program or session stars (read only through Room.marks, never a JSON or MarkStore path), persist, current work, program references, closure and verified backups retain their holds; the seven-day activation grace is unchanged. One-key now bypasses age only. The core contains no runtime branch.,
 # ]
 def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
          pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1809,9 +1900,12 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
     now = history.now_ms() if now is None else now
     settings, sources = settings or oc_history_settings.load(), sources or history.Sources()
     ledger = oc_seal_ledger.read() if ledger is None else ledger
-    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
-    standing = pins.standing()
-    pinned = standing['pins']
+    if pins is None:
+        standing = _room_pins()
+        pinned = standing['pins']
+    else:
+        standing = pins.standing()
+        pinned = standing['pins']
     owned = con is None
     if owned:
         con = history.open_archive(settings.archive_path, readonly=True)
@@ -2373,7 +2467,7 @@ def restore(key, *, con=None, settings=None, sources=None, host=None):
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, then lock each removal closure, replan, publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
+#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, read the active star/Keep document only through Room.marks (fail closed pre-migration), then lock each removal closure, replan, publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
         older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False,
@@ -2412,7 +2506,10 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
     requested_key = key
     settings = settings or oc_history_settings.load()
     sources, host = sources or history.Sources(), host or HostConnection(host_socket())
-    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
+    if pins is None:
+        # The executor reads Room.marks itself, so a trim is never planned from JSON or MarkStore.
+        room_standing = _room_pins()
+        pins = SimpleNamespace(standing=lambda: room_standing)
     run_lock = ExitStack()   # serialize trim executors; capture has separate admission and per-key publication
     if not dry_run and not lock_held:
         run_lock.enter_context(history.history_lock(settings, 'prune', wait_seconds=history.HISTORY_LOCK_WAIT_SECONDS))
@@ -2612,7 +2709,7 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
 #   id=history-trim@trim_one,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one-key door uses the same plan and executor; now removes only age holds, never Keep, stars, persist, liveness or verification. Native-only keys delegate to the native adapter after the host advertises the capability; the door observes for at most 90 seconds and prints the actual end.,
+#   comment=The one-key door uses the same plan and executor; now removes only age holds, never Keep, stars, persist, liveness or verification. It reads the active star/Keep document through Room.marks before planning, so an unmigrated store fails closed. Native-only keys delegate to the native adapter after the host advertises the capability; the door observes for at most 90 seconds and prints the actual end.,
 # ]
 def trim_one(key, now=False, *, con=None, settings=None, sources=None, host=None,
              dry_run=False, print_report=True, **kwargs):
