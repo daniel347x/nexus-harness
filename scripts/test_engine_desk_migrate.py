@@ -224,6 +224,8 @@ def test_cutover_active_runtime_desk_seats_block_without_mutation(legacy, monkey
     elif reason == "starting":
         row["state"] = "starting"
     elif reason.startswith("row "):
+        # An OPEN seat keeps evaluating its live row phase even when the card says done (Group 1A invariant 1).
+        row["state"] = "open"
         row["phase"] = reason.split()[1]
     elif reason.startswith("card "):
         # Isolate the canonical card phase from the busy column and lifecycle state.
@@ -254,6 +256,78 @@ def test_cutover_active_runtime_desk_seats_block_without_mutation(legacy, monkey
         index.put_sessions(tx, [row])
     monkeypatch.setattr(migrate, "_unit_census", lambda: [])
     monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
+    before_db, before_files = snapshot_db(desk, all_tables=True), (snapshot_files(state), snapshot_files(repo))
+    head, status = git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")
+    with pytest.raises(CutoverBlocked, match="active_seats"):
+        import_legacy(desk.store, cfg, flip=True, now_ms=NOW)
+    assert snapshot_db(desk, all_tables=True) == before_db
+    assert (snapshot_files(state), snapshot_files(repo)) == before_files
+    assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == status and path.exists()
+
+
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+@pytest.mark.parametrize("reason", ["done", "attention", "gone"])
+def test_cutover_group1a_closed_claude_desk_seats_clear_stale_row_phase(legacy, monkeypatch, kind, reason):
+    """Group 1A: a finished closed Claude seat whose valid card yields a known non-live phase clears a stale
+    live row.phase, and the cutover flips."""
+    import session_card
+    from engine.meta import index
+    desk, cfg, _, path = legacy
+    row = runtime_desk_seat(desk.store, "claude", kind, phase="attention" if reason == "attention" else "done")
+    if reason == "gone":
+        row["facts"]["card1"]["forgotten"] = {"decider": {"kind": "operator"}}
+    assert session_card.effective_phase(row["facts"]["card1"]) == reason
+    row["state"], row["phase"] = "closed", "waiting"
+    with desk.store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    run_path = Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json"
+    run = json.loads(run_path.read_text())
+    run["desk_session" if kind == "desk" else "proxy_session"] = row["id"]
+    write(run_path, run)
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert migrate._seat_census(desk.store, state=cfg["state_dir"])["active_seats"] == []
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+    assert desk.cutover_status() == (1, "live") and not path.exists()
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+@pytest.mark.parametrize("reason", [
+    "open row waiting", "missing card", "empty card", "card running", "card waiting",
+    "busy", "watched", "starting run", "running run",
+])
+def test_cutover_group1a_fail_closed_boundaries_block_without_mutation(legacy, monkeypatch, backend, kind, reason):
+    """Group 1A fail-closed boundaries: only a closed seat with a valid dict card yielding a known non-live
+    phase may clear; every other shape still blocks the flip and mutates nothing."""
+    from engine.meta import index
+    desk, cfg, _, path = legacy
+    phase = {"card running": "running", "card waiting": "waiting"}.get(reason, "done")
+    row = runtime_desk_seat(desk.store, backend, kind, phase=phase)
+    # Force the closed-seat shape the Group 1A guard is about; a live card derives lifecycle "open" above.
+    row["state"], row["phase"], row["busy"] = "closed", None, 0
+    run_path = Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json"
+    run = json.loads(run_path.read_text())
+    run["desk_session" if kind == "desk" else "proxy_session"] = row["id"]
+    if reason == "open row waiting":
+        row["state"], row["phase"] = "open", "waiting"
+    elif reason == "missing card":
+        row["facts"], row["phase"] = {}, "waiting"
+    elif reason == "empty card":
+        row["facts"], row["phase"] = {"card1": {}}, "waiting"
+    elif reason == "busy":
+        row["busy"] = 1
+    elif reason == "watched":
+        row["facts"]["watched"] = 1
+    elif reason in ("starting run", "running run"):
+        run["state"] = "starting" if reason == "starting run" else "running"
+    write(run_path, run)
+    with desk.store.write("meta") as tx:
+        index.put_sessions(tx, [row])
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert row["id"] in migrate._seat_census(desk.store, state=cfg["state_dir"])["active_seats"]
     state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
     before_db, before_files = snapshot_db(desk, all_tables=True), (snapshot_files(state), snapshot_files(repo))
     head, status = git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")
