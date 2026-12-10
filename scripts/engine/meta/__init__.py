@@ -1717,28 +1717,36 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs and close rows of the whole batch read in one grouped read each. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
-    def sessions(self, ids, *, fresh: bool = False) -> dict[str, SessionView]:
+    def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
-        read of the coverage and of the standing holders for the whole batch, the index in chunks. An id the index does
+        read of the coverage and of the standing holders for the whole batch, the index in chunks, and the batch's legs
+        and durable close rows in one grouped read each (never one query per session). An id the index does
         not hold reads place and state UNKNOWN, its coverage saying so (``session(id)`` reads such a one fresh, one by
-        one). ``fresh``: every asked session read from its backend now (an indexed one's busy: OpenCode's active set, a
-        Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended when no backend has it), the
-        coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
+        one). ``rows``: a listing's already-read index rows (``{id: row}``), projected without a second read; ids it
+        does not hold are read here. ``fresh``: every asked session read from its backend now (an indexed one's busy:
+        OpenCode's active set, a Claude session by id; one the index lacks, whole by id, its place UNKNOWN and ended
+        when no backend has it), the coverage naming each backend's read (``ok: read now`` or ``silent: why``)."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
-        coverage, holds, rows = self._coverage(), self._holds(), {}
+        coverage, holds, read = self._coverage(), self._holds(), dict(rows or {})
         for at in range(0, len(wanted), BATCH):
-            rows.update((r["id"], r) for r in index.sessions(self.store, ids=wanted[at:at + BATCH]))
+            missing = [sid for sid in wanted[at:at + BATCH] if sid not in read]
+            if missing:
+                read.update((r["id"], r) for r in index.sessions(self.store, ids=missing))
         if fresh:
-            coverage = {**coverage, **self._busy_now(wanted, rows)}
+            coverage = {**coverage, **self._busy_now(wanted, read)}
+        sockets = [r.get("socket") for r in read.values() if r.get("socket")]
+        legs = index.legs_by_socket(self.store, sockets) if sockets else {}
+        closes = close_state.by_session(self.store, list(read))
         out, tenures = {}, {}
         for sid in wanted:
-            row = rows.get(sid)
-            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures) if row else SessionView(
-                sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
-                None, None, _holding(holds.get(sid)), (),
-                {**coverage, "index": coverage_entry("not_indexed", why=NOT_INDEXED)})
+            row = read.get(sid)
+            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, legs=legs, closes=closes) if row \
+                else SessionView(
+                    sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
+                    None, None, _holding(holds.get(sid)), (),
+                    {**coverage, "index": coverage_entry("not_indexed", why=NOT_INDEXED)})
         return out
 
     # @beacon[
@@ -2305,10 +2313,13 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
-    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None) -> SessionView:
+    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
+                      legs: dict | None = None, closes: dict | None = None) -> SessionView:
         """One indexed (or cold-read) row with birth attribution and its orthogonal assessment.
         ``tenures`` ({program: its tenures}): a batch's cache,
-        so its Conductor number reads each program's tenures once (``sessions``). Canonical phase and metadata come
+        so its Conductor number reads each program's tenures once (``sessions``). ``legs`` ({socket: its leg}) and
+        ``closes`` ({session id: its close rows}): the same batch's one grouped read of each, so a listing never asks
+        the index once per session; None keeps the per-row reads. Canonical phase and metadata come
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
         is terminal evidence from History itself, independent of the live backend's current availability."""
         facts = row.get("facts") or {}
@@ -2316,7 +2327,8 @@ class Meta:
         state = _lifecycle_read(row, evidence)
         if state is not None and state != row.get("state"):
             row = _lifecycle(row, prior=row, now=self.clock())
-        leg = index.leg(self.store, index.socket_handle(row["socket"])) if row.get("socket") else None
+        socket = index.socket_handle(row["socket"]) if row.get("socket") else None
+        leg = (legs.get(socket) if legs is not None else index.leg(self.store, socket)) if socket else None
         stamp = oc_stamp.read_launch_stamp(facts) or {}
         stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
         program = row.get("program")
@@ -2330,10 +2342,11 @@ class Meta:
             "fresh_socket_gone": row.get("end_reason") == "fresh_socket_gone",
             "accounting_owner": owner, "holder": holds if isinstance(holds, dict) else None},
             observed_at=row.get("updated_at"), now=self.clock())
-        assessment = close_state.project_assessment(assessment, self.close_rows(row["id"]))
+        assessment = close_state.project_assessment(
+            assessment, closes.get(row["id"], []) if closes is not None else self.close_rows(row["id"]))
         return SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
-                           index.socket_handle(row.get("socket")),
+                           socket,
                            # §4: the stamped line (its start's, or a later follow-up's) first, else its indexed leg
                            row.get("line") or (leg or {}).get("line"),
                            (leg or {}).get("leg") if (leg or {}).get("leg") is not None else (

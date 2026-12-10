@@ -188,6 +188,27 @@ def for_session(store, sid):
         "SELECT * FROM meta_session_closes WHERE session_id=? ORDER BY generation DESC", (sid,))]
 
 
+# @beacon[
+#   id=engine-meta-closes@by_session,
+#   slice_labels=opc-session-lifecycle,opc-engine,
+#   kind=ast,
+#   comment=Read many sessions' durable close rows in one grouped read per 500 (a batch's answer, never one query per session); each session's rows are for_session()'s own, newest generation first, absent when it has none.,
+# ]
+def by_session(store, ids):
+    """``for_session(sid)`` for each id at once: ``{session_id: [row, ...]}``, each list in ``for_session()``'s own
+    order (generation DESC); an id with no close row is absent. One read per 500 ids, never one per session."""
+    wanted = [sid for sid in dict.fromkeys(ids or ()) if sid]
+    if not wanted or not present(store):
+        return {}
+    out: dict[str, list] = {}
+    for at in range(0, len(wanted), 500):      # SQLite's bound on parameters (as Meta.sessions' BATCH)
+        chunk = wanted[at:at + 500]
+        for r in store.read("SELECT * FROM meta_session_closes WHERE session_id IN "
+                            f"({','.join('?' * len(chunk))}) ORDER BY session_id, generation DESC", chunk):
+            out.setdefault(r["session_id"], []).append(_row(r))
+    return out
+
+
 def release_stuck_sessions(store):
     if not present(store):
         return set()
@@ -249,6 +270,15 @@ def health_summary(store, *, host_health=None):
 
 def project_assessment(assessment, rows):
     """Attach durable close/release facts without changing the pure F1 oracle or hiding old generations."""
+    if not rows:
+        # No close row: the same projection over a structural copy of the oracle's answer (a batch projects thousands
+        # of rows, and a full deepcopy of each assessment costs more than the rest of the projection together).
+        result = {**assessment}
+        collection = {**(assessment.get("collection") or {})}
+        collection["release"] = {**(collection.get("release") or {}), "previous": []}
+        result["collection"] = collection
+        result["diagnostics"] = {**(assessment.get("diagnostics") or {}), "stuck": False}
+        return result
     result = copy.deepcopy(assessment)
     generation = (result.get("identity") or {}).get("generation")
     if generation is None and (result.get("identity") or {}).get("runtime") == "opencode":

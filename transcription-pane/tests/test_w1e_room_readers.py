@@ -100,7 +100,10 @@ def install_copy(monkeypatch, messages=None, *, unavailable=False):
     return calls
 
 
-def test_L01_room_inventory_discovers_non_manager_neon_roles_across_every_page(room_app):
+def test_L01_room_inventory_discovers_non_manager_neon_roles_across_every_page(room_app, monkeypatch):
+    # The drain's page size is one large page (pane_room.DRAIN_PAGE); pin it small here so this test still exercises
+    # discovery ACROSS pages, with the same assertions.
+    monkeypatch.setattr(pane_room, "DRAIN_PAGE", 20)
     rig = room_app
     rig.program()
     cc = execution("claude", 10)

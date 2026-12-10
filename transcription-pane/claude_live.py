@@ -1167,7 +1167,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both one-page drains (pane_room.DRAIN_PAGE rows, never 20-row pages) before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1188,11 +1188,11 @@ class ClaudeList:
                             and isinstance((probe.get('data') or {}).get('head'), int)
                             and not isinstance((probe.get('data') or {}).get('head'), bool))
                 try:
-                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=20)
+                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     cc_items, cc_ans = [], None
                 try:
-                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=20)
+                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     agy_items, agy_ans = [], None
                 if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):

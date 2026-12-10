@@ -640,7 +640,7 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
+    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering; each page projects its own already-read rows in one batched view read (legs and close rows read grouped, never per session), so a large limit drains a whole inventory in one call. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
     # ]
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
@@ -697,10 +697,30 @@ class Room:
             after = index.session_cursor(batch[-1])
         more = len(rows) > limit
         selected = rows[:limit]
-        views = self.meta.sessions([r["id"] for r in selected])
+        views = self.meta.sessions([r["id"] for r in selected], rows={r["id"]: r for r in selected})
         items = [_session_data(views[r["id"]]) for r in selected]
         return self._answer(items=items, coverage=coverage, more=more,
                             cursor=index.session_cursor(selected[-1]) if more else None)
+
+    # @beacon[
+    #   id=engine-room@Room.sessions_by_id,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read many exact session ids in one batched view read (a display path's ids, never one session() call per id): the same canonical data session(id, index_only=True) answers, absent for an id the index does not hold.,
+    # ]
+    def sessions_by_id(self, ids) -> dict:
+        """``session(id, index_only=True)`` data for each of ``ids`` at once: ``{id: data}`` in one batched read, and
+        only ids the index holds (an absent id is the caller's to answer for). A store failure raises
+        ``StoreError``/``sqlite3.Error``: the caller's coverage decision, as ``_query``'s."""
+        wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
+        if not wanted:
+            return {}
+        rows = {}
+        for at in range(0, len(wanted), 500):
+            chunk = wanted[at:at + 500]
+            rows.update((r["id"], r) for r in index.sessions(self.store, ids=chunk))
+        views = self.meta.sessions(list(rows), rows=rows)
+        return {sid: _session_data(views[sid]) for sid in rows}
 
     # @beacon[
     #   id=engine-room@Room.holds,

@@ -341,8 +341,14 @@ def room_live_envelopes(ids=()):
             cursor = page.get('next_cursor')
             if not cursor:
                 break
-        for sid in dict.fromkeys(ids):
-            if sid not in out:
+        missing = [sid for sid in dict.fromkeys(ids) if sid not in out]
+        batched = room.sessions_by_id(missing)
+        for sid in missing:
+            data = batched.get(sid)
+            if isinstance(data, dict):
+                out[sid] = data
+            else:
+                # an id the index does not hold: its own canonical answer (a cold id, never the common path)
                 data = (room.session(sid, index_only=True) or {}).get('data')
                 if isinstance(data, dict):
                     out[sid] = data
@@ -462,6 +468,10 @@ class OpenCodePrograms:
         self.cached: tuple[float, dict] | None = None
         self._room_unknown: frozenset[str] = frozenset()
         self.refreshing = False
+        # The first inventory read is single-flight: concurrent callers with nothing cached wait for its publication
+        # instead of each draining the same store (the 22-thread stampede behind the 2026-12-10 CPU peg).
+        self.inventory_cond = threading.Condition()
+        self.inventory_loading = False
         self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.sessions_by_id = {}
         self.last_full_scan = None
@@ -539,7 +549,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms._read_snapshot,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; HTTP outages degrade Room rows, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
+    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; every drain asks its whole inventory in large pane_room.DRAIN_PAGE pages and the selected ids' canonical states come from one batched Room.sessions_by_id read. HTTP outages degrade Room rows, failed global drains defer cache retention to the locked publisher. Always closes the read-only Room.,
     # ]
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
@@ -569,7 +579,7 @@ class OpenCodePrograms:
                         "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
                     }
             try:
-                room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=200)
+                room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=pane_room.DRAIN_PAGE)
                 if not pane_room.drain_ok(oc_ans):
                     error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
                     message = error.get('message') if isinstance(error, dict) else str(error) if error else None
@@ -591,7 +601,7 @@ class OpenCodePrograms:
             })
             for prog in progs:
                 try:
-                    _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=200, index_only=True)
+                    _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
                 except pane_room.ROOM_READ_ERRORS:
                     continue  # The successful global inventory still owns these records.
                 if pane_room.drain_ok(answer):
@@ -699,7 +709,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
+    #   comment=Project whole units over uncapped Room membership placement and canonical turn truth with optional native display enrichment; publish rows unknown IDs and evidence coherently. The first read is single-flight: concurrent callers with nothing cached wait for one publication instead of each draining the store. Preserve age-window live members HTTP degradation retained cache and native browser IDs; shell evidence never overrides unknown or canonical work.,
     # ]
     def programs(self, view='all') -> dict:
         """Project a coherent Room snapshot with unknown precedence, preserving the picker's all scope."""
@@ -713,16 +723,35 @@ class OpenCodePrograms:
             if start:
                 self.refreshing = True
         if first:
-            # Nothing to serve yet: this one read waits (bounded below the browser's 12 s).
-            first_result = self._read(LIST_TIMEOUT)
-            # One page is enough to work. Old members and deletions arrive from
-            # the background enumeration, never from the other backend's read.
-            with self.lock:
-                if first_result.get('status') == 'complete' and self.last_full_scan is None:
-                    start = not self.refreshing
-                    if start:
-                        self.refreshing = True
-                    full = True
+            # Nothing to serve yet: ONE first read runs; every concurrent caller waits for its publication (bounded
+            # below the browser's 12 s) and is served the same snapshot, never a second drain of the same inventory.
+            leader = False
+            with self.inventory_cond:
+                if self.cached is None and not self.inventory_loading:
+                    self.inventory_loading, leader = True, True
+            if leader:
+                try:
+                    first_result = self._read(LIST_TIMEOUT)
+                finally:
+                    with self.inventory_cond:
+                        self.inventory_loading = False
+                        self.inventory_cond.notify_all()
+                # One page is enough to work. Old members and deletions arrive from
+                # the background enumeration, never from the other backend's read.
+                with self.lock:
+                    if first_result.get('status') == 'complete' and self.last_full_scan is None:
+                        start = not self.refreshing
+                        if start:
+                            self.refreshing = True
+                        full = True
+            else:
+                deadline = time.monotonic() + LIST_TIMEOUT + 2
+                with self.inventory_cond:
+                    while self.cached is None and self.inventory_loading:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.inventory_cond.wait(timeout=remaining)
         if start:
             self.spawn(lambda: self._refresh(full=full))
         # Read activity first, then release its condition before taking the inventory lock.
@@ -731,6 +760,10 @@ class OpenCodePrograms:
         owners = {row['id'] for row in activity.get('sessions', []) if row.get('runningShells') and
                   now - row.get('shellObservedAt', 0) <= 15}
         with self.lock:
+            if self.cached is None:
+                # A leader that could not publish (its own read raised): status unavailable, never stale rows.
+                return {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
+                        "error": "OpenCode inventory is not readable yet", "sessions": [], "refreshing": False}
             result = dict(self.cached[1])
             result['refreshing'] = self.refreshing
             unknown_ids = self._room_unknown

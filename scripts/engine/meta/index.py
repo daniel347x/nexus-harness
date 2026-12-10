@@ -308,6 +308,24 @@ def leg(store, socket: str) -> dict | None:
     return _row(rows[0]) if rows else None
 
 
+# @beacon[
+#   id=engine-meta-index@legs_by_socket,
+#   slice_labels=opc-engine,opc-room-api,
+#   kind=ast,
+#   comment=Read many indexed legs by socket handle in one grouped read per 500 (a batch's answer, never one query per session); each value is leg()'s own row.,
+# ]
+def legs_by_socket(store, sockets) -> dict[str, dict]:
+    """``leg(socket)`` for each handle at once: ``{socket: row}``, absent for a socket with no leg (one query per
+    500 handles, never one per session)."""
+    wanted = [socket for socket in dict.fromkeys(socket_handle(s) for s in sockets or ()) if socket]
+    out: dict[str, dict] = {}
+    for at in range(0, len(wanted), 500):      # SQLite's bound on parameters (as Meta.sessions' BATCH)
+        chunk = wanted[at:at + 500]
+        for r in _read(store, f"SELECT * FROM meta_legs WHERE socket IN ({','.join('?' * len(chunk))})", chunk):
+            out[r["socket"]] = _row(r)
+    return out
+
+
 def legs(store, program: str) -> list[dict]:
     return [_row(r) for r in _read(store, "SELECT * FROM meta_legs WHERE program=? ORDER BY dispatched_at, socket",
                                    (program,))]
