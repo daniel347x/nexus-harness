@@ -260,9 +260,16 @@ def _legacy_policy(entry):
     if closed is None:
         hit = re.search(r"(?:^|·)\s*closed:\s*([^·]*)", str(summary or "").split(" · why: ", 1)[0])
         closed = hit[1] if hit else []
-    seats, extra = block.get("seats", {}), block.get("extra_seats", [])
+    seats = block.get("seats")
+    if seats is None:
+        seats = {}
+    extra = block.get("extra_seats")
+    if extra is None:
+        extra = []
     if not isinstance(seats, dict):
         raise ValueError("legacy seats is not a mapping")
+    if not isinstance(extra, (list, tuple)):
+        raise ValueError("legacy extra_seats is not a list")
     if not seats and summary:
         hit = re.search(r"(?:^|·)\s*seats:\s*([^·]*)", str(summary).split(" · why: ", 1)[0])
         for piece in hit[1].split(";") if hit else ():

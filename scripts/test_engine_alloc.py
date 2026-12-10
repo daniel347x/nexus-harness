@@ -217,6 +217,32 @@ quick_state:
     assert P in again["skipped"] and read_policy(store, P)["version"] == version
 
 
+def test_legacy_import_null_seats_and_extra_seats_are_empty(store, tmp_path):
+    """A legacy `seats: null` / `extra_seats: null` means "no seats", never a parse failure; wrong types stay loud."""
+    programs = [{"program": P, "note": """```yaml
+quick_state:
+  allocator:
+    seats: null
+    extra_seats: null
+    closed: [go]
+    lines: 2
+```"""}]
+    preview = import_legacy(store, programs=programs, state_json_path=tmp_path / "absent")
+    assert preview["errors"] == [] and preview["policies"] == [P]
+    assert read_policy(store, P) is None
+    applied = import_legacy(store, programs=programs, state_json_path=tmp_path / "absent", dry_run=False)
+    assert applied["errors"] == [] and applied["policies"] == [P]
+    policy = read_policy(store, P)
+    assert policy["role_seats"] == {} and policy["extra_seats"] == [] and policy["lines_cap"] == 2
+    assert policy["closed_families"] == ["go"]
+
+    for index, block in enumerate(("    seats: []\n", '    seats: "x"\n', '    extra_seats: "x"\n'), start=2):
+        bad = {"program": f"[ap:PROG0{index}]",
+               "note": "```yaml\nquick_state:\n  allocator:\n" + block + "```"}
+        report = import_legacy(store, programs=[bad], state_json_path=tmp_path / "absent", dry_run=False)
+        assert report["errors"] and read_policy(store, bad["program"]) is None
+
+
 def test_legacy_import_malformed_active_yaml_errors_without_closed_none(store, tmp_path):
     programs = [{"program": P, "note": "```yaml\nquick_state:\n  allocator: [broken\n```"}]
     report = import_legacy(store, programs=programs, state_json_path=tmp_path / "absent", dry_run=False)
