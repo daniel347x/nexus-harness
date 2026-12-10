@@ -528,8 +528,40 @@ def context_of(host, eid: str, record: dict | None = None) -> dict:
     return call(host, "context", execution_id=eid, generation=rec["generation"])
 
 
-def context_line(ctx: dict) -> str:
+def _room_session_data(eid: str) -> dict:
+    """One session's Room `_session_data` facts (`prompt_drift`, `context`); {} when Room or the session is unreadable."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+        try:
+            ans = room.session(eid)
+        finally:
+            room.store.close()
+        data = ans.get("data") if isinstance(ans, dict) else None
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def context_line(ctx: dict | None) -> str:
     """One-line context summary for check-only and fork-end reporting."""
+    if isinstance(ctx, dict) and "state" in ctx:
+        if (ctx.get("state") != "measured"
+                or type(ctx.get("occupancy_tokens")) is not int
+                or isinstance(ctx.get("occupancy_tokens"), bool)):
+            return f"context unknown ({ctx.get('reason') or 'no reading'})"
+        occ = ctx["occupancy_tokens"]
+        win = ctx.get("window_tokens")
+        ref = ((ctx.get("planning_reference") or {}).get("tokens")
+               if isinstance(ctx.get("planning_reference"), dict) else None)
+        adv = ctx.get("advisory") if isinstance(ctx.get("advisory"), dict) else {}
+        frac = adv.get("fraction_used")
+        target = adv.get("target_fraction") or 0.90
+        if isinstance(ref, int) and ref > 0 and isinstance(frac, (int, float)):
+            return f"context {occ:,} / {ref:,} planning ref ({frac:.0%}; target {target:.0%})"
+        if isinstance(win, int) and win > 0:
+            return f"context {occ:,} / {win:,} ({occ / win:.0%})"
+        return f"context {occ:,} (target {target:.0%})"
     if not isinstance(ctx, dict) or not ctx.get("ok"):
         return f"context unknown ({(ctx or {}).get('reason') or 'no reading'})"
     occ = ctx.get("occupancy")
@@ -1235,6 +1267,12 @@ def _tail_unavailable_reason(error: Exception) -> str:
     return first or type(error).__name__
 
 
+# @beacon[
+#   id=oc-agy@info,
+#   slice_labels=opc-neon-host,opc-claude-seats,
+#   kind=ast,
+#   comment=Concise status for one Antigravity execution: Room-sourced neutral DOCTRINE DRIFT and ordinary context with zero host context RPC, while raw records, delivery pages and the explicit host context RPC stay behind --diagnostics.,
+# ]
 def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print,
          tail: int = 0, diagnostics: bool = False) -> dict | None:
     """Concise status formatter for an Antigravity execution; raw host diagnostics require diagnostics=True."""
@@ -1259,6 +1297,7 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         if record is None:
             return None
     labels = record.get("labels") if isinstance(record.get("labels"), dict) else {}
+    room_data = _room_session_data(eid)
     if labels.get("title"):
         out(f"   {labels['title']}")
     choices = record.get("choices") if isinstance(record.get("choices"), dict) else {}
@@ -1289,15 +1328,13 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
         if active_hm != "—" and active_hm != last_in:
             bits.append(f"active {active_hm}")
     out("   " + " · ".join(bits))
-    ctx = record.get("context")
-    if ctx is None and record.get("generation") is not None:
-        try:
-            conn = host or connect(wait=False)
-            ctx = call(conn, "context", execution_id=eid, generation=record["generation"])
-        except (SeatError, OSError) as error:
-            ctx = {"ok": False, "reason": str(error)}
-    if ctx is not None:
-        out("   " + context_line(ctx))
+    drift = room_data.get("prompt_drift")
+    if isinstance(drift, (list, tuple)) and drift:
+        out("   ⚠️  DOCTRINE DRIFT at launch (skipped prompt overrides or worker-only marker faults): "
+            + ", ".join(str(x) for x in drift))
+    room_ctx = room_data.get("context")
+    if room_ctx is not None:
+        out("   " + context_line(room_ctx))
     if fork := fork_cache(record):
         out("   " + fork["line"])
     if turn.error:
@@ -1399,10 +1436,17 @@ def info(execution_id: str, *, host=None, turn: TurnEnd | None = None, out=print
                 diag_host = None
         for line in delivery_lines(record, host=diag_host):
             out(line)
-        if ctx is not None and not (ctx.get("ok") is False and record.get("context") is None):
-            out("context: " + json.dumps(ctx, ensure_ascii=False, sort_keys=True))
+        diag_ctx = record.get("context")
+        if diag_ctx is None and record.get("generation") is not None:
+            try:
+                dconn = diag_host or connect(wait=False)
+                diag_ctx = call(dconn, "context", execution_id=eid, generation=record["generation"])
+            except (SeatError, OSError) as error:
+                diag_ctx = {"ok": False, "reason": str(error)}
+        if diag_ctx is not None and not (diag_ctx.get("ok") is False and record.get("context") is None):
+            out("context: " + json.dumps(diag_ctx, ensure_ascii=False, sort_keys=True))
         elif record.get("context") is None:
-            out(f"context: unknown ({(ctx or {}).get('reason') or 'unavailable'})")
+            out(f"context: unknown ({(diag_ctx or {}).get('reason') or 'unavailable'})")
     return record
 
 

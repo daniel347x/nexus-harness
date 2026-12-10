@@ -1519,7 +1519,35 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
     return EXIT_RUNNING
 
 
-def _context_line(report_: dict) -> str:
+def _room_session_data(eid: str) -> dict:
+    """One session's Room `_session_data` facts (`prompt_drift`, `context`); {} when Room or the session is unreadable."""
+    try:
+        from engine.room import Room
+        room = Room.open()
+        try:
+            ans = room.session(eid)
+        finally:
+            room.store.close()
+        data = ans.get("data") if isinstance(ans, dict) else None
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _context_line(report_: dict | None) -> str:
+    if isinstance(report_, dict) and "state" in report_:
+        if (report_.get("state") != "measured"
+                or type(report_.get("occupancy_tokens")) is not int
+                or isinstance(report_.get("occupancy_tokens"), bool)):
+            return f"context: UNKNOWN ({report_.get('reason') or 'no reading'})"
+        used = report_["occupancy_tokens"]
+        window = report_.get("window_tokens")
+        pct = (f" ({used / window:.0%})"
+               if isinstance(window, int) and not isinstance(window, bool) and window > 0 else "")
+        model = report_.get("model") or ""
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            return f"context: {used:,} / {window:,}{pct} · {model}".rstrip(" ·")
+        return f"context: {used:,} tokens (window unknown) · {model}".rstrip(" ·")
     if not report_ or not report_.get("ok"):
         return f"context: UNKNOWN ({(report_ or {}).get('reason') or 'no reading'})"
     target = report_.get("target") or {}
@@ -1560,7 +1588,7 @@ def _dedupe_reasons(reasons) -> list[str]:
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…` stays a fast gap observer and prints concise status (phase, deduplicated reasons, socket/program/model/context, actual login vs different new-work default, fork/escalation/pipe warnings, last message only when --tail > 0); raw labels and quota diagnostics stay behind --diagnostics.,
+#   comment=`info cc-…` stays a fast gap observer and prints concise status (phase, deduplicated reasons, socket/program/model, Room-sourced context and neutral DOCTRINE DRIFT, actual login vs different new-work default, fork/escalation/pipe warnings, last message only when --tail > 0); raw labels, the host context read and quota diagnostics stay behind --diagnostics.,
 # ]
 def info(execution_id: str, *, tail: int = 0, host: HostConnection | None = None,
          turn=None, out: Callable = print, diagnostics: bool = False) -> dict:
@@ -1615,19 +1643,21 @@ def info(execution_id: str, *, tail: int = 0, host: HostConnection | None = None
         out("   " + notice)
     if record.get("settings_unverified"):
         out(f"   ⚠️  {record.get('settings_unverified_disclosure') or 'settings unverified'}")
-    if labels.get("prompt_drift"):
-        out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
-            f"wording): {labels['prompt_drift']}")
+    room_data = _room_session_data(eid)
+    drift = room_data.get("prompt_drift")
+    if isinstance(drift, (list, tuple)) and drift:
+        out("   ⚠️  DOCTRINE DRIFT at launch (skipped prompt overrides or worker-only marker faults): "
+            + ", ".join(str(x) for x in drift))
     conn = host
     if conn is None:
         try:
             conn = connect(require_seats=False, wait=False)
         except SeatError:
             conn = None
-    if conn is not None:
+    if diagnostics and conn is not None:
         out("   " + _context_line(context_report(conn, eid, record, wait=False)))
     else:
-        out("   context: UNKNOWN (Claude host unavailable)")
+        out("   " + _context_line(room_data.get("context")))
     proc_text = account_text(process_account(record))
     out("   process login: " + proc_text)
     try:
