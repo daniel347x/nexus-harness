@@ -22,13 +22,25 @@ from oc_pins import SessionPins
 from showcase import Showcase
 
 
+# @beacon[
+#   id=opc-pane@session_key,
+#   slice_labels=opc-pane,opc-programs,opc-room-api,
+#   kind=ast,
+#   comment=Canonical three-runtime session keys from native IDs or already canonical keys; excludes empty prefixes and session pin keys.,
+# ]
 def session_key(identity):
-    """Canonical backend key for a launch/source edge already validated by its owner."""
-    if isinstance(identity, str):
-        if identity.startswith('cc-'):
-            return 'claude:' + identity
-        if identity.startswith('ses_'):
-            return 'opencode:' + identity
+    """Return an idempotent backend key, never a pin key or an empty native ID."""
+    if not isinstance(identity, str):
+        return None
+    if identity.startswith('cc-') and len(identity) > 3:
+        return 'claude:' + identity
+    if identity.startswith('ses_') and len(identity) > 4:
+        return 'opencode:' + identity
+    if identity.startswith('agy-') and len(identity) > 4:
+        return 'antigravity:' + identity
+    for prefix in ('claude:cc-', 'opencode:ses_', 'antigravity:agy-'):
+        if identity.startswith(prefix) and len(identity) > len(prefix):
+            return identity
     return None
 
 

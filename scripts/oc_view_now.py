@@ -311,29 +311,27 @@ def _agy_index_status(row: dict) -> str | None:
     return None
 
 
+# @beacon[
+#   id=oc-view-now@_agy_card_status,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Read one Neon compatibility status through canonical Room session evidence, retaining only known-done recorded-watch waits. Tombstones remain quiet, unknown remains explicit, and no raw-record turn RPC is made.,
+# ]
 def _agy_card_status(card: dict) -> str | None:
-    from engine.meta import _antigravity_row, _reading
+    """Compatibility lookup of one canonical Neon phase, without the retired raw-record turn RPC."""
+    import oc_meta
     if card.get("archived") or card.get("forgotten") or card.get("phase") == "gone":
         return None
-    norm = {**card, "id": card.get("id") or card.get("execution_id")}
-    row = _antigravity_row(norm)
-    val = _reading(row).value
-    if val == "busy":
-        return "starting" if norm.get("phase") == "starting" else "busy"
-    if val == "waiting":
-        return "bg-wait"
-    if val == "attention":
-        return "attention"
-    if val == "UNKNOWN":
-        return "unknown"
-    if val == "idle" and norm.get("owner") == "owned" and norm.get("phase") == "done":
-        try:
-            import seat_turn
-            if seat_turn.turn_end(norm["id"], record=norm).phase == "waiting":
+    sid = card.get("id") or card.get("execution_id")
+    try:
+        with oc_meta.open_room() as room:
+            answer = room.session(sid)
+            token = oc_meta._room_status_token(answer)
+            if token != "unknown" and oc_meta._room_watch_wait(room, answer.get("data") or {}):
                 return "bg-wait"
-        except Exception:  # noqa: BLE001
-            pass
-    return None
+            return token
+    except Exception:  # noqa: BLE001 — unread canonical evidence is not idle
+        return "unknown"
 
 
 def _agy_changes_call(conn, *, since: int, limit: int):
@@ -346,127 +344,98 @@ def _agy_changes_call(conn, *, since: int, limit: int):
 
 # @beacon[
 #   id=oc-view-now@agy_inventory,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Shared 3-backend Antigravity/Neon inventory for oc_view_now and oc_running: reads Meta's SQLite index first (incrementally maintained by HostAntigravity.changes), falling back to bounded monotonic paged host changes calls only when the index is absent or stale, plus indexed paged oc_agy.select('program', core) for named programs; never calls unfiltered oc_agy.records(), never marks archived or forgotten tombstones busy/live, and preserves ok/not_offered/unavailable coverage.,
+#   comment=Page canonical Neon sessions and named-program members through Room, joining exact-ID native launch metadata. Bounded host changes and select discover cold candidates only when needed; each candidate receives a fresh Room state before display. Typed coverage preserves incomplete and unavailable distinctions; native diagnostics never make a done card busy.,
 # ]
 def agy_inventory(*, cut_ms: float | None = None, programs=(), live_only: bool = False,
                   host=None, meta=None) -> dict:
-    """{"status": "ok"|"not_offered"|"unavailable", "sessions": [...], "status_map": {...}, "note": str}."""
+    """Canonical Neon inventory plus exact-ID native metadata, with explicit collection coverage."""
     from engine.meta import index as meta_index
-    from engine.meta.views import coverage_state, is_not_offered
+    from engine.meta.views import coverage_state, format_coverage
     from oc_claude_view import program_core
     import oc_agy
     import oc_backend
     import oc_meta
 
     prog_cores = {c for c in map(program_core, programs or ()) if c}
-    indexed_agy: list[dict] = []
-
-    if host is None:
-        try:
-            m = meta if meta is not None else oc_meta.open_meta()
-            if meta_index.present(m.store):
-                cov = m._coverage()
-                agy_cov = cov.get("antigravity")
-                indexed_agy = [r for r in meta_index.sessions(m.store) if r.get("backend") == "antigravity"]
-                if coverage_state(agy_cov) == "ok":
-                    sessions_by_id: dict[str, dict] = {}
-                    status_map: dict[str, str] = {}
-                    for r in indexed_agy:
-                        sid = r.get("id")
-                        if not isinstance(sid, str) or not sid.startswith("agy-"):
-                            continue
-                        tok = _agy_index_status(r)
-                        s = _agy_session_from_index(r)
-                        updated = (s.get("time") or {}).get("updated") or 0
-                        rec_ms = max(updated, _epoch_ms(r.get("updated_at")))
-                        in_prog = bool(prog_cores and program_core(r.get("program")) in prog_cores)
-                        if live_only:
-                            if tok not in BUSY_STATES:
-                                continue
-                        elif cut_ms is not None and rec_ms < cut_ms and tok not in BUSY_STATES and not in_prog:
-                            continue
-                        sessions_by_id[sid] = s
-                        if tok is not None and (not live_only or tok in BUSY_STATES):
-                            status_map[sid] = tok
-                    if prog_cores:
-                        try:
-                            conn = oc_backend.connect(require_seats=False, wait=False)
-                            if oc_agy.supports_operation(conn, "select"):
-                                for core in sorted(prog_cores):
-                                    for card in oc_agy.select(conn, "program", core):
-                                        sid = card.get("id") or card.get("execution_id")
-                                        if not isinstance(sid, str) or not sid.startswith("agy-"):
-                                            continue
-                                        tok = _agy_card_status(card)
-                                        if live_only and tok not in BUSY_STATES:
-                                            continue
-                                        sessions_by_id[sid] = _agy_session_from_card(card)
-                                        if tok is not None and (not live_only or tok in BUSY_STATES):
-                                            status_map[sid] = tok
-                                        else:
-                                            status_map.pop(sid, None)
-                        except Exception:  # noqa: BLE001 — index already answered ok
-                            pass
-                    return {"status": "ok", "sessions": list(sessions_by_id.values()),
-                            "status_map": status_map, "note": ""}
-                if is_not_offered(agy_cov) and not indexed_agy:
-                    return {"status": "not_offered", "sessions": [], "status_map": {}, "note": ""}
-        except Exception:  # noqa: BLE001 — fall back to bounded host changes
-            pass
-
     try:
-        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=False)
-        health = getattr(conn, "health", None) or {}
-        has_changes = oc_agy.supports_operation(conn, "changes") or health.get("antigravity_feed") == 1
-        has_select = oc_agy.supports_operation(conn, "select")
-        if not has_changes and not has_select:
-            if not indexed_agy:
+        with oc_meta.open_room(meta=meta) as room:
+            rows, envelopes = oc_meta._room_pages(lambda cursor: room.sessions(backend="antigravity", cursor=cursor))
+            by_id = {r["id"]: r for r in rows}
+            for p in programs or ():
+                members, pages = oc_meta._room_pages(lambda cursor: room.program(p, sessions=True, cursor=cursor))
+                envelopes.extend(pages)
+                by_id.update((r["id"], r) for r in members if r.get("backend") == "antigravity")
+            cov = oc_meta._room_typed_coverage(room, envelopes, listing=True)
+            entry = cov.get("antigravity") or {}
+            if coverage_state(entry) == "not_offered" and not by_id and host is None:
                 return {"status": "not_offered", "sessions": [], "status_map": {}, "note": ""}
-            return {"status": "unavailable", "sessions": [], "status_map": {},
-                    "note": "Antigravity host does not offer changes/select; Neon sessions UNKNOWN"}
-        cards_by_id: dict[str, dict] = {}
-        if has_changes:
-            since = 0
-            for _ in range(AGY_CHANGES_MAX_PAGES):
-                page = _agy_changes_call(conn, since=since, limit=AGY_CHANGES_LIMIT)
-                if not isinstance(page, dict) or not isinstance(page.get("rows"), list):
-                    raise ValueError("malformed Antigravity changes page")
-                for card in page["rows"]:
-                    if isinstance(card, dict):
-                        sid = card.get("id") or card.get("execution_id")
-                        if isinstance(sid, str) and sid.startswith("agy-"):
-                            cards_by_id[sid] = card
-                if not page.get("has_more"):
-                    break
-                next_since = page.get("version")
-                if next_since is None or int(next_since) <= since:
-                    raise ValueError("Antigravity changes cursor did not advance")
-                since = int(next_since)
-        if prog_cores and has_select:
-            for core in sorted(prog_cores):
-                for card in oc_agy.select(conn, "program", core):
-                    if isinstance(card, dict):
-                        sid = card.get("id") or card.get("execution_id")
-                        if isinstance(sid, str) and sid.startswith("agy-"):
-                            cards_by_id[sid] = card
-        sessions_by_id = {}
-        status_map = {}
-        for sid, card in cards_by_id.items():
-            tok = _agy_card_status(card)
-            s = _agy_session_from_card(card)
-            updated = (s.get("time") or {}).get("updated") or 0
-            in_prog = bool(prog_cores and program_core((s.get("metadata") or {}).get("program")) in prog_cores)
-            if live_only:
-                if tok not in BUSY_STATES:
+            native, discovery_problem = {}, ""
+            absent = not meta_index.present(room.store)
+            if host is not None or absent or entry.get("incomplete") or coverage_state(entry) != "ok":
+                try:
+                    conn = host if host is not None else oc_backend.connect(require_seats=False, wait=False)
+                    health = getattr(conn, "health", None) or {}
+                    changes = oc_agy.supports_operation(conn, "changes") or health.get("antigravity_feed") == 1
+                    select = oc_agy.supports_operation(conn, "select")
+                    if not changes and not select:
+                        raise RuntimeError("Antigravity host does not offer changes/select")
+                    if changes:
+                        since = 0
+                        for _ in range(AGY_CHANGES_MAX_PAGES):
+                            page = _agy_changes_call(conn, since=since, limit=AGY_CHANGES_LIMIT)
+                            for card in page.get("rows") or ():
+                                sid = card.get("id") or card.get("execution_id")
+                                if isinstance(sid, str) and sid.startswith("agy-"):
+                                    native[sid] = card
+                            if not page.get("has_more"):
+                                break
+                            next_since = page.get("version")
+                            if next_since is None or int(next_since) <= since:
+                                raise ValueError("Antigravity changes cursor did not advance")
+                            since = int(next_since)
+                    if select:
+                        for core in sorted(prog_cores):
+                            for card in oc_agy.select(conn, "program", core):
+                                sid = card.get("id") or card.get("execution_id")
+                                if isinstance(sid, str) and sid.startswith("agy-"):
+                                    native[sid] = card
+                    for sid in native:
+                        answer = room.session(sid, fresh=True, index_only=False)
+                        envelopes.append(answer)
+                        data = answer.get("data") or {}
+                        if data.get("id"):
+                            by_id[sid] = data
+                except Exception as error:  # noqa: BLE001 — retain indexed lower-bound evidence
+                    discovery_problem = brief(error, 120)
+            sessions_by_id, status_map = {}, {}
+            for sid, data in by_id.items():
+                stored = meta_index.session(room.store, sid) if not absent else None
+                source = (_agy_session_from_card(native[sid]) if sid in native else
+                          _agy_session_from_index(stored) if stored else {})
+                s = oc_meta._room_native(data, source)
+                tok = oc_meta._room_status_token(data)
+                if data.get("state") == "open" and tok != "unknown" and oc_meta._room_watch_wait(room, data):
+                    tok = "bg-wait"
+                updated = max((s.get("time") or {}).get("updated") or 0,
+                              _epoch_ms((stored or {}).get("updated_at")))
+                in_prog = program_core(data.get("program")) in prog_cores
+                if live_only and tok not in BUSY_STATES:
                     continue
-            elif cut_ms is not None and updated < cut_ms and tok not in BUSY_STATES and not in_prog:
-                continue
-            sessions_by_id[sid] = s
-            if tok is not None and (not live_only or tok in BUSY_STATES):
-                status_map[sid] = tok
-        return {"status": "ok", "sessions": list(sessions_by_id.values()), "status_map": status_map, "note": ""}
+                if not live_only and cut_ms is not None and updated < cut_ms and tok not in BUSY_STATES and not in_prog:
+                    continue
+                sessions_by_id[sid] = s
+                if tok is not None:
+                    status_map[sid] = tok
+            cov = oc_meta._room_typed_coverage(room, envelopes, listing=True)
+            entry = cov.get("antigravity") or {}
+            status = ("not_offered" if coverage_state(entry) == "not_offered" and not by_id else
+                      "ok" if coverage_state(entry) == "ok" and not entry.get("incomplete") and not discovery_problem else
+                      "unavailable")
+            note = (f"Antigravity sessions UNKNOWN: {discovery_problem or format_coverage(entry)}"
+                    if status == "unavailable" else "")
+            return {"status": status, "sessions": list(sessions_by_id.values()), "status_map": status_map, "note": note}
     except Exception as error:  # noqa: BLE001 — explicit unavailable coverage, never fabricated idle/empty
         return {"status": "unavailable", "sessions": [], "status_map": {},
                 "note": f"Antigravity host unavailable ({brief(error, 120)}); Neon sessions UNKNOWN"}
@@ -488,20 +457,46 @@ def display_status(window: Window) -> dict:
 
 # @beacon[
 #   id=oc-view-now@program_sessions,
-#   slice_labels=opc-basic,opc-engine,opc-addressing,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Every session of these programs across all three backends (spec VXED27 §5 M3): splits Meta's oc_meta.members(handles) via rules.backend_of so ses_ reads OpenCode SQLite (never agy-), cc- matches claude, and agy- matches agy/window.agy with indexed oc_agy.select('execution_id', sid) fallback; unread sources qualify coverage.,
+#   comment=Drain Room program member pages including History before exact-ID native metadata joins across all three backends. Preserve OpenCode SQL batching, parent and socket links, lower-bound failure handles and per-backend UNKNOWN coverage without title-based membership.,
 # ]
 def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) -> list[dict]:
-    """Every session of these programs, any age: Meta's members of each (``program(p).members``), split three ways via
-    ``rules.backend_of``: OpenCode ids read from SQLite by id (never ``agy-``), Claude ids from ``claude``, and
-    Antigravity/Neon ids from ``agy`` (falling back to indexed ``oc_agy.select("execution_id", sid)`` when missing)."""
+    """Every canonical program member, any age, joined to native metadata by exact ID."""
     from engine.meta.rules import backend_of
     handles = [h for h in dict.fromkeys(handles) if h]
     if not handles:
         return []
     import oc_meta
-    members, failures = oc_meta.members(handles)
+    from engine.meta.views import coverage_state, format_coverage, unread
+    canonical, failures, coverage, indexed_native, status = {}, [], {}, {}, {}
+    try:
+        with oc_meta.open_room() as room:
+            for handle in handles:
+                rows, pages = oc_meta._room_pages(lambda cursor: room.program(
+                    handle, sessions=True, include_history=True, cursor=cursor))
+                if all((page.get("error") or {}).get("code") == "not_found" for page in pages):
+                    continue
+                canonical.update((r["id"], r) for r in rows)
+                typed = oc_meta._room_typed_coverage(room, pages, listing=True)
+                coverage.update(typed)
+                errors = [p.get("error") for p in pages if p.get("error")
+                          and p["error"].get("code") != "not_found"]
+                if errors or unread(typed) or coverage_state(typed.get("store")) != "ok":
+                    failures.append([handle])
+            from engine.meta import index as meta_index
+            if meta_index.present(room.store):
+                indexed_native = {sid: meta_index.session(room.store, sid) for sid in canonical}
+            for sid, data in canonical.items():
+                token = oc_meta._room_status_token(data)
+                if oc_meta._room_watch_wait(room, data):
+                    token = "bg-wait"
+                status[sid] = token or ("gone" if data.get("state") == "ended" else "idle")
+    except Exception as error:  # noqa: BLE001 — failed collection is not an empty proof
+        failures = [handles]
+        coverage = {b: {"state": "silent", "why": brief(error, 120)}
+                    for b in ("opencode", "claude", "antigravity")}
+    members = set(canonical)
     oc_ids = sorted(s for s in members if backend_of(str(s)) == "opencode")
     cc_ids = {s for s in members if backend_of(str(s)) == "claude"}
     agy_ids = sorted(s for s in members if backend_of(str(s)) == "antigravity")
@@ -511,6 +506,9 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
         rows = db_sessions(f"id in ({','.join('?' * len(part))})", tuple(part))
         if rows is None:
             failures.append(part)
+            if window is not None:
+                window.source_status["opencode"] = "unavailable"
+                window.notes.append("OpenCode all-age program metadata unavailable: older sessions UNKNOWN")
         found += rows or []
     agy_pool = {s["id"]: s for s in [*(getattr(window, "agy", None) or []), *(agy or ())]
                 if isinstance(s, dict) and s.get("id")}
@@ -519,17 +517,12 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
     if missing_agy:
         still_missing = []
         try:
-            from engine.meta import index as meta_index
-            m = oc_meta.open_meta()
-            if meta_index.present(m.store):
-                for sid in missing_agy:
-                    row = meta_index.session(m.store, sid)
-                    if row is not None:
-                        agy_found.append(_agy_session_from_index(row))
-                    else:
-                        still_missing.append(sid)
-            else:
-                still_missing = list(missing_agy)
+            for sid in missing_agy:
+                row = indexed_native.get(sid)
+                if row is not None:
+                    agy_found.append(_agy_session_from_index(row))
+                else:
+                    still_missing.append(sid)
         except Exception:  # noqa: BLE001
             still_missing = list(missing_agy)
         if still_missing:
@@ -555,27 +548,66 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
         if failed is not None:
             failed.append(part)
         if window is not None:
-            window.source_status["opencode"] = "unavailable"
-            note = "OpenCode all-age program sessions unavailable: older Conductors UNKNOWN"
-            if note not in window.notes:
-                window.notes.append(note)
-    return found + [s for s in claude if s.get("id") in cc_ids] + agy_found
+            for backend in ("opencode", "claude", "antigravity"):
+                entry = coverage.get(backend) or {}
+                if coverage_state(entry) not in ("ok", "not_offered") or entry.get("incomplete"):
+                    window.source_status[backend] = "unavailable"
+                    note = f"{backend} all-age program sessions unavailable: {format_coverage(entry)}; older sessions UNKNOWN"
+                    if note not in window.notes:
+                        window.notes.append(note)
+    native = {s["id"]: s for s in found + [s for s in claude if s.get("id") in cc_ids] + agy_found}
+    if window is not None:
+        window.status.update(status)
+    return [oc_meta._room_native(data, native[sid]) for sid, data in canonical.items() if sid in native]
+
+
+# @beacon[
+#   id=oc-view-now@_room_window_rows,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Drain canonical Room session pages and verify exact cold native candidates before NOW joins metadata. Keep all page coverage, explicit unknown and ended states, and only known-open shell or recorded-watch waiting overlays.,
+# ]
+def _room_window_rows(candidates, shells):
+    """Collect canonical identities and phases; native candidates supply only exact IDs to verify."""
+    import oc_meta
+    with oc_meta.open_room() as room:
+        rows, pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
+        canonical = {r["id"]: r for r in rows}
+        for sid in dict.fromkeys([*(s["id"] for s in candidates), *shells]):
+            if sid not in canonical:
+                answer = room.session(sid, fresh=True, index_only=False)
+                pages.append(answer)
+                if (answer.get("data") or {}).get("id"):
+                    canonical[sid] = answer["data"]
+        status = {}
+        for sid, data in canonical.items():
+            token = oc_meta._room_status_token(data)
+            if data.get("state") == "open" and oc_meta._room_watch_wait(room, data):
+                token = "bg-wait"
+            if (sid in shells and data.get("backend") == "opencode" and data.get("state") == "open"
+                    and data.get("phase") in ("done", "waiting")):
+                token = "bg-wait"
+            if token is not None:
+                status[sid] = token
+            elif data.get("state") == "ended":
+                status[sid] = "gone"
+        return canonical, status, oc_meta._room_typed_coverage(room, pages, listing=True)
 
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=The shared 3-backend NOW inventory across OpenCode (SQLite with API fallback), Claude (bounded selectors), and Antigravity/Neon (agy_inventory: Meta index first with bounded paged changes and indexed select fallback; never unfiltered records). Retains per-backend coverage (ok/not_offered/unavailable) and never queries OpenCode for cc- or agy- ids.,
+#   comment=Build the three-backend NOW window from fully paged Room identity and phase evidence with exact-ID SQLite, API and host metadata joins. Preserve independent typed coverage, named-program all-age members and API fallback; OpenCode shell waits apply only to canonical open done or waiting sessions.,
 # ]
 def window_inventory(cut_ms: float, *, programs=()) -> Window:
-    """Every session updated since cut_ms across OpenCode, Claude, and Antigravity/Neon, plus anything busy now,
-    plus (for named programs) the program's sessions of any age. Idle owners of running own shells are bg-wait;
-    each backend's inventory/status coverage is explicit (`ok` | `unavailable` | `not_offered`)."""
+    """Canonical recent and running sessions with native metadata and explicit independent source coverage."""
+    import oc_meta
+    from engine.meta.views import coverage_state, format_coverage
     from engine.meta.rules import backend_of
     from oc_claude_view import inventory as claude_inventory
     from oc_claude_view import program_core
-    from oc_client import oc_running_shells, oc_session, oc_status
+    from oc_client import oc_running_shells
     notes, source, inventory_ok = [], "database", True
     sessions = db_sessions("time_updated >= ?", (int(cut_ms),))
     if sessions is None:
@@ -586,13 +618,9 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
             inventory_ok = False
             sessions = []
             notes.append(f"OpenCode session inventory unavailable ({brief(error, 120)}); OpenCode rows missing")
-    status_ok, status = oc_status()
-    if not status_ok:
-        notes.append("OpenCode busy list unreadable: OpenCode states UNKNOWN")
-    shells_ok = True
+    shells_ok, shells = True, {}
     try:
-        for sid in oc_running_shells():
-            status.setdefault(sid, "bg-wait")
+        shells = oc_running_shells()
     except Exception as error:  # noqa: BLE001 — shell coverage is unknown, never an idle or live claim
         shells_ok = False
         notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
@@ -601,33 +629,41 @@ def window_inventory(cut_ms: float, *, programs=()) -> Window:
                               programs=list(programs or ()), faults=True)
     if claude["note"]:
         notes.append(claude["note"])
-    for s in claude["sessions"]:
-        updated = (s.get("time") or {}).get("updated") or 0
-        if updated >= cut_ms or s["id"] in claude["status"]:
-            sessions.append(s)
     agy = agy_inventory(cut_ms=cut_ms, programs=programs)
     if agy["note"]:
         notes.append(agy["note"])
-    for s in agy["sessions"]:
-        updated = (s.get("time") or {}).get("updated") or 0
-        if updated >= cut_ms or _busy(agy["status_map"].get(s["id"])):
-            sessions.append(s)
-    status = {**status, **claude["status"], **agy["status_map"]}
-    window = Window(sessions, status, status_ok, notes, source, claude["sessions"],
-                    {"opencode": "ok" if inventory_ok and status_ok and shells_ok else "unavailable",
-                     "claude": "ok" if claude["ok"] else "unavailable",
-                     "antigravity": agy["status"]},
+    native = {s["id"]: s for s in [*sessions, *claude["sessions"], *agy["sessions"]]
+              if isinstance(s, dict) and s.get("id")}
+    try:
+        canonical, status, cov = _room_window_rows(list(native.values()), shells)
+    except Exception as error:  # noqa: BLE001 — native metadata cannot restore unavailable canonical state
+        canonical, status = {}, {}
+        cov = {b: {"state": "silent", "why": brief(error, 120)}
+               for b in ("opencode", "claude", "antigravity")}
+    source_status = {}
+    for backend in ("opencode", "claude", "antigravity"):
+        entry = cov.get(backend) or {}
+        source_status[backend] = ("not_offered" if coverage_state(entry) == "not_offered" else
+                                  "ok" if coverage_state(entry) == "ok" and not entry.get("incomplete") else "unavailable")
+        if source_status[backend] == "unavailable":
+            notes.append(f"{backend} states UNKNOWN: {format_coverage(entry)}")
+    if not inventory_ok or not shells_ok:
+        source_status["opencode"] = "unavailable"
+    if not claude["ok"]:
+        source_status["claude"] = "unavailable"
+    if agy["status"] == "unavailable":
+        source_status["antigravity"] = "unavailable"
+    every = {sid: oc_meta._room_native(data, native.get(sid)) for sid, data in canonical.items()}
+    sessions = [s for sid, s in every.items()
+                if ((s.get("time") or {}).get("updated") or 0) >= cut_ms or _busy(status.get(sid))]
+    cc_sessions = [s for s in every.values() if backend_of(s["id"]) == "claude"]
+    agy_sessions = [s for s in every.values() if backend_of(s["id"]) == "antigravity"]
+    window = Window(sessions, status, source_status["opencode"] == "ok", notes, source, cc_sessions,
+                    source_status,
                     claude_asked={"programs": {c for c in map(program_core, programs or ()) if c},
                                   "since_ms": cut_ms if days > 0 else time.time() * 1000},
-                    agy=agy["sessions"])
-    sessions += program_sessions(programs, claude["sessions"], agy["sessions"], window=window)
-    known = {s.get("id") for s in sessions}
-    for sid in [sid for sid in status if sid not in known and backend_of(sid) == "opencode"]:
-        try:
-            sessions.append(oc_session(sid))
-        except Exception:  # noqa: BLE001 — a busy session that will not read stays counted in the notes
-            notes.append(f"busy session {sid} unreadable")
-            window.source_status["opencode"] = "unavailable"
+                    agy=agy_sessions)
+    sessions += program_sessions(programs, cc_sessions, agy_sessions, window=window)
     unique = {}
     for s in sessions:
         if isinstance(s, dict) and s.get("id"):
@@ -729,32 +765,39 @@ def launchers(sessions) -> set:
     return found
 
 
+# @beacon[
+#   id=oc-view-now@_indexed_program_conductors,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Read indexed Room program holders and fully paged tenures, then adapt them to the existing NOW ConductorReading projection. Keep registry state separate from canonical lifecycle and retain typed lower-bound coverage without native I/O.,
+# ]
 def _indexed_program_conductors(handles: list[str]) -> dict[str, dict]:
-    """Batched SQLite-only read of Meta's indexed acting_conductor and tenures for listed programs (zero Workflowy,
-    host, or History I/O). Unindexed programs or an unavailable store stay absent so callers degrade cleanly."""
+    """SQLite-only Room holders and tenures in the existing NOW compatibility shape."""
     if not handles:
         return {}
     try:
-        from engine.meta import index as meta_index
-        from engine.meta.rules import acting_conductor
+        from engine.meta.rules import ConductorReading, ConductorStatus, ConductorUnknown
         import oc_meta
-        meta = oc_meta.open_meta()
-        if not meta_index.present(meta.store):
-            return {}
-        coverage = meta._listing(meta._coverage())
         out: dict[str, dict] = {}
-        for handle in dict.fromkeys(handles):
-            row = meta_index.program(meta.store, handle)
-            if row is None:
-                continue
-            snap = {
-                "row": row,
-                "legs": [],
-                "tenures": meta_index.tenures(meta.store, handle),
-                "members": meta_index.sessions(meta.store, program=handle),
-            }
-            view = meta._program_view(handle, snap, coverage)
-            out[handle] = {"reading": acting_conductor(view), "tenures": view.tenures, "coverage": view.coverage}
+        with oc_meta.open_room() as room:
+            for handle in dict.fromkeys(handles):
+                answer = room.program(handle, index_only=True)
+                if (answer.get("error") or {}).get("code") == "not_found":
+                    continue
+                holder = (answer.get("data") or {}).get("holder") or {}
+                tenures, pages = oc_meta._room_pages(lambda cursor: room.tenures(
+                    f"program:{handle}", index_only=True, cursor=cursor))
+                adapted = [{**t, "lifecycle_state": t.get("state"), "state": t.get("registry_state")}
+                           for t in tenures]
+                try:
+                    found = oc_meta._room_holder_verdict({**answer, "data": holder}, handle)
+                    state = ConductorStatus.LIVE if found else ConductorStatus(holder.get("status", "no_row"))
+                except (ConductorUnknown, ValueError):
+                    found, state = None, ConductorStatus.UNKNOWN
+                current = ({**holder, "lifecycle_state": holder.get("state")} if found else None)
+                out[handle] = {"reading": ConductorReading(current, holder.get("why") or "", state),
+                               "tenures": adapted,
+                               "coverage": oc_meta._room_typed_coverage(room, [answer, *pages], listing=True)}
         return out
     except Exception:  # noqa: BLE001 — Meta unreadable or test without Meta index
         return {}
@@ -791,9 +834,9 @@ def job_kind(lead, launched=frozenset()) -> str:
 
 # @beacon[
 #   id=oc-view-now@program_rows,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=3-backend Meta-backed NOW row classifier: reads Meta's indexed acting_conductor in one SQLite batch, filters busy sessions with positive BUSY_STATES and the executable non-retired-member predicate (retired Conductors and superseded socket workers never keep a gone Conductor green), applies per-program relevant coverage (agy- program on not_offered host stays UNKNOWN), and incorporates Neon recency into program_cards.group quiet_since.,
+#   comment=Classify NOW rows over canonical Room holder and tenure projections with positive busy witnesses and the existing retired-member exclusions. Preserve relevant-backend coverage, UNKNOWN labels, card and pause owners, marks, seal ledger and Neon recency.,
 # ]
 def program_rows(window: Window, *, cards=None, now_ms=None) -> list[Row]:
     """Classify logical entries once; source coverage qualifies these observations, never proves acceptance."""

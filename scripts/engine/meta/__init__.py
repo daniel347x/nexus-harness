@@ -66,8 +66,10 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
 import re as _re
 import time
+import tomllib
 
 from anchor_ids import own_ap
 import oc_stamp
@@ -111,7 +113,17 @@ OPEN_LEGS = ("dispatched", "running")
 # a turn end's phase: done · attention · failed (it ended on an error its backend recorded: [ap:Q6S2S2]) · waiting · gone
 ENDED_PHASES = {"done": "done", "attention": "attention", "failed": "failed", "waiting": "waiting", "gone": "gone"}
 UNREAD = "unread"            # a turn end whose phase could not be read (UNKNOWN): it reads UNKNOWN and is read again
-ROLES = ("inbox", "allocator", "primary", "watch")
+def _standing_role_names(path=None) -> tuple[str, ...]:
+    """Read declared standing-role names without importing control code or duplicating Seats validation."""
+    where = Path(path or os.environ.get("OC_STANDING_ROLES") or (
+        Path(__file__).resolve().parents[3] / "config" / "standing_roles.toml"))
+    data = tomllib.loads(where.read_text(encoding="utf-8"))
+    if not isinstance(data.get("role"), dict):
+        raise ValueError(f"{where}: missing or invalid [role] table")
+    return tuple(str(k) for k in data["role"])
+
+
+ROLES: tuple[str, ...] = _standing_role_names()
 NO_SOCKET_CORE = "none named: a handle with no [ap:] core names no session by socket (rules.socket_core)"
 BATCH = 500                  # ids a batch read (sessions()) asks the index for at once (SQLite's bound on parameters)
 NOT_INDEXED = "not indexed: the keeper's Meta step has not seen it (a batch never reads one cold)"
@@ -1105,12 +1117,19 @@ class Meta:
             plan.sessions[sid] = row
             plan.touched |= {p for p in (row["program"], was[0]) if p}
 
+    # @beacon[
+    #   id=engine-meta@_holds,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read standing holders from the attached Seats object using its current declared role names on every call. Minimal holder-only readers use the TOML names dynamically; no Seats import, fallback vocabulary or independent holder policy.,
+    # ]
     def _holds(self) -> dict[str, str]:
-        """Which session holds which standing role now (Seats' ``holder()``; never Meta's own rule)."""
+        """Read current standing holders over attached role declarations, or TOML for a minimal reader."""
         out = {}
         if self.seats is None:
             return out
-        for role in ROLES:
+        declared = getattr(getattr(self.seats, "roles", None), "roles", None)
+        for role in tuple(declared) if declared is not None else _standing_role_names():
             try:
                 tenure = self.seats.holder(role)
             except Exception:  # noqa: BLE001 — a role not declared or unreadable: no tenure from it

@@ -140,6 +140,7 @@ if [ "$parallel" -lt 2 ]; then
     exit 2
 fi
 markexpr=""
+junitxml=""
 rest=()
 i=0
 while [ "$i" -lt "${#args[@]}" ]; do
@@ -147,6 +148,8 @@ while [ "$i" -lt "${#args[@]}" ]; do
     case "$arg" in
         -m) i=$((i + 1)); markexpr="${args[$i]:-}" ;;
         -m*) markexpr="${arg#-m}" ;;
+        --junitxml|--junit-xml) i=$((i + 1)); junitxml="${args[$i]:-}" ;;
+        --junitxml=*|--junit-xml=*) junitxml="${arg#*=}" ;;
         -n|-n*|--numprocesses|--numprocesses=*|--dist|--dist=*)
             echo "run_tests.sh: --parallel sets the worker count and distribution itself; drop $arg" >&2
             exit 2
@@ -176,15 +179,37 @@ if [ -n "$markexpr" ]; then
 fi
 started=$SECONDS
 first=0
+parallel_junit=()
+exclusive_junit=()
+if [ -n "$junitxml" ]; then
+    parallel_junit=(--junitxml="$run/junit-parallel.xml")
+    exclusive_junit=(--junitxml="$run/junit-exclusive.xml")
+fi
 ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest" -n "$parallel" --dist worksteal \
-    -m "$parallel_expr" "${rest[@]}" || first=$?
+    -m "$parallel_expr" "${parallel_junit[@]}" "${rest[@]}" || first=$?
 first_s=$((SECONDS - started))
 echo "run_tests.sh --parallel $parallel: parallel pass exit $first in ${first_s} s; the exclusive group runs alone next" >&2
 started=$SECONDS
 second=0
-ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest-exclusive" -m "$exclusive_expr" "${rest[@]}" \
+ionice -c 3 "$PY" -m pytest -q -rs -p no:cacheprovider --basetemp="$run/pytest-exclusive" -m "$exclusive_expr" "${exclusive_junit[@]}" "${rest[@]}" \
     || second=$?
 second_s=$((SECONDS - started))
+if [ -n "$junitxml" ]; then
+    "$PY" - "$junitxml" "$run/junit-parallel.xml" "$run/junit-exclusive.xml" <<'PY'
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+combined = ET.Element("testsuites")
+for source in map(Path, sys.argv[2:]):
+    if source.exists():
+        root = ET.parse(source).getroot()
+        combined.extend([root] if root.tag == "testsuite" else root.findall("testsuite"))
+destination = Path(sys.argv[1])
+destination.parent.mkdir(parents=True, exist_ok=True)
+ET.ElementTree(combined).write(destination, encoding="utf-8", xml_declaration=True)
+PY
+fi
 code=0
 if [ "$first" -ne 0 ] && [ "$first" -ne 5 ]; then
     code=$first

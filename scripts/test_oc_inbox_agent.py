@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_inbox_agent as inbox  # noqa: E402
 from engine.seats import handover  # noqa: E402
 from engine.seats import load as load_roles  # noqa: E402
+from fixtures.w1_fixtures import plant_heartbeat  # noqa: E402
 from test_engine_seats import wired  # noqa: E402
 
 T0 = 1_795_000_000.0
@@ -47,14 +48,16 @@ def launcher_for(session):
     return launch, calls
 
 
-def started(tmp_path, now=T0, session=ONE):
+def started(tmp_path, now=T0, session=ONE, *, beat=True):
     launch, _ = launcher_for(session)
+    if beat:
+        plant_heartbeat(inbox.seats().store, at=now)   # the keeper's beat at this test's clock
     return inbox.start(PAGE, now=now, state_dir=tmp_path, launcher=launch, alive=alive)
 
 
-def covering(tmp_path):
+def covering(tmp_path, *, beat=True):
     """A covering inbox: seated 31 minutes ago (past its 30-minute grace), nothing waiting."""
-    started(tmp_path, now=T0 - 31 * MIN)
+    started(tmp_path, now=T0 - 31 * MIN, beat=beat)
 
 
 def use_seats(monkeypatch):
@@ -89,6 +92,7 @@ def message(tmp_path, *, sender="Conductor -004 of [ap:PROGA1]", program="[ap:PR
 
 def report(tmp_path, now, **kw):
     kw.setdefault("alive", alive)
+    plant_heartbeat(inbox.seats().store, at=now)        # a fresh beat at this reading's clock
     return inbox.status(now=now, state=inbox.load(tmp_path), **kw)
 
 
@@ -114,6 +118,7 @@ def test_nobody_registered_reads_stopped(tmp_path):
 
 def test_start_seats_the_ladder_seat_on_its_page_and_reads_starting_then_covering(tmp_path):
     launch, calls = launcher_for(ONE)
+    plant_heartbeat(inbox.seats().store, at=T0)
     out = inbox.start(PAGE, now=T0, state_dir=tmp_path, launcher=launch, alive=alive)
     assert out["status"] == "starting" and inbox.EXIT["starting"] == 3
     assert calls == [(PAGE, "Inbox-001", "quick-grok47sub-high", "0.3")]
@@ -159,13 +164,16 @@ def test_an_overdue_inbox_may_be_replaced_and_a_stopped_one_reads_stopped(tmp_pa
 def test_a_hand_launched_inbox_is_adopted_by_a_handover_and_beat_only_reports(tmp_path):
     out, warning = inbox.beat(ONE, PAGE, now=T0, state_dir=tmp_path)
     assert out["status"] == "stopped" and warning and "standing hand-over inbox --to" in warning
+    plant_heartbeat(inbox.seats().store, at=T0)
     inbox.start(PAGE, now=T0, state_dir=tmp_path, launcher=launcher_for(ONE)[0], alive=alive)   # the handover adopts it
     out, warning = inbox.beat(ONE, now=T0 + MIN, state_dir=tmp_path)
     assert warning is None and out["status"] == "starting" and out["session"] == ONE and out["title"] == "Inbox-001"
     assert report(tmp_path, T0 + 6 * 60 * MIN)["status"] == "covering"   # no messages, no timer: still covering
     assert report(tmp_path, T0 + MIN, alive=dead)["status"] == "overdue"
     unknown = report(tmp_path, T0 + MIN, alive=lambda s: (None, "OpenCode unreadable (refused)"))
-    assert unknown["status"] == "starting" and unknown["host"].startswith("OpenCode unreadable")
+    # W1-C §5.2 Step 4b (T22/T42a) made an unread host fail closed: health.state is "unknown", which this untouched
+    # legacy shim maps to "stopped" (its EXIT table has no "unknown").
+    assert unknown["status"] == "stopped" and unknown["alive"] is None and unknown["host"].startswith("OpenCode unreadable")
 
 
 def test_an_item_without_a_disposition_for_twenty_minutes_reads_overdue(tmp_path):
@@ -545,6 +553,7 @@ def test_the_command_prints_status_and_exits_with_its_code(world, tmp_path, caps
     assert inbox.main(["status", "--no-host"]) == 5
     started(tmp_path, now=T0 - 31 * MIN)
     capsys.readouterr()
+    plant_heartbeat(inbox.seats().store, at=time.time())
     assert inbox.main(["status", "--json", "--no-host"]) == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["session"] == ONE and shown["page"] == PAGE and shown["title"] == "Inbox-001"
@@ -784,6 +793,10 @@ def ring_stop(tmp_path, *, kind="result", cause="manager", facts_=None, reasons=
     watch = inbox.load(tmp_path)["watches"][handle]
     output = stop_output(watch.get("target") or handle, "HALT: which schema?" if kind == "halt" else "Done.") \
         if output is None else output
+    from engine.seats import health as seat_health
+    cur = seat_health.keeper(inbox.seats().store)
+    if cur is None or now - cur["at"] > seat_health.STALE_AFTER:
+        plant_heartbeat(inbox.seats().store, at=now)   # never clobber a fresher wall-clock beat a test planted
     got = inbox.ring(watch, {"kind": kind, "cause": cause,
                              "facts": facts_ if facts_ is not None else meta_facts(watch, **(records or {})),
                              "reasons": list(reasons)},
@@ -1034,7 +1047,7 @@ def test_a_watch_registers_whether_or_not_anybody_covers_and_the_log_tells_the_w
     out = inbox.watch(COND, program="[ap:PROGQ1]", conductor=True, by="oc.sh quick", now=T0, state_dir=tmp_path,
                       alive=alive)
     assert out["registered"] and out["keeper"] is False and "arms its own doorbell too" in inbox.watch_line(out)
-    covering(tmp_path)
+    covering(tmp_path, beat=False)                   # the keeper has still never run: that is what is measured
     keeper_up()
     assert inbox.watch_line(watched(tmp_path)).startswith(
         "📥 The engine already watches [ap:PROGQ1] (Conductor ses_cond")
@@ -1118,7 +1131,7 @@ def item_of(tmp_path, n):
 
 def test_a_claim_needs_the_engines_keeper_and_its_watch(tmp_path):
     assert not inbox.claim(COND, fork="cc-lift", call=CALL, now=T0, state_dir=tmp_path)["claimed"]
-    covering(tmp_path)
+    covering(tmp_path, beat=False)                   # no keeper beat yet: the claim must still refuse
     refused = inbox.claim(COND, fork="cc-lift", call=CALL, now=T0 + 2 * MIN, state_dir=tmp_path)
     assert not refused["claimed"] and refused["why"] == "the engine's keeper has never run on this store"
     keeper_up()
@@ -1451,7 +1464,10 @@ def test_the_inbox_seats_opened_on_an_executor_thread_admit_on_the_event_loops(t
     import threading
     from engine.seats import Seats, health
     monkeypatch.setattr(health, "_alive", alive)   # the holder's liveness, never a backend read
-    Seats.open().hand_over("inbox", to=ONE, page=PAGE, tell=False, now=T0)   # seated through a store of its own
+    seed = Seats.open()
+    seed.hand_over("inbox", to=ONE, page=PAGE, tell=False, now=T0)   # seated through a store of its own
+    plant_heartbeat(seed.store, at=T0 + MIN)                         # the keeper's beat at this test's clock
+    seed.store.close()                                               # its own handle closes: never a leaked descriptor
     assert inbox._SEATS == {}
     now = T0 + MIN
 

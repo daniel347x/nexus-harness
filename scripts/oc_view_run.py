@@ -1741,50 +1741,34 @@ async def _tool_ceiling(cache, run, current, build, handoff, *, ceiling, trim, w
     return prompt, bundle, current
 
 
+# @beacon[
+#   id=oc-view-run@_members_now,
+#   slice_labels=opc-room-api,opc-boom,
+#   kind=ast,
+#   comment=Refresh selected boom members through fresh Room session evidence on a worker thread. Project ended lifecycle, gone phase or not_found to gone, preserve canonical busy and unknown states without independent backend status readers, and retain only known-done recorded-watch waiting; an unavailable opener adds no fabricated idle label.,
+# ]
 def _members_now(members):
-    """The program's sessions as the request's row holds them (other_sources' Part B), each given its liveness read
-    now, at build time, since the row is minutes old: OpenCode's from /api/session/active (absent is idle), Claude's
-    from inventory by ids, and Antigravity/Neon's from oc_agy.select('execution_id', ...) + oc_view_now._agy_card_status
-    (absent is idle). A backend that does not answer leaves its sessions without a status (never fabricated idle)."""
-    from engine.meta.rules import backend_of
+    """Give selected boom members fresh canonical state, preserving terminal readings and complete-copy metadata."""
+    import oc_meta
+    from concurrent.futures import ThreadPoolExecutor
     members = [dict(member) for member in members or [] if isinstance(member, dict)]
-    opencode = [member for member in members if backend_of(str(member.get("id") or "")) == "opencode"]
-    claude = [member for member in members if backend_of(str(member.get("id") or "")) == "claude"]
-    agy = [member for member in members if backend_of(str(member.get("id") or "")) == "antigravity"]
-    states: dict[str, dict | None] = {}
-    if opencode:
-        try:
-            from oc_client import oc_status
-            ok, busy = oc_status()
-            states["opencode"] = busy if ok else None
-        except Exception:  # noqa: BLE001 - liveness is a hint for the agents, never a build failure
-            states["opencode"] = None
-    if claude:
-        try:   # those sessions only (inventory by ids), never every record
-            from oc_claude_view import inventory
-            listed = inventory(ids=[str(member.get("id")) for member in claude])
-            states["claude"] = dict(listed.get("status") or {}) if listed.get("ok") else None
-        except Exception:  # noqa: BLE001
-            states["claude"] = None
-    if agy:
-        try:
-            import oc_agy
-            from oc_view_now import _agy_card_status
-            conn = oc_agy.connect(wait=False)
-            agy_map: dict[str, str] = {}
-            for member in agy:
-                sid = str(member.get("id"))
-                for card in oc_agy.select(conn, "execution_id", sid):
-                    tok = _agy_card_status(card)
-                    if tok:
-                        agy_map[sid] = tok
-            states["antigravity"] = agy_map
-        except Exception:  # noqa: BLE001
-            states["antigravity"] = None
-    for member in members:
-        known = states.get(backend_of(str(member.get("id") or "")))
-        if known is not None:
-            member["status"] = known.get(member.get("id")) or "idle"
+
+    def refresh():
+        with oc_meta.open_room() as room:
+            for member in members:
+                answer = room.session(str(member.get("id") or ""), fresh=True, index_only=False)
+                data = answer.get("data") or {}
+                token = oc_meta._room_status_token(answer)
+                if token != "unknown" and oc_meta._room_watch_wait(room, data):
+                    token = "bg-wait"
+                member["status"] = (token if token is not None else
+                                    "gone" if data.get("state") == "ended" or data.get("phase") == "gone" or
+                                    (answer.get("error") or {}).get("code") == "not_found" else "idle")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(refresh).result()
+    except Exception:  # noqa: BLE001 — unavailable canonical evidence adds no positive state
+        pass
     return members
 
 

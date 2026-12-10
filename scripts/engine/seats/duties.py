@@ -2,7 +2,8 @@
 unknown kind refuses to load, loudly (P7's closed-list rule). Each kind's own keys, besides ``name`` and ``kind``:
 
 - ``wake``   deliver a fixed ``text`` to the holder when due, ``every`` so often (the holder's ``done`` may set the next).
-- ``nudge``  re-deliver to the holder while its queue holds work older than ``after``.
+- ``nudge``  re-deliver to the holder while its queue holds work older than ``after`` (``gates_coverage = false``
+  keeps that backlog out of the role's coverage reading: the watch's items are a queue, not its check-in).
 - ``batch``  the inbox's batch (§13.3); its window comes from the delivery table (§17).
 
 Each kind's step is the keeper's registry (``step(kind)``): one call per pass and per declared duty,
@@ -11,6 +12,7 @@ standing seat may need: one more name here, its keys, and its step.
 """
 KINDS = ("wake", "nudge", "batch")
 KEYS = {"wake": ("every", "text"), "nudge": ("after",), "batch": ()}   # each kind's keys; every one is required
+OPTIONAL = {"nudge": ("gates_coverage",)}                              # optional per-kind keys; absent kinds have ()
 DURATIONS = ("every", "after")                                         # keys written as durations ("50m")
 
 

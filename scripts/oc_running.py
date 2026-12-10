@@ -374,78 +374,94 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 
 # @beacon[
 #   id=oc-running@collect_running,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=One 3-backend running observation shared by oc.sh view --running text, JSON, and --records (oc_view.py:1494-1501): reads OpenCode, Claude, and Antigravity/Neon (via agy_inventory(live_only=True)) independently so live Claude/Neon sessions survive an OpenCode outage (exit 2, partial JSON, explicit note), while OpenCode down with zero active Claude/Neon or all backends down returns an explicit UNKNOWN error.,
+#   comment=Collect fully paged canonical Room running evidence across all three backends off-loop, joining exact-ID native launch and pool metadata. Preserve honest partial coverage and retained IDs; recorded watches and OpenCode shells only overlay known open done or waiting phases, never unknown or ended.,
 # ]
 async def collect_running(no_workflowy=False, verify_programs=False):
     """The 3-backend running observation both projections share; nothing prints here.
 
-    Reads OpenCode, Claude, and Antigravity/Neon independently. Returns
+    Room supplies canonical state across all three backends. Native readers supplement launch metadata. Returns
     {'active', 'sessions', 'inventory', 'roots', 'proxy', 'notes', 'empty', 'exit'}, or
     {'error': …} when OpenCode failed with zero observed live Claude/Neon sessions or all backends failed."""
-    from engine.meta.rules import ViewEntries  # Meta's grouping (spec VXED27 §5 M1)
+    import oc_meta
+    from engine.meta.rules import ViewEntries
+    from engine.meta.views import coverage_state, format_coverage
     from oc_claude_view import inventory as claude_inventory
     from oc_client import oc_running_shells
     from oc_view_now import BUSY_STATES, agy_inventory, db_sessions
 
-    notes: list[str] = []
-    result = 0
-    active: dict = {}
-    opencode_ok = True
-    opencode_error = None
-    try:
-        oc_active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
-        if not isinstance(oc_active, dict):
-            raise ValueError("invalid active-session response")
-        active.update(oc_active)
-    except Exception as error:  # noqa: BLE001 — keep reading Claude and Antigravity independently
-        opencode_ok = False
-        opencode_error = f"status UNKNOWN at {OPENCODE_BASE}: {brief(error, 180)}"
-        notes.append(f"{opencode_error}; OpenCode running sessions UNKNOWN")
-        result = 2
-
-    if opencode_ok:
+    def collect():
+        notes, result, active = [], 0, {}
         try:
-            active = {**{sid: {"type": "bg-wait"} for sid in oc_running_shells()}, **active}
-        except Exception as error:  # noqa: BLE001 — keep observed turns, without claiming full shell coverage
-            notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
-            result = 2
+            with oc_meta.open_room() as room:
+                running, pages = oc_meta._room_pages(lambda cursor: room.sessions(running=True, cursor=cursor))
+                every, more = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
+                pages.extend(more)
+                canonical = {r["id"]: r for r in every}
+                for row in running:
+                    token = oc_meta._room_status_token(row)
+                    if token in BUSY_STATES:
+                        active[row["id"]] = {"type": token}
+                for row in every:
+                    if row.get("state") == "open" and oc_meta._room_watch_wait(room, row):
+                        active[row["id"]] = {"type": "bg-wait"}
+                try:
+                    shells = oc_running_shells()
+                    for sid in shells:
+                        if sid not in canonical:
+                            answer = room.session(sid)
+                            pages.append(answer)
+                            if (answer.get("data") or {}).get("id"):
+                                canonical[sid] = answer["data"]
+                        row = canonical.get(sid) or {}
+                        if row.get("backend") == "opencode" and row.get("state") == "open" and row.get("phase") in ("done", "waiting"):
+                            active.setdefault(sid, {"type": "bg-wait"})
+                except Exception as error:  # noqa: BLE001 — retained positive turns do not prove shell coverage
+                    notes.append(f"OpenCode shell registry unreadable ({brief(error, 120)}); background waits UNKNOWN")
+                    result = 2
+                cov = oc_meta._room_typed_coverage(room, pages)
+                failed = []
+                for backend in ("opencode", "claude", "antigravity"):
+                    entry = cov.get(backend) or {}
+                    if coverage_state(entry) not in ("ok", "not_offered"):
+                        failed.append(backend)
+                        notes.append(f"{backend} status UNKNOWN: {format_coverage(entry)}")
+                        result = 2
+                if not active:
+                    if "opencode" in failed:
+                        return {"error": "; ".join(notes) or f"status UNKNOWN at {OPENCODE_BASE}"}
+                    return {"active": {}, "sessions": [], "notes": notes, "empty": True, "exit": result}
+                claude = claude_inventory()
+                if not claude["ok"]:
+                    notes.append(claude.get("note") or "Claude launch metadata UNKNOWN")
+                    result = 2
+                agy = agy_inventory(meta=room.meta)
+                if agy["status"] == "unavailable":
+                    notes.append(agy.get("note") or "Antigravity launch metadata UNKNOWN")
+                    result = 2
+                oc_rows = db_sessions("1 = 1", ())
+                if oc_rows is None and any(sid.startswith("ses_") or not sid.startswith(("cc-", "agy-"))
+                                           for sid in active):
+                    try:
+                        oc_rows = oc_list("/api/session", timeout=INVENTORY_SECONDS,
+                                          deadline=time.monotonic() + INVENTORY_SECONDS)
+                    except Exception as error:  # noqa: BLE001 — retain every canonical active SID
+                        notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
+                        result = 2
+                native = {s["id"]: s for s in [*(oc_rows or []), *claude["sessions"], *agy["sessions"]]
+                          if isinstance(s, dict) and s.get("id")}
+                sessions = [oc_meta._room_native(row, native.get(sid)) for sid, row in canonical.items()]
+                return {"active": active, "sessions": sessions, "notes": notes, "empty": False, "exit": result}
+        except Exception as error:  # noqa: BLE001 — canonical acquisition failed, not zero running
+            return {"error": f"status UNKNOWN at Room: {brief(error, 180)}"}
 
-    claude = claude_inventory()
-    if not claude["ok"]:
-        if claude["note"]:
-            notes.append(claude["note"])
-        result = 2
-    active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
-
-    agy = agy_inventory(live_only=True)
-    if agy["status"] == "unavailable":
-        if agy["note"]:
-            notes.append(agy["note"])
-        result = 2
-    agy_live = {sid: {"type": token} for sid, token in agy["status_map"].items() if token in BUSY_STATES}
-    active = {**active, **agy_live}
-
-    all_failed = (not opencode_ok) and (not claude["ok"]) and (agy["status"] == "unavailable")
-    if (not opencode_ok and not active) or all_failed:
-        return {"error": opencode_error or "; ".join(notes) or f"status UNKNOWN at {OPENCODE_BASE}"}
-    if not active:
-        return {"active": {}, "sessions": [], "inventory": ViewEntries([], {}), "roots": {},
-                "proxy": None, "notes": notes, "empty": True, "exit": result}
-
-    oc_sessions_list: list = []
-    if opencode_ok:
-        oc_sessions_list = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
-        if oc_sessions_list is None:
-            try:
-                oc_sessions_list = oc_list("/api/session", timeout=INVENTORY_SECONDS,
-                                           deadline=time.monotonic() + INVENTORY_SECONDS)
-            except Exception as error:
-                oc_sessions_list = []
-                notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
-                result = 2
-    sessions = oc_sessions_list + claude["sessions"] + agy["sessions"]
+    data = await asyncio.to_thread(collect)
+    if data.get("error"):
+        return data
+    notes, active, sessions, result = data["notes"], data["active"], data["sessions"], data["exit"]
+    if data["empty"]:
+        return {**data, "inventory": ViewEntries([], {}), "roots": {}, "proxy": None}
     roots = {}
     if verify_programs and not no_workflowy and sessions:
         from engine.meta.rules import RunningOwners  # Meta's ownership ladder (spec VXED27 §5 M1)

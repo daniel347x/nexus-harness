@@ -187,7 +187,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run five-second serial passes over intent settlement Meta holds durable closes Switchboard and standing duties. Inject Door and the real Room authority envelope into Close; its native transports run off-pass and slots count only terminating generations. Preserve detached recovery and seat starts round-robin bounded housekeeping retained heartbeat errors and separate Workflowy and host waiting budgets.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard and standing duties. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes and stepped Meta writes. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -262,9 +262,10 @@ class Keeper:
             detached = self._detached_recovery()   # the look in its own child: the pass never waits on its start
             if detached and (recover or self.recovery is not None):
                 self._step(report, "recovery", lambda: self._recovery_look(now, due=recover))
+            seats_world = {"holder_live": self.meta.holder_live, **(self.world.get("seats") or {})}
             self._step(report, "seats", lambda: self.seats.step(now, boot_at=self.boot_at,
                                                                 recover_=recover and not detached,
-                                                                world=self.world.get("seats")))
+                                                                world=seats_world))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
             if self._housekeeping_due(now):

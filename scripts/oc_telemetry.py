@@ -1852,11 +1852,12 @@ class Inventory:
 
     # @beacon[
     #   id=oc-telemetry@Inventory._agy_card,
-    #   slice_labels=opc-basic,opc-engine,
+    #   slice_labels=opc-basic,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=A Neon (Antigravity) session's launch facts by its exact id, through Program Core's own Antigravity reader (Meta.feeds['antigravity'].session: the same stored card Meta indexes, stored facts only over host IPC, opened once per Inventory from its meta, else the live Meta), never the telemetry's own read of the host's execution records. → the card, or None when the host holds no such execution; raises when it cannot be read now (host down, or a host predating the feed): a listing then says unread, get answers the bare id.,
+    #   comment=Read exact-ID Neon launch metadata through the existing Meta Antigravity feed, never as an independent membership or lifecycle authority. Room owns selection and canonical links; unread native metadata remains explicit and exact readable copies remain available.,
     # ]
     def _agy_card(self, sid: str) -> dict | None:
+        """Read launch metadata only; canonical presence, links and state come from Room."""
         if self._agy_reader is None:
             import oc_meta
             self._agy_reader = (self.meta or oc_meta.open_meta()).feeds["antigravity"]
@@ -1878,17 +1879,18 @@ class Inventory:
 
     # @beacon[
     #   id=oc-telemetry@Inventory.program,
-    #   slice_labels=opc-basic,opc-engine,
+    #   slice_labels=opc-basic,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Every session of a program, all three backends, any age (spec VXED27 §5 M6): which sessions are a program's is Program Core's answer alone (oc_meta.members: program(p).members, its index else its fresh read, on a worker thread; Neon sessions included, a helper by its parent link), each read here by id (OpenCode's database, a hundred ids a read; the host's Claude records; a Neon session's stored card through Program Core's Antigravity reader, _agy_card); a program Meta could not answer whole, or whose Neon cards could not be read, is added to unread (a lower bound, said by pane_program and the CLI), never read as none.,
+    #   comment=Use fully paged Room program membership through oc_meta.members, then join exact-ID native metadata with canonical parent, program, socket and state. Preserve native model, agent, stamp and accounting fields, and qualify incomplete acquisitions as lower bounds.,
     # ]
     def program(self, prog: str) -> list[dict]:
+        """Canonical program members with lossless native launch metadata and explicit lower-bound coverage."""
         import oc_meta
         found, unread = oc_meta.members([prog], meta=self.meta)
         rows, whole = self._by_ids(found)
         if unread or not whole:
             self.unread.add(prog)
-        return rows
+        return self._room_links(rows)
 
     def _by_ids(self, found) -> tuple[list[dict], bool]:
         """(the sessions Program Core named, each read here by id, oldest first: OpenCode's from its database, a hundred
@@ -1900,7 +1902,26 @@ class Inventory:
             out += self._oc(f"where id in ({','.join('?' * len(part))})", part)
         out += [self._cc(self.host[sid]) for sid in sorted(found) if sid in self.host]
         agy, whole = self._agy_rows(sorted(s for s in found if str(s).startswith(AGY_PREFIX)))
-        return sorted(out + agy, key=lambda s: (s["created"], s["sid"])), whole
+        rows = sorted(out + agy, key=lambda s: (s["created"], s["sid"]))
+        return rows, whole
+
+    def _room_links(self, rows):
+        """Join canonical session links and state without discarding readable metadata on unknown coverage."""
+        import oc_meta
+        try:
+            with oc_meta.open_room(meta=self.meta) as room:
+                for row in rows:
+                    answer = room.session(row["sid"])
+                    data = answer.get("data") or {}
+                    row["state"] = data.get("state") or "unknown"
+                    row["phase"] = data.get("phase") or "unknown"
+                    for key in ("parent", "program", "socket"):
+                        if key in data:
+                            row[key] = data[key]
+        except Exception:  # noqa: BLE001 — retain native copy metadata, not a fabricated lifecycle
+            for row in rows:
+                row["state"], row["phase"] = "unknown", "unknown"
+        return rows
 
     def resolve(self, handle: str) -> dict:
         h = handle.strip().strip("`'\"")
@@ -1931,35 +1952,56 @@ class Inventory:
             raise SystemExit(f"❌ {handle!r}: {'no' if not hits else len(hits)} OpenCode session(s) match")
         return hits[0]
 
+    # @beacon[
+    #   id=oc-telemetry@Inventory.get,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Acquire canonical exact-session presence and links through Room before joining native telemetry metadata. Unknown lifecycle does not forbid a readable copy; missing Neon metadata retains the exact bare id and explicit unknown fields.,
+    # ]
     def get(self, sid: str) -> dict | None:
-        """One session by its exact id (ses_…, cc-… or agy-…), or None; never a prefix match. A Neon session comes from
-        its stored card (_agy_card); one whose card cannot be read now is answered by its id alone (_agy_bare: its
-        hooks still read, every label unknown)."""
+        """Canonical exact-session evidence joined to native metadata, never a prefix or lossy copy conversion."""
+        import oc_meta
+        try:
+            with oc_meta.open_room(meta=self.meta) as room:
+                answer = room.session(sid)
+        except Exception:  # noqa: BLE001 — native metadata can remain readable without canonical coverage
+            answer = {"data": None, "error": {"code": "unknown_coverage"}}
         if sid.startswith("cc-"):
-            return self._cc(self.host[sid]) if sid in self.host else None
-        if sid.startswith(AGY_PREFIX):
+            row = self._cc(self.host[sid]) if sid in self.host else None
+        elif sid.startswith(AGY_PREFIX):
             try:
                 card = self._agy_card(sid)
             except Exception:  # noqa: BLE001 — Program Core's reader cannot answer now: the id alone, never a guess
-                return self._agy_bare(sid)
-            return self._agy(card) if card is not None else None
-        hits = self._oc("where id = ?", [sid])
-        return hits[0] if hits else None
+                row = self._agy_bare(sid)
+            else:
+                row = self._agy(card) if card is not None else None
+        else:
+            hits = self._oc("where id = ?", [sid])
+            row = hits[0] if hits else None
+        if row is None:
+            return None
+        data = answer.get("data") or {}
+        row.update(state=data.get("state") or "unknown", phase=data.get("phase") or "unknown")
+        for key in ("parent", "program", "socket"):
+            if key in data:
+                row[key] = data[key]
+        return row
 
     # @beacon[
     #   id=oc-telemetry@Inventory.by_socket,
-    #   slice_labels=opc-basic,opc-engine,
+    #   slice_labels=opc-basic,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Every session ever on these sockets, all three backends (spec VXED27 §5 "sessions on a socket"): which sessions were on a socket is Program Core's answer alone (oc_meta.on_sockets: socket(s).sessions, oc_seat.socket_rows' rule behind it, on a worker thread; Neon sessions included), each read here by id (a Neon one from its stored card through Program Core's Antigravity reader); a socket Meta could not answer whole is added to unread, and every asked socket when a Neon card could not be read (a lower bound). sid_run reads a session's job family through it.,
+    #   comment=Use fully paged Room socket membership through oc_meta.on_sockets before exact-ID native metadata joins. Canonical parent and ownership links win, while unread collection or missing metadata remains a qualified lower bound.,
     # ]
     def by_socket(self, sockets: set[str]) -> list[dict]:
+        """All canonical socket members with native launch metadata and canonical links."""
         import oc_meta
         found, unread = oc_meta.on_sockets(sorted(sockets), meta=self.meta)
         self.unread.update(h for part in unread for h in part)
         rows, whole = self._by_ids(found)
         if not whole:
             self.unread.update(s for s in sockets if s)
-        return rows
+        return self._room_links(rows)
 
 
 def load_steps(inv: Inventory, s: dict, use_cache: bool = True) -> tuple[list[dict], str]:

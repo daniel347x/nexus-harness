@@ -5,6 +5,7 @@ cut-planner tests, rewritten against `close_evidence` and `matches`, never the r
 """
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -206,9 +207,51 @@ def test_the_claude_reader_takes_the_host_fields_never_engages_word(record, why)
     assert F.claude_in_flight(record) == why
 
 
+def _claude_card(record):
+    """One host record as the Claude feed's stored card (its id, relationships and native facts kept)."""
+    return {"id": record["execution_id"], "role": record.get("role"), "program": record.get("program"),
+            "socket": record.get("socket"), "parent": record.get("parent"), "agent": record.get("agent"),
+            "model": record.get("requested_model"), "effort": record.get("requested_effort"),
+            "labels": record.get("labels") or {},
+            "created": record.get("first_launched_at"),
+            "recency": record.get("last_activity_at") or record.get("first_launched_at"),
+            "state": record.get("state"), "owner": record.get("owner"),
+            "native_session_state": record.get("native_session_state"),
+            "primary_turn_open": record.get("primary_turn_open"),
+            "pending_message_uuids": record.get("pending_message_uuids") or []}
+
+
+def _room_of(monkeypatch, *, roots=None, claude=(), opencode=(), busy=()):
+    """The genuine in-memory Meta/Room ``live_sessions`` now reads (Wave 1 D; test_oc_view_now.meta_of's shape):
+    these feeds stepped into the index, every feed's cursor read, and an owned reader for each ``open_room()`` the
+    production code opens, so the fixture store survives it."""
+    import oc_meta
+    from engine.meta import Meta, feeds as meta_feeds, index as meta_index
+    from engine.store import Store
+    feeds = {"claude": meta_feeds.MemoryClaude(list(claude)),
+             "opencode": meta_feeds.MemoryOpenCode(list(opencode)),
+             "journal": meta_feeds.MemoryJournal(), "records": meta_feeds.MemoryRecords()}
+    feeds["opencode"].busy = set(busy)
+    for handle, root in (roots or {}).items():
+        feeds["records"].roots[handle] = {"id": f"root-{handle}", "children": [], **root}
+    meta = Meta(Store.memory(), None, feeds=feeds, clock=time.time)
+    for _ in range(len(roots or {}) + 1):
+        assert meta.step(time.time())["errors"] == []
+    with meta.store.write("meta") as tx:
+        for backend in ("claude", "opencode", "workflowy", "antigravity", "opencode.history"):
+            meta_index.set_cursor(tx, backend, "0", now=time.time())
+
+    def open_meta(**kwargs):
+        store = Store.memory()
+        meta.store.db.backup(store.db)
+        return Meta(store, meta.seats, feeds=meta.feeds, clock=meta.clock)
+
+    monkeypatch.setattr(oc_meta, "open_meta", open_meta)
+    return meta
+
+
 def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_their_sockets(monkeypatch):
     import oc_claude
-    import oc_view_now
     from claude_headless import client
     records = [
         {"execution_id": "cc-cond", "role": "conductor", "program": "[ap:PROGRM]", "socket": None,
@@ -223,12 +266,16 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
             raise HostError("ValueError: unknown method", code="unknown_method")  # a current host answers the question verbs with a TYPED unknown_method (L3a); the old-host fallback keys on the code, no longer on this text
     monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=old_host, health={}))
     monkeypatch.setattr(client, "list_all", lambda call, **k: records)
-    window = oc_view_now.Window(
-        sessions=[{"id": "ses_a", "title": "worker", "metadata": json.dumps({"program": "[ap:PROGRM]", "socket": "[ap:OC0001]",
-                                                                             "kind": "seat"})},
-                  {"id": "ses_b", "title": "[ap:PROGRM] helper", "metadata": {"socket": "[ap:OC0002]", "kind": "helper"}}],
-        status={"ses_a": "busy"}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"})
-    monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): window)
+    meta = _room_of(
+        monkeypatch, roots={"[ap:PROGRM]": {"name": "[ap:PROGRM] fixture", "note": "", "registry": []}},
+        claude=[_claude_card(r) for r in records],
+        opencode=[{"id": "ses_a", "title": "worker",
+                   "time": {"created": 1_000, "updated": 1_000},
+                   "metadata": {"program": "[ap:PROGRM]", "socket": "[ap:OC0001]", "kind": "seat"}},
+                  {"id": "ses_b", "title": "[ap:PROGRM] helper",
+                   "time": {"created": 1_000, "updated": 1_000},
+                   "metadata": {"program": "[ap:PROGRM]", "socket": "[ap:OC0002]", "kind": "helper"}}],
+        busy={"ses_a"})
     got = F.live_sessions("[ap:PROGRM]")
     assert got["readable"] is True
     assert {(s["id"], s["socket"], s["live"], s["why"]) for s in got["sessions"]} == {
@@ -236,8 +283,11 @@ def test_live_sessions_reads_the_programs_claude_and_opencode_sessions_with_thei
         ("cc-help", "[ap:HELP01]", True, "input unanswered"),
         ("ses_a", "[ap:OC0001]", True, "turn running"),
         ("ses_b", "[ap:OC0002]", False, "landed, nothing pending")}
-    window.source_status["opencode"] = "unavailable"
-    assert {s["why"] for s in F.live_sessions("[ap:PROGRM]")["sessions"] if s["backend"] == "opencode"} == {"unclear"}
+    from engine.meta import index as meta_index
+    with meta.store.write("meta") as tx:   # Room's OpenCode feed unreadable: that backend's sessions are unclear
+        meta_index.set_silent(tx, "opencode", "fixture: OpenCode is down", now=time.time())
+    assert {s["why"] for s in F.live_sessions("[ap:PROGRM]")["sessions"] if s["backend"] == "opencode"} == {
+        "unclear (Room state unknown — cannot verify)"}
 
 
 # Ledger CF-20: KBPGUM's Claude host records as the host's list(summary=True) answered them on 2026-11-26, in the
@@ -282,7 +332,6 @@ def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(
     durability failure makes each live and unclear, on its own socket, with no incident read; the Conductor's open
     turn still wins; the failed launch's other escalation is read once and changes nothing."""
     import oc_claude
-    import oc_view_now
     from claude_headless import client
     reads = []
 
@@ -296,8 +345,8 @@ def test_a_session_the_host_lost_reads_unclear_whatever_its_state_and_owner_say(
     records = KBPGUM_LOST + [KBPGUM_CONDUCTOR, KBPGUM_LAUNCH_FAILED]
     monkeypatch.setattr(oc_claude, "connect", lambda **k: SimpleNamespace(call=call, health={}))
     monkeypatch.setattr(client, "list_all", lambda call_, **k: [dict(r) for r in records])
-    monkeypatch.setattr(oc_view_now, "window_inventory", lambda cut, programs=(): oc_view_now.Window(
-        sessions=[], status={}, status_ok=True, source_status={"opencode": "ok", "claude": "ok"}))
+    _room_of(monkeypatch, roots={"[ap:KBPGUM]": {"name": "[ap:KBPGUM] fixture", "note": "", "registry": []}},
+             claude=[_claude_card(r) for r in records])
     got = F.live_sessions("[ap:KBPGUM]")
     assert got["readable"] is True
     assert {(s["id"][:11], s["socket"], s["live"], s["why"]) for s in got["sessions"]} == {

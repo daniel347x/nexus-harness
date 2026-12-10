@@ -314,13 +314,13 @@ async def seal_created_ms(wf: Workflowy, core: str, seal_handle: str) -> int:
 
 # @beacon[
 #   id=oc_sessions@programs_from_meta,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=Build snapshot programs from existing Meta overview program and batch-session reads then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility; preserve root display reads layout coverage and the return shape.,
+#   comment=Build the snapshot's programs through Room (_ask_meta retains Meta.overview only to enumerate program handles when none are specified, then pages Room.program, Room.tenures and Room.sessions across all three backends with typed coverage and honest UNKNOWN states), then apply copied-history accounting through registered seat and fork traits plus warm and historical fork compatibility. Preserve lay_out, Workflowy root name/#oc-persist/Conductor Report pointers, oc_seal_ledger and _account_session accounting metadata.,
 # ]
 async def programs_from_meta(sessions: list[dict], only_programs: list[str] | None = None, *, meta=None,
                              ) -> tuple[list[Program], list[dict], dict[str, str], dict]:
-    """→ (programs with their session trees, unattributed sessions, {sid: Meta's reading}, Meta's coverage). Meta is
+    """→ (programs with their session trees, unattributed sessions, {sid: Room/Meta reading}, typed coverage). Room is
     asked once, on a worker thread (its records reads run event loops of their own); each root is read once.
 
     only_programs: limit the view to these programs (AP-IDs or bare cores); each one named is shown even with no
@@ -339,10 +339,15 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
             if why:
                 p.conductor_status = ConductorStatus.UNKNOWN
             continue
-        reading = acting_conductor(view)
-        p.conductor = view.conductor
-        p.conductor_status = reading.status
-        p.no_conductor = "" if view.conductor else reading.why
+        if hasattr(view, "conductor_status"):
+            p.conductor = view.conductor
+            p.conductor_status = view.conductor_status
+            p.no_conductor = "" if view.conductor else (view.no_conductor or "")
+        else:
+            reading = acting_conductor(view)
+            p.conductor = view.conductor
+            p.conductor_status = reading.status
+            p.no_conductor = "" if view.conductor else reading.why
         p.unread = unread(view.coverage)
         lay_out(p, [by_id[m] for m in view.members if m in by_id], view.tenures, by_id)
 
@@ -389,29 +394,113 @@ async def programs_from_meta(sessions: list[dict], only_programs: list[str] | No
 
 
 def _ask_meta(meta, ids: list[str], wants: list[str]) -> tuple[dict, dict, dict[str, str]]:
-    """Meta's answers the snapshot shows (off any event loop), each read from its index: the overview's programs that
-    the OpenCode list's sessions belong to (or ``wants``), each one's ``program(p)``, and one ``sessions()`` batch of
-    every session's state. → (the overview's coverage, {handle: (view, None) | (None, why unread) | (None, None) no
-    source has it}, {sid: reading})."""
+    """Room-backed snapshot acquisition (off any event loop): retain Meta.overview only for handle enumeration and
+    overview coverage when ``wants`` is empty, then page Room.program, Room.tenures and Room.sessions."""
+    from types import SimpleNamespace
     import oc_meta
-    from engine.meta import NoSuchProgram
-    meta = meta or oc_meta.open_meta()
-    overview = meta.overview()
-    batch = meta.sessions(ids)
-    named = {v.program for v in batch.values() if v.program}
-    held = [c.handle for c in overview.programs]
-    # every program Meta holds that a session here belongs to; then any it knows only by its sessions (its first read
-    # of the root still queued), so no member falls into Unattributed for want of a card
-    handles = wants or [h for h in held if h in named] + sorted(named - set(held))
-    views: dict[str, tuple] = {}
-    for handle in handles:
-        try:
-            views[handle] = (meta.program(handle), None)
-        except NoSuchProgram:
-            views[handle] = (None, None)
-        except Exception as error:  # noqa: BLE001 — this program unread: said, never shown as none
-            views[handle] = (None, f"{type(error).__name__}: {' '.join(str(error).split())[:120]}")
-    return overview.coverage, views, {sid: v.state.value for sid, v in batch.items()}
+    from engine.meta import UNKNOWN as UNREAD
+    from engine.meta import rules
+    from engine.meta.rules import ConductorStatus
+    from engine.meta.views import is_silent
+
+    status_map = {
+        "live": ConductorStatus.LIVE,
+        "not_live": ConductorStatus.NOT_LIVE,
+        "sealed": ConductorStatus.SEALED,
+        "no_row": ConductorStatus.NO_ROW,
+        "unknown": ConductorStatus.UNKNOWN,
+    }
+
+    with oc_meta.open_room(meta=meta) as room:
+        overview = room.meta.overview()
+        all_rows, sess_pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
+        by_sid = {r["id"]: r for r in all_rows if r.get("id")}
+        for sid in ids:
+            if sid in by_sid:
+                continue
+            ans = room.session(sid, index_only=True)
+            if (ans.get("error") or {}).get("code") != "not_found" and isinstance(ans.get("data"), dict):
+                by_sid[sid] = ans["data"]
+        named = {r["program"] for sid in ids if (r := by_sid.get(sid)) and r.get("program")}
+        held = [c.handle for c in overview.programs]
+        handles = wants or [h for h in held if h in named] + sorted(named - set(held))
+
+        overview_cov = oc_meta._room_typed_coverage(room, sess_pages, listing=True)
+        for src, entry in (overview.coverage or {}).items():
+            overview_cov.setdefault(src, entry)
+
+        views: dict[str, tuple] = {}
+        for handle in handles:
+            try:
+                prog_rows, prog_pages = oc_meta._room_pages(
+                    lambda cursor, h=handle: room.program(h, sessions=True, include_history=True, cursor=cursor)
+                )
+                if all((p.get("error") or {}).get("code") == "not_found" for p in prog_pages):
+                    views[handle] = (None, None)
+                    continue
+                bad = next(
+                    (p["error"] for p in prog_pages if p.get("error") and p["error"].get("code") != "unknown_coverage"),
+                    None,
+                )
+                if bad is not None:
+                    views[handle] = (None, str(bad.get("message") or bad)[:120])
+                    continue
+                tenures, tenure_pages = oc_meta._room_pages(
+                    lambda cursor, h=handle: room.tenures(f"program:{h}", cursor=cursor)
+                )
+                for r in prog_rows:
+                    if r.get("id"):
+                        by_sid[r["id"]] = r
+                prog_cov = oc_meta._room_typed_coverage(room, [*prog_pages, *tenure_pages], listing=True)
+                prog_data = (prog_pages[0].get("data") or {}) if prog_pages else {}
+                holder = prog_data.get("holder") or {}
+                h_status = holder.get("status")
+                c_status = status_map.get(h_status, ConductorStatus.UNKNOWN)
+                if (any((p.get("error") or {}).get("code") == "unknown_coverage" for p in prog_pages)
+                        or (c_status == ConductorStatus.LIVE and holder.get("state") not in ("starting", "open", "closed"))):
+                    c_status = ConductorStatus.UNKNOWN
+                conductor = (
+                    {"session": holder["session"], "number": holder.get("number"), "state": holder.get("state"),
+                     "phase": holder.get("phase"), "since": holder.get("since"), "page": holder.get("page")}
+                    if c_status == ConductorStatus.LIVE and holder.get("session") else None
+                )
+                no_conductor = "" if conductor else (holder.get("why") or "no current Conductor")
+                views[handle] = (
+                    SimpleNamespace(
+                        handle=handle,
+                        members=tuple(r["id"] for r in prog_rows if r.get("id")),
+                        tenures=tenures,
+                        conductor=conductor,
+                        conductor_status=c_status,
+                        no_conductor=no_conductor,
+                        coverage=prog_cov,
+                    ),
+                    None,
+                )
+            except Exception as error:  # noqa: BLE001 — this program unread: said, never shown as none
+                views[handle] = (None, f"{type(error).__name__}: {' '.join(str(error).split())[:120]}")
+
+        all_sids = list(dict.fromkeys([*ids, *(m for v, _ in views.values() if v is not None for m in v.members)]))
+        states: dict[str, str] = {}
+        for sid in all_sids:
+            r = by_sid.get(sid)
+            backend = (r or {}).get("backend") or rules.backend_of(sid)
+            if (r is None or is_silent(overview_cov.get(backend)) or is_silent(overview_cov.get("store"))
+                    or r.get("state") == "unknown" or r.get("phase") in (None, "unknown")):
+                states[sid] = UNREAD
+            elif r.get("state") == "ended" or r.get("phase") == "gone":
+                states[sid] = "ended"
+            elif r.get("phase") in ("starting", "running", "recovering"):
+                states[sid] = "busy"
+            elif r.get("phase") == "waiting":
+                states[sid] = "waiting"
+            elif r.get("phase") == "attention":
+                states[sid] = "attention"
+            elif r.get("phase") == "done" and oc_meta._room_watch_wait(room, r):
+                states[sid] = "waiting"
+            else:
+                states[sid] = "idle"
+    return overview_cov, views, states
 
 
 # @beacon[
