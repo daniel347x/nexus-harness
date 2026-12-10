@@ -5,7 +5,7 @@ owns retention, the per-call queue, emission, native observation and every state
 is data: it is never normalized, repaired or searched for delimiters, and a frame is matched only as a
 whole (``agy_delivery_evidence`` reuses ``render_chunks`` for that one envelope definition).
 
-``partition_utf8(raw, budget=6000)`` -> ``[{index, start, end, sha256, text}, ...]``
+``partition_utf8(raw, budget=24000)`` -> ``[{index, start, end, sha256, text}, ...]``
     Strict UTF-8 validation, then ordered ranges of at most ``budget`` source bytes, each ending on a
     code-point boundary. The ``text`` values re-encoded concatenate to ``raw`` byte for byte: CRLF,
     trailing newlines, quotes, combining marks, emoji modifiers, joiners and zero-width characters
@@ -25,7 +25,7 @@ or rewrites source data. Further keys on the origin or on a range are ignored.
 import hashlib
 import json
 
-DEFAULT_BUDGET = 6000
+DEFAULT_BUDGET = 24000
 FRAME_VERSION = 2
 SUPPORTED_FRAME_VERSIONS = (1, 2)
 BEGIN = "BEGIN TOOL RESULT DATA"
@@ -165,13 +165,13 @@ def _end_marker(result_id, index):
 #   id=opc-neon-host@partition_utf8,
 #   slice_labels=opc-basic,opc-neon-host,
 #   kind=ast,
-#   comment=Split valid UTF-8 tool-result bytes into ordered ranges of at most budget source bytes (default is the build-probe-selected DEFAULT_BUDGET) on code-point boundaries; each range carries index start end sha256 and text and the texts re-encode to the exact original; empty input is an empty list.,
+#   comment=Split valid UTF-8 tool-result bytes into ordered code-point-safe ranges of at most budget source bytes (default 24000, approved on the retained live proof); each range carries index start end sha256 and text and the texts re-encode to the exact original; empty input is an empty list.,
 # ]
 def partition_utf8(raw: bytes, budget: int = DEFAULT_BUDGET) -> list[dict]:
     """Return ``[{index, start, end, sha256, text}, ...]`` covering ``raw`` exactly, or raise ValueError.
 
-    ``budget`` is a positive ``int`` count of source bytes (the default is selected by the build
-    probe, not a result, page, line or context limit). The end of a range moves back only
+    ``budget`` is a positive ``int`` count of source bytes (the 24,000 B default uses the approved
+    retained live proof, not a result, page, line or context limit). The end of a range moves back only
     to a code-point boundary; a range that could not hold one code point is an input error.
     """
     if not isinstance(raw, bytes):

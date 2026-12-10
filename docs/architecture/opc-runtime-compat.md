@@ -199,6 +199,17 @@ mode and companion commit, and the names file beside it records the namespace li
 artifact's comparison. `oc.sh native status` reads the installed binaries' verdicts, and
 `oc.sh native review RUNTIME` writes one evidence packet for the names no entry covers.
 
+Antigravity's default checks also include `native_check.delivery_literals`, using the
+already-read binary bytes for the six exact strings declared `consumed` under
+`surface.antigravity.delivery_literal` in `config/native_surface.toml`:
+`The tool's output was truncated due to being too long. You can find the full output in a file at %s`,
+`overwriteResult`, `injectSteps`, `userMessage`, `transcript_full.jsonl` and `<USER_REQUEST>`.
+Each absent string becomes a named `delivery_literal` / `missing` verdict item through
+`agy_version.sh check`, the engine minute check and the App's existing `🧬` warning.
+This checks literal presence, not runtime behavior; it starts no `agy`, pins no version
+and refuses no launch. A byte-identical binary with an older verdict needs one explicit
+check after publication to populate the new check; future binary changes use the existing timer.
+
 ## 3. The native vocabulary the harness reads, and what an unknown does
 
 | Runtime · kind | Where the harness enumerates it | An unknown |
