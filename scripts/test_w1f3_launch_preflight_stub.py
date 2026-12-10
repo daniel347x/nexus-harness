@@ -128,7 +128,7 @@ def test_stub_cleanup_preserves_interface_seed_pause_and_root_note_fixtures(
             assert cached["ok"] and cached["data"]["policy_source"] == "seed_stub"
         finally:
             room.store.close()
-        from engine.meta import policy as authority
+        import oc_policy as authority
         prefix = root_note().replace("  sessions:", "  state: \"[ap:STATE1]\"\n  sessions:", 1)
         stub = "```yaml\npolicy:\n  profile: minimal\n  seed_stub: true\n  accepted: null\n```\n"
         pause = "```yaml\nprogram_pause:\n  why: preserve this pause exactly\n```\n"
