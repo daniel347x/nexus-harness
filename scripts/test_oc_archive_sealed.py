@@ -120,6 +120,40 @@ class Workflowy:
         raise AssertionError((family, verb))
 
 
+def room_now(wf):
+    """A real Room over this fake daemon as it is NOW: the unsealed inventory carries the fixture's program (the set a
+    known_cores patch used to name), the seal ledger is its seal index, and a fresh program read answers for every
+    AP-cored node the daemon holds."""
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0, make_meta_store
+    records = MemoryRecords()
+    for ident, row in wf.nodes.items():
+        core = archive.core_of(row)
+        if not core:
+            continue
+        records.roots[f"[ap:{core}]"] = {
+            "id": ident, "name": row["name"], "note": row["note"], "registry": [],
+            "children": [dict(child) for child in wf.nodes.values() if child["parent_id"] == ident]}
+    records.seals = {f"[ap:{core}]": entry for core, entry in archive.ledger.read().items()}
+    store = make_meta_store(programs=[{"handle": f"[ap:{CORE}]", "kind": "quick", "status": "running",
+                                       "records": {}}])
+    meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
+                                    "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
+                clock=lambda: T0)
+    return Room.over(store, meta=meta, clock=lambda: T0)
+
+
+def room_down(monkeypatch):
+    """Program Core cannot answer: Room refuses to open, the conftest fence's fail-closed witness made explicit."""
+    from engine.room import Room
+
+    def refuse(cls):
+        raise RuntimeError('the fixture Room could not answer')
+    monkeypatch.setattr(Room, "open", classmethod(refuse))
+
+
 @pytest.fixture
 def wf(tmp_path, monkeypatch):
     folder = tmp_path / "workflowy"
@@ -135,7 +169,8 @@ def wf(tmp_path, monkeypatch):
     monkeypatch.setattr(archive.ledger, "latest", lambda: wf.entries.copy())
     monkeypatch.setattr(archive.ledger, "append", lambda core, *args, **kwargs:
                         wf.entries.update({core: sealed_entry(core)}))
-    monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE})
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(wf)))
     monkeypatch.setattr(archive, "carry_dir", lambda: tmp_path / "carry")   # never the live carry receipts
     monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
     monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "keystones"))
@@ -580,8 +615,10 @@ def pause_note(**kw):
 
 def core_over(wf, monkeypatch, claude=()):
     """The real Program Core (Meta) whose records read this fake daemon's root as it is NOW, handed to the daily path
-    through oc_meta.open_meta (the conftest fence refuses the live one)."""
+    through oc_meta.open_meta and to program_core's Room.open (the conftest fence refuses the live ones)."""
     import oc_meta
+    from engine.room import Room
+    from types import SimpleNamespace
     from test_engine_meta import meta_indexed
     meta = meta_indexed(roots={ROOT: {'name': 'Test program', 'note': wf.nodes['root']['note'], 'registry': []}},
                         claude=list(claude))
@@ -591,6 +628,10 @@ def core_over(wf, monkeypatch, claude=()):
         return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
     meta.feeds['records'].root = root
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
+        program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+        programs=lambda **kw: Room.over(meta.store, meta=meta).programs(**kw),
+        store=SimpleNamespace(close=lambda: None))))
     return meta
 
 
@@ -631,8 +672,9 @@ def test_u03_a_pause_that_ended_leaves_the_program_a_candidate_again(wf, monkeyp
 
 
 def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(wf, monkeypatch):
-    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (the
-    conftest fence: the live Meta is never opened) raises PauseHold 'paused as far as can be told', since None."""
+    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (Room
+    refuses to open) raises PauseHold 'paused as far as can be told', since None."""
+    room_down(monkeypatch)
     wf.nodes['root']['note'] = pause_note()
     with pytest.raises(archive.PauseHold) as held:
         evidence(wf)
@@ -642,15 +684,22 @@ def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(w
 
 
 def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(wf, monkeypatch):
-    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and the opener is never reached —
-    while the same root holding the block is held instead (the ask that is not reached here)."""
-    import oc_meta
+    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and Room is never reached for that
+    root — while the same root holding the block asks once and is held."""
+    from engine.room import Room
+    asked = []
+
+    def refuse(cls):
+        asked.append(True)
+        raise RuntimeError('Program Core cannot answer')
+    monkeypatch.setattr(Room, 'open', classmethod(refuse))
     wf.nodes['root']['note'] = pause_note()
     with pytest.raises(archive.PauseHold):
         evidence(wf)
+    assert asked == [True]
     wf.nodes['root']['note'] = root_note()
-    monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: pytest.fail('Program Core must not be asked'))
     live, records = evidence(wf)
+    assert asked == [True]                        # the root without a block asks nothing
     assert live['id'] == 'root' and records['root']['id'] == 'root'
 
 
@@ -684,3 +733,14 @@ def test_u03_self_seal_maps_the_seal_owners_pause_refusal_to_a_pause_hold(wf, mo
     assert row['outcome'] == 'held' and row['hold_kind'] == 'paused' and row['paused'] == {'since': PAUSED}
     assert row['seal_reply']['refusal']['class'] == 'conflict'
     assert "Dan's own seal still works" in row['why'] and row['why'] == row['seal_reply']['message']
+
+
+def test_the_archive_reads_room_programs_and_never_needs_known_cores(wf):
+    """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; the batch's open-program inventory is
+    Room's paginated read, and a plain daily pass still seals and archives the fixture's done quick root."""
+    import oc_seal_status
+    assert hasattr(oc_seal_status, 'known_cores') is False
+    assert asyncio.run(oc_seal_status.program_cores()) == {CORE}
+    report = run(wf)
+    assert [row['outcome'] for row in report['quick_seals']] == ['sealed']
+    assert report['sealed_programs'][0]['outcome'] == 'archived'

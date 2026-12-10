@@ -968,3 +968,48 @@ def test_checkpoint_and_with_source_wire_render_scratch_dir(tmp_path, monkeypatc
     monkeypatch.setattr(E, "journal_folder", lambda: tmp_path / "journal")
     run(E.checkpoint(DummyWF(), uid(1)))
     assert captured_ckpt == [custom_scratch]
+
+
+# ----------------------------------------------------------------------------- Room's program inventory
+
+def room_over(monkeypatch, cores):
+    """A real Room whose indexed inventory is these cores (the nightly sweep's program discovery)."""
+    from engine.meta import Meta
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0 as FIXTURE_T0, make_meta_store
+
+    def build():
+        store = make_meta_store(programs=[
+            {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}} for core in cores])
+        return Room.over(store, meta=Meta(store, None, feeds={}, clock=lambda: FIXTURE_T0),
+                         clock=lambda: FIXTURE_T0)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: build()))
+
+
+def test_discover_reads_room_programs_and_skips_git_none(world, monkeypatch):
+    src = world["src"]
+    src.add(uid(0), "Manager-Session-336 #wfy-ns--local")
+    src.add(uid(1), "[ap:EU5RD2] ⚡ QUICK PROGRAM · live #prog-root", parent=uid(0), note=POLICY_QUICK)
+    src.add(uid(3), "[ap:RT86BM] PROGRAM · opted out #prog-root #git--none", parent=uid(0), note=POLICY_FULL)
+    room_over(monkeypatch, ["EU5RD2", "RT86BM"])
+    assert [unit.core for unit in run(world["ex"].discover())] == ["EU5RD2"]
+
+
+def test_discover_refuses_an_unreadable_room_inventory(world, monkeypatch):
+    from engine.room import Room
+
+    def refuse(cls):
+        raise RuntimeError("the fixture Room store is unreadable")
+    monkeypatch.setattr(Room, "open", classmethod(refuse))
+    with pytest.raises(RuntimeError, match="unreadable"):
+        run(world["ex"].discover())
+
+
+def test_discover_needs_no_known_cores(world, monkeypatch):
+    """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; the sweep's program inventory (sealed
+    included, so a sealed root not yet archived still exports) is Room's paginated read."""
+    import asyncio
+    import oc_seal_status
+    room_over(monkeypatch, ["EU5RD2"])
+    assert hasattr(oc_seal_status, 'known_cores') is False
+    assert asyncio.run(oc_seal_status.program_cores(include_sealed=True)) == {"EU5RD2"}

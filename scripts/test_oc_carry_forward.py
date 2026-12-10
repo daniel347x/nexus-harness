@@ -142,6 +142,32 @@ def card(owed=(), state="done"):
             "owed": {"items": list(owed), "at": 1}}
 
 
+def room_now(state):
+    """A real Room over this fake daemon as it is NOW: Room's inventory carries the fixture's known programs, its
+    records read the current nodes and seal index, and a fresh program read answers for every AP-cored node."""
+    from engine.meta import Meta
+    from engine.meta.feeds import MemoryClaude, MemoryJournal, MemoryOpenCode, MemoryRecords
+    from engine.room import Room
+    from fixtures.w1_fixtures import T0, make_meta_store
+    records = MemoryRecords()
+    for ident, row in state.wf.nodes.items():
+        core = cf.sealed.core_of(row)
+        if not core:
+            continue
+        records.roots[f"[ap:{core}]"] = {
+            "id": ident, "name": row["name"], "note": row["note"], "registry": [],
+            "children": [dict(child) for child in state.wf.nodes.values() if child["parent_id"] == ident]}
+    records.seals = {f"[ap:{core}]": entry for core, entry in cf.ledger.read().items()}
+    records.cards = {f"[ap:{core}]": card for core, card in state.cards.items()}
+    store = make_meta_store(programs=[
+        {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}}
+        for core in sorted(state.known)])
+    meta = Meta(store, None, feeds={"records": records, "claude": MemoryClaude(),
+                                    "opencode": MemoryOpenCode(), "journal": MemoryJournal()},
+                clock=lambda: T0)
+    return Room.over(store, meta=meta, clock=lambda: T0)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     folder = tmp_path / "workflowy"
@@ -159,7 +185,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cf, "slot_state", lambda: {"next_due": "2999-01-01"})
     monkeypatch.setattr(cf, "service_active", lambda: False)
     monkeypatch.setattr(cf, "lock_paths", lambda: [str(tmp_path / "cut.lock")])
-    monkeypatch.setattr(cf.status, "known_cores", lambda: set(state.known))
+    from engine.room import Room
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(state)))
     monkeypatch.setattr(cf.ledger, "read", lambda: dict(state.sealed))
     monkeypatch.setattr(program_cards, "ProgramCards", lambda: SimpleNamespace(
         all=lambda cores: {c: state.cards[c] for c in cores if c in state.cards}))
@@ -696,14 +723,26 @@ def pause_note(**kw):
 
 
 def core_over(env, monkeypatch, *, handles=("done",), claude=()):
-    """The real Program Core (Meta) whose records read this fake daemon's nodes as they are NOW."""
+    """The real Program Core (Meta) whose records read this fake daemon's nodes as they are NOW, handed to the sweep
+    and to program_core's Room.open, while Room's inventory stays the fixture's known programs."""
     import oc_meta
     from engine.meta import rules
+    from engine.room import Room
+    from types import SimpleNamespace
     from test_engine_meta import meta_indexed
-    roots = {f"[ap:{cf.sealed.core_of(env.wf.nodes[h])}]": {"name": env.wf.nodes[h]["name"],
-                                                           "note": env.wf.nodes[h]["note"], "registry": []}
-             for h in handles}
+    nodes = {}
+    for node in env.wf.nodes.values():
+        core = cf.sealed.core_of(node)
+        if core:
+            nodes[core] = node
+    roots = {f"[ap:{core}]": {"name": nodes[core]["name"], "note": nodes[core]["note"], "registry": []}
+             for core in env.known if core in nodes}
+    for handle in handles:
+        core = cf.sealed.core_of(env.wf.nodes[handle])
+        roots[f"[ap:{core}]"] = {"name": env.wf.nodes[handle]["name"],
+                                 "note": env.wf.nodes[handle]["note"], "registry": []}
     meta = meta_indexed(roots=roots, claude=list(claude))
+    meta.feeds["records"].cards = {f"[ap:{core}]": card for core, card in env.cards.items()}
 
     def root(handle):
         for node in env.wf.nodes.values():
@@ -712,6 +751,10 @@ def core_over(env, monkeypatch, *, handles=("done",), claude=()):
         return None
     meta.feeds["records"].root = root
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: meta)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: SimpleNamespace(
+        program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+        programs=lambda **kw: room_now(env).programs(**kw),
+        store=SimpleNamespace(close=lambda: None))))
     return meta
 
 
@@ -729,15 +772,18 @@ def test_u03_a_paused_finished_program_moves_forward_not_into_the_archive(env, m
     assert entry["reasons"] == ["paused since " + program_cards.since_day(PAUSED)]
 
 
-def test_u03_a_paused_block_program_core_cannot_answer_for_also_moves_forward(env):
-    """§5.4's fail-closed rule in judge_root: a block whose pause Program Core cannot answer (the conftest fence) moves
-    the program forward as 'paused as far as can be told', never archives it."""
-    env.wf.nodes["done"]["note"] = pause_note()
+def test_u03_an_unreadable_pause_leaves_the_seal_read_unknown_and_moves_forward(env):
+    """§5.4's fail-closed rule in judge_root: a pause record Program Core reads as a problem (a doubled pause block)
+    makes the program's canonical status unknown, so its seal read cannot answer and it moves forward with an 'unsure'
+    reason naming the block — never archived as finished."""
+    from test_engine_meta import pause_block
+    env.wf.nodes["done"]["note"] = pause_note() + pause_block()
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in forward and "DONE01" not in archived
     entry = next(e for e in receipt(env)["plan"]["forward"] if e["core"] == "DONE01")
-    assert entry["reasons"][0].startswith("paused as far as can be told: Program Core could not answer")
+    assert entry["reasons"][0].startswith("unsure: Room could not answer the seal lifecycle")
+    assert "pause block is doubled" in entry["reasons"][0]
 
 
 def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
@@ -750,6 +796,7 @@ def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
     forward, _ = sides(receipt(env))
     assert "DONE01" in forward
     env.wf.nodes["done"]["note"] = pause_note(lifted=PAUSED + 60)      # the same program, its pause lifted
+    core_over(env, monkeypatch)                                       # its index reread, as a later turn would
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in archived and "DONE01" not in forward
@@ -757,15 +804,24 @@ def test_u03_a_pause_that_ended_judges_the_program_as_before(env, monkeypatch):
     assert entry["reasons"] == ["Finished: done, only its seal is owed; its sessions are quiet"]
 
 
-def test_u03_a_root_without_a_block_is_judged_as_before_and_program_core_is_not_asked(env, monkeypatch):
-    """§5.4: no block asks nothing; the finished program archives as before and Program Core's opener is never reached
-    for a pause. The same program holding the block moves forward instead (the ask that is not reached here)."""
-    import oc_meta
+def test_u03_a_root_without_a_block_is_judged_as_before_and_its_pause_is_never_read(env):
+    """§5.4: no block asks nothing; the finished program archives as before (pause_hold returns before any Program Core
+    pause read; its no-ask unit test is in test_oc_seal_status). The same program holding the block moves forward
+    instead."""
     env.wf.nodes["done"]["note"] = pause_note()
     assert run(env) == 0
     assert "DONE01" in sides(receipt(env))[0]                         # a block: the pause moves it forward
     env.wf.nodes["done"]["note"] = program_note()                     # no block: nothing to ask
-    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: pytest.fail("Program Core must not be asked"))
     assert run(env) == 0
     forward, archived = sides(receipt(env))
     assert "DONE01" in archived and "QUICK1" in archived and "DONE01" not in forward
+
+
+def test_the_carry_reads_room_programs_and_never_needs_known_cores(env):
+    """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; carry's known cores are Room's
+    inventory unioned with the seal ledger, and a dry run still plans the block."""
+    import asyncio
+    assert hasattr(cf.status, 'known_cores') is False
+    assert asyncio.run(cf.status.program_cores()) == set(env.known)
+    assert run(env) == 0
+    assert receipt(env)["plan"]["forward"]

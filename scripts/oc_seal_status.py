@@ -11,6 +11,8 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
   record missing* (Ask a Manager); on an archived root, *seal record lost* (Seal again); an archived note means an
   Unseal will refuse.
 - `unsealed()` discovers programs only through paginated Room.programs, never through a Library scan.
+- `room_programs()` is that one paginated Room inventory, shared by the archive, export, carry-forward and
+  Development-artifact readers; `program_cores()` is its core set.
 - `sealed_now()` reads Room.program's canonical lifecycle for resume refusals, warnings and `oc.sh view`.
 - `pause_hold()` is the one "is Dan's pause holding it?" answer for a script about to act on a program (the automatic
   seal, the old-session sweep, the daily notice's facts; U03 [ap:2UPBBM] §5.4): a root whose note holds no pause block
@@ -436,20 +438,17 @@ async def ancestors_of(wf, parent_id: str | None, memo: dict, limit: int = 12) -
 
 
 # @beacon[
-#   id=opc-history@oc_seal_status.unsealed,
+#   id=opc-history@oc_seal_status.room_programs,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=List unsealed programs from every page of Room.programs, carrying the same canonical execution pause lifecycle and revision into the status scan. Cards stars and Workflowy roots remain presentation inputs, not alternate inventories. Optional root caching matches Room revisions; unreadable Room inventory fails explicitly without a Library or Meta fallback. Ancestry filtering and seals-Dock warnings remain.,
+#   comment=Every program row Room's index holds, read one page at a time (limit 100, following its cursors) and refusing loudly on an error or unreadable typed coverage; the one canonical membership read behind unsealed and the archive, export, carry-forward and Development-artifact readers, with no Library, History or card fallback.,
 # ]
-async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_cache=None) -> dict:
-    """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}.
+async def room_programs(*, include_sealed: bool = False) -> dict[str, dict]:
+    """{core: Room programs row} from every page of Room.programs; unreadable Room refuses.
 
-    Room alone supplies membership, work state, pause and revision. The optional MARK is the opaque
-    base64 JSON {core: version} map. Only root reads live in the root cache, never judgments; a missing
-    or changed version is read again. Failure to read Room propagates to the CLI's existing failed-list
-    envelope, rather than silently discovering programs from History, stars or local cards.
+    ``include_sealed`` keeps sealed programs in the inventory (the export's nightly sweep); the status and seal
+    readers take the default, unsealed listing.
     """
-    from program_cards import ProgramCards
     from engine.room import Room
 
     def read_programs():
@@ -457,7 +456,8 @@ async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_ca
         try:
             rows, cursor = {}, None
             while True:
-                page = room.programs(limit=100, cursor=cursor, index_only=True)
+                page = room.programs(limit=100, cursor=cursor, index_only=True,
+                                     include_sealed=include_sealed)
                 if (page.get('ok') is not True or page.get('error')
                         or page.get('coverage', {}).get('store') not in (None, 'ok')
                         or page.get('coverage', {}).get('index') in ('absent', 'silent', 'unknown')):
@@ -472,7 +472,31 @@ async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_ca
         finally:
             room.store.close()
 
-    programs = await asyncio.to_thread(read_programs)
+    return await asyncio.to_thread(read_programs)
+
+
+async def program_cores(*, include_sealed: bool = False) -> set[str]:
+    """Every known program core, from the one paginated Room inventory read."""
+    return set(await room_programs(include_sealed=include_sealed))
+
+
+# @beacon[
+#   id=opc-history@oc_seal_status.unsealed,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=List unsealed programs from every page of Room.programs, carrying the same canonical execution pause lifecycle and revision into the status scan. Cards stars and Workflowy roots remain presentation inputs, not alternate inventories. Optional root caching matches Room revisions; unreadable Room inventory fails explicitly without a Library or Meta fallback. Ancestry filtering and seals-Dock warnings remain.,
+# ]
+async def unsealed(wf, under=(), *, seals_dock=None, changed_since=None, root_cache=None) -> dict:
+    """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}.
+
+    Room alone supplies membership, work state, pause and revision. The optional MARK is the opaque
+    base64 JSON {core: version} map. Only root reads live in the root cache, never judgments; a missing
+    or changed version is read again. Failure to read Room propagates to the CLI's existing failed-list
+    envelope, rather than silently discovering programs from History, stars or local cards.
+    """
+    from program_cards import ProgramCards
+
+    programs = await room_programs()
     cores = sorted(programs)
     live = {core: row.get('turn_live') for core, row in programs.items()}
     cards = ProgramCards().all(cores)

@@ -166,7 +166,7 @@ def live_directories() -> list[tuple[Path, str]]:
 #   id=oc_dev_artifacts@clone_evidence,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Read program-only clone evidence on demand: all program Docks plus Library-known archived roots; other unsealed Development artifacts claims; both runtimes' live CWDs; exact checkout paths named beneath the configured Project Maps. Missing evidence keeps clones without blocking the seal.,
+#   comment=Read program-only clone evidence on demand: all program Docks plus Room-known archived roots; other unsealed Development artifacts claims; both runtimes' live CWDs; exact checkout paths named beneath the configured Project Maps. Missing evidence keeps clones without blocking the seal.,
 # ]
 async def clone_evidence(wf, core, roots, clones, *, read_node, root_children) -> dict:
     """Prove the external parts of clone eligibility; Git preflight remains in worktrees_in."""
@@ -194,7 +194,7 @@ async def clone_evidence(wf, core, roots, clones, *, read_node, root_children) -
             raise ValueError("program Dock inventory unavailable")
         programs = {ap_core(d.get("name") or ""): d.get("description") or "" for d in docks
                     if oc_seal_status.parse_root(d.get("description"))["program"]}
-        for other in oc_seal_status.known_cores() - set(oc_seal_status.oc_seal_ledger.read()):
+        for other in (await oc_seal_status.program_cores()) - set(oc_seal_status.oc_seal_ledger.read()):
             if other != core and other not in programs:
                 _, programs[other] = await note(f"[ap:{other}]")
         for other, description in programs.items():
