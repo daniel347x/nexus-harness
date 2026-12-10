@@ -591,6 +591,8 @@ class MarkStore:
                    (entity_id, action, version, operation_id, _dump(payload), now))
 
     def _replace_note_parts(self, tx, note_id: int, parts, final_text: str, submitted: str) -> None:
+        """Replace the note's typed parts atomically: validated client parts while the words are the
+        submitted bytes, else a validated checksum envelope's own typed spans, else Dan's one part."""
         tx.execute("DELETE FROM mark_note_parts WHERE note_id=?", (note_id,))
         if parts is not None and final_text == submitted:
             for seq, part in enumerate(parts):
@@ -599,14 +601,30 @@ class MarkStore:
                            (note_id, seq, part["kind"], part["authorship_source"], part["text"],
                             _dump(part["source_refs"])))
         elif final_text != "":
-            tx.execute("INSERT INTO mark_note_parts(note_id, seq, kind, authorship_source, text, "
-                       "source_refs_json) VALUES (?,0,'dan','human_typed',?,'[]')", (note_id, final_text))
+            try:
+                from memory.note_parts import labelled
+            except Exception:  # noqa: BLE001 — the decomposition is an optimisation, never a failure
+                labelled = None
+            spans = None
+            if labelled is not None:
+                try:
+                    spans = labelled(final_text)
+                except Exception:  # noqa: BLE001 — an unreadable envelope is an ordinary manual note
+                    spans = None
+            if spans:
+                for seq, span in enumerate(spans):
+                    tx.execute("INSERT INTO mark_note_parts(note_id, seq, kind, authorship_source, text, "
+                               "source_refs_json) VALUES (?,?,?,'writer_structured',?,'[]')",
+                               (note_id, seq, span["kind"], span["text"]))
+            else:
+                tx.execute("INSERT INTO mark_note_parts(note_id, seq, kind, authorship_source, text, "
+                           "source_refs_json) VALUES (?,0,'dan','human_typed',?,'[]')", (note_id, final_text))
 
     # @beacon[
     #   id=opc-marks@MarkStore.put_note,
     #   slice_labels=opc-marks,opc-engine,
     #   kind=ast,
-    #   comment=The C8 note decision (unchanged, saved, merged, displaced, retry) with exact mark_history evidence and atomic mark_note_parts replacement in the caller's one mark transaction; expected_version is checked before any mutation.,
+    #   comment=The C8 note decision (unchanged, saved, merged, displaced, retry): a matching submission or base saves, a retried lost-reply candidate is displaced before any ordinary base-less save so it can never overwrite a later writer, and only a genuinely base-less save applies. Exact mark_history evidence and atomic mark_note_parts replacement run in the caller's one mark transaction; expected_version is checked before any mutation.,
     # ]
     def put_note(self, subject_kind: str, subject_id: str, *, text: str | None = None, parts=None,
                  captured: str | None = None, captured_sha256: str | None = None, base: str | None = None,
@@ -652,7 +670,7 @@ class MarkStore:
             else:
                 note_id = int(existing["id"])
                 new_version = int(existing["version"]) + 1
-                if compared_base is None or compared_base == current or submitted == current:
+                if submitted == current or (compared_base is not None and compared_base == current):
                     outcome, final_text, kept_vid = "saved", submitted, None
                     prior = {"text": current, "submitted": raw_submitted}
                     if base is not None:
@@ -662,6 +680,12 @@ class MarkStore:
                     outcome, final_text, kept_vid = "displaced", current, note_version_id(raw_submitted)
                     self._log_note_history(tx, entity_id, "retry", int(existing["version"]), operation_id,
                                            {"submitted": raw_submitted, "base": base, "current": current}, now)
+                elif compared_base is None:
+                    outcome, final_text, kept_vid = "saved", submitted, None
+                    prior = {"text": current, "submitted": raw_submitted}
+                    if base is not None:
+                        prior["base"] = base
+                    self._log_note_history(tx, entity_id, "put", int(existing["version"]), operation_id, prior, now)
                 else:
                     merged = merge_note_lines(compared_base, current, submitted)
                     if merged is not None:

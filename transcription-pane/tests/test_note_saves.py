@@ -182,9 +182,7 @@ class Pane:
         return route + '?key=' + key + '&versions=1'
 
     def versions(self, key=None):
-        """The kind's exact note versions: through its ?versions=1 route when it serves one, else its owning store."""
-        if self.channel == 'saved':  # ViewSavedKind serves note versions only through its store, not the route
-            return 200, self.backend.versions(key)
+        """The kind's exact note versions through its real ?versions=1 HTTP route."""
         return self.request(versions=True, key=key)
 
     def request(self, payload=None, *, key=None, actor='read', versions=False, raw_body=None, headers=None):

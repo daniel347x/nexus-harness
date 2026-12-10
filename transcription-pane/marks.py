@@ -200,7 +200,7 @@ class DocumentKind:
 #   id=opc-marks@ViewSavedKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Saved views are typed descriptors in the engine store: a save carries the root identity and render spec (whole:true) with an optional first note, a field-only save is one C8 note, and null unsaves the view without dropping it from recents. Exact versions come from mark_history; no trail or cursor is stored.,
+#   comment=Saved views are typed descriptors in the engine store: a save carries the root identity and render spec (whole:true) with an optional first note, a field-only save is one C8 note, and null unsaves the view without dropping it from recents. Exact versions come from mark_history through this kind's ?versions=1, a GET card may be posted back whole (its read-only viewId/saved/visited/noted fields are accepted and ignored), and no trail or cursor is stored.,
 # ]
 class ViewSavedKind(DocumentKind):
     """`view-saved`: View's saved views, keyed view:<view_id>, one per root.
@@ -214,12 +214,16 @@ class ViewSavedKind(DocumentKind):
 
     name, mark, forms = 'view-saved', 'view_saved', frozenset({'view'})
     NOTE_MAX = 16000  # the Edit Note window's own limit (note-editor.js LIMIT)
-    FIELDS = frozenset({'view_id', 'root_kind', 'root_ref', 'rootKind', 'rootRef', 'renderSpec', 'rootTitle',
-                        'rootDescription', 'note', 'device', 'whole'})
+    FIELDS = frozenset({'view_id', 'viewId', 'root_kind', 'root_ref', 'rootKind', 'rootRef', 'renderSpec',
+                        'rootTitle', 'rootDescription', 'note', 'device', 'whole', 'saved', 'visited', 'noted'})
     ROOT_KINDS = frozenset({'node', 'subtree', 'dock', 'group', 'parcel', 'estate'})
 
     def check(self, key, value, old, now):
-        """A typed descriptor save: whole:true consent, the view's root identity and its render spec."""
+        """A typed descriptor save: whole:true consent, the view's root identity and its render spec.
+
+        A card returned by GET may come back whole (Undo): its read-only projection fields (viewId,
+        saved, visited, noted) are accepted and only validated, never written over the stored row.
+        """
         if not isinstance(value, dict) or ('whole' in value and value['whole'] is not True):
             raise ValueError('a whole saved-view write takes whole:true')
         if set(value) - (self.FIELDS | note_saves.FIELDS):
@@ -231,6 +235,10 @@ class ViewSavedKind(DocumentKind):
             raise ValueError('a saved view needs root_kind and root_ref')
         if spec is not None and not isinstance(spec, dict):
             raise ValueError('a render spec is an object')
+        for field in ('saved', 'visited', 'noted'):
+            stamp = value.get(field)
+            if stamp is not None and (type(stamp) not in (int, float) or not math.isfinite(stamp)):
+                raise ValueError(f'a saved view {field} is an optional number')
         note = value.get('note')
         if note is not None and (not isinstance(note, str) or len(note) > self.NOTE_MAX):
             raise ValueError(f'a note is text of at most {self.NOTE_MAX} characters')
@@ -248,6 +256,15 @@ class ViewSavedKind(DocumentKind):
         """A stored descriptor, on read: the canonical typed shape only."""
         return (isinstance(value, dict) and value.get('root_kind') in self.ROOT_KINDS
                 and isinstance(value.get('root_ref'), str) and bool(value['root_ref']))
+
+    def note_versions(self, key):
+        """One saved view's exact C8 versions; ?versions=1 is served here like every note kind."""
+        try:
+            if entity(key) not in self.forms:
+                raise ValueError('view-saved keys are view:<view_id>')
+            return self.store.note_versions(key)
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
 
 
 
@@ -748,9 +765,12 @@ class ViewRootsKind(LegacyKind):
         if isinstance(args, Query):
             if set(args) - self.query_fields:
                 raise MarkError(400, 'schema', 'view-roots takes an optional rev=, key=<root key> or uncached=1')
-            if 'key' in args and not view_roots.KEY.fullmatch(args['key']):
-                raise MarkError(400, 'schema', 'a root key is required')
-            return args.get('key')
+            if 'key' in args:
+                try:
+                    return view_roots._bare_key(args['key'])
+                except ValueError as error:
+                    raise MarkError(400, 'schema', str(error)) from None
+            return None
         if isinstance(args, dict) and 'op' in args:
             return None  # the store's own op grammar, checked by ViewRoots.apply / describe
         return super().shard_of(args)
@@ -777,9 +797,7 @@ class ViewRootsKind(LegacyKind):
 
     def prepare(self, key, value, *, snapshot=False):
         self.form(key)
-        root = key[len('view:'):]
-        if not view_roots.KEY.fullmatch(root):
-            raise ValueError('a view:<root key> is required')
+        root = view_roots._bare_key(key)
         if value is None:
             return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root}, snapshot=snapshot)
         if not isinstance(value, dict):

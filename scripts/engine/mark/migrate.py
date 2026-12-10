@@ -420,7 +420,7 @@ def _prepare(store, settings, now):
         if key not in merged:
             merged[key] = {"view_id": legacy_view_id(root_kind, root_ref), "root_kind": root_kind,
                            "root_ref": root_ref, "render_spec": None, "root_title": None,
-                           "root_description": None, "saved": False, "saved_at": None,
+                           "root_description": None, "saved": False, "saved_at": None, "noted": None,
                            "saved_device": None, "last_opened_at": None, "last_device": None,
                            "created_at": None, "updated_at": None, "note_saved": "", "note_recent": ""}
             order.append(key)
@@ -437,6 +437,7 @@ def _prepare(store, settings, now):
             first = inner[0] if isinstance(inner, list) and inner and isinstance(inner[0], dict) else {}
             record["saved"] = True
             record["saved_at"] = _num(entry.get("saved"))
+            record["noted"] = _num(entry.get("noted"))
             record["saved_device"] = entry.get("device") if entry.get("device") in DEVICES else None
             record["root_title"] = _text(first.get("name"))
             record["root_description"] = _text(first.get("description"))
@@ -502,11 +503,17 @@ def _prepare(store, settings, now):
             record["root_kind"]: record["root_ref"]}
         views.append(record)
         if record["note_saved"]:
-            saved_at = record["saved_at"]
+            saved_at, noted = record["saved_at"], record["noted"]
+            fallback = saved_at if saved_at is not None else created_at
+            stamps = tuple(name for name, value in
+                           (("created_at", saved_at), ("updated_at", noted if noted is not None else saved_at))
+                           if value is not None)
+            if noted is not None:
+                stamps += ("noted_at",)
             notes.append(_note("view_saved", record["view_id"], record["note_saved"],
-                               created_at=saved_at if saved_at is not None else created_at,
-                               updated_at=saved_at if saved_at is not None else created_at,
-                               exact=("created_at", "updated_at") if saved_at is not None else ()))
+                               created_at=fallback,
+                               updated_at=noted if noted is not None else fallback,
+                               noted_at=noted, exact=stamps))
         if record["note_recent"]:
             recent_root = next((raw for raw in (roots_doc or {}).get("roots") or []
                                 if isinstance(raw, dict) and isinstance(raw.get("key"), str)
@@ -636,16 +643,15 @@ def _prepare(store, settings, now):
             kind, entity_key = document.get("kind"), document.get("entityKey")
             if not isinstance(kind, str) or not isinstance(entity_key, str):
                 raise MarkParityError(f"{path}: recovery evidence has no kind or entityKey")
-            if kind in ("view-saved", "view-roots") and entity_key.startswith("view:"):
+            if kind in ("view-saved", "view-roots"):
                 root_kind, root_ref = parse_legacy_view_key(entity_key)
                 view_id = legacy_view_id(root_kind, root_ref)
                 entity_id = ("view_saved:" if kind == "view-saved" else "view_recent:") + view_id
-            elif kind == "session":
-                entity_id = "session:" + (entity_key[len("session:"):]
-                                          if entity_key.startswith("session:") else entity_key)
-            elif kind == "item":
-                entity_id = "turn:" + (entity_key[len("item:"):]
-                                       if entity_key.startswith("item:") else entity_key)
+            elif kind in ("session", "item"):
+                try:
+                    entity_id = to_canonical(entity_key)
+                except MarkAddressError as error:
+                    raise MarkParityError(f"{path}: {error}") from None
             else:
                 raise MarkParityError(f"{path}: unknown recovery kind {kind!r}")
             operation_id = document.get("operationId")
@@ -670,13 +676,21 @@ def _tag_list(entry, key):
 
 
 def _body_text(favorites: Path, wire, body):
-    """The exact captured body bytes and their SHA-256, from the file or its hash-matched unreadable copy."""
+    """The exact captured body bytes and their SHA-256, from the file or its hash-matched unreadable copy.
+
+    A legacy entry names its body either ``bodies/<name>`` (the pinned fixture shape) or a bare
+    ``<name>`` under ``bodies/`` (the baseline item_stars writer); both resolve, and a traversal or
+    absolute path is refused before any file is touched.
+    """
     name = body.get("file")
     expected = body.get("sha256")
     if not isinstance(name, str) or not isinstance(expected, str):
         raise MarkParityError(f"item-favorites: {wire} has no body file and sha256")
-    candidates = [favorites / name]
-    for candidate in (favorites / "bodies").glob(Path(name).name + ".unreadable-*"):
+    relative = Path(name)
+    if not name or relative.is_absolute() or ".." in relative.parts:
+        raise MarkParityError(f"item-favorites: {wire} has an unsafe body file: {name!r}")
+    candidates = [favorites / name, favorites / "bodies" / name]
+    for candidate in (favorites / "bodies").glob(relative.name + ".unreadable-*"):
         candidates.append(candidate)
     for candidate in candidates:
         try:

@@ -1179,6 +1179,7 @@
       if(typeof capture.base==='string')body.base=capture.base;
       if(typeof capture.operationId==='string' && capture.operationId)body.operationId=capture.operationId;
       if(capture.retry===true)body.retry=true;
+      if(Array.isArray(capture.parts) && capture.parts.length)body.parts=capture.parts;
       return body;
     }
     async function saveSessionNote(key,textOrCapture) {

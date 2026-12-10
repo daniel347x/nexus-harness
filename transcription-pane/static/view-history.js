@@ -18,6 +18,7 @@
 // the other device paints the same root; the list's All ⇄ ★ Saved switch shows them.
 const opcViewHistory = (() => {
   const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 256, DESC_MAX = 256, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
+  const VIEW_TRAILS_MAX = 30;  // per-view local trails kept on this device, most recently written first
   // Presentation is shorter than stored metadata: filtering still sees the whole available name/description.
   const METADATA_DESC_MAX = 320;
   const OUTER_BYTES = 120 * 1024, NOTE_MAX = 16000, SAVE_MS = 700, SAVED_NOTE_MAX = NOTE_MAX, UNDO_MS = 10000;
@@ -67,6 +68,38 @@ const opcViewHistory = (() => {
     const kind = HOW[entry.how] ? entry.how : 'node';
     return {root_kind: kind, root_ref: entry.handle == null ? null : String(entry.handle), render_spec: {[kind]: entry.handle},
       root_title: entry.name || null, root_description: entry.description || null};
+  }
+  // One inner-history entry from a typed descriptor alone (a Recent-roots card, a saved view, or an `opened`
+  // answer with no server trail). Group/parcel/estate (and tag/symbol/lens specs) rebuild a pick entry whose
+  // selection is the verbatim renderSpec; node/subtree/dock rebuild a handle root. cleanEntry(..., true) and
+  // glimpse.js render replay it exactly as the picker's own entries.
+  function entryFromDescriptor(value, fallbackKey) {
+    if (!value || typeof value !== 'object') return null;
+    const kind = value.root_kind || value.rootKind || null;
+    const ref = value.root_ref ?? value.rootRef ?? null;
+    const title = value.rootTitle ?? value.root_title ?? value.root?.name ?? null;
+    const description = value.rootDescription ?? value.root_description ?? value.root?.description ?? null;
+    const name = typeof title === 'string' && title.trim() ? middle(title, NAME_MAX) : null;
+    const note = str(description, METADATA_DESC_MAX);
+    const spec = value.renderSpec ?? value.render_spec ?? null;
+    const object = spec && typeof spec === 'object' && !Array.isArray(spec) ? spec : null;
+    const specHandle = object ? ['node', 'subtree', 'dock'].find(key => typeof object[key] === 'string') : null;
+    const pickish = kind === 'group' || kind === 'parcel' || kind === 'estate'
+      || (!!object && !specHandle && (!!object.tags || !!object.symbols || !!object.group || !!object.group_id
+        || !!object.group_name || object.kind === 'estate' || !!object.lens));
+    if (pickish && object) {
+      const pick = kind === 'group' || object.group || object.group_id || object.group_name ? 'group'
+        : kind === 'estate' || object.kind === 'estate' ? 'estate' : 'parcel';
+      const label = typeof title === 'string' && title.trim() ? middle(title, NAME_MAX)
+        : parcelName(object) || (ref == null ? null : String(ref)) || fallbackKey || null;
+      if (!label) return null;
+      return {id: 0, root: true, kind: 'pick', pick, selection: {kind: pick === 'group' ? 'parcel' : pick, value: object, label: str(label, NAME_MAX)},
+        label: str(label, NAME_MAX), from: 'view', name, description: note};
+    }
+    const how = kind === 'node' || kind === 'subtree' || kind === 'dock' ? kind : 'node';
+    const handle = typeof ref === 'string' && ref.trim() ? ref : specHandle ? object[specHandle] : null;
+    if (!handle) return null;
+    return {id: 0, root: true, kind: 'node', how, handle: String(handle), name: name, description: note, from: 'view'};
   }
   // A node's full Workflowy name, tags and all: the daemon's first row where it sent rows, else the Markdown's first heading
   // (a node render starts "# ‹its whole name›").
@@ -172,7 +205,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server), while a bare old record upgrades in place on read. Saved views paint from typed descriptors with no server trail and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts.,
+    //   comment=Owns View's inner history, shared Recent roots, saved views and the name-first header. Recent and saved roots are the server's opaque view:<view_id>; the back/forward trail lives only in this device's typed localStorage view_trail wrapper (no entries/cursor ever reaches the server) and each root also keeps its own copy under <storageKey>:view:<vid> in a 30-entry LRU, so switching roots restores that root's digging. A bare old record upgrades in place on read. Saved views and typed Recent cards paint from descriptors with no server trail (group/parcel/estate rebuild their pick selection from renderSpec) and their note ops ride the opaque key. Snapshot and restore carry the local trail through a report's frame navigation; saved doors keep their opening-only mode and cards keep whole Markdown notes with 256-character name/description cuts.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -247,9 +280,11 @@ const opcViewHistory = (() => {
       return outer.list.find(c => c.key === key || rootKey(c.root) === key || sameRootRef(c, descriptorFromRoot(first))) || null;
     }
     const sameCardKey = (a, b) => !!a && !!b && (a.key === b.key || !!(a.root && b.root && rootKey(a.root) === rootKey(b.root)));
-    function localTrail(vid) {
+    const viewTrailKey = vid => storageKey && vid ? storageKey + ':view:' + vid : null;
+    const viewTrailIndexKey = () => storageKey ? storageKey + ':views' : null;
+    function parseTrail(raw, vid) {
+      if (!raw) return null;
       try {
-        const raw = storage()?.getItem(storageKey); if (!raw) return null;
         const parsed = JSON.parse(raw);
         if (parsed?.schema_version === 1 && parsed?.record_kind === 'view_trail' && Array.isArray(parsed?.payload?.entries)) {
           const id = String(parsed.record_id || '').replace(/^view:/, '');
@@ -262,8 +297,29 @@ const opcViewHistory = (() => {
       } catch (_) { /* no readable local trail */ }
       return null;
     }
+    // This device's trails: the active tab's typed view_trail wrapper under storageKey (restore()/sync()) and,
+    // when the opaque view id is known, that root's own copy under storageKey:view:<vid>. The server never sees
+    // entries or cursor; the per-view copy keeps root A's digging when another root is shown.
+    function localTrail(vid) {
+      if (!vid) return null;
+      try {
+        return parseTrail(storage()?.getItem(viewTrailKey(vid)), vid) || parseTrail(storage()?.getItem(storageKey), vid);
+      } catch (_) { return null; }
+    }
     // ---- storage: bounded, validated on the way in; a failure only costs the history, never the page
     const wire = e => ({...e, lookup: e.lookup === 'pending' ? 'pending' : e.lookup || null});
+    // The per-view copies are bounded to VIEW_TRAILS_MAX most recently written roots on this device.
+    function keepViewTrail(vid, text) {
+      const store = storage(), key = viewTrailKey(vid); if (!store || !key) return;
+      try {
+        store.setItem(key, text);
+        let order = [];
+        try { const kept = JSON.parse(store.getItem(viewTrailIndexKey()) || '[]'); order = Array.isArray(kept) ? kept.filter(isOpaqueViewId) : []; } catch (_) { order = []; }
+        order = [vid, ...order.filter(id => id !== vid)];
+        for (const stale of order.slice(VIEW_TRAILS_MAX)) { try { store.removeItem(viewTrailKey(stale)); } catch (_) { /* a stale copy costs nothing */ } }
+        store.setItem(viewTrailIndexKey(), JSON.stringify(order.slice(0, VIEW_TRAILS_MAX)));
+      } catch (_) { /* a full or blocked storage keeps this page's history only */ }
+    }
     // This device's View trail, in this browser only (Architecture §3.7 item 5): the typed view_trail wrapper over the
     // same bounded inner history. The server never sees entries or cursor.
     function save() {
@@ -278,6 +334,7 @@ const opcViewHistory = (() => {
           wrapper.payload.entries.splice(1, 1); wrapper.payload.cursor = Math.max(0, wrapper.payload.cursor - 1); text = JSON.stringify(wrapper);
         }
         store.setItem(storageKey, text); state.stored = text;
+        if (isOpaqueViewId(state.viewId)) keepViewTrail(state.viewId, text);
       } catch (_) { /* a full or blocked storage keeps the history for this page only */ }
     }
     function cleanEntry(e, first) {
@@ -415,11 +472,11 @@ const opcViewHistory = (() => {
       if (!c || typeof c !== 'object' || typeof c.key !== 'string' || !c.key || c.key.length > 80) return null;
       const key = c.key.startsWith('view:') && isOpaqueViewId(c.key.slice(5)) ? c.key.slice(5) : c.key;
       const viewId = opaqueIdOf({...c, key}), kind = c.root_kind || c.rootKind || null;
-      // The typed descriptor is the card now: a listed root from mark_views may carry no server trail at all.
-      let first = cleanEntry({...(c.root && typeof c.root === 'object' ? c.root : {}), id: 0}, true);
-      if (!first) first = cleanEntry({id: 0, root: true, kind: kind || 'node', how: kind && HOW[kind] ? kind : 'node',
-        handle: c.root_ref || c.rootRef || key, name: c.rootTitle || c.root_title || c.root?.name || c.root_ref || key,
-        description: c.rootDescription || c.root_description || c.root?.description || ''}, true);
+      // The typed descriptor is the card now: a listed root from mark_views may carry no server trail at all,
+      // and a group/parcel/estate root must rebuild its pick selection from the renderSpec, not a handle.
+      let first = kind === 'group' || kind === 'parcel' || kind === 'estate' ? entryFromDescriptor(c, key) : null;
+      if (!first) first = cleanEntry({...(c.root && typeof c.root === 'object' ? c.root : {}), id: 0}, true);
+      if (!first) first = entryFromDescriptor(c, key);
       if (!first) return null;
       const count = Number.isSafeInteger(c.count) && c.count > 0 ? Math.min(c.count, MAX_ENTRIES) : 1;
       const brief = e => e && typeof e === 'object' && typeof e.handle === 'string' && e.handle.trim() ? {handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)} : null;
@@ -549,7 +606,8 @@ const opcViewHistory = (() => {
         if (outer.dirty) { outer.dirty = false; queueSave(); }
       });
     }
-    // A card picked from the list: that root's whole inner history, at its cursor, rendered.
+    // A card picked from the list: that root's whole inner history, at its cursor, rendered. A typed descriptor
+    // with no server trail opens at this device's own trail for the root, else at the card itself.
     async function select(key) {
       const first = root(), vid = isOpaqueViewId(key) ? key : activeViewId(key);
       if (first && (rootKey(first) === key || (vid && state.viewId === vid))) { closeRoots(); return true; }
@@ -558,8 +616,13 @@ const opcViewHistory = (() => {
       const reply = await writeOuter({op: 'open', key: vid ? 'view:' + vid : key, ...(device ? {device} : {})});
       if (outer.opening === key) outer.opening = null;
       const opened = reply?.data?.opened;
-      if (!opened || !Array.isArray(opened.entries)) { paintOuter(); return false; }
-      return adopt(opened);
+      if (!opened) { paintOuter(); return false; }
+      const openedId = isOpaqueViewId(opened.key) ? opened.key : opaqueIdOf(opened) || vid || key;
+      let trail = localTrail(openedId);
+      if (!trail && Array.isArray(opened.entries) && opened.entries.length) trail = {entries: opened.entries, cursor: opened.cursor};
+      if (!trail) { const entry = entryFromDescriptor(opened, openedId); if (entry) trail = {entries: [entry], cursor: 0}; }
+      if (!trail) { outer.error = 'That root could not be read back.'; paintOuter(); return false; }
+      return adopt({...opened, entries: trail.entries, cursor: trail.cursor});
     }
     function adopt(opened) {
       const entries = opened.entries.slice(0, MAX_ENTRIES), first = cleanEntry(entries[0], true);
@@ -632,7 +695,7 @@ const opcViewHistory = (() => {
         // The editor (including background RA&S) keeps this key and passes its captured edit, not the later current root.
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: noteKey,
           context: noteSubject(t.title, null, card),
-          save: (text, capture) => saveNote({key, text: capture?.text ?? text, base: capture?.base, operationId: capture?.operationId, retry: capture?.retry, fromEditor: true}),
+          save: (text, capture) => saveNote({key, text: capture?.text ?? text, base: capture?.base, operationId: capture?.operationId, retry: capture?.retry, parts: capture?.parts, fromEditor: true}),
           versions});
       }
       outer.editing = {key, text: card.note || '', base: card.note || ''}; paintPanel(true);
@@ -654,8 +717,9 @@ const opcViewHistory = (() => {
       if (editing.unacked && editing.unacked.text === text) return {operationId: editing.unacked.operationId, retry: true};
       return {operationId: rootOperationId(), retry: false};
     }
-    function noteFields(text, base, operation) {
-      return {text, ...(typeof base === 'string' ? {base} : {}), operationId: operation.operationId, ...(operation.retry ? {retry: true} : {})};
+    function noteFields(text, base, operation, parts) {
+      return {text, ...(typeof base === 'string' ? {base} : {}), operationId: operation.operationId,
+        ...(operation.retry ? {retry: true} : {}), ...(Array.isArray(parts) && parts.length ? {parts} : {})};
     }
     function editorResult(data) {
       const result = {ok: true};
@@ -674,7 +738,7 @@ const opcViewHistory = (() => {
         if (!now) { paintPanel(); return false; }
         const text = editing.text, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
         editing.submission = submission;  // only the latest issued Save owns settlement of this edit
-        const ok = await saved.set(vkey, noteFields(text, typeof editing.base === 'string' ? editing.base : (now.note || ''), operation));
+        const ok = await saved.set(vkey, noteFields(text, typeof editing.base === 'string' ? editing.base : (now.note || ''), operation, editing.parts));
         const arrived = ok || (typeof saved.received === 'function' ? saved.received() !== false : true);
         if (!arrived) editing.unacked = {operationId: operation.operationId, text};
         else if (editing.unacked?.operationId === operation.operationId) editing.unacked = null;
@@ -686,14 +750,14 @@ const opcViewHistory = (() => {
         return !!ok;
       }
       // Capture this Save before any await; the inline input listener can keep changing the edit object meanwhile.
-      const {key, text} = editing, fromEditor = editing.fromEditor === true, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
+      const {key, text, parts} = editing, fromEditor = editing.fromEditor === true, operation = operationFor(editing, text), submission = {operationId: operation.operationId, text};
       if (!fromEditor) editing.submission = submission;  // only the latest issued Save owns settlement of this edit
       const base = typeof editing.base === 'string' ? editing.base : (fromEditor ? undefined : '');
       // Enqueue listing and note together before yielding: a later Save cannot overtake this note while listing waits.
       // The note rides on the opaque view key; the local trail never does.
       if (root() && rootKey(root()) === key && !listedRoot()) void visit(root());
       const vid = await viewIdNow(key), wire = vid ? 'view:' + vid : key;
-      const reply = await writeOuter({op: 'note', key: wire, ...noteFields(text, base, operation)});
+      const reply = await writeOuter({op: 'note', key: wire, ...noteFields(text, base, operation, parts)});
       const received = replyArrived(reply);
       if (!fromEditor) {
         if (!received) editing.unacked = {operationId: operation.operationId, text};
@@ -838,11 +902,11 @@ const opcViewHistory = (() => {
     function savedCard(key, value) {
       const entries = Array.isArray(value?.entries) ? value.entries.slice(0, MAX_ENTRIES) : [];
       const kind = value?.root_kind || value?.rootKind || 'node';
-      // A typed opaque descriptor (mark_views) paints its root from root_kind/root_ref/rootTitle with no server trail.
-      let first = cleanEntry({...(entries[0] && typeof entries[0] === 'object' ? entries[0] : {}), id: 0}, true);
-      if (!first) first = cleanEntry({id: 0, root: true, kind, how: HOW[kind] ? kind : 'node',
-        handle: value?.root_ref || value?.rootRef || key, name: value?.rootTitle || value?.root_title || value?.root?.name || value?.root_ref || key,
-        description: value?.rootDescription || value?.root_description || value?.root?.description || ''}, true);
+      // A typed opaque descriptor (mark_views) paints its root from root_kind/root_ref/rootTitle with no server
+      // trail; group/parcel/estate rebuild the pick from renderSpec instead of flattening to a node handle.
+      let first = kind === 'group' || kind === 'parcel' || kind === 'estate' ? entryFromDescriptor(value, key) : null;
+      if (!first && entries.length) first = cleanEntry({...(entries[0] && typeof entries[0] === 'object' ? entries[0] : {}), id: 0}, true);
+      if (!first) first = entryFromDescriptor(value, key);
       if (!first) return null;
       const count = entries.length || 1, cursor = entries.length && Number.isSafeInteger(value.cursor) ? Math.min(Math.max(0, value.cursor), count - 1) : 0;
       const brief = e => e && typeof e === 'object' && typeof e.handle === 'string' && e.handle.trim() ? {handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)} : null;
@@ -862,11 +926,15 @@ const opcViewHistory = (() => {
     async function trailOf(card) {
       if (card.here) { const snap = snapshot(); return snap ? {entries: snap.entries, cursor: snap.cursor} : null; }
       const vid = isOpaqueViewId(card.key) ? card.key : card.viewId || null;
+      const local = localTrail(vid || card.key);
+      if (local) return local;
       let reply = null;
       try { reply = await roots?.get?.(vid ? 'view:' + vid : card.key); } catch (_) { reply = null; }
       const opened = reply?.data?.opened;
-      return opened && Array.isArray(opened.entries) && opened.entries.length
-        ? {entries: opened.entries, cursor: Number.isSafeInteger(opened.cursor) ? opened.cursor : 0} : null;
+      if (opened && Array.isArray(opened.entries) && opened.entries.length)
+        return {entries: opened.entries, cursor: Number.isSafeInteger(opened.cursor) ? opened.cursor : 0};
+      const entry = entryFromDescriptor(opened || card, vid || card.key);
+      return entry ? {entries: [entry], cursor: 0} : null;
     }
     // @beacon[
     //   id=opc-pane@viewSavedStar,
@@ -926,7 +994,9 @@ const opcViewHistory = (() => {
     function undoUnstar() {
       const undo = views.undo; if (!undo) return Promise.resolve(false);
       views.undo = null; clearTimeout(views.undoTimer); paintUndo();
-      const {entries: _entries, cursor: _cursor, ...value} = undo.value || {};  // never a server trail
+      // Never a server trail, and never GET's read-only projections: restore only the descriptor and its note.
+      const {entries: _entries, cursor: _cursor, viewId: _viewId, view_id: _view_id, saved: _saved, visited: _visited,
+        noted: _noted, root: _root, ...value} = undo.value || {};
       return saved.set(undo.key, {...value, whole: true});
     }
     // Unstarred · Undo, above the list for ten seconds.
@@ -973,7 +1043,7 @@ const opcViewHistory = (() => {
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey, versions,
           context: noteSubject(t.title, savedTrail(vid, value)),
           save: async (text, capture) => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved');
-            const fields = capture && typeof capture.text === 'string' ? noteFields(capture.text, capture.base, {operationId: capture.operationId, retry: capture.retry === true})
+            const fields = capture && typeof capture.text === 'string' ? noteFields(capture.text, capture.base, {operationId: capture.operationId, retry: capture.retry === true}, capture.parts)
               : noteFields(text, now.note || '', operationFor({}, text));
             const ok = await saved.set(vkey, fields);
             if (!ok) {
@@ -1515,6 +1585,6 @@ const opcViewHistory = (() => {
       saved: {star: starRoot, save: saveView, unstar: unstarSaved, undo: undoUnstar, open: openSaved, note: noteSaved, cards: savedCards, show: setShow, views},
       metadataSettled: () => outer.describing || Promise.resolve()};
   }
-  return Object.freeze({create, handleKey, shortHandle, rootKey, nameFrom, descriptionFrom, descriptionLine, middle, parcelName, cleanPosition, whenText, depthOf, MAX_ENTRIES, NAME_MAX, TITLE_MAX, DESC_MAX, STORE_MAX});
+  return Object.freeze({create, handleKey, shortHandle, rootKey, nameFrom, descriptionFrom, descriptionLine, middle, parcelName, entryFromDescriptor, cleanPosition, whenText, depthOf, MAX_ENTRIES, NAME_MAX, TITLE_MAX, DESC_MAX, STORE_MAX});
 })();
 globalThis.opcViewHistory = opcViewHistory;

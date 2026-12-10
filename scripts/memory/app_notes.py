@@ -326,6 +326,16 @@ def _structured_partition(note):
     parts = note.parts
     if not isinstance(parts, list) or not parts:
         return None
+    first = parts[0]
+    # A single human_typed "dan" part is only a genuine manual note when it carries no writer
+    # scaffold: a label line or envelope means the page saved generated prose as one part, so the
+    # note must go through note_parts.labelled/classify and verification instead of auto-L1.
+    if (len(parts) == 1 and isinstance(first, dict) and first.get("kind") == "dan"
+            and first.get("authorship_source") == "human_typed"
+            and isinstance(first.get("text"), str)
+            and any(marker in first["text"] for marker in ("**Dan's words:**", "**Topic summary:**",
+                                                           "**Opening overview:**", "<!-- app-note-parts:v1"))):
+        return None
     spans, cursor = [], 0
     for part in parts:
         if not isinstance(part, dict):

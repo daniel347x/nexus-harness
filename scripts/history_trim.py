@@ -2508,9 +2508,9 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
     settings = settings or oc_history_settings.load()
     sources, host = sources or history.Sources(), host or HostConnection(host_socket())
     if pins is None:
-        # The executor reads Room.marks itself, so a trim is never planned from JSON or MarkStore.
-        room_standing = _room_pins()
-        pins = SimpleNamespace(standing=lambda: room_standing)
+        # The executor reads Room.marks through this function on every plan and per-conversation
+        # replan, so a Keep written after the trim started is observed rather than frozen.
+        pins = SimpleNamespace(standing=_room_pins)
     run_lock = ExitStack()   # serialize trim executors; capture has separate admission and per-key publication
     if not dry_run and not lock_held:
         run_lock.enter_context(history.history_lock(settings, 'prune', wait_seconds=history.HISTORY_LOCK_WAIT_SECONDS))

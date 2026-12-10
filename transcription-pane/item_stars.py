@@ -113,7 +113,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one ☆ store over the engine's mark tables: stars are mark_marks(kind='star') on canonical turn subjects and the saved copy is mark_notes('turn').captured with its sha256, so body() verifies the exact captured bytes and never reads a bodies/ file. Star is idempotent, unstar retains the row whole, re-star restores it, and a note save is one C8 mark transaction. Active stars and noted retained entries page on the store's own revision.,
+#   comment=The one ☆ store over the engine's mark tables: stars are mark_marks(kind='star') on canonical turn subjects and the saved copy is mark_notes('turn').captured with its sha256, so body() verifies the exact captured bytes and never reads a bodies/ file; only turn: subjects are indexed, so program and session stars never appear in the item list. Star is idempotent, unstar retains the row whole, and re-star either restores a retained row inside the batch (captured body and note untouched) or captures once; a note save is one C8 mark transaction. Active stars and noted retained entries page on the store's own revision.,
 # ]
 class ItemStars:
     """☆ stars over the one engine store: mark_marks('star') + mark_notes('turn', captured=…)."""
@@ -152,10 +152,10 @@ class ItemStars:
         return f"{marks.revision('item-favorites')}.{marks.revision('turn')}"
 
     def _index(self, marks):
-        """(active entries, retained entries) keyed by wire item key, notes included."""
+        """(active entries, retained entries) keyed by wire item key, notes included; only turn subjects."""
         notes = {row.subject_id: row for row in marks.list_notes('turn')}
         active, retained = {}, {}
-        for row in marks.list_marks('star', include_cleared=True):
+        for row in marks.list_marks('star', subject_range=('turn:', 'turn;'), include_cleared=True):
             key = _wire(row.subject)
             entry = self._entry(row, notes.get(row.subject[len('turn:'):]))
             if row.cleared_at is None:
@@ -267,10 +267,14 @@ class ItemStars:
         saved = {}
         with mark_document.open_marks(self.clock) as marks:
             def commit(store):
-                # Another request may have saved it while this one captured; the first exact entry stands.
-                active_row = store.get_mark(subject, 'star')
-                if active_row is not None:
-                    saved['row'], saved['how'] = active_row, 'existing'
+                # A row another request wrote while this one captured is authoritative: a live star is
+                # that exact entry, and a retained row is restored whole, never re-captured.
+                existing_row = store.get_mark(subject, 'star', include_cleared=True)
+                if existing_row is not None:
+                    if existing_row.cleared_at is None:
+                        saved['row'], saved['how'] = existing_row, 'existing'
+                    else:
+                        saved['row'], saved['how'] = store.set_mark(subject, 'star', preserve_set_at=True), 'restored'
                     saved['note'] = store.get_note('turn', note_id)
                     return
                 saved['row'] = store.set_mark(subject, 'star', meta=dict(fields))

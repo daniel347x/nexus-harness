@@ -104,11 +104,25 @@ def _root(value):
     return copy.deepcopy(value)
 
 
+def _bare_key(raw):
+    """One root key with at most one leading ``view:`` stripped; ValueError unless it matches KEY.
+
+    The browser and the marks layer may name a root either ``vw_…`` or ``view:vw_…`` (and a legacy
+    page still names ``node:ap:…``); the store itself always works with the bare key.
+    """
+    if not isinstance(raw, str):
+        raise ValueError('a root key is required')
+    text = raw[len('view:'):] if raw.startswith('view:') else raw
+    if not KEY.fullmatch(text):
+        raise ValueError('a root key is required')
+    return text
+
+
 # @beacon[
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. Visit open note remove and limit each run in one mark transaction; older noted roots stay, and no trail, Library document or lock is read or written.,
+#   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. read apply and note_versions accept both vw_… and view:vw_… keys; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction. Older noted roots stay, and no trail, Library document or lock is read or written.,
 # ]
 class ViewRoots:
     """Recent roots and their notes for every View page, in the one engine store."""
@@ -166,10 +180,9 @@ class ViewRoots:
         return out
 
     def read(self, key=None, *, snapshot=False):
-        """The list; with a key, also that root's card as `opened`, changing nothing. snapshot pairs the list
-        with its revision."""
-        if key is not None and not (isinstance(key, str) and KEY.fullmatch(key)):
-            raise ValueError('a root key is required')
+        """The list; with a key, also that root's card as `opened`, changing nothing. Both ``vw_…`` and
+        ``view:vw_…`` are accepted. snapshot pairs the list with its revision."""
+        key = _bare_key(key) if key is not None else None
         with mark_document.open_marks(self.clock) as marks:
             revision = self._revision(marks)
             out = self._listed(marks, key)
@@ -221,7 +234,17 @@ class ViewRoots:
             if not OPS[op] <= fields or fields - OPS[op] - OPTIONAL.get(op, set()):
                 raise ValueError(op + ' takes exactly ' + ', '.join(sorted(OPS[op] | OPTIONAL.get(op, set()))))
         key = args.get('key')
-        if 'key' in OPS[op] and not (isinstance(key, str) and KEY.fullmatch(key)):
+        if key is not None:
+            key = _bare_key(key)
+            args = {**args, 'key': key}
+        if op == 'visit':
+            # A descriptor-only visit (root_kind + root_ref, or a legacy root object) is the browser's
+            # normal form; a legacy {op: 'visit', key, root} keeps working too.
+            if key is None and not (isinstance(args.get('root'), dict)
+                                    or (isinstance(args.get('root_kind'), str)
+                                        and isinstance(args.get('root_ref'), str))):
+                raise ValueError('a visit needs a root key, root_kind and root_ref, or a root object')
+        elif op != 'limit' and not key:
             raise ValueError('a root key is required')
         device = args.get('device')
         if device is not None and device not in DEVICES:
@@ -270,9 +293,10 @@ class ViewRoots:
     # ------------------------------------------------------------------ versions and metadata
 
     def note_versions(self, key):
-        """This root's exact C8 versions from mark_history; no recovery folder."""
-        view_id = key[len('view:'):] if isinstance(key, str) and key.startswith('view:') else key
-        if not isinstance(view_id, str) or not VIEW_ID.fullmatch(view_id):
+        """This root's exact C8 versions from mark_history; no recovery folder. Both ``vw_…`` and
+        ``view:vw_…`` are accepted."""
+        view_id = _bare_key(key)
+        if not VIEW_ID.fullmatch(view_id):
             raise ValueError('a root key is required')
         with mark_document.open_marks(self.clock) as marks:
             return marks.note_versions('view_recent', view_id)

@@ -434,7 +434,7 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable.,
+#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable, and a typed WriterResult reply keeps its note_parts beside the unchanged text.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     """One stateless call, plus one catalog-confirmed cold-model replay; no session or agent turn."""
@@ -499,9 +499,13 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
                    and row.get('enabled') is True for row in catalog):
                 break
             time.sleep(min(0.25, max(0, deadline - clock())))
-    return {'text': text, 'model': model, 'effort': effort, 'account': None,
-            'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
-            'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',
-                      'stateless': True, 'tools': 0, 'mcpServers': 0, 'system': 'combined prompt',
-                      'modelEvidence': 'requested', 'usageAvailable': False,
-                      'cancellation': 'no native cancellation receipt; server completion after disconnect is unknown'}}
+    reply = {'text': text, 'model': model, 'effort': effort, 'account': None,
+             'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
+             'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',
+                       'stateless': True, 'tools': 0, 'mcpServers': 0, 'system': 'combined prompt',
+                       'modelEvidence': 'requested', 'usageAvailable': False,
+                       'cancellation': 'no native cancellation receipt; server completion after disconnect is unknown'}}
+    typed = _parse_writer_result(text)
+    if typed is not None:  # Additive only: the reply's own text and route evidence stay intact.
+        reply.update(typed)
+    return reply
