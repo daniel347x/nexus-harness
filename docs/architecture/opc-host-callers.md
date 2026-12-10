@@ -183,6 +183,17 @@ browser page, archive child or keeper has its own budget and cursor.
 | Neon native hooks, `agy_hooks.main` | `antigravity _hook` and, unless duplicate response owner, `_hook_emitted` | Native hook events; ordinarily two host calls per invocation, no polling interval | No model activity means no event traffic, except late native callbacks |
 | Neon context MCP, `agy_context_mcp.handle` | `antigravity context` | One host call per explicit bound `context_status` tool request | An idle MCP process is not a polling process |
 
+W1-F3 retires the remaining ordinary host-context callers. `engine.switchboard.checks.context_of` reads
+`card/1.context` through `oc_ask.context_reading` with zero live Claude host RPC and no `facts['context']` side
+copy; `oc_claude.info` and `oc_agy.info` read `Room._session_data` for ordinary context and neutral
+`prompt_drift`; `oc_preflight` asks `Room.active_conductor_blocker` instead of private `oc_agy.state` /
+`oc_agy.socket_occupied` / `oc_claude.status` probes; `oc_launch` deletes `agy_busy_rows` /
+`claude_busy_rows` / `stopped_background_warning`; and `claude_live.py` reads the one card/Room `context`
+carrier (`_learn_windows`, `_host_context_windows` and `context_readout_for_uuid` deleted), so both
+`lastContext` and `contextReadout` refresh from a coalesced `session.context` with zero `_fill()` refill.
+Host-internal `agy_cards.body['context']` (MCP `context_status`), `oc_agy --diagnostics` and
+`oc_claude.context_of` remain explicit host-fresh reads.
+
 ### After P3 W2.1 to W2.3 the App makes zero host `state` polls and zero idle events reads
 
 With one visible desktop page (`sessions.js` + `app.js`) and one visible phone page

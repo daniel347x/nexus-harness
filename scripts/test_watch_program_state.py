@@ -11,7 +11,7 @@ from test_engine_meta_waits import (CARD_EDIT, FULL_NOTE, P, ROOT_EDIT, T0, buil
 from test_watch_items import item
 
 J = "cc-33333333-0000-0000-0000-000000000003"   # a job of the program P
-CLOSE = {"how": "close", "force": True}         # P3 §4.6: a job of a done or sealed program, forced where refused
+CLOSE = {"how": "owner"}         # W1-F3 P4: work_unknown is an observation fault, never an automatic close
 OWNER = {"how": "owner"}
 
 

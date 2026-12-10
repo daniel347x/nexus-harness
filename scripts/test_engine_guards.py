@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 from pathlib import Path
 import shutil
 
@@ -1114,3 +1115,304 @@ def test_no_collector_autonomous_close_or_stalled_promotion():
     host = (SCRIPTS / "claude_headless" / "host.py").read_text(encoding="utf-8")
     collector = (SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")
     assert collector_autonomous_sites(host, collector) == []
+
+
+# ------------------------------------------------------------------ W1-F3 negative postconditions (P8)
+
+W1F3_W7_QUICK_POLICY = frozenset({"oc_archive_daily.py", "oc_archive_alerts.py", "oc_export.py"})
+W1F3_DELETED_POLICY_SYMBOLS = ("program_quick_maps", "root_policy_maps", "read_running_roots", "agy_busy_rows",
+                               "claude_busy_rows", "stopped_background_warning", "other_busy_conductors")
+W1F3_CONSUMERS = ("oc_launch.py", "conductor_bookkeeping.py", "oc_view_sources.py", "oc_view_story.py",
+                  "oc_view.py", "oc_preflight.py", "oc_allocator_statements.py", "oc_allocator_compile.py",
+                  "oc_optimizer.py", "oc_seat.py", "oc_engage.py", "oc_running.py", "oc_peek.py",
+                  "oc_meta.py", "oc_seal_status.py", "program_cards.py")
+W1F3_SEED_STAGE_SEAMS = frozenset({"oc_view.py", "oc_preflight.py", "conductor_bookkeeping.py"})
+W1F3_PROMPT_DRIFT_PRODUCERS = frozenset({"oc_launch.py", "oc_seat.py", "claude_manager_headless.py",
+                                        "claude_headless/seat_prompt.py", "claude_headless/card_writer.py",
+                                        "session_card.py"})
+W1F3_RETIRED_APP_TEXT = ("context_readout_for_uuid", "_host_context_windows", "_learn_windows")
+
+
+def w1f3_production(scripts: Path):
+    for path in python_files(scripts):
+        rel = path.relative_to(scripts)
+        if path.name.startswith("test_") or "fixtures" in rel.parts:
+            continue
+        yield rel.as_posix(), path
+
+
+def w1f3_quick_policy_callers(scripts: Path) -> list[str]:
+    """A production ``quick_policy(...)`` call or import outside its three sanctioned homes."""
+    found = []
+    for rel, path in w1f3_production(scripts):
+        if (rel == "oc_common.py" or rel.startswith("engine/meta/")
+                or rel.rsplit("/", 1)[-1] in W1F3_W7_QUICK_POLICY):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call):
+                func = node.func
+                name = (func.id if isinstance(func, ast.Name)
+                        else func.attr if isinstance(func, ast.Attribute) else None)
+                if name == "quick_policy":
+                    found.append(f"{rel}:{node.lineno} calls quick_policy(")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "quick_policy":
+                        found.append(f"{rel}:{node.lineno} imports quick_policy")
+    return found
+
+
+def w1f3_deleted_policy_symbols(scripts: Path) -> list[str]:
+    """The retired external policy/blocker readers by name, in production code only."""
+    found = []
+    for rel, path in w1f3_production(scripts):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Name) and node.id in W1F3_DELETED_POLICY_SYMBOLS:
+                found.append(f"{rel}:{node.lineno} names {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in W1F3_DELETED_POLICY_SYMBOLS:
+                found.append(f"{rel}:{node.lineno} names {node.attr}")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in W1F3_DELETED_POLICY_SYMBOLS:
+                        found.append(f"{rel}:{node.lineno} imports {alias.name}")
+    return found
+
+
+def w1f3_preflight_probes(scripts: Path) -> list[str]:
+    """Private native busy probes left in ``oc_preflight``'s launch-blocker path."""
+    path = scripts / "oc_preflight.py"
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id in ("oc_agy", "oc_claude")
+                and node.attr in ("state", "socket_occupied", "status")):
+            found.append(f"oc_preflight.py:{node.lineno} probes {node.value.id}.{node.attr}")
+    return found
+
+
+def w1f3_seed_stage_reads(scripts: Path) -> list[str]:
+    """A consumer's ``seed['stage_configuration']`` read outside its display/resolve seam."""
+    found = []
+    for name in W1F3_CONSUMERS:
+        path = scripts / name
+        if not path.exists():
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                    and node.value.id == "seed" and isinstance(node.slice, ast.Constant)
+                    and node.slice.value == "stage_configuration"):
+                hit = True
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
+                  and node.func.value.id == "seed" and node.args
+                  and isinstance(node.args[0], ast.Constant)
+                  and node.args[0].value == "stage_configuration"):
+                hit = True
+            else:
+                hit = False
+            if hit and name not in W1F3_SEED_STAGE_SEAMS:
+                found.append(f"{name}:{node.lineno} reads seed.stage_configuration")
+    return found
+
+
+def w1f3_prompt_drift_scrapers(scripts: Path) -> list[str]:
+    """A consumer reading ``labels['prompt_drift']`` outside the launch/card producers."""
+    found = []
+    for rel, path in w1f3_production(scripts):
+        if rel in W1F3_PROMPT_DRIFT_PRODUCERS:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "labels" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "prompt_drift"):
+                found.append(f"{rel}:{node.lineno} scrapes labels.get('prompt_drift')")
+            elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load)
+                  and isinstance(node.value, ast.Name) and node.value.id == "labels"
+                  and isinstance(node.slice, ast.Constant) and node.slice.value == "prompt_drift"):
+                found.append(f"{rel}:{node.lineno} scrapes labels['prompt_drift']")
+    return found
+
+
+def w1f3_tuple_text(text: str, name: str) -> str:
+    match = re.search(rf"{re.escape(name)} = \((.*?)\n\)", text, re.S)
+    return match.group(1) if match else ""
+
+
+def w1f3_method_text(text: str, name: str) -> str:
+    start = text.index(f"def {name}(")
+    after = text[start + 1:]
+    stop = re.search(r"\n    def ", after)
+    return text[start:start + 1 + stop.start()] if stop else text[start:]
+
+
+def w1f3_app_single_carrier(repo: Path) -> list[str]:
+    """The App's retired multi-carrier context fields and hardcoded projection defaults."""
+    text = (repo / "transcription-pane" / "claude_live.py").read_text(encoding="utf-8")
+    found = [f"claude_live.py names {token}" for token in W1F3_RETIRED_APP_TEXT if token in text]
+    checks = (("_BASE_SESSION_FIELDS", "'context_windows'", "context_windows"),
+              ("_BASE_GENERATION_FIELDS", "'last_completed_model_call'", "last_completed_model_call"),
+              ("_BASE_GENERATION_FIELDS", "'context'", "context"))
+    for tuple_name, forbidden, label in checks:
+        if forbidden in w1f3_tuple_text(text, tuple_name):
+            found.append(f"claude_live.py {tuple_name} carries {label}")
+    room = w1f3_method_text(text, "_room_to_record")
+    if "'generation': 0" in room:
+        found.append("claude_live.py _room_to_record hardcodes 'generation': 0")
+    if "'account': {}" in room:
+        found.append("claude_live.py _room_to_record hardcodes 'account': {}")
+    return found
+
+
+def w1f3_config_dir_projection(scripts: Path) -> list[str]:
+    """``config_dir`` read inside the two public-account projectors."""
+    found = []
+    for rel, name in (("claude_headless/card_writer.py", "_public_account"), ("session_card.py", "_account")):
+        tree = ast.parse((scripts / rel).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name != name:
+                continue
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant)
+                        and sub.slice.value == "config_dir"):
+                    found.append(f"{rel}:{name} reads config_dir")
+                elif isinstance(sub, ast.Attribute) and sub.attr == "config_dir":
+                    found.append(f"{rel}:{name} reads config_dir")
+                elif (isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute)
+                      and sub.func.attr == "get" and sub.args
+                      and isinstance(sub.args[0], ast.Constant) and sub.args[0].value == "config_dir"):
+                    found.append(f"{rel}:{name} reads config_dir")
+    return found
+
+
+def w1f3_switchboard_context(scripts: Path) -> list[str]:
+    """A live Claude context RPC or a ``facts['context']`` side copy in the Switchboard checks."""
+    path = scripts / "engine" / "switchboard" / "checks.py"
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "context_report"):
+            found.append(f"checks.py:{node.lineno} calls context_report")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
+              and node.func.value.id == "facts" and node.args
+              and isinstance(node.args[0], ast.Constant) and node.args[0].value == "context"):
+            found.append(f"checks.py:{node.lineno} reads facts.get('context')")
+    return found
+
+
+def w1f3_optimizer_bounded(text: str) -> list[str]:
+    found = []
+    if "ThreadPoolExecutor" in text:
+        found.append("oc_optimizer.py names ThreadPoolExecutor")
+    if re.search(r"^\s*def _bounded\b", text, re.MULTILINE):
+        found.append("oc_optimizer.py defines _bounded")
+    return found
+
+
+def w1f3_collector_clean(text: str) -> list[str]:
+    return [f"collector.py names {token}" for token in ("_FINAL_ITEM_EXACT", "work_unknown") if token in text]
+
+
+def test_w1f3_external_quick_policy_retired_except_w7_allowlist(tmp_path):
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "meta").mkdir(parents=True)
+    (scripts / "engine" / "meta" / "policy.py").write_text("def f(n):\n    return quick_policy(n)\n")
+    (scripts / "oc_common.py").write_text("def quick_policy(n):\n    return None\n")
+    (scripts / "oc_archive_daily.py").write_text("quick_policy('x')\n")
+    assert w1f3_quick_policy_callers(scripts) == []
+    (scripts / "oc_planted.py").write_text(
+        "from oc_common import quick_policy\ndef f(n):\n    return quick_policy(n)\n")
+    assert w1f3_quick_policy_callers(scripts) == ["oc_planted.py:1 imports quick_policy",
+                                                  "oc_planted.py:3 calls quick_policy("]
+    assert w1f3_quick_policy_callers(SCRIPTS) == []   # the repository as it is
+
+
+def test_w1f3_policy_and_blocker_deleted_symbols_and_seed_readers(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "oc_planted.py").write_text(
+        "def f():\n    return program_quick_maps, root_policy_maps, read_running_roots\n")
+    (scripts / "oc_preflight.py").write_text(
+        "def f(host, sid):\n    oc_agy.state(host, sid)\n    oc_claude.status(sid)\n"
+        "    return oc_agy.socket_occupied\n")
+    (scripts / "oc_launch.py").write_text("def f(seed):\n    return seed.get('stage_configuration')\n")
+    (scripts / "oc_view.py").write_text("def g(seed):\n    return seed.get('stage_configuration')\n")
+    assert sorted(w1f3_deleted_policy_symbols(scripts)) == [
+        "oc_planted.py:2 names program_quick_maps", "oc_planted.py:2 names read_running_roots",
+        "oc_planted.py:2 names root_policy_maps"]
+    assert sorted(w1f3_preflight_probes(scripts)) == sorted([
+        "oc_preflight.py:2 probes oc_agy.state", "oc_preflight.py:3 probes oc_claude.status",
+        "oc_preflight.py:4 probes oc_agy.socket_occupied"])
+    assert w1f3_seed_stage_reads(scripts) == ["oc_launch.py:2 reads seed.stage_configuration"]
+    assert w1f3_deleted_policy_symbols(SCRIPTS) == []
+    assert w1f3_preflight_probes(SCRIPTS) == []
+    assert w1f3_seed_stage_reads(SCRIPTS) == []
+
+
+def test_w1f3_optimizer_no_bounded_or_threadpoolexecutor(tmp_path):
+    text = "from concurrent.futures import ThreadPoolExecutor\ndef _bounded(f):\n    return f\n"
+    assert w1f3_optimizer_bounded(text) == ["oc_optimizer.py names ThreadPoolExecutor",
+                                            "oc_optimizer.py defines _bounded"]
+    assert w1f3_optimizer_bounded((SCRIPTS / "oc_optimizer.py").read_text(encoding="utf-8")) == []
+
+
+def test_w1f3_watch_work_unknown_non_destructive_and_collector_clean(tmp_path):
+    from engine.seats import watch
+    assert "work_unknown" not in watch.FORCED
+    assert "work_unknown" not in watch.OPENCODE_ITEMS
+    assert "work_unknown" in watch.STUCK
+    assert w1f3_collector_clean((SCRIPTS / "claude_headless" / "collector.py").read_text(encoding="utf-8")) == []
+    assert w1f3_collector_clean("_FINAL_ITEM_EXACT = 'work_unknown'\n") == [
+        "collector.py names _FINAL_ITEM_EXACT", "collector.py names work_unknown"]
+
+
+def test_w1f3_single_carrier_app_switchboard_meta_and_prompt_drift_allowlist(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "oc_planted.py").write_text(
+        "def f(labels):\n    return labels['prompt_drift'], labels.get('prompt_drift')\n")
+    (scripts / "oc_seat.py").write_text("labels['prompt_drift'] = 'x'\n")
+    (scripts / "session_card.py").write_text("raw = labels.get('prompt_drift')\n")
+    assert w1f3_prompt_drift_scrapers(scripts) == [
+        "oc_planted.py:2 scrapes labels['prompt_drift']",
+        "oc_planted.py:2 scrapes labels.get('prompt_drift')"]
+    assert w1f3_prompt_drift_scrapers(SCRIPTS) == []
+
+    repo = tmp_path / "repo"
+    pane = repo / "transcription-pane"
+    pane.mkdir(parents=True)
+    (pane / "claude_live.py").write_text(
+        "_BASE_SESSION_FIELDS = (\n    'cwd', 'context_windows',\n)\n"
+        "_BASE_GENERATION_FIELDS = (\n    'model', 'last_completed_model_call', 'context',\n)\n"
+        "class C:\n    def _room_to_record(self):\n        return {'generation': 0, 'account': {}}\n"
+        "X = context_readout_for_uuid\n")
+    assert sorted(w1f3_app_single_carrier(repo)) == sorted([
+        "claude_live.py names context_readout_for_uuid",
+        "claude_live.py _BASE_SESSION_FIELDS carries context_windows",
+        "claude_live.py _BASE_GENERATION_FIELDS carries last_completed_model_call",
+        "claude_live.py _BASE_GENERATION_FIELDS carries context",
+        "claude_live.py _room_to_record hardcodes 'generation': 0",
+        "claude_live.py _room_to_record hardcodes 'account': {}"])
+    assert w1f3_app_single_carrier(REPO) == []
+
+    (scripts / "session_card.py").write_text("def _account(given):\n    return given['config_dir']\n")
+    (scripts / "claude_headless").mkdir()
+    (scripts / "claude_headless" / "card_writer.py").write_text(
+        "def _public_account(raw):\n    return raw.get('config_dir')\n")
+    assert sorted(w1f3_config_dir_projection(scripts)) == [
+        "claude_headless/card_writer.py:_public_account reads config_dir",
+        "session_card.py:_account reads config_dir"]
+    assert w1f3_config_dir_projection(SCRIPTS) == []
+
+    from engine.meta import AGY_FACTS
+    assert "context" not in AGY_FACTS
+
+    checks = scripts / "engine" / "switchboard"
+    checks.mkdir(parents=True)
+    (checks / "checks.py").write_text(
+        "def f(oc_claude):\n    oc_claude.context_report()\n    return facts.get('context')\n")
+    assert w1f3_switchboard_context(scripts) == ["checks.py:2 calls context_report",
+                                                 "checks.py:3 reads facts.get('context')"]
+    assert w1f3_switchboard_context(SCRIPTS) == []

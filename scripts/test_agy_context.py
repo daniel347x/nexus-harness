@@ -442,9 +442,10 @@ def test_completed_generic_error_is_a_tool_fact_not_a_model_usage_call(tmp_path)
         with Path(payload['transcriptPath']).open('ab') as file:
             file.write((json.dumps(model_row(4, status='ERROR')) + '\n').encode())
         bad = observer.observe(payload)
-        assert not bad['ok'] and not bad['pending']
-        assert context_report(store, record, Delivery(store, record))['occupancy'] is None
-        assert observer.rows()[-1]['step_index'] == 3
+        # W1-F3 P2a: a MODEL ERROR is a terminal tool fact, admitted without becoming a usage call.
+        assert bad['ok'] and not bad['pending']
+        assert context_report(store, record, Delivery(store, record))['occupancy'] == 220
+        assert observer.rows()[-1]['step_index'] == 4
     finally:
         store.db.close()
 

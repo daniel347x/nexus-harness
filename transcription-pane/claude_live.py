@@ -165,6 +165,12 @@ class _ListRows:
             code >>= 4
         return default
 
+    def __getitem__(self, key):
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
+
     def put(self, key, value):
         def put(node, code, depth):
             if not node:
@@ -2002,6 +2008,20 @@ class ClaudeList:
                                 seed_version = ver
                     if seed_identity is not None:
                         self.card_cursor['engine'] = {'identity': seed_identity, 'version': seed_version}
+                if store_name == 'antigravity':
+                    # W1-F3 P7: no Neon host-summary changes poll; each watched card is read exactly.
+                    for sid in store_ids:
+                        card = seat_turn.card(sid, fresh_if_stale=False)
+                        if 'not_found' not in (card.get('unknown') or ()):
+                            self._store_card(sid, card, force=True)
+                            version = _card_version(card)
+                            if version is not None:
+                                store = card.get('store')
+                                self.card_cursor['antigravity'] = {
+                                    'store': store.get('identity') if isinstance(store, dict) else store,
+                                    'version': version}
+                        recovering.discard(sid)
+                    continue
                 client.last_error = None
                 sub_cursor = {store_name: dict(self.card_cursor[store_name])} if store_name in self.card_cursor else {}
                 # Call seat_turn.changes per store so it runs synchronously on this thread (ContextVar preserved).

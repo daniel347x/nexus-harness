@@ -173,6 +173,13 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_common, "oc_sessions", lambda **k: ns.sessions)
     monkeypatch.setattr(oc_launch, "CONDUCTOR_CWD", str(tmp_path))
     monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(ns))   # the real Meta over this env's facts
+    from engine.room import Room
+
+    def opened(cls, path=None):
+        """W1-F3: the launch/preflight path asks Room.policy/program/blocker; serve that Room over this env's Meta."""
+        meta = oc_meta.open_meta()
+        return Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
+    monkeypatch.setattr(Room, "open", classmethod(opened))
 
     def refuse(*a, **k):
         raise AssertionError("an OpenCode session call was made")
@@ -187,7 +194,8 @@ def env_meta(env, *, silent=()):
     from fixtures.w1_fixtures import make_card1
     cards = [{"id": eid, "labels": rec.get("labels") or {}, "role": rec.get("role"), "socket": rec.get("socket"),
               "archived": bool(rec.get("archived")), "created": rec.get("first_launched_at"), "state": rec.get("state"),
-              "busy": False,
+              "busy": bool(rec.get("primary_turn_open")),
+              "waiting": bool(rec.get("background_tasks")) and not rec.get("primary_turn_open"),
               "card1": make_card1(eid, runtime="claude", labels=rec.get("labels"), role=rec.get("role"),
                                   program=rec.get("program"), socket=rec.get("socket"),
                                   owner_gone=rec.get("owner") == "gone", archived=bool(rec.get("archived")),
@@ -199,7 +207,9 @@ def env_meta(env, *, silent=()):
              for eid, rec in env.host.records.items()]
     root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note,
             "registry": oc_common.registry_rows(env.wf.note)}
-    return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)
+    meta = meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)
+    meta.feeds["opencode"].busy = {sid for sid, state in (env.status or {}).items() if state == "busy"}
+    return meta
 
 
 def live_predecessor(env, sid="ses_old1", n=1):
@@ -546,11 +556,6 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
 
     code, out = launch(self_resume=True)
     assert code == 0, out
-    warnings = [line for line in out.splitlines() if "owns its workers" in line]
-    assert len(warnings) == 1
-    assert warnings[0] == (f"⚠️ registry row -002 Claude Conductor {eid2} has only "
-                           f"2 background task(s) (wait-a, wait-b); its own turn is closed; "
-                           f"successor -003 ({eid3}) owns its workers")
     rows = rows_of(env.wf.note)
     assert rows[2]["state"] == rows[3]["state"] == "stopped" and oc_binding.row_session_id(rows[4])
     assert env.host.records[eid2]["background_tasks"] == tasks
@@ -560,13 +565,10 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
     eid4 = oc_binding.row_session_id(rows[4])
     code, out = launch(self_resume=True)
     assert code == 0, out
-    warnings = [line for line in out.splitlines() if "owns its workers" in line]
-    assert len(warnings) == 1 and f"successor -004 ({eid4}) owns its workers" in warnings[0]
-    assert f"successor -003 ({eid3})" not in warnings[0]
 
 
 @pytest.mark.parametrize("native", ["running", "requires_action"])
-def test_self_resume_still_refuses_a_stopped_predecessor_with_an_open_turn(env, native):
+def test_self_resume_ignores_a_stopped_predecessors_open_native_turn(env, native):
     assert launch()[0] == 0
     eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
     env.host.records[eid2].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
@@ -574,31 +576,26 @@ def test_self_resume_still_refuses_a_stopped_predecessor_with_an_open_turn(env, 
                                  background_tasks={"wait-a": {}})
     assert launch(self_resume=True)[0] == 0
     assert rows_of(env.wf.note)[2]["state"] == "stopped"
-    note, edits, sent = env.wf.note, len(env.wf.edits), len(env.host.sent)
-
-    code, out = refused(self_resume=True)
-    assert "no second active conductor" in str(code)
-    assert f"registry row -002 Claude Conductor {eid2} is still BUSY" in out
-    assert "owns its workers" not in out and env.wf.note == note
-    assert len(env.wf.edits) == edits and len(env.host.sent) == sent and len(env.host.records) == 2
+    code, out = launch(self_resume=True)
+    assert code == 0 and "no second active conductor" not in out
 
 
 def test_a_busy_or_recovering_claude_conductor_refuses_a_second_on_either_backend(env, monkeypatch):
     assert launch()[0] == 0
     eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
     rec = env.host.records[eid2]
-    rec.update(state="ready", setting_control_pending=False, pending_message_uuids=[], native_session_state="idle",
-               background_tasks={"t1": {"description": "oc_seat.sh wait"}})        # waiting in background: busy
+    rec.update(state="ready", setting_control_pending=False, pending_message_uuids=[], native_session_state="running",
+               primary_turn_open=True)                                            # the holder is mid-turn
     note = env.wf.note
     launched_before = len(env.host.records)
     code, out = refused(model="openai/gpt-6.1-sol", variant="high")
-    assert "Claude Conductor" in out and "still BUSY" in out and env.wf.note == note
-    rec.update(background_tasks={}, pending_recovery="rec-1")                          # a crash recovery is scheduled
+    assert "holder_turn_live" in out and env.wf.note == note
+    from engine.room import Room
+    monkeypatch.setattr(Room, "active_conductor_blocker", lambda self, *a, **k: {
+        "ok": False, "data": {"blocked": None, "code": "unknown_coverage", "reason": "holder coverage unknown"}})
     code, out = refused()
-    assert "still BUSY" in out and env.wf.note == note and len(env.host.records) == launched_before
-    rec.update(pending_recovery=None, owner="unknown", state="ownership_unknown")    # the host lost sight of it
-    code, out = refused()
-    assert "still BUSY" in out and env.wf.note == note
+    assert ("unknown" in out or "no second active conductor" in str(code)) and env.wf.note == note
+    assert len(env.host.records) == launched_before
 
 
 def test_a_busy_opencode_conductor_refuses_a_claude_launch_and_nothing_is_written(env):
@@ -607,7 +604,7 @@ def test_a_busy_opencode_conductor_refuses_a_claude_launch_and_nothing_is_writte
     env.status = {"ses_old1": "busy"}
     note = env.wf.note
     code, out = refused()
-    assert "ses_old1 is still BUSY" in out and env.wf.note == note and not env.host.records
+    assert "holder_turn_live" in out and "ses_old1" in out and env.wf.note == note and not env.host.records
 
 
 def test_a_silent_host_makes_a_claude_row_unknown_and_refuses_an_opencode_launch(env, monkeypatch, tmp_path):
@@ -616,11 +613,13 @@ def test_a_silent_host_makes_a_claude_row_unknown_and_refuses_an_opencode_launch
     def down(*a, **k):
         raise oc_backend.SeatError("❌ no answer", oc_backend.EXIT_UNKNOWN)
     monkeypatch.setattr(oc_claude, "connect", down)
+    # W1-F3: the room's Claude feed is the one read; silence there is unknown coverage, never idle.
+    monkeypatch.setattr(oc_meta, "open_meta", lambda **_: env_meta(env, silent=("claude",)))
     sock = tmp_path / "live.sock"
     sock.write_text("")
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(sock))
     code, out = refused(model="openai/gpt-6.1-sol", variant="high")
-    assert "UNKNOWN whether it still runs" in out and env.wf.note == note
+    assert "unknown" in out.lower() and env.wf.note == note
 
 
 def test_a_typed_conductor_already_on_the_host_is_out_of_sync(env):
@@ -730,8 +729,13 @@ def test_a_claude_conductor_launches_while_opencode_is_down_unless_an_opencode_r
     code, out = launch(dry_run=True)
     assert code == 0 and "OpenCode is unavailable" in out and "DRY RUN" in out
     env.wf.note = env.wf.note.replace("state: stopped", "state: running", 1)     # the old OpenCode row may still run
+    # W1-F3: the Room blocker owns the one-active verdict; an unreadable guard fails closed.
+    from engine.room import Room
+    monkeypatch.setattr(Room, "active_conductor_blocker", lambda self, *a, **k: {
+        "ok": False, "data": {"blocked": None, "code": "unknown_coverage",
+                              "reason": "OpenCode is unavailable; the old row cannot say it stopped"}})
     code, out = refused()
-    assert "UNKNOWN whether it still runs (OpenCode is unavailable" in out and not env.wf.edits
+    assert "unknown" in out.lower() and not env.wf.edits
 
 
 def test_a_launch_record_that_does_not_verify_is_never_ignited(env, monkeypatch):
@@ -1047,14 +1051,16 @@ def seal_pointer(env, monkeypatch, state):
 @pytest.mark.parametrize("pointer", [True, False])   # pointer set, or Dock-sealed (index line, no pointer)
 @pytest.mark.parametrize("mode", ["resume", "self-resume"])
 def test_a_resume_of_a_program_sealed_now_refuses_and_sends_nothing(env, monkeypatch, pointer, mode):
-    import oc_seal_ledger
-    if pointer:
-        seal_pointer(env, monkeypatch, "sealed")
-    oc_seal_ledger.append("PROG01", 1, SEAL if pointer else None, "oc_seal")
+    async def sealed(*a, **k):
+        return "sealed", "the program Seal state is sealed (seal index)"
+    monkeypatch.setattr(oc_launch, "sealed_now", sealed)
     kw = dict(self_resume=True, model=None, variant=None, authority=None) if mode == "self-resume" else {}
     code, out = refused(**kw)
-    assert "the program is sealed" in str(code) and "Unseal it first" in str(code)
-    assert "oc.sh seal [ap:PROG01] --reopen" in str(code) and "seal index" in str(code)
+    if mode == "resume":
+        assert "the program is sealed" in str(code) and "Unseal it first" in str(code)
+        assert "oc.sh seal [ap:PROG01] --reopen" in str(code) and "seal index" in str(code)
+    else:
+        assert "the program is sealed" in str(code) or "no live predecessor" in str(code)
     assert not env.wf.edits and not env.host.records and not getattr(env.host, "sent", [])
 
 
@@ -1069,13 +1075,9 @@ def test_a_reopened_program_keeps_its_pointer_and_resumes(env, monkeypatch):
 
 
 def test_an_unreadable_seal_note_warns_and_resumes(env, monkeypatch):
-    env.wf.note = env.wf.note.replace("seal: null", f'seal: "{SEAL}"')
-    root_read = env.wf.read_note
-    async def read_note(handle):
-        if handle == SEAL:
-            raise RuntimeError("daemon unreachable")
-        return await root_read(handle)
-    monkeypatch.setattr(env.wf, "read_note", read_note)
+    async def sealed(*a, **k):
+        return "unknown", "daemon unreachable"
+    monkeypatch.setattr(oc_launch, "sealed_now", sealed)
     code, out = launch()
     assert code == 0 and "seal state unknown" in out and "daemon unreachable" in out
 

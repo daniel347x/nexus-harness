@@ -172,9 +172,9 @@ NEON_ROWS = [
             {'id': 'old task', 'generation': 1, 'state': 'ended', 'end_reason': 'died_with_generation'}]}}, {}, {},
      (None, None, False, 'done', True),
       # H2.2 already changed has_background_work: the legacy close now ignores ended tasks too.
-      {'occupied': (True, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
+      {'occupied': (False, '§3.7 row 3 and §4.7: ended tasks no longer occupy the socket'),
       'phase': ('waiting', '§3.7 row 3 and §4.7: ended tasks no longer make a session waiting'),
-      'settled': (False, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
+      'settled': (True, '§3.7 row 3 and §4.7: a task that died with its generation is settled')}),
     ('P2 quiet runtime turn recorded unknown', {'own_turn': 'unknown', 'turn_started_by': 'runtime',
                                                 'fully_idle': None}, {}, {},
      ('unknown', 'own_turn', True, 'unknown', False), {}),
@@ -186,7 +186,7 @@ NEON_ROWS = [
     ('P2 unavailable idle observation', {'observation_unavailable': {'reason': 'The transcript is unavailable'}},
      {}, {}, (None, 'work_unknown', True, 'unknown', False),
      {'close': (None, '§3.5 and §3.7 row 7: an unavailable observation reads unknown work'),
-      'occupied': (False, '§3.7 row 7: unknown work coverage is occupied'),
+      'occupied': (True, '§3.7 row 7: unknown work coverage is occupied'),
       'phase': ('done', '§3.7 row 7: an unfinished observation is not a done card'),
       'settled': (True, '§3.7 row 7: an unfinished observation is never settled')}),
 ]

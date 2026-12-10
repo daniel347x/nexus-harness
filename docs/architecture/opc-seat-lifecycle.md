@@ -208,6 +208,21 @@ flowchart TD
 
 ---
 
+### W1-F3 launch blocker and non-destructive observation faults
+
+`Room.active_conductor_blocker(program, caller_session)` is the one active-Conductor launch guard: a total
+7-rule predicate over the current open holder only. A retired tenure surfaces only in `retired_draining` and
+never blocks; an active holder with `turn_live` or `socket_occupied` blocks; `(closed, False, True)` blocks;
+`unknown` coverage, an unreadable store or a holder whose observation is not current returns `None` (fail
+closed); and a caller that is this program's own Conductor holder returns `caller_is_holder`. The full
+`lifecycle × turn_live × socket_occupied` matrix (36 cells) is covered by the P3a acceptance suite.
+`watch.FORCED` and `watch.OPENCODE_ITEMS` no longer contain `work_unknown` (it stays in `STUCK`):
+`default_for` routes it to the owner (or Dan for a Manager, a non-session subject or an unknown class with no
+program), `judge` stores `deadline=None`, `_owner_words` names `oc.sh room session`/`oc.sh native status`, and
+`final_abort` never aborts it. `session_card.may_close(mode='handover')` admits a retired Conductor's
+lingering waits, stale retired own turn and compacted pre-invocation receipt while an active non-retired turn
+remains protected; `Close.step` keeps `work_unknown` out of `mode='final'`.
+
 ## 3. Three Distinct Antigravity Invariants
 
 | Invariant | Location | Authority |

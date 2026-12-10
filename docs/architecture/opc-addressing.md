@@ -87,14 +87,14 @@ flowchart TD
         M_PROG["Meta.program / Meta.socket / Meta.session (*, fresh=False, index_only=False)<br/>H02 dynamic TOML roles (stdlib tomllib, zero Seats import);<br/>fresh=True overlays native reads on indexed rows; index_only=True is strict SQLite-only"]
         M_ACT["rules.acting_conductor -> rules.conductor_now<br/>LIVE / NOT_LIVE / SEALED / NO_ROW / UNKNOWN<br/>(deferred P6 current_conductor shims have zero production callers)"]
         M_ST["card/1 session_card.phase -> rules.session_state<br/>closed is resumable (never running), ended is not, silent or missing card is UNKNOWN"]
-        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session;<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
+        M_ROOM["Room (scripts/engine/room.py) via oc_meta.open_room / room_holder<br/>paged sessions / program / socket / tenures / holder / session<br/>+ policy(P) and active_conductor_blocker(P, caller);<br/>uniform typed coverage, as_of, stale reasons & one-way Room.turns -> oc_claude_view.conversation"]
     end
 
     subgraph READERS["Room-Backed CLI & Host Readers (P1–P4; Native Supplements by Exact SID)"]
         HOST["P1 Host & Fork Currency:<br/>observer_recovery.resolve_current_conductor (cold stdlib off-loop) · ConductorNotices.prepare<br/>oc_seat (conductor_of, start_conductor_fork, return forks) · oc_manager_fork · oc_meta.compare"]
-        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage (conductor_card, build_card) · oc_view_now (window_inventory, program_sessions, agy_inventory)<br/>oc_running.collect_running (Room + qualified watch/shell overlay) · oc_preflight · oc_doorbells.render"]
+        VN["P2 Engagement, NOW, Running & Preflight:<br/>oc_engage (conductor_card, build_card) · oc_view_now (window_inventory, program_sessions, agy_inventory)<br/>oc_running.collect_running + verify_running_roots (Room + qualified watch/shell overlay)<br/>oc_preflight (Room.active_conductor_blocker) · oc_doorbells.render"]
         P3["P3 Boom, Peek, Search & Telemetry Selection:<br/>oc_meta (members, on_sockets) · oc_peek.select_sessions · oc_search.of_program<br/>oc_telemetry.Inventory · oc_view_run._members_now · oc_view_sources._liveness<br/>(lossless copies stay on oc_claude_view.conversation — never recursive into Room)"]
-        P4["P4 Seal, Freeze, Launch, Turn, Standing, Managers, Sessions, Optimizer & Relay:<br/>oc_seal.quiescence · oc_freeze.live_sessions · oc_launch.self_resume_predecessor (5c6a11a8 intact)<br/>seat_turn._room_turn/read_state (TurnEnd untouched) · oc_standing.read_session · oc_strands.busy_sessions<br/>oc_managers (read_conversations, caller_identity; read_standing stays on W1-C Seats.health)<br/>oc_sessions · oc_optimizer.program_facts · oc_relay (find_session + Neon multi-candidate receipts)"]
+        P4["P4 Seal, Freeze, Launch, Turn, Standing, Managers, Sessions, Optimizer & Relay:<br/>oc_seal.quiescence · oc_freeze.live_sessions · oc_launch.self_resume_predecessor (5c6a11a8 intact)<br/>seat_turn._room_turn/read_state (TurnEnd untouched) · oc_standing.read_session · oc_strands.busy_sessions<br/>oc_managers (read_conversations, caller_identity; read_standing stays on W1-C Seats.health)<br/>oc_sessions · oc_optimizer.program_facts/_records (Room.policy) · oc_relay (find_session + Neon multi-candidate receipts)"]
     end
 
     F_CC --> M_PROG
@@ -111,6 +111,16 @@ flowchart TD
     M_ROOM --> P3
     M_ROOM --> P4
 ```
+
+W1-F3 moves program policy and the launch blocker behind the same facade. `Room.policy(P, fresh=,
+index_only=)` serves the indexed `meta_programs` cache, a read-only `_fresh_policy` fallback when unindexed, and a
+fail-closed `unknown` under `fresh=True` when Workflowy or the StageConfiguration cannot be read; nothing falls back
+to a root stub or a historical seed, and `lines_cap` stays on `Room.allocator(P)`. `Room.active_conductor_blocker(P,
+caller_session)` is the one launch predicate (7 rules over 36 cells; retired tenures drain, unknown coverage fails
+closed), replacing `oc_preflight`'s private `oc_agy.state`/`socket_occupied`/`oc_claude.status` busy probes and
+`oc_launch`'s `agy_busy_rows`/`claude_busy_rows`/`stopped_background_warning`. Groups 1–7 read policy through
+`Room.policy`; `oc_running` deletes `read_running_roots` and verifies through context-free `verify_running_roots`;
+`oc_optimizer.running_programs` reads SQLite directly in-process.
 
 `Room.open` uses `Store.reader()` without migration or a write transaction.
 Index-only program resolution also reads the local seal ledger, never Workflowy,

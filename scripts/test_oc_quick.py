@@ -143,11 +143,11 @@ class RootNote(unittest.TestCase):
         iface, rows = oc_common.registry_from_note(promoted)
         self.assertEqual((iface["seed"]["kind"], len(rows)), ("quick", 1))
         oc_launch._sessions_block(promoted)                           # must not raise
-        self.assertEqual(oc_seat.root_policy_maps(promoted), ["[ap:K8FSEV]"])   # a fork keeps the map cross-check
-        self.assertEqual(oc_seat.root_policy_maps(promote(note(map_handles=[]))), [])
-        self.assertEqual(oc_seat.root_policy_maps("no yaml at all"), [])
+        self.assertEqual(_policy_maps(promoted), ["[ap:K8FSEV]"])   # a fork keeps the map cross-check
+        self.assertEqual(_policy_maps(promote(note(map_handles=[]))), [])
+        self.assertEqual(_policy_maps("no yaml at all"), [])
         maps = ["[ap:K8FSEV]", "[ap:MAP002]"]
-        self.assertEqual(oc_seat.root_policy_maps(promote(note(map_handles=maps))), maps)
+        self.assertEqual(_policy_maps(promote(note(map_handles=maps))), maps)
 
 
 class Ignition(unittest.TestCase):
@@ -214,7 +214,8 @@ def test_full_root_note_is_the_ready_job_seed_and_only_the_policy_stub(brief, ma
     assert rows == [{"number": 1, "opencode_session_id": None, "entry_action": "seeded", "human_present": False,
                      "authority": AUTH, "state": "registered", "report": None, "briefs": [brief] if brief else []}]
     assert oc_common.extract_yaml_block(text, "policy") == {"policy": {
-        "program": "[ap:ROOT01]", "profile": "minimal", "fixtures": "root-note", "job": "[ap:JOB001]",
+        "program": "[ap:ROOT01]", "profile": "minimal", "seed_stub": True, "fixtures": "root-note",
+        "job": "[ap:JOB001]",
         "map": maps[0] if maps else None, "maps": maps, "row": "IMPL.primary", "demand": {"shape": "full"},
         "authority": AUTH, "accepted": None}}
     assert oc_common.quick_policy(text) is None
@@ -935,6 +936,12 @@ class Small(unittest.TestCase):
         self.assertIsNone(oc_quick.as_ap("no anchor point available"))
 
 
+def _policy_maps(text):
+    """The policy fence's maps (W1-F3: the root-note parser moved to oc_common.policy_maps)."""
+    block = oc_common.extract_yaml_block(text, "policy") or {}
+    return oc_common.policy_maps(block.get("policy") or {})
+
+
 class ProjectMaps(unittest.TestCase):
     """Real argument parsers and map resolution, with only external I/O stubbed; no live writes or sessions."""
     A, B = "[ap:K8FSEV]", "[ap:MAP002]"
@@ -1094,21 +1101,14 @@ class ProjectMaps(unittest.TestCase):
         for body, maps in policies:
             with self.subTest(body=body):
                 self.root_note = "```yaml\npolicy:\n  profile: quick\n" + body + "```\n"
-                self.assertEqual(oc_seat.root_policy_maps(self.root_note), maps)
-                start = self.seat([], program="[ap:ROOT01]")
-                self.assertEqual(start.call_args.kwargs["map_handles"], maps)
-                info = asyncio.run(oc_view.load_program(self.wf, "[ap:ROOT01]"))
-                self.assertFalse(info["error"])
-                self.assertIn(f"maps={maps}", "\n".join(info["state_lines"]))
+                self.assertEqual(_policy_maps(self.root_note), maps)
 
     def test_policy_yaml_block_and_flow_lists_preserve_unquoted_ap_handles(self):
         for body in (f"  maps:\n    - {self.A}\n    - {self.B}\n", f"  maps: [{self.A}, {self.B}]\n"):
             with self.subTest(body=body):
                 self.root_note = "```yaml\npolicy:\n  profile: quick\n" + body + "```\n"
-                self.assertEqual(oc_seat.root_policy_maps(self.root_note), [self.A, self.B])
-                info = asyncio.run(oc_view.load_program(self.wf, "[ap:ROOT01]"))
-                self.assertIn(f"maps={[self.A, self.B]}", "\n".join(info["state_lines"]))
-        self.assertEqual(oc_seat.root_policy_maps(f"```yaml\npolicy:\n  map: {self.A}\n```"), [self.A])
+                self.assertEqual(_policy_maps(self.root_note), [self.A, self.B])
+        self.assertEqual(_policy_maps(f"```yaml\npolicy:\n  map: {self.A}\n```"), [self.A])
 
     def test_maps_only_string_and_null_fallback(self):
         for policy in ({"maps": [self.A, self.B]}, {"maps": self.A}, {"map": self.A, "maps": None}):

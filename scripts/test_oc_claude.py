@@ -1064,6 +1064,8 @@ def test_status_and_info_views(tmp_path, monkeypatch):
     eid = eid_of()
     host = FakeHost(tmp_path, live(owning_conductor="cc-cond", program="[ap:PROG]"))
     done_receipt(host, eid)
+    monkeypatch.setattr(oc_claude, "_room_session_data",
+                        lambda eid: {"context": getattr(host, "context", None)})
     record = dict(host.records[eid])
     _room_meta(monkeypatch, {**record, "id": eid, "created": record.get("first_launched_at"),
                              "recency": record.get("last_activity_at") or record.get("first_launched_at")})
@@ -1081,7 +1083,7 @@ def test_status_and_info_views(tmp_path, monkeypatch):
     assert "RESULT TEXT" in "\n".join(tailed)
 
 
-def test_info_prints_one_neutral_doctrine_drift_line_and_stays_silent_without_one(tmp_path):
+def test_info_prints_one_neutral_doctrine_drift_line_and_stays_silent_without_one(tmp_path, monkeypatch):
     base = {"kind": "seat", "quick": True, "title": "t"}
     for extra, shown in (({"prompt_drift": "quick-worker:one, worker-only:two"},
                           "quick-worker:one, worker-only:two"),
@@ -1089,14 +1091,15 @@ def test_info_prints_one_neutral_doctrine_drift_line_and_stays_silent_without_on
         host = FakeHost(tmp_path, live(labels={**base, **extra}))
         eid = eid_of()
         done_receipt(host, eid)
+        monkeypatch.setattr(oc_claude, "_room_session_data",
+                            lambda eid, shown=shown: {"prompt_drift": [shown] if shown else []})
         informed = []
         oc_claude.info(eid, host=host, out=informed.append)
         drift = [line for line in informed if "DOCTRINE DRIFT" in line]
         assert len(drift) == (1 if shown else 0)
         if shown:
             assert shown in drift[0]
-            assert "one or more prompt overrides or worker-only markers failed to match cleanly" in drift[0]
-            assert "test_claude_doctrine_drift.py" in drift[0]
+            assert "skipped prompt overrides or worker-only marker faults" in drift[0]
             assert "kept the OpenCode wording" not in drift[0]
 
 
@@ -1243,7 +1246,7 @@ def test_real_host_start_wait_follow_up_cancel_resume(tmp_path, monkeypatch, cap
         assert oc_claude.main(["quota"]) == 0
         assert oc_claude.main(["wait", eid, "--max", "5"]) == 0
         out = capsys.readouterr().out
-        assert f"✅ {eid} · done · settled · claude (owner=host)" in out and "idle · seat · quick" in out and "Max quota: unknown" in out
+        assert f"✅ {eid} · done · claude (owner=host)" in out and "idle · seat · quick" in out and "Max quota: unknown" in out
         assert oc_claude.main(["cancel", eid, "--note", "end of test"]) == 0
         assert oc_claude.main(["wait", "cc-deadbeef"]) == 1
     finally:

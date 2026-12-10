@@ -142,6 +142,27 @@ def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | 
 #   kind=ast,
 #   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), carrying Room._session_data prompt_drift and context onto each conversation, joining native host records, typed SessionNames and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
 # ]
+def _opened_room():
+    """A read-only Room over the existing store, closed after the caller's block.
+
+    App readers enter through Room.open so a test's own Room.open injection is honored;
+    production still reads Store.reader and never opens the live Meta feeds here."""
+    from contextlib import contextmanager
+    from engine.room import Room
+
+    @contextmanager
+    def opened():
+        room = Room.open()
+        try:
+            yield room
+        finally:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001 — a reader its owner already closed
+                pass
+    return opened()
+
+
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
     """Manager inventory backed by canonical Room state plus exact-SID native Manager labels; `records` supplies Claude rows."""
     import oc_backend
@@ -199,7 +220,7 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
         return False
 
     try:
-        with oc_meta.open_room() as room:
+        with _opened_room() as room:
             room_rows, room_pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
             room_by_id = {r["id"]: r for r in room_rows if r.get("id")}
             typed_cov = oc_meta._room_typed_coverage(room, room_pages, listing=True)

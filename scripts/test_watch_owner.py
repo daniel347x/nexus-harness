@@ -64,7 +64,7 @@ def no_deliver(monkeypatch):
 @pytest.mark.parametrize("reason,subject,facts,expected", [
     ("stalled:own_turn", J, {"program": None}, {"how": "close", "force": True}),
     ("stalled:advisory", J, {"program": None}, {"how": "close", "force": False}),
-    ("work_unknown", J, {"program": P, "program_status": "done"}, {"how": "close", "force": True}),
+    ("work_unknown", J, {"program": P, "program_status": "done"}, {"how": "owner"}),
     ("never_started", J, {"program": P, "program_status": "sealed"}, {"how": "close", "force": False}),
     ("collection_refused:readback", J, {"program": None}, {"how": "close", "force": False}),
     ("schedule", J, {"program": P, "program_status": "running"}, {"how": "owner"}),
@@ -168,7 +168,8 @@ def test_an_opencode_owner_card_names_openCodes_own_abort(monkeypatch):
     monkeypatch.setattr(oc_inbox_agent, "alert", lambda *a, **kw: calls.append((a, kw)) or {"delivery": "batch"})
     w.act(seats, n, session=C1, how="default", at=T0 + 2)
     text = calls[0][0][0]
-    assert f"oc.sh seat cancel {O}" in text and "seat close" not in text
+    assert f"oc.sh room session {O}" in text and "oc.sh native status" in text
+    assert "seat cancel" not in text and "seat close" not in text
     assert row(seats.store, n)["item"]["disposed"]["how"] == "owner"
 
 
@@ -336,14 +337,14 @@ def test_the_keeper_releases_an_orphaned_hold_at_24_hours(monkeypatch):
 def test_the_keeper_aborts_an_opencode_item_at_its_deadline(monkeypatch):
     import oc_client
     w, seats = watch(), held_seats()
-    n = judged_item(seats.store, "work_unknown", subject=O, facts={"program": None, "boundary_at": T0 - 10})
+    n = judged_item(seats.store, "never_started", subject=O, facts={"program": None, "boundary_at": T0 - 10})
     calls = []
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: calls.append(sid) or (200, True))
     deadline = T0 + 2 * DAY
     assert row(seats.store, n)["judged"]["deadline"] == deadline
     assert w.final_abort(seats, at=deadline - 1) == [] and calls == []
     assert w.final_abort(seats, at=deadline) == [n] and calls == [O]
-    assert row(seats.store, n)["item"]["disposed"]["by"] == {"kind": "keeper", "ref": "final:work_unknown",
+    assert row(seats.store, n)["item"]["disposed"]["by"] == {"kind": "keeper", "ref": "final:never_started",
                                                              "attested": False}
     assert w.final_abort(seats, at=deadline + 5) == [] and calls == [O]     # once for its deadline
 
@@ -352,7 +353,7 @@ def test_the_keeper_aborts_an_opencode_item_at_its_deadline(monkeypatch):
 def test_the_keepers_abort_never_reaches_a_manager_a_held_or_a_recently_active_session(monkeypatch, facts):
     import oc_client
     w, seats = watch(), held_seats()
-    n = judged_item(seats.store, "work_unknown", subject=O, facts={"program": None, **facts})
+    n = judged_item(seats.store, "never_started", subject=O, facts={"program": None, **facts})
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: pytest.fail("excluded"))
     assert w.final_abort(seats, at=T0 + 2 * DAY + 1) == []
     assert row(seats.store, n)["state"] == "new"
@@ -363,7 +364,7 @@ def test_seats_step_runs_the_24_hour_step_and_the_deadline_abort(monkeypatch):
     import oc_inbox_agent
     from engine.seats import duties, health
     seats = held_seats()
-    judged_item(seats.store, "work_unknown", subject=O, facts={"program": None, "conductor": None})
+    judged_item(seats.store, "never_started", subject=O, facts={"program": None, "conductor": None})
     calls = []
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: calls.append(sid) or (200, True))
     monkeypatch.setattr(oc_inbox_agent, "alert", lambda *a, **kw: {"delivery": "batch"})
