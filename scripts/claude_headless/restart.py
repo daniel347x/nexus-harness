@@ -2071,11 +2071,15 @@ def validate_warm_options(parser, args):
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop. --operations prints pending operations plus newest 10 concise one-line summaries (cap via oc_common.cap_list; --all for all, --json for one valid claude-restart/1 document, --status ID for one full receipt). One Manager rule: an account switch always notifies the current Manager (--resume is noted and unused there, --launch-manager refused, --notify-manager retired with a note); --resume/--launch-manager are for plain restarts, whose follow-up stays outside the physical lock.,
+#   comment=One command family for warm/guarded restart and same-ID status/recover; refuses an empty --status/--recover ID (never a new restart) and validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop. --operations prints pending operations plus newest 10 concise one-line summaries (cap via oc_common.cap_list; --all for all, --json for one valid claude-restart/1 document, --status ID for one full receipt). One Manager rule: an account switch always notifies the current Manager (--resume is noted and unused there, --launch-manager refused, --notify-manager retired with a note); --resume/--launch-manager are for plain restarts, whose follow-up stays outside the physical lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # An empty ID (e.g. an unset shell variable) is falsy and would otherwise fall through to a new guarded restart.
+    for flag, value in (('--status', args.status), ('--recover', args.recover)):
+        if value is not None and not value.strip():
+            parser.error(f'{flag} needs an operation ID; an empty one starts nothing')
     validate_warm_options(parser, args)
     if (args.status or args.operations or args.recover) and any((args.account, args.resume, args.launch_manager,
             args.notify_manager, args.close_idle, args.model, args.effort, args.operation_id, args._control, args.strict,
