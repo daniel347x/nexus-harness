@@ -118,12 +118,20 @@ flowchart TD
   `E:\WSL-Backup\receipts\deletes\`, verified weekly by `run_verify`.
 - **Group `N` L1 restore marker:** `restore_in_place` (`scripts/backup/vault.py`) supports `B`,
   `D`, `E`, `F`, and `N`: it verifies clean receipts (`is_clean_group_receipt`), runs a pre-link
-  `PRAGMA quick_check` on the staged copy, moves the current database and `-wal/-shm/-journal`
-  aside under unique dated names, hard-links the staged copy in (`os.link`), runs a post-link
-  `PRAGMA quick_check`, and then writes Group `N`'s `restore-marker.json` (`0600`) atomically.
-  Group `N` ships with `restore.in_place_enabled: false` (`w2a_reader_not_landed`) until the
-  engine's `Store.open()` reads `~/.local/state/opencode-companion/engine/restore-marker.json`
-  and flips `in_place_enabled` to `true` (`restore N --to <side_dir>` works immediately).
+  `PRAGMA quick_check` on the staged copy, and for Group `N` writes and `fsync`s
+  `restore-marker.json` (`0600`, `phase="linking"`, `consumed_at: null`) plus its parent directory
+  strictly BEFORE moving the current database and `-wal/-shm/-journal` aside under unique dated
+  names and BEFORE hard-linking the verified copy in (`os.link`); it then runs the post-link
+  `PRAGMA quick_check` and atomically advances that same marker to `phase="linked"` with the final
+  `moved_aside` record, keeping `group|snapshot|restored_at|engine_db` identical so `receipt_id` is
+  invariant across both phases. The engine's writable `Store.open()` consumes a valid marker in two
+  steps (holds and the `engine_restore_receipts` row committed first, the `consumed_at` ack second)
+  and deterministically quarantines a malformed or unreadable one (receipt and holds committed
+  before the atomic rename); `Store.reader()` and `Room` never write and report fail-closed
+  `coverage['store'] = restore_pending | restore_marker_corrupt`. `config/backup.json` Group `N`
+  ships `restore.in_place_enabled: true`, subject to the `W2-A` §6.9 activation gate: no live
+  `restore N --in-place` until the running `oc-engine.service` is proved on the `W2-A` commit
+  (`git merge-base --is-ancestor`) (`restore N --to <side_dir>` works immediately).
 - **Library credential scrub:** `collect_library_secrets` gathers known secrets in memory only
   and `library_scrub_sqlite` empties credential tables and masks values on staged copies (best
   effort; never blocks the copy). `wsl-backup-library.timer` runs independently at `05:35`

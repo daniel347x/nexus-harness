@@ -446,7 +446,7 @@ class Door:
 
     # @beacon[
     #   id=engine@Door.send_prepared,
-    #   slice_labels=opc-engine,opc-host-callers,
+    #   slice_labels=opc-engine,opc-host-callers,opc-mail,
     #   kind=ast,
     #   comment=Send an already composed body under a caller-chosen native id without keyed intent or hook: no engine_once row, no recomposition, no attach digest, so Mail's own body_sha and write mark stay the only write authority. Validates its declared required arguments before any adapter or I/O is touched and delegates the whole backend question to the runtime adapter with mail_meta and resume carried through.,
     # ]
@@ -816,7 +816,7 @@ class AgyAdapter:
 
     # @beacon[
     #   id=engine@AgyAdapter.send_prepared,
-    #   slice_labels=opc-engine,opc-claude-seats,opc-neon-host,
+    #   slice_labels=opc-engine,opc-claude-seats,opc-neon-host,opc-mail,
     #   kind=ast,
     #   comment=Deliver one prepared body to an exact Neon execution: exact receipt first, closed frontend resume only with reopen=False, idle-only when=idle or active mid-turn when=now through the shared card gate, then deliver with the matching only_if_idle and mail_meta. A lost or unknown reply remains look-only, never a replay; legacy keyed sends stay idle-only.,
     # ]

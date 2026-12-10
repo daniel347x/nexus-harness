@@ -13,6 +13,12 @@ from ..store import Store
 from .schema import STRAND_SCHEMA
 
 
+# @beacon[
+#   id=strand@Strand,
+#   slice_labels=opc-mail,opc-engine,
+#   kind=ast,
+#   comment=Durable Strand loss store backed by strand_losses and atomic ("strand", "msg") outbox delivery through Mail.send.,
+# ]
 class Strand:
     """The Strand's loss record over the engine store, with its notice sent through the mailbox in one transaction."""
 

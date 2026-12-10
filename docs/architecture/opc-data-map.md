@@ -12,7 +12,7 @@ here on 2026-12-07, and the joined W1-G close/release authority delta shown belo
 and App actuators); the Desk rows and diagram reflect the post-D-4 cutover (live `desk_*` in `engine.sqlite3`,
 2026-12-10). This is the system as it actually runs, landed `Room` reads and remaining gaps included; it draws
 no unbuilt future proposals. The other inventory paths retain their recorded baseline; joined publication and resident
-activation are separate. Row counts, sizes and growth live in the program's inventory ([ap:8J9OSE]), not here.
+activation are separate. Row counts, sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`, `strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed alongside the existing senders; live senders remain untouched until W2-B/W2-C (invariant A3).
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -253,6 +253,38 @@ flowchart LR
     SWEEP["oc_strands.sweep (2 min)"] --> SLED[("strands/ledger.json: wake saved before send,<br/>reconciled and retried by its exact message id")]
 ```
 
+### W2-A additive mailbox consumer & Group N restore quarantine (live senders stay on legacy paths until W2-B/W2-C)
+
+```mermaid
+flowchart TB
+    subgraph BACKUP["Group N In-Place Restore (vault.py + backup.json)"]
+        V_RIP["restore_in_place: is_clean_group_receipt kept\nwrite+fsync restore-marker.json (phase='linking', 0600) + dir fsync\nBEFORE move-aside & os.link -> quick_check -> phase='linked'"]
+    end
+    subgraph STORE["engine.sqlite3 — Store Outbox + Restore Quarantine"]
+        S_OPEN["Store.open(): deterministic receipt_id (valid/malformed/unreadable)\nStep 1 BEGIN IMMEDIATE: hold sweep -> corrupt alert -> engine_restore_receipts\nStep 2 post-commit: consumed_at ack OR atomic rename to quarantined_path"]
+        S_RO["Store.reader() / Room.open(): zero mutation\nfail-closed coverage['store'] = restore_pending | restore_marker_corrupt"]
+        S_WRITE["Store.write(module | set): subset-only nesting + strict _authorize prefixes\nMODULES += ('msg', 'strand')"]
+    end
+    subgraph MAIL["Additive Mailbox Consumer (W2-A — zero live senders migrated yet)"]
+        M_DB["scripts/engine/msg/: msg_messages, msg_records, msg_attempts, msg_handover_obligations\nscripts/engine/strand/: strand_losses (declared ('strand','msg') outbox)\nconfig/actors.toml -> msg/vocab.py"]
+        M_STEP["Keeper.run_pass -> Mail.step (index-only, 0 native I/O)\ndead custody · 900s pending-now-overdue · finite wrap handover review/rearm · spawn workers"]
+        M_WORK["oc-mail-{claude,opencode,antigravity} -> MailWorker\nper-(session,when) busy-skip · landed-socket redirect/pinning · write_started_at CAS"]
+        M_ROOM["Room.mail_* + oc_room (mail*, send, withdraw, answer, resolve, resolve-handover)"]
+    end
+    subgraph DOOR["Additive Door & Runtime Gates (A3: legacy Door.send/Keeper._settle intact until W2-C)"]
+        D_PREP["Door.send_prepared (mail_meta, resume=True, no OpenCode queue) + Door.look"]
+        D_OC["OpenCodeAdapter (once_per_id=True; look zero-output HTTP 400 consumed guard)"]
+        D_CC["ClaudeAdapter (once_per_id=False; validated receipt['mail'])"]
+        D_AGY["AgyAdapter (once_per_id=False; agy resume-frontend reopen=False;\nP0 probe-gated active mid-turn: may_send + Native.send/prompt_response + agy_delivery:535)"]
+    end
+    V_RIP --> S_OPEN
+    S_OPEN --> S_WRITE --> M_DB
+    S_RO --> M_ROOM
+    M_DB --> M_STEP --> M_WORK --> D_PREP
+    D_PREP --> D_OC & D_CC & D_AGY
+    M_DB --> M_ROOM
+```
+
 ## 4. Every store at a glance
 
 | Entity | Store and location | One row / file is | Truth or copy | Written by |
@@ -277,6 +309,7 @@ flowchart LR
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | truth (files) | `oc_inbox_agent.log_event`, `oc_ask`, `oc_doorbell.arm`, by hand |
 | Messages | process memory of `oc_steer.py --queue` | one held send (with per-lap logical target re-resolution) | nowhere on disk | `claude_queue`, `agy_queue` |
 | Messages | `~/.local/state/opencode-companion/strands/ledger.json`, `last.json`, `ledger.lock` | one lost OpenCode shell (`entries`) / one wake message saved before it is sent, reconciled by exact message id (`wakes`) / the latest sweep | truth (a specialized outbox) | `oc_strands.sweep` (`oc-strands.timer`); `held_notices` reads `opencode.db` `session_inbox` |
+| Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `strand_losses` (additive W2-A consumer; zero live senders migrated until W2-B) | one durable message / linked record / worker attempt / handover obligation / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
 | Memory | `~/.cache/opencode-companion/memory/vectors/` | one level's packed vector matrix, chunk-id array and generation manifest | derived (rebuilt during a search when stale) | `memory/vectors.build_matrix` |
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
 | Source | `/var/lib/opencode-companion/runtime/` (commit trees, `blobs/`, `.published-source.json`) | one published commit of a repository | derived from published Git | `published_source.SourceStore.materialize`; read by launchers and resident services |
@@ -285,6 +318,7 @@ flowchart LR
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
+| Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `ManagerLibrary/app-marks/*.json`, `round-reads/`, `item-favorites/` | one star, pin, note, name, view, tag or read mark | truth | Manager App (`SessionPins`, `ItemStars`, `RoundReads`, `SessionNames`) |
@@ -309,3 +343,7 @@ flowchart LR
   and `program_sessions`, `oc_running.collect_running`, `oc_claude_view.conversation`, `oc_freeze.live_sessions`,
   `oc_sessions.programs_from_meta`, `oc_standing.read_session`, `ClaudeList._fill`, `oc_steer.claude_queue`,
   `agy_queue` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`.
+- **`opc-mail` (W2-A additive mailbox):** `Mail`, `Mail.send`/`step`/`withdraw`/`answer`/`resolve`/`resolve_handover`/`settle`,
+  `MailWorker` (`take`/`deliver`/`look`), `Strand` (`record_losses_and_notify`), `oc_mail_worker.main`,
+  `Door.send_prepared`, `OpenCodeAdapter.send_prepared`/`look`, `AgyAdapter.send_prepared`, `Keeper`, `Room`,
+  and `oc_room.main`.

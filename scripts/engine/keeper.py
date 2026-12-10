@@ -30,7 +30,11 @@ simply run again:
    kept beside the store so a restarted keeper reads it too); the pass says the child's pid when it starts it and its
    exit and lines when it has ended. A store in memory, or a recovery world handed to this keeper (tests), keeps the
    look in the pass: a child can be given neither.
-4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days).
+3b. **Mail** (``Mail.step``, W2-A [ap:Z6W2VV]): bounded index-only mailbox pass with zero native I/O — ensures the
+    mailbox schema on first use, classifies dead worker custody, refreshes due ``waiting_for`` states, surfaces
+    manager/Dan ``when='now'`` rows pending past 900 s once, advances the finite ``(cursor, H]`` handover wrap scan
+    (including proved-unadmitted notice-only rearm), and launches detached ``oc-mail-<runtime>`` units only.
+4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days) and settled mail messages (30-day body clear / 90-day tombstone prune via ``mail:retention``).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``. Every error of a pass (a step that
    raised, Workflowy unreachable) is said on its end beat and again on the next pass's first beat, until that pass ends

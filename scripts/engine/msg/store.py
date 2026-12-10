@@ -236,6 +236,12 @@ class Mail:
                          recipient=canonical_recipient, when=envelope["when"])
             return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg_id,)).fetchone())
 
+    # @beacon[
+    #   id=msg@Mail.withdraw,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Withdraw one pending or uncertain message after verifying caller authority; never deletes history and rejects already-settled rows cleanly.,
+    # ]
     def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None) -> dict:
         """Withdraw a non-terminal message, fence its unmarked sending attempt and clear any pending look.
 
@@ -265,6 +271,12 @@ class Mail:
                          by=by, why=why, auto=bool(auto))
             return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
 
+    # @beacon[
+    #   id=msg@Mail.answer,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Commit one kind='answer' reply_to=M row and set answered_by/answered_at first-settlement-wins inside one BEGIN IMMEDIATE without overwriting an earlier answer.,
+    # ]
     def answer(self, message_id: int, *, body: str, sender: str, authority: str, sender_actor: str,
                sender_class: str, author_kind: str, sender_session: str | None = None,
                disposition: str | None = None, key: str | None = None, tx: Tx | None = None) -> dict:
@@ -294,6 +306,12 @@ class Mail:
                          disposition=disposition)
             return answer_row
 
+    # @beacon[
+    #   id=msg@Mail.resolve,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Resolve a held or uncertain message as admitted, not_admitted, withdrawn, or send after caller authorization, recording audit evidence without altering delivery facts.,
+    # ]
     def resolve(self, message_id: int, *, as_state: str, by: str, why: str,
                 evidence: Mapping[str, Any] | None = None, tx: Tx | None = None) -> dict:
         """Resolve a held/uncertain message as admitted, not admitted (or resend), or withdrawn."""
@@ -387,6 +405,12 @@ class Mail:
             return dict(cur_tx.execute(
                 "SELECT * FROM msg_handover_obligations WHERE message = ?", (message_id,)).fetchone())
 
+    # @beacon[
+    #   id=msg@Mail.settle,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Atomically record delivery settlement on msg_messages and carried with_next notes, optionally invoking a caller mirror inside a declared outbox transaction.,
+    # ]
     def settle(self, message_id: int, *, attempt_id: int | None, state: str, delivered_to: str | None = None,
                delivered_scope: str | None = None, delivered_tenure: int | None = None,
                native_message_id: str | None = None, consumed_state: str | None = None,
