@@ -19,7 +19,7 @@
     'round-reads': {shape: 'sharded', what: 'Read state'},
     'view-saved': {shape: 'document', prefix: 'view:', what: 'Saved view change', project(value, current) {
       // A note command overlays its current saved copy, not its wire fields. Only the server stamps times.
-      if (Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry'].includes(field))
+      if (Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry', 'parts'].includes(field))
           && ('text' in value || 'note' in value)) {
         return current ? {...current, note: value.text ?? value.note} : null;
       }
@@ -31,7 +31,7 @@
     'bookmarks': {shape: 'document', prefix: 'program:', what: 'Bookmark'},
     'session-notes': {shape: 'document', prefix: 'session:', what: 'Session note', project(value, current) {
       if (value && typeof value === 'object' && ('text' in value || 'note' in value)
-          && Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry'].includes(field))) {
+          && Object.keys(value).every(field => ['text', 'note', 'base', 'operationId', 'retry', 'parts'].includes(field))) {
         const note = value.text ?? value.note;
         return note ? {...(current || {}), note} : null;
       }
@@ -668,7 +668,7 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own: the core reads with rev, keeps last-good on a failed read, and serializes optimistic writes. set/remove answer a boolean; setMany({key: value | null}) is one ordered operation of several keys (one optimistic paint, one POST per 100 keys) answering its receipt, which undo takes. Saved-note and session-note commands still project note text onto the complete entry.,
+  //   comment=Forwards a single-document kind to the one ordered core. No refresh loop, timer or adoption of its own: the core reads with rev, keeps last-good on a failed read (a 503 stays transient, never gone), and serializes optimistic writes. set/remove answer a boolean; setMany({key: value | null}) is one ordered operation of several keys (one optimistic paint, one POST per 100 keys) answering its receipt, which undo takes. Saved-note and session-note commands (text, base, operationId, retry, and typed parts) project note text onto the complete entry without clobbering its metadata.,
   // ]
   function documentKind(name, spec) {
     return openKind(name, spec);
