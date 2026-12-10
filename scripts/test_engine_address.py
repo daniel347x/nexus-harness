@@ -377,6 +377,8 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     feeds["claude"].put(claude_card(COND1, program=PROG, role="conductor", kind="conductor", created=50.0))
     feeds["claude"].put(claude_card(WORK_A, program=PROG, socket=SOCK, created=100.0))
     meta.step(T0)
+    # W4-A: the tenure authority answers an index-only read; the spy feeds below can supply no registry rows.
+    seed_registry_tenures(store, PROG, [reg_row(1, COND1)])
 
     # Every external feed fails; the local seal ledger remains allowed by the index-only contract.
     class SpyFeed:
@@ -523,7 +525,7 @@ def test_w1_closed_socket_and_standalone_resolution_use_lifecycle_not_legacy_rea
 
 
 def test_w1_quiet_v5_backfill_resolves_closed_conductor_without_backend_io():
-    from fixtures.w1_fixtures import make_card1, put_tenures
+    from fixtures.w1_fixtures import make_card1
     store, seats, meta, feeds, _ = make_env()
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
     card1 = make_card1(COND1, owner_gone=True, lifetime_class="conductor", program=PROG)
@@ -531,8 +533,7 @@ def test_w1_quiet_v5_backfill_resolves_closed_conductor_without_backend_io():
         tx.execute("INSERT INTO meta_sessions(id,backend,program,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
                    (COND1, "claude", PROG, T0 - 10, T0 - 5, index.dump({"card1": card1})))
         index.put_program(tx, {"handle": PROG, "name": "Quiet program", "kind": "full"})
-    with store.write("seats") as tx:
-        put_tenures(tx, PROG, [{"number": 3, "session": COND1}])
+    seed_registry_tenures(store, PROG, [reg_row(3, COND1)])   # the authority's schema is admitted here, not assumed
     assert meta.step(T0)["errors"] == []
     assert index.session(store, COND1)["state_source"]["stale"] is True
     class NoFeed:
@@ -731,8 +732,10 @@ from engine.door import Door, Native
 from engine.meta import Meta, index
 from engine.meta.feeds import HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords
 from engine.seats import Seats
+from engine.seats import tenures as seated
 from engine.store import Store
 from engine.switchboard import Switchboard
+from fixtures.w1_fixtures import put_tenures
 
 mode = sys.argv[1]
 db_path = sys.argv[2]
@@ -782,6 +785,9 @@ def make_meta(store, seats, *, live_conductor):
               "journal": MemoryJournal(), "records": records, "history": MemoryHistory()}}
     meta = Meta(store, seats, feeds=feeds, clock=lambda: T0)
     if live_conductor:
+        seated.ensure(store)
+        with store.write("seats") as tx:
+            put_tenures(tx, PROG, [{{"number": 1, "session": COND1}}])
         meta.step(T0 + 5)
     return meta
 

@@ -481,7 +481,13 @@ class Meta:
             for name, why in silent.items():
                 if name != "opencode":                  # A's cursor row
                     index.set_silent(tx, name, why, now=now)
-        watch_items.sync(self, now, report)
+        # The watch projection judges each changed session through this same one liveness rule: hand it this pass's
+        # silent feeds (the step's own set is cleared above), so it never re-reads the store's coverage per session.
+        self._silent_now = set(silent)
+        try:
+            watch_items.sync(self, now, report)
+        finally:
+            self._silent_now = None
         self._watch_socket_reads = None
         if plan.events:
             counts: dict[str, int] = {}
@@ -1159,7 +1165,18 @@ class Meta:
                         for t in tenures if t.get("session")]
             registries[handle] = (names.get(handle), registry)
         for handle, registry in (roots or {}).items():
-            registries[handle] = ((registries.get(handle) or (names.get(handle),))[0], registry or [])
+            # A root read now may still carry pre-cutover mirror rows the authority has not been backfilled with:
+            # union them in by session instead of replacing the seats_tenures rows (a cold read must never lose a
+            # tenure outside the bounded mirror; the mirror is the root's human copy, never the authority).
+            name, base = registries.get(handle) or (names.get(handle), [])
+            merged = list(base)
+            seen = {rules.row_session_id(r) for r in merged if rules.row_session_id(r)}
+            for row in registry or []:
+                sid = rules.row_session_id(row)
+                if sid and sid not in seen:
+                    merged.append(row)
+                    seen.add(sid)
+            registries[handle] = (name, merged)
         return rules.RunningOwners([{**f, "id": sid} for sid, f in sessions.items()], {
             handle: {"validated": True, "name": name, "registry_rows": registry,
                      "registry": [s for s in (rules.row_session_id(r) for r in registry) if s]}
@@ -1653,9 +1670,13 @@ class Meta:
         ended is not; missing row/state/card is unknown.
         No source I/O occurs here."""
         ids = [s for s in dict.fromkeys(sessions) if s]
-        known = {r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {}
-        known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
-        known.update({k: v for k, v in (rows or {}).items() if k in ids})
+        # A caller that hands the row itself never pays an index query for it (items._live does this per row: the
+        # index read is only for ids the caller does not already carry; the caller's row wins below either way).
+        wanted = [s for s in ids if s not in (rows or {})]
+        known = {r["id"]: r for r in index.sessions(self.store, ids=wanted)} if wanted else {}
+        pending = getattr(self, "_pending", None) or {}
+        known.update({s: pending[s] for s in ids if s in pending})   # O(ids), never O(the whole pass)
+        known.update({s: rows[s] for s in ids if s in (rows or {})})
         if silent is None:
             silent = getattr(self, "_silent_now", None)
         if silent is None:

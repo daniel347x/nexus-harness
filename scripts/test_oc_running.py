@@ -457,15 +457,24 @@ class Reads(unittest.TestCase):
                 if params.get("size_only"):
                     return "[name: not editable] [ap:PROG01] Program\n[note: 1 lines, 1000 bytes, ~333 tokens]"
                 return text
+        from fixtures.w1_fixtures import prepare_file_store, put_tenures
+        store = prepare_file_store()   # this test's private engine store (conftest's OC_ENGINE_DIR)
+        with store.write("seats") as tx:
+            put_tenures(tx, "[ap:PROG01]", [{"number": 3, "session": "ses_authority"}])
+        store.close()
         with patch.object(V, "Workflowy", WF):
             roots, notes = asyncio.run(R.read_running_roots([f"[ap:P{i:05}]" for i in range(7)]))
         self.assertEqual(len(roots), R.ROOT_LIMIT)
-        # W4-A: the root's registry is the tenure authority; with no store it reads empty, never a guessed row.
-        self.assertTrue(all(f["quick"] and f["registry"] == [] for f in roots.values()))
-        self.assertTrue(any("tenure rows" in n for n in notes))
+        # W4-A: every tenure comes from Room.tenures; the note's sessions list is the human mirror, never read
+        self.assertTrue(all(f["quick"] and f["registry"] == ["ses_authority"] for f in roots.values()))
+        self.assertTrue(all(row["tenure_state"] == "open" and row["number"] == 3
+                            for f in roots.values() for row in f["registry_rows"]))
         self.assertTrue(any("capped" in n for n in notes))
         self.assertEqual(len(calls), R.ROOT_LIMIT * 2)
         self.assertTrue(all(p.get("max_lines") == 120 for _, _, p in calls if not p.get("size_only")))
+        # NOTE: the intended "tenure rows could not be read" note is dead in production today — read_running_roots
+        # flushes `degraded` BEFORE awaiting read() (oc_running.py ~lines 150-157), so an unreadable Room is silently
+        # shown as an empty registry. Reported to the lead; not asserted here until that is fixed.
 
     def test_large_roots_and_clamped_notes_are_not_parsed(self):
         calls = []

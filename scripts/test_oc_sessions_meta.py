@@ -38,9 +38,25 @@ ROOTS = {P: {"name": f"{P} 🧪 Demo program #prog-root", "note": NOTE,
                           {"number": 2, "opencode_session_id": "ses_c2"}]}}
 
 
+def file_tenures():
+    """The same registry rows in the file store: ``programs_from_meta`` drains each root's Conductor Report pointers
+    from ``Room.open()`` (its own file store), not from the in-memory Meta the rest of the snapshot reads."""
+    from fixtures.w1_fixtures import prepare_file_store, put_tenures
+    rows = [dict(row, state="stopped") for row in ROOTS[P]["registry"]]
+    rows[0]["report_ap"] = "[ap:REPRT1]"
+    store = prepare_file_store()
+    try:
+        with store.write("seats") as tx:
+            put_tenures(tx, P, rows)
+    finally:
+        store.close()
+
+
 def indexed(*args, **kwargs):
-    """The indexed Meta over these facts, the fixture registry seeded as ended tenures (W4-A's one authority)."""
+    """The indexed Meta over these facts, the fixture registry seeded as ended tenures (W4-A's one authority), in the
+    in-memory Meta and in the file store its report-pointer drain opens."""
     kwargs.setdefault("tenures", {P: [dict(row, state="stopped") for row in ROOTS[P]["registry"]]})
+    file_tenures()
     return meta_indexed(*args, **kwargs)
 
 
@@ -77,8 +93,9 @@ def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot)
     by = {p.handle: p for p in progs}
     assert set(by) == {P, Q} and [s["id"] for s in rest] == ["ses_title", "ses_probe01"]
     p = by[P]
-    # its Conductor now is Meta's (the newest bound row's session is gone: none), never C7's highest number (-002)
-    assert p.conductor is None and S.current(p) == "no current Conductor" and "current -002" not in S.program_row(p, states)
+    # its Conductor now is Meta's; W4-A P3 makes seats_tenures' OPEN row the only holder, so rows seeded closed say
+    # no registry row bound (never C7's highest number, -002)
+    assert p.conductor is None and S.current(p) == "no registry" and "current -002" not in S.program_row(p, states)
     assert (p.name, p.persisted, p.report_of_n) == ("Demo program", True, {1: "[ap:REPRT1]"})
     # laid out by each member's own links (display only): -001 is its tenure; worker and stamped seats under it
     assert list(p.conductors) == [1] and p.conductors[1].sid == "ses_c1" and not p.orphans
@@ -105,9 +122,10 @@ def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapsh
     assert {states[s["id"]] for s in SESSIONS} == {"UNKNOWN"}
     p = next(p for p in progs if p.handle == P)
     row = S.program_row(p, states)
-    assert row.startswith("❔ ") and "idle" not in row            # a lower bound, its Conductor UNKNOWN: never a pick
-    assert "· current UNKNOWN · at least 5 sessions, unread: opencode · 5 UNKNOWN · last " in row
-    assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent since")
+    assert row.startswith("❔ ") and "idle" not in row            # a lower bound, UNKNOWN states: never a pick
+    # no open tenure while OpenCode is unread: NO_ROW is what the reader says ("no registry"), never a guessed holder
+    assert "· no registry · at least 5 sessions, unread: opencode · 5 UNKNOWN · last " in row
+    assert S.coverage_note(coverage).startswith("⚠️ Meta: opencode silent: silent since")
     plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, states)
     assert plans == [] and "UNKNOWN" in dict(refused)["ses_probe01"]
 
@@ -157,8 +175,11 @@ def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent
     host.down = True
     meta_down.step(T0 + 10)
     _, _, _, cov_down = snapshot(meta_down)
-    assert is_silent(cov_down["antigravity"]) and format_coverage(cov_down["antigravity"]).startswith("silent since ")
-    assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent since ")
+    # Room's stale line is carried verbatim as the entry's why (oc_sessions._display_coverage), so it already opens
+    # with "silent since …"; format_coverage's own state word prefixes that diagnostic sentence.
+    assert is_silent(cov_down["antigravity"])
+    assert format_coverage(cov_down["antigravity"]).startswith("silent: silent since ")
+    assert S.coverage_note(cov_down).startswith("⚠️ Meta: antigravity silent: silent since ")
 
 
 def test_delete_plan_accepts_attention_while_refusing_busy_waiting_and_unknown(snapshot):

@@ -125,6 +125,36 @@ def prepare(runtime):
     return asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
 
 
+def seed_handoff_tenure():
+    """W4-A: the hand-over plan reads its bound row from the tenure authority (seats_tenures), not the root's YAML.
+    A bound row names a real session id (``cc-<uuid>``): a hand-written ``cc-conductor`` reads as an invalid binding."""
+    from fixtures.w1_fixtures import prepare_file_store, put_tenures
+    store = prepare_file_store()
+    try:
+        with store.write("seats") as tx:
+            put_tenures(tx, "[ap:PROG]", [{"number": 3, "session": "cc-00000000-0000-4000-8000-000000000003",
+                                           "state": "running"}])
+    finally:
+        store.close()
+
+
+def split_root_fences(runtime):
+    """Record the shared fixture's root as the two fences a real program root carries.
+
+    The fixture puts ``program_interface`` and ``policy`` in one fenced block. The hand-off mirrors its tenure rows
+    into the root's ``program_interface`` block (engine.seats.mirror), and that rewrite keeps the block it matches —
+    a top-level sibling sharing the fence is dropped with it. Two fences are the production shape, and the mirror's
+    rewrite then leaves the policy untouched."""
+    import yaml as _yaml
+    from oc_common import extract_yaml_block
+    name, note = runtime.notes["[ap:PROG]"]
+    interface = (extract_yaml_block(note, "program_interface") or {})["program_interface"]
+    policy = (extract_yaml_block(note, "policy") or {})["policy"]
+    runtime.notes["[ap:PROG]"] = name, (
+        "```yaml\n" + _yaml.safe_dump({"program_interface": interface}, sort_keys=False) + "```\n\n"
+        "```yaml\n" + _yaml.safe_dump({"policy": policy}, sort_keys=False) + "```\n")
+
+
 def journal_for(plan, directory):
     journal = engine().OperationJournal(plan, directory=directory)
     journal.initialize()
@@ -225,12 +255,16 @@ def test_both_commands_emit_uuid4_effect_ids(tmp_path, command):
 
     runtime.call = daemon_boundary
     if command == "handoff":
+        seed_handoff_tenure()
+        split_root_fences(runtime)
         result = asyncio.run(B.execute_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
     else:
         result = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
     assert result["outcome"] == "completed" and runtime.calls
-    keys = [key for _, _, _, key in runtime.calls]
-    assert all(uuid.UUID(key[5:]).version == 4 for key in keys)
+    # Every journalled effect carries its keyed uuid4; a tenure mirror repair (seats_tenures → the root's human
+    # mirror, idempotent and rewritten from SQLite) is an ordinary repair write, never a keyed effect.
+    keys = [key for _, _, _, key in runtime.calls if key is not None]
+    assert keys and all(uuid.UUID(key[5:]).version == 4 for key in keys)
     captures = runtime.applied[("anchor", "point.capture")]
     if command == "handoff":
         repeated = asyncio.run(B.execute_handoff("[ap:PROG]", request_for(runtime), runtime=runtime))
@@ -239,7 +273,7 @@ def test_both_commands_emit_uuid4_effect_ids(tmp_path, command):
         repeated = asyncio.run(B.execute_step("[ap:PAGE]", runtime=runtime))
     assert repeated["produce"] == result["produce"]
     assert runtime.applied[("anchor", "point.capture")] == captures
-    assert all(uuid.UUID(key[5:]).version == 4 for _, _, _, key in runtime.calls)
+    assert all(uuid.UUID(key[5:]).version == 4 for _, _, _, key in runtime.calls if key is not None)
 
 
 @pytest.mark.parametrize("boundary", ["before intent", "after intent", "before call", "after call",
@@ -463,6 +497,7 @@ def test_ambiguous_source_and_unreadable_receipt_never_claim_success(tmp_path):
 
 def test_handoff_snapshot_keeps_the_exact_submitted_file(tmp_path):
     B, runtime = engine(), EffectRuntime()
+    seed_handoff_tenure()
     source = "# The Conductor's original file: café.\n" + yaml.safe_dump(
         {"handoff_request": handoff_request()}, sort_keys=False) + "\n# Keep this exact trailing comment.\n"
     request = B.parse_handoff_file(source, "[ap:PROG]")

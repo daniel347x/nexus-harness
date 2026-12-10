@@ -1058,8 +1058,15 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             if seal_state == "unknown":
                 print(f"⚠️ seal state unknown: {seal_why}; resuming anyway")
         numbers = [int(r.get("number") or 0) for r in rows]
-        reservations = [r for r in rows if is_reservation(r)]
-        candidate_n = max(numbers) if reservations else (max(numbers) + 1 if numbers else 1)
+        # A legacy mirror reservation is the one kind a fresh launch may still adopt: the authority holds only bound
+        # rows, so a reservation lives in the root's raw mirror, never in seats_tenures (W4-A: the SQLite bind is the
+        # reservation). Read it here, before the backend pre-checks that ask whether an earlier attempt's Conductor
+        # for that number exists.
+        mirror_rows = [r for r in (((iface or {}).get("sessions") or [])) if isinstance(r, dict)]
+        mirror_reservations = [r for r in mirror_rows if is_reservation(r)]
+        reservations = [r for r in rows if is_reservation(r)] or mirror_reservations
+        candidate_n = (max([*numbers, *(int(r.get("number") or 0) for r in reservations)], default=1)
+                       if reservations else (max(numbers) + 1 if numbers else 1))
         # The open tenure this launch hands over from (its number is the SQLite compare-and-set expectation);
         # None for a fresh program.
         current = next((r for r in rows if str(r.get("tenure_state") or "").strip().lower() == "open"), None)
@@ -1074,7 +1081,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         # briefs and model default to my row's when omitted; my row is marked stopped/handed-off after the bind.
         # Every binding is read through oc_binding.row_binding (decision D4): `opencode_session_id` (OpenCode) or the
         # additive `execution: {backend: claude, id: cc-…}` (a Claude Code Conductor). An unreadable one is OUT OF SYNC.
-        invalid = [r for r in rows if row_backend(r) == "invalid"]
+        invalid = [r for r in (*rows, *mirror_rows) if row_backend(r) == "invalid"]
         if invalid:
             for r in invalid:
                 print(f"❌ registry row -{int(r.get('number') or 0):03d} has an unreadable binding: "
@@ -1234,8 +1241,6 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         # launch no longer reserves a Workflowy row: the SQLite bind below is the reservation. A legacy mirror row
         # with NO binding of either kind AND state `registered` is still adopted — same number, no second row — when
         # it carries the next number. Two reservations, or one off the allocated number, is OUT OF SYNC → refuse.
-        mirror_rows = iface.get("sessions") if isinstance(iface, dict) else None
-        mirror_rows = [r for r in (mirror_rows or []) if isinstance(r, dict)]
         unbound = [r for r in mirror_rows if is_reservation(r)]
         adopt: dict | None = None
         if len(unbound) > 1:

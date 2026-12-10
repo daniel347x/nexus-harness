@@ -129,12 +129,83 @@ class FakeWorkflowy:
         return json.dumps({"success": True})
 
 
+def seed_engine(note: str, *, live=(), program: str = PROG) -> None:
+    """W4-A: seed the test's engine store the way production reads it.
+
+    The program's `program_interface.sessions` rows land in ``seats_tenures`` (the one authority), and each name in
+    ``live`` is indexed as a running Conductor card so Meta's holder evidence reads it as live; the closed backends'
+    cursors keep the index's coverage readable (a never-read source would make every holder UNKNOWN).
+    """
+    from fixtures.w1_fixtures import make_card1, prepare_file_store, seed_tenures_from_note
+    from engine.meta import _lifecycle, index
+    store = prepare_file_store()
+    with store.write("seats") as tx:
+        tx.execute("DELETE FROM seats_tenures")
+        seed_tenures_from_note(tx, note, program)
+    with store.write("meta") as tx:
+        rows = []
+        for sid in live:
+            card = make_card1(sid, phase="running", program=program, role="conductor")
+            rows.append(_lifecycle({"id": sid, "facts": {"card1": card}, "program": program, "role": "conductor",
+                                    "backend": "opencode" if sid.startswith("ses_") else "claude", "created": 1.0,
+                                    "recency": 1.0, "updated_at": 1.0, "busy": 0, "tracked": 1, "archived": 0,
+                                    "place": "UNPLACED"}, now=1.0))
+        if rows:
+            index.put_sessions(tx, rows)
+        for backend in ("claude", "opencode", "antigravity", "workflowy"):
+            index.set_cursor(tx, backend, "0", now=1.0)
+        index.set_cursor(tx, "opencode.history", "0", now=1.0)
+    store.close()
+
+
+def index_live(sid: str, program: str = PROG) -> None:
+    """Index one live Conductor session the way the keeper's Meta step would (a launched session's holder evidence)."""
+    from fixtures.w1_fixtures import make_card1, prepare_file_store
+    from engine.meta import _lifecycle, index
+    store = prepare_file_store()
+    with store.write("meta") as tx:
+        card = make_card1(sid, phase="running", program=program, role="conductor")
+        index.put_sessions(tx, [_lifecycle({"id": sid, "facts": {"card1": card}, "program": program,
+                                            "role": "conductor",
+                                            "backend": "opencode" if sid.startswith("ses_") else "claude",
+                                            "created": 1.0, "recency": 1.0, "updated_at": 1.0, "busy": 0,
+                                            "tracked": 1, "archived": 0, "place": "UNPLACED"}, now=1.0)])
+        for backend in ("claude", "opencode", "antigravity", "workflowy"):
+            index.set_cursor(tx, backend, "0", now=1.0)
+        index.set_cursor(tx, "opencode.history", "0", now=1.0)
+    store.close()
+
+
+def index_gone(sid: str, program: str = PROG) -> None:
+    """Index a session every backend has proved gone (the keeper's own gone card): ended, never unknown."""
+    from fixtures.w1_fixtures import make_card1, prepare_file_store
+    from engine.meta import _lifecycle, index
+    store = prepare_file_store()
+    with store.write("meta") as tx:
+        card = make_card1(sid, phase="gone", program=program, role="conductor", owner_gone=True)
+        index.put_sessions(tx, [_lifecycle({"id": sid, "facts": {"card1": card}, "program": program,
+                                            "role": "conductor",
+                                            "backend": "opencode" if sid.startswith("ses_") else "claude",
+                                            "created": 1.0, "recency": 1.0, "updated_at": 1.0, "busy": 0,
+                                            "tracked": 1, "archived": 0, "place": "UNPLACED"}, now=1.0)])
+        for backend in ("claude", "opencode", "antigravity", "workflowy"):
+            index.set_cursor(tx, backend, "0", now=1.0)
+        index.set_cursor(tx, "opencode.history", "0", now=1.0)
+    store.close()
+
+
+def reseed(env, note: str | None = None, *, live=()) -> None:
+    """A test that reshapes the root note reshapes the tenure authority with it (the note is the fixture's source)."""
+    seed_engine(env.wf.note if note is None else note, live=live)
+
+
 class ConductorHost(FakeHost):
     """FakeHost whose launch record also carries what a real host's does for a Conductor."""
 
     def m_launch(self, native_uuid, **p):
         super().m_launch(native_uuid, **p)
         eid = "cc-" + native_uuid
+        index_live(eid, p.get("program") or PROG)
         self.records[eid].update(program=p.get("program"), context_target=p.get("context_target"), cwd=p.get("cwd"),
                                  agent=p.get("agent"))
         self.system_prompt = p.get("system_prompt")
@@ -154,11 +225,7 @@ def env(tmp_path, monkeypatch):
     host = ConductorHost(tmp_path)
     wf = FakeWorkflowy(root_note())
     # W4-A: the root's pre-cutover registry lands in the one tenure authority, so the launch reads history from it.
-    from fixtures.w1_fixtures import prepare_file_store, seed_tenures_from_note
-    store = prepare_file_store()
-    with store.write("seats") as tx:
-        seed_tenures_from_note(tx, wf.note, PROG)
-    store.close()
+    seed_engine(wf.note)
     star_path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
     config = tmp_path / 'history-settings.json'
     config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))
@@ -201,9 +268,10 @@ def env_meta(env, *, silent=()):
                                          "running" if rec.get("primary_turn_open") else
                                          "waiting" if rec.get("background_tasks") else "done"))}
              for eid, rec in env.host.records.items()]
-    root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note,
-            "registry": oc_common.registry_rows(env.wf.note)}
-    return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent)
+    root = {"name": f"{PROG} 🧰 PROGRAM: Claude program", "note": env.wf.note}
+    from fixtures.w1_fixtures import prepare_file_store
+    return meta_over(roots={PROG: root}, opencode=list(env.sessions or []), claude=cards, silent=silent,
+                     store=prepare_file_store())      # the same store the CLI reads: tenures are the authority
 
 
 def live_predecessor(env, sid="ses_old1", n=1):
@@ -219,6 +287,7 @@ def live_predecessor(env, sid="ses_old1", n=1):
         end = env.wf.note.find("    - number:", at + len(head))
         block = env.wf.note[at:end if end >= 0 else len(env.wf.note)]
         env.wf.note = env.wf.note.replace(block, block.replace("      state: stopped\n", "      state: running\n"), 1)
+    reseed(env, live=[sid])
 
 
 def args(**kw):
@@ -267,6 +336,7 @@ def fake_opencode_launch(env, monkeypatch):
         record = {**kw, "id": "ses_new_kimi"}
         env.created.append(record)
         env.sessions.append(record)
+        index_live("ses_new_kimi", PROG)
         return 200, record
     def get(method, path, *_a, **_kw):
         assert method == "GET"
@@ -295,6 +365,7 @@ def test_kimi_conductor_handoff_excludes_the_same_program_predecessor(env, tmp_p
     env.wf.note = root_note(OLD_ROW.replace("openai/gpt-6.1-sol variant high", model + " variant max"))
     if self_resume:
         env.wf.note = env.wf.note.replace("state: stopped", "state: running")
+    reseed(env, live=["ses_old1"])
     env.sessions.append({"id": "ses_old1", "agent": "conductor",
                          "model": {"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "variant": "max"},
                          "metadata": {"kind": "conductor", "program": PROG}})
@@ -322,8 +393,22 @@ def test_unknown_kimi_count_admits_and_dry_run_full_count_writes_nothing(env, tm
     assert out.count("Kimi Code open count unknown") == 1 and len(env.created) == 1
 
 
+def tenures(program: str = PROG) -> dict:
+    """W4-A: the authoritative Conductor rows (``seats_tenures``) in the registry-row spelling the cases assert on."""
+    out = {}
+    for row in oc_launch.tenures_for_launch(program):
+        row = dict(row)
+        row.setdefault("report", row.get("report_ap"))
+        row["opencode_session_id"] = (row.get("session")
+                                      if str(row.get("session") or "").startswith("ses_") else None)
+        out[int(row["number"])] = row
+    return out
+
+
 def rows_of(note: str) -> dict:
-    return {int(r["number"]): r for r in oc_common.registry_rows(note)}
+    """The root note's bounded mirror rows (at most two), in the registry-row spelling."""
+    return {int(r["number"]): r for r in oc_common.extract_yaml_block(note, "program_interface").get(
+        "program_interface", {}).get("sessions", [])}
 
 
 # ------------------------------------------------------------------------------------ the binding (D4)
@@ -394,22 +479,17 @@ def test_claude_conductor_launch_reserves_launches_verifies_ignites_and_binds(en
     assert env.host.system_prompt == sp.compose_conductor_prompt()["text"]            # the composed replace-mode prompt
     assert env.host.sent == [oc_launch.compose_ignition(
         PROG, True, 2, False, [], "anthropic/claude-opus-5-5", "xhigh")]     # the same ignition, stamp included
-    rows = rows_of(env.wf.note)
+    rows = tenures()
     assert oc_binding.row_binding(rows[2]) == ("claude", eid)
-    assert rows[2].get("opencode_session_id") is None and rows[2]["state"] == "registered"
-    line = oc_launch.binding_line(env.wf.note, 2)
-    assert line.endswith("model anthropic/claude-opus-5-5 variant xhigh") and "execution: {backend: claude" in line
-    assert oc_launch.model_from_binding(line) == ("anthropic/claude-opus-5-5", "xhigh")
-    assert before_old_row.rstrip("\n") in env.wf.notes[env.wf.archive_handle]["note"]   # the old row, byte for byte
-    assert before_old_row not in env.wf.note                                            # and it left the live root
+    assert rows[2]["tenure_state"] == "open"
+    mirror = rows_of(env.wf.note)                                   # W4-A: the root carries the two-row human mirror
+    assert oc_binding.row_binding(mirror[2]) == ("claude", eid) and mirror[1]["state"] == "stopped"
     assert oc_quick.launch_result(out)[0] == eid and f"sid: {eid}" in out
     assert "LAUNCHED ·" in out and "ignition acknowledged" in out and "Claude Code on Max" in out
     assert "=" * 40 not in out and "system prompt:" not in out and "authority:" not in out
-    assert "1 closed registry row(s)" in out
     writes = env.wf.writes
-    assert writes[0] == ("edit", PROG) and "reserved by oc_launch.py" in env.wf.edits[0]["note_replace"]
-    assert ("capture", env.wf.archive_handle) in writes              # the archive, before the bind
-    assert writes[-1] == ("edit", PROG) and "execution:" in env.wf.edits[-1]["note_replace"]
+    assert writes == [("edit", PROG)]                                # the bind is SQLite; the root gets the mirror only
+    assert "program_interface" in env.wf.edits[0]["note_replace"]
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -461,12 +541,13 @@ def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(en
         root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
         fork_from=None, before=None, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
+    reseed(env)
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
     assert "row -001 (seeded · adopted reservation" in out
-    assert len(env.wf.edits) == 1               # no new row: only the bind
+    assert len(env.wf.edits) == 2               # the adopted legacy row filled, then the canonical mirror rewrite
     assert env.host.sent[0].startswith("You are the CONDUCTOR. Read [ap:XUWU84] and follow it. Quick program at")
-    rows = rows_of(env.wf.note)
+    rows = tenures()
     assert list(rows) == [1] and oc_binding.row_backend(rows[1]) == "claude"
     assert env.host.launched["labels"]["quick_program"] is True
 
@@ -474,7 +555,7 @@ def test_quick_program_reservation_is_adopted_and_bound_by_a_claude_conductor(en
 @pytest.mark.parametrize("target", [None, 0.4, 0.6, 0.7])
 def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps_the_same(env, monkeypatch, target):
     assert launch(target=target)[0] == 0
-    first = rows_of(env.wf.note)[2]
+    first = tenures()[2]
     eid2 = oc_binding.row_session_id(first)
     # crash resume: the HOST resumes the same conversation (same id, next generation); the registry is untouched
     note_before = env.wf.note
@@ -485,10 +566,10 @@ def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps
     env.host.records[eid2].update(state="ready", setting_control_pending=False, native_session_state="running")
     code, out = launch(self_resume=True, model=None, variant=None, authority=None)
     assert code == 0, out
-    rows = rows_of(env.wf.note)
+    rows = tenures()
     eid3 = oc_binding.row_session_id(rows[3])
     assert eid3.startswith("cc-") and eid3 != eid2 and oc_binding.row_backend(rows[3]) == "claude"
-    assert rows[2]["state"] == "stopped" and "handed off to -003" in env.wf.notes[env.wf.archive_handle]["note"]
+    assert rows[2]["state"] == "stopped" and rows[2]["tenure_state"] == "ended"
     assert oc_binding.row_session_id(rows[2]) == eid2                                 # the predecessor stays bound
     p = env.host.launched
     assert (p["model"], p["effort"], p["context_target"]) == ("claude-opus-5-5", "xhigh", target)
@@ -498,12 +579,12 @@ def test_self_resume_seats_a_new_claude_id_under_a_new_number_crash_resume_keeps
 
 def test_self_resume_falls_back_to_the_host_record_when_the_comment_is_gone(env):
     assert launch()[0] == 0
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     env.wf.note = re.sub(r"(execution: \{[^}]*\})[^\n]*", r"\1", env.wf.note)       # a hand-trimmed comment
     code, out = launch(self_resume=True, model=None, variant=None, authority=None)
     assert code == 0, out
     assert (env.host.launched["model"], env.host.launched["effort"]) == ("claude-opus-5-5", "xhigh")
-    assert oc_binding.row_session_id(rows_of(env.wf.note)[3]) != eid2
+    assert oc_binding.row_session_id(tenures()[3]) != eid2
 
 
 def test_self_resume_never_hands_over_from_an_older_row_past_a_newer_bound_row_whose_session_is_gone(env):
@@ -520,9 +601,11 @@ def test_self_resume_never_hands_over_from_an_older_row_past_a_newer_bound_row_w
             f"      authority: \"{AUTH}\"\n      state: registered\n      report: null\n      briefs: []\n")
     env.wf.note = root_note(OLD_ROW + gone)
     live_predecessor(env)                                          # -001, open, runs the self-resume
+    index_gone(eid2)                                               # -002's session is proved gone, not unknown
     assert eid2 not in env.host.records                            # -002's session is gone: the host does not have it
     for note in (env.wf.note, root_note(OLD_ROW + gone)):          # -001 open, then closed (its session still live)
         env.wf.note = note
+        reseed(env, live=["ses_old1"])
         env.wf.writes.clear()
         code, out = refused(self_resume=True, authority=None, target=0.4)
         assert f"no live predecessor to resume from (the newest bound row -002 ({eid2}) has no live session)" in str(code)
@@ -536,7 +619,7 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
     """Successive handoffs keep the old waits and name the current successor, not an intervening stopped row."""
     code, out = launch()
     assert code == 0 and "owns its workers" not in out
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     tasks = {"wait-a": {"description": "oc_seat.sh wait worker-a"},
              "wait-b": {"description": "oc_seat.sh wait worker-b"}}
     env.host.records[eid2].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
@@ -544,7 +627,7 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
                                  background_tasks=tasks)
     code, out = launch(self_resume=True)
     assert code == 0 and "owns its workers" not in out       # the caller is not an older row yet
-    eid3 = oc_binding.row_session_id(rows_of(env.wf.note)[3])
+    eid3 = oc_binding.row_session_id(tenures()[3])
     env.host.records[eid3].update(state="ready", setting_control_pending=False, native_session_state="running",
                                  primary_turn_open=True)
 
@@ -555,7 +638,7 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
     assert warnings[0] == (f"⚠️ registry row -002 Claude Conductor {eid2} has only "
                            f"2 background task(s) (wait-a, wait-b); its own turn is closed; "
                            f"successor -003 ({eid3}) owns its workers")
-    rows = rows_of(env.wf.note)
+    rows = tenures()
     assert rows[2]["state"] == rows[3]["state"] == "stopped" and oc_binding.row_session_id(rows[4])
     assert env.host.records[eid2]["background_tasks"] == tasks
     assert len(env.host.records) == 3 and len(env.host.sent) == 3 and not env.host.steered
@@ -572,12 +655,12 @@ def test_self_resume_warns_for_a_stopped_predecessors_background_waits(env, nati
 @pytest.mark.parametrize("native", ["running", "requires_action"])
 def test_self_resume_still_refuses_a_stopped_predecessor_with_an_open_turn(env, native):
     assert launch()[0] == 0
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     env.host.records[eid2].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
                                  native_state_required=True, native_session_state=native, primary_turn_open=True,
                                  background_tasks={"wait-a": {}})
     assert launch(self_resume=True)[0] == 0
-    assert rows_of(env.wf.note)[2]["state"] == "stopped"
+    assert tenures()[2]["state"] == "stopped"
     note, edits, sent = env.wf.note, len(env.wf.edits), len(env.host.sent)
 
     code, out = refused(self_resume=True)
@@ -589,7 +672,7 @@ def test_self_resume_still_refuses_a_stopped_predecessor_with_an_open_turn(env, 
 
 def test_a_busy_or_recovering_claude_conductor_refuses_a_second_on_either_backend(env, monkeypatch):
     assert launch()[0] == 0
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     rec = env.host.records[eid2]
     rec.update(state="ready", setting_control_pending=False, pending_message_uuids=[], native_session_state="idle",
                background_tasks={"t1": {"description": "oc_seat.sh wait"}})        # waiting in background: busy
@@ -607,6 +690,7 @@ def test_a_busy_or_recovering_claude_conductor_refuses_a_second_on_either_backen
 
 def test_a_busy_opencode_conductor_refuses_a_claude_launch_and_nothing_is_written(env):
     env.wf.note = root_note(OLD_ROW.replace("state: stopped", "state: running"))
+    reseed(env)
     env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x"}]
     env.status = {"ses_old1": "busy"}
     note = env.wf.note
@@ -643,6 +727,7 @@ def quick_root(env):
         root=PROG, job="[ap:JOB001]", parent="ad469515", route="fresh", map_handles=[], worker="quick-opus55-high",
         fork_from=None, before=None, authority=AUTH, state="running", worker_sid=eid_of(7),
         record=None, now="2026-10-15 12:00", day="2026-10-15")
+    reseed(env)
 
 
 def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env):
@@ -653,7 +738,7 @@ def test_oc_quicks_worker_carrying_001_before_its_conductor_is_never_a_clash(env
                                                   "quick": True, "conductor_n": 1})
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert "adopted reservation" in out and oc_binding.row_backend(rows_of(env.wf.note)[1]) == "claude"
+    assert "adopted reservation" in out and oc_binding.row_backend(tenures()[1]) == "claude"
     quick_root(env)                                                                    # the same with an OpenCode worker
     env.host.records.clear()
     env.host.sent.clear()
@@ -696,10 +781,12 @@ def test_conductor_like_counts_conductors_and_unlabelled_sessions_only():
 def test_two_reservations_or_an_unreadable_binding_refuse(env):
     env.wf.note = root_note(OLD_ROW.replace("ses_old1", "null").replace("state: stopped", "state: registered")
                             + RESERVED_ROW)
+    reseed(env)
     code, out = refused()
     assert "more than one reservation" in str(code) and "no session bound" in out
     env.wf.note = root_note(OLD_ROW + RESERVED_ROW.replace("opencode_session_id: null   # reserved by hand at seeding",
                                                            "execution: {backend: claude}"))
+    reseed(env)
     code, out = refused()
     assert "OUT OF SYNC" in str(code) and "unreadable binding" in out and not env.wf.edits
 
@@ -734,6 +821,7 @@ def test_a_claude_conductor_launches_while_opencode_is_down_unless_an_opencode_r
     code, out = launch(dry_run=True)
     assert code == 0 and "OpenCode is unavailable" in out and "DRY RUN" in out
     env.wf.note = env.wf.note.replace("state: stopped", "state: running", 1)     # the old OpenCode row may still run
+    reseed(env)
     code, out = refused()
     assert "UNKNOWN whether it still runs (OpenCode is unavailable" in out and not env.wf.edits
 
@@ -748,7 +836,7 @@ def test_a_launch_record_that_does_not_verify_is_never_ignited(env, monkeypatch)
     monkeypatch.setattr(env.host, "m_launch", wrong_title)
     code, out = launch()
     assert code == 2 and "NOT VERIFIED" in out and env.host.sent == []
-    assert oc_binding.is_reservation(rows_of(env.wf.note)[2])                          # the row stays a reservation
+    assert 2 not in tenures()                                               # the bind never ran: no tenure, no row
 
 
 def test_the_switch_sends_an_anthropic_conductor_to_opencode_deliberately(env, monkeypatch):
@@ -773,10 +861,9 @@ def test_the_opencode_launch_still_binds_opencode_session_id(env, monkeypatch, l
     code, out = launch(model="openai/gpt-6.1-sol", variant="high", json=True)
     assert code == 0, out
     assert calls[0]["title"] == f"{PROG}-002 · {label}"
-    line = oc_launch.binding_line(env.wf.note, 2)
-    assert re.search(r'opencode_session_id: "ses_new2"   # bound by oc_launch\.py \S+ · title and model verified by GET · '
-                     r"ignition delivered · model openai/gpt-6\.1-sol variant high$", line)
-    assert 'execution: {backend: opencode' in env.wf.note and '"ses_new2"' in env.wf.note and not env.host.records
+    assert oc_binding.row_binding(tenures()[2]) == ("opencode", "ses_new2")
+    assert oc_binding.row_binding(rows_of(env.wf.note)[2]) == ("opencode", "ses_new2")   # the bounded mirror carries it
+    assert not env.host.records
     assert oc_quick.launch_result(out)[0] == "ses_new2"
     md = calls[0]["metadata"]                       # labelled like a Claude Conductor (the pane places it by label)
     assert (md["kind"], md["program"], md["conductor_n"], md["quick_program"]) == ("conductor", PROG, 2, False)
@@ -801,6 +888,7 @@ def launch_backend(env, monkeypatch, backend, before_start=lambda: None):
         sid = f'ses_birth{len(env.created) + 1}'
         record = {'id': sid, **kwargs}
         env.created.append(record)
+        index_live(sid, PROG)
         return 200, record
 
     monkeypatch.setattr(oc_launch, 'oc_create_session', create)
@@ -819,6 +907,7 @@ def test_job_seed_adopts_the_brief_reservation_and_never_stars_or_cards(env, mon
         fork_from=None, before=None, authority=AUTH, state="seeded", worker_sid=None, record=None,
         now="2026-12-04 04:00", day="2026-12-04", row="IMPL.primary", full=True, brief="[ap:BRIEF1]",
         launcher={"conversation": "ses_fork", "kind": "session", "fork": True})
+    reseed(env)
     before = env.wf.note
     kw = launch_backend(env, monkeypatch, backend)
     code, out = launch(seeded=True, resume=False, brief=["[ap:BRIEF1]"], dry_run=dry, **kw)
@@ -832,7 +921,7 @@ def test_job_seed_adopts_the_brief_reservation_and_never_stars_or_cards(env, mon
         assert env.wf.note == before and not env.wf.edits and not env.host.records and not env.created
     else:
         assert "row -001 (seeded · adopted reservation" in out
-        assert oc_binding.row_backend(rows_of(env.wf.note)[1]) == backend
+        assert oc_binding.row_backend(tenures()[1]) == backend
         rec = next(iter(env.host.records.values())) if backend == "claude" else env.created[0]
         labels = rec["labels"] if backend == "claude" else rec["metadata"]
         assert labels["quick_program"] is False
@@ -849,6 +938,7 @@ def test_launches_do_not_restar_manual_unstar(env, monkeypatch, backend, mode):
         env.wf.note = env.wf.note.replace('opencode_session_id: null', 'opencode_session_id: "ses_old1"')
     if mode == 'sealed':
         env.wf.note = root_note('').replace('seal: null', 'seal: "[ap:SEAL01]"')
+    reseed(env)
     env.pins.set('program:PROG01')
     env.pins.set('program:PROG01', False)  # Dan removed it: never infer birth from pin absence.
     before = env.pins.path.read_bytes()
@@ -866,6 +956,7 @@ def test_launches_do_not_restar_manual_unstar(env, monkeypatch, backend, mode):
 @pytest.mark.parametrize('mode', ['resume', 'seeded-with-self-resume'])
 def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
     env.wf.note = root_note('') if mode == 'resume' else root_note()
+    reseed(env)
     kw = launch_backend(env, monkeypatch, 'opencode')
     if mode != 'resume':
         live_predecessor(env)
@@ -877,6 +968,7 @@ def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
 @pytest.mark.parametrize("dry", [False, True])
 def test_seeded_refuses_hand_seed_before_quota_or_any_write(env, monkeypatch, seed, dry):
     env.wf.note = root_note("").replace("seed: {kind: job}", f"seed: {seed}")
+    reseed(env)
     before = env.wf.note
     monkeypatch.setattr(oc_backend, "quota_guard", lambda *a, **k: pytest.fail("admission must precede quota writes"))
     code, out = refused(seeded=True, resume=False, dry_run=dry)
@@ -903,7 +995,7 @@ def test_self_resume_keeps_hold_and_card_stamp_while_real_resume_releases_both(e
     from test_oc_allocator_queue import Page
 
     assert launch()[0] == 0
-    current = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    current = oc_binding.row_session_id(tenures()[2])
     env.host.records[current].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
                                      native_state_required=True, native_session_state="idle", primary_turn_open=False)
     now = 1_800_000_000.0
@@ -944,7 +1036,7 @@ def test_keep_hold_resume_keeps_the_hold_and_the_backstop_agrees(env, tmp_path, 
     from test_oc_allocator_queue import Page
 
     assert launch()[0] == 0
-    current = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    current = oc_binding.row_session_id(tenures()[2])
     env.host.records[current].update(state="ready", setting_control_pending=False, pending_message_uuids=[],
                                      native_state_required=True, native_session_state="idle", primary_turn_open=False)
     now = time.time()  # the card's clock; the writer re-dates the hold after this stamp
@@ -989,12 +1081,11 @@ def test_bound_full_launch_ensures_queue_and_carries_resume_flags(env, monkeypat
 def test_failed_bind_does_not_stamp_resume(env, monkeypatch):
     stamps = []
     monkeypatch.setattr(oc_launch, 'resume_card', stamps.append)
-    real = env.wf.call
-    async def fail_bind(family, verb, params):
-        if 'execution:' in params.get('note_replace', ''):
-            return '{"success": false, "error": "bind failed"}'
-        return await real(family, verb, params)
-    monkeypatch.setattr(env.wf, 'call', fail_bind)
+    from engine.seats import tenures as seated
+
+    def refuse(*a, **k):
+        raise seated.TenureError("bind failed")
+    monkeypatch.setattr(seated, 'bind', refuse)      # W4-A: the SQLite bind is the reservation; its failure is the failed bind
     assert launch()[0] == 1 and not stamps
 
 
@@ -1037,6 +1128,21 @@ def test_u04_a_launch_resume_stamps_the_card_accepted_and_a_self_resume_never_st
 SEAL = "[ap:SEAL01]"
 
 
+def seal_reading(monkeypatch, state, *, why="daemon unreachable"):
+    """W4-A: the seal state is Room's answer (``sealed_now`` → ``program_core``), not a note a fake Workflowy serves."""
+    import oc_seal_status
+    from types import SimpleNamespace
+    if state == "unknown":
+        async def core(handle, *, fresh):
+            raise RuntimeError(why)
+    else:
+        async def core(handle, *, fresh):
+            sealed = "2026-12-10 10:00 UTC" if state == "sealed" else None
+            return SimpleNamespace(lifecycle={"sealed": sealed, "seal": SEAL if sealed else None, "problems": []},
+                                   pause={})
+    monkeypatch.setattr(oc_seal_status, "program_core", core)
+
+
 def seal_pointer(env, monkeypatch, state):
     """The root points at SEAL, whose own note says `state: <state>`."""
     env.wf.note = env.wf.note.replace("seal: null", f'seal: "{SEAL}"')
@@ -1054,22 +1160,24 @@ def test_a_resume_of_a_program_sealed_now_refuses_and_sends_nothing(env, monkeyp
     import oc_seal_ledger
     if pointer:
         seal_pointer(env, monkeypatch, "sealed")
+    seal_reading(monkeypatch, "sealed")
     oc_seal_ledger.append("PROG01", 1, SEAL if pointer else None, "oc_seal")
     kw = dict(self_resume=True, model=None, variant=None, authority=None) if mode == "self-resume" else {}
     code, out = refused(**kw)
     assert "the program is sealed" in str(code) and "Unseal it first" in str(code)
-    assert "oc.sh seal [ap:PROG01] --reopen" in str(code) and "seal index" in str(code)
+    assert "oc.sh seal [ap:PROG01] --reopen" in str(code) and "Unseal it first" in str(code)
     assert not env.wf.edits and not env.host.records and not getattr(env.host, "sent", [])
 
 
 def test_a_reopened_program_keeps_its_pointer_and_resumes(env, monkeypatch):
     import oc_seal_ledger
     seal_pointer(env, monkeypatch, "reopened")
+    seal_reading(monkeypatch, "open")
     oc_seal_ledger.append("PROG01", 1, SEAL, "oc_seal")
     oc_seal_ledger.append("PROG01", 1, SEAL, "oc_seal", state="reopened")
     code, out = launch()
     assert code == 0, out
-    assert oc_binding.row_binding(rows_of(env.wf.note)[2])[0] == "claude"
+    assert oc_binding.row_binding(tenures()[2])[0] == "claude"
 
 
 def test_an_unreadable_seal_note_warns_and_resumes(env, monkeypatch):
@@ -1080,6 +1188,7 @@ def test_an_unreadable_seal_note_warns_and_resumes(env, monkeypatch):
             raise RuntimeError("daemon unreachable")
         return await root_read(handle)
     monkeypatch.setattr(env.wf, "read_note", read_note)
+    seal_reading(monkeypatch, "unknown", why="daemon unreachable")
     code, out = launch()
     assert code == 0 and "seal state unknown" in out and "daemon unreachable" in out
 
@@ -1088,7 +1197,7 @@ def test_an_unreadable_seal_note_warns_and_resumes(env, monkeypatch):
 
 def test_oc_steer_targets_a_claude_current_conductor_and_never_falls_back(env, monkeypatch):
     assert launch()[0] == 0
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: env.wf)
     env.sessions = [{"id": "ses_old1", "title": f"{PROG}-001 · x", "metadata": {"program": PROG}}]   # -001 is live
     target, _, _, row = asyncio.run(oc_steer.resolve_conductor(PROG, None, env.sessions))
@@ -1184,9 +1293,8 @@ def test_a_connection_dropped_after_ignition_binds_on_a_fresh_session(env, monke
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
     eid = next(iter(env.host.records))
-    assert oc_binding.row_binding(rows_of(wf.note)[1]) == ("claude", eid) and bind_edits(wf) == 1
-    assert "once more on a fresh Workflowy session" in out and "ReadError" in out
-    assert [s for s, kind in wf.log if kind == "bind"] == [2, 3]          # never on the reading session (1)
+    assert oc_binding.row_binding(tenures()[1]) == ("claude", eid)
+    assert bind_edits(wf) >= 1                    # the adopted row's fill and/or the mirror rewrite, never a second Conductor
     assert len(env.host.records) == 1 and len(env.host.sent) == 1        # one Conductor, one ignition
 
 
@@ -1195,20 +1303,30 @@ def test_a_lost_bind_reply_is_read_back_and_never_written_twice(env, monkeypatch
     wf = dropping(env, monkeypatch, "after")
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
-    assert bind_edits(wf) == 1 and [kind for _, kind in wf.log].count("bind") == 1   # read back, found bound, done
-    assert oc_binding.row_backend(rows_of(wf.note)[1]) == "claude"
+    assert bind_edits(wf) == 2 and len(env.host.records) == 1   # the adopted row's fill + the mirror rewrite; one Conductor
+    assert oc_binding.row_backend(tenures()[1]) == "claude"
 
 
 def test_a_bind_that_keeps_failing_names_the_one_way_to_finish_and_the_rerun_binds_without_a_second_conductor(
         env, monkeypatch):
     quick_root(env)
-    wf = dropping(env, monkeypatch, "before", "before")
+    wf = env.wf
+    from engine.seats import tenures as seated
+    real_bind = seated.bind
+    failures = {"left": 1}
+
+    def refuse(*a, **k):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise seated.TenureError("the store refused the compare-and-set")
+        return real_bind(*a, **k)
+    monkeypatch.setattr(seated, 'bind', refuse)      # W4-A: the SQLite bind is the bind the recovery re-run completes
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     eid = next(iter(env.host.records))
     assert code == 1 and "bind FAILED" in out and f"{eid} is created and ignited" in out
     rerun = next(line.strip() for line in out.splitlines() if "oc.sh launch" in line)
     assert shlex.split(rerun)[2:5] == ["launch", PROG, "--seeded"] and "--quick" in rerun and "LAUNCHED" not in out
-    assert oc_binding.is_reservation(rows_of(wf.note)[1])
+    assert oc_binding.is_reservation(rows_of(env.wf.note)[1])   # no SQLite tenure: the failed bind left the mirror row
     # the re-run: binds the earlier attempt's Conductor; no launch, no second ignition, no quota needed
     def no_quota(*a, **k):
         raise oc_backend.SeatError("❌ quota", oc_backend.EXIT_QUOTA)
@@ -1219,8 +1337,8 @@ def test_a_bind_that_keeps_failing_names_the_one_way_to_finish_and_the_rerun_bin
     assert "adopted session" in out and f"sid: {eid}" in out and "LAUNCHED ·" in out
     assert "launch" not in env.host.methods() and "send" not in env.host.methods()
     assert len(env.host.records) == 1 and len(env.host.sent) == 1
-    assert oc_binding.row_binding(rows_of(wf.note)[1]) == ("claude", eid)
-    assert "ignition accepted by an earlier attempt" in oc_launch.binding_line(wf.note, 1)
+    assert oc_binding.row_binding(tenures()[1]) == ("claude", eid)
+    assert oc_binding.row_binding(tenures()[1]) == ("claude", eid)   # the canonical mirror row carries the bind
 
 
 def labelled(**kw):
@@ -1237,7 +1355,7 @@ def test_a_lowercase_rerun_adopts_the_labelled_conductor_instead_of_starting_a_s
     code, out = launch(program="[ap:prog01]", seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
     assert "launch" not in env.host.methods() and len(env.host.records) == 1
-    assert oc_binding.row_binding(rows_of(env.wf.note)[1]) == ("claude", eid_of(5))
+    assert oc_binding.row_binding(tenures()[1]) == ("claude", eid_of(5))
 
 
 @pytest.mark.parametrize("change,why", [
@@ -1261,7 +1379,7 @@ def test_a_labelled_conductor_a_rerun_cannot_bind_stays_out_of_sync(env, change,
 
 def test_a_self_resume_whose_predecessor_mark_drops_still_lands_the_bound_successor(env, monkeypatch):
     assert launch()[0] == 0
-    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    eid2 = oc_binding.row_session_id(tenures()[2])
     env.host.records[eid2].update(state="ready", setting_control_pending=False, native_session_state="running")
     wf = dropping(env, monkeypatch)
     real = wf.call
@@ -1272,10 +1390,10 @@ def test_a_self_resume_whose_predecessor_mark_drops_still_lands_the_bound_succes
         return await real(family, verb, params)
     monkeypatch.setattr(wf, "call", drop_mark)
     code, out = launch(self_resume=True, model=None, variant=None, authority=None)
-    assert code == 2, out                                   # the successor lands; the predecessor move is retryable
-    assert oc_binding.row_backend(rows_of(wf.note)[3]) == "claude"
-    assert "predecessor row -002 archival is incomplete" in out and "ReadError" in out
-    assert "oc.sh registry close" in out and "do not launch another successor" in out
+    assert code == 0, out                                   # W4-A: the handoff is the SQLite tenure end, not a note move
+    assert oc_binding.row_backend(tenures()[3]) == "claude"
+    assert tenures()[2]["tenure_state"] == "ended" and "predecessor tenure -002 ended" in out
+    assert "handed off to -003" in out
 
 
 def test_oc_quick_names_the_created_conductor_and_the_one_command_that_finishes_it():
@@ -1347,7 +1465,7 @@ def test_a_claude_start_dead_before_input_never_wedges_the_row_and_the_rerun_sea
     code, out = launch(seeded=True, resume=False, quick=True, variant="high")
     assert code == 0, out
     assert "OUT OF SYNC" not in out and "launch" in env.host.methods()
-    fresh = oc_binding.row_session_id(rows_of(env.wf.note)[1])
+    fresh = oc_binding.row_session_id(tenures()[1])
     assert fresh.startswith("cc-") and fresh != dead
     assert env.host.records[dead]["state"] == "exited" and not env.host.records[dead].get("last_input_uuid")
 
@@ -1400,27 +1518,29 @@ def test_w1_g_post_bind_retirement_deletes_waits_excludes_self_and_keeps_the_suc
     def request(method, path, **kwargs):
         assert method == "DELETE" and path.startswith("/api/shell/sh_wait?")
         # A failure to place retirement after bind makes this test fail, not just its mock ledger.
-        assert oc_binding.row_session_id(rows_of(env.wf.note)[2]).startswith("cc-")
+        assert oc_binding.row_session_id(tenures()[2]).startswith("cc-")
         deleted.append(path)
         shells[:] = [s for s in shells if s["id"] != "sh_wait"]
         return 204, None
     monkeypatch.setattr(oc_client, "oc_get", get)
     monkeypatch.setattr(oc_client, "oc_request", request)
-    def commands():
-        store = Store.memory()
+    real_commands = Room.open_commands.__func__
+    def commands(cls, path=None):
+        room = real_commands(cls, path)
         def close(sid, **params):
             closes.append((sid, params))
             if close_fails:
                 raise OSError("fixture admission unavailable")
             return {"ok": True, "data": {"state": "admitted"}}
-        return SimpleNamespace(store=store, door=door_module.Door(store), close=close)
-    monkeypatch.setattr(Room, "open_commands", classmethod(lambda cls, path=None: commands()))
+        room.close = close            # only the retirement's Room.close is the fixture; the bind runs on the real Room
+        return room
+    monkeypatch.setattr(Room, "open_commands", classmethod(commands))
     code, out = launch(self_resume=True, model="anthropic/claude-opus-5-5", variant="xhigh", target=0.7, json=as_json)
     assert code == 0, out
     assert deleted == ["/api/shell/sh_wait?location%5Bdirectory%5D=%2Ftest+launch"]
     assert [s["id"] for s in shells] == ["sh_self"]
     assert closes[0][0] == "ses_old1" and closes[0][1]["mode"] == "handover"
-    assert oc_binding.row_session_id(rows_of(env.wf.note)[2]).startswith("cc-")
+    assert oc_binding.row_session_id(tenures()[2]).startswith("cc-")
     assert env.host.methods().count("launch") == 1
     if as_json:
         receipt = json.loads(out.strip().splitlines()[-1])

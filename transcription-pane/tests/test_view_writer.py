@@ -141,6 +141,7 @@ program_interface:
     - number: 3
       opencode_session_id: null
 ```'''
+    seed_program_tenures('[ap:PROG01]', [{'number': 1, 'session': SID}, {'number': 2, 'session': CC}])
     result = resolve_writer('[ap:LEAF01]', Client(chain('Root', '[ap:PROG01] Program #prog-root', '[ap:LEAF01] Report'), note, created), Sources())
     assert result['via'] == 'program' and result['chosen']['id'] == expected and len(result['candidates']) == 2
 
@@ -164,6 +165,7 @@ program_interface:
     client = Client(chain('Root', '[ap:PROG01] Program #prog-root',
                           '📨 Steer · for worker [ap:SOCKET1] · from the Conductor'), note)
     sources = Sources({'[ap:SOCKET1]': [seat(CC)]})
+    seed_program_tenures('[ap:PROG01]', [{'number': 1, 'session': SID}])
     result = resolve_writer(handle, client, sources)
     assert result['via'] == 'program'
     assert result['found'] and result['chosen']['id'] == SID
@@ -176,8 +178,9 @@ program_interface:
             patch('oc_seat.socket_rows', return_value=[]) as rows:
         WriterSources().seats(target)
         assert [call.args[0] for call in rows.call_args_list] == [handle, handle[:8]]
+    # The program's owners come from Room's tenures now (no root-note read); the AP creation time still does.
     assert [(family, verb) for family, verb, _ in client.calls] == [
-        ('node', 'ancestors'), ('node', 'scry'), ('anchor', 'point.read')]
+        ('node', 'ancestors'), ('anchor', 'point.read')]
 
 
 def test_mentioned_socket_ap_without_structural_owner_is_quiet_not_found():
@@ -303,6 +306,18 @@ def native(n):
     return f'{n:08x}-2222-4222-8222-222222222222'
 
 
+def seed_program_tenures(handle, rows):
+    """A program's owners are its Room tenures now (W4-A's seats_tenures authority), never the root note's YAML: seed
+    the private engine store the writer's Room reads. Rows with no bound session are not holders and are skipped."""
+    from fixtures.w1_fixtures import prepare_file_store, put_tenures
+    store = prepare_file_store()
+    try:
+        with store.write('seats') as tx:
+            put_tenures(tx, handle, rows)
+    finally:
+        store.close()
+
+
 def host_record(n, role, *, title=None, label=None, days=1.0, first=None, created=None, archived=None):
     record = {'execution_id': 'cc-' + native(n), 'native_uuid': native(n), 'role': role, 'generation': 1,
               'last_activity_at': 1_800_000_000 - days * 86400, 'first_launched_at': first, 'created_at': created,
@@ -425,6 +440,9 @@ program_interface:
       execution: {{backend: claude, id: {UNKNOWN}}}
 ```'''
     with patch('oc_client.oc_sessions', return_value=[]), patch('oc_seat.socket_rows', return_value=[]):
+        # The Conductor the program binds (-002, the open tenure) is the newer; the unknown id is its predecessor.
+        seed_program_tenures('[ap:PROG01]', [{'number': 1, 'session': UNKNOWN, 'started_at': 1_700_000_000.0},
+                                             {'number': 2, 'session': 'cc-' + native(7), 'started_at': 1_700_000_500.0}])
         by_program = resolve_writer('[ap:LEAF01]', Client(chain('Root', '[ap:PROG01] Program #prog-root', '[ap:LEAF01] Report'),
                                                           program, 1_800_000_000), WriterSources(host))
         dock = 'Manager-Session-254 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ'
@@ -432,7 +450,10 @@ program_interface:
     assert by_program['found'] and by_program['via'] == 'program' and by_program['chosen']['id'] == 'cc-' + native(7)
     assert by_program['chosen']['title'] == '⚖️ Conductor · a program'
     assert by_manager['found'] and by_manager['via'] == 'manager' and by_manager['chosen']['id'] == 'cc-' + native(1)
-    assert by_program['turn'] is None and by_manager['turn'] is None
+    # A program's tenure chain names one owner by rule, so it opens that conversation at its newest row; the
+    # Manager Dock's list waits for a pick, which opens nothing yet.
+    assert by_program['turn'] and by_program['position'] == 'newest-row'
+    assert by_manager['turn'] is None and by_manager['ambiguous']
     selected = resolve_writer('[ap:LEAF01]', Client(chain('Root', dock, '[ap:LEAF01] hand-written')),
                               narrow_sources(host), candidate_id='cc-' + native(1))
     assert selected['turn']['session']['descriptor']['sessionRef'] == 'session:cc-' + native(1) + ':1'

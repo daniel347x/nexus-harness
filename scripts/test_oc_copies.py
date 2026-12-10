@@ -15,6 +15,7 @@ import zlib
 
 import pytest
 
+import history_trim
 import oc_client
 import oc_claude_view as C
 import oc_history as h
@@ -64,7 +65,7 @@ def copies(archive_env, monkeypatch):
     monkeypatch.setattr(peek, 'oc_sessions', lambda: [])
     monkeypatch.setattr(peek, 'oc_status', lambda: (True, {}))
     monkeypatch.setattr(oc_client, 'oc_messages', lambda sid: (_ for _ in ()).throw(oc_error(404)))
-    monkeypatch.setattr(h, 'restore', lambda *a, **k: pytest.fail('reading must never restore'))
+    monkeypatch.setattr(history_trim, 'restore', lambda *a, **k: pytest.fail('reading must never restore'))
     db = e.tmp / 'opencode.db'
     e.live = sqlite3.connect(db)
     e.live.executescript('CREATE TABLE session_v2 (id,title,agent,parent_id,time_created,time_updated);'

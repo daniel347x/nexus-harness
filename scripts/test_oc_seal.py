@@ -1,10 +1,10 @@
-"""oc_seal against a fake daemon: the write order, the archived branch, half-finished seals, Unseal and the reply.
+"""oc_seal against a fake daemon: the write order, archived roots, half-finished seals, Unseal and the reply.
 
 The fake models what the seal script relies on: node.read answers a live or archived handle (archived ones with the
 banner), an unknown handle 'did not resolve', a write to an archived node is refused `archived_node_read_only`
-before anything happens, and a lost reply can follow a write that DID land. Two nodes are read as a registry:
-the root and its writable Conductor sessions archive (`point.capture`, `node.append_note`). No test touches live
-Workflowy, the real Library or scripts/.oc_config.json.
+before anything happens, and a lost reply can follow a write that DID land. The root's `program_interface` block is
+its bounded tenure mirror (read, never authority: the seat authority is the fixture's private engine store). No test
+touches live Workflowy, the real Library or scripts/.oc_config.json.
 """
 import argparse
 import asyncio
@@ -65,7 +65,7 @@ class FakeDaemon:
         return [h for h, n in self.nodes.items() if n['parent'] == handle]
 
     async def children(self, handle):
-        """What oc_registry reads: the direct children as [{uuid, name}]."""
+        """The direct children as [{uuid, name}] (the shape an older registry reader used)."""
         return [{'uuid': h, 'name': self.nodes[h]['name']} for h in self.kids(handle)]
 
     async def __aenter__(self):
@@ -262,7 +262,7 @@ def test_live_seal_writes_capture_then_pointer_then_line(env, capsys):
     assert r['writes'] == ['capture', 'pointer', 'index', 'registry', 'archive_child']
     kinds = [w[0] for w in env.wf.writes]
     assert kinds[:2] == ['capture', 'edit']            # the seal note, then the root's seal pointer
-    assert kinds.count('capture') == 2                 # then the sessions archive it created, never a second seal
+    assert kinds.count('capture') == 1                 # the seal note alone: the sessions-archive capture is retired
     seal = r['seal']
     assert f'seal: "{seal}"' in env.wf.nodes[env.root]['note']
     assert env.wf.nodes[seal]['name'] == f'Program Seal · Test program ([ap:{CORE}])'
@@ -271,13 +271,20 @@ def test_live_seal_writes_capture_then_pointer_then_line(env, capsys):
     assert env.state['archives'] == [CORE]
     assert 'Composed by the Manager App' in env.wf.nodes[seal]['note']
     assert 'actor: "Dan via the Manager App"' in env.wf.nodes[seal]['note']
-    # the sealed root keeps no session row; the row and its binding stay whole in the writable archive
-    interface, live = oc_registry.live_registry(env.wf.nodes[env.root]['note'])
-    assert live == [] and interface['sessions_archive'] and interface['sessions_archive_version'] == 1
-    archive = env.wf.nodes[interface['sessions_archive']]['note']
-    assert 'opencode_session_id: "ses_x"' in archive and 'state: stopped' in archive
-    rows = oc_registry.merged_registry(env.wf.nodes[env.root]['note'], archive)[1]
-    assert [row['number'] for row in rows] == [1] and rows[0]['opencode_session_id'] == 'ses_x'
+    # W4-A: the seal ends the program's open Conductor tenure in seats_tenures and leaves the root its bounded
+    # mirror (the just-ended row keeps its place); no archive part is written or read.
+    from fixtures.w1_fixtures import prepare_file_store
+    store = prepare_file_store()
+    try:
+        ended = store.read("SELECT number, session, state, ending FROM seats_tenures WHERE scope=? ORDER BY number",
+                           (f'program:[ap:{CORE}]',))
+    finally:
+        store.close()
+    assert [(row['number'], row['session'], row['state'], row['ending']) for row in ended] == \
+        [(1, 'ses_x', 'ended', 'sealed')]
+    _span, _indent, records = oc_registry.sessions_block(env.wf.nodes[env.root]['note'])
+    assert [row[0]['number'] for row in records] == [1]
+    assert records[0][0]['opencode_session_id'] == 'ses_x'
 
 
 def test_outcome_rule_auto_and_app_completed_on_unfinished(env, capsys, monkeypatch):
@@ -799,33 +806,11 @@ def test_client_survives_the_daemons_idle_close(monkeypatch):
 
 # ----------------------------------------------------------------------------- the registry, whole
 
-def row_text(number, state='stopped', sid='null'):
-    """A canonical registry row at the archive's row indent."""
-    return ('    - number: ' + str(number) + '\n'
-            '      opencode_session_id: ' + ('null' if sid == 'null' else json.dumps(sid)) + '\n'
-            '      entry_action: resume\n'
-            '      human_present: false\n'
-            '      authority: "[ap:AUTH01]"\n'
-            f'      state: {state}\n'
-            '      report: null\n'
-            '      briefs: []\n')
-
-
-def archive_note(*rows):
-    return ('conductor_sessions_archive:\n  schema_version: 1\n  program: "[ap:PRG001]"\n  sessions:\n'
-            + ''.join(rows))
-
 
 def with_archive(note, handle='[ap:ARCH01]', version=1):
-    """The root's live rows plus the pointer to its writable sessions archive."""
+    """The root's rows plus a retired `sessions_archive` pointer: `parse_root` must never follow it."""
     return note.replace('  sessions:',
                         f'  sessions_archive: "{handle}"\n  sessions_archive_version: {version}\n  sessions:', 1)
-
-
-def archive_of(env):
-    """The note of the archive the root currently points at, whatever handle the capture minted."""
-    interface, _ = oc_registry.live_registry(env.wf.nodes[env.root]['note'])
-    return env.wf.nodes.get(interface.get('sessions_archive'), {}).get('note', '')
 
 
 def opencode_session(sid, parent=None, program=None, kind=None):
@@ -859,15 +844,21 @@ def program_core(monkeypatch, **facts):
 
 
 def test_quiescence_sees_archived_rows_and_their_descendants(env, capsys, monkeypatch):
-    """A row that left the root still owns its session tree: Program Core links a child to the archived row that
-    started it (by its parent), so a busy descendant blocks the seal; every session quiet, the same seal goes through."""
-    env.wf.add('[ap:ARCH01]', '🗃️ Conductor sessions archive',
-               archive_note(row_text(2, sid='ses_arch'), row_text(3, sid='ses_arch3')), env.root)
-    env.wf.nodes[env.root]['note'] = with_archive(root_note())
+    """A row that left the root still owns its session tree: the seal reads the program's whole tenure history from
+    seats_tenures, and Program Core links a child to the tenure row that started it (by its parent), so a busy
+    descendant blocks the seal; every session quiet, the same seal goes through. The root's bounded mirror names only
+    the latest rows, so these older tenures are visible only through the authority, never the note."""
+    from fixtures.w1_fixtures import prepare_file_store, put_tenures
+    store = prepare_file_store()
+    with store.write("seats") as tx:      # rows 2 and 3 left the root long ago; the authority kept every one
+        put_tenures(tx, f'[ap:{CORE}]', [{'number': 2, 'session': 'ses_arch', 'state': 'stopped'},
+                                         {'number': 3, 'session': 'ses_arch3', 'state': 'stopped'}])
+    store.close()
     monkeypatch.setattr(oc_seal, 'quiescence', env.real_quiescence)
+    authority = prepare_file_store()          # the Meta reads this same store: the tenure authority, not a memory copy
     registry = [{'number': n, 'opencode_session_id': sid} for n, sid in ((1, 'ses_x'), (2, 'ses_arch'), (3, 'ses_arch3'))]
-    meta = program_core(monkeypatch, roots={env.root: {'name': 'Test program', 'note': root_note(),
-                                                         'registry': registry}},
+    meta = program_core(monkeypatch, store=authority,
+                        roots={env.root: {'name': 'Test program', 'note': root_note(), 'registry': registry}},
                         opencode=[opencode_session('ses_arch'), opencode_session('ses_kid', parent='ses_arch'),
                                   opencode_session('ses_arch3')])
     meta.feeds['opencode'].busy = {'ses_kid'}                       # turned busy since the keeper's last pass
@@ -900,7 +891,10 @@ def test_the_seal_asks_program_core_who_is_in_the_program_and_whether_each_is_qu
     meta.feeds['claude'].put(card(W1, program=prog, parent=C1, role='worker', busy=True))
     clear, notes, blockers = oc_seal.quiescence(rows, prog)
     assert not clear and len(blockers) == 1 and W1 in blockers[0] and 'busy now' in blockers[0]
-    assert notes[0].startswith('Program Core: 5 session(s) of the program read now (1 by its registry)')
+    # six: the four live members, the History-pruned session, and ses_x, the root mirror's own row (no backend holds
+    # it, so it reads ended); the one bound registry row above is its number label.
+    assert notes[0].startswith('Program Core: 6 session(s) of the program read now (1 by its registry)')
+    assert '1 busy · 2 ended · 3 idle' in notes[0]
     assert 'registry -001 ' + C1 + ' idle' in notes
     meta.feeds['claude'].put(card(W1, program=prog, parent=C1, role='worker'))
     meta.feeds['opencode'].busy = {'ses_fork'}
@@ -909,7 +903,7 @@ def test_the_seal_asks_program_core_who_is_in_the_program_and_whether_each_is_qu
     meta.feeds['opencode'].busy = set()
     clear, notes, blockers = oc_seal.quiescence(rows, prog)
     assert clear, blockers
-    assert '1 ended' in notes[0] and '4 idle' in notes[0]            # ses_gone: History's, no backend holds it
+    assert '2 ended' in notes[0] and '4 idle' in notes[0]            # ses_gone and ses_x: no backend holds either
 
 
 def test_an_app_press_on_a_done_card_with_only_a_typed_seal_request_records_completed():
@@ -947,7 +941,8 @@ def test_the_seal_never_seals_blind_through_program_core(monkeypatch):
         clear, notes, blockers = oc_seal.quiescence(rows, prog)
         assert not clear and blockers and all('not sealing blind' in b for b in blockers), (silent, blockers)
         assert any(b.startswith(word) for b in blockers), (silent, blockers)
-    cold = meta_over(roots=roots, claude=claude)                     # no index: its linked sessions unread
+    cold = meta_over(roots=roots, claude=claude,
+                     opencode=[opencode_session('ses_x')])           # no index: its linked sessions unread
     _owned_meta_readers(monkeypatch, cold)
     clear, notes, blockers = oc_seal.quiescence(rows, prog)
     assert not clear and len(blockers) == 1 and "index is not current" in blockers[0]
@@ -956,73 +951,6 @@ def test_the_seal_never_seals_blind_through_program_core(monkeypatch):
     monkeypatch.setattr(meta.feeds['history'], 'pruned', lambda *a, **k: (_ for _ in ()).throw(OSError('down')))
     clear, notes, blockers = oc_seal.quiescence(rows, prog)
     assert clear and any(n.startswith("History's pruned sessions could not be read") for n in notes)
-
-
-def test_a_seal_leaves_root_sessions_empty_and_history_keeps_every_row(env, capsys):
-    """The live root's rows close into the archive; the merged reader still returns every row whole."""
-    env.wf.add('[ap:ARCH01]', '🗃️ Conductor sessions archive', archive_note(row_text(3, sid='ses_three')), env.root)
-    note = root_note().replace('      report: null\n', '      report: null\n' + row_text(2, 'registered'), 1)
-    env.wf.nodes[env.root]['note'] = with_archive(note)
-    assert env.run() == 0
-    r = reply(capsys)
-    assert r['result'] == 'sealed' and 'registry' in r['writes']
-    root = env.wf.nodes[env.root]['note']
-    interface, live = oc_registry.live_registry(root)
-    assert live == [] and interface['sessions_archive'] == '[ap:ARCH01]'
-    assert interface['sessions_archive_version'] == 2
-    rows = oc_registry.merged_registry(root, archive_of(env))[1]
-    assert [row['number'] for row in rows] == [1, 2, 3]
-    assert all(row['state'] == 'stopped' for row in rows)
-    assert rows[0]['opencode_session_id'] == 'ses_x' and rows[2]['opencode_session_id'] == 'ses_three'
-
-
-def test_an_interrupted_registry_move_is_reported_and_finished_by_the_next_press(env, capsys, monkeypatch):
-    """The seal lands; a failed archive is a retryable refusal, and the next press (already_sealed) finishes it."""
-    async def broken(*a, **k):
-        raise oc_registry.RegistryError('the archive append lost its reply')
-    monkeypatch.setattr(oc_seal, 'move_closed_rows', broken)
-    assert env.run() == 3
-    r = reply(capsys)
-    assert (r['ok'], r['result'], r['refusal']['class']) == (False, 'refused', 'transient')
-    assert 'could not be archived' in r['message'] and 'Press again to finish' in r['message']
-    assert any('registry rows could not be archived' in w for w in r['warnings'])
-    assert 'registry' not in r['writes'] and index()['seal'] == r['seal']
-    assert oc_registry.live_registry(env.wf.nodes[env.root]['note'])[1]        # no row was lost
-    monkeypatch.setattr(oc_seal, 'move_closed_rows', oc_registry.move_closed_rows)
-    assert env.run() == 0
-    r = reply(capsys)
-    assert r['result'] == 'already_sealed' and 'registry' in r['writes']
-    assert oc_registry.live_registry(env.wf.nodes[env.root]['note'])[1] == []
-    rows = oc_registry.merged_registry(env.wf.nodes[env.root]['note'], archive_of(env))[1]
-    assert [row['number'] for row in rows] == [1] and rows[0]['opencode_session_id'] == 'ses_x'
-
-
-def test_a_registry_move_never_runs_on_a_dry_run_or_an_archived_root(env, capsys):
-    before = {h: n['note'] for h, n in env.wf.nodes.items()}
-    assert env.manager('--dry-run') == 0
-    assert {h: n['note'] for h, n in env.wf.nodes.items()} == before and env.wf.writes == []
-    env.wf.nodes[env.root]['archived'] = True
-    assert env.run() == 0 and reply(capsys)['placement'] == 'dock'
-    assert not any(n['name'] == oc_registry.ARCHIVE_TITLE for n in env.wf.nodes.values())
-    assert env.wf.nodes[env.root]['note'] == before[env.root]
-
-
-def test_an_unreadable_registry_archive_refuses_before_any_write(env, capsys):
-    env.wf.nodes[env.root]['note'] = with_archive(root_note(), handle='[ap:GONE00]')
-    assert env.run() == 1
-    r = reply(capsys)
-    assert r['refusal']['class'] == 'unreadable' and 'registry history could not be read' in r['message']
-    assert 'Nothing written' in r['message'] and env.wf.writes == [] and index() is None
-
-
-def test_a_root_missing_seal_never_touches_a_registry(env, capsys):
-    """A root in no store has no rows to read or move: the Dock note is the only write."""
-    env.wf.nodes.pop(env.root)
-    assert env.manager('--root-missing') == 0
-    out = capsys.readouterr().out
-    assert 'Sealed (stopped)' in out and 'could not be archived' not in out
-    assert env.wf.writes == [('capture', DOCK, '[ap:SEAL01]')]
-    assert not any(n['name'] == oc_registry.ARCHIVE_TITLE for n in env.wf.nodes.values())
 
 
 def test_parse_root_stays_pure_and_never_follows_the_archive():
@@ -1060,10 +988,14 @@ def core_over(env, monkeypatch, **facts):
         return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
     meta.feeds['records'].root = root
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
-    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
-        program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
-        me=lambda **kw: {'ok': True, 'data': None},  # This fixture is Dan's operator, not a Conductor.
-        store=SimpleNamespace(close=lambda: None))))
+    real_open = Room.open                 # the tenure authority stays the fixture's own engine store
+    def opened(cls):
+        held = real_open()                # its store is the one _room_tenures closes
+        return SimpleNamespace(program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+                               tenures=lambda handle, **kw: held.tenures(handle, **kw),
+                               me=lambda **kw: {'ok': True, 'data': None},  # Dan's operator, not a Conductor.
+                               store=held.store)
+    monkeypatch.setattr(Room, 'open', classmethod(opened))
     return meta
 
 

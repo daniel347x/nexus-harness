@@ -529,19 +529,24 @@ def test_resolves_a_socket_to_its_newest_session_and_a_program_root_to_its_condu
     from engine.meta.feeds import (
         HostAntigravity, MemoryAntigravity, MemoryClaude, MemoryHistory, MemoryJournal, MemoryOpenCode, MemoryRecords,
     )
-    from engine.seats import Seats
+    from engine.seats import Seats, tenures as seated
     from engine.store import Store
+    from fixtures.w1_fixtures import put_tenures
 
     COND = "ses_cond"
     NEW = "cc-new00000-0000-4000-8000-000000000002"
     OLD = "cc-old00000-0000-4000-8000-000000000001"
     store = Store.memory()
     seats = Seats(store)
+    seated.ensure(store)
+    with store.write("seats") as tx:   # seats_tenures is the authority; the root note's sessions list only mirrors it
+        put_tenures(tx, "[ap:PROG1]", [{"number": 3, "session": COND}])
     claude = MemoryClaude()
     opencode = MemoryOpenCode()
     records = MemoryRecords()
     records.roots["[ap:PROG1]"] = {
         "name": "Prog 1", "note": "", "id": "u-p1",
+        # the bounded human mirror seats_tenures rewrites after its commit; never read as authority
         "registry": [{"number": 3, "opencode_session_id": COND, "state": "running"}],
     }
     opencode.sessions[COND] = {"id": COND, "title": "Cond", "time": {"created": 100_000, "updated": 100_000},

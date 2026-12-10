@@ -293,14 +293,28 @@ def socket_name(core, line, leg, status="", tag=True):
             + (" #prog-result" if tag else ""))
 
 
+def _with_registry(root: dict) -> dict:
+    """W4-A: the reader takes a program's rows from its note's `program_interface.sessions` (the bounded mirror); a
+    case that shapes `root["registry"]` gets the same rows in that block, as a pre-cutover root carried them."""
+    registry = root.get("registry")
+    from engine.meta import feeds as reader_feeds
+    if not registry or reader_feeds.raw_mirror_rows(root.get("note") or ""):
+        return root
+    import yaml as _yaml
+    block = "```yaml\n" + _yaml.safe_dump({"program_interface": {"schema_version": 1, "sessions": registry}},
+                                          sort_keys=False) + "```\n"
+    return {**root, "note": (root.get("note") or "") + block}
+
+
 def build(*, registry=None, note=QUICK_NOTE, children=None, **meta_kw):
     store = Store.memory()
     feeds = {"claude": MemoryClaude(), "opencode": MemoryOpenCode(), "journal": MemoryJournal(),
              "records": MemoryRecords()}
-    feeds["records"].roots[P] = {"name": f"{P} ⚡ QUICK · Demo program #prog", "note": note, "id": "root-uuid",
-                                 "registry": registry if registry is not None else
-                                 [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
-                                 "children": children or []}
+    feeds["records"].roots[P] = _with_registry(
+        {"name": f"{P} ⚡ QUICK · Demo program #prog", "note": note, "id": "root-uuid",
+         "registry": registry if registry is not None else
+         [{"number": 1, "execution": {"backend": "claude", "id": C1}}],
+         "children": children or []})
     clock = {"now": T0}
     meta = Meta(store, None, feeds=feeds, clock=lambda: clock["now"], **meta_kw)
     return meta, feeds, clock
@@ -320,6 +334,8 @@ def _registry_rows_are_the_authority(monkeypatch):
             return rows
         out = []
         records = (getattr(self, "feeds", None) or {}).get("records")
+        if getattr(records, "registry_silent", False):
+            return []
         for handle, root in (getattr(records, "roots", {}) or {}).items():
             if not isinstance(root, dict):
                 continue
@@ -352,7 +368,7 @@ def kinds(meta, since=0):
     return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
 
 
-def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=None, tenures=None):
+def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=None, tenures=None, store=None):
     """The real Meta on in-memory adapters holding these facts, for a rewired reader's own tests (never a stubbed
     answer): ``roots`` {handle: {name, note, registry, children}}, ``opencode`` the server's session dicts, ``claude``
     cards (``card()``'s shape: the host's records as the Catalog shows them), ``history`` History's pruned sessions
@@ -364,9 +380,9 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
     if history is not None:
         feeds["history"] = MemoryHistory(history)
     for handle, root in (roots or {}).items():
-        feeds["records"].roots[rules.program_handle(handle) or handle] = {"id": f"root-{handle}", "children": [],
-                                                                          **root}
-    store = Store.memory()
+        feeds["records"].roots[rules.program_handle(handle) or handle] = _with_registry(
+            {"id": f"root-{handle}", "children": [], **root})
+    store = Store.memory() if store is None else store
     if tenures:
         from engine.seats import tenures as seated
         from fixtures.w1_fixtures import put_tenures
@@ -382,6 +398,8 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
                      "children", "socket", "card", "pruned"):
             if hasattr(feeds[name], verb):
                 setattr(feeds[name], verb, down)
+        if name == "records":
+            feeds["records"].registry_silent = True   # the test bridge below must not invent rows a silent source holds
     # The production records adapter (feeds.WorkflowyRecords._run) runs each Workflowy read in its own event loop, so
     # a caller inside a running loop must hand Meta to a thread (asyncio.to_thread): these reads keep that property.
     for verb in ("root", "registry", "children", "socket"):
@@ -393,11 +411,13 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
     return Meta(store, None, feeds=feeds, clock=lambda: now)
 
 
-def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0, history=None, tenures=None):
+def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0, history=None, tenures=None,
+                 store=None):
     """``meta_over``'s real Meta with its index built: the keeper's step run over these facts until every root it can
     read is indexed (one first-seen root a pass), so ``overview()`` lists the programs and every answer reads the index,
     as a display reader on the live store does. ``busy``: the OpenCode sessions in the active set at the step."""
-    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now, history=history, tenures=tenures)
+    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now, history=history, tenures=tenures,
+                     store=store)
     meta.seats = seats
     meta.feeds["opencode"].busy = set(busy)
     for _ in range(len(roots or {}) + 1):
@@ -777,14 +797,20 @@ def test_one_ladder_on_both_paths_an_unstamped_registry_bound_session_is_a_membe
     fresh = meta_over(roots=roots, claude=[unstamped, worker]).program(P, fresh=True)
     assert set(fresh.members) == {C1, W1} and fresh.conductor["session"] == C1
     meta, f, _ = build(registry=registry)
+    registered = f["records"].roots[P]["note"]
+    f["records"].roots[P]["note"] = QUICK_NOTE        # the baseline reads no registry: P is not yet known
     meta.step(T0 - 5)                                 # the first look: the baseline
+    f["records"].roots[P]["note"] = registered        # its registry is read in the pass that first sees the program
     f["claude"].put(unstamped)
     f["claude"].put(worker)
     meta.step(T0)                                     # W1's stamp names P: P first seen, its registry read this pass
     indexed = meta.program(P)
     assert set(indexed.members) == {C1, W1} and meta.session(C1).program == P and indexed.conductor["session"] == C1
     started = [(e.session, e.program) for e in meta.changes().events if e.kind == "seat.started"]
-    assert started == [(W1, P)]                       # C1's binding was learned, not a seat started
+    # W4-A P3 reads a program's mirror in the pass that first sees it, so the session that read binds is indexed
+    # with its program in that same pass and announced as started; the stamped worker follows. Still one row each,
+    # and both paths name the same members and Conductor above.
+    assert started == [(C1, P), (W1, P)]
     assert set(meta.program(P, fresh=True).members) == set(indexed.members)   # the same ladder: the same members
 
 
@@ -918,14 +944,19 @@ NOBODY3 = f"the newest bound row -003 ({C3}) has no live session"
      (IDLE2, IDLE3), (), C3),
     ("self-resume before the successor binds: an unbound row is no bound row", ((2, C2, "running"), (3, None, None)),
      (IDLE2,), (), C2),
-    ("a Conductor stopped at a HALT: its row closed, its session waiting", ((3, C3, "stopped"),), (IDLE3,), (), C3),
+    # W4-A P3: seats_tenures' OPEN row is the only holder; a program whose rows are all closed has no Conductor
+    # (the locked contract of test_w4a_address_meta_room.py), and its live session is never revived by an older read.
+    ("a Conductor stopped at a HALT: its row closed, its session waiting", ((3, C3, "stopped"),), (IDLE3,), (),
+     "no open conductor tenure"),
     ("a finished program: its last row closed at the final stop, its session idle",
-     ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2, IDLE3), (), C3),
-    ("a finished program whose last session is gone", ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2,), (), NOBODY3),
+     ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2, IDLE3), (), "no open conductor tenure"),
+    ("a finished program whose last session is gone", ((2, C2, "stopped"), (3, C3, "stopped")), (IDLE2,), (),
+     "no open conductor tenure"),
     ("the newest bound row's backend cannot be read", ((2, C2, "running"), (4, OC4, "running")), (IDLE2,),
      ("opencode",), f"UNKNOWN: row -004 ({OC4}), the newest bound, is on the opencode backend, which cannot be read now"),
+    # W4-A P3/F11: open state wins over number, so the open -002 decides even though -004 (ended) is newer.
     ("... its row closed or not, never the older live row", ((2, C2, "running"), (4, OC4, "stopped")), (IDLE2,),
-     ("opencode",), f"UNKNOWN: row -004 ({OC4}), the newest bound, is on the opencode backend, which cannot be read now"),
+     ("opencode",), C2),
 ])
 def test_r9_amended_the_newest_bound_row_if_live_never_an_older_row(case, rows, claude, silent, expect):
     """R9 as amended by [ap:S0QDQS] (§4 its Conductor now), through the real Meta (meta_over, a fresh read of both
@@ -1004,7 +1035,7 @@ def test_a_journal_line_re_reads_the_registry_and_the_socket_once():
     meta.step(T0 + 5)
     seen = kinds(meta, start)
     assert ("leg.changed", W1, "[ap:SOCK01]") in seen and ("conductor.seated", C2, "-002") in seen
-    assert f["records"].reads - reads == 3                          # one socket read, one root and one registry read
+    assert f["records"].reads - reads == 2                          # one socket read and one root read (the registry is local)
     assert meta.socket("[ap:SOCK01]").status == "done" and meta.program(P).conductor["session"] == C2
 
 
@@ -1051,7 +1082,8 @@ def test_the_records_a_ring_reads_and_a_sockets_landing_marks_fill_where_the_ste
     meta.step(T0 + 15)
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 12, "text": "Done. For the human → "
                                                "[ap:HUMAN1]", "owed": [], "resumed_at": T0 - 600, "seal_request": None}
-    assert f["records"].reads == reads and f["records"].card_reads == card_reads + 1   # the local file only
+    # W4-A P3/P8.5: the step re-reads the root to observe the keeper's mirror; the card itself is the local file only.
+    assert f["records"].reads - reads == 1 and f["records"].card_reads == card_reads + 1
     f["records"].roots[P]["note"] = QUICK_RESULT.replace("state: running", "state: halted\n  question: May I deploy?")
     f["records"].cards[P] = OSError("the Library is not mounted")
     f["journal"].append({"kind": "edit", "outcome": "accepted", "target": "root-uuid", "parent": None})
@@ -1095,7 +1127,9 @@ def test_the_cards_edit_as_the_journal_records_it_and_its_writers_turn_end_each_
     assert [e.facts["phase"] for e in meta.changes().events if e.kind == "seat.ended"] == ["done"]
     assert meta.program(P).records["card"] == {"state": "done", "at": T0 + 9, "text": "Done.", "owed": [],
                                                "resumed_at": None, "seal_request": None}
-    assert f["records"].reads == reads                              # never a Workflowy read for the card
+    # W4-A P3/P8.5: each journal line under the root re-reads the root and its children for the keeper's mirror
+    # observations; the card's own content still comes from the local file, never Workflowy.
+    assert f["records"].reads - reads == 4
 
 
 def test_a_socket_not_indexed_answers_its_marks_read_now():
@@ -1252,9 +1286,15 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
+    # The Delivery table's mail kinds, the allocator's policy records, the strand's record and the review retry are
+    # records of their own tables, never inbox-log lines (render_journal answers None for each).
+    not_lines = {"alloc.policy_changed", "alloc.look_recorded", "mail.sent", "mail.delivered", "mail.withdrawn",
+                 "mail.returned", "mail.held", "mail.resolved", "mail.answered", "mail.handover_opened",
+                 "mail.handover_resolved", "review_presentation_retry", "strand.recorded"}
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",
-                                                                       "seat.stalled", "seat.waiting", *records}
+                                                                       "seat.stalled", "seat.waiting",
+                                                                       *records, *not_lines}
     assert all(oc_inbox_agent.render_journal({**base, "event": kind, "decider": {"kind": "keeper", "ref": "x",
                                                                                  "attested": False}})
                is None for kind in records)

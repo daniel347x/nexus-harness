@@ -610,8 +610,15 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
                             redirect_note=(f"{sid} is retired Conductor -{named.number:03d} of {program}; "
                                            f"routed to current Conductor -{cur_n:03d} ({cur_sid})."),
                             **_holder_fields(reading.tenure))
-        return Resolved(text, "program", target=program, status=_cond_status(reading.status), session=None,
-                        canonical=f"{PROGRAM_PREFIX}{program}", program=program, reason=reading.why)
+        status = _cond_status(reading.status)
+        ended = next((t for t in (pview.tenures or ())
+                      if isinstance(t, dict) and t.get("session") and t.get("lifecycle_state") == "ended"), None)
+        if ended is None and status == ResolveStatus.NOT_LIVE:
+            ended = max((t for t in (pview.tenures or ()) if isinstance(t, dict) and t.get("session")),
+                        key=lambda t: (int(t.get("number") or 0), str(t.get("sub_ordinal") or "")), default={})
+        return Resolved(text, "program", target=program, status=status, session=None,
+                        canonical=f"{PROGRAM_PREFIX}{program}", program=program, reason=reading.why,
+                        **_holder_fields(ended if status == ResolveStatus.NOT_LIVE else {}))
     try:
         view = meta.session(sid, fresh=fresh, index_only=index_only)
     except NoSuchSession as err:

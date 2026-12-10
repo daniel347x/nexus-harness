@@ -152,6 +152,8 @@ def put_tenures(tx, program, rows, *, now=T0):
         number = row.get("number")
         execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
         sid = row.get("session") or execution.get("id") or row.get("opencode_session_id")
+        if str(sid).strip() in ("", "null", "~"):   # a note's literal "null" is no binding (oc_binding._UNSET)
+            sid = None
         if not number or not sid:
             continue
         sub = row.get("sub_ordinal") or ""
