@@ -681,11 +681,11 @@ def test_call_with_recovery_ignores_prose_only_forbidden_parameter():
 
 @pytest.mark.parametrize('bad_key', [
     f"nxi1-{uuid.uuid5(uuid.NAMESPACE_URL, 'opencode-companion/u2/k/capture')}",
-    f"nxi1-{str(uuid.uuid4()).upper()}",
+    'nxi1-AAAAAAAA-2222-4333-8444-555555555555',
     'nxi1-11111111-2222-4333-0444-555555555555',  # bad variant nibble (0, not 8/9/a/b)
     'nxi1-11111111-2222-4333-c444-555555555555',  # bad variant nibble (c)
-    f"nxi1-{uuid.uuid4()}\n",
-    str(uuid.uuid4()),
+    'nxi1-11111111-2222-4333-8444-555555555555\n',
+    '11111111-2222-4333-8444-555555555555',
     'one-key',
     '',
     12345,

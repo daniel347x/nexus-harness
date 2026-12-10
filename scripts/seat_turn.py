@@ -225,10 +225,77 @@ def _stored_evidence(session: str, current: dict, *, host=None, record=None, rec
 
 
 # @beacon[
-#   id=seat-turn@read_state,
-#   slice_labels=opc-seat-lifecycle,
+#   id=seat-turn@_room_turn,
+#   slice_labels=opc-seat-lifecycle,opc-room-api,
 #   kind=ast,
-#   comment=Resolve backend handles into canonical identity and one stored-card TurnEnd without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError (including Neon's prefix_ambiguous), prefix_not_found is gone, and unavailable cards remain unknown. State and info share this path.,
+#   comment=Acquire fresh canonical session lifecycle through Room (room.session(fresh=True)) first, then join native diagnostics from turn_end via dataclasses.replace without altering TurnEnd's read-only live property. Unknown Room evidence stays unknown, ended/not_found stays gone, closed preserves resumable metadata separately, and known-done recorded Switchboard watch waiting is preserved.,
+# ]
+def _room_turn(session_id: str, *, host=None) -> TurnEnd:
+    """Canonical fresh Room session verdict joined with ``turn_end`` native diagnostics."""
+    import dataclasses
+    import oc_meta
+
+    session_id = _execution_id(session_id)
+    room_answer = None
+    room_error = None
+    try:
+        with oc_meta.open_room() as room:
+            room_answer = room.session(session_id, fresh=True, index_only=False)
+    except Exception as exc:  # noqa: BLE001 — unreadable Room stays unknown
+        room_error = str(exc)
+
+    diag = turn_end(session_id, host=host)
+    err = (room_answer or {}).get("error") or {}
+    data = (room_answer or {}).get("data") or {}
+    room_ev = dict(data) if data else {"error": err or room_error}
+    evidence = {**(diag.evidence or {}), "room": room_ev}
+
+    if room_error is not None:
+        reasons = diag.reasons or (f"Room unavailable: {room_error}",)
+        return dataclasses.replace(
+            diag, phase="unknown", resumable=False, delivery_attention=False, reasons=reasons, evidence=evidence
+        )
+    if err.get("code") == "not_found" or data.get("state") == "ended" or data.get("phase") == "gone":
+        owner = "gone" if diag.owner is not None else None
+        reasons = diag.reasons or (err.get("message") or data.get("end_reason") or "session is gone",)
+        return dataclasses.replace(
+            diag, phase="gone", owner=owner, resumable=False, delivery_attention=False, reasons=reasons, evidence=evidence
+        )
+    if err or data.get("state") not in ("starting", "open", "closed") or data.get("phase") not in PHASES or data.get("phase") == "unknown":
+        msg = err.get("message") or "session lifecycle is unknown"
+        has_unk = any(w in r.casefold() for r in diag.reasons for w in ("unknown", "silent", "unavailable"))
+        reasons = diag.reasons if has_unk else (*diag.reasons, msg)
+        return dataclasses.replace(
+            diag, phase="unknown", resumable=False, delivery_attention=False, reasons=reasons, evidence=evidence
+        )
+
+    phase = data["phase"]
+    reasons = diag.reasons
+    if phase == "done" and diag.phase == "waiting" and any("watch" in r.casefold() for r in diag.reasons):
+        phase = "waiting"
+    owner = diag.owner
+    resumable = bool(diag.resumable)
+    if data["state"] == "closed":
+        if owner is not None or data.get("backend") in ("claude", "antigravity"):
+            owner = "gone"
+        resumable = True
+    delivery_attention = bool(phase in LIVE_PHASES and diag.delivery_attention)
+    return dataclasses.replace(
+        diag,
+        phase=phase,
+        owner=owner,
+        resumable=resumable,
+        delivery_attention=delivery_attention,
+        reasons=reasons,
+        evidence=evidence,
+    )
+
+
+# @beacon[
+#   id=seat-turn@read_state,
+#   slice_labels=opc-seat-lifecycle,opc-room-api,
+#   kind=ast,
+#   comment=Resolve backend handles into canonical identity and one fresh Room-backed TurnEnd via _room_turn without prose matching or an OpenCode session-list fetch; malformed or ambiguous handles raise HandleError (including Neon's prefix_ambiguous), prefix_not_found is gone, and unavailable Room/cards remain unknown. State, info and standing share this path.,
 # ]
 def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
     """Resolve ``handle`` across all three backends without word-matching prose or OpenCode full-list fetches.
@@ -247,7 +314,7 @@ def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
     if low.startswith("agy-"):
         import oc_agy
         if eid := oc_agy.exact_id(h):
-            return eid, "antigravity", turn_end(eid, host=host)
+            return eid, "antigravity", _room_turn(eid, host=host)
         flat = low[4:].replace("-", "")
         if not re.fullmatch(r"[0-9a-f]{8,}", flat):
             raise HandleError(
@@ -266,13 +333,13 @@ def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
             return h, "antigravity", TurnEnd("unknown", reasons=(str(e),))
         except OSError as e:
             return h, "antigravity", TurnEnd("unknown", reasons=(str(e),))
-        return eid, "antigravity", turn_end(eid, host=conn)
+        return eid, "antigravity", _room_turn(eid, host=conn)
 
     if low.startswith("cc-") or oc_backend._CANONICAL.fullmatch(low):
         body = low[3:] if low.startswith("cc-") else low
         if oc_backend._CANONICAL.fullmatch(body):
             eid = "cc-" + body
-            return eid, "claude", turn_end(eid, host=host)
+            return eid, "claude", _room_turn(eid, host=host)
         flat = body.replace("-", "")
         if not re.fullmatch(r"[0-9a-f]{8,}", flat):
             raise HandleError(
@@ -290,9 +357,9 @@ def read_state(handle: str, *, host=None) -> tuple[str, str, TurnEnd]:
             return h, "claude", TurnEnd("unknown", reasons=(str(e),))
         except OSError as e:
             return h, "claude", TurnEnd("unknown", reasons=(str(e),))
-        return eid, "claude", turn_end(eid, host=conn)
+        return eid, "claude", _room_turn(eid, host=conn)
 
-    return h, "opencode", turn_end(h)
+    return h, "opencode", _room_turn(h, host=host)
 
 
 def state_dict(session_id: str, backend: str, turn: TurnEnd) -> dict:

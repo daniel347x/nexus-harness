@@ -82,11 +82,17 @@ def foreign_writes(engine: Path) -> list[str]:
     return found
 
 
+SEATS_META_SEAMS = frozenset({"address.py"})   # U06-L2 address resolver imports engine.meta read-only; health.py and all other seats/*.py stay Meta-free
+
+
 def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
-    """Seats' code importing ``engine.meta``, ``engine.switchboard`` or ``engine.desk``, absolutely or relatively."""
+    """Seats' code importing ``engine.meta``, ``engine.switchboard`` or ``engine.desk``, absolutely or relatively;
+    Meta is permitted only in the exact files ``SEATS_META_SEAMS`` names (address.py, the read-only address
+    resolver); the Switchboard and the Desk are nowhere."""
     found = []
     for path in python_files(engine / "seats"):
         package = ["engine", *path.relative_to(engine).parts[:-1]]
+        rel = path.relative_to(engine / "seats").as_posix()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -96,8 +102,9 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 names = [base] + [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            if any(n == m or n.startswith(m + ".") for n in names
-                   for m in ("engine.meta", "engine.switchboard", "engine.desk")):
+            banned = (("engine.switchboard", "engine.desk") if rel in SEATS_META_SEAMS
+                      else ("engine.meta", "engine.switchboard", "engine.desk"))
+            if any(n == m or n.startswith(m + ".") for n in names for m in banned):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
     return found
 
@@ -183,6 +190,23 @@ def test_seats_never_imports_meta_or_the_switchboard(planted, line):
     assert seats_imports_meta_or_switchboard(engine) == []
     (engine / "seats" / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     assert [v.split(" imports ")[0] for v in seats_imports_meta_or_switchboard(engine)] == ["seats/planted.py:1"]
+    assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
+
+
+def test_seats_health_never_imports_meta_and_address_never_imports_switchboard(planted):
+    """The one narrow seam, both ways: seats/address.py may read Meta (U06-L2's function-local imports) and nothing
+    else in seats may; the Switchboard stays banned everywhere in seats, address.py included."""
+    engine = planted / "scripts" / "engine"
+    health = engine / "seats" / "health.py"
+    original = health.read_text(encoding="utf-8")
+    health.write_text(original + "from ..meta import Meta\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(row.startswith("seats/health.py:") for row in found)
+    health.write_text(original, encoding="utf-8")
+    address = engine / "seats" / "address.py"
+    address.write_text(address.read_text(encoding="utf-8") + "from ..switchboard import rules\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(row.startswith("seats/address.py:") for row in found)
     assert seats_imports_meta_or_switchboard(ENGINE) == []   # the repository as it is
 
 

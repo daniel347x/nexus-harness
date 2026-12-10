@@ -101,13 +101,13 @@ def admits(session, args, since=None):
 
 # @beacon[
 #   id=oc-search@of_program,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=--program's one answer (spec VXED27 §5 M5): a live session is the program's when Meta names it a member (oc_meta.members: the index, else its fresh read; asked once per run, a program Meta could not read whole said as a lower bound); a History-only conversation when History archived it under the program (its program_core: Meta's History adapter, M8). No title-substring rule.,
+#   comment=Admit live program sessions only through fully paged Room membership beneath oc_meta.members. Preserve History-only program attribution and reject title-only outsiders without changing complete native copy acquisition.,
 # ]
 def of_program(session, args, *, meta=None) -> bool:
     """Whether ``session`` is ``--program``'s: a History-only conversation (``session['history']``) by the program
-    History archived it under, every live one by Meta's members of the program (``program_filter``)."""
+    History archived it under, every live one by Room membership (``program_filter``)."""
     members, core = program_filter(args, meta=meta)
     history = session.get('history')
     if isinstance(history, dict):
@@ -115,9 +115,14 @@ def of_program(session, args, *, meta=None) -> bool:
     return session['id'] in members
 
 
+# @beacon[
+#   id=oc-search@program_filter,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Cache one fully paged canonical Room membership selection per search request through the public oc_meta.members seam, retaining History core attribution and the explicit lower-bound note.,
+# ]
 def program_filter(args, *, meta=None) -> tuple[set, str | None]:
-    """(Meta's member ids of ``args.program``, its six-character core), asked once per ``args``: ``oc_meta.members``
-    (on a worker thread); a program Meta could not answer whole is said in one note (its live sessions a lower bound)."""
+    """Canonical Room member ids and the History core, asked once per request off the caller event loop."""
     found = getattr(args, '_program', None)
     if found is None:
         import oc_meta
@@ -141,19 +146,46 @@ def session_info(session):
             'history': session.get('history')}
 
 
+# @beacon[
+#   id=oc-search@agy_sessions,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Select Neon program members through Room and global indexed sessions through fully drained Room pages before native metadata filters. Exact-SID and cold prefix discovery retain the existing bounded host readers; native message snapshots and tool hydration stay with their complete-copy owners.,
+# ]
 def agy_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]:
-    """Bounded live Antigravity/Neon sessions admitted by the same metadata filters, never calling unfiltered `list`.
+    """Canonical Neon selection with exact-ID native metadata filters, never an unfiltered host list.
 
-    `--sid agy-…` (exact or ≥8-hex prefix) uses `resolve_id` + `select('execution_id', eid)` (falling back to paged
-    `changes` only on `prefix_ambiguous` or shorter prefixes). `--program` uses Meta `program_filter` + indexed
-    `select('program', core)` / `select('execution_id', ...)`. Global search pages `changes(since=0, limit=200)` and
-    filters via `admits()` before any body read. An offline or pre-capability host prints one honest note.
+    Exact or prefix SID reads retain the existing bounded resolver. Program selection uses Room members;
+    global selection drains Room sessions and discovers cold candidates through bounded host pages only when
+    coverage needs it. Each cold candidate receives canonical Room evidence before admission. Native complete
+    message acquisition, tool hydration, snapshot accounting and readable unknown-lifecycle copies stay separate.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import oc_agy
     from claude_headless.agy_reads import PREFIX_AMBIGUOUS, PREFIX_NOT_FOUND
     from oc_backend import SeatError
     from oc_view_now import _agy_session_from_card
+    import oc_meta
+
+    canonical, cold, selected = {}, False, None
+    if not args.sid:
+        if args.program:
+            members, _ = program_filter(args)
+            selected = {sid for sid in members if str(sid).startswith("agy-")}
+        else:
+            try:
+                from engine.meta import index
+                from engine.meta.views import coverage_state
+                with oc_meta.open_room() as room:
+                    rows, pages = oc_meta._room_pages(lambda cursor: room.sessions(backend="antigravity", cursor=cursor))
+                    canonical = {row["id"]: row for row in rows}
+                    selected = set(canonical)
+                    cov = oc_meta._room_typed_coverage(room, pages, listing=True)
+                    entry = cov.get("antigravity") or {}
+                    cold = not index.present(room.store) or entry.get("incomplete") or coverage_state(entry) != "ok"
+            except Exception as error:  # noqa: BLE001 — canonical collection unavailable, never native authority
+                print(f"(note: Room Neon selection unavailable ({error}): live Neon sessions were NOT searched.)")
+                return {}
 
     try:
         conn = oc_agy.connect(wait=False)
@@ -212,20 +244,21 @@ def agy_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]
             else:
                 print("(note: Antigravity host unavailable (changes not offered for short prefix): live Neon sessions were NOT searched.)")
                 return {}
-        elif args.program and has_select:
-            members, core = program_filter(args)
-            if core:
-                for card in oc_agy.select(conn, "program", core):
-                    cid = card.get("id") or card.get("execution_id")
-                    if isinstance(cid, str) and cid.startswith("agy-"):
-                        cards_by_id[cid] = card
-            for mid in sorted(m for m in members if isinstance(m, str) and m.startswith("agy-") and m not in cards_by_id):
+        elif selected is not None and has_select and not cold:
+            for mid in sorted(selected):
                 for card in oc_agy.select(conn, "execution_id", mid):
                     cid = card.get("id") or card.get("execution_id")
                     if isinstance(cid, str) and cid.startswith("agy-"):
                         cards_by_id[cid] = card
         elif has_changes:
             cards_by_id = _page_changes()
+            if not sid_arg:
+                with oc_meta.open_room() as room:
+                    for cid in cards_by_id:
+                        answer = room.session(cid, fresh=True, index_only=False)
+                        if (answer.get("data") or {}).get("id"):
+                            canonical[cid] = answer["data"]
+                    selected = set(canonical)
         else:
             print("(note: Antigravity host unavailable (changes not offered): live Neon sessions were NOT searched.)")
             return {}
@@ -238,6 +271,10 @@ def agy_sessions(args: argparse.Namespace, *, _live_ids=None) -> dict[str, dict]
     admitted: dict[str, dict] = {}
     for card in cards_by_id.values():
         s = _agy_session_from_card(card)
+        if selected is not None and s["id"] not in selected:
+            continue
+        if s["id"] in canonical:
+            s = oc_meta._room_native(canonical[s["id"]], s)
         if _live_ids is not None:
             _live_ids.add(s['id'])
         if admits(s, args, since):
@@ -678,12 +715,12 @@ def footer(sid: str, hits: int, per_session: int | None) -> None:
 # @beacon[
 #   id=oc-search@main,
 #   role=main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=Search live and History-only main conversations across OpenCode, Claude and Antigravity/Neon with bounded Neon discovery (select by execution_id/program or paged changes, never unfiltered list), id-prefix metadata narrowing and one read snapshot per SQLite store; Neon tool_step bodies hydrate only for --grep/--tool (zero tool_step calls on --tools). Large literal History workloads batch bounded transport to transient workers through the shared router and decoder; smaller workloads avoid process startup without skipping reads. SQLite stays on the reader and outputs/failures stay ordered. Every body is fully validated and --original stays synchronous. No restore or persistent store index or cache.,
+#   comment=Search complete native and History conversations selected by canonical Room program or Neon membership. Retain exact-SID discovery, one SQLite snapshot per store, literal prefilter and parts restoration, ordered copy accounting and lazy Neon tool hydration; never reconstruct complete messages from compact Room turns.,
 # ]
 def main() -> int:
-    """Search admitted sessions in one read snapshot per SQLite store, with complete copy accounting."""
+    """Search Room-selected sessions through existing complete-copy snapshots and ordered accounting."""
     ap = argparse.ArgumentParser(description="Search every session at once, OpenCode (its database), Claude Code (the host's transcripts), and Neon/Antigravity (stored host reads); read-only.")
     ap.add_argument("--grep", help="text to find in messages: text, reasoning, tool inputs and outputs, user/system")
     ap.add_argument("--regex", action="store_true", help="treat --grep as a regular expression")

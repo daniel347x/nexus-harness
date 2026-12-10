@@ -848,6 +848,21 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
     monkeypatch.setattr(oc_client, "oc_get", lambda *a, **k: {})
     host_row = {"execution_id": eid, "native_uuid": uid, "role": "Manager", "owner": "host", "state": "ready",
                 "labels": None, "first_launched_at": 100.0, "last_activity_at": 200.0}
+    import oc_meta
+    from engine.meta import Meta
+    from engine.seats import Seats
+    from fixtures.w1_fixtures import make_card1, make_meta_store
+
+    def _open_manager_meta(**_kw):
+        card = make_card1(eid, phase="done", lifetime_class="manager", role="manager", updated_at=200.0)
+        s = make_meta_store(sessions=[{
+            "id": eid, "backend": "claude", "kind": "manager", "role": "manager",
+            "title": "Custom display title", "created": 100.0, "recency": 200.0,
+            "facts": {**host_row, "card1": card},
+        }], now=200.0)
+        return Meta(s, Seats(s), feeds={}, clock=lambda: 200.0)
+
+    monkeypatch.setattr(oc_meta, "open_meta", _open_manager_meta)
     convs, ok, notes = oc_managers.read_conversations(records=[host_row])
     assert ok["claude"] is True and not notes
     assert convs[eid]["numbers"] == ["363"]

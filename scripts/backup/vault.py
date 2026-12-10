@@ -33,7 +33,7 @@ import tarfile
 import time
 import urllib.parse
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Protocol
@@ -857,48 +857,114 @@ def _stage_packed_db(
 # ---------------------------------------------------------------- execute_approved_delete (§5.7)
 
 
-def _unlink_tree_by_fd(dir_fd: int) -> tuple[int, int, int]:
-    """Recursively remove directory contents bottom-up strictly via dir_fd + O_NOFOLLOW (zero shell rm)."""
-    removed_files = 0
-    removed_dirs = 0
-    removed_bytes = 0
-    for name in os.listdir(dir_fd):
+@dataclass(frozen=True)
+class ResidualDeleteError:
+    """One child path an approved delete could not remove this pass."""
+
+    path: str
+    error: str
+
+
+@dataclass
+class TreeRemovalTally:
+    """Accumulated bottom-up removal counters plus every residual child error (never one error aborts siblings)."""
+
+    files: int = 0
+    dirs: int = 0
+    bytes: int = 0
+    errors: list[ResidualDeleteError] = field(default_factory=list)
+
+    def summary(self, limit: int = 5) -> str | None:
+        if not self.errors:
+            return None
+        head = "; ".join(f"{item.path}: {item.error}" for item in self.errors[:limit])
+        more = f" (+{len(self.errors) - limit} more)" if len(self.errors) > limit else ""
+        return f"{len(self.errors)} residual error(s): {head}{more}"
+
+
+# @beacon[
+#   id=backup@_unlink_tree_by_fd,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Resilient bottom-up directory walk via dir_fd + O_NOFOLLOW: one child's open/unlink/rmdir OSError is recorded in the shared TreeRemovalTally and the walk continues with every accessible sibling, never discarding accumulated counters; a directory with child errors is left in place instead of rmdir'd; GuardError (inode/parent swap) stays loud and unswallowed.,
+# ]
+def _unlink_tree_by_fd(dir_fd: int, display_path: str, tally: TreeRemovalTally) -> None:
+    """Recursively remove directory contents bottom-up via dir_fd + O_NOFOLLOW, isolating per-child OSErrors."""
+    try:
+        names = os.listdir(dir_fd)
+    except OSError as err:
+        tally.errors.append(ResidualDeleteError(display_path or ".", f"{type(err).__name__}: {err}"))
+        return
+    for name in names:
+        rel = f"{display_path}/{name}" if display_path else name
         try:
             est = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
             continue
+        except OSError as err:
+            tally.errors.append(ResidualDeleteError(rel, f"{type(err).__name__}: {err}"))
+            continue
         if stat.S_ISDIR(est.st_mode):
-            child_fd = os.open(
-                name,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                dir_fd=dir_fd,
-            )
+            try:
+                child_fd = os.open(
+                    name,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=dir_fd,
+                )
+            except OSError as err:
+                tally.errors.append(ResidualDeleteError(rel, f"{type(err).__name__}: {err}"))
+                continue
             try:
                 cfst = os.fstat(child_fd)
                 if (cfst.st_dev, cfst.st_ino) != (est.st_dev, est.st_ino):
                     raise GuardError(f"directory inode swap detected during removal of {name!r}")
-                sub_f, sub_d, sub_b = _unlink_tree_by_fd(child_fd)
-                removed_files += sub_f
-                removed_dirs += sub_d
-                removed_bytes += sub_b
+                errors_before = len(tally.errors)
+                _unlink_tree_by_fd(child_fd, rel, tally)
+                if len(tally.errors) > errors_before:
+                    # A child is still there; rmdir could only fail with ENOTEMPTY. Keep its explicit error.
+                    continue
             finally:
                 os.close(child_fd)
-            os.rmdir(name, dir_fd=dir_fd)
-            removed_dirs += 1
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+                tally.dirs += 1
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                tally.errors.append(ResidualDeleteError(rel, f"{type(err).__name__}: {err}"))
         else:
             is_reg = stat.S_ISREG(est.st_mode)
             is_lnk = stat.S_ISLNK(est.st_mode)
-            os.unlink(name, dir_fd=dir_fd)
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                tally.errors.append(ResidualDeleteError(rel, f"{type(err).__name__}: {err}"))
+                continue
             if is_reg and not _is_ignored_sqlite_sidecar(name, est.st_size):
-                removed_files += 1
-                removed_bytes += est.st_size
+                tally.files += 1
+                tally.bytes += est.st_size
             elif is_lnk:
-                removed_files += 1
-    return removed_files, removed_dirs, removed_bytes
+                tally.files += 1
 
 
-def _remove_pinned_target(canonical: str, expected_dev: int, expected_ino: int, expected_type: str, home: Path) -> tuple[int, int, int]:
+# @beacon[
+#   id=backup@_remove_pinned_target,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=O_NOFOLLOW + dir_fd + fstat (st_dev, st_ino) pinned removal of one verified target: re-checks parent/root identity immediately before each unlink/rmdir (GuardError stays loud), accumulates truthful counters and per-child residual errors in a shared TreeRemovalTally, and never removes a root directory whose children failed.,
+# ]
+def _remove_pinned_target(
+    canonical: str,
+    expected_dev: int,
+    expected_ino: int,
+    expected_type: str,
+    home: Path,
+    tally: TreeRemovalTally | None = None,
+) -> TreeRemovalTally:
     """Perform O_NOFOLLOW + dir_fd + fstat (st_dev, st_ino) pinned removal of one verified target."""
+    tally = tally if tally is not None else TreeRemovalTally()
     if canonicalize_path(canonical, home=home) != canonical:
         raise GuardError(f"parent symlink swap detected before removal: {canonical}")
     parent = os.path.dirname(canonical) or "/"
@@ -920,8 +986,16 @@ def _remove_pinned_target(canonical: str, expected_dev: int, expected_ino: int, 
             )
         if expected_type in ("file", "symlink"):
             size = pst.st_size if expected_type == "file" else 0
-            os.unlink(name, dir_fd=parent_fd)
-            return 1, 0, size
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return tally
+            except OSError as err:
+                tally.errors.append(ResidualDeleteError(canonical, f"{type(err).__name__}: {err}"))
+                return tally
+            tally.files += 1
+            tally.bytes += size
+            return tally
 
         # Directory: pin root directory inode via O_NOFOLLOW + O_DIRECTORY + fstat before walking.
         root_fd = os.open(
@@ -936,9 +1010,13 @@ def _remove_pinned_target(canonical: str, expected_dev: int, expected_ino: int, 
                     f"directory root inode mismatch after open at {canonical}: "
                     f"expected ({expected_dev}, {expected_ino}) got ({fst.st_dev}, {fst.st_ino})"
                 )
-            sub_files, sub_dirs, sub_bytes = _unlink_tree_by_fd(root_fd)
+            _unlink_tree_by_fd(root_fd, canonical, tally)
         finally:
             os.close(root_fd)
+
+        if tally.errors:
+            # Residual children remain: the root cannot be rmdir'd yet; every error stays explicit.
+            return tally
 
         # Re-check parent realpath + lstat before removing empty root directory.
         if os.path.realpath(parent) != parent:
@@ -946,8 +1024,15 @@ def _remove_pinned_target(canonical: str, expected_dev: int, expected_ino: int, 
         pst_after = os.lstat(name, dir_fd=parent_fd)
         if (pst_after.st_dev, pst_after.st_ino) != (expected_dev, expected_ino):
             raise GuardError(f"directory root inode changed before rmdir: {canonical}")
-        os.rmdir(name, dir_fd=parent_fd)
-        return sub_files, sub_dirs + 1, sub_bytes
+        try:
+            os.rmdir(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return tally
+        except OSError as err:
+            tally.errors.append(ResidualDeleteError(canonical, f"{type(err).__name__}: {err}"))
+            return tally
+        tally.dirs += 1
+        return tally
     finally:
         os.close(parent_fd)
 
@@ -956,7 +1041,7 @@ def _remove_pinned_target(canonical: str, expected_dev: int, expected_ino: int, 
 #   id=backup@execute_approved_delete,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes an approved DecisionRecord v1 delete strictly outside run.lock: claims targets via pure boolean claim_for_vault (<1 ms decisions.lock, zero timers), verifies witness and live holders, deletes bottom-up via O_NOFOLLOW + dir_fd + fstat inode pinning (zero shell rm), prepares §5.5 strict shrink credits, writes/mirrors receipt LAST, and finalizes via complete_vault_delete.,
+#   comment=Executes an approved DecisionRecord v1 delete strictly outside run.lock: claims targets via pure boolean claim_for_vault (<1 ms decisions.lock, zero timers), verifies witness and live holders, deletes bottom-up via O_NOFOLLOW + dir_fd + fstat inode pinning (zero shell rm) while isolating every child OSError so one stuck file never aborts accessible siblings, records truthful cumulative files/bytes plus residual errors (never a false 0/0 after real progress), keeps partially-completed targets unconsumed with their caught progress persisted on DecisionTarget for same-approval monotonic resume, prepares §5.5 strict shrink credits from cumulative totals, writes/mirrors receipt LAST, and finalizes via complete_vault_delete.,
 # ]
 def execute_approved_delete(
     decision: DecisionRecord,
@@ -984,14 +1069,18 @@ def execute_approved_delete(
         if target.consumed_at is not None:
             continue
         canonical = target.canonical_path
+        prior_files = max(0, int(getattr(target, "vault_partial_files", 0) or 0))
+        prior_dirs = max(0, int(getattr(target, "vault_partial_dirs", 0) or 0))
+        prior_bytes = max(0, int(getattr(target, "vault_partial_bytes", 0) or 0))
+        prior_progress = prior_files > 0 or prior_dirs > 0 or prior_bytes > 0
         if canonical in pending_set:
             receipt_targets.append(
                 DeleteReceiptTarget(
                     canonical_path=canonical,
                     witness=target.witness,
-                    removed_files=0,
-                    removed_dirs=0,
-                    removed_bytes=0,
+                    removed_files=prior_files,
+                    removed_dirs=prior_dirs,
+                    removed_bytes=prior_bytes,
                     post_state="admitted_to_shell_pending",
                     count_source=None,
                     error=(
@@ -1005,7 +1094,9 @@ def execute_approved_delete(
         if canonical not in claimed_set:
             continue
 
-        allow_retry = was_executing or (target.admitted_at is not None)
+        # Resume is enabled ONLY for this target's own prior progress (claim marked was_executing, a shell
+        # admission, or a caught partial vault pass recorded on the DecisionTarget). Never blanket-enabled.
+        allow_retry = was_executing or (target.admitted_at is not None) or prior_progress
         vr = verify_target(
             target,
             allow_partial_retry=allow_retry,
@@ -1027,10 +1118,29 @@ def execute_approved_delete(
                             canonical_path=canonical,
                             witness=target.witness,
                             removed_files=removed_files,
-                            removed_dirs=0,
+                            removed_dirs=prior_dirs,
                             removed_bytes=removed_bytes,
                             post_state="deleted",
                             count_source="witness_on_resume",
+                            error=None,
+                            shrink_credit_ids=tuple(credit_ids),
+                        )
+                    )
+                elif prior_progress:
+                    # Our own earlier pass removed these files; the root vanished since. Account it once and
+                    # consume under the existing absence terminal rule (never a false zero-count receipt).
+                    credit_ids = _prepare_credits_for_target(
+                        cat, claimed_rec.decision_id, canonical, prior_files, prior_bytes, prepared_credits
+                    )
+                    receipt_targets.append(
+                        DeleteReceiptTarget(
+                            canonical_path=canonical,
+                            witness=target.witness,
+                            removed_files=prior_files,
+                            removed_dirs=prior_dirs,
+                            removed_bytes=prior_bytes,
+                            post_state="already_absent",
+                            count_source="vault_partial_cumulative",
                             error=None,
                             shrink_credit_ids=tuple(credit_ids),
                         )
@@ -1051,53 +1161,113 @@ def execute_approved_delete(
                     )
             else:
                 # held_in_use / witness_changed / error: leave bytes untouched; never bounce to manual rm.
+                # Any earlier caught progress stays explicit and keeps its one-time credit preparation.
+                credit_ids = (
+                    _prepare_credits_for_target(
+                        cat, claimed_rec.decision_id, canonical, prior_files, prior_bytes, prepared_credits
+                    )
+                    if prior_progress
+                    else []
+                )
                 receipt_targets.append(
                     DeleteReceiptTarget(
                         canonical_path=canonical,
                         witness=target.witness,
-                        removed_files=0,
-                        removed_dirs=0,
-                        removed_bytes=0,
+                        removed_files=prior_files,
+                        removed_dirs=prior_dirs,
+                        removed_bytes=prior_bytes,
                         post_state=vr.post_state,
-                        count_source=None,
+                        count_source="vault_partial_cumulative" if prior_progress else None,
                         error=vr.reason,
-                        shrink_credit_ids=(),
+                        shrink_credit_ids=tuple(credit_ids),
                     )
                 )
             continue
 
         assert target.witness is not None
         w = target.witness
+        tally = TreeRemovalTally()
         try:
-            walk_files, walk_dirs, walk_bytes = _remove_pinned_target(
-                canonical, w.st_dev, w.st_ino, w.entry_type, cat.home
-            )
+            _remove_pinned_target(canonical, w.st_dev, w.st_ino, w.entry_type, cat.home, tally)
             if os.path.lexists(canonical):
-                raise GuardError(f"target still exists on disk after removal: {canonical}")
+                tally.errors.append(
+                    ResidualDeleteError(canonical, "target still exists on disk after removal")
+                )
         except (GuardError, OSError) as err:
             post_state = "witness_changed" if isinstance(err, GuardError) and "swap" in str(err).lower() else "error"
+            cumulative_files = prior_files + tally.files
+            cumulative_bytes = prior_bytes + tally.bytes
+            cumulative_dirs = prior_dirs + tally.dirs
+            residual = tally.summary()
+            credit_ids = (
+                _prepare_credits_for_target(
+                    cat, claimed_rec.decision_id, canonical, cumulative_files, cumulative_bytes, prepared_credits
+                )
+                if cumulative_files > 0 or cumulative_bytes > 0
+                else []
+            )
             receipt_targets.append(
                 DeleteReceiptTarget(
                     canonical_path=canonical,
                     witness=w,
-                    removed_files=0,
-                    removed_dirs=0,
-                    removed_bytes=0,
+                    removed_files=cumulative_files,
+                    removed_dirs=cumulative_dirs,
+                    removed_bytes=cumulative_bytes,
                     post_state=post_state,
-                    count_source=None,
-                    error=str(err),
-                    shrink_credit_ids=(),
+                    count_source=(
+                        "vault_partial_cumulative"
+                        if cumulative_files > 0 or cumulative_bytes > 0 or cumulative_dirs > 0
+                        else None
+                    ),
+                    error=f"{err}" + (f"; {residual}" if residual else ""),
+                    shrink_credit_ids=tuple(credit_ids),
                 )
             )
             continue
 
-        if allow_retry:
+        cumulative_files = prior_files + tally.files
+        cumulative_bytes = prior_bytes + tally.bytes
+        cumulative_dirs = prior_dirs + tally.dirs
+        if tally.errors:
+            # Real progress happened, but residual children remain: report it truthfully, credit exactly it,
+            # keep the target unconsumed so the same recorded approval resumes once the obstacle clears.
+            credit_ids = (
+                _prepare_credits_for_target(
+                    cat, claimed_rec.decision_id, canonical, cumulative_files, cumulative_bytes, prepared_credits
+                )
+                if cumulative_files > 0 or cumulative_bytes > 0
+                else []
+            )
+            receipt_targets.append(
+                DeleteReceiptTarget(
+                    canonical_path=canonical,
+                    witness=w,
+                    removed_files=cumulative_files,
+                    removed_dirs=cumulative_dirs,
+                    removed_bytes=cumulative_bytes,
+                    post_state="error",
+                    count_source="vault_partial_cumulative" if prior_progress else "exact_walk",
+                    error=tally.summary(),
+                    shrink_credit_ids=tuple(credit_ids),
+                )
+            )
+            continue
+
+        if was_executing:
+            final_files = w.file_count
+            final_bytes = w.size_bytes
+            count_source = "witness_on_resume"
+        elif prior_progress:
+            final_files = cumulative_files
+            final_bytes = cumulative_bytes
+            count_source = "vault_partial_cumulative"
+        elif target.admitted_at is not None:
             final_files = w.file_count
             final_bytes = w.size_bytes
             count_source = "witness_on_resume"
         else:
-            final_files = walk_files
-            final_bytes = walk_bytes
+            final_files = tally.files
+            final_bytes = tally.bytes
             count_source = "exact_walk"
 
         credit_ids = _prepare_credits_for_target(
@@ -1108,7 +1278,7 @@ def execute_approved_delete(
                 canonical_path=canonical,
                 witness=w,
                 removed_files=final_files,
-                removed_dirs=walk_dirs,
+                removed_dirs=cumulative_dirs,
                 removed_bytes=final_bytes,
                 post_state="deleted",
                 count_source=count_source,
@@ -1116,6 +1286,7 @@ def execute_approved_delete(
                 shrink_credit_ids=tuple(credit_ids),
             )
         )
+
 
     # Step 5 (OUTSIDE decisions.lock): write receipt LAST + best-effort mirror to local_root/receipts/deletes/.
     now_dt = utc_now()

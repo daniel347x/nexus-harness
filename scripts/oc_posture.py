@@ -548,9 +548,9 @@ def read_seals(now: float) -> set[str]:
 
 # @beacon[
 #   id=oc-posture@read_view,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-room-api,
 #   kind=ast,
-#   comment=Read the shared live session inventory and name members observed busy or bg-wait, with Claude processes still owned by the host. Exited processes with unfinished receipts, groups and aggregate counts never prove running; partial coverage preserves concrete observations.,
+#   comment=Read the Room-backed NOW live session inventory and name members positively observed busy or bg-wait, with Claude processes still owned by the host. Exited processes with unfinished receipts, unknown states, groups and aggregate counts never prove running; partial coverage preserves concrete observations and H2.6 Neon quota stays untouched.,
 # ]
 def read_view() -> tuple[dict[str, dict], str | None]:
     """Program metadata plus live busy-session witnesses from the shared runtime inventory.

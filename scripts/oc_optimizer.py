@@ -678,44 +678,121 @@ def native_pass(session: str) -> dict | None:
             **({"released": released} if released else {})}
 
 
+# @beacon[
+#   id=oc-optimizer@program_facts,
+#   slice_labels=opc-basic,opc-room-api,
+#   kind=ast,
+#   comment=Acquire canonical program membership, holder and pass session states through Room (room.program, room.holder and room.session) while retaining rich Meta declared_status, activity, lifecycle, timing and native_pass occupancy inputs.,
+# ]
 def program_facts(program: str, *, fresh: bool = True, known=()) -> dict:
-    """What Program Core's index holds about a program and its passes → {handle, kind, name, status, declared (its own
-    record's status: declared_status), activity, conductor, first_started, last_active (a member busy now, else its
-    newest reading), passes: [{sid, started, state, at}] newest first}, or {error, passes: []}. The passes are its
-    members stamped ANALYST.wallclock plus `known` (pass_sessions: the starts its state file recorded, because Program
-    Core may carry no stamp row for a pass, as for OpenCode seats); with `fresh`, each pass's state is read from its
-    backend now, so a pass still busy reads running. Recorded native ids use the host's existing occupancy owner
-    until Meta supports that backend; attention is not proof of release."""
+    """Canonical program membership, holder and pass states via Room plus rich Meta declared/activity/lifecycle/timing
+    and ``native_pass`` occupancy inputs → {handle, kind, name, status, declared, activity, conductor, lifecycle,
+    first_started, last_active, passes: [{sid, started, state, at}] newest first}, or {error, passes: []}."""
     def ask() -> dict:
         import oc_meta
+        from engine.meta.rules import program_handle
+
+        def _opt_state(room, data: dict) -> str:
+            if not isinstance(data, dict):
+                return "unknown"
+            r_state, r_phase = data.get("state"), data.get("phase")
+            if r_state == "ended" or r_phase == "gone":
+                return "ended"
+            if r_state not in ("starting", "open", "closed") or r_phase in (None, "unknown"):
+                return "unknown"
+            if r_phase in ("starting", "running", "recovering"):
+                return "busy"
+            if r_phase == "waiting":
+                return "waiting"
+            if r_phase == "attention":
+                return "attention"
+            if r_phase == "done" and oc_meta._room_watch_wait(room, data):
+                return "waiting"
+            return "idle"
+
         native = [row for sid in known if (row := native_pass(sid)) is not None]
         native_ids = {row["sid"] for row in native}
-        meta = oc_meta.open_meta()
-        view = meta.program(program)
-        members = [sid for sid in view.members or () if sid not in native_ids]
-        sessions = meta.sessions(members) if members else {}
-        ids = list(dict.fromkeys([*(s.id for s in sessions.values() if (s.role or "") == ROW),
-                                  *(k for k in known or () if k and k not in native_ids)]))
-        read = {}
-        if ids:
+        handle = program_handle(program) or program
+        with oc_meta.open_room() as room:
+            prog_rows, prog_pages = oc_meta._room_pages(
+                lambda cursor: room.program(handle, sessions=True, fresh=fresh, index_only=False, cursor=cursor)
+            )
+            bad = next(
+                (p["error"] for p in prog_pages if p.get("error") and p["error"].get("code") != "unknown_coverage"),
+                None,
+            )
+            if bad is not None:
+                raise RuntimeError(bad.get("message") or str(bad))
+            prog_data = (prog_pages[0].get("data") or {}) if prog_pages else {}
+            canonical = prog_data.get("program") or handle
+
+            holder_ans = room.holder(f"program:{canonical}", fresh=fresh, index_only=False)
+            h_err = holder_ans.get("error") or {}
+            h_data = holder_ans.get("data") or {}
+            if (not h_err and h_data.get("status") == "live" and h_data.get("session")
+                    and h_data.get("state") in ("starting", "open", "closed")):
+                conductor = {
+                    "session": h_data["session"],
+                    "number": h_data.get("number"),
+                    "state": _opt_state(room, h_data),
+                    "phase": h_data.get("phase"),
+                    "since": h_data.get("since"),
+                    "page": h_data.get("page"),
+                }
+            else:
+                conductor = None
+
             try:
-                read = meta.sessions(ids, fresh=fresh)
-            except Exception:  # noqa: BLE001 — a fresh read refused: the index's readings stand
-                read = meta.sessions(ids)
-        passes = [read.get(i) or sessions.get(i) for i in ids if read.get(i) or sessions.get(i)]
-        started = [s.started for s in sessions.values() if s.started]
-        clock = time.time()
-        active = [clock if s.state.value == "busy" else (s.state.at or s.started) for s in sessions.values()]
-        try:
-            declared = declared_status(view)
-        except Exception:  # noqa: BLE001 — an unreadable record leaves today's reading in force
-            declared = None
-        return {"handle": view.handle, "kind": view.kind, "name": view.name, "status": view.status,
-                "declared": declared, "activity": view.activity, "conductor": view.conductor, "lifecycle": view.lifecycle,
+                rich_view = room.meta.program(canonical)
+            except Exception:  # noqa: BLE001 — fall back to compact Room program fields when rich view is absent
+                rich_view = None
+
+            member_rows = {r["id"]: r for r in prog_rows if r.get("id") and r["id"] not in native_ids}
+            ids = list(dict.fromkeys([
+                *(sid for sid, r in member_rows.items() if (r.get("role") or "") == ROW),
+                *(k for k in known or () if k and k not in native_ids),
+            ]))
+            pass_rows = []
+            for sid in ids:
+                ans = room.session(sid, fresh=fresh, index_only=False)
+                err = ans.get("error") or {}
+                data = ans.get("data")
+                if err.get("code") == "not_found" or not isinstance(data, dict):
+                    data = member_rows.get(sid)
+                if isinstance(data, dict):
+                    st_val = _opt_state(room, data)
+                    at_val = (
+                        data.get("recency") if data.get("recency") is not None else
+                        data.get("state_at") if data.get("state_at") is not None else data.get("created")
+                    )
+                    pass_rows.append({"sid": data["id"], "started": data.get("created"), "state": st_val, "at": at_val})
+
+            started = [r["created"] for r in member_rows.values() if r.get("created")]
+            clock = time.time()
+            active = [
+                clock if _opt_state(room, r) == "busy" else (
+                    r.get("state_at") if r.get("state_at") is not None else (r.get("recency") or r.get("created"))
+                )
+                for r in member_rows.values()
+            ]
+            try:
+                declared = declared_status(rich_view) if rich_view is not None else None
+            except Exception:  # noqa: BLE001 — an unreadable record leaves today's reading in force
+                declared = None
+
+            return {
+                "handle": getattr(rich_view, "handle", None) or canonical,
+                "kind": getattr(rich_view, "kind", None) or prog_data.get("kind"),
+                "name": getattr(rich_view, "name", None) or prog_data.get("name"),
+                "status": getattr(rich_view, "status", None) or prog_data.get("status"),
+                "declared": declared,
+                "activity": getattr(rich_view, "activity", None),
+                "conductor": conductor,
+                "lifecycle": getattr(rich_view, "lifecycle", None),
                 "first_started": min(started) if started else None,
                 "last_active": max((a for a in active if a), default=None),
-                 "passes": sorted([*native, *({"sid": s.id, "started": s.started, "state": s.state.value, "at": s.state.at}
-                                   for s in passes)], key=lambda p: -(p["started"] or 0))}
+                "passes": sorted([*native, *pass_rows], key=lambda p: -(p["started"] or 0)),
+            }
     try:
         return _bounded(ask, META_READ_S)
     except Exception as e:  # noqa: BLE001 — an unreadable Program Core is a reading, never a crash

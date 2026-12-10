@@ -153,21 +153,73 @@ def session_number(args: argparse.Namespace) -> str:
 # @beacon[
 #   id=auto-beacon@quiescence-wmts,
 #   role=quiescence,
-#   slice_labels=opc-basic,opc-engine,
+#   slice_labels=opc-basic,opc-engine,opc-room-api,
 #   kind=ast,
-#   comment=Seal quiescence through Program Core (Meta; spec VXED27 §5 M7, M1-seal): who is in the program is Meta's program(p, fresh=True).members (both backends' sessions under its key, its registry's, the index's linked ones, the sessions History pruned) with the seal's own registry read, and whether each is quiet is Meta's sessions(…, fresh=True), every one read from its backend now (oc_meta.members_now). A busy member blocks, with the host's reasons for a Claude one; a member Meta cannot read now (UNKNOWN), a backend or the records silent, or an index that is not current (its linked sessions unread) blocks as "can't tell", never sealing blind; History unread is a note (a pruned session cannot run).,
+#   comment=Seal quiescence through canonical fresh Room acquisition (room.program + room.session for every member and explicit registry row on a worker thread, preserving typed coverage, linked-index staleness, History unread notes and known-done recorded-watch waiting): busy members block with Claude host reasons; unknown session state, silent sources, or an uncurrent linked index block as "cannot verify / not sealing blind".,
 # ]
 def quiescence(rows: list[dict], program: str, *, meta=None) -> tuple[bool, list[str], list[str]]:
-    """→ (clear, notes, blockers). Who is in this program comes from Program Core (Meta's ``program(p, fresh=True)``:
-    the sessions both backends hold under its key, its registry's bindings, the sessions its index links to them (a
-    child by its parent, a helper by its seat) and the sessions History pruned), together with every session the seal's
-    own registry read (``rows``, archived rows included) binds; whether each is quiet is Meta's ``sessions(…,
-    fresh=True)``, read from its backend now (``quiet_verdict``). A blocker saying `cannot verify` or `not sealing
-    blind` means "can't tell", not "busy". ``meta``: the Meta to ask (default ``oc_meta.open_meta()``)."""
+    """→ (clear, notes, blockers). Acquire fresh canonical program members and session state through Room on a worker
+    thread (safe inside a running caller event loop), preserving ``quiet_verdict``'s public view/said shape, typed
+    coverage, linked-index check, History lower-bound note and known-done recorded-watch waiting."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
     import oc_meta
+    from engine.meta import UNKNOWN as UNREAD
+    from engine.meta import rules
+
     bound = [row_session_id(r) for r in rows if row_session_id(r)]
+
+    def ask():
+        with oc_meta.open_room(meta=meta) as room:
+            prog_rows, prog_pages = oc_meta._room_pages(
+                lambda cursor: room.program(
+                    program, sessions=True, fresh=True, index_only=False, include_history=True, cursor=cursor
+                )
+            )
+            if all((p.get("error") or {}).get("code") == "not_found" for p in prog_pages):
+                msg = (prog_pages[0].get("error") or {}).get("message") or f"no such program {program}"
+                raise LookupError(msg)
+            bad = next(
+                (p["error"] for p in prog_pages if p.get("error") and p["error"].get("code") != "unknown_coverage"),
+                None,
+            )
+            if bad is not None:
+                raise ValueError(bad.get("message") or str(bad))
+            by_prog = {r["id"]: r for r in prog_rows if r.get("id")}
+            all_ids = list(dict.fromkeys([*by_prog, *bound]))
+            sess_pages = []
+            said = {}
+            for sid in all_ids:
+                ans = room.session(sid, fresh=True, index_only=False)
+                err = ans.get("error") or {}
+                data = ans.get("data") or {}
+                prog_row = by_prog.get(sid) or {}
+                backend = data.get("backend") or prog_row.get("backend") or rules.backend_of(sid)
+                cov_slice = {k: v for k, v in (ans.get("coverage") or {}).items() if k in (backend, "store")}
+                stale_slice = [s for s in (ans.get("stale") or ()) if s.startswith((f"{backend}: ", "store: "))]
+                sess_pages.append({**ans, "coverage": cov_slice, "stale": stale_slice})
+                role = data.get("role") if data.get("role") is not None else prog_row.get("role")
+                if err.get("code") == "not_found" or data.get("state") == "ended" or data.get("phase") == "gone":
+                    state_val = "ended"
+                elif prog_row.get("end_reason") == "trimmed" and prog_row.get("state") == "ended":
+                    state_val = "ended"
+                elif err or data.get("state") not in ("starting", "open", "closed") or data.get("phase") in (None, "unknown"):
+                    state_val = UNREAD
+                else:
+                    phase = data.get("phase")
+                    if phase in ("running", "starting", "recovering", "waiting"):
+                        state_val = "busy"
+                    elif phase == "done" and oc_meta._room_watch_wait(room, data):
+                        state_val = "waiting"
+                    else:
+                        state_val = "idle"
+                said[sid] = SimpleNamespace(id=sid, backend=backend, role=role, state=SimpleNamespace(value=state_val))
+            cov = oc_meta._room_typed_coverage(room, [*prog_pages, *sess_pages], fresh=True, include_linked=True)
+            return SimpleNamespace(coverage=cov, members=tuple(all_ids)), said
+
     try:
-        view, said = oc_meta.members_now(program, bound, meta=meta)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            view, said = pool.submit(ask).result()
     except Exception as error:  # noqa: BLE001 — Program Core unread (no source has the root: a seal never sees one)
         return False, [], [f"Program Core could not read {program} ({type(error).__name__}: "
                            f"{' '.join(str(error).split())[:160]}) — cannot verify quiescence; not sealing blind"]

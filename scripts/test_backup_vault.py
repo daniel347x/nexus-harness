@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -463,3 +464,166 @@ def test_restore_gates_win_and_legacy_ok_missing_required_is_refused(tmp_path):
     with pytest.raises(SnapshotError, match="no good copy"):
         restore_side(cat, "N", legacy, tmp_path / "side-legacy")
     assert restore_side(cat, "N", n_snap, tmp_path / "side-clean")["quick_check"] == "ok"
+
+
+# ---------------------------------------------------------------- WO1: truthful partial progress & same-approval resume
+
+def _make_stubborn_tree(home: Path) -> Path:
+    """A Group A tree whose `locked/` subfolder cannot be unlinked by this non-root test user (real EACCES)."""
+    target = home / ".config" / "opencode" / "stubborn-tree"
+    (target / "nested").mkdir(parents=True)
+    (target / "locked").mkdir()
+    (target / "a.txt").write_text("alpha", encoding="utf-8")        # 5 bytes
+    (target / "b.txt").write_text("bravo!!", encoding="utf-8")      # 7 bytes
+    (target / "nested" / "c.txt").write_text("charlie-data!", encoding="utf-8")  # 13 bytes
+    (target / "locked" / "stuck.txt").write_text("stuck-bytes", encoding="utf-8")  # 11 bytes
+    os.chmod(target / "locked", 0o555)
+    return target
+
+
+def _chmod_open(path: Path) -> None:
+    try:
+        os.chmod(path, 0o755)
+    except FileNotFoundError:
+        pass
+
+
+def test_mid_tree_permission_error_keeps_progress_credits_and_resumes_same_decision(tmp_path):
+    """WO1: one uncooperative child never aborts siblings; receipt counts/credit are truthful; same approval resumes."""
+    cfg_path, home, _local_root, _state, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    target = _make_stubborn_tree(home)
+    locked = target / "locked"
+    try:
+        dec = decisions.create_decision(
+            DecisionRequest("delete", [str(target)], "dan", "[ap:3JKKW6]", "remove a half-stubborn stale tree"),
+            cat,
+            dec_dir,
+        )
+        witness = dec.targets[0].witness
+        assert witness is not None and witness.file_count == 4 and witness.size_bytes == 36
+
+        # Pass 1: the locked child raises a real PermissionError mid-tree; every accessible sibling still goes.
+        r1 = execute_approved_delete(dec, cat, dec_dir)
+        rt1 = r1.targets[0]
+        assert rt1.post_state == "error"
+        assert rt1.removed_files == 3 and rt1.removed_bytes == 25  # never the false 0/0 pair
+        assert "stuck.txt" in (rt1.error or "") and "PermissionError" in (rt1.error or "")
+        assert len(rt1.shrink_credit_ids) == 1
+        assert not (target / "a.txt").exists() and not (target / "b.txt").exists()
+        assert not (target / "nested").exists() and (locked / "stuck.txt").exists()
+
+        # The target stays unconsumed and its caught progress is recorded on the same decision (hash still valid).
+        active_file = dec_dir / "active" / f"{dec.decision_id}.json"
+        assert active_file.is_file()
+        raw = json.loads(active_file.read_text(encoding="utf-8"))
+        assert raw["targets"][0]["consumed_at"] is None
+        assert raw["targets"][0]["vault_partial"] == {"files": 3, "dirs": 1, "bytes": 25, "error": rt1.error}
+        live = decisions.DecisionRecord.from_dict(raw)
+        assert decisions._verify_decision_sha256(live) is True
+
+        # Pass 1's measured progress is credited exactly once (no zero-credit loss).
+        delta1 = decisions.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-1", dec_dir, cat=cat)
+        assert (delta1.removed_files, delta1.removed_bytes) == (3, 25)
+
+        # Obstacle clears; applying the SAME decision resumes after its own caught progress and finishes.
+        _chmod_open(locked)
+        r2 = execute_approved_delete(dec, cat, dec_dir)
+        rt2 = r2.targets[0]
+        assert rt2.post_state == "deleted"
+        assert rt2.count_source == "vault_partial_cumulative"
+        assert rt2.removed_files == 4 and rt2.removed_bytes == 36
+        assert not target.exists()
+        assert (dec_dir / "consumed" / f"{dec.decision_id}.json").is_file()
+        assert not active_file.exists()
+
+        # Credit covers the original witness exactly once in total.
+        delta2 = decisions.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-2", dec_dir, cat=cat)
+        assert (delta2.removed_files, delta2.removed_bytes) == (1, 11)
+        delta3 = decisions.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-3", dec_dir, cat=cat)
+        assert (delta3.removed_files, delta3.removed_bytes) == (0, 0)
+        sc = json.loads((dec_dir / "shrink-credits.json").read_text(encoding="utf-8"))
+        key = decisions._hw_key(dec.decision_id, dec.targets[0].canonical_path, "A", ".config/opencode")
+        assert sc["high_water"][key]["cumulative_credited_files"] == 4
+        assert sc["high_water"][key]["cumulative_credited_bytes"] == 36
+    finally:
+        _chmod_open(locked)
+
+
+def test_multi_target_partial_pass_consumes_finished_sibling_and_second_pass_finishes_only_the_rest(tmp_path):
+    """WO1 #5: completed targets keep their independent consumed_at; Pass 2 skips them and finishes only the partial one."""
+    cfg_path, home, _local_root, _state, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    done_target = home / ".config" / "opencode" / "finished-sibling"
+    (done_target / "sub").mkdir(parents=True)
+    (done_target / "one.txt").write_text("one!", encoding="utf-8")
+    (done_target / "sub" / "two.txt").write_text("two!", encoding="utf-8")
+    stubborn = _make_stubborn_tree(home)
+    locked = stubborn / "locked"
+    try:
+        dec = decisions.create_decision(
+            DecisionRequest("delete", [str(done_target), str(stubborn)], "manager", "[ap:TEST]", "multi-target"),
+            cat,
+            dec_dir,
+        )
+
+        done_canon, stubborn_canon = (t.canonical_path for t in dec.targets)
+        r1 = execute_approved_delete(dec, cat, dec_dir)
+        states = {t.canonical_path: t.post_state for t in r1.targets}
+        assert states[done_canon] == "deleted"
+        assert states[stubborn_canon] == "error"
+        raw = json.loads((dec_dir / "active" / f"{dec.decision_id}.json").read_text(encoding="utf-8"))
+        by_path = {t["canonical_path"]: t for t in raw["targets"]}
+        assert by_path[done_canon]["consumed_at"] is not None
+        assert by_path[stubborn_canon]["consumed_at"] is None
+        assert raw["state"] == "active"
+
+        _chmod_open(locked)
+        r2 = execute_approved_delete(dec, cat, dec_dir)
+        assert [t.canonical_path for t in r2.targets] == [stubborn_canon]  # finished sibling skipped
+        assert r2.targets[0].post_state == "deleted"
+        assert r2.targets[0].removed_files == 4
+        assert (dec_dir / "consumed" / f"{dec.decision_id}.json").is_file()
+
+        # Total credited across both targets is exactly each original witness, once.
+        delta = decisions.consume_shrink_credits("A", "1970-01-01T00:00:00Z", "snap-multi", dec_dir, cat=cat)
+        assert (delta.removed_files, delta.removed_bytes) == (6, 44)  # finished 2 files/8B + stubborn 4 files/36B
+    finally:
+        _chmod_open(locked)
+
+
+def test_new_file_or_inode_after_partial_progress_still_refuses_witness_changed(tmp_path):
+    """WO1 #4: partial retry is monotonic only — additions still refuse, never a blanket allow_partial_retry."""
+    cfg_path, home, _local_root, _state, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    init_vaults(cat)
+    target = _make_stubborn_tree(home)
+    locked = target / "locked"
+    try:
+        dec = decisions.create_decision(
+            DecisionRequest("delete", [str(target)], "dan", "[ap:TEST]", "monotonic only"),
+            cat,
+            dec_dir,
+        )
+        r1 = execute_approved_delete(dec, cat, dec_dir)
+        assert r1.targets[0].post_state == "error"
+
+        _chmod_open(locked)
+        added = target / "brand-new.txt"
+        added.write_text("new data", encoding="utf-8")
+        future_ns = time.time_ns() + 10_000_000_000
+        os.utime(added, ns=(future_ns, future_ns))
+        r_mut = execute_approved_delete(dec, cat, dec_dir)
+        assert r_mut.targets[0].post_state == "witness_changed"
+        assert r_mut.targets[0].removed_files == 3  # prior caught progress stays truthful, not reset to 0
+        assert (dec_dir / "active" / f"{dec.decision_id}.json").is_file()
+
+        # Removing the added file restores monotonic shrink and the same approval finishes.
+        added.unlink()
+        r2 = execute_approved_delete(dec, cat, dec_dir)
+        assert r2.targets[0].post_state == "deleted"
+        assert r2.targets[0].removed_files == 4
+    finally:
+        _chmod_open(locked)

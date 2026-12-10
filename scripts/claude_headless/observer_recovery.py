@@ -101,15 +101,21 @@ def _route(value):
             **({'number': value['number']} if value.get('number') is not None else {})}
 
 
+# @beacon[
+#   id=observer-recovery@resolve_current_conductor,
+#   slice_labels=opc-room-api,opc-addressing,
+#   kind=ast,
+#   comment=Resolve the fresh canonical Room holder off the host event-loop thread using only the stdlib WorkflowyHTTP client. Preserve the existing current-holder tuple, absent result and ConductorUnknown distinction across Claude, OpenCode and Neon.,
+# ]
 async def resolve_current_conductor(program):
-    """Use the shared extant registry binding without blocking the host's event loop.
+    """Read the fresh Room holder without blocking the host's event loop.
 
     The host runs on a stdlib-only python3 (claude_host.sh), so every Workflowy call it makes goes
     through the stdlib WorkflowyHTTP client, never the FastMCP/SDK one (``fastmcp`` is not there).
     """
-    from oc_common import WorkflowyHTTP, current_conductor
-    # current_conductor includes synchronous backend inventory calls after its Workflowy read.
-    return await asyncio.to_thread(lambda: asyncio.run(current_conductor(program, workflowy=WorkflowyHTTP)))
+    from oc_common import WorkflowyHTTP
+    from oc_meta import room_holder
+    return await asyncio.to_thread(room_holder, program, workflowy=WorkflowyHTTP)
 
 
 class PublicationError(RuntimeError):

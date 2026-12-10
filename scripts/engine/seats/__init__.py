@@ -36,7 +36,7 @@ KEEP_DAYS = 7   # housekeeping: settled items, finished batches, old deliveries 
 #   id=engine-seats@Seats,
 #   slice_labels=opc-engine,opc-addressing,
 #   kind=ast,
-#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices. Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress.,
+#   comment=Seats' one Python interface over the store, Door and declarations: holder and holds (the elected watch falls back to the inbox), address resolution and role delivery with guard=None forwarded to every Door intent and OnceCancelled re-exported, handover and stand-down, duty completion and health. step runs recovery, the watch's 24-hour step to each item's responsible owner and its OpenCode deadline abort, every existing duty kind and coverage notices, the coverage reading taking the injected index holder liveness (never a host read). Both prune_queue and housekeeping pass the same Store to queue.prune so untransferred Desk offers survive age pruning. Watch dispositions keep their existing holder refusal and classed ingress (oc_steer's program relay, the classifying Manager alert).,
 # ]
 class Seats:
     """The standing seats on one store, as the declarations name them."""
@@ -91,9 +91,11 @@ class Seats:
         a session that does not hold the role is refused (``Refused``). → the duty's row."""
         return clock.done(self, role, duty, session=session, next_s=next, now=now)
 
-    def health(self, role: str, *, now: float | None = None, check_host: bool = False, alive=None) -> Health:
-        """The role's one reading (``check_host`` adds the holder's liveness from its backend)."""
-        return _health.health(self, role, now=now, check_host=check_host, alive=alive)
+    def health(self, role: str, *, now: float | None = None, check_host: bool = False, alive=None,
+               holder_live=None) -> Health:
+        """The role's one reading (``check_host`` adds the holder's liveness from its backend; ``holder_live`` is the
+        injected index reading, so askers share one evaluator without a host read)."""
+        return _health.health(self, role, now=now, check_host=check_host, alive=alive, holder_live=holder_live)
 
     def holds(self, role: str, session: str) -> Hold:
         """Whether ``session`` holds ``role`` now (an elected role through its fallback); else the refusal line."""
@@ -107,13 +109,13 @@ class Seats:
     #   id=engine-seats@step,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour step to each item's responsible owner and the keeper's OpenCode abort at an item's deadline (P3 rev 2.5 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
+    #   comment=Seats' step in the keeper's pass (§5 step 3): recovery when asked, the watch queue's 24-hour step to each item's responsible owner and the keeper's OpenCode abort at an item's deadline (P3 rev 2.5 E2.5), every declared duty through the existing wake/nudge/batch registry, then the watch's coverage notice, evaluated with the world's injected index holder liveness and never a host read. Each part is caught independently so one role's failure never stops another's; → {did, errors}.,
     # ]
     def step(self, now: float | None = None, *, boot_at: float | None = None, recover_: bool = False,
              world: dict | None = None) -> dict:
         """One pass of Seats' work, including the watch's 24-hour rule and deadline abort, → {"did": [...], "errors":
         [...]}. ``world`` passes each part its test doubles
-        (``{"recover": {...}, "batch": {...}, "wake": {...}, "nudge": {...}}``)."""
+        (``{"recover": {...}, "batch": {...}, "wake": {...}, "nudge": {...}, "holder_live": the index reading}``)."""
         now = time.time() if now is None else now
         world = dict(world or {})
         world["wake"] = {"boot_at": boot_at, **world.get("wake", {})}
@@ -143,7 +145,8 @@ class Seats:
             for duty in decl.duties:
                 run(f"{name}:{duty.name}", lambda name=name, duty=duty: duties.step(duty.kind)(
                     self, name, duty, now=now, **world.get(duty.kind, {})))
-        run("coverage", lambda: _health.coverage_step(self, now=now))
+        holder_live = world.get("holder_live")
+        run("coverage", lambda: _health.coverage_step(self, now=now, holder_live=holder_live))
         return report
 
     def queue_roles(self) -> list[str]:
