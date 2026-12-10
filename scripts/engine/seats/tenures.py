@@ -1,24 +1,32 @@
-"""Tenures and the one numbering (spec [ap:D0GOY0] §11.4, §14.1 step 2, §14.3).
+"""Tenures and the one numbering (spec [ap:D0GOY0] §11.4, §14.1 step 2, §14.3; W4-A [ap:97I8G7] §6.1).
 
-A tenure is one holder's stretch of a role, from its start to its end, with one number and one page. Table
-``seats_tenures``: role · number · title · session · backend · page · started_at · ended_at · ending (handover ·
-recovered · stood_down · adopted) · successor_of (the predecessor's number) · agent · legacy_title. A partial unique
-index allows at most one open tenure per role, whatever writes.
+A tenure is one holder's stretch of a role or of a program Conductorship, from its start to its end, with one number
+and one page. Table ``seats_tenures`` (W4-A Migration #2): scope · role · number · sub_ordinal · title · session ·
+backend · page · dock_ap · record_dock_uuid · state · started_at · ended_at · ending · successor_of · agent ·
+legacy_title · source · version · report_ap · briefs_json · authority · entry_action · human_present · model · variant.
+A standing role is ``scope = ''``; a program's Conductor is ``scope = 'program:[ap:P]'``, role ``conductor``. Openness
+is ``state = 'open'``, never a timestamp; a partial unique index allows at most one open tenure per ``(scope, role)``.
 
-- ``holder(role)``: the role's open tenure, or None.
-- ``hand_over(role, to=…)``: the commit step of a handover, one transaction: close the open tenure, open the next with
-  number + 1. The number is assigned here and nowhere else (one past the highest the role has had); a held role's title
-  is written from it (Inbox-037). An adopted or elected role keeps the number Dan sees in its title, which the caller
-  reads (Manager-Session-341, a watch page's 341-a); its tenures still count one by one. ``expect`` makes it a
-  compare-and-swap: the handover happens only if tenure ``expect`` (0: none) is still the open one.
-- ``holds(role, session)``: whether a session holds a role now, and the refusal line a retired holder's verbs print.
+- ``holder(scope='')``: the role's open tenure, or None.
+- ``holds(role, session, scope='')``: whether a session holds it now, and the refusal line a retired holder's verbs print.
+- ``bind``: the one transactional writer of a holder. Compare-and-set on tenure ``expect`` and ``expect_session``;
+  the number is assigned here and nowhere else (one past the highest the role has had); a held role's title is written
+  from it (Inbox-037); an adopted or elected role keeps the title the caller read (Manager-Session-341). A program
+  Conductor's handover notice is committed in the same transaction through the injected ``mail_send(tx=…)``.
+- ``end``: close the open tenure (``ending`` says how), compare-and-set on ``expect``/``expect_session``.
+- ``set_report``: attach or clear a tenure's Report Anchor Point under ``version`` CAS, idempotent on a matching value.
 
-``stand_down(role)`` ends a tenure with no successor. The prepare and tell steps are ``handover.py``'s, address
-resolution ``address.py``'s, the migration of today's registries ``migrate.py``'s; S-B adds the duties and recovery.
+``hand_over`` and ``stand_down`` are the standing-role wrappers over ``bind``/``end``. ``handover.py`` adds the prepare
+and tell steps; ``address.py`` resolves addresses; ``migrate.py`` moves today's registries. The migration of live roots
+and archives is ``tenures_backfill.py``'s (W4-A P2).
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+import json
+import re
+import sqlite3
 import time
 
 from ..store import Store
@@ -26,59 +34,163 @@ from .roles import Roles
 
 SCHEMA_NAME = "seats.tenures"
 SCHEMA = (
-    # 1 · tenures, at most one open per role, found by session and by page
+    # 1 · the legacy shape: at most one open per role, found by session and by page
     ("CREATE TABLE seats_tenures(role TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, "
      "session TEXT NOT NULL, backend TEXT NOT NULL, page TEXT, started_at REAL NOT NULL, ended_at REAL, ending TEXT, "
      "successor_of INTEGER, agent TEXT, legacy_title TEXT, PRIMARY KEY(role, number))",
      "CREATE UNIQUE INDEX seats_tenures_open ON seats_tenures(role) WHERE ended_at IS NULL",
      "CREATE INDEX seats_tenures_session ON seats_tenures(session)",
      "CREATE INDEX seats_tenures_page ON seats_tenures(page)"),
+    # 2 · W4-A: one tenure table for program Conductors and standing roles, rebuilt atomically and preserving every
+    # standing row; openness becomes state='open', at most one per (scope, role).
+    ("CREATE TABLE seats_tenures_new ("
+     "scope TEXT NOT NULL DEFAULT '', "
+     "role TEXT NOT NULL, "
+     "number INTEGER NOT NULL CHECK(number >= 1), "
+     "sub_ordinal TEXT NOT NULL DEFAULT '' "
+     "CHECK(sub_ordinal = '' OR (length(sub_ordinal) = 1 AND sub_ordinal GLOB '[a-z]')), "
+     "title TEXT NOT NULL, "
+     "session TEXT NOT NULL, "
+     "backend TEXT NOT NULL CHECK(backend IN ('claude', 'opencode', 'antigravity')), "
+     "page TEXT, "
+     "dock_ap TEXT NULL CHECK(dock_ap IS NULL OR dock_ap LIKE '[ap:%'), "
+     "record_dock_uuid TEXT NULL, "
+     "state TEXT NOT NULL CHECK(state IN ('open', 'ended')), "
+     "started_at REAL NULL, "
+     "ended_at REAL NULL, "
+     "ending TEXT NULL CHECK(ending IS NULL OR ending IN ("
+     "'handover', 'handed_over', 'recovered', 'stood_down', 'adopted', "
+     "'superseded', 'sealed', 'ended', 'unknown_backfill')), "
+     "successor_of INTEGER NULL, "
+     "agent TEXT NULL, "
+     "legacy_title TEXT NULL, "
+     "source TEXT NOT NULL DEFAULT 'handover' "
+     "CHECK(source IN ('launch', 'handover', 'workflowy_adopted', 'backfill')), "
+     "version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1), "
+     "report_ap TEXT NULL CHECK("
+     "report_ap IS NULL OR ("
+     "substr(report_ap, 1, 4) = '[ap:' "
+     "AND substr(report_ap, -1, 1) = ']' "
+     "AND length(report_ap) >= 6 "
+     "AND substr(report_ap, 5, length(report_ap) - 5) NOT GLOB '*[^A-Za-z0-9]*')), "
+     "briefs_json TEXT NOT NULL DEFAULT '[]' "
+     "CHECK(json_valid(briefs_json) AND json_type(briefs_json) = 'array'), "
+     "authority TEXT NULL, "
+     "entry_action TEXT NULL CHECK(entry_action IS NULL OR length(trim(entry_action)) > 0), "
+     "human_present INTEGER NULL CHECK(human_present IS NULL OR human_present IN (0, 1)), "
+     "model TEXT NULL, "
+     "variant TEXT NULL, "
+     "PRIMARY KEY(scope, role, number, sub_ordinal))",
+     "INSERT INTO seats_tenures_new(scope, role, number, sub_ordinal, title, session, backend, page, state, "
+     "started_at, ended_at, ending, successor_of, agent, legacy_title, source, version, briefs_json) "
+     "SELECT '', role, number, '', title, session, backend, page, "
+     "CASE WHEN ended_at IS NULL THEN 'open' ELSE 'ended' END, "
+     "started_at, ended_at, ending, successor_of, agent, legacy_title, 'handover', 1, '[]' FROM seats_tenures",
+     "DROP TABLE seats_tenures",
+     "ALTER TABLE seats_tenures_new RENAME TO seats_tenures",
+     "CREATE UNIQUE INDEX seats_tenures_open ON seats_tenures(scope, role) WHERE state = 'open'",
+     "CREATE INDEX seats_tenures_session ON seats_tenures(session)",
+     "CREATE INDEX seats_tenures_page ON seats_tenures(page) WHERE page IS NOT NULL",
+     "CREATE INDEX seats_tenures_scope_role ON seats_tenures(scope, role, number DESC, sub_ordinal DESC)"),
 )
-ENDINGS = ("handover", "recovered", "stood_down", "adopted")
-HANDOVER_ENDINGS = ("handover", "recovered", "adopted")   # how a hand_over ends the open tenure (stood_down is S-A's stop)
+ENDINGS = ("handover", "handed_over", "recovered", "stood_down", "adopted", "superseded", "sealed", "ended",
+           "unknown_backfill")
+HANDOVER_ENDINGS = ("handover", "handed_over", "recovered", "adopted")   # how a hand_over ends the open tenure
+SOURCES = ("launch", "handover", "workflowy_adopted", "backfill")
+_PROGRAM_SCOPE = re.compile(r"program:\[ap:[A-Za-z0-9]{2,}\]")
+_SUB_ORDINAL = re.compile(r"[a-z]")
+_DOCK_AP = re.compile(r"\[ap:([A-Za-z0-9]{2,})\]", re.I)
+_DOCK_CORE = re.compile(r"[A-Za-z0-9]{2,}")
+_REPORT_AP = re.compile(r"\[ap:([A-Za-z0-9]{2,})\]", re.I)
+_UNSET = object()
 
 
-class HandoverConflict(RuntimeError):
+class TenureError(RuntimeError):
+    """A tenure write failed loudly; nothing changed."""
+
+
+class TenureNotFound(TenureError, LookupError):
+    """No tenure answers the read (or a compare-and-set target is gone)."""
+
+
+class TenureConflict(TenureError):
+    """A compare-and-set found another value: someone else wrote first; nothing changed."""
+
+
+class HandoverConflict(TenureConflict):
     """``hand_over(expect=N)`` found another tenure open: someone else handed the role over first; nothing changed."""
 
 
 @dataclass(frozen=True)
 class Tenure:
+    scope: str
     role: str
     number: int
+    sub_ordinal: str
     title: str
     session: str
     backend: str
     page: str | None
-    started_at: float
+    dock_ap: str | None
+    record_dock_uuid: str | None
+    state: str
+    started_at: float | None = None
     ended_at: float | None = None
     ending: str | None = None
     successor_of: int | None = None
     agent: str | None = None
     legacy_title: str | None = None
+    source: str = "handover"
+    version: int = 1
+    report_ap: str | None = None
+    briefs: tuple[str, ...] = ()
+    authority: str | None = None
+    entry_action: str | None = None
+    human_present: bool | None = None
+    model: str | None = None
+    variant: str | None = None
 
     @property
     def open(self) -> bool:
-        return self.ended_at is None
+        """Openness is the explicit state, never a timestamp (§6.1)."""
+        return self.state == "open"
+
+    def to_dict(self) -> dict:
+        """The complete 26-field tenure payload (``briefs`` as a JSON-ready list)."""
+        return {"scope": self.scope, "role": self.role, "number": self.number,
+                "sub_ordinal": self.sub_ordinal, "title": self.title, "session": self.session,
+                "backend": self.backend, "page": self.page, "dock_ap": self.dock_ap,
+                "record_dock_uuid": self.record_dock_uuid, "state": self.state,
+                "started_at": self.started_at, "ended_at": self.ended_at, "ending": self.ending,
+                "successor_of": self.successor_of, "agent": self.agent, "legacy_title": self.legacy_title,
+                "source": self.source, "version": self.version, "report_ap": self.report_ap,
+                "briefs": list(self.briefs), "authority": self.authority, "entry_action": self.entry_action,
+                "human_present": self.human_present, "model": self.model, "variant": self.variant}
 
 
 @dataclass(frozen=True)
 class Hold:
-    """Whether ``session`` holds ``role`` now: ``ok``; else ``refusal``, the one line its verbs print (§14.3)."""
+    """Whether ``session`` holds a tenure now: ``ok``; else ``refusal``, the one line its verbs print (§14.3)."""
+    scope: str
     role: str
     session: str
-    tenure: Tenure | None    # this session's latest tenure of the role, open or ended
-    current: Tenure | None   # the role's open tenure
+    tenure: Tenure | None    # this session's latest tenure of the role or program, open or ended
+    current: Tenure | None   # the scope's open tenure now
 
     @property
     def ok(self) -> bool:
-        return self.current is not None and self.current.session == self.session
+        return self.current is not None and self.current.open and self.current.session == self.session
 
     @property
     def refusal(self) -> str | None:
         if self.ok:
             return None
-        now = f"{self.current.title} holds the {self.role}" if self.current else f"nobody holds the {self.role}"
+        if self.scope.startswith("program:"):
+            program = self.scope[len("program:"):]
+            now = (f"Conductor -{self.current.number:03d} holds {program}" if self.current
+                   else f"nobody holds {program}")
+        else:
+            now = f"{self.current.title} holds the {self.role}" if self.current else f"nobody holds the {self.role}"
         if self.tenure is not None:
             return f"You are retired: {now}; end your turn."
         return f"You do not hold the {self.role} ({now}); nothing changed."
@@ -99,102 +211,396 @@ def ensure(store: Store) -> None:
     store.schema(SCHEMA_NAME, SCHEMA)
 
 
+# ---------------------------------------------------------------------------------------------- normalization
+
+def _canon_scope(scope) -> str:
+    """A scope is ``''`` or one canonical ``program:[ap:CORE]``; anything else is refused before any SQL."""
+    scope = "" if scope is None else str(scope).strip()
+    if scope == "":
+        return ""
+    if not _PROGRAM_SCOPE.fullmatch(scope):
+        raise ValueError(f"invalid tenure scope: {scope!r}")
+    return f"program:[ap:{scope[len('program:[ap:'):-1].upper()}]"
+
+
+def _norm_scope_role(roles: Roles, scope, role) -> tuple[str, str, object | None]:
+    """The canonical ``(scope, role)`` and, for a standing role, its declaration; a program scope is a Conductor's."""
+    canon = _canon_scope(scope)
+    if canon == "":
+        return "", role, roles.role(role)
+    if role != "conductor":
+        raise ValueError(f"program scope requires role='conductor', not {role!r}")
+    return canon, "conductor", None
+
+
+def _norm_sub_ordinal(value) -> str:
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str) or not _SUB_ORDINAL.fullmatch(value):
+        raise ValueError(f"sub_ordinal is one lower-case letter or empty, not {value!r}")
+    return value
+
+
+def _norm_dock_ap(value) -> str | None:
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"dock_ap is an Anchor Point handle or its core, not {value!r}")
+    text = value.strip()
+    match = _DOCK_AP.fullmatch(text)
+    if match:
+        return f"[ap:{match.group(1).upper()}]"
+    if _DOCK_CORE.fullmatch(text):
+        return f"[ap:{text.upper()}]"
+    raise ValueError(f"dock_ap is an Anchor Point handle or its core, not {value!r}")
+
+
+def _norm_report_ap(value) -> str | None:
+    if value is None:
+        return None
+    match = _REPORT_AP.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError(f"report_ap is an Anchor Point handle such as [ap:CORE], not {value!r}")
+    return f"[ap:{match.group(1).upper()}]"
+
+
+def _norm_briefs(briefs) -> tuple[str, ...]:
+    if briefs is None:
+        return ()
+    if isinstance(briefs, str):
+        text = briefs.strip()
+        if not text:
+            raise ValueError("a brief is a non-empty string")
+        return (text,)
+    if not isinstance(briefs, (list, tuple)):
+        raise ValueError(f"briefs are a list or tuple of non-empty strings, not {type(briefs).__name__}")
+    found = []
+    for brief in briefs:
+        if not isinstance(brief, str) or not brief.strip():
+            raise ValueError("each brief is a non-empty string")
+        found.append(brief.strip())
+    return tuple(found)
+
+
+def _norm_entry_action(value) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"entry_action is a non-empty string or None, not {value!r}")
+    return value.strip()
+
+
+def _norm_human_present(value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if value in (0, 1):
+        return int(value)
+    raise ValueError(f"human_present is a bool, 0, 1 or None, not {value!r}")
+
+
+def _check_number(value, *, what: str, minimum: int) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{what} is an integer of at least {minimum}, or None")
+
+
+# ---------------------------------------------------------------------------------------------- reads
+
 # @beacon[
 #   id=engine-seats@holder,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The role's open tenure (session · page · number · title · since) from seats_tenures, or None; an undeclared role is refused. The one answer to who holds the inbox, the allocator, the primary or the watch now.,
+#   comment=The scope's open tenure (session · page · number · title · since) from seats_tenures by explicit state='open', or None; '' is a standing role and program:[ap:P] a Conductor tenure, and an undeclared standing role is refused. The one answer to who holds the inbox, the allocator, the primary, the watch or a program now.,
 # ]
-def holder(store: Store, roles: Roles, role: str) -> Tenure | None:
-    """The open tenure of a declared ``role``, or None (never handed over, or stood down)."""
-    roles.role(role)
-    ensure(store)
-    rows = store.read("SELECT * FROM seats_tenures WHERE role=? AND ended_at IS NULL", (role,))
+def holder(store: Store, roles: Roles, role: str, *, scope: str = "") -> Tenure | None:
+    """The open tenure of a declared standing ``role`` (scope '') or a program's ``conductor``, or None."""
+    canon, role, _decl = _norm_scope_role(roles, scope, role)
+    if not getattr(store, "read_only", False):
+        ensure(store)
+    rows = store.read("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND state='open'", (canon, role))
     return _tenure(rows[0]) if rows else None
 
 
-# @beacon[
-#   id=engine-seats@hand_over,
-#   slice_labels=opc-engine,
-#   kind=ast,
-#   comment=The one transactional holder writer: refuse a new Neon standing tenure before store writes then compare and swap the open tenure and assign its next number. Held titles are numbered here; adopted or elected titles come from their reader. Human primary Manager adoption remains unchanged.,
-# ]
-def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | None = None, title: str | None = None,
-              agent: str | None = None, expect: int | None = None, ending: str = "handover",
-              now: float | None = None) -> Tenure:
-    """Close ``role``'s open tenure (``ending`` says how) and open the next, held by session ``to``. → the new tenure.
-    ``title`` only for an adopted or elected role (its reading's name); ``expect`` (0: no holder) or HandoverConflict."""
-    decl = roles.role(role)
-    backend = backend_of(to)
-    from background_seat_policy import check_launch
-    check_launch(agent=agent, model="antigravity/neon" if backend == "antigravity" else None, standing_role=role)
-    if ending not in HANDOVER_ENDINGS:
-        raise ValueError(f"a handover ends the open tenure as one of {', '.join(HANDOVER_ENDINGS)}, not {ending!r}")
-    if decl.how == "held" and title is not None:
-        raise ValueError(f"{role}'s title is written from its number ({decl.title}-NNN); it is never supplied")
-    if decl.how != "held" and not (isinstance(title, str) and title.strip()):
-        raise ValueError(f"{role} is {decl.how}: its tenure's title comes from the caller's reading "
-                         "(e.g. Manager-Session-341)")
-    if expect is not None and (isinstance(expect, bool) or not isinstance(expect, int) or expect < 0):
-        raise ValueError("expect is the open tenure's number, or 0 for none")
-    ensure(store)
-    at = time.time() if now is None else now
-    with store.write("seats") as tx:
-        current = tx.execute("SELECT * FROM seats_tenures WHERE role=? AND ended_at IS NULL", (role,)).fetchone()
-        found = current["number"] if current else 0
-        if expect is not None and found != expect:
-            held = f"{current['title']} ({current['session']})" if current else "no holder"
-            raise HandoverConflict(f"{role}: expected tenure {expect or 'none'} open, found {held}; nothing changed")
-        if current is not None and current["session"] == to:
-            raise ValueError(f"{to} already holds the {role} ({current['title']}); nothing changed")
-        number = tx.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM seats_tenures WHERE role=?",
-                            (role,)).fetchone()[0]
-        name = f"{decl.title}-{number:03d}" if decl.how == "held" else title.strip()
-        if current is not None:
-            tx.execute("UPDATE seats_tenures SET ended_at=?, ending=? WHERE role=? AND number=?",
-                       (at, ending, role, current["number"]))
-        tx.execute("INSERT INTO seats_tenures(role, number, title, session, backend, page, started_at, successor_of, "
-                   "agent) VALUES (?,?,?,?,?,?,?,?,?)",
-                   (role, number, name, to, backend, page, at, current["number"] if current else None, agent))
-    return Tenure(role, number, name, to, backend, page, at, successor_of=current["number"] if current else None,
-                  agent=agent)
+def get(store: Store, scope: str, role: str, number: int, *, sub_ordinal: str = "") -> Tenure | None:
+    """One tenure by its exact key, open or ended, or None."""
+    canon = _canon_scope(scope)
+    sub = _norm_sub_ordinal(sub_ordinal)
+    if not getattr(store, "read_only", False):
+        ensure(store)
+    rows = store.read("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
+                      (canon, role, number, sub))
+    return _tenure(rows[0]) if rows else None
 
 
-def stand_down(store: Store, roles: Roles, role: str, *, now: float | None = None) -> Tenure:
-    """End the role's open tenure with no successor (``stood_down``) → the ended tenure. Only the Manager's
-    ``oc.sh standing stop`` stands a role down; a stood-down role is left alone until a ``hand_over`` restarts it."""
-    roles.role(role)
-    ensure(store)
-    at = time.time() if now is None else now
-    with store.write("seats") as tx:
-        current = tx.execute("SELECT * FROM seats_tenures WHERE role=? AND ended_at IS NULL", (role,)).fetchone()
-        if current is None:
-            raise ValueError(f"nobody holds the {role}: nothing to stand down")
-        tx.execute("UPDATE seats_tenures SET ended_at=?, ending='stood_down' WHERE role=? AND number=?",
-                   (at, role, current["number"]))
-        row = tx.execute("SELECT * FROM seats_tenures WHERE role=? AND number=?", (role, current["number"])).fetchone()
-    return _tenure(row)
+def history(store: Store, scope: str, *, role: str | None = None) -> list[Tenure]:
+    """Every tenure of a scope (or of one role in it), newest number first."""
+    canon = _canon_scope(scope)
+    if not getattr(store, "read_only", False):
+        ensure(store)
+    if role is None:
+        rows = store.read("SELECT * FROM seats_tenures WHERE scope=? ORDER BY number DESC, sub_ordinal DESC",
+                          (canon,))
+    else:
+        rows = store.read("SELECT * FROM seats_tenures WHERE scope=? AND role=? "
+                          "ORDER BY number DESC, sub_ordinal DESC", (canon, role))
+    return [_tenure(row) for row in rows]
 
 
 # @beacon[
 #   id=engine-seats@holds,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Whether a session holds a role now (§14.3), by the id the runtime sets: Hold.ok, else Hold.refusal, the one line a retired holder's verbs print (You are retired: Inbox-037 holds the inbox; end your turn.) before changing nothing.,
+#   comment=Whether a session holds a role or a program's Conductorship now (§14.3), by the id the runtime sets: Hold.ok, else Hold.refusal, the one line a retired holder's verbs print ('You are retired: Inbox-037 holds the inbox…' / 'You are retired: Conductor -003 holds [ap:P]…') before changing nothing.,
 # ]
-def holds(store: Store, roles: Roles, role: str, session: str) -> Hold:
-    """The session's standing in ``role``: its latest tenure of it and the role's open one."""
-    roles.role(role)
-    ensure(store)
+def holds(store: Store, roles: Roles, role: str, session: str, *, scope: str = "") -> Hold:
+    """The session's standing in the scope: its latest tenure there and the scope's open one, from one snapshot."""
+    canon, role, _decl = _norm_scope_role(roles, scope, role)
+    if not getattr(store, "read_only", False):
+        ensure(store)
     rows = store.read(   # one statement, so both answers come from one snapshot
-        "SELECT 'mine' AS which, * FROM (SELECT * FROM seats_tenures WHERE role=? AND session=? "
-        "ORDER BY number DESC LIMIT 1) UNION ALL "
-        "SELECT 'now' AS which, * FROM seats_tenures WHERE role=? AND ended_at IS NULL", (role, session, role))
+        "SELECT 'mine' AS which, * FROM (SELECT * FROM seats_tenures WHERE scope=? AND role=? AND session=? "
+        "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC LIMIT 1) UNION ALL "
+        "SELECT 'now' AS which, * FROM seats_tenures WHERE scope=? AND role=? AND state='open'",
+        (canon, role, session, canon, role))
     found = {row["which"]: _tenure(row) for row in rows}
-    return Hold(role, session, found.get("mine"), found.get("now"))
+    return Hold(canon, role, session, found.get("mine"), found.get("now"))
+
+
+# ---------------------------------------------------------------------------------------------- writes
+
+# @beacon[
+#   id=engine-seats@tenures_bind,
+#   slice_labels=opc-engine,opc-program-core,opc-addressing,
+#   kind=ast,
+#   comment=The one transactional holder writer for standing roles and program Conductors: validate every input and the Neon standing policy before any SQL, compare-and-set expect/expect_session, assign MAX(number)+1, close the predecessor at version+1, insert the new open tenure at version 1, and commit a program handover notice through the injected mail_send in the same ('seats','msg') transaction. Requires adopted numbers above MAX; any failure rolls everything back.,
+# ]
+def bind(store: Store, roles: Roles, *, scope: str, role: str, to: str, number: int | None = None,
+         sub_ordinal: str = "", title: str | None = None, page: str | None = None, dock_ap: str | None = None,
+         record_dock_uuid: str | None = None, agent: str | None = None, expect: int | None = None,
+         expect_session: str | None = None, ending: str = "handed_over", source: str = "launch",
+         report_ap: str | None = None, briefs: tuple[str, ...] | list[str] = (), authority: str | None = None,
+         entry_action: str | None = None, human_present: bool | None = None, model: str | None = None,
+         variant: str | None = None, now: float | None = None, tx=None, mail_send=None,
+         handover_notice: str | None = None) -> Tenure:
+    """Open the next tenure of ``(scope, role)`` for session ``to``, closing the open one; → the new tenure."""
+    canon, role, decl = _norm_scope_role(roles, scope, role)
+    backend = backend_of(to)
+    if canon == "" and decl.how != "adopted":
+        # Dan's 12-07 exclusion: every standing role except the adopted primary Manager stays non-Neon.
+        from background_seat_policy import check_launch
+        check_launch(agent=agent, model="antigravity/neon" if backend == "antigravity" else None,
+                     standing_role=role)
+    if ending not in ENDINGS:
+        raise ValueError(f"ending is one of {', '.join(ENDINGS)}, not {ending!r}")
+    if source not in SOURCES:
+        raise ValueError(f"source is one of {', '.join(SOURCES)}, not {source!r}")
+    norm_sub = _norm_sub_ordinal(sub_ordinal)
+    norm_dock = _norm_dock_ap(dock_ap)
+    norm_report = _norm_report_ap(report_ap)
+    norm_briefs = _norm_briefs(briefs)
+    norm_action = _norm_entry_action(entry_action)
+    norm_human = _norm_human_present(human_present)
+    _check_number(expect, what="expect", minimum=0)
+    _check_number(number, what="number", minimum=1)
+    if canon == "":
+        if decl.how == "held":
+            if title is not None:
+                raise ValueError(f"{role}'s title is written from its number ({decl.title}-NNN); it is never supplied")
+        elif not (isinstance(title, str) and title.strip()):
+            raise ValueError(f"{role} is {decl.how}: its tenure's title comes from the caller's reading "
+                             "(e.g. Manager-Session-341)")
+    elif title is not None and not isinstance(title, str):
+        raise ValueError("title is a string or None")
+    if tx is None:
+        ensure(store)
+        if canon.startswith("program:") and mail_send is not None and handover_notice:
+            context = store.write(("seats", "msg"))
+        else:
+            context = store.write("seats")
+    else:
+        context = nullcontext(tx)
+    with context as cur_tx:
+        current = cur_tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND state='open'",
+                                 (canon, role)).fetchone()
+        found = current["number"] if current else 0
+        if expect is not None and found != expect:
+            held = f"{current['title']} ({current['session']})" if current else "no holder"
+            raise HandoverConflict(f"{role}: expected tenure {expect or 'none'} open, found {held}; nothing changed")
+        if expect_session is not None and (current["session"] if current else None) != expect_session:
+            now_held = current["session"] if current else "no holder"
+            raise TenureConflict(f"{role}: expected session {expect_session!r} open, found {now_held}; "
+                                 "nothing changed")
+        max_num = cur_tx.execute("SELECT COALESCE(MAX(number), 0) FROM seats_tenures WHERE scope=? AND role=?",
+                                 (canon, role)).fetchone()[0]
+        if source == "workflowy_adopted" and (number is None or number <= max_num):
+            raise TenureConflict(f"cannot adopt number {number} <= max {max_num} for {canon or role}")
+        assigned = (max_num + 1) if number is None else number
+        if current is not None and current["session"] == to and current["sub_ordinal"] == norm_sub:
+            raise ValueError(f"{to} already holds the {role} ({current['title']}); nothing changed")
+        if title is not None and title.strip():
+            final_title = title.strip()
+        elif canon == "" and decl.how == "held":
+            final_title = f"{decl.title}-{assigned:03d}"
+        else:
+            final_title = f"Conductor -{assigned:03d}" + (f"-{norm_sub}" if norm_sub else "")
+        at = time.time() if now is None else now
+        if current is not None:
+            closed = cur_tx.execute(
+                "UPDATE seats_tenures SET state='ended', ended_at=?, ending=?, version=version+1 "
+                "WHERE scope=? AND role=? AND number=? AND sub_ordinal=? AND version=?",
+                (at, ending, canon, role, current["number"], current["sub_ordinal"], current["version"]))
+            if closed.rowcount != 1:
+                raise TenureConflict(f"{role}: concurrent modification while closing {current['number']}; "
+                                     "nothing changed")
+        try:
+            cur_tx.execute(
+                "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, page, dock_ap, "
+                "record_dock_uuid, state, started_at, ended_at, ending, successor_of, agent, legacy_title, source, "
+                "version, report_ap, briefs_json, authority, entry_action, human_present, model, variant) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,'open',?,NULL,NULL,?,?,NULL,?,1,?,?,?,?,?,?,?)",
+                (canon, role, assigned, norm_sub, final_title, to, backend, page, norm_dock, record_dock_uuid, at,
+                 current["number"] if current else None, agent, source, norm_report, json.dumps(list(norm_briefs)),
+                 authority, norm_action, norm_human, model, variant))
+        except sqlite3.IntegrityError as error:
+            raise TenureConflict(f"{role}: cannot bind tenure {assigned}: {error}") from None
+        if canon.startswith("program:") and mail_send is not None and handover_notice:
+            program = canon[len("program:"):]
+            mail_send(tx=cur_tx, key=f"handover:{canon}:{assigned}", kind="notice", when="now",
+                      sender=canon, recipient=canon, program=program, body=handover_notice, authority="system",
+                      sender_actor="engine", sender_class="system", author_kind="system_notice")
+        row = cur_tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
+                             (canon, role, assigned, norm_sub)).fetchone()
+        if row is None:
+            raise TenureConflict(f"{role}: tenure {assigned} disappeared before its read-back")
+        return _tenure(row)
+
+
+# @beacon[
+#   id=engine-seats@tenures_end,
+#   slice_labels=opc-engine,opc-program-core,opc-addressing,
+#   kind=ast,
+#   comment=Close the open tenure of a standing role or program Conductorship under compare-and-set expect/expect_session, ending it with the given ending and version+1 in one transaction; a missing open tenure is TenureNotFound and a racing write is TenureConflict, both with zero writes.,
+# ]
+def end(store: Store, roles: Roles, *, scope: str, role: str, expect: int | None = None,
+        expect_session: str | None = None, ending: str = "ended", now: float | None = None,
+        tx=None) -> Tenure:
+    """End the scope's open tenure with no successor → the ended tenure."""
+    canon, role, _decl = _norm_scope_role(roles, scope, role)
+    if ending not in ENDINGS:
+        raise ValueError(f"ending is one of {', '.join(ENDINGS)}, not {ending!r}")
+    _check_number(expect, what="expect", minimum=0)
+    if tx is not None:
+        context = nullcontext(tx)
+    else:
+        ensure(store)
+        context = store.write("seats")
+    with context as cur_tx:
+        current = cur_tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND state='open'",
+                                 (canon, role)).fetchone()
+        if current is None:
+            raise TenureNotFound(f"no open tenure for {canon or role}")
+        if expect is not None and current["number"] != expect:
+            raise TenureConflict(f"{role}: expected tenure {expect} open, found {current['title']} "
+                                 f"({current['number']}); nothing changed")
+        if expect_session is not None and current["session"] != expect_session:
+            raise TenureConflict(f"{role}: expected session {expect_session!r} open, found {current['session']}; "
+                                 "nothing changed")
+        at = time.time() if now is None else now
+        closed = cur_tx.execute(
+            "UPDATE seats_tenures SET state='ended', ended_at=?, ending=?, version=version+1 "
+            "WHERE scope=? AND role=? AND number=? AND sub_ordinal=? AND version=?",
+            (at, ending, canon, role, current["number"], current["sub_ordinal"], current["version"]))
+        if closed.rowcount != 1:
+            raise TenureConflict(f"{role}: the open tenure changed while ending it; nothing changed")
+        row = cur_tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
+                             (canon, role, current["number"], current["sub_ordinal"])).fetchone()
+        return _tenure(row)
+
+
+# @beacon[
+#   id=engine-seats@tenures_set_report,
+#   slice_labels=opc-engine,opc-program-core,opc-addressing,
+#   kind=ast,
+#   comment=Attach or clear one tenure's Report Anchor Point under version CAS: validate the handle before any SQL, conflict first on a stale expected_version or expected_report_ap, require an explicit expected_version on an ended tenure, return the row unchanged when the report already matches (no version bump), and otherwise require overwrite plus the current version to replace or clear a set report.,
+# ]
+def set_report(store: Store, scope: str, role: str, number: int, report_ap: str | None, *,
+               sub_ordinal: str = "", expected_version: int | None = None, expected_report_ap=_UNSET,
+               overwrite: bool = False) -> Tenure:
+    """Set (or, with ``overwrite``, clear) a tenure's ``report_ap`` under version compare-and-set."""
+    norm_sub = _norm_sub_ordinal(sub_ordinal)
+    norm_report = _norm_report_ap(report_ap)
+    canon = _canon_scope(scope)
+    _check_number(expected_version, what="expected_version", minimum=1)
+    ensure(store)
+    with store.write("seats") as tx:
+        row = tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
+                         (canon, role, number, norm_sub)).fetchone()
+        if row is None:
+            raise TenureNotFound(f"no tenure {number}{('-' + norm_sub) if norm_sub else ''} for {canon or role}")
+        if expected_version is not None and row["version"] != expected_version:
+            raise TenureConflict(f"tenure {number}: expected version {expected_version}, found {row['version']}; "
+                                 "nothing changed")
+        if expected_report_ap is not _UNSET and row["report_ap"] != expected_report_ap:
+            raise TenureConflict(f"tenure {number}: expected report {expected_report_ap!r}, found "
+                                 f"{row['report_ap']!r}; nothing changed")
+        if row["state"] == "ended" and expected_version is None:
+            raise TenureConflict("ended tenure requires explicit expected_version")
+        if row["report_ap"] == norm_report:
+            return _tenure(row)
+        if (row["report_ap"] is not None or norm_report is None) and not (
+                overwrite is True and expected_version is not None and row["version"] == expected_version):
+            raise TenureConflict(f"tenure {number}: replacing or clearing its report needs overwrite=True and the "
+                                 "current expected_version; nothing changed")
+        changed = tx.execute("UPDATE seats_tenures SET report_ap=?, version=version+1 WHERE scope=? AND role=? "
+                             "AND number=? AND sub_ordinal=? AND version=?",
+                             (norm_report, canon, role, number, norm_sub, row["version"]))
+        if changed.rowcount != 1:
+            raise TenureConflict(f"tenure {number}: its report changed concurrently; nothing changed")
+        return _tenure(tx.execute("SELECT * FROM seats_tenures WHERE scope=? AND role=? AND number=? AND sub_ordinal=?",
+                                  (canon, role, number, norm_sub)).fetchone())
+
+
+# ---------------------------------------------------------------------------------------------- standing wrappers
+
+# @beacon[
+#   id=engine-seats@hand_over,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The standing-role wrapper over tenures.bind: refuse a new Neon standing tenure before store writes, keep the handover endings and supplied-title rules, then compare and swap the open tenure and assign its next number. Held titles are numbered here; adopted or elected titles come from their reader. Human primary Manager adoption remains unchanged.,
+# ]
+def hand_over(store: Store, roles: Roles, role: str, *, to: str, page: str | None = None, title: str | None = None,
+              agent: str | None = None, expect: int | None = None, ending: str = "handover",
+              now: float | None = None) -> Tenure:
+    """Close ``role``'s open tenure (``ending`` says how) and open the next, held by session ``to``. → the new tenure.
+    ``title`` only for an adopted or elected role (its reading's name); ``expect`` (0: no holder) or HandoverConflict."""
+    allowed = ("handover", "recovered", "adopted")
+    if ending not in allowed:
+        raise ValueError(f"a handover ends the open tenure as one of {', '.join(allowed)}, not {ending!r}")
+    return bind(store, roles, scope="", role=role, to=to, page=page, title=title, agent=agent, expect=expect,
+                ending=ending, source="handover", now=now)
+
+
+def stand_down(store: Store, roles: Roles, role: str, *, now: float | None = None) -> Tenure:
+    """End the role's open tenure with no successor (``stood_down``) → the ended tenure. Only the Manager's
+    ``oc.sh standing stop`` stands a role down; a stood-down role is left alone until a ``hand_over`` restarts it."""
+    try:
+        return end(store, roles, scope="", role=role, ending="stood_down", now=now)
+    except TenureNotFound:
+        raise ValueError(f"nobody holds the {role}: nothing to stand down") from None
 
 
 def _tenure(row) -> Tenure:
-    return Tenure(row["role"], row["number"], row["title"], row["session"], row["backend"], row["page"],
-                  row["started_at"], row["ended_at"], row["ending"], row["successor_of"], row["agent"],
-                  row["legacy_title"])
+    human = row["human_present"]
+    briefs = json.loads(row["briefs_json"]) if row["briefs_json"] else []
+    return Tenure(
+        scope=row["scope"], role=row["role"], number=row["number"], sub_ordinal=row["sub_ordinal"],
+        title=row["title"], session=row["session"], backend=row["backend"], page=row["page"],
+        dock_ap=row["dock_ap"], record_dock_uuid=row["record_dock_uuid"], state=row["state"],
+        started_at=row["started_at"], ended_at=row["ended_at"], ending=row["ending"],
+        successor_of=row["successor_of"], agent=row["agent"], legacy_title=row["legacy_title"],
+        source=row["source"], version=row["version"], report_ap=row["report_ap"], briefs=tuple(briefs),
+        authority=row["authority"], entry_action=row["entry_action"],
+        human_present=None if human is None else bool(human), model=row["model"], variant=row["variant"])
