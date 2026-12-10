@@ -13,9 +13,12 @@ What a caller learns:
   share a counter. A step is one SQL statement or a sequence of them, applied once, in order, and never edited after
   it ships (append a step instead).
 - ``with store.write(module) as tx:`` one transaction (``BEGIN IMMEDIATE``, so writers across processes queue
-  behind the busy timeout). ``tx.execute(sql, args)`` may write only tables named with the module's prefix:
-   ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard), ``desk_``. Anything else is refused with ``WriteRefused`` and the
-  transaction rolls back. A write of the same module nests into the open transaction; another module's is refused.
+  behind the busy timeout). ``module`` is one module name or a declared set of them (``("strand", "msg")``, the
+  one outbox pair a module writes with another); ``tx.execute(sql, args)`` may write only tables named with the
+  declared modules' prefixes: ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard), ``alloc_``, ``desk_``,
+  ``msg_``, ``strand_``. Anything else is refused with ``WriteRefused`` and the transaction rolls back. A write
+  whose modules all lie inside the open transaction's declared set nests into it as a child ``Tx`` scoped to
+  those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a write outside the open set is refused.
 - ``store.read(sql, args)``: rows; a read never writes.
 - ``with store.read_snapshot() as snap:`` one read-only WAL snapshot across statements; nested snapshots join it,
   and one inside a write reads that transaction without ending it. Writes and once-only acts cannot enter a snapshot.
@@ -43,19 +46,24 @@ can take seconds): the database keeps it once-only, across threads as across pro
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "desk", "alloc")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand")  # each writes only tables named "<module>_…"
+RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
@@ -78,6 +86,16 @@ ENGINE_SCHEMA: tuple = (
      "CREATE INDEX engine_events_program ON engine_events(program, at)"),
     # 4 · P3 E3.2: age index for bounded retention steps on settled once-only records
     ("CREATE INDEX IF NOT EXISTS engine_once_outcome_at ON engine_once(outcome_at)",),
+    # 5 · W2-A P1: deterministic restore-marker consumption and quarantine receipts
+    ("CREATE TABLE IF NOT EXISTS engine_restore_receipts("
+     "receipt_id TEXT PRIMARY KEY, "
+     "marker_class TEXT NOT NULL CHECK(marker_class IN ('valid', 'malformed', 'unreadable')), "
+     "status TEXT NOT NULL CHECK(status IN ('held', 'corrupt_quarantined')), "
+     "quarantined_path TEXT, "
+     "held_messages INTEGER NOT NULL DEFAULT 0, "
+     "held_presentations INTEGER NOT NULL DEFAULT 0, "
+     "recorded_at REAL NOT NULL, "
+     "details_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(details_json)))",),
 )
 RETENTION_DELETE_LIMIT = 500      # P3 E3.2: maximum rows deleted in one retention transaction
 RETENTION_EXAMINE_LIMIT = 2000    # P3 E3.2: maximum index entries examined in one retention transaction
@@ -98,11 +116,18 @@ META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed
 SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.rested", "seat.stalled",
                    "seat.waiting", "timer.fired", "commitment.changed", "action.done")
 ALLOC_KINDS: tuple = ("alloc.policy_changed", "alloc.look_recorded")
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS
+# The mailbox's facts (W2-A §6.1): each written by the msg package alone, beside its own rows in one transaction.
+MSG_KINDS: tuple = ("mail.sent", "mail.delivered", "mail.withdrawn", "mail.returned", "mail.held",
+                    "mail.resolved", "mail.answered", "mail.handover_opened", "mail.handover_resolved",
+                    "review_presentation_retry")
+# The strand's loss record: strand.recorded, written by the strand package alone.
+STRAND_KINDS: tuple = ("strand.recorded",)
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
-                **{k: ("alloc",) for k in ALLOC_KINDS}}
+                 **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
+                 **{k: ("strand",) for k in STRAND_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -110,6 +135,10 @@ _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, s
 _READ_PRAGMAS = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
                  "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
                  "page_count", "page_size", "freelist_count", "integrity_check", "quick_check"}   # read, never set
+# The introspection pragmas that take the inspected table or index as their argument (``PRAGMA table_info(engine_x)``);
+# every one of them only reads. The write-capable pragmas above stay refused when they carry an argument.
+_PRAGMA_ARGUMENT_READS = frozenset({"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo",
+                                    "foreign_key_list"})
 # action → which callback arguments name what it writes (each must carry the module's prefix)
 _WRITES = {
     sqlite3.SQLITE_INSERT: (0,), sqlite3.SQLITE_UPDATE: (0,), sqlite3.SQLITE_DELETE: (0,),
@@ -274,11 +303,98 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
+def _normalize_modules(module: str | Iterable[str]) -> tuple[str, ...]:
+    """One module name, or a non-empty declared set of them → deduplicated module names in sorted order."""
+    if isinstance(module, str):
+        if module not in MODULES:
+            raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
+        return (module,)
+    if isinstance(module, (bytes, bytearray)) or not isinstance(module, Iterable):
+        raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
+    items = list(module)   # consumed once: tuples, sets and one-shot iterators all work
+    if not items:
+        raise StoreError("declared write module set must be non-empty")
+    for item in items:
+        if not isinstance(item, str) or item not in MODULES:
+            raise StoreError(f"{item!r} is not an engine module ({', '.join(MODULES)})")
+    return tuple(sorted(set(items)))
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Make a directory entry (a rename, a consumed marker) durable across a crash."""
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
+    """Read-only classification of the Group N restore marker: ``None`` (absent) or the valid/malformed/unreadable record.
+
+    ``receipt_id`` and ``quarantined_path`` come from the marker's immutable content and file identity alone, never a
+    wall clock, so a crash retry derives the identical pair. Nothing here writes."""
+    try:
+        info = os.lstat(marker_path)
+    except FileNotFoundError:
+        return None
+
+    def corrupt(marker_class: str, content_sha: str | None, reason: str) -> dict[str, Any]:
+        if marker_class == "unreadable":
+            receipt_id = f"unreadable:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
+            quarantined = marker_path.parent / f"{RESTORE_MARKER_NAME}.corrupt-unreadable-{info.st_dev}-{info.st_ino}"
+        else:
+            receipt_id = f"corrupt:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{content_sha}"
+            quarantined = marker_path.parent / f"{RESTORE_MARKER_NAME}.corrupt-{content_sha[:12]}-{info.st_ino}"
+        return {"state": "restore_marker_corrupt", "marker_class": marker_class, "status": "corrupt_quarantined",
+                "receipt_id": receipt_id, "quarantined_path": str(quarantined), "payload": None,
+                "consumed": False, "reason": reason}
+
+    if not stat.S_ISREG(info.st_mode):
+        return corrupt("unreadable", None, "restore marker is not a regular file")
+    try:
+        with open(marker_path, "rb") as handle:
+            raw_bytes = handle.read()
+    except OSError as exc:
+        return corrupt("unreadable", None, f"restore marker could not be read ({type(exc).__name__})")
+    content_sha = hashlib.sha256(raw_bytes).hexdigest()[:24]
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except ValueError:
+        return corrupt("malformed", content_sha, "restore marker is not a UTF-8 JSON object")
+    if not isinstance(payload, dict):
+        return corrupt("malformed", content_sha, "restore marker is not a UTF-8 JSON object")
+    reason = None
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        reason = "schema_version is not the integer 1"
+    else:
+        for field in ("group", "snapshot", "restored_at", "engine_db"):
+            value = payload.get(field)
+            if not (isinstance(value, str) and value):
+                reason = f"{field} is not a non-empty string"
+                break
+    if reason is None and "phase" in payload:
+        if not (payload["phase"] is None or payload["phase"] in ("linking", "linked")):
+            reason = "phase is not absent, null, 'linking' or 'linked'"
+    consumed_at = payload.get("consumed_at")
+    if reason is None and not (consumed_at is None or (isinstance(consumed_at, str) and consumed_at)):
+        reason = "consumed_at is not null or a non-empty string"
+    if reason is not None:
+        return corrupt("malformed", content_sha, reason)
+    if isinstance(consumed_at, str):
+        return {"state": None, "marker_class": "valid", "status": "held", "receipt_id": None,
+                "quarantined_path": None, "payload": payload, "consumed": True, "reason": None}
+    fields = f"{payload['group']}|{payload['snapshot']}|{payload['restored_at']}|{payload['engine_db']}"
+    receipt_id = f"valid:{hashlib.sha256(fields.encode('utf-8')).hexdigest()[:24]}"
+    return {"state": "restore_pending", "marker_class": "valid", "status": "held", "receipt_id": receipt_id,
+            "quarantined_path": None, "payload": payload, "consumed": False, "reason": None}
+
+
 # @beacon[
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store including module desk: additive schemas and prefix-authorized BEGIN IMMEDIATE writes; read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). Nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -319,7 +435,9 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             os.chmod(resolved, 0o600)
-            return cls(db, resolved)
+            store = cls(db, resolved)
+            store._consume_restore_marker()
+            return store
         except BaseException:
             db.close()
             raise
@@ -352,6 +470,17 @@ class Store:
         """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
         return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False),
                    None)
+
+    def restore_marker_state(self) -> str | None:
+        """Read-only fail-closed restore-marker check: ``None`` | ``'restore_pending'`` | ``'restore_marker_corrupt'``.
+
+        It reads the filesystem alone — no SQLite table, no schema step, no marker write — so it works on
+        ``Store.reader()``, on an old database without ``engine_restore_receipts``, and on ``Store.memory()`` (which
+        has no disk marker and answers ``None``)."""
+        if self.path is None:
+            return None
+        info = _classify_restore_marker(self.path.parent / RESTORE_MARKER_NAME)
+        return None if info is None else info["state"]
 
     def close(self) -> None:
         """Close the connection, from any thread; another thread's open transaction ends first."""
@@ -402,31 +531,43 @@ class Store:
     # ------------------------------------------------------------------ write and read
 
     @contextmanager
-    def write(self, module: str) -> Iterator["Tx"]:
-        """One transaction for ``module``; it commits when the block ends and rolls back on any exception. The store's
-        lock is held from ``BEGIN`` to ``COMMIT``: another thread's statement never joins this transaction, and another
-        thread's write waits for it (as another process's does) instead of nesting into it or being refused."""
-        if module not in MODULES:
-            raise StoreError(f"{module!r} is not an engine module ({', '.join(MODULES)})")
+    def write(self, module: str | Iterable[str]) -> Iterator["Tx"]:
+        """One transaction for one module or a declared set of them; it commits when the block ends and rolls back on
+        any exception. The store's lock is held from ``BEGIN`` to ``COMMIT``: another thread's statement never joins
+        this transaction, and another thread's write waits for it (as another process's does) instead of nesting into
+        it or being refused. A write whose modules are all inside the open transaction's set nests into it as a child
+        ``Tx`` scoped to those prefixes (no nested ``BEGIN``/``COMMIT``/savepoint); a widening write is refused."""
         if getattr(self, "read_only", False):
-            raise WriteRefused(f"a {module} write on a read-only store (Store.reader): nothing was written")
+            raise WriteRefused(f"a {module!r} write on a read-only store (Store.reader): nothing was written")
+        wanted = _normalize_modules(module)
+        wanted_set = frozenset(wanted)
+        wanted_label = wanted[0] if len(wanted) == 1 else "+".join(wanted)
         with self._held():
             if self._read_tx is not None:
-                raise StoreError(f"a {module} write inside an open read_snapshot()")
+                raise StoreError(f"a {wanted_label} write inside an open read_snapshot()")
             if self._tx is not None:   # this thread's own open transaction: no other thread holds the lock now
-                if self._tx.module != module:
-                    raise StoreError(f"a {module} write inside the open {self._tx.module} transaction: one module's "
-                                     "transaction at a time")
-                yield self._tx   # the same module nests into the open transaction
+                if not (wanted_set <= self._tx.modules):
+                    raise StoreError(f"cannot widen open {self._tx.module} transaction to {wanted_label}: "
+                                     "one module's transaction at a time")
+                prev_tx = self._tx
+                child = Tx(self, wanted)
+                self._tx = child
+                try:
+                    yield child
+                finally:
+                    child._active = False
+                    self._tx = prev_tx
                 return
             self._run("BEGIN IMMEDIATE")
-            tx = self._tx = Tx(self, module)
+            tx = self._tx = Tx(self, wanted)
             try:
                 yield tx
             except BaseException:
+                tx._active = False
                 self._tx = None
                 self._rollback()
                 raise
+            tx._active = False
             self._tx = None
             try:
                 self._run("COMMIT")
@@ -575,7 +716,7 @@ class Store:
         if mode is _TRUSTED or action in _READS:
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_PRAGMA:
-            if arg1 in _READ_PRAGMAS and arg2 is None:
+            if arg1 in _READ_PRAGMAS and (arg2 is None or arg1 in _PRAGMA_ARGUMENT_READS):
                 return sqlite3.SQLITE_OK
             return self._deny(f"PRAGMA {arg1} belongs to the store")
         if mode is _READ_ONLY:
@@ -586,12 +727,18 @@ class Store:
         if db_name not in (None, "main"):
             return self._deny(f"the store has one database (not {db_name})")
         args = (arg1, arg2)
+        prefixes = (mode,) if isinstance(mode, str) else mode
         for i in names:
             name = args[i] or ""
             if name.startswith("sqlite_"):
                 continue   # SQLite's own names (sqlite_master, sqlite_sequence, autoindexes); no user object has one
-            if not name.startswith(mode):
-                return self._deny(f"module {mode[:-1]!r} may write only {mode}* tables, not {name}")
+            if not any(name.startswith(p) for p in prefixes):
+                if len(prefixes) == 1:
+                    p = prefixes[0]
+                    return self._deny(f"module {p[:-1]!r} may write only {p}* tables, not {name}")
+                mods = "+".join(p[:-1] for p in prefixes)
+                allowed_desc = ", ".join(f"{p}*" for p in prefixes)
+                return self._deny(f"modules {mods!r} may write only {allowed_desc} tables, not {name}")
         return sqlite3.SQLITE_OK
 
     def _deny(self, why: str) -> int:
@@ -643,6 +790,126 @@ class Store:
                 raise
             self._run("COMMIT")
 
+    def _consume_restore_marker(self) -> None:
+        """Consume the Group N restore marker beside the store file, in two crash-safe steps (W2-A §6.2).
+
+        Step 1 is one ``BEGIN IMMEDIATE`` that holds non-terminal messages and rearmable handover presentations, alerts
+        the manager for a corrupt marker (strictly after the hold sweep, so the alert itself stays pending) and records
+        one ``engine_restore_receipts`` row; it commits before Step 2 touches the marker (the ``consumed_at`` rewrite,
+        or the atomic quarantine rename). A retry that finds the receipt already recorded skips Step 1 entirely, so
+        operator-released rows are never re-held and the alert is never duplicated. A corrupt marker never refuses the
+        store's boot."""
+        if self.path is None:
+            return
+        marker_path = self.path.parent / RESTORE_MARKER_NAME
+        info = _classify_restore_marker(marker_path)
+        if info is None or info["consumed"]:
+            return   # normal boot, or a marker already consumed: a complete no-op, nothing written
+        marker_class = info["marker_class"]
+        receipt_id = info["receipt_id"]
+        status = info["status"]
+        quarantined_path = info["quarantined_path"]
+        with self._own():
+            existing = self._run(
+                "SELECT receipt_id, status, quarantined_path FROM engine_restore_receipts WHERE receipt_id = ?",
+                (receipt_id,),
+            ).fetchone()
+            if existing is not None:
+                # A crash retry: Step 1 already committed. Skip every hold, abandon, presentation hold and alert.
+                if marker_class != "valid" and existing["quarantined_path"]:
+                    quarantined_path = existing["quarantined_path"]
+            else:
+                hold_why = "restore" if marker_class == "valid" else "restore_marker_corrupt"
+                held_messages, held_presentations = 0, 0
+                has_msg = self._run(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'").fetchone() is not None
+                if has_msg:
+                    # 1 · the hold sweep FIRST, so nothing it holds blocks the corrupt-marker alert below
+                    held_messages = self._run(
+                        "UPDATE msg_messages SET state='held', why=?, waiting_for=NULL, version=version+1 "
+                        "WHERE state IN ('pending', 'delivering', 'uncertain')",
+                        (hold_why,),
+                    ).rowcount
+                    # 2 · fence pre-restore sending witnesses, preserving any evidence they already carry
+                    has_attempts = self._run(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_attempts'"
+                    ).fetchone() is not None
+                    if has_attempts:
+                        abandon_evidence = _dump({"reason": hold_why, "receipt_id": receipt_id})
+                        self._run(
+                            "UPDATE msg_attempts SET state='abandoned', evidence=COALESCE(evidence, ?) "
+                            "WHERE state='sending' AND message IN ("
+                            "SELECT id FROM msg_messages WHERE state='held' AND why=?)",
+                            (abandon_evidence, hold_why),
+                        )
+                    # 3 · rearmable handover presentations held too
+                    held_presentations = self._run(
+                        "UPDATE msg_messages SET state='held', why=?, settled_at=NULL, version=version+1 "
+                        "WHERE about LIKE 'handover:M-%' AND state IN ('withdrawn', 'returned') "
+                        "AND why IN ('review_owner_changed', 'review_route_unavailable')",
+                        (hold_why,),
+                    ).rowcount
+                    # 4 · the corrupt-marker alert SECOND (strictly after 1-3), one insert per receipt
+                    if marker_class in ("malformed", "unreadable"):
+                        now_ts = time.time()
+                        alert_key = f"restore-marker-corrupt:{receipt_id}"
+                        alert_body = (
+                            f"Restore marker quarantined ({marker_class}): receipt_id={receipt_id}, "
+                            f"quarantined_path={quarantined_path}."
+                        )
+                        alert_sha = hashlib.sha256(alert_body.encode("utf-8")).hexdigest()
+                        self._run(
+                            'INSERT OR IGNORE INTO msg_messages('
+                            'key, kind, sender, authority, sender_actor, sender_class, author_kind, '
+                            'recipient, "when", body, body_sha, state, created_at, due_at'
+                            ") VALUES (?, 'notice', 'engine', 'system', 'engine', 'system', 'system_notice', "
+                            "'manager', 'now', ?, ?, 'pending', ?, ?)",
+                            (alert_key, alert_body, alert_sha, now_ts, now_ts),
+                        )
+                # 5 · the receipt LAST in Step 1
+                details: dict[str, Any] = {"marker_path": str(marker_path)}
+                if marker_class == "valid":
+                    details.update({
+                        "group": info["payload"]["group"],
+                        "snapshot": info["payload"]["snapshot"],
+                        "restored_at": info["payload"]["restored_at"],
+                        "phase": info["payload"].get("phase"),
+                    })
+                elif info.get("reason"):
+                    details["reason"] = info["reason"]
+                self._run(
+                    "INSERT INTO engine_restore_receipts("
+                    "receipt_id, marker_class, status, quarantined_path, "
+                    "held_messages, held_presentations, recorded_at, details_json"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (receipt_id, marker_class, status, quarantined_path,
+                     held_messages, held_presentations, time.time(), _dump(details)),
+                )
+        # Step 2, strictly after Step 1 committed (never before). ``os.fsync``/``os.replace`` stay attribute lookups
+        # on ``os`` so a test can observe the exact staged-fsync → replace → directory-fsync sequence.
+        if marker_class == "valid":
+            updated = dict(info["payload"])   # every original key, unknown additive ones included
+            updated["consumed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tmp = marker_path.with_name(f".{RESTORE_MARKER_NAME}.tmp-{os.getpid()}-{threading.get_ident()}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(json.dumps(updated, indent=2, sort_keys=True).encode("utf-8") + b"\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, marker_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _fsync_dir(marker_path.parent)
+        else:
+            os.replace(marker_path, quarantined_path)
+            _fsync_dir(marker_path.parent)
+
 
 class ReadSnapshot:
     """The read-only statements of one open snapshot; it is unusable after its outermost context ends."""
@@ -659,43 +926,61 @@ class ReadSnapshot:
 
 
 class Tx:
-    """One module's open transaction: ``execute``/``executemany`` under the module's prefix rule. It belongs to the
-    thread that opened it (which holds the store's lock until it ends); used from another thread, it waits for that
-    end and is then refused as ended."""
+    """One open transaction, scoped to one module or a declared set of them: ``execute``/``executemany`` write only
+    under the scoped prefixes. It belongs to the thread that opened it (which holds the store's lock until the
+    outermost transaction ends); used from another thread, it waits for that end and is then refused as ended. A
+    nested ``Store.write`` inside the set yields a fresh child ``Tx``: no nested ``BEGIN``/``COMMIT``/savepoint."""
 
-    def __init__(self, store: Store, module: str):
+    def __init__(self, store: Store, modules: str | tuple[str, ...]):
+        mods = (modules,) if isinstance(modules, str) else tuple(modules)
         self.store = store
-        self.module = module
-        self.prefix = module + "_"
+        self.modules: frozenset[str] = frozenset(mods)
+        self.prefixes: tuple[str, ...] = tuple(f"{m}_" for m in mods)
+        self.module: str = mods[0] if len(mods) == 1 else "+".join(mods)
+        self.prefix: str | None = self.prefixes[0] if len(self.prefixes) == 1 else None
+        self._active: bool = True
 
     def execute(self, sql: str, args: Sequence = ()) -> sqlite3.Cursor:
         with self.store._held():
             self._open()
-            return self.store._execute(self.prefix, sql, args, f"{self.module} write refused")
+            return self.store._execute(self.prefixes, sql, args, f"{self.module} write refused")
 
     def executemany(self, sql: str, rows: Sequence[Sequence]) -> sqlite3.Cursor:
         with self.store._held():
             self._open()
-            return self.store._execute(self.prefix, sql, rows, f"{self.module} write refused", many=True)
+            return self.store._execute(self.prefixes, sql, rows, f"{self.module} write refused", many=True)
 
     def event(self, kind: str, *, at: float | None = None, program: str | None = None, session: str | None = None,
-              subject: str | None = None, **fields) -> int:
-        """Append one journal event inside this transaction, recorded as this module's (§21). The store writes the
-        row, never the module's SQL, so the prefix rule stays exceptionless. ``kind``: one of EVENT_KINDS. → its id."""
+              subject: str | None = None, module: str | None = None, **fields) -> int:
+        """Append one journal event inside this transaction, recorded as the one writer the kind allows (§21). The
+        store writes the row, never the module's SQL, so the prefix rule stays exceptionless. ``kind``: one of
+        EVENT_KINDS; ``module`` names the writer explicitly when the transaction declares more than one possible one.
+        → its id."""
         with self.store._held():
             self._open()
             if kind not in EVENT_KINDS:
                 raise StoreError(f"{kind!r} is not an event kind (the closed list: {', '.join(EVENT_KINDS)})")
-            if self.module not in WRITERS[kind]:
-                raise WriteRefused(f"{kind} is recorded by {' or '.join(WRITERS[kind])}, never by {self.module} "
-                                   "(one writer per kind)")
+            allowed = self.modules.intersection(WRITERS[kind])
+            if module is not None:
+                if module not in allowed:
+                    raise WriteRefused(f"{kind} is recorded by {' or '.join(WRITERS[kind])}, never by {module} "
+                                       "(one writer per kind)")
+                writer = module
+            else:
+                if len(allowed) == 0:
+                    raise WriteRefused(f"{kind} is recorded by {' or '.join(WRITERS[kind])}, never by {self.module} "
+                                       "(one writer per kind)")
+                if len(allowed) > 1:
+                    raise WriteRefused(f"{kind} has multiple authorized writers in {self.module} "
+                                       f"({', '.join(sorted(allowed))}): pass module= explicitly")
+                writer = next(iter(allowed))
             cursor = self.store._run(
                 "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
-                (time.time() if at is None else float(at), kind, self.module, program, session, subject, _dump(fields)))
+                (time.time() if at is None else float(at), kind, writer, program, session, subject, _dump(fields)))
             return int(cursor.lastrowid)
 
     def _open(self) -> None:
-        if self.store._tx is not self:
+        if not self._active or self.store._tx is not self:
             raise StoreError("this transaction has ended")
 
 
