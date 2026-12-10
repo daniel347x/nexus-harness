@@ -183,8 +183,8 @@ def test_watch_nudging_resumes_after_judge_assigns_close(standing):
 
 @pytest.mark.parametrize("reason, detail, how", [
     ("envelope_unreviewed", {}, "todo"),
-    ("work_unknown", {}, "close"),
-    ("work_unknown", {"class": "manager"}, "owner"),
+    ("work_unknown", {}, "owner"),
+    ("work_unknown", {"class": "manager"}, "dan"),
     ("close_stuck", {}, "dan"),
     ("hold_orphaned", {}, "release"),
     ("work_cut_by_close", {}, "steer"),

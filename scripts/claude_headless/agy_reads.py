@@ -1104,18 +1104,20 @@ def _bounded(report):
 #   id=opc@agy_card,
 #   slice_labels=opc-neon-host,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, work_status and card1 from the same current-generation source and full delivery report, bounded delivery and context at publication; never observes or runs for a read.,
+#   comment=The one card function and the only writer of agy_cards.body, run by the publisher off the loop: record identity and occupancy, work_status and card1 from the same current-generation source and full delivery report, bounded delivery and context at publication, with card1.context the bounded public context record while the fat context report stays host-internal; never observes or runs for a read.,
 # ]
 def card_body(store_like, record):
     """One execution's card from its stored records (§5.5): today's card without ``version``, ``agy_version``,
     ``updated_at`` and ``recency`` (a read adds those from ``agy_versions``), plus ``delivery_report`` and
     ``context`` and ``card1``. The latter is ``card_writer.neon_card`` built from this record, its generation's
-    stored source and the same full delivery report. A pure function of the stored records, with the context report
-    stamped with the publication's clock; no observation or reconciliation.
+    stored source, the same full delivery report and the same context report as ``card1.context``. A pure function of
+    the stored records, with the context report stamped with the publication's clock; no observation or
+    reconciliation.
 
-    ``context`` is ``context_report`` computed here, off the loop, from the same stored records: the Conductor's
+    ``context`` is ``context_report`` computed once here, off the loop, from the same stored records: the Conductor's
     ruling (DECISION [ap:MBACWL] item 1), a named deviation from §5.5/§5.6's "saved with the execution record", so
-    the report never lags the boundary's own handling and its history-sized decode never runs on the loop."""
+    the report never lags the boundary's own handling and its history-sized decode never runs on the loop. The fat
+    report stays host-internal; only its bounded ``card1.context`` projection is public."""
     if getattr(_reading, 'depth', 0):
         READ_COUNTS['card_computes_on_read'] += 1  # §7 T3: computed under a read (never, by N1)
     if record.get('forgotten'):
@@ -1132,32 +1134,35 @@ def card_body(store_like, record):
         report.update(observation_pending=True, complete=False,
                       observation_reason=report.get('observation_reason') or 'native observation is not reconciled yet')
     status = work_status(record, report, source=source)
+    ctx = context_report(store_like, record, delivery)
     return {**_record_fields(record), **status, 'busy': status['phase'] in ('starting', 'running'),
             'delivery': {**{key: report[key] for key in (
                 'complete', 'required_incomplete', 'observation_pending', 'hook_coverage_known')},
                 'incomplete_count': len(report['incomplete_result_ids']),
                 'source': 'stored host delivery report'},
             'delivery_report': _bounded(report),
-            'context': context_report(store_like, record, delivery),
-            'card1': neon_card(record, source=source, delivery=report)}
+            'context': ctx,
+            'card1': neon_card(record, source=source, delivery=report, context=ctx)}
 
 
 # @beacon[
 #   id=opc-neon-host@agy_reads.tombstone_card,
 #   slice_labels=opc-neon-host,opc-stores,
 #   kind=ast,
-#   comment=Build a forgotten Neon execution's card from its tombstone record alone: record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten; reads no row the forget deletes.,
+#   comment=Build a forgotten Neon execution's card from its tombstone record alone: record fields, archived, top-level forgotten {at, decider, pending} and forget_pending (History's prune completes on forgotten without pending), an unknown delivery report and context, and card1 with forgotten and the same honest unknown context; reads no row the forget deletes.,
 # ]
 def tombstone_card(record):
     """The card of a forgotten execution (P4 rev 2.7 §6.1 N1.2), from the tombstone record only, cheap enough for the
     forget's own transaction: today's fields with ``archived``, the tombstone's ``forgotten`` (with ``pending`` while
-    the deleter runs) and ``forget_pending``, no delivery or context report, and ``card1`` with ``forgotten``."""
+    the deleter runs) and ``forget_pending``, no delivery or context report, and ``card1`` with ``forgotten`` and an
+    unknown context built from the same tombstone reason."""
     from .antigravity import work_status
     from .card_writer import neon_card
     forgotten = copy.deepcopy(record['forgotten'])
     reason = 'forgotten: this execution was forgotten; its stored rows are deleted and its tombstone remains'
     status = work_status(record, _NO_REPORT)
     status.update(delivery_attention=None, reasons=[reason])
+    tomb_ctx = {'ok': False, 'reason': reason, 'generation': record.get('generation')}
     return {**_record_fields(record), **status, 'archived': True, 'busy': False,
             'delivery': {'complete': None, 'required_incomplete': None, 'observation_pending': None,
                          'hook_coverage_known': None, 'incomplete_count': None, 'source': 'stored host delivery report'},
@@ -1165,9 +1170,9 @@ def tombstone_card(record):
                                 'incomplete_result_ids_count': 0, 'observation_pending': None,
                                 'observation_reason': None, 'hook_coverage_known': None, 'reason': reason,
                                 'total_results': None, 'states': {}, 'source': 'stored host delivery report'},
-            'context': {'ok': False, 'reason': reason, 'generation': record.get('generation')},
+            'context': tomb_ctx,
             'forgotten': forgotten, 'forget_pending': bool(forgotten.get('pending')),
-            'card1': neon_card(record, source={}, delivery=None)}
+            'card1': neon_card(record, source={}, delivery=None, context=tomb_ctx)}
 
 
 def _current_card1(conn, host_uuid):

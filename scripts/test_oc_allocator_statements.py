@@ -13,6 +13,7 @@ from oc_common import extract_yaml_block, quick_policy
 class FakeWorkflowy:
     def __init__(self, notes, children=None):
         self.notes = dict(notes)
+        _CURRENT["notes"] = self.notes
         self.child_rows = children or {}
         self.calls = []
         self.fail_on = None
@@ -40,12 +41,50 @@ class FakeWorkflowy:
         return json.dumps({"success": True, "edits_applied": 1})
 
 
+_CURRENT = {}
+
+
+@pytest.fixture(autouse=True)
+def _room_policy(monkeypatch):
+    """W1-F3: _program reads Room.policy; serve it from this fake Workflowy's notes."""
+    import oc_common
+    from engine.room import Room
+
+    def policy(self, handle, **kw):
+        note = _CURRENT.get("notes", {}).get(handle, "")
+        block = oc_common.extract_yaml_block(note, "policy") or {}
+        pol = block.get("policy") if isinstance(block.get("policy"), dict) else {}
+        iface = oc_common.extract_yaml_block(note, "program_interface") or {}
+        seed = ((iface.get("program_interface") or {}).get("seed") or {}) if isinstance(iface, dict) else {}
+        pointer = seed.get("stage_configuration") if isinstance(seed, dict) else None
+        stage_handle = pointer.get("handle") if isinstance(pointer, dict) else pointer
+        notes = _CURRENT.get("notes", {})
+        if not stage_handle and pol.get("profile") != "quick":
+            stage_handle = "stage" if "stage" in notes else None   # the fixture's one declared StageConfiguration
+        stage_note = notes.get(stage_handle, "") if stage_handle else ""
+        stage_block = oc_common.extract_yaml_block(stage_note, "stage_configuration") or {}
+        stage = stage_block.get("stage_configuration") if isinstance(stage_block.get("stage_configuration"), dict) else {}
+        merged = {**stage, **pol}
+        kind = "quick" if merged.get("profile") == "quick" else "full"
+        return {"ok": True, "data": {"kind": kind, "policy": merged, "stage_config_handle": stage_handle}}
+
+    class FakeRoom:
+        class _Store:
+            def close(self):
+                pass
+        store = _Store()
+
+        def policy(self, handle, **kw):
+            return policy(self, handle, **kw)
+    monkeypatch.setattr(Room, "open", classmethod(lambda cls: FakeRoom()))
+
+
 def run(awaitable):
     return asyncio.run(awaitable)
 
 
 def fixture_read():
-    return FakeWorkflowy({
+    wf = FakeWorkflowy({
         "ladders": "Keep this opening.\n```yaml\nseat_ladders: {work: {preferred: [sol]}}\nroles: {implementer: work}\n```\nTail.",
         "queue": '```yaml\nallocator_queue:\n  - {program: "[ap:P]", words: full program}\n'
                  '  - {program: "[ap:Q]", words: quick program}\n```\n',
@@ -54,6 +93,8 @@ def fixture_read():
                     "conductor_model: anthropic/claude-test#max}\nquick_state: {state: running}\n```\n",
         "stage": "```yaml\nstage_configuration:\n  cast:\n    - {role: implementer, agent: sol}\n```\n",
     }, {"[ap:P]": [{"uuid": "stage", "name": "⚙️ StageConfiguration · rev 2"}]})
+    _CURRENT["notes"] = wf.notes
+    return wf
 
 
 def test_read_and_settings_keep_last_good_atomically(tmp_path, monkeypatch):
@@ -462,21 +503,6 @@ def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
     assert "unreachable" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("section", [{"shape": "full", "cadence": "daily"}, None, {"shape": "wrong"}])
-def test_demand_stage_section_carried_with_home_without_validation(tmp_path, monkeypatch, section):
-    import yaml
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    wf = fixture_read()
-    stage = extract_yaml_block(wf.notes["stage"], "stage_configuration")
-    stage["stage_configuration"]["demand"] = section
-    wf.notes["stage"] = "```yaml\n" + yaml.safe_dump(stage) + "```\n"
-    before = copy.deepcopy(wf.notes)
-    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    assert result["programs"]["[ap:P]"]["demand"] == {"source": "stage_configuration", "section": section}
-    assert json.loads((tmp_path / "statements.json").read_text()) == result
-    assert wf.notes == before and not wf.calls
-
-
 def test_demand_quick_policy_and_rootless_queue_reach_compile(tmp_path, monkeypatch, agents):
     import oc_allocator_compile as compile
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
@@ -497,7 +523,9 @@ def test_demand_absent_statements_keep_exact_existing_keys_and_bytes(tmp_path, m
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
     result = run(statements.read(fixture_read(), {"ladders": "ladders", "queue": "queue"}, now=1234))
     expected = {
-        "[ap:P]": {"title": "Title [ap:P]", "policy": {"class": "important", "care": "flexible"},
+        "[ap:P]": {"title": "Title [ap:P]", "policy": {
+                       "class": "important", "care": "flexible",
+                       "cast": [{"role": "implementer", "agent": "sol"}]},
                    "policy_present": True, "cast": [{"role": "implementer", "agent": "sol"}],
                    "conductor_model": None, "company_facing": False, "running_sessions": []},
         "[ap:Q]": {"title": "Title [ap:Q]", "policy": {

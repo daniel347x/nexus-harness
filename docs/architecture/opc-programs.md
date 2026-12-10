@@ -164,6 +164,56 @@ Room projection refreshes do not advance the host observation timestamp. Closed 
 Managers display as sleeping; other closed or ended Managers display as ended, with
 same-workspace live successor metadata drawn from projected records.
 
+### W1-F3 single-carrier projection and the program policy
+
+The App's host links now carry one session-fact source. `ClaudeList._card_to_record` reads
+`card/1`'s `context`, `display`, public `account` and `prompt_drift_of(card)` directly;
+`_room_to_record` / `_merge_room_host` consume `Room._session_data`'s `generation`,
+`account`, `manager_session`, `display`, `prompt_drift` and `context`, deleting the
+hardcoded `'generation': 0` / `'account': {}` and never borrowing a previous generation.
+`follow()` refreshes both `lastContext` and `contextReadout` on a coalesced
+`session.context` event (and same-tx `seat.ended`) with zero `_fill()` refill and zero
+host-summary polling; Neon compaction flips immediately to `state='unknown'`, and pruned
+rows stay honestly unknown. `_BASE_SESSION_FIELDS` no longer carries `context_windows`,
+`_BASE_GENERATION_FIELDS` no longer carries `last_completed_model_call`/`context`, and
+`_learn_windows`, `_host_context_windows` and `context_readout_for_uuid` are deleted.
+Program policy reads follow `Room.policy(P)`: a `--full` launch writes `seed_stub: true`
+in its root policy and seeds `meta_programs` immediately, so the first 5 s step is not a
+gap; `oc_policy.{adopt_stage_configuration,cleanup_superseded_root_stub}` are the only
+Workflowy-writing policy orchestrators, and they persist through
+`Meta.upsert_program_policy` without naming `meta_*` tables.
+
+```mermaid
+flowchart LR
+    subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
+        CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
+        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
+        NE_STORE -->|"fat sibling (host-internal)"| DIAG
+    end
+    subgraph CARD["Pure Single Carrier (session_card.py)"]
+        ADP_C["card_writer._claude_context"]
+        ADP_N["card_writer._neon_context"]
+        SC["session_card.card(..., context=None)<br/>_context() &lt;=512 B · prompt_drift_of()"]
+        CL_STORE --> ADP_C --> SC
+        NE_STORE --> ADP_N --> SC
+    end
+    subgraph ENGINE["Engine Room (store.py + meta + room)"]
+        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → META_KINDS 'session.context'<br/>(suppressed if seat.ended already fired for sid)"]
+        EV["engine_events<br/>'session.context' in oc_inbox_agent.RECORD_ONLY"]
+        RM["Room._session_data<br/>generation · account · display · prompt_drift · context"]
+        SC --> META --> EV
+        META --> RM
+    end
+    subgraph READERS["Zero-Fallback Consumers"]
+        APP["ClaudeList.follow(:1815–1925)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
+        SB["switchboard/checks.py:context_of<br/>reads card/1.context (Claude RPC DELETED)"]
+        CLI["oc_claude · oc_agy · oc_managers · oc_engage<br/>Room._session_data (neutral prompt_drift copy)"]
+        EV --> APP
+        RM --> APP & SB & CLI
+    end
+```
+
 ## OpenCode rows, cards and seals
 
 ```mermaid

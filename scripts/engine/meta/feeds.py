@@ -955,7 +955,7 @@ class LibraryJournal:
 #   id=engine-meta@WorkflowyRecords,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records; one seals() batch read serves a listing while seal() reads a single core through the same cache. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged.,
+#   comment=Adapt roots, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records; one seals() batch read serves a listing while seal() reads a single core through the same cache. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged. Each read runs in an event loop of its own, on a dedicated daemon thread when the caller already runs one (the loop-safe bridge), so a synchronous helper called from an async loop still reads and no loop is ever nested.,
 # ]
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the registry reader, a
@@ -985,13 +985,35 @@ class WorkflowyRecords:
         return oc_seal_ledger.latest()
 
     def _run(self, work):
+        """One read in an event loop of its own: ``asyncio.run`` here when no loop is running, else the same
+        ``asyncio.run(go())`` on a dedicated ``daemon=True`` thread (never a ``ThreadPoolExecutor``, whose
+        ``atexit`` join can hang) with the exact value or exception carried back to the caller."""
         import asyncio
+        import threading
         from oc_common import Workflowy
 
         async def go():
             async with Workflowy(lightweight=True) as wf:
                 return await work(wf)
-        return asyncio.run(go())
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(go())
+        outcome = {}
+
+        def bridge():
+            try:
+                outcome["value"] = asyncio.run(go())
+            except BaseException as error:  # noqa: BLE001 — the caller sees the exact read failure
+                outcome["error"] = error
+
+        worker = threading.Thread(target=bridge, name="workflowy-records", daemon=True)
+        worker.start()
+        worker.join()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("value")
 
     def root(self, handle: str, *, missing_only: bool = False) -> dict | None:
         """One authored note. Socket intake requests ``missing_only`` so an error is never mistaken for absence."""

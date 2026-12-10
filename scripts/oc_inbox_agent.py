@@ -1670,8 +1670,9 @@ def render_event(e: dict) -> str:
 
 
 # Program Core's records that this log never shows (they are read by meta changes and the state machine, never news for
-# the Manager): a pause's record (U03), the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3) and the hold step's (E1.5)
-RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten",
+# the Manager): a pause's record (U03), the coarse lifecycle facts (U05, [ap:E7O4O0] §3.3), a session's context figure
+# change (P3b, [ap:CTTBDO] §6.6.3) and the hold step's (E1.5)
+RECORD_ONLY = ("pause.changed", "session.closed", "session.captured", "session.forgotten", "session.context",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned")
 DEFAULT_LOG_SINCE = "6h"
 DEFAULT_LOG_LIMIT = 50

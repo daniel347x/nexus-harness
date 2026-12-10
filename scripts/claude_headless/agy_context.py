@@ -36,13 +36,17 @@ def positive_count(value, *, zero=True):
 
 MORE_TO_OBSERVE = 'more to observe'  # a page bound stopped the observation; the rest is the next page
 TAIL_WINDOW = 65536  # committed prefix tail window hashed by Transcript.observe (P2 H3.2, Q2 [ap:3F8T9W])
-# A completed GENERIC (tool) step ends DONE or one of these; every other row type completes only DONE. CANCELED is
-# what Antigravity writes for a tool call cut by a close in the middle of the call ([ap:UMNHM5]).
-GENERIC_ENDS = tuple(sorted(native_surface.names('antigravity', 'step_status') - {'DONE', 'RUNNING'}))
+# Every known status that terminates a step: DONE is success, CANCELED is what Antigravity writes for a tool call cut
+# by a close in the middle of the call ([ap:UMNHM5]), and ERROR/INVALID are native failures. P2a admits all four for
+# every row type while DONE alone may move occupancy, epochs, model evidence or consumption.
 KNOWN_STEP_TYPES = native_surface.names('antigravity', 'step_type')
 """The transcript's step types this reader knows: a view of the inventory."""
 KNOWN_STEP_STATUSES = native_surface.names('antigravity', 'step_status')
 """The transcript's step statuses this reader knows: a view of the inventory."""
+KNOWN_TERMINAL_STATUSES = tuple(sorted(KNOWN_STEP_STATUSES - {'RUNNING'}))
+"""The terminal statuses a native row may carry: DONE, CANCELED, ERROR and INVALID, for every step type."""
+GENERIC_ENDS = tuple(sorted(KNOWN_STEP_STATUSES - {'DONE', 'RUNNING'}))
+"""Compatibility constant only: no production path gates a status by step type any more (P2a)."""
 _ORDER_FALLBACKS = {'count': 0}  # P2 H3.3: health.antigravity.order_fallbacks
 
 
@@ -647,7 +651,7 @@ def _row_payload_texts(row):
 #   id=opc@AgyTranscript,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Retain exact native bytes including generic errors/invalids, parallel tool batches flushed in completion order, and positively sealed async starts; pass typed continuity_lost and step-gap facts to unavailable without matching reason text, preserve optional typed row receipt/payload fields, keep strict prefix hashes, and qualify only completed model usage without settling background work.,
+#   comment=Retain exact native bytes for every known terminal status (DONE, CANCELED, ERROR, INVALID) across all five step types, parallel tool batches flushed in completion order, and positively sealed async starts; pass typed continuity_lost and step-gap facts to unavailable without matching reason text, register an out-of-inventory status once as observation_blocked while keeping the committed prefix intact, preserve optional typed row receipt/payload fields, keep strict prefix hashes, and qualify only completed model usage without settling background work.,
 # ]
 class Transcript:
     """One source identity and committed prefix per frontend generation.
@@ -656,9 +660,13 @@ class Transcript:
     background RUNNING row can instead be a permanent async start record: only
     its exact task's system completion or native async marker with later
     contiguous complete progress can settle it here, without changing the
-    recorded status or claiming native turn/task/wake settlement. Completed
-    generic ERROR, INVALID and CANCELED rows (``GENERIC_ENDS``; CANCELED is a tool
-    call cut by a close mid-call) are tool facts, not successful model usage or turn errors.
+    recorded status or claiming native turn/task/wake settlement. A known
+    terminal status (DONE, CANCELED, ERROR, INVALID) is admitted for every row
+    type: CANCELED is a tool call cut by a close mid-call, and a failed row is
+    evidence, never successful model usage or a turn error. A status outside
+    the inventory is unavailable evidence registered once as
+    ``observation_blocked``; its committed prefix is preserved and the marker
+    heals on the next clean commit.
     Replacement, changed prefixes and malformed records are unavailable facts;
     they are never silently treated as a new empty trajectory.
     """
@@ -686,7 +694,7 @@ class Transcript:
         return -1
 
     def unavailable(self, reason, source=None, *, continuity_lost=False,
-                    committed_prefix_intact=False, committed_last_step=None):
+                    committed_prefix_intact=False, committed_last_step=None, unrecognized_step=None):
         stored = source or self.source()
         current = dict(stored, ok=False, pending=False, prefix_ok=False, reason=reason)
         if continuity_lost:
@@ -697,6 +705,10 @@ class Transcript:
         else:
             current.pop('committed_prefix_intact', None)
             current.pop('committed_last_step', None)
+        if isinstance(unrecognized_step, dict):
+            current['unrecognized_step'] = dict(unrecognized_step)
+        else:
+            current.pop('unrecognized_step', None)
         if _continuity(current) != _continuity(stored):
             current['reconciled'] = False  # a changed continuity is unfinished until reconcile_owned completes
         self.store.agy_put('source', self.sid, current, self.generation)
@@ -748,8 +760,8 @@ class Transcript:
                     candidate['step_index'] != step + 1 or
                     not isinstance(candidate.get('type'), str) or
                     not isinstance(candidate.get('source'), str) or
-                    (candidate.get('status') not in ('DONE', 'RUNNING') and not (
-                        candidate.get('status') in GENERIC_ENDS and candidate['type'] == 'GENERIC')) or
+                    (not isinstance(candidate.get('status'), str) or
+                     candidate.get('status') not in KNOWN_STEP_STATUSES) or
                     any(candidate.get(key) is True for key in
                         ('truncated', 'content_truncated', 'is_truncated', 'partial'))):
                 return None
@@ -774,7 +786,7 @@ class Transcript:
     #   id=opc-neon-host@Transcript.observe,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read last_step from stored source and read only the committed tail window [max(0, offset-65536), offset) plus new suffix bytes, checking file identity, size>=offset and tail_sha256; retain exact bytes, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss.,
+    #   comment=Read last_step from stored source and read only the committed tail window [max(0, offset-65536), offset) plus new suffix bytes, checking file identity, size>=offset and tail_sha256; retain exact bytes, capture tail and typed tool_names with observer page bounds, writer-clock transition and explicit continuity loss; admit every known terminal status for all five step types while a status outside the inventory returns unavailable with its committed prefix intact, one source['unrecognized_step'] marker and a live-register observation_blocked record, all healed on the next clean commit.,
     # ]
     def observe(self, payload, *, arrival=None, max_rows=None, max_bytes=None):
         """Commit the exact settled suffix and typed tool names; seal async starts without settling their work.
@@ -874,7 +886,7 @@ class Transcript:
             payload_texts = _row_payload_texts(row)
             if payload_texts is not None:
                 normalized['payload_texts'] = payload_texts
-            if kind == 'CHECKPOINT':
+            if kind == 'CHECKPOINT' and status == 'DONE':
                 current_epoch += 1
             entry = {'generation': self.generation, 'native_session_id': native,
                      'context_epoch': current_epoch, 'normalized': normalized,
@@ -894,7 +906,7 @@ class Transcript:
                         'step_index': step,
                         'cursor': cursor,
                     }
-            if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and self.record.get('choices', {}).get('verified'):
+            if kind == 'PLANNER_RESPONSE' and origin == 'MODEL' and status == 'DONE' and self.record.get('choices', {}).get('verified'):
                 expected = self.record['choices'].get('native_model_id')
                 if expected and row.get('model') != expected:
                     self.record['native_model_mismatch'] = {
@@ -903,6 +915,18 @@ class Transcript:
                 else:
                     self.record.pop('native_model_mismatch', None)
             return entry, current_epoch
+
+        def _handle_unrecognized(bad_step, bad_kind, bad_status):
+            """One out-of-inventory status: durable evidence on the live path, never a fabricated DONE."""
+            if self.native_register is not None:
+                self.native_register.observe('antigravity', 'step_status', bad_status,
+                                             effect='observation_blocked',
+                                             session=self.record.get('execution_id') or self.record.get('id'),
+                                             version=self.record.get('binary_version'))
+            return self.unavailable(
+                f'native record has an unrecognized completion status: {bad_status}', source,
+                continuity_lost=False, committed_prefix_intact=True, committed_last_step=committed_last_step,
+                unrecognized_step={'step_index': bad_step, 'type': bad_kind, 'status': bad_status})
 
         def page_full(rows, unit_end):
             """True when a page already holds a unit and this next unit would pass its bound."""
@@ -957,8 +981,8 @@ class Transcript:
                         if cand_status == 'RUNNING':
                             batch_pending = 'native parallel step pending: RUNNING at step ' + str(cand_step)
                             break
-                        if cand_status != 'DONE' and cand_status not in GENERIC_ENDS:
-                            raise ValueError('native record has an unsupported completion status')
+                        if not (isinstance(cand_status, str) and cand_status in KNOWN_TERMINAL_STATUSES):
+                            return _handle_unrecognized(cand_step, cand_kind, cand_status)
                         seen_steps.add(cand_step)
                         batch.append((cand, scan_line, scan_pos, scan_end))
                         scan_pos, scan_idx = scan_end, scan_idx + 1
@@ -991,8 +1015,8 @@ class Transcript:
                     if settlement is None:
                         pending_reason = 'native record is pending: RUNNING at step ' + str(step)
                         break  # Later ordinary rows cannot bridge a mutable gap.
-                elif status != 'DONE' and not (status in GENERIC_ENDS and kind == 'GENERIC'):
-                    raise ValueError('native record has an unsupported completion status')
+                elif not (isinstance(status, str) and status in KNOWN_TERMINAL_STATUSES):
+                    return _handle_unrecognized(step, kind, status)
                 if any(row.get(key) is True for key in ('truncated', 'content_truncated', 'is_truncated', 'partial')):
                     raise ValueError('native record explicitly marks incomplete or cropped content')
                 entry, epoch = build_entry(row, line, position, next_position, epoch, settlement=settlement)
@@ -1066,6 +1090,11 @@ class Transcript:
                       observed_at=arrival, capture_path=str(capture), context_epoch=epoch,
                       ok=pending_reason is None, prefix_ok=True, pending=pending_reason is not None,
                       reason=pending_reason or 'continuous complete native prefix')
+        # This commit is a complete contiguous read again: an earlier out-of-inventory status heals, and the prefix
+        # facts the failed observation carried are no longer evidence.
+        source.pop('unrecognized_step', None)
+        source.pop('committed_prefix_intact', None)
+        source.pop('committed_last_step', None)
         if parsed or _continuity(source) != _continuity(previous):
             # New rows or a changed continuity are unfinished until reconcile_owned's last write sets it true.
             source['reconciled'] = False

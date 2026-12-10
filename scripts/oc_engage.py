@@ -114,7 +114,6 @@ async def read_card(wf, root: str, core: str | None) -> dict:
 async def read_program(wf, handle: str) -> dict:
     """One program's Workflowy facts → a look: handle, ap, uuid, title, kind, archived, note facts, seal, card; or
     {"handle", "error"} when the handle is not a readable program root."""
-    from oc_common import extract_yaml_block
     from oc_seal_status import parse_root, read_root, sealed_now
     from program_cards import program_title
     root = await read_root(wf, handle)
@@ -131,7 +130,23 @@ async def read_program(wf, handle: str) -> dict:
         seal = await sealed_now(core, root["note"], wf.read_note) if core else ("unknown", "the root has no AP-ID")
     except Exception as error:  # noqa: BLE001
         seal = ("unknown", crop(error, 160))
-    policy = ((extract_yaml_block(html.unescape(root["note"]), "policy") or {}).get("policy")) or {}
+    prog_ans = pol_ans = {}
+    try:
+        from engine.room import Room
+
+        def read_room():
+            room = Room.open()
+            try:
+                return room.program(ap or handle), room.policy(ap or handle)
+            finally:
+                room.store.close()
+        prog_ans, pol_ans = await asyncio.to_thread(read_room)
+    except Exception:  # noqa: BLE001 — a look degrades to the parsed note, never a second policy reader
+        prog_ans = pol_ans = {}
+    pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+    prog_data = (prog_ans.get("data") or {}) if isinstance(prog_ans, dict) else {}
+    kind = pdata.get("kind") or prog_data.get("kind") or parsed["kind"]
+    policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
     rows, rows_error = parsed["rows"], None
     try:   # a sealed or long program keeps its older rows in its registry archive: the newest row may be there
         from oc_registry import read_registry
@@ -139,10 +154,10 @@ async def read_program(wf, handle: str) -> dict:
     except Exception as error:  # noqa: BLE001 — the live rows stand, and the card says so
         rows_error = f"its registry history could not be read ({crop(error, 120)}); live rows only"
     return {"handle": handle, "error": None, "ap": ap or handle, "uuid": root.get("id"),
-            "title": program_title(name) or crop(name, 160), "kind": parsed["kind"],
+            "title": program_title(name) or crop(name, 160), "kind": kind,
             "archived": bool(root.get("archived")), "rows": rows, "rows_error": rows_error,
             "quick_state": parsed["quick_state"] or {},
-            "job": policy.get("job") if isinstance(policy, dict) else None,
+            "job": policy.get("job") if kind == "quick" else None,
             "seal": {"state": seal[0], "why": seal[1]},
             "card": await read_card(wf, root.get("id") or handle, core)}
 
@@ -170,59 +185,35 @@ def inventory(aps: list[str]):
 
 
 class Rooms:
-    """Each session's room by oc_ask.context_reading, one fast attempt each; the Claude host connected once, lazily."""
-
-    def __init__(self):
-        self._host, self._host_error = None, None
-
-    def host(self):
-        if self._host is None and self._host_error is None:
-            try:
-                import oc_backend
-                self._host = oc_backend.connect(require_seats=False, wait=False)
-            except Exception as error:  # noqa: BLE001
-                self._host_error = crop(error, 120)
-        return self._host
+    """Each session's room by oc_ask.context_reading from Room's one stored context projection; no host RPC."""
 
     # @beacon[
     #   id=oc-engage@Rooms.reading,
     #   slice_labels=opc-engage,opc-addressing,
     #   kind=ast,
-    #   comment=Reads one session's context room for oc.sh engage across all three backends via rules.backend_of: Claude host context_report, Antigravity/Neon stored card + oc_ask.agy_context_report, and OpenCode oc_recent_messages; strictly room metadata, never liveness.,
+    #   comment=Reads one session's context room for oc.sh engage from Room.session's single stored context projection through oc_ask.context_reading (Claude and Antigravity included), keeping OpenCode's recent-message measure; zero host RPC and strictly room metadata, never liveness.,
     # ]
     def reading(self, session: dict) -> tuple[dict | None, str]:
-        """(reading or None, why it is unknown) across Claude, Antigravity/Neon, and OpenCode."""
+        """(reading or None, why it is unknown) from Room's single stored context projection; OpenCode keeps its message measure."""
         from engine.meta.rules import backend_of
         sid = session["id"]
         backend = backend_of(sid)
         try:
-            if backend == "claude":
-                import oc_claude
-                import oc_claude_view
-                host = self.host()
-                if host is None:
-                    return None, f"the Claude host did not answer ({self._host_error})"
-                record = oc_claude_view.host_record(sid) or {}
-                report = oc_claude.context_report(host, sid, record, wait=False)
-                reading = context_reading(report=report, session=record)
-                return reading, "" if reading else crop(report.get("reason") or "no measured model call yet", 100)
-            if backend == "antigravity":
-                import oc_agy
-                import oc_ask
-                host = self.host()
-                if host is None:
-                    return None, f"the Antigravity host did not answer ({self._host_error})"
-                if not oc_agy.supported(host):
-                    return None, "the host does not expose the Antigravity interface"
-                record = None
-                if oc_agy.supports_operation(host, "select"):
-                    rows = oc_agy.select(host, "execution_id", sid)
-                    record = rows[0] if rows else None
-                if record is None:
-                    record = oc_agy.state(host, sid) or {}
-                report = oc_ask.agy_context_report(host, sid, record) if record else None
-                reading = context_reading(report=report, session=record) if report else None
-                why = ((report or {}).get("reason") if isinstance(report, dict) else None) or "no measured model call yet"
+            if backend in ("claude", "antigravity"):
+                from engine.room import Room
+                room = Room.open()
+                try:
+                    ans = room.session(sid)
+                finally:
+                    room.store.close()
+                data = (ans.get("data") or {}) if isinstance(ans, dict) else {}
+                ctx = data.get("context") if isinstance(data.get("context"), dict) else None
+                sess = {**session, **({"role": data["role"]} if data.get("role") else {})}
+                reading = context_reading(report=ctx, session=sess) if ctx is not None else None
+                why = ((ctx.get("reason") if isinstance(ctx, dict) else None)
+                       or ((ans.get("error") or {}).get("message")
+                           if isinstance(ans, dict) and not ans.get("ok") else None)
+                       or "no measured model call yet")
                 return reading, "" if reading else crop(why, 100)
             from oc_client import oc_recent_messages
             reading = context_reading(messages=list(reversed(oc_recent_messages(sid, n=RECENT))),
@@ -231,6 +222,26 @@ class Rooms:
             return reading, "" if reading else "no measured model call yet"
         except Exception as error:  # noqa: BLE001
             return None, crop(error, 100)
+
+    def prompt_drift(self, sid: str) -> list[str] | None:
+        """Room's neutral prompt-drift notice for one session as a list, or None; never the raw labels map."""
+        from engine.room import Room
+        try:
+            room = Room.open()
+            try:
+                ans = room.session(sid)
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 — no notice is not an error
+            return None
+        data = (ans.get("data") or {}) if isinstance(ans, dict) else {}
+        drift = data.get("prompt_drift")
+        if isinstance(drift, str):
+            drift = [part.strip() for part in drift.split(",")]
+        if isinstance(drift, (list, tuple)):
+            items = [str(part).strip() for part in drift if str(part).strip()]
+            return items or None
+        return None
 
 
 def room_of(reading: dict | None, why: str = "") -> dict:
@@ -367,9 +378,13 @@ def conductor_card(view, look: dict, window, sessions: list[dict], rooms: Rooms,
         if str(state or "").strip() not in ("", "stopped"):
             said += f" (its row still says {state})"
     room = room_of(*rooms.reading(session or {"id": sid, "backend": backend})) if is_live else None
-    return {"session": sid, "backend": backend, "number": number, "status": status, "live": is_live, "why": said,
-            "row_state": seat.get("state"), "model": execution.get("model") or row.get("model"),
-            "variant": execution.get("variant") or row.get("variant"), "room": room}
+    out = {"session": sid, "backend": backend, "number": number, "status": status, "live": is_live, "why": said,
+           "row_state": seat.get("state"), "model": execution.get("model") or row.get("model"),
+           "variant": execution.get("variant") or row.get("variant"), "room": room}
+    drift = rooms.prompt_drift(sid)
+    if drift:
+        out["prompt_drift"] = drift
+    return out
 
 
 def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit: int | None = WORKERS_SHOWN) -> tuple[list[dict], int]:
@@ -396,9 +411,13 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit:
             askable = False
             if status == "mid-turn":
                 why = f"{why}: --when-idle 300 waits up to 5 minutes for its turn to close"
-        out.append({"session": session["id"], "socket": md.get("socket"),
-                    "role": "helper" if md.get("kind") == "helper" else None,
-                    "status": status, "askable": askable, "why": why, "room": room})
+        entry = {"session": session["id"], "socket": md.get("socket"),
+                 "role": "helper" if md.get("kind") == "helper" else None,
+                 "status": status, "askable": askable, "why": why, "room": room}
+        drift = rooms.prompt_drift(session["id"])
+        if drift:
+            entry["prompt_drift"] = drift
+        out.append(entry)
     return out, max(0, len(others) - len(selected))
 
 
@@ -721,6 +740,9 @@ def card_lines(card: dict, *, show_all: bool = False, show_launcher: bool = True
                  if c.get("room") and c["status"] not in ("idle", "mid-turn", "background")
                  and c.get("why") and c["why"] != c["status"] else "")
         lines.append(f"conductor: {c['session']} · -{c['number']:03d} · {c['status']} · {tail}{extra}")
+    if c.get("prompt_drift"):
+        lines.append("  ⚠️  DOCTRINE DRIFT at launch (skipped prompt overrides or worker-only marker faults): "
+                     + ", ".join(c["prompt_drift"]))
     if card["workers_unknown"]:
         lines.append(f"workers: unknown ({card['workers_unknown']})")
     elif not card["workers"]:

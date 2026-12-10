@@ -683,13 +683,42 @@ async def _terrain(wf, root):
     return answer['root'], answer.get('children') or []
 
 
-def _state(root):
-    from oc_common import quick_policy
+def _state(root, *, room=None):
+    from oc_common import extract_yaml_block
     # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
-    quick = quick_policy(html.unescape(root.get('note') or ''))
-    if quick is None:
+    note = html.unescape(root.get('note') or '')
+    kind = None
+    match = _AP.search(root.get('name') or '')
+    if match:
+        # A named program's kind is Room's alone: an unknown or unreadable Room is never re-read from the note,
+        # so a promoted full program cannot be taken for a quick one by its historical policy fence.
+        try:
+            if room is None:
+                from engine.room import Room
+                opened = Room.open()
+                try:
+                    kind = (opened.program(f"[ap:{match.group(1)}]").get("data") or {}).get("kind")
+                finally:
+                    opened.store.close()
+            else:
+                kind = (room.program(f"[ap:{match.group(1)}]").get("data") or {}).get("kind")
+        except Exception:  # noqa: BLE001 — a named program with no Room answer is not quick
+            kind = None
+        if kind not in ("quick", "full"):
+            kind = "full"
+    else:
+        block = extract_yaml_block(note, "policy") or {}
+        policy = block.get("policy") if isinstance(block.get("policy"), dict) else None
+        kind = ("quick" if isinstance(policy, dict) and str(policy.get("profile") or "").strip() == "quick"
+                else "full")
+    if kind != 'quick':
         return 'full', None
-    _, state = quick
+    block = extract_yaml_block(note, "policy") or {}
+    state = block.get("quick_state") if isinstance(block.get("quick_state"), dict) else None
+    if state is None:
+        state = (extract_yaml_block(note, "quick_state") or {}).get("quick_state")
+    if not isinstance(state, dict):
+        state = {}
     at = state.get('updated')
     if isinstance(at, str):
         try:
@@ -938,9 +967,9 @@ class ProgramCards:
             self._cache.pop(path, None)
         return display_card(card)
 
-    def _project(self, root, card, parts, previous, source, kind=None):
+    def _project(self, root, card, parts, previous, source, kind=None, *, room=None):
         core = _identity(root)
-        observed_kind, state = _state(root)
+        observed_kind, state = _state(root, room=room)
         return {'schemaVersion': SCHEMA_VERSION, 'core': core, 'root': f'[ap:{core}]',
                 'card': card['id'], 'title': program_title(root['name']), 'kind': kind or observed_kind,
                 **_public_parts(parts), 'state_seen': state,
@@ -1019,7 +1048,8 @@ class ProgramCards:
                         live = _retain_precision(live, previous, found.get('modifiedAt', found.get('modified')), children=children)
                         if previous and all(previous.get(k) == v for k, v in _public_parts(live).items()):
                             return display_card(previous)
-                        return self._save(self._project(identity, found, live, previous, 'sync', kind))
+                        return self._save(self._project(identity, found, live, previous, 'sync', kind,
+                                                        room=getattr(wf, '_state_room', None)))
                 replacing = {key for key, value in (('purpose', purpose), ('progress', progress),
                                                    ('result', result), ('reports', report_add), ('owed', owed),
                                                    ('seal_request', seal_request))
@@ -1042,7 +1072,7 @@ class ProgramCards:
                     except ValueError:
                         parts['reports'] = (previous or {}).get('reports')
                     parts = _retain_precision(parts, previous, found.get('modifiedAt', found.get('modified')), children=children)
-            _, seen = _state(identity)
+            _, seen = _state(identity, room=getattr(wf, '_state_room', None))
             try:
                 updated = replace_parts(parts, by=by, at=self.clock(), purpose=purpose, progress=progress,
                                         result=result, owed=owed, state=state, state_seen=seen, why=why,
@@ -1080,7 +1110,8 @@ class ProgramCards:
                 # not the older text we wrote. No confirmation/gate on showing it.
                 updated = _retain_precision(parse_note(record.get('note') or ''), previous,
                                             record.get('modifiedAt', record.get('modified')), children=children)
-            card = self._save(self._project(identity, record, updated, previous, 'write', kind))
+            card = self._save(self._project(identity, record, updated, previous, 'write', kind,
+                                            room=getattr(wf, '_state_room', None)))
             was_done = _current_done(prior_result, (previous or {}).get('resumed_at'))
             if card['kind'] == 'quick' and (card.get('result') or {}).get('state') == 'done' and not was_done:
                 try:
@@ -1120,7 +1151,8 @@ class ProgramCards:
             if previous and old_modified is not None and (modified is None or modified < old_modified):
                 return display_card(previous)
             parts = _retain_precision(parse_note(found.get('note') or ''), previous, modified, children=children)
-            return self._save(self._project(identity, found, parts, previous, source))
+            return self._save(self._project(identity, found, parts, previous, source,
+                                            room=getattr(wf, '_state_room', None)))
 
     # @beacon[
     #   id=program-cards@ProgramCards.resume,

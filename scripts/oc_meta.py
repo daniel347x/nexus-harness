@@ -959,10 +959,12 @@ def compare(meta, reader: str, handle: str) -> dict:
             old = sorted(r[0] for r in db.execute("SELECT id FROM sessions WHERE program_root=?", (handle,)))
             new = program_sessions(db, handle)
     elif reader == "kind":
-        import oc_common
-        from engine.meta.feeds import WorkflowyRecords
-        root = WorkflowyRecords().root(handle) or {}
-        old = "quick" if oc_common.quick_policy(root.get("note") or "") else "full"
+        from engine.room import Room
+        room = Room.open()
+        try:
+            old = (room.policy(handle).get("data") or {}).get("kind") or "unread"
+        finally:
+            room.store.close()
         new = meta.program(handle, fresh=True).kind
     elif reader == "peek":
         # oc_peek's quick-or-full test before M1a (a quick_state block present in the root note) beside Meta's kind
@@ -1127,13 +1129,16 @@ def compare(meta, reader: str, handle: str) -> dict:
         card = row.card if row else read["cards"].get(core)
         old = _old_kind(card, read["roots"].get(core), row.entry if row else None)
         if reader == "nowkind":
-            import oc_common
-            from engine.meta.feeds import WorkflowyRecords
             shown = types.SimpleNamespace(kind="program", handle=p, card=card, program_kind=None)
             oc_view_now.fill_kinds([shown])
             new = shown.program_kind
-            root = WorkflowyRecords().root(p)
-            truth = ("quick" if oc_common.quick_policy(root.get("note") or "") else "full") if root else "unread"
+            from engine.room import Room
+            room = Room.open()
+            try:
+                truth = ((room.program(p).get("data") or {}).get("kind")
+                         or (room.policy(p).get("data") or {}).get("kind") or "unread")
+            finally:
+                room.store.close()
         else:
             new = (read["find"].get(core) or {}).get("kind")
             truth = read["held"].get(p, "not held")

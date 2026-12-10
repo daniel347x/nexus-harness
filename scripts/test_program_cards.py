@@ -36,12 +36,24 @@ def quick_note(state='running', question=None):
             f'  state: {state}\n  question: {json.dumps(question)}\n  updated: "2026-10-28 19:31"\n```')
 
 
+class _FixtureRoom:
+    """The offline Room seam for a named program's kind (program_cards._state): the fixture states it, as the
+    engine's Room row would; production opens the real Room."""
+
+    def __init__(self, kind):
+        self.kind = kind
+
+    def program(self, handle):
+        return {'ok': True, 'data': {'kind': self.kind}}
+
+
 class Workflowy:
     """Real MCP response shapes, in memory, with explicit failure injection."""
 
     def __init__(self, *, quick=True, existing=None):
         self.root = {'id': UUID, 'name': f'{ROOT} ⚡ QUICK PROGRAM · Title: long — not cropped #prog-root',
                      'note': quick_note() if quick else '```yaml\nprogram_interface:\n  schema_version: 1\n```'}
+        self._state_room = _FixtureRoom('quick' if quick else 'full')
         self.children = deepcopy(existing or [])
         self.calls = []
         self.fail = None
@@ -143,6 +155,7 @@ def test_promoted_quick_program_keeps_its_full_done_entry(tmp_path, monkeypatch)
     wf, cards = Workflowy(), store(tmp_path)
     run(cards.write(wf, ROOT, by="M", purpose="Why", kind="quick"))
     wf.root["note"] = "```yaml\npolicy:\n  profile: minimal\nquick_history:\n  state: promoted\n```"
+    wf._state_room.kind = "full"                  # the promotion is Room's fact now, never the note's
     card = run(cards.write(wf, ROOT, by="C", result="Landed", state="done"))
     assert card["kind"] == "full" and not calls
 
@@ -876,6 +889,7 @@ def test_sync_state_seen_and_promotion_even_if_card_not_modified(tmp_path):
     seen = run(cards.sync(wf, ROOT))
     assert pc.group(seen, live=True, quiet_since=None, sealed=False, mark=None)[0] == 'unjudged'
     wf.root['note'] = 'Full procedure, root note replaced'
+    wf._state_room.kind = 'full'                  # the promotion is Room's fact now, never the note's
     promoted = run(cards.sync(wf, ROOT))
     assert promoted['kind'] == 'full' and promoted['state_seen'] is None
     assert promoted['card'] == CARD and len(wf.children) == 1

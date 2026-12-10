@@ -176,9 +176,17 @@ Conductor self-forks and codebook workers and keeping Neon's `role=worker` host 
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
 Neon. Manager App readers (`ClaudeList`, `OpenCodePrograms` via `pane_room.py` incl. `drain_programs(running=True)`,
 `sessions.js`, and `running-strip.js` on desktop and `/m`) consume Room Conductor tenure and C6 `observation`
-envelopes directly. Remaining gaps: `oc_launch` and `oc_preflight` still inspect native busy/occupancy beside `Room`,
-program policy reads are still scattered across callers (`Room.policy` not yet built), and `meta_tenures.since`/`until`
-are not yet populated.
+envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (indexed cache, read-only fresh
+fallback, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
+active-Conductor launch guard (7 rules over 36 cells, retired tenures drained), and `scripts/oc_policy.py` is the
+only Workflowy-writing policy orchestrator while `Meta.upsert_program_policy` owns the SQLite write.
+`meta_tenures.since`/`until` remain unpopulated. Migration #8 adds the eight policy columns to `meta_programs`
+(`stage_config_handle`, `policy_source`, `policy_json`, `policy_coverage`, `policy_revision`,
+`superseded_root_policy`, `policy_as_of`, `policy_last_error`), `Meta._plan` coalesces a 12-field
+`_card_context_fingerprint` into one `session.context` event (`oc_inbox_agent.RECORD_ONLY`; suppressed when
+`seat.ended` fires in the same transaction), the fat `AGY_FACTS['context']` copy is deleted, and `card/1` carries the
+single-carrier `context` (≤ 512 B), `display`, public `account` (`{label, identity, epoch?}`, zero `config_dir`) and
+`prompt_drift` projected through `Room._session_data`.
 
 ```mermaid
 flowchart TD
@@ -226,7 +234,7 @@ flowchart TD
         FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + native durability/in-flight diagnostics)"]
         FORK["oc_seat.conductor_of / start_conductor_fork ·<br/>oc_manager_fork.start_conductor · seat_turn.read_state · oc_standing.read_session"]
         SNAP["oc_sessions.programs_from_meta · oc_telemetry · oc_doorbells · oc_optimizer"]
-        LPRE["oc_launch / oc_preflight (Room holder + private native busy/occupancy checks)"]
+        LPRE["oc_launch / oc_preflight (Room.active_conductor_blocker + Room.policy; zero private native busy/occupancy probes)"]
     end
     ADDR --> STEER
     ROOM --> ENG
@@ -274,7 +282,7 @@ flowchart LR
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (`meta_tenures` 6-column registry projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
+| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (`meta_tenures` 6-column registry projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step`, `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |

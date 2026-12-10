@@ -494,6 +494,10 @@ CARD = {"purpose": {"text": "Keep the proxy's handoff gapless.", "at": NOW - 900
 CARD_PARTS = ("Keep the proxy's handoff gapless.", "Unit 2 landed; the soak is still open.",
               "- Dan: choose the soak length", "- Manager: send the restart message")
 
+# Room's policy envelope for a full program whose live StageConfiguration is [ap:STAGE1] (P6: Room's
+# stage_config_handle is the one live authority; the root's program_interface seed is history, never re-promoted).
+STAGE_POLICY = {"kind": "full", "stage_config_handle": {"handle": "[ap:STAGE1]"}}
+
 
 def test_the_whole_card_heads_the_frame_in_the_packet_and_on_the_direct_prompt():
     """The 📇 card's Purpose, Result and both Owed items reach the packet (its orientation: the frame every gatherer
@@ -1435,7 +1439,7 @@ def test_only_the_root_s_direct_child_conductor_state_is_live_and_every_copy_is_
         assert by[uid(number)]["attribution"].startswith("ConductorState copy (not current)")
 
 
-def test_the_seed_stage_configuration_is_a_guaranteed_overlay_and_dans_authorization_guaranteed_history():
+def test_the_room_stage_configuration_is_a_guaranteed_overlay_and_dans_authorization_guaranteed_history():
     rows, interface = program(2)
     interface["seed"]["stage_configuration"] = {"handle": "[ap:STAGE1]"}
     rows[0] = root(interface)
@@ -1443,7 +1447,7 @@ def test_the_seed_stage_configuration_is_a_guaranteed_overlay_and_dans_authoriza
     rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(51, "AUTH01", "✅ Authorization · Dan approves the program", "Go."),
              node(52, "AUTH02", "🔏 AUTHORIZATION — the second wave", "Go again."), *filler]
-    packet = S.select_sources(rows, interface, card=CARD)
+    packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
     by = {item["id"]: item for item in packet["items"]}
     assert by[uid(50)]["class"] == "stage" and by[uid(50)]["section"] == "overlays" and by[uid(50)]["priority"] == 0
     for number in (51, 52):
@@ -1466,7 +1470,7 @@ def toc_program():
 
 def test_packet_toc_lists_each_block_once_at_its_heading_line_and_names_the_sections():
     rows, interface = toc_program()
-    packet = S.select_sources(rows, interface, card=CARD)
+    packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
     toc = S.packet_toc(packet, listed={uid(60)})
     lines = S._lf(packet["text"]).split("\n")
     assert [entry["block"] for entry in toc["entries"]] == [item["block"] for item in packet["items"]]
@@ -1563,7 +1567,7 @@ def test_packet_toc_walk_back_never_folds_or_collapses_the_current_overlays_even
     rows += [node(50, "STAGE1", "🧭 StageConfiguration", "```yaml\nstage_configuration:\n  deliverables: '[ap:OUT001]'\n```\n"),
              node(30, "WAVE01", "Wave 1 · the live scope", "The scope now.", tags=["prog-scope"]),
              node(31, "LEDG01", "📒 Ledger · what is owed", "Owed: the soak.", tags=["prog-ledger"])]
-    packet = S.select_sources(rows, interface, card=CARD)
+    packet = S.select_sources(rows, interface, card=CARD, policy_data=STAGE_POLICY)
     whole = S.packet_toc(packet, toc_path="/x/packet-toc.md")
     overlays = [entry for entry in whole["entries"] if entry["group"] == ("overlays",)]
     assert {"program root", "StageConfiguration", "scope", "Ledger"} <= {entry["kind"] for entry in overlays}

@@ -863,6 +863,11 @@ def test_app_launched_manager_without_host_label_resolves_via_typed_session_name
         return Meta(s, Seats(s), feeds={}, clock=lambda: 200.0)
 
     monkeypatch.setattr(oc_meta, "open_meta", _open_manager_meta)
+    from engine.room import Room
+    def _opened(cls, path=None):
+        meta = _open_manager_meta()
+        return Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
+    monkeypatch.setattr(Room, "open", classmethod(_opened))
     convs, ok, notes = oc_managers.read_conversations(records=[host_row])
     assert ok["claude"] is True and not notes
     assert convs[eid]["numbers"] == ["363"]

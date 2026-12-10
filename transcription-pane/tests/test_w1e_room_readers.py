@@ -1028,3 +1028,164 @@ def test_E01_card_state_keeps_native_send_and_activity_facts_without_a_new_busy_
     if phase == "unknown":
         assert projected["phase"] == "unknown" and projected["maySend"] is False
         assert projected["liveState"]["activity"]["state"] == "unknown"
+
+
+# W1-F3 P7: the App's single-carrier Room projection and context gauges, on the locked P3b
+# Room._session_data contract. Room items are built as plain contract dicts (exactly the fields
+# Room.session returns); no Room, Store or producer is stubbed or replaced.
+
+
+def f3_context(backend, tokens=12345):
+    """One card/1.context payload exactly as Room._session_data carries it."""
+    return {'state': 'measured', 'generation': 1, 'occupancy_tokens': tokens,
+            'window_tokens': 200000, 'measured_at': T0, 'model': 'fixture model',
+            'message_id': 'message-1',
+            'source': 'neon_host' if backend == 'antigravity' else 'claude_host',
+            'reason': None, 'planning_reference': {'tokens': 150000},
+            'advisory': {'target_fraction': .8, 'fraction_used': tokens / 150000}}
+
+
+def f3_room_item(sid, backend, **fields):
+    """One Room._session_data item carrying every promoted field the App now consumes."""
+    item = {'id': sid, 'backend': 'antigravity' if backend == 'antigravity' else 'claude',
+            'state': 'open', 'phase': 'running', 'created': T0 - 10, 'recency': T0,
+            'title': sid, 'role': 'Manager', 'kind': 'manager', 'lifetime_class': 'manager',
+            'generation': 1,
+            'account': {'label': 'work', 'identity': 'u@x', 'epoch': 3, 'config_dir': '/secret'},
+            'manager_session': '[ap:MGR001]',
+            'display': {'cwd': '/fixture/project', 'actual_model': 'fixture model',
+                        'actual_effort': 'high', 'workflowy_ready': True},
+            'prompt_drift': ['override skipped', 'worker-only marker'],
+            'context': f3_context(backend)}
+    item.update(fields)
+    return item
+
+
+def test_F01_room_to_record_projects_the_promoted_session_facts():
+    from claude_live import ClaudeList
+
+    for backend, number in (('claude', 600), ('antigravity', 601)):
+        sid = execution(backend, number)
+        record = ClaudeList._room_to_record(f3_room_item(sid, backend))
+        assert record['execution_id'] == sid and record['generation'] == 1
+        assert record['account'] == {'label': 'work', 'identity': 'u@x', 'epoch': 3}
+        assert 'config_dir' not in record['account']
+        assert record['labels']['manager_session'] == '[ap:MGR001]'
+        assert {key: record[key] for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready')} == {
+            'cwd': '/fixture/project', 'actual_model': 'fixture model',
+            'actual_effort': 'high', 'workflowy_ready': True}
+        assert record['prompt_drift'] == ['override skipped', 'worker-only marker']
+        assert record['context'] == f3_context(backend)
+        # A Room that predates the promoted keys carries none of them, and a truthful 0 stays 0.
+        bare = ClaudeList._room_to_record({'id': sid, 'state': 'closed', 'phase': 'done'})
+        assert bare['generation'] == 0 and bare['account'] == {}
+        assert bare['prompt_drift'] is None and bare['context'] is None
+        assert 'manager_session' not in bare['labels']
+
+
+def test_F02_merge_room_host_keeps_room_facts_authoritative_over_a_stale_record(room_app):
+    facade, _ = room_app.facade()
+    listing = facade.claude_list
+    for backend, number in (('claude', 610), ('antigravity', 611)):
+        sid = execution(backend, number)
+        item = f3_room_item(sid, backend)
+        stale = {'execution_id': sid, 'backend': 'claude' if backend == 'claude' else 'antigravity',
+                 'generation': 0, 'account': {'label': 'old', 'config_dir': '/old'},
+                 'cwd': '/old', 'actual_model': 'old model', 'prompt_drift': None,
+                 'context': {'state': 'measured', 'occupancy_tokens': 999, 'window_tokens': 1000},
+                 'labels': {}}
+        merged = listing._merge_room_host(item, stale)
+        assert merged['generation'] == 1                      # never regressed to the stale 0
+        assert merged['account'] == {'label': 'work', 'identity': 'u@x', 'epoch': 3}
+        assert 'config_dir' not in merged['account']
+        assert merged['labels']['manager_session'] == '[ap:MGR001]'
+        assert merged['cwd'] == '/fixture/project' and merged['actual_model'] == 'fixture model'
+        assert merged['actual_effort'] == 'high' and merged['workflowy_ready'] is True
+        assert merged['prompt_drift'] == ['override skipped', 'worker-only marker']
+        assert merged['context'] == f3_context(backend)
+        # A Room row whose context key is present-but-absent clears the stale host figure.
+        assert listing._merge_room_host({**item, 'context': None}, stale)['context'] is None
+        # A Room that predates the promoted keys leaves the host record exactly as it stands.
+        legacy = listing._merge_room_host(
+            {'id': sid, 'state': 'open', 'phase': 'running', 'labels': {}},
+            {**stale, 'generation': 3,
+             'context': {'state': 'measured', 'occupancy_tokens': 7, 'window_tokens': 100}})
+        assert legacy['generation'] == 3 and legacy['context']['occupancy_tokens'] == 7
+    # Room's truthful generation 0 (a launch_failed row) is never replaced by a host record's number.
+    failed = listing._merge_room_host(
+        {'id': execution('claude', 612), 'state': 'closed', 'phase': 'done',
+         'generation': 0, 'labels': {}},
+        {'execution_id': execution('claude', 612), 'generation': 2, 'labels': {}})
+    assert failed['generation'] == 0
+
+
+def test_F03_card_projection_displaces_a_stale_base_context_and_retired_fields():
+    from claude_live import _card_to_record
+    from fixtures.w1_fixtures import make_card1
+
+    sid = execution('claude', 620)
+    card = make_card1(sid, phase='running', lifetime_class='manager', role='Manager', generation=1)
+    card['account'] = {'label': 'work', 'identity': 'u@x', 'epoch': 3, 'config_dir': '/secret'}
+    card['display'] = {'cwd': '/fixture/project', 'actual_model': 'fixture model',
+                       'actual_effort': 'high', 'workflowy_ready': True}
+    card['context'] = f3_context('claude')
+    base = {'generation': 1, 'context': {'ok': True, 'occupancy': 999},
+            'last_completed_model_call': {'generation': 1, 'usage': {'input_tokens': 999}},
+            'context_windows': {'fixture model': 999}, 'cwd': '/stale'}
+    projected = _card_to_record(card, base)
+    assert projected['context'] == card['context']
+    assert 'last_completed_model_call' not in projected and 'context_windows' not in projected
+    assert projected['account'] == {'label': 'work', 'identity': 'u@x', 'epoch': 3}
+    assert projected['cwd'] == '/fixture/project' and projected['actual_model'] == 'fixture model'
+    assert projected['actual_effort'] == 'high' and projected['workflowy_ready'] is True
+    # A card with no context clears the stale base copy rather than inheriting its figure.
+    assert _card_to_record({**card, 'context': None}, base)['context'] is None
+
+
+def test_F04_row_and_host_context_read_the_one_carrier_across_claude_and_neon(room_app):
+    facade, _ = room_app.facade()
+    for backend, number in (('claude', 630), ('antigravity', 631)):
+        sid = execution(backend, number)
+        record = {'execution_id': sid, 'generation': 1, 'context': f3_context(backend)}
+        assert facade._row_context(record) == {'tokens': 12345, 'window': 200000, 'at': T0}
+        readout = facade._host_context_readout(record, 1)
+        assert (readout['state'], readout['occupancy_tokens'], readout['window_tokens']) == (
+            'measured', 12345, 200000)
+        assert readout['measured_at'] == T0 and readout['model'] == 'fixture model'
+        assert readout['message_id'] == 'message-1'
+        assert readout['source'] == ('neon_host' if backend == 'antigravity' else 'claude_host')
+        assert readout['planning_reference'] == {'tokens': 150000}
+        assert readout['advisory'] == {'target_fraction': .8, 'fraction_used': 12345 / 150000}
+        # A bool or a non-integer occupancy is never a figure.
+        bogus = {**record, 'context': {**f3_context(backend), 'occupancy_tokens': True}}
+        assert facade._row_context(bogus) is None
+        assert facade._host_context_readout(bogus, 1)['state'] == 'unknown'
+        # Neon compaction: both gauges drop to an honest unknown carrying its own reason.
+        compacted = {**record, 'context': {**f3_context(backend), 'state': 'unknown',
+                                           'occupancy_tokens': None, 'measured_at': None,
+                                           'reason': 'context epoch advanced'}}
+        assert facade._row_context(compacted) is None
+        unknown = facade._host_context_readout(compacted, 1)
+        assert (unknown['state'], unknown['occupancy_tokens']) == ('unknown', None)
+        assert unknown['reason'] == 'context epoch advanced'
+        # A pruned or never-called row is the same honest unknown with the default reason.
+        pruned = {**record, 'context': None}
+        assert facade._row_context(pruned) is None
+        default = facade._host_context_readout(pruned, 1)
+        assert (default['state'], default['occupancy_tokens']) == ('unknown', None)
+        assert default['reason'] == 'no measured model call in current generation'
+        assert default['source'] == ('neon_host' if backend == 'antigravity' else 'claude_host')
+        # A context recorded for another generation is never borrowed.
+        assert facade._host_context_readout(record, 2)['state'] == 'unknown'
+
+
+def test_F05_host_row_fields_projects_numeric_and_ap_id_manager_sessions():
+    from claude_live import host_row_fields
+
+    sid = execution('claude', 640)
+    assert host_row_fields({'execution_id': sid, 'labels': {'manager_session': '376'}})['managerSession'] == '376'
+    assert host_row_fields({'execution_id': sid, 'labels': {'manager_session': '[ap:MGR001]'}})[
+        'managerSession'] == '[ap:MGR001]'
+    for bad in ('MGR001', '[ap:MGR 001]', '3762-x9', ''):
+        assert 'managerSession' not in host_row_fields({'execution_id': sid,
+                                                        'labels': {'manager_session': bad}})

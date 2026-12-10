@@ -1089,6 +1089,10 @@ def test_unreadable_named_earlier_record_fails_preflight(monkeypatch, tmp_path):
         return notes[handle]
 
     runtime = B.BookkeepingRuntime(SimpleNamespace(call=call, read_note=read_note))
+    # The offline Room seam WO-3 requires: this test's inventory must fail before any policy is asked.
+    runtime.room = SimpleNamespace(
+        program=lambda handle: {"ok": True, "data": {"kind": "full"}},
+        policy=lambda handle: {"ok": True, "data": {"kind": "full", "policy": {"profile": "minimal"}}})
     with pytest.raises(B.BookkeepingError) as error:
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
     assert error.value.code == "inventory_unreadable" and "[ap:GONE]" in str(error.value)

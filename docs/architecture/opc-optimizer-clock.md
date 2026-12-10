@@ -47,6 +47,14 @@ record status at `open_work=False`, `declared`). There is no `oc_meta.open_meta`
 ConductorState/`quick_state` allocator scan, no native host occupancy read and no
 state-file pass scan. An unreadable Room answer is `error`, never a guess.
 
+W1-F3 makes the fleet read and the policy read equally direct: `oc_optimizer.running_programs`
+runs in-process over SQLite with zero threads, `_bounded` and `ThreadPoolExecutor` are deleted,
+and a fresh host probe is the daemon-thread `oc_common.call_bounded` (a timed-out child raises
+`TimeoutError` and exits `0` in under two seconds without an `atexit` hang). `program_facts`
+also exposes `conductor.unknown_reason` (the four typed Room reasons), and `_records` reads the
+program's `kind`/`policy`/`stage_config_handle` through `Room.policy(P)` — no root policy
+fence, no seed StageConfiguration and no `quick_policy` fallback.
+
 ## The re-arm rule
 
 A clock pass starts with a snapshot of the work it assessed

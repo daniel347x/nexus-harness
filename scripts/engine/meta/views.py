@@ -230,6 +230,14 @@ class SessionView:
     # W1-F2b: the typed fork source its launch facts carry (``conductor`` for a Conductor's own fork); None otherwise.
     # Display consumers use it to keep a self-fork out of the Conductor slot without promoting or guessing.
     fork_source: str | None = None
+    # P3b: the card/1 facts Meta projects for display and the Switchboard, strictly additive. An OpenCode row's card
+    # carries no context group (``engine.meta.opencode.card_of``), so ``context`` is None there.
+    generation: int | None = None
+    account: dict | None = None
+    manager_session: str | None = None
+    display: dict | None = None
+    prompt_drift: list[str] | None = None
+    context: dict | None = None
 
 
 @dataclass(frozen=True)

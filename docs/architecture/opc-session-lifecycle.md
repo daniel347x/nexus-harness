@@ -108,6 +108,53 @@ passes through rather than locking out Managers, workers or operators. A known
 Conductor's false or unreadable hold always exits 5. Its own bound program supplies
 the hold scope, including new-root creation and self-resume before successor binding.
 
+## Single-carrier card facts (W1-F3)
+
+`session_card.card(...)` is the one author of `card/1`'s optional `display` and `context`
+fields, and `session_card.prompt_drift_of(card)` is the one reader of the launch's
+`prompt_drift`. `_context()` validates `CONTEXT_STATES`/`CONTEXT_SOURCES` and caps its
+deterministic JSON at `CONTEXT_MAX_BYTES = 512`; `card_writer._claude_context` sums input +
+cache read + cache creation (output excluded), while `_neon_context` projects Neon's report,
+forces `cache_creation = 0`, and flips compaction to `state = 'unknown'`. `lifecycle_state`
+is the 13-step orthogonal table: an alive or draining process reads `('open', None)` before
+any `ph == 'unknown'` check, and `_not_current` reads `(None, None)`. `may_close(mode='handover')`
+admits a retired Conductor's lingering waits, stale retired own turn and historically
+compacted pre-invocation receipts while an active non-retired turn stays protected.
+`catalog/cards.py:CARD_FORMAT = 5` makes the warm restart restage `card1.context`; the
+public `account` drops `config_dir` while an optional integer `epoch` survives, and a fault
+code `turn_interrupted_by_exit` joins the card vocabulary.
+
+```mermaid
+flowchart LR
+    subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
+        CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
+        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
+        NE_STORE -->|"fat sibling (host-internal)"| DIAG
+    end
+    subgraph CARD["Pure Single Carrier (session_card.py)"]
+        ADP_C["card_writer._claude_context"]
+        ADP_N["card_writer._neon_context"]
+        SC["session_card.card(..., context=None)<br/>_context() &lt;=512 B · prompt_drift_of()"]
+        CL_STORE --> ADP_C --> SC
+        NE_STORE --> ADP_N --> SC
+    end
+    subgraph ENGINE["Engine Room (store.py + meta + room)"]
+        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → META_KINDS 'session.context'<br/>(suppressed if seat.ended already fired for sid)"]
+        EV["engine_events<br/>'session.context' in oc_inbox_agent.RECORD_ONLY"]
+        RM["Room._session_data<br/>generation · account · display · prompt_drift · context"]
+        SC --> META --> EV
+        META --> RM
+    end
+    subgraph READERS["Zero-Fallback Consumers"]
+        APP["ClaudeList.follow(:1815–1925)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
+        SB["switchboard/checks.py:context_of<br/>reads card/1.context (Claude RPC DELETED)"]
+        CLI["oc_claude · oc_agy · oc_managers · oc_engage<br/>Room._session_data (neutral prompt_drift copy)"]
+        EV --> APP
+        RM --> APP & SB & CLI
+    end
+```
+
 ## Close, handover and release (W1-G)
 
 `engine/meta/closes.py` owns `meta.closes`, independent of the rebuildable index's

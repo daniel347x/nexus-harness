@@ -647,16 +647,14 @@ def test_standing_role_ladders_compile_without_changing_the_old_ladders(statemen
 
 def _demand_home(statements, source, section):
     """Install a section in one contract home, without touching other fields."""
-    if source == "stage_configuration":
-        statements["programs"]["[ap:P]"]["demand"] = {"source": source, "section": section}
-    elif source == "policy":
+    if source == "policy":
         statements["programs"]["[ap:P]"]["policy"]["demand"] = section
     else:
         statements["queue"]["entries"][0].pop("program", None)
         statements["queue"]["entries"][0]["demand"] = section
 
 
-@pytest.mark.parametrize("source", ["stage_configuration", "policy", "queue_entry"])
+@pytest.mark.parametrize("source", ["policy", "queue_entry"])
 def test_demand_each_home_resolves_exact_block(statements, agents, source):
     section = {"shape": "full", "cadence": "daily", "lines": {"possible_now": 2}, "work_left": {"pieces": 14}}
     _demand_home(statements, source, section)
@@ -699,7 +697,7 @@ def test_demand_word_overrides_shape_prior_but_not_conductor(statements, agents,
     assert demand["prior"] == {"d": word["d"], "d90": word["d90"], "conductor": 1.0, "label": word["label"]}
 
 
-@pytest.mark.parametrize("source", ["stage_configuration", "policy", "queue_entry"])
+@pytest.mark.parametrize("source", ["policy", "queue_entry"])
 def test_demand_f20_unreadable_is_today_plus_one_named_note(statements, agents, source):
     # Another valid program must still compile; unreadable demand is not a
     # whole-statements failure and must not alter existing compile rules.
@@ -716,21 +714,17 @@ def test_demand_f20_unreadable_is_today_plus_one_named_note(statements, agents, 
     assert p == baseline["programs"][0]
     assert result == baseline
     assert "fixture" in message and "cadence 'weekly'" in message and "planned as today" in message
-    assert {"stage_configuration": "StageConfiguration", "policy": "root policy",
-            "queue_entry": "queue entry"}[source] in message
+    assert {"policy": "program policy", "queue_entry": "queue entry"}[source] in message
 
 
-@pytest.mark.parametrize("first", ["stage_configuration", "policy"])
-def test_demand_first_present_home_governs_without_fallback(statements, agents, first):
+def test_demand_policy_home_governs_without_fallback(statements, agents):
     statements["queue"]["entries"][0]["demand"] = {"shape": "quick"}
-    if first == "stage_configuration":
-        _demand_home(statements, "policy", {"shape": "quick"})
-    _demand_home(statements, first, None)
+    _demand_home(statements, "policy", None)
     p = run(statements, agents)["programs"][0]
     assert "demand" not in p and p["notes"] == [p["demand_error"]]
-    assert ("StageConfiguration" if first == "stage_configuration" else "root policy") in p["demand_error"]
-    _demand_home(statements, first, {"shape": "full"})
-    assert run(statements, agents)["programs"][0]["demand"]["source"] == first
+    assert "program policy" in p["demand_error"]
+    _demand_home(statements, "policy", {"shape": "full"})
+    assert run(statements, agents)["programs"][0]["demand"]["source"] == "policy"
 
 
 @pytest.mark.parametrize("policy_present", [False, True])

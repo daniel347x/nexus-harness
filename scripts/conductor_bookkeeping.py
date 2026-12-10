@@ -2678,25 +2678,50 @@ def _state_edits(state, changes, removals=()):
     return edits, note
 
 
+def _program_is_quick(root, *, room=None) -> bool:
+    """Room's program kind decides quick or full; an unreadable or unknown Room fails closed, never the historical
+    authored record (which could misclassify a promoted full program). Tests inject ``runtime.room``."""
+    opened = None
+    if room is None:
+        from engine.room import Room
+        try:
+            opened = Room.open()
+        except Exception as error:  # noqa: BLE001 — no authority is a refusal, never a note heuristic
+            raise BookkeepingError(f"Room could not be opened to read the program kind: {error}",
+                                   code="state_invalid") from error
+        room = opened
+    try:
+        answer = room.program(root.get("ap_id") or root.get("id"))
+    except Exception as error:  # noqa: BLE001
+        raise BookkeepingError(f"Room could not read the program kind: {error}", code="state_invalid") from error
+    finally:
+        if opened is not None:
+            opened.store.close()
+    data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
+    kind = data.get("kind") if isinstance(data, dict) else None
+    if kind not in ("quick", "full"):
+        raise BookkeepingError("Room has no authoritative program kind.", code="state_invalid")
+    return kind == "quick"
+
+
 # @beacon[
 #   id=conductor-bookkeeping@state_adapter,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Select canonical ConductorState or the quick root state and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
+#   comment=Select canonical ConductorState or the quick root state through Room's authoritative program kind (an unreadable or unknown Room fails closed; the offline harness injects its Room seam) and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
 # ]
-def state_adapter(root, nodes):
+def state_adapter(root, nodes, *, room=None):
     """Select the existing state owner and retain its exact note/window for later edits."""
-    from oc_common import quick_policy
     from oc_registry import state_record
-    quick = quick_policy(root["note"])
-    if quick:
-        key, node, value, kind = "quick_state", root, quick[1], "quick"
+    is_quick = _program_is_quick(root, room=room)
+    if is_quick:
+        key, node, kind = "quick_state", root, "quick"
         _record(root["note"], key, required=True)
     else:
         record = state_record(root, nodes)
         _require(not record["error"] and record["node"] is not None,
                  record["error"] or "No canonical ConductorState was found.", code="state_invalid")
-        key, node, value, kind = "conductor_state", record["node"], record["state"], "full"
+        key, node, kind = "conductor_state", record["node"], "full"
         _record(node["note"], key, required=True)
     value = _record(node["note"], key, required=True)
     body, offset, key_node, value_node = _document(node["note"], key)
@@ -2706,8 +2731,8 @@ def state_adapter(root, nodes):
     return {"kind": kind, "key": key, "handle": node.get("ap_id") or node["id"], "id": node["id"],
             "name": node["name"], "note": node["note"], "value": copy.deepcopy(value),
             "window": window, "window_start": start, "window_end": end,
-            "bytes": len((window if quick else node["note"]).encode("utf-8")),
-            "basis": "quick_state source window UTF-8" if quick else "ConductorState note UTF-8"}
+            "bytes": len((window if is_quick else node["note"]).encode("utf-8")),
+            "basis": "quick_state source window UTF-8" if is_quick else "ConductorState note UTF-8"}
 
 
 # @beacon[
@@ -2902,32 +2927,55 @@ async def _context(program, runtime):
     """Read current root/state and complete registry using their existing owners."""
     from oc_registry import read_registry
     wf = runtime.wf
-    root_name, root_note = await wf.read_note(program)
-    tree = await _await(runtime.inventory(program))
-    t = _Tree(tree)
-    root = {**t.root, "name": root_name, "note": root_note}
-    t.index.rows[root["id"]].update(root)
+    room = getattr(runtime, "room", None)
+    opened = None
+    if room is None:
+        from engine.room import Room
+        try:
+            opened = Room.open()
+        except Exception as error:  # noqa: BLE001 — Room is the one authority: no Room, no context
+            raise BookkeepingError(f"Room could not be opened for {program}: {error}", code="state_invalid") from error
+        room = opened
     try:
-        interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
-    except Exception as error:
-        raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
-    state = state_adapter(root, t.nodes)
-    if state["kind"] == "full":
-        name, note = await wf.read_note(state["handle"])
-        target = t.index.rows[state["id"]]
-        target.update(name=name, note=note)
-        state = state_adapter(root, t.nodes)
-    from oc_common import quick_policy
-    quick = quick_policy(root_note)
-    policy = quick[0] if quick else _record(root_note, "policy")
-    if not policy:
-        handle = state["value"].get("stage_configuration")
-        _require(handle, "The current StageConfiguration is not named.", code="state_invalid")
-        _, policy_note = await wf.read_note(handle)
-        policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
-    _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
-    return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
-            "interface": interface, "registry": registry}
+        root_name, root_note = await wf.read_note(program)
+        tree = await _await(runtime.inventory(program))
+        t = _Tree(tree)
+        root = {**t.root, "name": root_name, "note": root_note}
+        t.index.rows[root["id"]].update(root)
+        try:
+            interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
+        except Exception as error:
+            raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
+        state = state_adapter(root, t.nodes, room=room)
+        if state["kind"] == "full":
+            name, note = await wf.read_note(state["handle"])
+            target = t.index.rows[state["id"]]
+            target.update(name=name, note=note)
+            state = state_adapter(root, t.nodes, room=room)
+        # W1-F3 §6.1.4: Room is the one live policy authority. A failed or unknown Room read fails closed; there is
+        # no private StageConfiguration read and no authored root-stub fallback left in production.
+        answer = await asyncio.to_thread(room.policy, program)
+        data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
+        policy = data.get("policy") if isinstance(data, dict) else None
+        if not (isinstance(answer, dict) and answer.get("ok") and isinstance(policy, dict)):
+            error = answer.get("error") if isinstance(answer, dict) else None
+            if isinstance(error, dict):
+                reason = error.get("message")
+            elif isinstance(error, (tuple, list)) and len(error) > 1:
+                reason = error[1]
+            else:
+                reason = None
+            reason = (reason or (data.get("policy_last_error") if isinstance(data, dict) else None)
+                      or (data.get("policy_coverage") if isinstance(data, dict) else None)
+                      or "program policy is unavailable")
+            raise BookkeepingError(f"The program policy is not authoritative: {reason}", code="state_invalid")
+        return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
+                "policy_source": data.get("policy_source"),
+                "stage_config_handle": data.get("stage_config_handle"),
+                "interface": interface, "registry": registry}
+    finally:
+        if opened is not None:
+            opened.store.close()
 
 
 def _cast_rows(cast):
@@ -3451,7 +3499,9 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
                if k not in state["value"] or state["value"][k] != v}
     removals = set(state["value"]) - state_plan["after"].keys()
     state_plan["edits"], state_plan["note_after"] = _state_edits(state, changes, removals)
-    after_state = state_adapter({**context["root"], "note": state_plan["note_after"]}, context["tree"]["nodes"]) if state["kind"] == "quick" else {
+    after_state = state_adapter({**context["root"], "note": state_plan["note_after"]},
+                                context["tree"]["nodes"],
+                                room=getattr(runtime, "room", None)) if state["kind"] == "quick" else {
         "bytes": len(state_plan["note_after"].encode("utf-8"))}
     card = ({"progress": request["card"]["progress"]} if "progress" in request["card"] else {}) if (
         request["occasion"] == "handoff") else copy.deepcopy(request["card"])
@@ -5676,11 +5726,35 @@ async def _saved_step(page, *, runtime):
     return candidates[0] if candidates else None
 
 
+async def _cleanup_superseded_root_stub(plan, runtime) -> None:
+    """Strip a superseded root policy stub once a distinct StageConfiguration is the live authority (best effort)."""
+    state = plan.get("state") or {}
+    if state.get("kind") != "full":
+        return
+    stage_config = (state.get("value") or {}).get("stage_configuration")
+    if not stage_config:
+        return
+    from oc_common import ap_core
+    program = plan["program"]
+    config = ap_core(str(stage_config))
+    if not config or config == ap_core(program):
+        return
+    context = plan.get("context") or {}
+    if context.get("policy_source") != "stage_config" or ap_core(str(context.get("stage_config_handle") or "")) != config:
+        return
+    import oc_policy
+    try:
+        await oc_policy.cleanup_superseded_root_stub(runtime.wf, program, str(stage_config))
+    except Exception as error:  # noqa: BLE001 — the operation's receipt stands; the keeper retries the stub
+        print(f"⚠️ the superseded root policy stub waits for the keeper: {' '.join(str(error).split())[:160]}",
+              file=sys.stderr)
+
+
 # @beacon[
 #   id=conductor-bookkeeping@execute_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. A Conductor that no longer holds the plan's program is refused before the first effect. Freeze only the final exact receipt and then cut its full input to identity; never freeze the return page or human child or decide work.,
+#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. A Conductor that no longer holds the plan's program is refused before the first effect. Strip a superseded root policy stub once a distinct StageConfiguration is the live authority, then freeze only the final exact receipt and cut its full input to identity; never freeze the return page or human child or decide work.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Replay a finished receipt, or resume the full plan and cut it after final publication."""
@@ -5707,6 +5781,7 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                              "The submitted page changed before effects; plan the current operation.", code="input_conflict")
                     journal.step("check", "completed")
                     journal.recovered("check")
+                await _cleanup_superseded_root_stub(plan, runtime)
                 await publish_receipt(journal, runtime=runtime, create_only=True)
                 if journal.data["steps"].get("socket", {}).get("status") != "completed":
                     journal.step("socket", "in progress")
@@ -5770,7 +5845,9 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
                              code="records_invalid", step="card and parse")
                     _, note = await runtime.wf.read_note(plan["state"]["handle"])
-                    state = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+                    state = state_adapter({**plan["context"]["root"], "note": note},
+                                          plan["context"]["tree"]["nodes"],
+                                          room=getattr(runtime, "room", None)) if (
                         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
                     journal.data.update(state_handle=plan["state"]["handle"], state_bytes_after=state["bytes"],
                                         state_bytes_basis=plan["state"]["basis"], state_bytes_measured_at=_clock(runtime))
@@ -6052,7 +6129,9 @@ async def _handoff_baton(journal, *, runtime):
     desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
     await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
     _, note = await runtime.wf.read_note(plan["state"]["handle"])
-    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+    measured = state_adapter({**plan["context"]["root"], "note": note},
+                             plan["context"]["tree"]["nodes"],
+                             room=getattr(runtime, "room", None)) if (
         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
     journal.data["sizes"] = copy.deepcopy(plan["sizes"])
     journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")
@@ -6275,7 +6354,7 @@ async def _handoff_mutation_section(journal, step):
 #   id=conductor-bookkeeping@execute_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. A Conductor that no longer holds the program is refused before the stop, the tidy or a seated successor. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
+#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. A Conductor that no longer holds the program is refused before the stop, the tidy or a seated successor, and a superseded root policy stub is stripped once a distinct StageConfiguration is live. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
 # ]
 async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
     """Replay a finished stop, or resume its full input through the final receipt and cut."""
@@ -6307,6 +6386,7 @@ async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
                         _require(_digest(note) == plan["export"]["sha256"],
                                  "The state changed after preflight; preserve the live note and reconcile this plan.",
                                  code="state_conflict", step="export", outcome="unknown")
+                        await _cleanup_superseded_root_stub(plan, runtime)
                         journal.data["export"] = copy.deepcopy(plan["export"])
                         journal.save()
                         await publish_receipt(journal, runtime=runtime, create_only=True)

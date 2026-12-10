@@ -328,6 +328,58 @@ back off to 60 s; `Runtime.backfill_tick` publishes marks kept across restarts.
 answering the stored `state`.
 P2 H2.3's close instead answers `card/1`, `closed`, `timed_out` and `close`, with no full `state`.
 
+### W1-F3 single-carrier card facts
+
+`agy_context.KNOWN_TERMINAL_STATUSES` (from `config/native_surface.toml`) admits `DONE`,
+`ERROR`, `INVALID` and `CANCELED` rows across every step type without fabricating `DONE`;
+occupancy, `context_epoch` and delivery consumption still require `DONE`. An unrecognized
+`step_status` travels BOTH live (`Transcript.observe` → `native_register.observe(...,
+effect='observation_blocked')`) and observer-first (`ObservedTranscript.native_register is
+None` → `Runtime.apply_frame`), preserving the committed prefix with
+`unrecognized_step` persisted and `continuity_lost=False`. The pre-upgrade turn window is
+reconstructed from the hook cursor and `agy_events.time`; the receipt-bound CHECKPOINT
+exclusion fails closed on a missing/untyped `mid`, `r`, `native_before_step`, `accepted_at`
+or `turn_started_at` and never fabricates `receipt['consumed'] = True`. `Runtime.close` and
+`close_task.terminal` clear `own_turn = 'idle'` (stamping `turn_interrupted_by_exit` only on
+a non-admitted exit), `Runtime.hook`/`Native.send` stamp `turn_started_at`,
+`turn_context_epoch` and `receipt['context_epoch']`, and `Runtime._warm_backfill_slice`
+marks every non-forgotten `b.card=1` row missing `card1.context` for restaging regardless
+of `owner`. `card_body` keeps the fat `agy_cards.body['context']` strictly host-internal for
+`mcp_context_context_status`, `oc_agy --diagnostics` and the explicit host-fresh
+`oc_ask.agy_context_report`, while `card1.context` (≤ 512 B), `display` and the public
+`account` come from `card_writer.neon_card` and `session_card.card`.
+
+```mermaid
+flowchart LR
+    subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
+        CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
+        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
+        NE_STORE -->|"fat sibling (host-internal)"| DIAG
+    end
+    subgraph CARD["Pure Single Carrier (session_card.py)"]
+        ADP_C["card_writer._claude_context"]
+        ADP_N["card_writer._neon_context"]
+        SC["session_card.card(..., context=None)<br/>_context() &lt;=512 B · prompt_drift_of()"]
+        CL_STORE --> ADP_C --> SC
+        NE_STORE --> ADP_N --> SC
+    end
+    subgraph ENGINE["Engine Room (store.py + meta + room)"]
+        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → META_KINDS 'session.context'<br/>(suppressed if seat.ended already fired for sid)"]
+        EV["engine_events<br/>'session.context' in oc_inbox_agent.RECORD_ONLY"]
+        RM["Room._session_data<br/>generation · account · display · prompt_drift · context"]
+        SC --> META --> EV
+        META --> RM
+    end
+    subgraph READERS["Zero-Fallback Consumers"]
+        APP["ClaudeList.follow(:1815–1925)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
+        SB["switchboard/checks.py:context_of<br/>reads card/1.context (Claude RPC DELETED)"]
+        CLI["oc_claude · oc_agy · oc_managers · oc_engage<br/>Room._session_data (neutral prompt_drift copy)"]
+        EV --> APP
+        RM --> APP & SB & CLI
+    end
+```
+
 The context report is computed in `card_body` at publication, not stored with the
 execution record: the Conductor's ruling (DECISION [ap:MBACWL] item 1), a named deviation
 from §5.5/§5.6. It reads the newest completed current-generation model invocation through

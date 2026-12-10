@@ -119,21 +119,23 @@ DEMAND_LANGUAGE = {
 #   id=oc-allocator-compile@resolve_demand,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Resolves the first present demand home with exact grammar and fixed table priors; unreadable sections return one named note without fallback or a compile refusal.,
+#   comment=Resolves the one policy demand home (then a rooted queue entry) with exact grammar and fixed table priors; the retired stage_configuration split home is never consulted, and unreadable sections return one named note without fallback or a compile refusal.,
 # ]
 def resolve_demand(data, entry, words):
     """Resolve A0 §4 into (block, error), neither deriving nor changing inputs.
 
-    Presence is key existence, not truthiness. Rooted queue entries are not
-    homes, even when the ordinary policy inheritance uses the queue entry.
-    A malformed first home keeps today's plan, never a later home's section.
+    Presence is key existence, not truthiness. Policy's demand is the one
+    authoritative home; the retired stage_configuration split home is never
+    consulted. Rooted queue entries are not homes, even when the ordinary
+    policy inheritance uses the queue entry. A malformed first home keeps
+    today's plan, never a later home's section.
     """
-    policy = data.get("policy") or {}
-    if "demand" in data:
-        source, section, home = "stage_configuration", data["demand"]["section"], "StageConfiguration"
-    elif "demand" in policy:
-        source, section, home = "policy", policy["demand"], "root policy"
-    elif not entry.get("program") and "demand" in entry:
+    if isinstance(entry, dict) and "policy" in entry and (not isinstance(data, dict) or "policy" not in data):
+        data, entry = entry, data
+    policy = (data.get("policy") if isinstance(data, dict) else None) or {}
+    if "demand" in policy:
+        source, section, home = "policy", policy["demand"], "program policy"
+    elif isinstance(entry, dict) and not entry.get("program") and "demand" in entry:
         source, section, home = "queue_entry", entry["demand"], "queue entry"
     else:
         return None, None

@@ -676,9 +676,10 @@ def _consolidation_list(records, candidates, selected):
 #   id=oc-view-story@select_sources,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the seed's StageConfiguration, guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
+#   comment=Selects whole reports Ledger decisions actual quick legs, the consolidators' records (every FINAL and each open scope's current PREFIX, whole and guaranteed, in history order beside its scope; a superseded PREFIX is left out with its reason) and a full program's leg Results (every in-program prog-result socket's Result section, whole and guaranteed like a report, in history order beside its Conductor; the prompt above it stays a soft working note) with measured coverage and the consolidations and legs lists the table of contents describes; the current overlays are the live plan, scope, Ledger, ConductorState (the root's direct child carrying that record) and the live StageConfiguration (Room's stage_config_handle when the caller passes policy_data, else the live ConductorState's record), guaranteed; an earlier-record, archived, outside or completed plan/scope/Ledger is guaranteed history labelled not current, every other ConductorState copy soft history, Dan's Authorization (by title) guaranteed history; each selected block gets its id (B0001 …, the changes file C…), the first field of its heading; its orientation is the one frame every reader gets first (frame_text: the 📇 card whole, its Result and Owed a dated snapshot, then the SkyView, current Briefs and a quick assignment); a delta carries only records changed since the base cut (orientation and overlays only when they changed, the card always) and re-offers changes a gathered delta skipped; program inventory membership or explicit registry and actual-job ownership permits cadence while unrelated outside context and orientation exceptions remain distinct; the untagged Conductor sessions archive fixture is never selected as a soft working note, since the interface it backs already carries every row; the boom's 🧾 Answer nodes and anything under them are never selected or counted as changes (without_answers).,
 # ]
-def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B"):
+def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False, sessions=None, block_prefix="B",
+                   program_kind=None, policy_data=None):
     """Select an ordinary full/delta bundle from complete normalized self-note rows.
 
     This is the public fixture seam. No hint, clock, I/O, native-session survival
@@ -695,9 +696,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     The current record overlays are the program's live ones: a plan, scope, Ledger or ConductorState from an
     earlier-record Dock, an archive or outside the program (or a completed plan or scope) is history, labelled not
     current; the one live ConductorState is the root's direct child carrying that record, every other copy soft
-    history. The seed's StageConfiguration is a guaranteed overlay, Dan's Authorization guaranteed history. Each
-    selected item gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the
-    first field of its heading.
+    history. The live StageConfiguration is a guaranteed overlay (Room's stage_config_handle when the caller passes
+    policy_data; else the live ConductorState's record), Dan's Authorization guaranteed history. Each selected item
+    gets its block id (``block_prefix`` B, the changes file's C, then 0001 … in packet order), the first field of
+    its heading.
     """
     rows = [row for row in without_answers(rows) if not _registry_fixture(row)]
     rows = [inventory_row(dict(row), order) for order, row in enumerate(rows)]
@@ -720,7 +722,13 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         quick = parsed.get("quick_state") if isinstance(parsed.get("quick_state"), dict) else {}
     index, candidates, represented, missing = HandleIndex(rows), [], set(), []
     classes = {row["id"]: _class(row) for row in rows}
-    full_program = not (policy.get("job") or quick or policy.get("profile") == "quick")
+    if program_kind in ("full", "quick"):
+        kind = program_kind
+    elif isinstance(policy_data, dict) and policy_data.get("kind") in ("full", "quick"):
+        kind = policy_data["kind"]
+    else:
+        kind = "quick" if policy.get("profile") == "quick" else "full"
+    full_program = (kind == "full")
     if full_program:
         # A full program's worker sockets carry prog-result: each in-program one is a leg whose Result section is
         # guaranteed history, never an invented quick-leg history before -001. One outside the program is context.
@@ -730,7 +738,6 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
     current_briefs = set(newest.get("briefs") or [])
     skyview = _record_handle(seed.get("skyview"))
-    stage_handle = _record_handle(seed.get("stage_configuration"))
     seed_ids = {hit["id"] for key in ("master_spec", "masterspec", "ledger", "conductor_state")
                 if (handle := _record_handle(seed.get(key))) and (hit := index.resolve(handle))}
     # The one live ConductorState (MasterSpec §9.2, oc_registry.state_record): the root's program_interface.state
@@ -738,6 +745,10 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     live_state = ((state_record(root, rows)["node"] or {}).get("id")) if root else None
     # Read by reference, a record is current only when the seed or the live ConductorState declares it.
     live_record = _block(index.rows[live_state].get("note"), "conductor_state") if live_state in index.rows else {}
+    # Room's stage_config_handle is the live authority; without it the live ConductorState names it. The root's
+    # program_interface seed is history and is never re-promoted to the active StageConfiguration.
+    stage_handle = (_record_handle(policy_data.get("stage_config_handle")) if isinstance(policy_data, dict)
+                    else _record_handle(live_record.get("stage_configuration")))
     declared = seed_ids | {hit["id"] for key in ("master_spec", "ledger") for handle in _references(live_record.get(key))
                            if (hit := index.resolve(handle))}
 
@@ -797,7 +808,8 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
         reference(skyview, "skyview", "orientation")
     for handle in newest.get("briefs") or []:
         reference(handle, "brief", "orientation", number=newest["number"], attribution="current Brief")
-    job_handle = _record_handle(policy.get("job"))
+    job_handle = (_record_handle(((policy_data or {}).get("policy") or policy).get("job"))
+                  if not full_program else "")
     job = index.resolve(job_handle) if job_handle else None
     if job:
         split = RESULT.search(job.get("note") or "")
@@ -1080,14 +1092,14 @@ def select_sources(rows, interface, *, card=None, previous_cut=None, delta=False
     qualifications = []
     if not registry:
         qualifications.append("No numeric Conductor registry; legacy/quick history is reconstructed from the observed records.")
-    elif not reported and not policy.get("profile") == "quick":
+    elif not reported and full_program:
         qualifications.append("No registry report pointers; available scopes, decisions and results provide the historical fallback.")
     result = {"program": (root or {}).get("id"), "handle": (root or {}).get("ap_id") or (root or {}).get("id"),
             "title": (root or {}).get("title") or "", "items": selected, "inventory": inventory,
             "cut": {"nodes": versions, "messages": {}}, "purposeFingerprint": purpose_fingerprint,
             "watermark": watermark, "reportVersions": report_versions, "measurements": measurements,
             "coverage": {"status": "partial" if missing else "complete", "trimmed": bool(omitted or any(not item["full"] for item in selected)),
-                         "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if policy.get("profile") == "quick" else None,
+                         "missing": missing, "omissions": omitted}, "registry": registry, "quick": quick if not full_program else None,
             "changed": changed, "selectionTargetTokens": target, "policy": POLICY, "qualifications": qualifications,
             "legs": legs, "consolidations": finals, **sections}
     result["measurements"]["purpose"] = {key: {"items": int(bool(purpose_card)), **_measure(card_text(card, ("purpose",)))}
@@ -1870,7 +1882,22 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
                 rows.append(extra)
                 seen.add(extra["id"])
         index = HandleIndex(rows)
-    result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions)
+    program_kind = policy_data = None
+    try:
+        from engine.room import Room
+
+        def read_room():
+            room = Room.open()
+            try:
+                kind = (room.program(program, index_only=True).get("data") or {}).get("kind")
+                return kind, room.policy(program).get("data") or {}
+            finally:
+                room.store.close()
+        program_kind, policy_data = await asyncio.to_thread(read_room)
+    except Exception:  # noqa: BLE001 — an offline fixture keeps the note-only selection
+        program_kind = policy_data = None
+    result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions,
+                            program_kind=program_kind, policy_data=policy_data)
     result["handle"] = result.get("handle") or program
     result["coverage"]["missing"].extend(missing)
     if left_out:  # the archived subtrees the live-only read left out, named (Source qualifications: Deliberate omission)
@@ -1889,7 +1916,7 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
         result["qualifications"].extend(earlier_notes)
     if changes_cut is not None:
         changes = select_sources(rows, interface, card=card, previous_cut=changes_cut, delta=True, sessions=sessions,
-                                 block_prefix="C")
+                                 block_prefix="C", program_kind=program_kind, policy_data=policy_data)
         changes["handle"] = result["handle"]
         changes["coverage"]["missing"].extend(missing)
         result["changes"] = _finalize(changes)

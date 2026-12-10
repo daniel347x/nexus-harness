@@ -227,6 +227,71 @@ def test_extracted_parser_is_read_only(monkeypatch):
                            "[ap:S]", "--program", "[ap:P]", "--no-wait"]}, {})["owner"] == "seat"
 
 
+class _FixtureRoom:
+    """The offline Room seam for the bookkeeping harnesses: a named program's kind and policy come from the
+    fixtures' own notes through the production resolver, exactly what the reader now takes from Room. Only test
+    runtimes carry one; ``BookkeepingRuntime`` opens the real Room and fails closed."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    def _root(self, handle):
+        notes = self.runtime.notes
+        if handle in notes:
+            return notes[handle][1]
+        for _name, note in notes.values():          # a renamed fixture root (ProgramRuntime) still answers
+            if "program_interface" in note or "quick_state:" in note:
+                return note
+        raise KeyError(handle)
+
+    def _note(self, handle):
+        notes = self.runtime.notes
+        if handle in notes:
+            return notes[handle][1]
+        for name, note in notes.values():
+            if name.startswith(str(handle)):
+                return note
+        raise KeyError(handle)
+
+    def _resolved(self, handle):
+        from engine.meta import policy as authority
+        from oc_common import extract_yaml_block
+        root_note = self._root(handle)
+        interface = (extract_yaml_block(root_note, "program_interface") or {}).get("program_interface") or {}
+        state_handle = interface.get("state") if isinstance(interface, dict) else None
+        conductor_state = None
+        if state_handle:
+            try:
+                block = extract_yaml_block(self._note(str(state_handle)), "conductor_state") or {}
+            except KeyError:
+                block = {}
+            conductor_state = block.get("conductor_state") if isinstance(block.get("conductor_state"), dict) else None
+        stage_config = conductor_state.get("stage_configuration") if isinstance(conductor_state, dict) else None
+        stage_config_note = None
+        if stage_config:
+            try:
+                stage_config_note = self._note(str(stage_config))
+            except KeyError:
+                stage_config_note = None
+        return authority.resolve_policy_docs(
+            program_handle=handle, root_note=root_note, conductor_state_doc=conductor_state,
+            stage_config_handle=str(stage_config) if stage_config else None,
+            stage_config_note=stage_config_note)
+
+    def program(self, handle):
+        resolved = self._resolved(handle)
+        return {"ok": resolved.get("policy_coverage") == "ok",
+                "data": {"kind": resolved.get("kind"),
+                         "policy": resolved.get("policy"),
+                         "policy_source": resolved.get("policy_source"),
+                         "stage_config_handle": resolved.get("stage_config_handle"),
+                         "policy_coverage": resolved.get("policy_coverage"),
+                         "policy_last_error": resolved.get("policy_last_error")}}
+
+    def policy(self, handle):
+        return self.program(handle)
+
+
 class ReadRuntime:
     """The real state/registry parsers consume these deterministic live read boundaries."""
     def __init__(self, *, quick=False, cast=None):
@@ -252,6 +317,7 @@ class ReadRuntime:
                       "[ap:OLD]": ("[ap:OLD] ⚖️ RESULT · Leg 1", "The old report.")}
         self.writes = []
         self.wf = self
+        self.room = _FixtureRoom(self)
 
     async def read_note(self, handle):
         return self.notes[handle]

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import json
 import os
 import re
@@ -125,17 +126,43 @@ def claude_status(record: dict) -> tuple[str, bool | None]:
     return (f"idle ({len(tasks)} background task(s))" if tasks else "idle"), False
 
 
-def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | None, active_at) -> dict:
+def conversation(cid: str, backend: str, scope: dict, status: str, busy: bool | None, active_at,
+                 *, room_item: dict | None = None) -> dict:
+    item = room_item or {}
     return {"id": cid, "backend": backend, "numbers": sorted({n for n in map(norm, scope["numbers"]) if n}),
-            "title": scope.get("title") or "", "status": status, "busy": busy, "active_at": active_at}
+            "title": scope.get("title") or "", "status": status, "busy": busy, "active_at": active_at,
+            "prompt_drift": (list(item["prompt_drift"])
+                             if isinstance(item.get("prompt_drift"), (list, tuple)) else None),
+            "context": copy.deepcopy(item["context"]) if isinstance(item.get("context"), dict) else None}
 
 
 # @beacon[
 #   id=opc-manager@read_conversations,
 #   slice_labels=opc-manager,opc-room-api,
 #   kind=ast,
-#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), joining native host records, typed SessionNames and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
+#   comment=Acquire canonical 3-backend session identity and state through paged Room.sessions (plus Room.session for cold exact IDs), carrying Room._session_data prompt_drift and context onto each conversation, joining native host records, typed SessionNames and OpenCode metadata by exact SID while keeping per-backend coverage honest; worker forks never enter the directory and unavailable Room coverage never restores native lifecycle.,
 # ]
+def _opened_room():
+    """A read-only Room over the existing store, closed after the caller's block.
+
+    App readers enter through Room.open so a test's own Room.open injection is honored;
+    production still reads Store.reader and never opens the live Meta feeds here."""
+    from contextlib import contextmanager
+    from engine.room import Room
+
+    @contextmanager
+    def opened():
+        room = Room.open()
+        try:
+            yield room
+        finally:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001 — a reader its owner already closed
+                pass
+    return opened()
+
+
 def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], list[str]]:
     """Manager inventory backed by canonical Room state plus exact-SID native Manager labels; `records` supplies Claude rows."""
     import oc_backend
@@ -193,7 +220,7 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
         return False
 
     try:
-        with oc_meta.open_room() as room:
+        with _opened_room() as room:
             room_rows, room_pages = oc_meta._room_pages(lambda cursor: room.sessions(cursor=cursor))
             room_by_id = {r["id"]: r for r in room_rows if r.get("id")}
             typed_cov = oc_meta._room_typed_coverage(room, room_pages, listing=True)
@@ -232,7 +259,8 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
                         r_item = _ensure_room_item(eid)
                         active_at = r.get("last_activity_at") or r.get("first_launched_at") or (
                             (r_item or {}).get("recency") or (r_item or {}).get("created"))
-                        convs[eid] = conversation(eid, "claude", scope, *_project_claude(r_item, r), active_at)
+                        convs[eid] = conversation(eid, "claude", scope, *_project_claude(r_item, r), active_at,
+                                                  room_item=r_item)
                     ok["claude"] = True
                 except (oc_backend.SeatError, OSError, HostError) as e:
                     notes.append(f"Claude host UNKNOWN ({str(e).splitlines()[0][:120]}): Claude Manager conversations not listed")
@@ -250,7 +278,8 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
                         r_item = _ensure_room_item(eid)
                         active_at = r.get("recency") or r.get("created") or (
                             (r_item or {}).get("recency") or (r_item or {}).get("created"))
-                        convs[eid] = conversation(eid, "antigravity", scope, *_project_agy(r_item), active_at)
+                        convs[eid] = conversation(eid, "antigravity", scope, *_project_agy(r_item), active_at,
+                                                  room_item=r_item)
                     ok["antigravity"] = True
                 except (oc_backend.SeatError, OSError, HostError, ValueError) as e:
                     notes.append(f"Antigravity host UNKNOWN ({str(e).splitlines()[0][:120]}): native Manager conversations not listed")
@@ -274,7 +303,7 @@ def read_conversations(records=None) -> tuple[dict[str, dict], dict[str, bool], 
                             (r_item or {}).get("recency") or (r_item or {}).get("created") or None)
                         convs[sid] = conversation(sid, "opencode", scope,
                                                   {True: "busy", False: "idle"}.get(busy, "busy/idle UNKNOWN"),
-                                                  busy, active_at)
+                                                  busy, active_at, room_item=r_item)
                     ok["opencode"] = True
                 except Exception as e:  # noqa: BLE001 — an unreadable backend is not an empty one
                     notes.append(f"OpenCode sessions UNKNOWN ({str(e)[:120]}): OpenCode Manager conversations not listed")
@@ -1050,6 +1079,15 @@ def describe(conv: dict | None) -> str:
     return f"{conv['id']} ({backend.get(conv['backend'], conv['backend'])}) · {conv['status']}"
 
 
+def _drift_line(conv: dict | None) -> str | None:
+    """The neutral DOCTRINE DRIFT warning Room carries on one Manager conversation, or None."""
+    drift = (conv or {}).get("prompt_drift")
+    if isinstance(drift, (list, tuple)) and drift:
+        return ("  ⚠️  DOCTRINE DRIFT at launch (skipped prompt overrides or worker-only marker faults): "
+                + ", ".join(str(x) for x in drift))
+    return None
+
+
 def role_of(who: dict) -> str:
     """classify's answer in words."""
     return {("primary", "current"): "the current primary", ("primary", "older"): "an older primary",
@@ -1090,7 +1128,7 @@ def you_line(state: dict) -> str:
 #   id=oc-managers@render,
 #   slice_labels=opc-basic,opc-addressing,
 #   kind=ast,
-#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles). Standing lines print reusable role addresses (role:allocator, role:inbox, role:<name>) beside holder titles via oc_allocator_agent.line / oc_inbox_agent.line.,
+#   comment=Renders `oc.sh managers` summary text (Current Manager, Sub-sessions, Programs ask, Watch, Allocator, Inbox, other standing roles), surfacing Room's neutral DOCTRINE DRIFT warning under any Manager conversation whose prompt_drift is non-empty. Standing lines print reusable role addresses (role:allocator, role:inbox, role:<name>) beside holder titles via oc_allocator_agent.line / oc_inbox_agent.line.,
 # ]
 def render(state: dict) -> str:
     lines = []
@@ -1101,6 +1139,8 @@ def render(state: dict) -> str:
     if primary:
         lines.append(f"Current Manager: Manager-Session-{primary['id']} · Dock {(primary['dock'] or '?')[:8]} · "
                      f"{describe(primary['conversation'])}")
+        if dline := _drift_line(primary.get("conversation")):
+            lines.append(dline)
     else:
         lines.append("Current Manager: UNKNOWN")
     subs = [s for s in state["sessions"] if s["kind"] == "sub"]
@@ -1111,6 +1151,8 @@ def render(state: dict) -> str:
         watch = f" · 🔭 watch (#{WATCH_TAG})" if s.get("watch") else ""
         lines.append(f"  {mark} {s['id']}  of {s['parent']} · page {s['page']} · {describe(s['conversation'])}{topic}"
                      f"{watch}")
+        if dline := _drift_line(s.get("conversation")):
+            lines.append("  " + dline)
     ask = state.get("programs_ask") or current_target(state)
     if ask.get("kind") == "inbox":
         lines.append(f"Programs ask: {ask['how']} · {describe(ask['conversation'])} (bare `oc.sh steer --manager`; "
