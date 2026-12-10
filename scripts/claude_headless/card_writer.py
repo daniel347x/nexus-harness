@@ -50,7 +50,7 @@ def _forgotten(record):
 #   id=opc@card_writer.claude_card,
 #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The one Claude card/1 writer from stored facts: preserve settlement and consumed-input parity, keep background waits idle after the primary turn ends, and add has_run_dir to launch_failed faults so lifecycle distinguishes unspawned failures from resumable generations.,
+#   comment=Publish Claude card/1 from stored settlement and consumed-input facts, preserving background waits, failed-launch provenance and the force-close latch. Carry exact generation release and previous checklists through Meta so Close reconciles without another host RPC.,
 # ]
 def claude_card(record, *, live):
     """``card/1`` for one Claude session record. ``live`` is the Catalog's live fields, ``(resident, settled_at,
@@ -68,7 +68,9 @@ def claude_card(record, *, live):
     ``turn.boundary_at`` carries the record's ``last_activity_at``; its monotonic
     stamp (the session's ``seen_at``, never stored) is not on the record. A process this card says is alive reads
     ``unknown`` when it is not resident; ``session_card.from_claude_row`` applies the same rule to the live column at
-    read time. Launch failures carry additive ``has_run_dir`` evidence; launch blocks keep their existing detail."""
+    read time. Launch failures carry additive ``has_run_dir`` evidence; launch blocks keep their existing detail.
+    The stored generation release checklist, including previous generations, passes through unchanged.
+    The optional stored force-close latch passes to the constructor so canonical lifecycle state reflects force closure."""
     resident, settled_at = live[0], live[1]
     holds = _settlement_holds(record, require_native=True, automatic=True)
     codes = [code for code, _text, _advisory in holds]
@@ -168,10 +170,11 @@ def claude_card(record, *, live):
         id=record.get('execution_id'), runtime='claude', native_id=record.get('native_uuid'), generation=generation,
         lifetime_class=lifetime_class(labels, record.get('role')),
         identity={key: record.get(key) for key in ('program', 'socket', 'parent', 'role', 'agent')}, labels=labels,
-        account=None,
+        account=None, operator_force_closed=record.get('operator_force_closed') or None,
         process=process, turn=turn, episode=episode, work=work,
         schedule={'coverage': 'complete', 'calls': [], 'denied': 0},  # DISABLE_CRON=1, proved per generation
-        settled_since=settled_since, close=record.get('close'), holds=record.get('holds') or (),
+        settled_since=settled_since, close=record.get('close'), release=record.get('release'),
+        holds=record.get('holds') or (),
         items=record.get('items') or (), faults=faults, forgotten=_forgotten(record),
         unknown=['outcome'] if episode['outcome'] == 'unknown' else (),
         store={'kind': 'host_claude', 'identity': None})
@@ -215,7 +218,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=The one writer of card/1 for Neon from stored execution and source (zero DB reads): projects the full optional operator_force_closed latch without changing close; deduplicates only mirrored pending UUIDs for episode.consumed and work.unconsumed_inputs (pre-H4 and unmirrored inputs fail closed); preserves multi-RPC, own-turn, account, outcome, observation, absence, release, schedule and delivery facts.,
+#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence. Carry exact generation release and previous checklists through Meta without another host RPC.,
 # ]
 def neon_card(record, *, source, delivery=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -230,7 +233,8 @@ def neon_card(record, *, source, delivery=None):
     in ``unknown``. Schedule coverage also reads the scan's lost-generation list; the prefix must cover the live
     boundary with no lost capture. Host terminal task states map to ended; all other host statuses map to running,
     preserving ended entries, end reasons and coverage. The constructors own the shape, list caps and defaults; this
-    writer only maps facts, including the full optional force-close latch and consumed-input UUID mirror dedup."""
+    writer only maps facts, including the full optional force-close latch and consumed-input UUID mirror dedup.
+    The stored generation release checklist, including previous generations, passes through unchanged."""
     from .antigravity import _TERMINAL_TASK_STATES, _is_current_turn_result, never_turned_record, terminal_error
 
     source = source if isinstance(source, dict) else {}
@@ -393,6 +397,7 @@ def neon_card(record, *, source, delivery=None):
         process=process, turn={'state': turn_state, 'started_by': record.get('turn_started_by'),
                               'boundary_at': record.get('boundary_at')},
         episode=episode, work=work, schedule=_neon_schedule(record, source),
-        settled_since=record.get('settled_since'), close=record.get('close'), holds=record.get('holds') or (),
+        settled_since=record.get('settled_since'), close=record.get('close'), release=record.get('release'),
+        holds=record.get('holds') or (),
         items=record.get('items') or (), faults=faults, forgotten=record.get('forgotten'), unknown=unknown,
         store={'kind': 'host_neon', 'identity': None})

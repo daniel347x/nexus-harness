@@ -15,11 +15,58 @@ from ..seats.watch import (finding, finding_keys, findings, indexed, intake_curs
                            record_finding, reopen)
 from ..seats.watch import judge as judge_rows
 from . import index, rules, vocab
+from . import closes
 
 CORE = "core:"
 SOCKET = "socket:"
 CORE_REASONS = ("work_unknown", "never_started")
 UNAVAILABLE_CARD = frozenset(("card_stale", "card_pending", "card1_missing", "card_unreadable"))
+
+
+# @beacon[
+#   id=engine-meta-items@project_closes,
+#   slice_labels=opc-session-lifecycle,opc-watch-items,opc-engine,
+#   kind=ast,
+#   comment=Project durable close stuck release stuck and collection-blocked facts through the existing program_core watch seam. Preserve diagnostics for current resident cards whose unknown work leaves lifecycle unread, keep generation keys distinct, and clear only this producer's reasons; host durability clears only on an answered healthy witness.,
+# ]
+def project_closes(meta, subjects, *, host_health, now):
+    """Reconcile admitted diagnostics even on cold unknown lifecycle rows; never infer settlement or ownership."""
+    prepare_intake(meta.store)
+    old = [r for r in indexed(meta.store, source="program_core") if
+           r["item"]["reason"] in ("close_stuck", "release_stuck") or
+           r["item"]["reason"].startswith("collection_blocked:")]
+    subjects = set(subjects)
+    # A closed session need not appear in the open-candidate scan again.
+    after = closes._memo(meta.store, "intake_clear_cursor")
+    scanned = sorted({r["item"]["key"][0] for r in old
+                      if after is None or r["item"]["key"][0] > after})[:closes.PAGE]
+    subjects.update(sid for sid in scanned if (index.session(meta.store, sid) or {}).get("state")
+                    not in ("starting", "open"))
+    closes._remember(meta.store, "intake_clear_cursor", scanned[-1] if len(scanned) == closes.PAGE else None, now)
+    for sid in subjects:
+        row = index.session(meta.store, sid)
+        detail = detail_of(meta, row) if row else {}
+        opened = []
+        for close in closes.for_session(meta.store, sid):
+            if close["state"] in ("close_stuck", "release_stuck"):
+                opened.append(item(sid, close["generation"], close["state"],
+                                   raised_at=close["stuck_since"] or now,
+                                   detail={**detail, "close_id": close["close_id"],
+                                           "outstanding": close["release_outstanding"], "last_error": close["last_error"]}))
+        blocked = closes._memo(meta.store, "blocked:" + sid, {})
+        if (blocked.get("raised_at") is not None and row and not row.get("archived")
+                and row.get("state") in ("starting", "open", None)):
+            opened.append(item(sid, blocked["generation"], "collection_blocked:" + blocked["code"],
+                               raised_at=blocked["raised_at"], detail={**detail, **blocked}))
+        reasons = {"close_stuck", "release_stuck"}
+        reasons.update(r["item"]["reason"] for r in old if r["item"]["key"][0] == sid)
+        reasons.update(r["reason"] for r in opened)
+        reconcile(meta.store, sid, opened, source="program_core", at=now, reasons=tuple(reasons))
+    syncer = (host_health or {}).get("syncer") or {}
+    if syncer:
+        unhealthy = syncer.get("host_durability_unhealthy") is True or syncer.get("state") == "unhealthy"
+        opened = [item("host", None, "host_durability_unhealthy", raised_at=now, detail=syncer)] if unhealthy else []
+        reconcile(meta.store, "host", opened, source="program_core", at=now, reasons=("host_durability_unhealthy",))
 
 
 def preserve(row: dict, raw: dict) -> dict:

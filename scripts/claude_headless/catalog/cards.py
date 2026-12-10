@@ -39,9 +39,10 @@ import time
 from . import rules, schema
 from ..card_writer import claude_card
 
-CARD_FORMAT = 3
+CARD_FORMAT = 4
 """This module's derivation of the columns and body: bumped with any change, beside ``rules.RULES_VERSION`` (2: the
-cards carrying live fields are listed in catalog_meta; 3: the body carries card1, so a store restages once)."""
+cards carrying live fields are listed in catalog_meta; 3: the body carries card1;
+4: card1 carries generation release checklists, including previous generations, so pre-activation cards restage once)."""
 LIVELY = 'lively'
 """catalog_meta's key for the sids whose card carries a live field: one core's memory, cleared when the next attaches."""
 DERIVATION = f'{rules.RULES_VERSION}.{CARD_FORMAT}'
@@ -527,11 +528,11 @@ class Cards:
         return bool(self.work or self.stale or self.pending)
 
     def step_budget(self):
-        """This step's work budget, by the host's sync mode now ([ap:BQKQDF] 128(1)): ``STEP_SECONDS_GROUP`` while
-        line R2's group sync runs (the commit writes the log only), else ``STEP_SECONDS`` (inline, or after a fall
-        back: each commit is a sync, so fewer, larger steps)."""
+        """Use ``STEP_SECONDS_GROUP`` with an attached group Syncer ([ap:BQKQDF] 128(1)).
+        Explicit startup inline mode attaches no Syncer and uses ``STEP_SECONDS``:
+        each commit synchronizes, so its work steps are fewer and larger."""
         syncer = getattr(self.host, 'syncer', None)
-        return STEP_SECONDS_GROUP if syncer is not None and syncer.state != 'fallen_back' else STEP_SECONDS
+        return STEP_SECONDS_GROUP if syncer is not None else STEP_SECONDS
 
     # @beacon[
     #   id=opc@Cards.step,

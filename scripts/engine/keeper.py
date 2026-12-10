@@ -69,10 +69,11 @@ import time
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
 from .meta import Meta
+from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
                     RetentionStep, Store, step_retention_delete)
-from .switchboard import Switchboard, actions, commitments, return_actions, watches
+from .switchboard import Switchboard, actions, commitments, return_actions, watches, owned_watch_counts
 
 PASS_SECONDS = 5.0        # P3: one pass every five seconds
 # One Workflowy daemon call of a pass, its reconnects and retries included, gets this long: a healthy call takes about a
@@ -186,7 +187,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle unresolved intents, ingest four Meta feeds, advance Switchboard events and timers, then run standing duties, whose coverage step takes the keeper's own index-only holder liveness (never a host read). Held-role recovery looks once a minute after boot readiness, in one detached oc.sh standing ensure child on a disk store (never a second while it lives; the pass names its pid and exit), so a recovery's seat start never holds the pass; Switchboard starts inside the pass are detached too (actions.start_seat), and the inbox batch's Desk offer runs in its own detached transient unit (oc-desk-offer-, reconciled each pass by batch.reconcile_offers) so no Desk start holds the pass. Retention and hourly pieces (P3 E3.2) run one step or piece per pass in round-robin: each of the five retention tables deletes at most 500 of 2,000 indexed (age, rowid) entries per transaction, and each other hourly piece (including orphan Desk offer folder pruning, seats:offers) runs in a pass of its own (Meta's kinds-and-carriers writes stepped in 500-row batches; its 261 MiB snapshot read still runs in one pass). Start and end heartbeats retain errors until a later pass settles them. Workflowy calls share per-call and total waiting budgets, and Claude host calls have their own on the same PassDeadline's host leg (10 s per call, CLAUDE_HOST_CALL, and the same total; a host miss refuses the pass's later host calls, never Workflowy's; `claude host` on the heartbeat, an error for an outage, a step line for a readiness watch cut, a slow resume); other native reads can still extend the pass. The keeper installs the Door digest hook and exposes capture context (both legs) without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard and standing duties. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes and stepped Meta writes. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -208,6 +209,11 @@ class Keeper:
         # R1 of the LOCK [ap:9KTKSP]: the Door never imports the Switchboard; the keeper, which builds both, installs
         # the digest as the Door's message hook, so every engine message to a Conductor carries it (spec VXED27 §17).
         self.seats.door.attach = self.switchboard.digest.attach
+        self.closes = self.meta.closes
+        self.closes.door = self.world.get("close_door", self.seats.door)
+        self.closes.read_holds = Room.over(store, meta=self.meta, seats=self.seats, clock=clock).holds
+        from proc_witness import boot_id
+        self.closes.boot_id = boot_id()   # startup I/O only; Close.step never reads /proc
         self.clock = clock
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
@@ -248,6 +254,7 @@ class Keeper:
             self._step(report, "intents", lambda: self._settle(now))
             self._step(report, "meta", lambda: self.meta.step(now))        # the one look, first (spec VXED27 §6)
             self._step(report, "holds", lambda: self.meta.admit_holds(now))   # P3 E1.5: inert until the host lists hold
+            self._step(report, "closes", lambda: self._close_pass(now))
             self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
             recover = self._is_ready(now) and now >= self.next_recovery
             if recover:
@@ -279,6 +286,11 @@ class Keeper:
         report["ended_at"] = now + (time.monotonic() - start)
         self._beat(now, report["ended_at"], report)
         return report
+
+    def _close_pass(self, now):
+        result = self.closes.step(now=now, read_watches=lambda: owned_watch_counts(store=self.store))
+        return {"did": [f"{name.replace('_', ' ')} {count}" for name, count in result.items()
+                        if name != "errors" and count], "errors": result["errors"]}
 
     def run(self, *, passes: int | None = None, sleep=time.sleep, out=None) -> None:
         """Pass after pass, every five seconds (``passes``: stop after that many, for tests and ``--passes``)."""

@@ -2789,8 +2789,10 @@ def _default_reaping_queue():
 
 
 def _reaping_status(server_obj, facade):
-    """Combine host health.lifecycle (from ClaudeList's snapshot, zero host calls) with Meta.reaping
-    (read-only watch queue) into P3 §4.8's reaping block."""
+    """Project Room's close lists to browser counts beside existing resident and watch facts.
+
+    An unreadable Room remains unavailable and non-green, never an invented clean close census.
+    """
     snapshot = getattr(getattr(facade, "claude_list", None), "snapshot", None) if isinstance(facade, ClaudeFacade) else None
     health = snapshot.health if snapshot is not None and isinstance(snapshot.health, dict) else {}
     lifecycle = health.get("lifecycle") if isinstance(health.get("lifecycle"), dict) else None
@@ -2803,10 +2805,19 @@ def _reaping_status(server_obj, facade):
                 queue = got
         except Exception:  # noqa: BLE001
             queue = None
-    if lifecycle is None and queue is None:
-        return None
+    room_health = {}
+    try:
+        room_reader = getattr(server_obj, "reaping_health_reader", None)
+        if callable(room_reader):
+            room_health = room_reader()
+        elif _reaping_reader is not None:
+            from engine.room import Room
+            with Room.open() as room:
+                room_health = room.health()
+    except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
+        pass
     import oc_managers
-    return oc_managers.reaping_health({"reaping": queue or {}}, health=health)
+    return oc_managers.reaping_health({"reaping": queue or {}}, health=health, room_health=room_health)
 
 
 def _card_flags_for_row(snapshot, eid):

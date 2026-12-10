@@ -3215,7 +3215,7 @@ class Runtime:
                 await asyncio.gather(*(event.wait() for event in session.catchup.values()))
                 if (session.record.get('close') or {}).get('state') != 'closing' and not session.record.get('close_pending'):
                     session.ready.set()
-            if session.record.get('close_pending') == 'reconstruct':
+            if session.record.get('close_pending') in ('reconstruct', 'setup_failed', 'abandoned'):
                 from . import close_task
                 evidence = session.record.get('owner_evidence') or {}
                 close_task.start(self, session,
@@ -4602,6 +4602,9 @@ class Runtime:
             return True
         if record.get('close_pending'):
             return True
+        release = record.get('release') or {}
+        if release.get('outstanding') or any(row.get('outstanding') for row in release.get('previous') or ()):
+            return True
         start_failure = record.get('start_failure')
         return isinstance(start_failure, dict) and not start_failure.get('closed')
 
@@ -4621,27 +4624,54 @@ class Runtime:
             ") "
             "ORDER BY host_uuid"
         ).fetchall()
+        releases = self.store.db.execute(
+            "SELECT body FROM agy_records WHERE kind='execution' AND record_key='' "
+            "AND (json_array_length(json_extract(body,'$.release.outstanding')) > 0 "
+            "OR EXISTS (SELECT 1 FROM json_each(body,'$.release.previous') "
+            "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0))").fetchall()
+        for (body,) in releases:
+            record = json.loads(body)
+            from . import close_task
+            close_task.reconstruct_releases(self, record)
         for (body,) in rows:
             self.reconstruct(json.loads(body), startup=True)
 
+    # @beacon[
+    #   id=opc-neon-host@Runtime._warm_backfill_slice,
+    #   slice_labels=opc-neon-host,opc-host-store,
+    #   kind=ast,
+    #   comment=Reuse the bounded startup warm-list walk to mark only gone executions whose stored release is missing from an otherwise published card. The existing publisher repairs that cache; no lifecycle state changes or second historical scan.,
+    # ]
     def _warm_backfill_slice(self, *, budget_s=0.015):
-        """Fill warm['ended'] and warm['pipe'] from stored gone executions in <= 20 ms slices (P2 H3.3)."""
+        """Fill warm lists and repair omitted release publication in the existing <= 20 ms, 64-row slices."""
         if self._warm_done:
             return 0
         started = time.monotonic()
         added = 0
         while True:
             rows = self.store.db.execute(
-                "SELECT host_uuid, json_extract(body,'$.owner'), json_extract(body,'$.channels') IS NULL "
-                "FROM agy_records "
-                "WHERE kind='execution' AND record_key='' AND host_uuid>? "
-                "ORDER BY host_uuid LIMIT 64",
+                "SELECT e.host_uuid, json_extract(e.body,'$.owner'), json_extract(e.body,'$.channels') IS NULL, "
+                "json_type(e.body,'$.release')='object' "
+                "AND COALESCE(json_type(c.body,'$.card1.release'),'null')!='object' "
+                "AND b.card=1 AND b.forgotten=0 "
+                "FROM agy_records e LEFT JOIN agy_cards c ON c.host_uuid=e.host_uuid "
+                "LEFT JOIN agy_backfill b ON b.host_uuid=e.host_uuid "
+                "WHERE e.kind='execution' AND e.record_key='' AND e.host_uuid>? "
+                "ORDER BY e.host_uuid LIMIT 64",
                 (self._warm_cursor,),
             ).fetchall()
             if not rows:
                 self._warm_done = True
                 break
-            for sid, owner, is_pipe in rows:
+            republish = [sid for sid, owner, is_pipe, missing_release in rows if owner == 'gone' and missing_release]
+            if republish:
+                with self.store.deferred(), self.store.batch():
+                    self.store.db.executemany(
+                        "UPDATE agy_backfill SET card=0 WHERE host_uuid=? AND forgotten=0",
+                        [(sid,) for sid in republish])
+                for sid in republish:
+                    self.card_mark(sid)
+            for sid, owner, is_pipe, missing_release in rows:
                 self._warm_cursor = sid
                 if owner != 'gone':
                     continue
@@ -4662,11 +4692,13 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconstruct,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=At host start (Host.__init__ or reconstruct_startup), skip already-gone records untouched while backfill_tick fills warm ended/pipe lists in 20 ms slices; reattach owned, unknown, closing or failed-setup generations without replay, preserving proved settled spans and scheduling worker-thread full-prefix checks for adopted sessions.,
+    #   comment=Restore exited generation release obligations before the normal bounded ownership reconstruction; preserve engine close identity and unknown witnesses, reattach exact owners without replay, and leave completed gone records untouched.,
     # ]
     def reconstruct(self, record, *, startup=None):
         """Re-evaluate a disproved identity latch, then attach only the exactly witnessed frontend."""
         sid = record['host_uuid']
+        from . import close_task
+        close_task.reconstruct_releases(self, record)
         if sid in self.sessions and record.get('channels') is not None:
             return  # Reconstruction cannot install a second writer in this host.
         if startup is None:
@@ -5050,7 +5082,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.backfill_tick,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Each lifecycle tick: start publishing at most one persistently marked card (newest write first), and take one bounded step of the kept order: a stray-epoch sweep batch (at start it also finds interrupted builds), or the next step of the one build under way (Store.agy_order_rebuild, at most 500 rows), or a new build for the newest unordered execution. Every card and every order plan or large catch-up is computed in a worker thread over a read-only connection; the loop writes.,
+    #   comment=Each lifecycle tick: reuse the bounded warm slice to mark omitted release fields, publish at most one persistently marked card, and take one bounded kept-order step. Card and order computation stays off the loop; only existing cache markers and publications are written here.,
     # ]
     def backfill_tick(self):
         """One execution at a time (§6 R2, R3) plus a 20 ms warm-list backfill slice (P2 H3.3): its card, or its
@@ -5566,11 +5598,11 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Admit a close under the command lock with typed decider/binding attestation through its durable closing record, then hand it to the host-owned close task; rejects legacy authority, refuses unattested/forbidden deciders on forced closes, latches an operator force-close (dan/manager) on the record so resume needs an explicit reopen, never cancels on caller timeout, and answers with card/1.,
+    #   comment=Execute exact generation engine closes with the shared gate and deferred writer. Witnessed absence retires obsolete causes; explicit readmission after preemption rechecks current work. Preserve legacy fences and the forced latch; handover cancels recovery after admission.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
-                    decider=None, binding=None, timeout=30.0, _internal_mode=None, **extra):
-        """Admission is the only refusal point; the host owns every step after the durable closing record."""
+                    decider=None, binding=None, timeout=30.0, _internal_mode=None, close_id=None, mode=None, **extra):
+        """One close owner for effects, witnessed cause retirement and explicit readmission after preemption."""
         from .host import SendBusy
         from . import close_task
         from .card_writer import neon_card
@@ -5580,6 +5612,44 @@ class Runtime:
             raise ValueError('authority is replaced by decider')
         if extra:
             raise ValueError('unexpected close parameters')
+        if close_id is not None or mode is not None:
+            decided = close_task.validate_request(execution_id, generation, close_id, mode, decider)
+            sid = host_id(execution_id)
+            session = self.sessions.get(sid)
+            lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+            async with lock:
+                session = self.sessions.get(sid)
+                record = session.record if session is not None else self.store.agy_get('execution', sid)
+                if record is None or record.get('execution_id') != execution_id:
+                    raise ValueError('no such exact Antigravity execution')
+                source = self.store.agy_get('source', sid, record['generation']) or {}
+                card = neon_card(record, source=source)
+                prior = close_task.receipt(record, generation, close_id,
+                                          card=card if generation == record['generation'] else None)
+                if (prior is not None and not
+                        (prior['status'] == 'preempted' and mode in close_task.READMISSION_MODES)):
+                    if prior['absence_proved'] and close_task.retire_collection_items(record, generation, at=time.time()):
+                        with self.store.deferred():
+                            self.store.agy_put('execution', sid, record)
+                        changed = getattr(self.host, 'changed', None)
+                        if changed is not None:
+                            changed.set()
+                        syncer = getattr(self.host, 'syncer', None)
+                        if syncer is not None:
+                            await syncer.durable()
+                    return prior
+                if record['generation'] != generation:
+                    raise ValueError('Antigravity generation does not match')
+                if session is None:
+                    session = Native(self, record, None, None)
+                    session.command_lock = lock
+                result = await close_task.admit(self, session, close_id=close_id, mode=mode, decided=decided)
+            if result['status'] == 'admitted':
+                status = await asyncio.shield(session._close_effect)
+                if status == 'preempted':
+                    return close_task.receipt(record, generation, close_id, status='preempted',
+                                              code=record['close']['preempted'])
+            return result
         sid = host_id(execution_id)
         if type(only_if_idle) is not bool or type(force) is not bool:
             raise ValueError('only_if_idle and force must be booleans')

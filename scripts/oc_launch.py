@@ -881,7 +881,7 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and route its native backend; on OpenCode create a fresh session then verify title model and agent before exact-message ignition and registry binding. Program resume creates a successor; closing predecessor registry rows does not delete their sessions.,
+#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. After successor bind retire predecessor OpenCode shells excluding calling ancestry and admit handover close for every backend. Put best-effort retirement evidence in existing receipt tools entries so failure never invalidates the bound JSON successor receipt.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -1608,7 +1608,44 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         await event(f'[ap:{core.upper()}]', args, words=short, ensure=not bool(qp),
                     resume=args.resume and not args.self_resume)
 
-        # ---- 5. self-resume: close and move the predecessor, never leave a stopped row growing the root.
+        # ---- 5. Retire only after the successor has bound. A failure cannot start another successor.
+        predecessor = me
+        if predecessor is None and args.resume:
+            predecessor = max((r for r in rows if row_session_id(r) and int(r.get("number") or 0) < n),
+                              key=lambda r: int(r.get("number") or 0), default=None)
+        if predecessor is not None and bound:
+            predecessor_sid = row_session_id(predecessor)
+            try:
+                def retire_bound_predecessor():
+                    from engine.door import calling_ancestry
+                    from engine.room import Room
+                    room = Room.open_commands()
+                    try:
+                        result = {}
+                        if predecessor_sid.startswith("ses_"):
+                            result["shells"] = room.door.retire_session(
+                                predecessor_sid, exclude_pids=calling_ancestry())
+                        generation = (me_record or {}).get("generation") if predecessor is me else None
+                        result["close"] = room.close(predecessor_sid, mode="handover", generation=generation,
+                                                     why=f"handed off to -{n:03d}")
+                        return result
+                    finally:
+                        room.store.close()
+                retired = await asyncio.to_thread(retire_bound_predecessor)
+                rec["tools"] = [*(rec.get("tools") or []), {
+                    "state": "admitted" if (retired.get("close") or {}).get("ok") else "pending",
+                    "operation": "predecessor_retirement", "session": predecessor_sid, **retired}]
+                shells = retired.get("shells") or {}
+                print(f"predecessor retirement · {predecessor_sid} · deleted {shells.get('deleted_shells', [])}"
+                      f" · excluded {shells.get('excluded_shells', [])}")
+            except Exception as error:
+                rec["tools"] = [*(rec.get("tools") or []), {
+                    "state": "error", "operation": "predecessor_retirement",
+                    "session": predecessor_sid, "error": transport_problem(error)}]
+                print(f"⚠️ successor {sid} is bound; predecessor retirement waits for the keeper: "
+                      f"{transport_problem(error)}")
+
+        # Self-resume also closes and moves the predecessor registry row.
         if me is not None and bound:
             me_n = int(me.get("number") or 0)
             try:

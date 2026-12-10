@@ -200,3 +200,30 @@ test('W2.5r closed · resumable apart from gone on desktop (sessions.js + app.js
   assert.match(ph.ctx.document.getElementById('m-state').textContent, /gone/);
   assert.doesNotMatch(ph.ctx.document.getElementById('m-state').textContent, /closed · resumable/);
 });
+
+test('R2 close, release and durability faults remain non-green on desktop and phone outside History', async () => {
+  for(const sidebarOnly of [false,true]) {
+    for(const fault of [
+      {close_stuck:2}, {release_stuck:5}, {host_durability_unhealthy:true}, {available:false}
+    ]) {
+      let failed=false;
+      const reaping={resident:{job:0},past_grace:{count:0},items_open:0,
+        close_stuck:0,release_stuck:0,host_durability_unhealthy:false,available:true,
+        closes_in_flight:{claude:4,neon:0,opencode:0},...fault};
+      const f=sessionsFixture(async()=>failed?new Response('{}',{status:502}):
+        env({sessions:[],status:'complete',hasMore:false,reaping}),{sidebarOnly});
+      await f.api.list();await f.flush();
+      const line=f.el('sessions-reaping');
+      assert.equal(line.hidden,false);
+      assert.match(line.textContent,/⚠/);
+      assert.equal(line.style.fontWeight,'700');
+      assert.equal(line.style.color,'#d58b17');
+      assert.match(line.title,/terminating · claude: 4/);
+      failed=true;
+      await f.api.list();await f.flush();
+      assert.equal(line.hidden,false,'an unavailable refresh must not hide an active fault');
+      f.api.setView('history');await f.flush();
+      assert.equal(line.hidden,true);
+    }
+  }
+});

@@ -1099,7 +1099,7 @@ class NativeSession:
     #   id=opc@NativeSession.writer,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=The session's one stdin writer, in queue order: a retired input skipped (C1), the storage guard at the actual write, group sync's barrier before it. Every failure while it takes an item, a close and an uncertain write's evidence included, goes to its one failure handling, so a storage error never ends it (P1); a user input that failed past its guard (its write or its stdin_written evidence) goes to the release, which marks it uncertain before the writer writes again, never withheld (fix zeta leg 4). A close's stdin_closed follows its EOF (on channels the write of its end_session: H1), so a close journaled as ended has always ended input. A close is never re-attempted; one that does not end input (revoked, its end_session withheld, or failed before its stdin_closed commit counted) returns the session to the readiness its facts warrant by adoption's rule (147), so a launch-blocked session stays blocked.,
+    #   comment=One FIFO stdin writer retaining storage and permission fences. Pre-effect non-force closes retire their unwritten end-session control through the shared rollback before returning typed preemption; forced or irreversible failures escalate without fabricating EOF or bypassing durability. Legacy recovery stays unchanged.,
     # ]
     async def writer(self):
         """The session's one stdin writer, one queued input at a time, in order: under group sync its bytes are written
@@ -1130,7 +1130,13 @@ class NativeSession:
         withheld, or failed before its ``stdin_closed`` commit counted) returns the session to the readiness its facts
         warrant by adoption's rule, :func:`adoption.restored_state` with the storage error set aside (clarification
         147): its state at once, or the release target. A launch-blocked session (its route unconfirmed) stays blocked;
-        a session whose facts warrant ready gets today's record update, the same call, fields and order."""
+        a session whose facts warrant ready gets today's record update, the same call, fields and order.
+
+        Engine close futures always resolve on withheld or failed input. Before any effect, non-force admission
+        returns typed durability preemption, retires its unwritten channel control and restores readiness as its
+        storage-release target. Forced or already irreversible closes retain their identity and escalate directly;
+        no native write bypasses the storage fence,
+        and a failed write never fabricates the journaled EOF event."""
         channel = getattr(self, 'on_channels', False)
         if channel:
             try:
@@ -1148,12 +1154,32 @@ class NativeSession:
             if channel:
                 self.process.end_request = None  # its end_session, if queued, is withheld: never written
 
+        def failed_engine_close(closing=None):
+            from . import close_task
+            future = getattr(self, '_close_effect', None)
+            if future is None or future.done():
+                return
+            closing = copy.deepcopy(closing or self.record.get('close') or {})
+            irreversible = closing.get('effect_started') or closing.get('signal_intents') or self.input_ended.is_set()
+            # Resolve before any persistence: even a store that cannot write must not strand the waiter.
+            try:
+                if irreversible or closing.get('mode') in ('force', 'final', 'setup_cleanup'):
+                    self.record['close'] = closing
+                    future.set_result('fallback_terminate')
+                    close_task._save(self)
+                else:
+                    close_task.preempt(self, 'close_preempted:durability_unavailable',
+                                       closing=closing, state=readiness())
+            except Exception:
+                self.record['incident_unpersisted'] = True
+
         def closed():  # the close's evidence once its input has ended (H1: on channels after its end_session's write)
             self.event('stdin_closed')
             from . import close_task
             if not hasattr(self, 'input_ended'):
                 self.input_ended = asyncio.Event()
             self.input_ended.set()
+            close_task.effect_started(self)
             close_task.start(self.host, self)
             if self.record.get('close_reason') == 'collected':
                 age = (max(0, self.host.monotonic() - self.close_settled_since)
@@ -1171,10 +1197,25 @@ class NativeSession:
             end = getattr(self.process, 'end_request', None) if channel else None
             closes = item == 'close_input' or (end is not None and item[2] == 'control'  # H1: on channels, its EOF
                                               and item[3].get('request_id') == end.get('request_id'))
+            engine_lock = None
+            engine_close = False
             try:
+                engine_close = bool(closes and (self.record.get('close') or {}).get('close_id'))
+                if engine_close:
+                    from . import close_task
+                    engine_lock = self.command_lock
+                    await engine_lock.acquire()
+                    if self.infrastructure_error:
+                        failed_engine_close()
+                        continue
                 if item == 'close_input':
                     close_reason = self.record.get('close_reason')
-                    if close_reason not in ('forced', 'final'):
+                    if engine_close:
+                        if getattr(self.host, 'syncer', None) is not None:
+                            await self.host.syncer.durable(session=self)
+                        if not close_task.preflight(self):
+                            continue
+                    elif close_reason not in ('forced', 'final'):
                         blockers = self.close_blockers({**self.record, 'state': 'ready'}, close_reason)
                         if blockers or self.close_revision != self.work_revision:
                             self.event('input_close_revoked', {'reason': 'work changed before EOF', 'holds': blockers})
@@ -1185,13 +1226,19 @@ class NativeSession:
                             continue
                     self.process.end_input()
                     if not channel:  # a pipe's input ends here; a channel's at its end_session's write, below (H1)
+                        if engine_close:
+                            close_task.effect_started(self, acknowledge=False)
                         ending = self.store.commit_seq
                         closed()
+                    elif engine_close:
+                        self._close_control_id = (self.process.end_request or {}).get('request_id')
                     continue
                 data, cursor, kind, detail = item
                 retired = getattr(self, 'retired', None)  # as on_channels above: a fixture's bare session may have none
                 if retired and cursor in retired:
                     retired.discard(cursor)  # C1: its intent rolled back with its read; the request has its recovery
+                    if engine_close:
+                        failed_engine_close()
                     continue
                 if self.infrastructure_error:
                     if kind == 'user':
@@ -1230,7 +1277,11 @@ class NativeSession:
                             # input waited (failed_storage, from any read) withholds it as one found before the wait.
                             if self.infrastructure_error:
                                 return 'withheld'
+                            if engine_close and not close_task.preflight(self):
+                                return 'withheld'
                             self.process.stdin.write(data)
+                            if engine_close:
+                                close_task.effect_started(self, acknowledge=False)
                             return 'written'
                         try:
                             outcome = await barrier.durable(session=self, intent=cursor, write=write)
@@ -1243,13 +1294,19 @@ class NativeSession:
                     if outcome == 'withheld':
                         if kind == 'user':
                             self.withheld.add(detail['message_uuid'])  # never written: the process never saw it
-                        elif closes:
+                        elif closes and not engine_close:
                             unended()  # H1: held back at its write, as one found before the wait
+                        if engine_close:
+                            failed_engine_close()
                         continue  # no input with false durable acceptance, as above
                     if isinstance(outcome, BaseException):
                         raise outcome  # the release's write failed as this one would have: stdin_uncertain below
                     if outcome != 'written':
+                        if engine_close and not close_task.preflight(self):
+                            continue
                         self.process.stdin.write(data)
+                        if engine_close:
+                            close_task.effect_started(self, acknowledge=False)
                     await self.process.stdin.drain()  # no control/send deadline
                     with self.store.batch(defer_sync=True):  # the write's evidence is one transaction (line R2: deferred)
                         self.event('stdin_written', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
@@ -1266,6 +1323,8 @@ class NativeSession:
                         closed()
                 except (BrokenPipeError, ConnectionResetError):
                     self.event('stdin_uncertain', {'intent_cursor': cursor, 'intent_kind': kind, **detail})
+                    if engine_close:
+                        failed_engine_close()
                     if kind == 'user':
                         receipt = self.store.get('receipts', self.sid, detail['message_uuid'])
                         receipt['status'] = 'uncertain'
@@ -1273,9 +1332,12 @@ class NativeSession:
             except Exception as error:
                 # The writer's one failure handling, for every item (P1: a close's writes and stdin_uncertain's too).
                 ended = ending is not None and self.store.commit_seq > ending  # read before this handling's own writes
+                engine_closing = copy.deepcopy(self.record.get('close')) if engine_close else None
                 self.restore_committed()
                 self.failed_storage(error)
-                if closes and not ended:
+                if engine_close:
+                    failed_engine_close(engine_closing)
+                elif closes and not ended:
                     # Not journaled as ended, and never re-attempted: resolved as its revocation, as adoption would
                     # restore it; the release returns the session to the readiness its facts warrant (147). An
                     # end_session of it still queued meets the storage guard, never written.
@@ -1284,6 +1346,9 @@ class NativeSession:
                     # Fix zeta leg 4 (F1): past its storage guard, so its bytes may have reached the CLI, and its
                     # evidence never committed. The release marks it uncertain before this writer writes again.
                     self.unrecorded.add(detail['message_uuid'])
+            finally:
+                if engine_lock is not None and engine_lock.locked():
+                    engine_lock.release()
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
@@ -2864,6 +2929,12 @@ class Host:
         self.settled_stamped = False  # set by settled_stamp once line E's stamp names today's cards (99(4)(b))
         unsettled = self.unsettled_at_start()
         wanted = self.walk_at_start(unsettled)  # by index: the sids the start owes (line E); None: every record
+        if wanted is not None:
+            pending_releases = self.store.db.execute(
+                "SELECT sid FROM sessions WHERE json_array_length(json_extract(record,'$.release.outstanding')) > 0 "
+                "OR EXISTS (SELECT 1 FROM json_each(record,'$.release.previous') "
+                "WHERE json_array_length(json_extract(value,'$.outstanding')) > 0)").fetchall()
+            wanted = sorted(set(wanted) | {row[0] for row in pending_releases})
         self.startup['walk'] = 'whole' if wanted is None else 'index'
         self.store.unreadable_sessions = {}
         # A whole walk (a first build, a restage, an older writer) notes which records each card selection picks, so
@@ -2877,6 +2948,8 @@ class Host:
                         self.start_noted[condition].add(sid)
             if record.get('archived'):
                 continue
+            from . import close_task
+            close_task.reconstruct_releases(self, record)
             try:
                 finished = unsettled is not None and self.finished_at_start(record, unsettled)
             except Exception:
@@ -4620,10 +4693,10 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Route Antigravity records to their separate native owner without Claude recovery; Claude channels still go to adoption first, then witness and UUID-lock reconciliation, raw gaps, exact receipts and the existing proved-loss classifier commit together. No uncertain owner replays input or becomes an empty conversation.,
+    #   comment=Reconstruct ownership without replay, restoring the exact engine close step and identity after adoption. Only adoption's stdin_closed journal witness sets input_ended; pre-EOF engine work continues once after serve, independently of exited-generation release restoration.,
     # ]
     def reconstruct(self, record):
-        """Route native ownership explicitly; ACP never enters Claude adoption or recovery."""
+        """Restore exact engine close intent separately from adoption's journal-proved EOF; ACP routes explicitly."""
         if record.get('backend') == 'antigravity':
             self.antigravity.reconstruct(record)
             return
@@ -4631,7 +4704,15 @@ class Host:
             return
         syncer.rederive(self, record)  # line R2 (R2.13): after a group run that did not stop cleanly, its volatile keys
         was_live = bool(record.get('process_witness')) and not owner_proved_gone(record)
+        engine_close = copy.deepcopy(record.get('close') or {})
         if adoption.takeover(self, record):
+            if engine_close.get('close_id') and engine_close.get('state') == 'closing':
+                session = self.sessions.get(record['native_uuid'])
+                if session is not None:
+                    session.record['close'] = engine_close
+                    session.record['state'] = 'input_closing'
+                    session.record['close_reason'] = engine_close['mode']
+                    session.update()
             return  # adopted, or left uncertain: a live process's receipts, markers and raw stay as committed
         with self.store.batch():
             sid = record['native_uuid']
@@ -5780,7 +5861,7 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,opc-host-core,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=One-second lifecycle pass: drive both runtimes' release checklists, channel storage, bounded working-store and Neon backfill/observer slices, agenda publication, orphan recheck, and the one Collector tick over Claude and Neon; no 180 s sweep.,
+    #   comment=One-second release and storage maintenance pass for both runtimes, including bounded backfill and observer work; never schedules automatic closes or runs a private collector policy.,
     # ]
     async def lifecycle_tick(self):
         if self.stopping:
@@ -5822,9 +5903,6 @@ class Host:
         if now >= self.next_orphan_check:
             self.next_orphan_check = now + 60
             self.recheck_orphans()
-        collector = getattr(self, 'collector', None)
-        if collector is not None:
-            collector.tick()
 
     # @beacon[
     #   id=opc@Host.channel_storage_tick,
@@ -5960,6 +6038,112 @@ class Host:
             self.collector.note(record['execution_id'])
             return {'hold': entry, 'card': claude_card(record, live=live)}
 
+    # @beacon[
+    #   id=opc@Host.close_session,
+    #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Route exact generation engine closes to idempotent actuators. Witnessed absence ends obsolete collector causes; automatic and explicit retries after preemption recheck the live gate instead of latching refusal. Writer failures return bounded typed preemption or retain forced escalation; no private scheduling.,
+    # ]
+    async def close_session(self, *, execution_id, generation, close_id, mode, decider):
+        """Own bounded effects and cause retirement; automatic and explicit retries always recheck fresh eligibility."""
+        from . import close_task
+        from .card_writer import claude_card
+        from types import SimpleNamespace
+        decided = close_task.validate_request(execution_id, generation, close_id, mode, decider)
+        if execution_id.startswith('agy-'):
+            return await self.antigravity.close(execution_id, generation=generation, close_id=close_id,
+                                                mode=mode, decider=decided)
+        sid = native_id(execution_id)
+        session = self.sessions.get(sid)
+        lock = session.command_lock if session is not None else self._hold_locks.setdefault(sid, asyncio.Lock())
+        async with lock:
+            session = self.sessions.get(sid)
+            record = session.record if session is not None else self.store.get('sessions', sid)
+            if record is None or record.get('execution_id') != execution_id:
+                raise ValueError('no such exact Claude execution')
+            card = claude_card(record, live=(session is not None, None, False, None))
+            prior = close_task.receipt(record, generation, close_id, card=card if generation == record['generation'] else None)
+            if (prior is not None and not
+                    (prior['status'] == 'preempted' and mode in close_task.READMISSION_MODES)):
+                if prior['absence_proved'] and close_task.retire_collection_items(record, generation, at=time.time()):
+                    with self.store.deferred():
+                        if session is not None:
+                            session.update()
+                        else:
+                            self.store.put('sessions', sid, record)
+                            self.changed.set()
+                    if self.syncer is not None:
+                        await self.syncer.durable()
+                return prior
+            if generation != record['generation']:
+                raise ValueError('Claude generation does not match')
+            if session is None:
+                # An unattached exact witness has no native writer. The pure oracle still decides eligibility.
+                def update(**values):
+                    record.update(values)
+                    self.store.put('sessions', sid, record)
+                    self.changed.set()
+                async def durable():
+                    if self.syncer is not None:
+                        await self.syncer.durable()
+                session = SimpleNamespace(sid=sid, host=self, store=self.store, record=record, process=None,
+                    tasks=[], lock_fd=None, command_lock=lock, update=update, durable=durable,
+                    event=lambda kind, detail=None: self.store.event(sid, generation, kind, detail))
+            answer = await close_task.admit(self, session, close_id=close_id, mode=mode, decided=decided)
+        if answer['status'] == 'admitted':
+            status = await asyncio.shield(session._close_effect)
+            if status == 'preempted':
+                return close_task.receipt(record, generation, close_id, status='preempted',
+                                         code=record['close']['preempted'])
+        return answer
+
+    # @beacon[
+    #   id=opc@Host.seed_readback,
+    #   slice_labels=opc-session-lifecycle,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Start only an engine-requested never-tasked Claude readback whose sole blocker is unknown background evidence; answer busy immediately for an occupied command lock and observe without consuming termination slots or emitting stalled promotions.,
+    # ]
+    async def seed_readback(self, *, execution_id, generation):
+        from .collection import start_readback, observe_readback, UNKNOWN_LEVEL
+        from .settlement import settlement_blockers
+        sid = native_id(execution_id)
+        session = self.sessions.get(sid)
+        if session is None:
+            return {'ok': True, 'status': 'absent'}
+        if execution_id != session.record['execution_id'] or type(generation) is not int or generation != session.generation:
+            raise ValueError('seed_readback requires the exact execution and generation')
+        if session.command_lock.locked():
+            return {'ok': True, 'status': 'busy'}
+        async with session.command_lock:
+            record = session.record
+            if execution_id != record['execution_id'] or type(generation) is not int or generation != session.generation:
+                raise ValueError('seed_readback requires the exact execution and generation')
+            if session.process is None or session.process.returncode is not None:
+                return {'ok': True, 'status': 'absent'}
+            if record.get('background_level_known') is True or record.get('last_input_uuid'):
+                return {'ok': True, 'status': 'already_known'}
+            if (session.collection_in_progress or session.settlement_probe or session.writer_busy
+                    or record.get('primary_turn_open') or record.get('pending_message_uuids')
+                    or (record.get('close') or {}).get('state') == 'closing'):
+                return {'ok': True, 'status': 'busy'}
+            if settlement_blockers(record, require_native=True) != [UNKNOWN_LEVEL]:
+                return {'ok': True, 'status': 'busy'}
+            with self.store.deferred():
+                probe = start_readback(self, session, 'seed_readback_requested', seed_only=True)
+            async def finish():
+                async with session.command_lock:
+                    try:
+                        await observe_readback(self, session, probe, tolerate_unknown_level=True)
+                    finally:
+                        session.collection_in_progress = False
+                        session.settlement_probe = None
+                        with self.store.deferred():
+                            session.update()
+            task = asyncio.create_task(finish())
+            session.control_tasks.add(task)
+            task.add_done_callback(session.control_tasks.discard)
+            return {'ok': True, 'status': 'queued'}
+
     async def release(self, params):
         """Release a standing hold matching ref under command_lock and restart the settled clock (§4.11)."""
         from .card_writer import claude_card
@@ -6042,41 +6226,6 @@ class Host:
         )
         close_task.start(self, witness_session, first_step='terminate')
         return decided
-
-    async def _collector_final_close(self, sid, generation, decider_obj):
-        """Collector's mode='final' close for Claude (§4.1, §4.3); never reachable as an operator verb."""
-        from session_card import may_close
-        from .card_writer import claude_card
-        from . import close_task
-        session = self.sessions.get(sid)
-        if session is not None and session.generation == generation:
-            async with session.command_lock:
-                if self.sessions.get(sid) is not session or session.generation != generation:
-                    return False
-                if (session.record.get('close') or {}).get('state') in ('closing', 'closed'):
-                    return False
-                live = (True, None, session.collection_in_progress, None)
-                card = claude_card(session.record, live=live)
-                if not may_close(card, mode='final')['ok']:
-                    return False
-                session.close_input(reason='final', decider_obj=decider_obj, force=True)
-                return True
-        lock = self._hold_locks.setdefault(sid, asyncio.Lock())
-        async with lock:
-            if sid in self.sessions:
-                return False
-            record = self.store.get('sessions', sid)
-            if record is None or record.get('generation') != generation or record.get('owner') != 'unknown':
-                return False
-            if (record.get('close') or {}).get('state') in ('closing', 'closed'):
-                return False
-            card = claude_card(record, live=(False, None, False, None))
-            if not may_close(card, mode='final')['ok']:
-                return False
-            if not await asyncio.to_thread(close_task._alive, record):
-                return False
-            self._start_claude_witness_close(sid, record, decider_obj, reason='final')
-            return True
 
     def stored_session(self, sid):
         """A read-only stand-in for an ended session (record, store, pending) for readers written against a live
@@ -6431,7 +6580,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch core requests and all Antigravity operations on this asyncio loop (admitting stored reads including events and tool_step while stopping); an await of native dispatch is not read isolation. A Neon answer reporting an admission (an unwritten receipt, a row carrying a pending input: syncer.unsynced_acceptance by operation) waits at Syncer.durable first (part 1 R5). Health, controls, context, accounts and mutations stay here while eligible Claude reads use the front door.,
+    #   comment=Dispatch core and native operations on the existing loop, including exact engine close and zero-slot seed RPCs. Advertise those actuators and durability health while preserving stored-read routing and native admission fences; awaiting native work is not read isolation.,
     # ]
     async def dispatch(self, packet, reply=None):
         """Dispatch each runtime to its owner; native stored reads including events and tool_step remain available during a stop."""
@@ -6472,7 +6621,8 @@ class Host:
                     'state_root': str(self.root), 'socket_path': str(self.socket_path), 'source': self.source,
                      'implemented': ['antigravity', 'launch', 'send', 'steer', 'receipt', 'state', 'list', 'program_activity',
                          'replay', 'subscribe',
-                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input', 'hold', 'release', 'settle_for_restart',
+                         'raw', 'raw_frames', 'tool_snapshot', 'control_receipt', 'permission_receipt', 'close_input',
+                         'close_session', 'seed_readback', 'hold', 'release', 'settle_for_restart',
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
@@ -6791,6 +6941,10 @@ class Host:
             return getattr(self, method)(**params)  # no intervening await: one committed state
         if method == 'tool_snapshot':
             return self.tool_snapshot(**params)
+        if method == 'close_session':
+            return await self.close_session(**params)
+        if method == 'seed_readback':
+            return await self.seed_readback(**params)
         if method == 'close_input':
             from .collector import resolve_close_decider
             if set(params) - {'execution_id', 'generation', 'decider', 'force', 'binding'}:
@@ -7044,9 +7198,10 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Create the shared core tick page before serve_parts and adopted catch-up, then bind the listener and release pending lifecycle work; own readiness supervision and rows with unchanged channel tail and Syncer ownership; stop parts before a final release_tick and the page, cancel collector and release tasks, drain admitted work on SIGTERM and preserve native processes on ordinary cancellation.,
+    #   comment=Start durability and adopted catch-up before binding, then resume one engine close task per exact generation. Queue input close only for a pre-EOF rpc step without an existing effect future; journaled EOF and retained signal steps never send another EOF. No collector schedules closes.,
     # ]
     async def serve(self):
+        """Bind after adoption and resume engine close work once, preserving its actual EOF boundary."""
         from . import close_task
         self.core_page = reader.CorePage()
         self.core_page.write()
@@ -7070,6 +7225,15 @@ class Host:
                 probe.close()
         self.server = await asyncio.start_unix_server(self.connection, path=str(self.socket_path))
         close_task.served(self)
+        for session in list(self.sessions.values()):
+            closing = session.record.get('close') or {}
+            if closing.get('close_id') and closing.get('state') == 'closing':
+                first_step = closing.get('step') or 'rpc'
+                if (first_step == 'rpc' and not session.input_ended.is_set()
+                        and getattr(session, '_close_effect', None) is None):
+                    session._close_effect = asyncio.get_running_loop().create_future()
+                    session.writes.put_nowait('close_input')
+                close_task.start(self, session, first_step=first_step)
         self.collector.ensure_epoch()
         getattr(self.frontdoor, 'listen', lambda server: None)(self.server)  # one pass per connection ([ap:BQKQDF] 133)
         self.socket_path.chmod(0o600)
