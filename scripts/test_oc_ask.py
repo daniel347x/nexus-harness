@@ -492,3 +492,59 @@ def test_u06_case1_retired_allocator_redirects_via_seats_resolve(monkeypatch):
     # Pre-fix oc_ask.resolve returned OLD verbatim without consulting Seats!
     assert sid == CUR
     assert "Allocator-127" in how or "Allocator-128" in how or "allocator" in how
+
+
+def test_wo12_opencode_own_turn_reply_settles_on_completed_assistant_without_idle_marker(tmp_path, monkeypatch):
+    """WO-12: a completed last assistant reply with an idle status settles on the second consecutive look, and a busy
+    status resets the count."""
+    import test_w2b_steer_ask_dr015 as acc
+
+    with acc.cli_world(tmp_path, monkeypatch) as w:
+        oc_sid = "ses_wo12opencode01"
+        q = w.mail.send(key="wo12-ask", kind="ask", sender=f"socket:{acc.SOCKET}",
+                        recipient=f"session:{oc_sid}", body="What should happen next?",
+                        authority="worker", sender_actor="worker", sender_class="worker",
+                        author_kind="agent_steer")
+        w.mail.settle(q["id"], attempt_id=None, state="delivered", delivered_to=oc_sid,
+                      native_message_id="msg_wo12_native")
+        reply = {"id": "msg_wo12_answer", "type": "assistant", "time": {"completed": acc.T0},
+                 "content": [{"type": "text", "text": "Carry on."}]}
+        monkeypatch.setattr(oc_ask, "_OC_IDLE_SEEN", {})
+        monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {}))
+        monkeypatch.setattr(oc_ask, "opencode_after", lambda sid, mid: ([reply], [reply]))
+        cur = dict(w.store.read("SELECT * FROM msg_messages WHERE id=?", (q["id"],))[0])
+        assert oc_ask._own_turn_reply(w.store, cur, q["id"]) is None
+        assert oc_ask._own_turn_reply(w.store, cur, q["id"]) == (oc_sid, "Carry on.")
+        monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {oc_sid: "running"}))
+        assert oc_ask._own_turn_reply(w.store, cur, q["id"]) is None
+        monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {}))
+        assert oc_ask._own_turn_reply(w.store, cur, q["id"]) is None
+        assert oc_ask._own_turn_reply(w.store, cur, q["id"]) == (oc_sid, "Carry on.")
+
+
+def test_wo13_wait_on_recovers_qa_record_from_msg_records_and_fills_record(tmp_path, monkeypatch):
+    """WO-13: --wait-on M-<n> reads its qa record back from msg_records and fills that waiting node with the stored
+    question and the answer."""
+    import conductor_fence
+    import test_w2b_steer_ask_dr015 as acc
+
+    with acc.cli_world(tmp_path, monkeypatch) as w:
+        msg = w.mail.send(key="wo13-ask", kind="ask", sender=f"socket:{acc.SOCKET}",
+                          recipient="role:primary", body="What should happen next?",
+                          authority="worker", sender_actor="worker", sender_class="worker",
+                          author_kind="agent_steer",
+                          records=({"role": "qa", "parent_uuid": "wo13-parent", "node_uuid": "wo13-node",
+                                    "node_ap": "[ap:WO13QA]"},))
+        w.mail.answer(msg["id"], body="Continue the review.", sender="role:primary",
+                      authority="manager", sender_actor="manager", sender_class="standing_role",
+                      author_kind="agent_steer")
+        monkeypatch.setattr(conductor_fence, "require_conductor_hold", lambda *a, **k: None)
+        seen = []
+        monkeypatch.setattr(oc_ask, "record_qa", lambda *a, **k: seen.append((a, k)) or "")
+        args = SimpleNamespace(target="role:primary", wait_on=f"M-{msg['id']}", no_record=False,
+                               when=None, when_idle=0, max=0.0)
+        assert oc_ask.ask(args, asking={"kind": "worker", "conversation": acc.WORKER}) == 0
+        assert seen, "the waiting Q&A record must be filled from the recovered msg_records row"
+        positional, keywords = seen[-1]
+        assert keywords.get("qa") == "[ap:WO13QA]"
+        assert positional[0] == "wo13-parent" and positional[2] == "What should happen next?"

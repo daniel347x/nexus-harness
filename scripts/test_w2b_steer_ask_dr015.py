@@ -204,7 +204,7 @@ def test_desk_rules_require_structured_about_and_are_now_with_no_native_send(tmp
         assert (m["kind"], m["when"], m["about"], m["wake_landed"]) == ("ruling", "now", DR, 0)
 
 
-def test_dr015_structured_repeat_and_explicit_resend_do_not_scrape_prose(tmp_path, monkeypatch):
+def test_dr015_structured_repeat_and_explicit_resend_do_not_scrape_prose(tmp_path, monkeypatch, capsys):
     with cli_world(tmp_path, monkeypatch) as w:
         w.body.write_text(f"A plain steer containing [desk:{DR}] is not a structured ruling.", encoding="utf-8")
         assert steer(w, "--asks") == 0
@@ -214,25 +214,64 @@ def test_dr015_structured_repeat_and_explicit_resend_do_not_scrape_prose(tmp_pat
         assert plain[0]["key"] != plain[1]["key"]
         assert steer(w, "--rules", "--about", DR) == 0
         first = dict(w.store.read("SELECT * FROM msg_messages WHERE about=? ORDER BY id", (DR,))[0])
-        assert steer(w, "--rules", "--about", DR) == 0
-        related = [dict(r) for r in w.store.read("SELECT * FROM msg_messages WHERE about=? ORDER BY id", (DR,))]
-        assert len(related) >= 1 and all(r["recipient"] == first["recipient"] for r in related)
-        assert len(related) == 1 or related[-1]["repeats"] == first["id"]
+        assert first["state"] == "pending"
+        identities = (f"M-{first['id']}", DR, first["key"])
+        count = len(plain) + 1
+        capsys.readouterr()
+        for state in ("pending", "delivering"):
+            with w.store.write("msg") as tx:
+                tx.execute("UPDATE msg_messages SET state=? WHERE id=?", (state, first["id"]))
+            unchanged = row(w.store, first["id"])
+            for flags in [("--about", DR)] + [("--resend", identity) for identity in identities]:
+                assert steer(w, "--rules", *flags) == 0
+                assert f"M-{first['id']}" in capsys.readouterr().out
+                assert row(w.store, first["id"]) == unchanged
+                assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == count
+
+        for state in ("uncertain", "held"):
+            for identity in identities:
+                w.mail.settle(first["id"], attempt_id=None, state=state, why="A local unresolved delivery")
+                unresolved = row(w.store, first["id"])
+                assert steer(w, "--rules", "--about", DR) == 2
+                captured = capsys.readouterr()
+                refusal = captured.out + captured.err
+                assert f"M-{first['id']}" in refusal
+                assert "--resend" in refusal or "oc.sh room resolve" in refusal
+                assert row(w.store, first["id"]) == unresolved
+                assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == count
+                event_id = w.store.read("SELECT COALESCE(MAX(id),0) FROM engine_events")[0][0]
+                assert steer(w, "--rules", "--resend", identity) == 0
+                assert f"M-{first['id']}" in capsys.readouterr().out
+                resolved = row(w.store, first["id"])
+                assert (resolved["state"], resolved["about"], resolved["recipient"], resolved["key"]) == (
+                    "pending", DR, first["recipient"], first["key"])
+                assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == count
+                events = w.store.read(
+                    "SELECT body FROM engine_events WHERE id>? AND kind='mail.resolved' AND subject=? ORDER BY id",
+                    (event_id, f"M-{first['id']}"))
+                assert events, "An explicit uncertain or held resend must record its resolution"
+                resolution = json.loads(events[-1]["body"])
+                assert resolution["as_state"] == "send"
+                assert resolution["by"] in {first["sender"], "manager", "desk", "dan"}
+                assert resolution["why"] and resolution["duplicate_risk"] is True
+
+        w.mail.settle(first["id"], attempt_id=None, state="delivered", delivered_to=WORKER)
+        # Resolve DR before any repeat can become its newest same-recipient match.
+        for identity in (DR, identities[0], identities[2]):
+            assert steer(w, "--rules", "--resend", identity) == 0
+            count += 1
+            assert w.store.read("SELECT COUNT(*) FROM msg_messages")[0][0] == count
+            newest = dict(w.store.read("SELECT * FROM msg_messages ORDER BY id DESC LIMIT 1")[0])
+            assert (newest["state"], newest["repeats"], newest["about"], newest["recipient"]) == (
+                "pending", first["id"], DR, first["recipient"])
+            prefix = f"repeat:M-{first['id']}:"
+            assert newest["key"].startswith(prefix) and len(newest["key"]) > len(prefix)
+            assert row(w.store, first["id"])["state"] == "delivered"
         other = "cc-88888888-2222-4333-8444-555555555555"
         assert steer(w, "--rules", "--about", DR, target=f"session:{other}") == 0
         different = dict(w.store.read("SELECT * FROM msg_messages ORDER BY id DESC LIMIT 1")[0])
         assert different["recipient"] == f"session:{other}" and different["repeats"] is None
-        for identity in (f"M-{first['id']}", DR, first["key"]):
-            prior = {r["id"] for r in w.store.read(
-                "SELECT id FROM msg_messages WHERE about=? AND recipient=?", (DR, first["recipient"]))}
-            assert steer(w, "--rules", "--resend", identity) == 0
-            newest = dict(w.store.read("SELECT * FROM msg_messages ORDER BY id DESC LIMIT 1")[0])
-            assert newest["about"] == DR
-            if identity == DR:
-                assert newest["repeats"] in prior
-            else:
-                assert newest["repeats"] == first["id"]
-            assert newest["recipient"] == first["recipient"]
+        assert not w.native.calls
 
 
 @pytest.mark.parametrize("sid", ["cc-1234", "agy-1234", "ses_ab", "not-a-session"])
