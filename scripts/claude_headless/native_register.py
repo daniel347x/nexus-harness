@@ -30,8 +30,8 @@ META_KEY = "native_surface.unknown"
 CAP = 256
 """At most this many records; a new key evicts the one seen longest ago and counts the loss."""
 
-EFFECTS = frozenset({"recorded", "dropped", "refuses_collection", "holds_settlement", "refused"})
-"""The five words a site may record: what an unknown did, never what it will do."""
+EFFECTS = frozenset({"recorded", "dropped", "refuses_collection", "holds_settlement", "refused", "observation_blocked"})
+"""The six words a site may record: what an unknown did, never what it will do."""
 
 _STORAGE_ERRORS = (OSError, sqlite3.Error, MemoryError)
 _NAME_LIMIT = 200
