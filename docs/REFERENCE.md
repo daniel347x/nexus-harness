@@ -1706,8 +1706,9 @@ window (15 min from the reply it relays) it fails and its item rides the next ba
 included) waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down
 role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
 the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
-hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer and
-the daily pass's), reloads systemd, enables the keeper at boot without starting it and starts both timers (`--print`
+hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer,
+the daily pass's and the Desk sweep's), reloads systemd, enables the keeper at boot without starting it and starts the
+three timers (`--print`
 shows the units and the commands); `sudo systemctl start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
 answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass, the keeper's own look and by hand;
 `scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.

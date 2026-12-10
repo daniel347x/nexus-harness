@@ -274,3 +274,16 @@ def test_wo7_desk_health_git_errors_and_missing_nexus_data_fail_closed(tmp_path,
         assert res["ok"] is False
         assert "retired Git paths absent" not in res["said"]
         assert "retired Git path check" in res["said"]
+
+
+# ---------------------------------------------------------------------------------------------- the installer
+
+def test_the_installer_writes_the_desk_sweeps_units_and_starts_only_their_timer():
+    assert engine.UNITS[-2:] == ("oc-desk-sweep.service", "oc-desk-sweep.timer")
+    commands = engine.install_commands()
+    assert [c[3] for c in commands if c[2] == "tee"][-2:] == ["/etc/systemd/system/oc-desk-sweep.service",
+                                                              "/etc/systemd/system/oc-desk-sweep.timer"]
+    assert commands[-1] == ["sudo", "-n", "systemctl", "enable", "--now", "oc-desk-sweep.timer"]
+    assert not any("oc-desk-sweep.service" in c for c in commands if c[2] == "systemctl")   # only its timer runs it
+    for name in engine.UNITS[-2:]:
+        assert "@" not in engine.unit_text(name, user="dan", home="/home/dan")
