@@ -509,26 +509,92 @@ def start(page: str | None = None, *, successor_of: str | None = None, title: st
 
 # ----------------------------------------------------------------------------- items: what came in
 
+_AP_INPUT = re.compile(r"^\[ap:[A-Za-z0-9]{4,}\]$")    # a bare [ap:CORE] as a reply address
+_AP_HANDLE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")      # the docket's program handle form
+
+
+def _canonical_asker(reply: str | None, program: str | None, sid: str | None = None) -> str:
+    """The asker one item's decision records: its sender's address in the mailbox's canonical forms
+    (engine.msg.vocab.parse_recipient), read from the reply first, then a bare [ap:…] reply, a bare session id, the
+    item's program, or its session id; ``manager`` when nothing parses. Never raises: an item already in the queue must
+    still open its decision."""
+    from engine.msg.vocab import InvalidRecipient, parse_recipient
+    candidates: list[str] = []
+    text = str(reply or "").strip()
+    if text:
+        candidates.append(text)
+        if _AP_INPUT.fullmatch(text):
+            candidates.append(f"program:{text}")
+        if text.startswith(("cc-", "agy-", "ses_")):
+            candidates.append(f"session:{text}")
+    program = str(program or "").strip()
+    if _AP_HANDLE.fullmatch(program):
+        candidates.append(f"program:{program}")
+    sid = str(sid or "").strip()
+    if sid.startswith(("cc-", "agy-", "ses_")):
+        candidates.append(f"session:{sid}")
+    for candidate in candidates:
+        try:
+            return parse_recipient(candidate)
+        except InvalidRecipient:
+            continue
+    return "manager"
+
+
+def _ensure_decision_for_item(item: dict, *, decider: str, now: float) -> str:
+    """One inbox item's decision, idempotently (engine.dk.Docket.open): D-N is opened OUTSIDE the seats transaction —
+    the store refuses widening one module's transaction into another — keyed ``inbox:<n>`` (or by an integer message
+    id), referenced by its 📥 token, and an item already carrying a decision keeps it unchanged. Docket.ensure runs
+    first: admit/hold may run before anyone else opened the docket on a cold store. → the decision's id."""
+    existing = item.get("decision_id")
+    if isinstance(existing, str) and existing.startswith("D-"):
+        return existing
+    from engine.dk import Docket
+    s = seats()
+    Docket.ensure(s.store)   # its schema step is a write of its own: never inside the queue's transaction
+    n = int(item["n"])
+    message_id = item.get("message_id") if isinstance(item.get("message_id"), int) else None
+    program = str(item.get("program") or "").strip()
+    row = Docket(s.store).open(
+        asker=_canonical_asker(item.get("reply"), item.get("program"), item.get("sid")),
+        decider=decider,
+        program=program if _AP_HANDLE.fullmatch(program) else None,
+        message=message_id,
+        key=None if message_id is not None else f"inbox:{n}",
+        refs=[{"kind": "inbox", "ref": f"{TOKEN}{n}"}],
+        now=now,
+    )
+    return row["id"]
+
+
 # @beacon[
 #   id=oc-inbox-agent@admit,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=oc_steer's half of every message to the inbox: admit allocates item N before the send (the message carries 📥N), recording a structured message's kinds and its delivery-table class (hold applies that class), and arrived marks it delivered and logs it (sender, program, how to reply, the text) once the send is confirmed; an item never confirmed stays out of the inbox's queue and its overdue check.,
+#   comment=oc_steer's half of every message to the inbox: admit allocates item N before the send (the message carries 📥N), recording a structured message's kinds and its delivery-table class (hold applies that class), and arrived marks it delivered and logs it (sender, program, how to reply, the text) once the send is confirmed; an item never confirmed stays out of the inbox's queue and its overdue check. A typed question ("question" in kinds) also opens its one D-N decision before the send (Docket.open, outside the seats transaction, keyed inbox:<n>, referenced by 📥<n>) and stamps decision_id on the item, so later holds and Desk offers reuse it.,
 # ]
 def admit(*, session: str, sender: str, sender_kind: str, program: str | None, reply: str | None, sid: str | None,
           verb: str, under: str | None, text: str, now: float | None = None, state_dir=None, kinds=None,
           verdict=None) -> int:
     """`kinds` and `verdict`: a structured message's kinds and its class from the delivery table, recorded on the item
-    (hold applies that class, whatever the inbox's flag)."""
+    (hold applies that class, whatever the inbox's flag). A typed question opens its D-N before the send and stamps
+    `decision_id` on the item (the decisions dossier's one identity), so every later hold and Desk offer reuses it."""
     now = time.time() if now is None else now
     with transaction(state_dir) as state:
         n = int(state.get("next_item") or 1)
         state["next_item"] = n + 1
-        state.setdefault("items", {})[str(n)] = {
+        item = {
             "n": n, "session": session, "at": now, "state": "sending", "sender": sender, "sender_kind": sender_kind,
             "program": program, "reply": reply, "sid": sid, "verb": verb, "under": under, "text": text,
             **({"kinds": list(kinds)} if kinds else {}),
             **({"delivery_class": verdict.cls, "delivery_why": verdict.why} if verdict is not None else {})}
+        state.setdefault("items", {})[str(n)] = item
+    if any(str(k).lower() == "question" for k in (kinds or ())):
+        # The decision is a "dk" write of its own: opening it inside the seats transaction would be refused.
+        decider = "dan" if any(str(k).lower() in ("for-dan", "rtm-halt") for k in kinds) else "desk"
+        did = _ensure_decision_for_item(item, decider=decider, now=now)
+        with transaction(state_dir) as state:
+            state["items"][str(n)]["decision_id"] = did
     return n
 
 
@@ -585,13 +651,14 @@ def delivery_of(item: dict, *, urgent: bool = False):
 #   id=oc-inbox-agent@hold,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation, its class the delivery table's (delivery_of, engine.seats.policy) and the deciding kind recorded on the item (delivery_kind: hold, urgent or finding for free text, else the event or notice kind recorded where it entered): at once (urgent: the keeper sends it now) for what the table sends at once (a held message of a program Dan waits on or a critical one, the model's --urgent on free text, a class recorded where it entered), else batch; an urgent item the batch's one rule leaves to the Desk first (engine.seats.batch._desk_first: a message held by the hold row, a program's question or a HALT stated only in its words; a question ring) is offered to the Desk before the primary, which gets at once what the Desk does not take, and the result and the log say so (desk_first); the first item into an empty window opens it at the table's window (15 minutes, always: no posture read). A class recorded where the item entered (a ring, a notice) outranks the model's --urgent. A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox.,
+#   comment=The inbox's disposition for anything that needs a decision: item N joins the next batch with the inbox's one- or two-line summary and the sender's recommendation, its class the delivery table's (delivery_of, engine.seats.policy) and the deciding kind recorded on the item (delivery_kind: hold, urgent or finding for free text, else the event or notice kind recorded where it entered): at once (urgent: the keeper sends it now) for what the table sends at once (a held message of a program Dan waits on or a critical one, the model's --urgent on free text, a class recorded where it entered), else batch; an urgent item the batch's one rule leaves to the Desk first (engine.seats.batch._desk_first: a message held by the hold row, a program's question or a HALT stated only in its words; a question ring) is offered to the Desk before the primary, which gets at once what the Desk does not take, and the result and the log say so (desk_first); the first item into an empty window opens it at the table's window (15 minutes, always: no posture read). A class recorded where the item entered (a ring, a notice) outranks the model's --urgent. A retired holder is refused. A ring the keeper decided is held by oc_inbox_agent.ring (wake=False): a script's disposition, not a wake of the inbox. A non-log-only hold also opens the item's one D-N decision when it carries none (Docket.open, outside the seats transaction, keyed inbox:<n> or its integer message id, referenced by 📥<n>) and stamps decision_id; an item that already carries one keeps it, with zero extra docket writes.,
 # ]
 def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = False, session: str | None = None,
          now: float | None = None, state_dir=None, wake: bool = True) -> dict:
     """`wake` False: a ring is held by `ring` (a script, not a wake of the inbox model). → {n, due, urgent, window,
     delivery (the class), why (the table's words), logged (log only: settled, never sent), desk_first (at once, but
-    offered to the Desk before the primary)}."""
+    offered to the Desk before the primary)}. A held item carries its one D-N decision (`decision_id`, reused when it
+    was already opened — a typed question's admission, or an earlier hold) for the Desk offer to read."""
     from engine.seats import policy
     now = time.time() if now is None else now
     summary = " ".join(str(summary or "").split())
@@ -605,6 +672,8 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
     # (its sender, text, program, kinds, recorded class) never changes after admission.
     verdict = delivery_of(_item(load(state_dir), n), urgent=urgent)
     first = False
+    desk_first = False
+    snapshot = None
     with transaction(state_dir) as state:
         item = _item(state, n)
         if item["state"] not in ("new", "held", "urgent"):
@@ -620,6 +689,8 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
             item.update(state="urgent" if at_once else "held", summary=summary, recommends=recommends, held_at=now,
                         delivery_kind=verdict.kind)
             first = at_once and _desk_first(item)
+            desk_first = _desk_first(item)
+            snapshot = dict(item)
         due = due_at(state)
         window = state.get("window")
     if verdict.cls == policy.LOG_ONLY:
@@ -627,6 +698,18 @@ def hold(n: int, summary: str, *, recommends: str | None = None, urgent: bool = 
         return {"n": n, "due": None, "urgent": False, "window": window, "delivery": verdict.cls, "why": verdict.why,
                 "logged": True}
     at_once = verdict.cls == policy.AT_ONCE
+    # The item's one decision: opened outside the seats transaction (a "dk" write of its own), then stamped. An item
+    # that already carries one — a typed question's admission, an earlier hold — keeps it with no docket write at all.
+    existing = snapshot.get("decision_id") if snapshot is not None else None
+    if snapshot is not None and not (isinstance(existing, str) and existing.startswith("D-")):
+        kinds = {str(k).lower() for k in (snapshot.get("kinds") or ())}
+        decider = "desk" if desk_first else ("dan" if kinds & {"for-dan", "rtm-halt"} else "primary")
+        did = _ensure_decision_for_item(snapshot, decider=decider, now=now)
+        with transaction(state_dir) as state:
+            item = (state.get("items") or {}).get(str(n))
+            if item is not None and not (isinstance(item.get("decision_id"), str)
+                                         and item["decision_id"].startswith("D-")):
+                item["decision_id"] = did
     log_event("urgent" if at_once else "held", state_dir=state_dir, now=now, n=n, summary=summary,
               recommends=recommends, due=due, delivery=verdict.cls, why=verdict.why,
               **({"desk_first": True} if first else {}))

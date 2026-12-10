@@ -285,6 +285,46 @@ flowchart TB
     M_DB --> M_ROOM
 ```
 
+### W3-A Decisions layer (`dk_decisions`, authority fence, `Docket.applied` & `Docket.step`)
+
+The W3-A decisions layer gives one module the single ownership of every Engine Room decision: `engine.dk.Docket` writes `dk_decisions` in the same SQLite transaction as the Desk fate and the Mail message, while `Keeper` advances resume debt and handover state on its indexed 5-second pass with zero Workflowy HTTP.
+
+```mermaid
+flowchart LR
+    subgraph CALLERS["Producers & Readers (One API, Zero Second Store)"]
+        INBOX["oc_inbox_agent (admit/hold)<br/>→ Docket.open → seats_items.decision_id<br/>→ batch._as_offered (pure pass-through)"]
+        DESKCLI["oc_desk (run/rule/fate)<br/>Desk.create_run · commit_ruling · record_fate"]
+        ROOMCLI["oc.sh room decisions · decision D-n|DR-… · cards<br/>room decide open|answer|applied|close|backfill<br/>(exit 5 on stale holder / superseded rev / unknown)"]
+        ENGAGE["oc_engage.owed_question / build_card<br/>→ Room.decisions(program=P, open_only=True)"]
+    end
+
+    subgraph DK["scripts/engine/dk/ (Module 'dk' · OWNERS['dk']='dk')"]
+        DKSCHEMA[("engine.sqlite3<br/>dk_decisions (+refs_json, CHECK json_valid)<br/>dk_counters · dk_handover_watermarks<br/>partial idx: open · resume_owed")]
+        DOCKET["Docket<br/>open · effective (computed, dan&gt;manager&gt;desk)<br/>instruction_valid · answer · applied (§6.11 4 tests)<br/>close · close_for_seal · on_desk_* · backfill_cohort"]
+        DKSTEP["Docket.step (Keeper 5 s pass · 0 WF HTTP · 0 resume)<br/>30m resume-reminder:D-n · 60m resume-review:D-n<br/>moot/paid/sealed auto-close · paused quiet<br/>pre-W4 handover:program:[ap:P]:N backstop"]
+    end
+
+    subgraph PEERS["Shared engine.sqlite3 Modules & Locks"]
+        DESKDB[("scripts/engine/desk/<br/>desk_run_items.decision_id<br/>desk_rulings.decision_id · desk_ruling_fates<br/>desk_rulings_open_cards (parity)")]
+        MSGDB[("scripts/engine/msg/ (W2)<br/>msg_messages (about=D-n, about_rev, fenced/supersedes)<br/>Mail.send · Mail.withdraw · MailWorker")]
+        ROOM["Room Facade (Store.reader read-only)<br/>decisions · decision · cards · program · holds"]
+        LOCKS["Docket.applied ONLY (outside SQLite write tx):<br/>oc_seal.program_lock → ProgramCards.sync →<br/>Meta.program(fresh=True) → 4 tests →<br/>ProgramCards.resume + read-back verify"]
+    end
+
+    INBOX -->|"Store.write('dk')"| DOCKET
+    DESKCLI -->|"Store.write(('desk','dk','msg'))"| DOCKET & DESKDB & MSGDB
+    ROOMCLI -->|"read-only"| ROOM
+    ROOMCLI -->|"Store.write(('dk','desk','msg')|('dk','msg'))"| DOCKET
+    ENGAGE -->|"read-only"| ROOM
+    DOCKET --> DKSCHEMA
+    DOCKET -->|"Mail.send / withdraw (tx=tx)"| MSGDB
+    DOCKET -->|"Desk.record_fate (tx=tx)"| DESKDB
+    DOCKET -->|"applied only"| LOCKS
+    DKSTEP -->|"Store.write(('dk','msg'))"| DKSCHEMA & MSGDB
+    MSGDB -. "MailWorker take & write-mark calls instruction_valid(tx, msg)" .-> DOCKET
+    DKSCHEMA & DESKDB & MSGDB --> ROOM
+```
+
 ## 4. Every store at a glance
 
 | Entity | Store and location | One row / file is | Truth or copy | Written by |
@@ -325,7 +365,7 @@ flowchart TB
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` | one standing-role tenure / duty / coverage / waited-on mark | truth | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
-| Program designs | `docket_*` tables | none: the Docket is designed only | — | — |
+| Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
 
 ## 5. What the slices select
 
@@ -347,3 +387,8 @@ flowchart TB
   `MailWorker` (`take`/`deliver`/`look`), `Strand` (`record_losses_and_notify`), `oc_mail_worker.main`,
   `Door.send_prepared`, `OpenCodeAdapter.send_prepared`/`look`, `AgyAdapter.send_prepared`, `Keeper`, `Room`,
   and `oc_room.main`.
+- **`opc-decisions` (W3-A Decisions):** `engine.dk.Docket` (`open`/`answer`/`applied`/`effective`/`instruction_valid`/
+  `close`/`close_for_seal`/`step`/`backfill_cohort`), `Room.decisions`/`decision`/`cards`/`program`, `oc_room`
+  (`decisions`/`decision`/`cards`/`decide`), `Desk.create_run`/`commit_ruling`/`record_fate`, `oc_inbox_agent.admit`/
+  `hold`, `engine.seats.batch._as_offered`, `Keeper.run_pass`, `oc_engage.owed_question`/`build_card`, and
+  `MailWorker` instruction validity.
