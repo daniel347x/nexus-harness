@@ -8,6 +8,7 @@ from .vocab import (
     InvalidRecipient,
     InvalidTransition,
     MailError,
+    MailNotLive,
     UnauthorizedAction,
 )
 
@@ -16,6 +17,7 @@ __all__ = [
     "MailWorker",
     "WorkerWitness",
     "MailError",
+    "MailNotLive",
     "InvalidRecipient",
     "InvalidEnvelope",
     "UnauthorizedAction",

@@ -1,4 +1,4 @@
-"""The mailbox's tables (W2-A §6.3 item 2): four message tables and their partial indexes, one additive step.
+"""The mailbox's tables (W2-A §6.3 item 2, W2-B §4.1): five tables and their partial indexes, two additive steps.
 
 Every hot predicate is a column or a partial index here; no SQL JSON extraction is used anywhere in the mailbox.
 ``Mail.ensure(store)`` applies this step as module ``"msg"``; a store that already holds it is left as it is.
@@ -140,5 +140,16 @@ MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
 );""",
         """CREATE INDEX IF NOT EXISTS msg_handover_open_scope ON msg_handover_obligations(scope, message) WHERE state = 'open';""",
         """CREATE INDEX IF NOT EXISTS msg_handover_open_owner ON msg_handover_obligations(owner_scope, owner_session, message) WHERE state = 'open';""",
+    ),
+    (
+        # 5 · the Mail authority's cutover counter (W2-B §4.1): seeded pre-cutover; only W2-C flips it live
+        """CREATE TABLE IF NOT EXISTS msg_counters(
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    text_value TEXT,
+    updated_at REAL NOT NULL
+);""",
+        """INSERT OR IGNORE INTO msg_counters(key, value, text_value, updated_at)
+VALUES ('cutover_state', 0, 'pre_cutover', 0.0);""",
     ),
 )

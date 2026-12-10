@@ -38,6 +38,10 @@ class InvalidTransition(MailError):
     """The requested state change is not legal for this row."""
 
 
+class MailNotLive(MailError):
+    """Mail authority cutover_state is not (1, 'live'); CLI callers exit 75 (EX_TEMPFAIL)."""
+
+
 ACTORS_FILE = Path(__file__).resolve().parents[3] / "config" / "actors.toml"
 
 

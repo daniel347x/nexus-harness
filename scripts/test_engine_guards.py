@@ -41,8 +41,9 @@ literal live-phase copies, non-live-to-settled formatting and direct zombie-blin
 Every new scanner is first exercised against a planted violation; inherited hits remain real failures.
 
 W2-A P1 ([ap:Z6W2VV] §6.1) adds the mailbox and Strand boundaries: each package owns its code, a declared
-multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` pair ``("strand", "msg")``,
-Seats imports neither ``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` allowlist (W2-B P1 completes it to
+the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair), Seats imports neither ``engine.msg``
+nor ``engine.strand``, and neither package uses SQL ``json_extract``.
 """
 from __future__ import annotations
 
@@ -60,9 +61,18 @@ REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
           "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
-# W2-A P1's closed cross-module outbox allowlist: the Strand's own loss record with its notice, and no other pair.
-# Later units add their own pair when they land; nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg")})
+# The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the mailbox's four
+# sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror pair ("msg", "desk"). No other
+# pair is declared; a unit adds its own pair only by landing it here.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
+    ("strand", "msg"),
+    ("desk", "msg"),
+    ("msg", "desk"),
+    ("seats", "msg"),
+    ("msg", "seats"),
+    ("sb", "msg"),
+    ("alloc", "msg"),
+})
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -1205,9 +1215,12 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1: the mailbox and the Strand own their code, and ("strand", "msg") is W2-A's only cross-module pair."""
+    """§6.1: the mailbox and the Strand own their code, and the allowlist is exactly the seven declared pairs."""
     assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
-    assert OUTBOX_WRITES == frozenset({("strand", "msg")})
+    assert OUTBOX_WRITES == frozenset({
+        ("strand", "msg"), ("desk", "msg"), ("msg", "desk"), ("seats", "msg"),
+        ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+    })
 
 
 @pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",

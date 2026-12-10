@@ -931,9 +931,10 @@ def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
 
 class OpenCodeAdapter:
     """OpenCode: ``oc_client.oc_prompt`` with the Door's pre-chosen ``msg_`` id and the send stamp in its metadata
-    (``steer`` for now, ``queue`` for idle), then ``oc_client.prompt_evidence`` by that exact id. ``look`` keeps
-    admission (inbox pending · history delivered) apart from model consumption, and never calls a history-present input
-    consumed on a zero-output HTTP 400 step or without positive output on a following assistant step."""
+    (``steer`` only: the legacy native ``queue`` hand-off is gone), then ``oc_client.prompt_evidence`` by that exact id.
+    ``look`` keeps admission (inbox pending · history delivered) apart from model consumption, and never calls a
+    history-present input consumed on a zero-output HTTP 400 step or without positive output on a following assistant
+    step."""
     backend = "opencode"
     once_per_id = True   # OpenCode admits one msg_ id once: the same id may be re-taken after an unknown outcome
 
@@ -942,9 +943,15 @@ class OpenCodeAdapter:
         from oc_client import new_message_id
         return new_message_id(time.time() * 1000)
 
+    # @beacon[
+    #   id=engine@OpenCodeAdapter.send,
+    #   slice_labels=opc-engine,opc-opencode-sessions,opc-mail,
+    #   kind=ast,
+    #   comment=Deliver one body as a steer under the caller-chosen msg_ id and return the exact evidence read back; the legacy native queue hand-off is gone, so an idle-class body is admitted as a steer instead of being parked.,
+    # ]
     def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
         from oc_client import oc_prompt
-        code, item = oc_prompt(session, message, delivery="queue" if when == "idle" else "steer", id=message_id,
+        code, item = oc_prompt(session, message, delivery="steer", id=message_id,
                                metadata={"stamp": stamp} if stamp else None)
         if 400 <= code < 500:
             return Native("refused", f"OpenCode refused the prompt ({code}: {str(item)[:200]})")

@@ -18,6 +18,7 @@ simply run again:
    Claude Catalog's cards, OpenCode's session list, the NEXUS write journal) from their cursors; what it sees goes
    into its index and the journal (seat.started · seat.ended · steer.arrived · leg.changed · conductor.seated ·
    conductor.gone), within its 1 s budget.
+
 2b. **The Switchboard** (``Switchboard.step``, spec VXED27 §15): the journal's events since its cursor matched against
    the watches and the rules (conductor_gone; a commitment's checks, acted once or recorded as would-have), the Manager
    on duty's watches (§15 of D0), the hang check, the mirror nodes. Its starts left by a crash are settled in step 1 by
@@ -30,10 +31,13 @@ simply run again:
    kept beside the store so a restarted keeper reads it too); the pass says the child's pid when it starts it and its
    exit and lines when it has ended. A store in memory, or a recovery world handed to this keeper (tests), keeps the
    look in the pass: a child can be given neither.
-3b. **Mail** (``Mail.step``, W2-A [ap:Z6W2VV]): bounded index-only mailbox pass with zero native I/O — ensures the
-    mailbox schema on first use, classifies dead worker custody, refreshes due ``waiting_for`` states, surfaces
-    manager/Dan ``when='now'`` rows pending past 900 s once, advances the finite ``(cursor, H]`` handover wrap scan
-    (including proved-unadmitted notice-only rearm), and launches detached ``oc-mail-<runtime>`` units only.
+3b. **Mail** (``Mail.step``, W2-A [ap:Z6W2VV], W2-B §4.1): bounded index-only mailbox pass with zero native I/O —
+    ensures the mailbox schema on first use, classifies dead worker custody, refreshes due ``waiting_for`` states,
+    surfaces manager/Dan ``when='now'`` rows pending past 900 s once, advances the finite ``(cursor, H]`` handover wrap
+    scan (including proved-unadmitted notice-only rearm), and launches detached ``oc-mail-<runtime>`` units only. Its
+    Desk mirror and Seats return mirror are wired through runtime ``getattr`` (A1), so either companion may land first;
+    the mailbox is injected into Seats and the Switchboard, and once ``msg_counters`` reads live the legacy
+    ``Door.settle`` reconciliation of message intents is skipped.
 4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days) and settled mail messages (30-day body clear / 90-day tombstone prune via ``mail:retention``).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``. Every error of a pass (a step that
@@ -192,7 +196,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -220,10 +224,19 @@ class Keeper:
         from proc_witness import boot_id
         self.closes.boot_id = boot_id()   # startup I/O only; Close.step never reads /proc
         self.clock = clock
-        # The durable mailbox consumer (W2-A §6.7): `meta` and `door` are this keeper's own readers. The mailbox's
+        # The durable mailbox consumer (W2-A §6.7, W2-B §4.1): `meta` and `door` are this keeper's own readers. The
+        # Desk mirror and the Seats return mirror are wired through runtime getattr (A1), so neither companion must
+        # exist first; the mailbox is injected into the seats and the Switchboard for their migrated senders. Its
         # tables are admitted at the first pass (`_mail_step`), never here: constructing a keeper only reads, and
         # `oc.sh engine status` builds one over whatever store it was handed.
-        self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock)
+        from . import desk as engine_desk
+        from .seats import batch as seats_batch
+        self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock,
+                         desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                         return_mirror=getattr(seats_batch, "on_mail_returned", None))
+        self.seats.mail = self.mail
+        self.switchboard.mail = self.mail
+        self.switchboard.watches.mail = self.mail
         self._mail_ready = False
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
@@ -358,7 +371,7 @@ class Keeper:
     #   id=engine@Keeper._settle,
     #   slice_labels=opc-engine,opc-data-questions,
     #   kind=ast,
-    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start/action keys to Switchboard.settle and message keys to Door.settle; rows already settled as 'pending' are not re-selected.,
+    #   comment=Reconcile overdue engine_once rows whose outcome IS NULL on each keeper pass: delegates Switchboard start/action keys to Switchboard.settle and, only while the mailbox authority is not live, message keys to Door.settle (a live mailbox owns them); rows already settled as 'pending' are not re-selected.,
     # ]
     def _settle(self, now: float) -> list[str]:
         gone = self.world.get("gone") or _gone
@@ -374,6 +387,8 @@ class Keeper:
                 # skip in the one settler, a live child pending and a dead one settled outside the blocking section.
                 said.append(self.switchboard.settle(pending.key))
                 continue
+            if self.mail.is_live():
+                continue   # the live mailbox owns message intents; only retained non-message sb: acts reach the Door
             receipt = self.seats.door.settle(pending.key, gone=gone)
             said.append(f"{pending.key}: released (its session is gone, no trace of the message)" if receipt is None
                         else f"{pending.key}: {receipt.state}")
