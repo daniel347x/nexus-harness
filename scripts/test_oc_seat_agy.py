@@ -397,6 +397,37 @@ def test_backend_resume_capability_fact():
     assert oc_seat.backend_supports_resume("agy-00000000-1111-2222-3333-444444444444") is True
 
 
+@pytest.mark.parametrize("alias,override,named", [
+    ("quick-neon-xhigh", {"variant": "high"}, "xhigh"),            # a `high` request against the `xhigh` alias
+    ("quick-neon-high", {"variant": "xhigh"}, "high"),             # an `xhigh` request against the `high` alias
+    ("quick-neon-high", {"variant": "max"}, "high"),
+    ("quick-neon-high", {"model": "antigravity/gemini-4-neon"}, "high"),   # no provider override through the alias
+])
+def test_alias_mismatch_names_the_alias_own_effort_never_a_hardcoded_level(monkeypatch, alias, override, named):
+    """Unit 2 Neon `high`: the refusal reports the alias's registered effort (`choice['effort']`), so a `high` alias
+    never claims to name `xhigh`. It comes before any host contact or first-input write."""
+    monkeypatch.setattr(oc_seat.oc_agy, "connect", lambda **kw: pytest.fail("host contact"))
+    monkeypatch.setattr(oc_backend, "connect", lambda *a, **kw: pytest.fail("host contact"))
+    monkeypatch.setattr(oc_seat, "record_first_input", lambda *a, **kw: pytest.fail("first-input write"))
+    with pytest.raises(oc_backend.SeatError,
+                       match=f"this host-only alias names gemini-4-neon with {named} effort") as refused:
+        oc_seat.start_quick_agy(agent=alias, socket=SOCKET, **override)
+    message = str(refused.value)
+    assert "provider overrides remain on their existing routes" in message
+    for other in {"xhigh", "high"} - {named}:
+        assert f"with {other} effort" not in message
+
+
+def test_cli_quick_reports_the_alias_own_effort_on_a_mismatch(host, capsys):
+    host_contact = host.calls
+    code = oc_seat.main(["quick", "--agent", "quick-neon-high", "--socket", SOCKET, "--program", PROGRAM,
+                         "--variant", "xhigh", "--no-wait"])
+    out = capsys.readouterr()
+    assert code == oc_backend.EXIT_ERROR and "names gemini-4-neon with high effort" in out.out + out.err
+    assert "with xhigh effort" not in out.out + out.err
+    assert not host_contact and not host.writes
+
+
 @pytest.mark.parametrize("effort", ["xhigh", "high"])
 def test_fresh_quick_and_collection(host, capsys, monkeypatch, effort):
     alias = f"quick-neon-{effort}"

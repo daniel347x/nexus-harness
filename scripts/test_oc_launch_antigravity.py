@@ -394,6 +394,21 @@ def test_b1_agy_conductor_prompt_composes_strictly_with_doctrine_and_persona_ove
     assert "OpenCode's own" not in text
 
 
+def test_b1_agy_conductor_prompt_carries_no_worker_only_doctrine_and_stays_under_26000_bytes():
+    """Unit 2 C2: the overlay reads the one agents/AGENTS.md without its seven worker-only sections (43,017 B before
+    the cut), so a Neon Conductor starts lean; the guardrails, pagination and the persona override stay."""
+    composed = sp.compose_agy_conductor_prompt(strict=True)
+    text = composed["text"]
+    assert composed["bytes"] == len(text.encode("utf-8")) <= 26_000, f"{composed['bytes']} B"
+    for gone in ("First, a heads-up", "## Loading an Anchor Point", "### The calls you actually make",
+                 "file search = Slice Catalog", "### How a worker finishes", "When context runs low",
+                 "## Oversized tool output", "@beacon["):
+        assert gone not in text, gone
+    assert "PAGINATION IS ACTIVE" in text and "scripts/headless_chrome.sh" in text
+    assert "`record_kind` go through parameters" in text and "config/record_kinds.toml" in text
+    assert "RUNTIME OVERRIDE — YOU ARE AN ANTIGRAVITY PROGRAM CONDUCTOR" in text
+
+
 def test_b1_agy_conductor_prompt_drift_warns_without_refusing_unless_strict(tmp_path):
     drifted_agent = tmp_path / "conductor.md"
     drifted_agent.write_text("---\ndescription: test\n---\nReworded body with no matching anchors.\n", encoding="utf-8")

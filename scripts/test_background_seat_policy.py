@@ -15,11 +15,26 @@ import oc_seat
 @pytest.mark.parametrize("choice", [
     {"agent": "quick-neon-xhigh"}, {"model": "antigravity/gemini-4-neon#xhigh"},
     {"model": {"providerID": "antigravity", "id": "gemini-4-neon"}},
+    {"agent": "quick-neon-high"}, {"model": "antigravity/gemini-4-neon#high"},
+    {"model": "quick-neon-high"}, {"model": "neon-high"},
 ])
 def test_all_background_stamps_refuse_native_alias_and_actual_model(stamp, choice, monkeypatch):
     monkeypatch.setenv("OC_SEAT_POSTURE", "off")
     with pytest.raises(ValueError, match="Neon is forbidden"):
         policy.check_launch(**choice, **stamp)
+
+
+@pytest.mark.parametrize("choice", [
+    {"agent": "quick-neon-high"}, {"model": "quick-neon-high"}, {"model": "neon-high"},
+    {"model": "antigravity/gemini-4-neon#high"},
+])
+def test_neon_high_names_are_neon_for_the_exclusion_like_xhigh(choice):
+    """Unit 2 Neon `high`: the `high` alias and its bare level name are Neon by alias lookup AND as bare model
+    strings, exactly as `quick-neon-xhigh` / `neon-xhigh` are; a lookalike is not."""
+    assert policy.is_neon(**choice) is True
+    for xhigh in ({"agent": "quick-neon-xhigh"}, {"model": "quick-neon-xhigh"}, {"model": "neon-xhigh"}):
+        assert policy.is_neon(**xhigh) is True
+    assert policy.is_neon(model="quick-sol61-high") is False and policy.is_neon(model="neon-higher") is False
 
 
 @pytest.mark.parametrize("model", [
@@ -30,9 +45,10 @@ def test_every_non_neon_provider_remains_allowed(model):
     policy.check_launch(model=model, standing_role="allocator")
 
 
-def test_ordinary_neon_workers_conductors_and_human_managers_remain_allowed():
+@pytest.mark.parametrize("alias", ["quick-neon-xhigh", "quick-neon-high"])
+def test_ordinary_neon_workers_conductors_and_human_managers_remain_allowed(alias):
     for stamp in ({}, {"row": "IMPL.primary"}, {"standing_role": "conductor"}, {"standing_role": "primary"}):
-        policy.check_launch(agent="quick-neon-xhigh", **stamp)
+        policy.check_launch(agent=alias, **stamp)
 
 
 @pytest.mark.parametrize("start", [oc_seat.start_quick, oc_seat.start_quick_agy])

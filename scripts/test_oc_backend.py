@@ -88,6 +88,7 @@ def test_antigravity_provider_routing_and_agy_launch_choice():
         B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", "high")
     for bad_model, bad_variant in (
         ("antigravity/gemini-4-neon", "low"),
+        ("antigravity/gemini-4-neon", "medium"),
         ("antigravity/gemini-4-neon", "max"),
         ("antigravity/gemini-4-neon", ""),
         ("antigravity/gemini-4-neon#low", None),
@@ -115,6 +116,10 @@ def test_antigravity_inherits_registered_levels_and_normalizes_only_unregistered
     assert B.agy_launch_choice("antigravity/gemini-4-neon", "high", inherited_variant="xhigh") == high
     assert B.agy_launch_choice("antigravity/gemini-4-neon#high", inherited_variant="xhigh") == high
     assert B.agy_launch_choice("antigravity/gemini-4-neon#xhigh", inherited_variant="high") == chosen
+    # an unregistered inherited level (`medium`, `max`) normalizes to the registered default, `xhigh`, as `low` does
+    for unregistered in ("low", "medium", "max"):
+        assert B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant=unregistered) == chosen
+    assert len(capsys.readouterr().out.splitlines()) == 3          # one explanation line per unregistered level
     assert B.agy_launch_choice("antigravity/gemini-4-neon", inherited_variant="xhigh") == chosen
     assert capsys.readouterr().out == ""
 

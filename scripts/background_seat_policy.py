@@ -22,7 +22,7 @@ def is_neon(*, agent: str | None = None, model=None) -> bool:
         model = f"{model.get('providerID', '')}/{model.get('id', '')}"
     ref = str(model or "").strip().lower().split("#", 1)[0]
     if ref.startswith("antigravity/") or ref.rsplit("/", 1)[-1] in {
-        "gemini-4-neon", "neon", "neon-xhigh", "quick-neon-xhigh",
+        "gemini-4-neon", "neon", "neon-xhigh", "quick-neon-xhigh", "neon-high", "quick-neon-high",
     }:
         return True
     if agent:
