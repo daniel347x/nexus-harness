@@ -8,8 +8,9 @@ What a caller learns:
 - ``deliver`` runs any closed-holder resume strictly before the write mark, commits ``write_started_at`` in a fresh
   ``BEGIN IMMEDIATE`` that re-verifies witness, message state/version, holder, tenure, socket pinning, ``not_before``
   and the validity predicates, then calls the Door's prepared send outside every transaction. A scheduled wait's wake
-  first takes the program's card flock and re-reads its JSON under it; a cleared wait is withdrawn with the mark
-  never stamped, and a Desk row settles its mirror in the same literal outbox transaction.
+  first reads the program records' cutover gate and its open wait inside that same ``"msg"`` transaction (no card
+  flock): an unmigrated store raises ``ProgNotMigrated`` with the mark never stamped, and a cleared wait is withdrawn
+  with the mark never stamped. A Desk row settles its mirror in the same literal outbox transaction.
 - ``look`` reads the native record of the exact message id: a found admission settles the message; an absent one on
   OpenCode may re-take the same id under a fresh write mark, while Claude and Neon never resend on absent evidence.
 - ``run_once`` runs one bounded pass: due looks first, then up to ``MAX_TAKES`` takes/deliveries sharing one
@@ -22,6 +23,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from typing import Any, Iterator
 
@@ -33,7 +35,7 @@ from ..room import Room
 from ..seats import Seats
 from ..seats import address
 from ..seats.address import Resolved, ResolveStatus
-from ..store import Store, Tx
+from ..store import ProgNotMigrated, Store, Tx
 from .store import Mail, WorkerWitness
 from .vocab import InvalidRecipient
 
@@ -407,7 +409,7 @@ class MailWorker:
     #   id=msg@MailWorker.deliver,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-verifies witness, message delivering state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip, and anything else becomes look-only uncertain.,
+    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then reads prog_meta's cutover gate and its open prog_records wait inside that same "msg" transaction (no card flock: unmigrated raises ProgNotMigrated with the mark never stamped, a cleared wait is withdrawn with the mark never stamped); a fresh BEGIN IMMEDIATE re-verifies witness, message delivering state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip, and anything else becomes look-only uncertain.,
     # ]
     def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
                 busy_skip: set[tuple[str, str]] | None = None) -> dict:
@@ -455,31 +457,29 @@ class MailWorker:
                             (msg["id"],))
                 return {"outcome": "refused", "code": RESUME_FAILED}
 
-        # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE. A scheduled wait's wake is fenced by the
-        # program's card flock taken BEFORE this transaction, with its JSON re-read under the flock, and both are
-        # released before Step C's native call.
+        # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE. A scheduled wait's wake is verified inside
+        # this same transaction against prog_records (no card flock), and the transaction is released before Step C's
+        # native call.
         resolved, is_redirect, redirect_header = self._resolve_target(msg)
         is_wait_wake = (msg["kind"] == "wake" and isinstance(msg.get("about"), str)
                         and msg["about"].startswith("wait:") and bool(msg.get("program")))
-        cards = wait_id = None
-        if is_wait_wake:
-            from program_cards import ProgramCards
-            cards = ProgramCards(clock=self.clock)
-            wait_id = msg["about"][len("wait:"):]
+        wait_id = msg["about"][len("wait:"):] if is_wait_wake else None
 
-        @contextmanager
-        def _wait_fence():
-            """The scheduled wait's 3-participant fence: the program's card flock first, its JSON re-read under it."""
-            if not is_wait_wake:
-                yield True
-                return
-            with cards._locked(msg["program"]):
-                raw_card = cards.load(msg["program"], strict=True)
-                yield any(
-                    (item.get("wait_id") or item.get("id")) == wait_id and item.get("ended") is None
-                    for item in ((raw_card or {}).get("waits") or []))
-
-        with _wait_fence() as wait_still_active, self.store.write("msg") as tx:
+        with self.store.write("msg") as tx:
+            if is_wait_wake:
+                # W4-B: the cutover gate is read FIRST, before any custody row is touched, so an unmigrated store
+                # fails closed (ProgNotMigrated) with the attempt unmarked and the wake still pending.
+                try:
+                    migrated = tx.execute(
+                        "SELECT value FROM prog_meta WHERE key = 'records_migrated_at'").fetchone()
+                except sqlite3.OperationalError:      # the program records are not admitted yet: never migrated
+                    migrated = None
+                if migrated is None:
+                    raise ProgNotMigrated("prog_records migration pending")
+                try:
+                    float(migrated["value"])
+                except (TypeError, ValueError):
+                    raise ProgNotMigrated("prog_records migration pending") from None
             cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
             cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
             if (cur_a is None or cur_a["state"] != "sending"
@@ -500,7 +500,9 @@ class MailWorker:
                            "version = version + 1 WHERE id = ? AND state = 'delivering'",
                            (cur_m["id"],))
                 return {"outcome": "abandoned", "reason": "not_before"}
-            if is_wait_wake and not wait_still_active:
+            if is_wait_wake and not tx.execute(
+                    "SELECT 1 FROM prog_records WHERE program = ? AND kind = 'wait' AND id = ? AND ended_at IS NULL",
+                    (cur_m["program"], wait_id)).fetchone():
                 tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
                            (cur_a["id"],))

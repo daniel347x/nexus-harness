@@ -124,6 +124,19 @@ def done_rule_off(monkeypatch):
     monkeypatch.setattr(pc, 'DONE_NEEDS_REPORT', False)
 
 
+@pytest.fixture(autouse=True)
+def migrated_prog_records(_private_engine_store):
+    """Every card read or write here needs W4-B's cutover gate: this test's own engine store, schema applied, marked
+    migrated. conftest's _private_engine_store already points OC_ENGINE_DIR at the test's folder and clears the live
+    store; depending on it makes that certain before this fixture opens anything."""
+    from engine.prog import ProgRecords, ensure
+    from engine.store import Store
+    with Store.open() as store:
+        ensure(store)
+        ProgRecords(store).mark_migrated(at=AT - 1000)
+    yield
+
+
 @pytest.mark.parametrize("quick,state,expected", [(True, "done", 1), (True, "halted", 0), (False, "done", 0)])
 def test_only_quick_transition_to_done_queues_allocator_removal(tmp_path, monkeypatch, quick, state, expected):
     import oc_allocator_queue
@@ -329,7 +342,7 @@ def test_display_done_uses_the_existing_resume_boundary_without_mutating_parts(
 @pytest.mark.parametrize('legacy', [None, '~98%', '100% · done'])
 def test_old_done_display_load_and_all_never_rewrite_the_local_record(tmp_path, legacy):
     cards = store(tmp_path)
-    raw = {**parts(result='Delivered.'), 'core': CORE, 'resumed_at': None,
+    raw = {**parts(result='Delivered.'), 'core': CORE,
            'progress': None if legacy is None else {
                'text': legacy, 'at': AT + 60 if legacy == '100% · done' else AT, 'by': 'Earlier Conductor'}}
     cards._save(raw)
@@ -708,7 +721,7 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     assert result['state_seen'] == {'value': 'running', 'question': None, 'at': AT + 60}
     assert result['workflowy_modified'] == wf.now and result['source'] == 'write'
     assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'progress', 'result',
-                           'seal_request', 'reports', 'owed', 'state_seen', 'resumed_at', 'workflowy_modified',
+                           'seal_request', 'reports', 'owed', 'state_seen', 'workflowy_modified',
                            'written_at', 'source'}
     assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
     assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700
@@ -951,8 +964,11 @@ def test_file_cache_is_copying_atomic_and_observes_other_instances(tmp_path):
     original = path.read_bytes()
     with patch('program_cards.os.replace', side_effect=OSError('injected')):
         with pytest.raises(OSError):
-            cards.resume(CORE, at=AT + 2000)
+            run(cards.write(wf, ROOT, by='M', progress='~50%'))
     assert path.read_bytes() == original and not [p for p in cards.folder.iterdir() if p.name.startswith('.')]
+    # a local write needs no cache publish at all: the record lives in prog_records
+    resumed = cards.resume(CORE, at=AT + 2000)
+    assert resumed['resumed_at'] == AT + 2000 and path.read_bytes() == original
 
 
 def test_program_lock_shared_with_another_process_and_survives_replace(tmp_path):
@@ -984,7 +1000,7 @@ cards.resume('ABC123', at=9999999999)
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert proc.stdout.readline().strip() == 'blocked'
-        assert cards.load(CORE)['resumed_at'] is None
+        assert cards.load(CORE).get('resumed_at') is None
     finally:
         os.close(fd)
         stdout, stderr = proc.communicate(timeout=10)
@@ -1037,9 +1053,7 @@ def test_c3_only_exact_library_card_names_are_enumerated(tmp_path):
     cards.folder.mkdir(parents=True)
     for filename in ('ABC123.json', 'ABC123.sync-conflict-x.json', '.ABC123-x.tmp', '[ap:XYZ789].json', 'abc123.json'):
         (cards.folder / filename).write_text('{"core":"ABC123"}')
-    with patch.object(cards, 'load', wraps=cards.load) as read:
-        assert cards.all() == {'ABC123': {'core': 'ABC123'}}
-    assert [call.args[0] for call in read.call_args_list] == ['ABC123']
+    assert cards.all() == {'ABC123': {'core': 'ABC123'}}
 
 
 @pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
@@ -1498,6 +1512,13 @@ def card_key(anchor):
     return meta_rules.wait_key(CORE, 'card', anchor, None)
 
 
+def fresh_local_record():
+    """A test fixture: drop this program's local rows, so the next card instance starts with an empty local record."""
+    from engine.store import Store
+    with Store.open() as engine, engine.write("prog") as tx:
+        tx.execute("DELETE FROM prog_records")
+
+
 def halted_card(tmp_path, *, clock=None):
     """A full program's card, born through the real door and halted on its card: no typed section yet."""
     wf, cards = Workflowy(quick=False), store(tmp_path, clock=clock)
@@ -1511,7 +1532,14 @@ def sections(card):
 
 
 def stored(cards):
-    return cards._path(CORE).read_bytes()
+    """The local record as W4-B holds it: a stable witness of every prog_records row for this program (the JSON cache
+    is only the rebuildable Workflowy projection, so unchanged bytes there prove nothing about local writes)."""
+    from engine.store import Store
+    with Store.reader() as reader:
+        rows = reader.read("SELECT program, kind, id, version, body, updated_at FROM prog_records "
+                           "WHERE program = ? ORDER BY kind, id", (ROOT,))
+        return [(row["program"], row["kind"], row["id"], row["version"], row["body"], row["updated_at"])
+                for row in rows]
 
 
 def test_stop_opens_an_episode_with_since_stops_last_at_identity(tmp_path):
@@ -1528,6 +1556,7 @@ def test_stop_opens_an_episode_with_since_stops_last_at_identity(tmp_path):
     assert ({k: v for k, v in after.items() if k not in ('stop', 'written_at')}
             == {k: v for k, v in before.items() if k != 'written_at'})
     # a halt that began before Program Core recorded stops opens its episode with since unknown, never invented
+    fresh_local_record()                                             # a second program's empty local record
     _, other = halted_card(tmp_path / 'other')
     assert other.stop(ROOT, at=T2, identity=[card_key(int(T2))], since=None, by='engine watch')['stop'] == {
         'since': None, 'stops': 1, 'last_at': T2, 'anchor': int(T2), 'identity': [card_key(int(T2))], 'ended': None}
@@ -1574,10 +1603,15 @@ def test_stop_with_close_ends_the_old_episode_and_opens_a_new_one(tmp_path):
     assert cards.stop(ROOT, at=T2 + 60, identity=[new], since=T2 + 60, by='engine watch')['stop'] == {
         'since': T2, 'stops': 2, 'last_at': T2 + 60, 'anchor': int(T2), 'identity': [new], 'ended': None}
     # an episode the record already holds as ended (a fixture: no writer leaves one) is followed by a new episode
-    path = cards._path(CORE)
-    record = json.loads(path.read_text())
-    record['stop']['ended'] = close
-    path.write_text(json.dumps(record))
+    from engine.store import Store
+    with Store.open() as engine, engine.write("prog") as tx:
+        row = tx.execute("SELECT body FROM prog_records WHERE program=? AND kind='stop' AND id='current'",
+                         (ROOT,)).fetchone()
+        body = json.loads(row["body"])
+        body['ended'] = close
+        tx.execute("UPDATE prog_records SET body=?, version=version+1 "
+                   "WHERE program=? AND kind='stop' AND id='current'",
+                   (json.dumps(body, sort_keys=True, separators=(",", ":")), ROOT))
     later = int(T2) + 600
     assert cards.stop(ROOT, at=later, identity=[card_key(later)], since=None, by='engine watch')['stop'] == {
         'since': None, 'stops': 1, 'last_at': later, 'anchor': later, 'identity': [card_key(later)], 'ended': None}
@@ -1726,8 +1760,8 @@ def test_typed_wait_upserts_by_decision_and_never_reopens(tmp_path):
     wf, cards = halted_card(tmp_path)
     calls = len(wf.calls)
     card = cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
-    item = {'id': 'D-0412', 'decision': 'D-0412', 'source': 'typed', 'ref': '[ap:FDRTH6]', 'words': None, 'since': T1,
-            'anchor': 'next', 'ended': None, 'from': None}
+    item = {'id': 'D-0412', 'decision': 'D-0412', 'wait_kind': 'decision', 'source': 'typed', 'ref': '[ap:FDRTH6]',
+            'words': None, 'since': T1, 'anchor': 'next', 'ended': None, 'from': None}
     assert card['waits'] == [item] and cards.load(ROOT, strict=True)['waits'] == [item]
     before = stored(cards)
     cards.typed_wait(ROOT, decision='D-0412', ref='[ap:FDRTH6]', since=T1, by='Docket')
@@ -1796,90 +1830,42 @@ def test_milestone_requires_name_record_at_and_by_and_is_idempotent(tmp_path):
 
 
 F1_CHILD = r'''
-import fcntl, json, os, sys
+import json, sys
 sys.path.insert(0, sys.argv[1])
 import program_cards as pc
 cards = pc.ProgramCards(sys.argv[2], sys.argv[3])
-mode, at, identity = sys.argv[4], float(sys.argv[5]), json.loads(sys.argv[6])
-if mode == 'hold':                  # inside stop's flock, just before its save: wait for the parent's go
-    save = cards._save
-    def gated(card):
-        print('locked', flush=True)
-        sys.stdin.readline()
-        return save(card)
-    cards._save = gated
-else:                               # the parent's card write holds the flock: show it, then stop (which waits for it)
-    fd = cards._lock_fd('ABC123')
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print('blocked', flush=True)
-    else:
-        print('not blocked', flush=True)
-    finally:
-        os.close(fd)
+at, identity = float(sys.argv[4]), json.loads(sys.argv[5])
 card = cards.stop('ABC123', at=at, identity=identity, since=None, by='engine watch')
 print(json.dumps(card['stop']), flush=True)
 '''
 
 
-def test_concurrent_stop_and_card_write_lose_nothing(tmp_path):
-    """F1: the engine watch's stop and a Conductor's `oc.sh card --halted` in two processes under the real WSL flock,
-    both orders: the flock serializes them, the write carries the stop from its strict previous read, and neither loses
-    the other."""
-    import time
+def test_stop_and_a_card_write_in_two_processes_lose_nothing(tmp_path):
+    """F1 re-expressed for W4-B: the stop and the card write no longer share storage, so neither can lose the other by
+    a lock order. The stop is one prog_records transaction (no program flock); the write is the Workflowy cache. Both
+    orders leave one record carrying both the episode and the written Result."""
     wf, cards = halted_card(tmp_path)
     key = card_key(int(T1))
 
-    def child(mode, at):
-        return subprocess.Popen([sys.executable, '-c', F1_CHILD, str(Path(pc.__file__).parent), str(cards.folder),
-                                 str(cards.lock_dir), mode, repr(at), json.dumps([key])],
+    def child(at):
+        proc = subprocess.Popen([sys.executable, '-c', F1_CHILD, str(Path(pc.__file__).parent), str(cards.folder),
+                                 str(cards.lock_dir), repr(at), json.dumps([key])],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-    def finish(proc):
         out, err = proc.communicate(timeout=30)
         assert proc.returncode == 0, err
         return json.loads(out.strip().splitlines()[-1])
 
-    # 1 · the stop holds the flock; the card write waits, then carries the stop
-    proc = child('hold', T1)
-    try:
-        assert proc.stdout.readline().strip() == 'locked'
-
-        async def race():
-            write = asyncio.create_task(cards.write(wf, ROOT, by='Conductor -001', result='Still waiting on Dan.',
-                                                    state='halted'))
-            await asyncio.sleep(0.3)
-            assert not write.done()                                       # the write waits for the stop's flock
-            proc.stdin.write('go\n')
-            proc.stdin.flush()
-            return await write
-        written = run(race())
-        first = finish(proc)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
+    first = child(T1)                                    # 1 · the stop lands first, then the card write carries it
+    written = run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan.', state='halted'))
     assert first == {'since': None, 'stops': 1, 'last_at': T1, 'anchor': int(T1), 'identity': [key], 'ended': None}
-    assert written['stop'] == first and written['result']['text'] == 'Still waiting on Dan.'
-    # 2 · the card write holds the flock; the stop waits, then reads the write's record and keeps its text
-    procs = []
-
-    def inside_the_write(wf):
-        procs.append(child('plain', T2))
-        assert procs[0].stdout.readline().strip() == 'blocked'           # the write holds the program's flock
-        time.sleep(0.3)                                                    # the child's stop now waits for it
-    wf.before_read = inside_the_write
-    try:
-        rewritten = run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan, again.', state='halted'))
-        second = finish(procs[0])
-    finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.kill()
-    assert rewritten['stop'] == first                                     # the write landed first, carrying the stop
-    assert second == {**first, 'stops': 2, 'last_at': T2}
+    assert written['stop'] == first and written['result']['text'] == 'Waiting on Dan.'
+    # 2 · the write lands first, then a second stop counts on the same episode and the write's Result survives
+    rewritten = run(cards.write(wf, ROOT, by='Conductor -001', result='Waiting on Dan, again.', state='halted'))
+    second = child(T2)
     final = cards.load(ROOT, strict=True)
+    assert second == {**first, 'stops': 2, 'last_at': T2}
     assert final['stop'] == second and final['result']['text'] == 'Waiting on Dan, again.'
+    assert rewritten['stop'] == first
 
 
 def test_stop_on_a_typed_only_identity_anchors_its_items_as_metadata(tmp_path):
@@ -1933,8 +1919,9 @@ def test_a_decision_written_beside_a_stop_joins_the_episode_at_its_next_stop(tmp
     assert card['waits'][0]['anchor'] == 'next' and card['waits'][0]['id'] == 'D-0500'   # kept as recorded
     card = cards.stop(ROOT, at=T1 + 60, identity=[k1, 'D-0500'], since=None, by='engine watch')
     assert card['stop']['stops'] == 2 and card['stop']['identity'] == ['D-0500', k1]
-    assert card['waits'][0] == {'id': 'D-0500', 'decision': 'D-0500', 'source': 'typed', 'ref': '[ap:FDRTH6]',
-                                'words': None, 'since': T1 - 1, 'anchor': int(T1), 'ended': None, 'from': None}
+    assert card['waits'][0] == {'id': 'D-0500', 'decision': 'D-0500', 'wait_kind': 'decision', 'source': 'typed',
+                                'ref': '[ap:FDRTH6]', 'words': None, 'since': T1 - 1, 'anchor': int(T1), 'ended': None,
+                                'from': None}
     # a decision written during that episode keeps its anchor when the next episode opens without it
     cards.typed_wait(ROOT, decision='D-0501', ref='[ap:FDRTH7]', since=T1 + 90, by='Docket')
     k2 = card_key(int(T2))
@@ -1976,7 +1963,7 @@ def test_milestone_keeps_a_new_at_or_revision_at_the_same_record(tmp_path):
     cards.milestone(ROOT, **one, at=T1, by='Conductor -003', revision=1)
     cards.milestone(ROOT, **one, at=T2, by='Conductor -003', revision=1)      # a later verification: new evidence
     card = cards.milestone(ROOT, **one, at=T2, by='Conductor -003', revision=2)   # against a newer revision: new evidence
-    assert [(m['at'], m['revision']) for m in card['milestones']] == [(T1, 1), (T2, 1), (T2, 2)]
+    assert sorted((m['at'], m['revision']) for m in card['milestones']) == [(T1, 1), (T2, 1), (T2, 2)]
     before = stored(cards)
     for by in ('Conductor -003', 'Conductor -004'):                          # the same five again, from anyone
         assert cards.milestone(ROOT, **one, at=T2, by=by, revision=2)['milestones'] == card['milestones']
