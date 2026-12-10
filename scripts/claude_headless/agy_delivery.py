@@ -1063,16 +1063,15 @@ class Delivery:
     #   id=opc-neon-host@Delivery.report,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Read all execution results and source coverage to project current-turn completeness plus historical evidence; compact output retains unresolved results but does not bound history decoding or proof inventory work, and performs no reconciliation.,
+    #   comment=Read all execution results and source coverage to project current-turn completeness plus historical counts; compact=True emits only incomplete required results as slim scalar rows without proof objects or delivered latest-batch arrays (full proofs stay in compact=False and delivery_page), and performs no reconciliation.,
     # ]
     def report(self, *, compact=False):
         """Every unresolved result remains visible; compact status is not a result-data cap.
 
-        The model-facing view carries all incomplete results and the latest
-        boundary or batch, plus whole-history state counts. Full range receipts
-        stay in the operator view and Store. This avoids recursively returning
-        large proof arrays through the context MCP result, whose native output
-        behavior is intentionally unchanged. Pending observation qualifies current
+        The model-facing view carries every current-turn required incomplete result
+        as a slim scalar row, plus whole-history counts. Full range receipts stay in
+        the operator view, Store and delivery_page. This shrinks emitted JSON, not
+        the history-sized read/decode work. Pending observation qualifies current
         residency without erasing historical receipts or concealing real failures.
         """
         results = [{key: value for key, value in result.items() if key not in
@@ -1089,41 +1088,44 @@ class Delivery:
         for result in results:
             counts[result['state']] = counts.get(result['state'], 0) + 1
         total = len(results)
-        if compact and results:
-            newest = max(results, key=lambda r: r.get('completion_cursor', -1))
-            latest_batch = newest.get('batch_id')
-            results = [result for result in results if result['result_id'] == newest['result_id'] or
-                       result['result_id'] in incomplete or
-                       latest_batch is not None and result.get('batch_id') == latest_batch]
-            keys = ('result_id', 'native_session_id', 'tool_call_id', 'tool_name', 'original_error',
-                    'source_bytes', 'source_sha256', 'state', 'reason', 'residency', 'route',
-                     'required', 'batch_id', 'context_epoch', 'generation', 'input_uuid',
-                     'delivered_at_invocation', 'observation_pending', 'observation_reason')
+        obs_reason = (source.get('reason') or next((
+            r.get('observation_reason') for r in results if r.get('observation_pending')), None)
+                      if observation_pending else None)
+        if compact:
+            latest_batch_count = 0
+            if results:
+                newest = max(results, key=lambda r: r.get('completion_cursor', -1))
+                latest_batch = newest.get('batch_id')
+                latest_batch_count = (sum(r.get('batch_id') == latest_batch for r in results)
+                                      if latest_batch is not None else 1)
+            incomplete_set = set(incomplete)
             compact_results = []
             for result in results:
-                item = {key: result[key] for key in keys if key in result}
-                proof = result.get('proof')
-                if proof:
-                    item['proof'] = {key: proof.get(key) for key in (
-                        'accepted', 'delivered', 'reason', 'next_invocation', 'intervening_checkpoint',
-                        'reconstructed_bytes', 'reconstructed_sha256')}
-                    ranges = proof.get('range_occurrences') or []
-                    cursors = [cursor for entry in ranges for cursor in entry.get('cursors', [])]
-                    item['proof'].update(range_count=len(ranges),
-                                         exact_once_ranges=sum(entry.get('count') == 1 for entry in ranges),
-                                         first_range_cursor=cursors[0] if cursors else None,
-                                         last_range_cursor=cursors[-1] if cursors else None)
+                if result['result_id'] not in incomplete_set:
+                    continue
+                item = {
+                    'result_id': result['result_id'],
+                    'tool_call_id': result.get('tool_call_id'),
+                    'tool_name': result.get('tool_name'),
+                    'state': result['state'],
+                    'reason': result.get('reason'),
+                    'source_bytes': result.get('source_bytes'),
+                    'observation_pending': bool(result.get('observation_pending')),
+                }
+                if result.get('observation_pending') and result.get('observation_reason'):
+                    item['observation_reason'] = result['observation_reason']
+                if (result.get('original_error') or {}).get('state') == 'error':
+                    item['original_error'] = result['original_error']
                 compact_results.append(item)
             results = compact_results
         return {'results': results, 'required_incomplete': bool(incomplete),
                 'incomplete_result_ids': incomplete,
                 'complete': not incomplete and coverage_known and not observation_pending,
                 'observation_pending': observation_pending,
-                'observation_reason': (source.get('reason') or next((
-                    r.get('observation_reason') for r in results if r.get('observation_pending')), None)
-                                       if observation_pending else None),
+                'observation_reason': obs_reason,
                 'hook_coverage_known': coverage_known,
                 'reason': None if coverage_known else 'native hook coverage is unknown or incomplete',
                 'total_results': total, 'states': counts,
-                'view': 'all incomplete results and the latest boundary or batch' if compact else 'complete operator inventory',
+                **({'latest_batch_count': latest_batch_count} if compact else {}),
+                'view': 'incomplete required results and whole-history counts' if compact else 'complete operator inventory',
                 'source': 'native boundary receipts, not hook stdout'}
