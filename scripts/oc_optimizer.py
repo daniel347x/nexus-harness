@@ -704,17 +704,6 @@ def mutate_state(program: str, fn):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _bounded(fn, seconds: float):
-    """fn() on a worker thread for at most `seconds` (Program Core's records reads run event loops of their own, so
-    they never run on a caller's); TimeoutError past it, the late answer abandoned."""
-    from concurrent.futures import ThreadPoolExecutor
-    pool = ThreadPoolExecutor(max_workers=1)
-    try:
-        return pool.submit(fn).result(timeout=seconds)
-    finally:
-        pool.shutdown(wait=False)
-
-
 FINISHED = ("done", "halted", "sealed")   # a program's own record says it has stopped: never rung, never counted
 
 
@@ -793,12 +782,12 @@ def _pass_rows(clock: dict) -> list[dict]:
 #   id=oc-optimizer@program_facts,
 #   slice_labels=opc-optimizer-clock,opc-basic,opc-room-api,
 #   kind=ast,
-#   comment=One Room.program(P) call, and every fact from it: accepted work_facts, the single clock_passes projection (Tower flights excluded there), the SQLite allocator (None with its reason when unreadable), Room's coverage and the program's own-record status at open_work=False (declared). There is no private Meta read, no state-file pass scan, no native-pass reclassification and no engine-down fallback: an unreadable answer is `error`, never a guess.,
+#   comment=One Room.program(P) call, and every fact from it: accepted work_facts, the single clock_passes projection (Tower flights excluded there), the SQLite allocator (None with its reason when unreadable), Room's coverage and the program's own-record status at open_work=False (declared). There is no private Meta read, no state-file pass scan, no native-pass reclassification and no engine-down fallback: an unreadable answer is `error`, never a guess. The conductor projection also carries Room's holder unknown_reason.,
 # ]
 def program_facts(program: str) -> dict:
     """Room.program(P) once → {handle, kind, name, status, declared, paused, conductor, last_active,
     active_qualifying, work_facts, clock_passes, allocator, allocator_error, coverage, passes, error}. The conductor
-    carries Room's holder status/state/phase; `passes` is the clock projection only."""
+    carries Room's holder status/state/phase and unknown_reason; `passes` is the clock projection only."""
     try:
         answer = _room_program(program)
     except Exception as error:
@@ -821,7 +810,8 @@ def program_facts(program: str) -> dict:
              "status": data.get("status"), "paused": bool(data.get("paused")),
              "conductor": ({"session": holder.get("session"), "number": holder.get("number"),
                             "status": holder.get("status"), "state": holder.get("state"),
-                            "phase": holder.get("phase"), "turn_live": holder.get("turn_live")}
+                            "phase": holder.get("phase"), "turn_live": holder.get("turn_live"),
+                            "unknown_reason": holder.get("unknown_reason")}
                            if holder and holder.get("session") else None),
              "last_active": _number(work.get("latest_at")),
              "active_qualifying": work.get("active_qualifying") is True,
@@ -999,37 +989,40 @@ def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict
 
 # ------------------------------------------------------------------------------------- the program's records
 
+# @beacon[
+#   id=oc-optimizer@_records,
+#   slice_labels=opc-optimizer-clock,opc-room-api,
+#   kind=ast,
+#   comment=One Workflowy pass over a program's own records for its name, plan state, Working notes and hot list, with authoritative kind, policy, stage handle, tests and maps from Room.policy(P); no root policy block, no seed StageConfiguration and no quick_policy fallback.,
+# ]
 async def _records(program: str) -> dict:
     import html
-    from oc_common import WorkflowyHTTP, cached_children, extract_yaml_block, quick_policy
+    from engine.room import Room
+    from oc_common import WorkflowyHTTP, cached_children, extract_yaml_block
+    room = Room.open()
+    try:
+        pol_ans = room.policy(program)
+    finally:
+        room.store.close()
+    pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+    is_quick = pdata.get("kind") == "quick"
+    policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
+    stage_handle = pdata.get("stage_config_handle")
     async with WorkflowyHTTP() as wf:
         name, note = await wf.read_note(program)
         note = html.unescape(note or "")
-        quick = quick_policy(note)
-        policy = quick[0] if quick else (extract_yaml_block(note, "policy") or {}).get("policy") or {}
         interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
         _, kids = await cached_children(wf, program)
         working = next((k for k in kids if WORKING_NOTES.match(k.get("name") or "")), None)
         found = [k for k in kids if HOT_LIST.match(k.get("name") or "")]
         if working:
             found += [k for k in (await cached_children(wf, working["uuid"]))[1] if HOT_LIST.match(k.get("name") or "")]
-        stage, stage_handle = {}, None
-        if not quick:
-            seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
-            value = seed.get("stage_configuration")
-            stage_handle = value.get("handle") if isinstance(value, dict) else value
-            if isinstance(stage_handle, list) and len(stage_handle) == 1:      # YAML reads [ap:X] unquoted as a list
-                stage_handle = f"[{stage_handle[0]}]"
-            if stage_handle and str(stage_handle) != program:
-                _, stage_note = await wf.read_note(str(stage_handle))
-                stage = (extract_yaml_block(html.unescape(stage_note or ""), "stage_configuration") or {}).get(
-                    "stage_configuration") or {}
     found.sort(key=lambda k: "Test hot list" in (k.get("name") or ""))      # a 🏎️ page before an older 🔥 one
     hot = found[0] if found else None
-    tests = (stage.get("tests") if isinstance(stage, dict) else None) or policy.get("tests") or {}
-    maps = policy.get("maps") or ([policy["map"]] if policy.get("map") else []) or (stage or {}).get("maps") or []
-    return {"name": re.sub(r"^\[name:[^\]]*\]\s*", "", name or "").strip(), "quick": quick is not None,
-            "policy": policy, "plan": policy.get("job") if quick else interface.get("state"),
+    tests = policy.get("tests") or {}
+    maps = policy.get("maps") or ([policy["map"]] if policy.get("map") else [])
+    return {"name": re.sub(r"^\[name:[^\]]*\]\s*", "", name or "").strip(), "quick": is_quick,
+            "policy": policy, "plan": policy.get("job") if is_quick else interface.get("state"),
             "working": working and {"uuid": working["uuid"], "name": working.get("name")},
             "hot_list": hot and {"handle": _node_handle(hot), "name": hot.get("name"),
                                  "older": "Test hot list" in (hot.get("name") or "")},
@@ -1043,9 +1036,9 @@ def _node_handle(row: dict) -> str:
 
 
 def program_records(program: str) -> dict:
-    """One bounded Workflowy pass over the program's own records: its root (name, kind, policy, plan), its 📁 Working
-    notes, its hot list (a 🏎️ Wall-clock hot list, else an older 🔥 Test hot list) and, in a full program, its
-    StageConfiguration's tests block."""
+    """One bounded Workflowy pass over the program's own records: its root (name, plan state), its 📁 Working notes
+    and its hot list (a 🏎️ Wall-clock hot list, else an older 🔥 Test hot list), with kind, policy, stage handle,
+    tests and maps from Room.policy."""
     from oc_common import run_bounded
     return run_bounded(lambda: _records(program), WORKFLOWY_READ_S)
 
@@ -1529,6 +1522,12 @@ def cmd_release(program: str, session: str, why: str | None) -> int:
     return 0
 
 
+# @beacon[
+#   id=oc-optimizer@running_programs,
+#   slice_labels=opc-optimizer-clock,opc-room-api,
+#   kind=ast,
+#   comment=Room.programs(running=True) over every page on the calling thread, so a local SQLite read is never handed to a worker thread; ([], why) when unreadable.,
+# ]
 def running_programs() -> tuple[list[str], str | None]:
     """Room.programs(running=True), every page of it, or ([], why). Leftover sessions can make a finished program read
     running here, so every consumer (sweep's doorbell and its active count, status, fleet's brief) judges each one again
@@ -1554,7 +1553,7 @@ def running_programs() -> tuple[list[str], str | None]:
             room.store.close()
         return handles
     try:
-        return _bounded(ask, META_READ_S), None
+        return ask(), None
     except Exception as e:  # noqa: BLE001
         return [], " ".join(str(e).split())[:160] or type(e).__name__
 
@@ -2126,6 +2125,12 @@ def fleet_brief(run: str, folder: Path, now: float, rows: list[dict], previous: 
     return "\n".join(lines)
 
 
+# @beacon[
+#   id=oc-optimizer@_fleet_busy,
+#   slice_labels=opc-optimizer-clock,opc-room-api,
+#   kind=ast,
+#   comment=Whether the previous once-over still works, from Room's fresh session projection on a daemon thread bounded by META_READ_S; a blocked host read times out without holding Python atexit open.,
+# ]
 def _fleet_busy(session: str) -> bool:
     """Whether the previous once-over still works, from Room's fresh session projection: starting/open with a live
     phase. No host adapter and no second liveness oracle."""
@@ -2139,7 +2144,8 @@ def _fleet_busy(session: str) -> bool:
             room.store.close()
         data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
         return data.get("state") in ("starting", "open") and data.get("phase") in session_card.LIVE_PHASES
-    return _bounded(ask, META_READ_S)
+    from oc_common import call_bounded
+    return call_bounded(ask, META_READ_S)
 
 
 def fleet_home() -> str | None:

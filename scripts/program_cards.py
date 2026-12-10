@@ -684,12 +684,34 @@ async def _terrain(wf, root):
 
 
 def _state(root):
-    from oc_common import quick_policy
+    from oc_common import extract_yaml_block
     # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
-    quick = quick_policy(html.unescape(root.get('note') or ''))
-    if quick is None:
+    note = html.unescape(root.get('note') or '')
+    kind = None
+    match = _AP.search(root.get('name') or '')
+    if match:
+        try:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                kind = (room.program(f"[ap:{match.group(1)}]").get("data") or {}).get("kind")
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 — a note-only fixture has no Room row
+            kind = None
+    if kind is None:
+        block = extract_yaml_block(note, "policy") or {}
+        policy = block.get("policy") if isinstance(block.get("policy"), dict) else None
+        kind = ("quick" if isinstance(policy, dict) and str(policy.get("profile") or "").strip() == "quick"
+                else "full")
+    if kind != 'quick':
         return 'full', None
-    _, state = quick
+    block = extract_yaml_block(note, "policy") or {}
+    state = block.get("quick_state") if isinstance(block.get("quick_state"), dict) else None
+    if state is None:
+        state = (extract_yaml_block(note, "quick_state") or {}).get("quick_state")
+    if not isinstance(state, dict):
+        state = {}
     at = state.get('updated')
     if isinstance(at, str):
         try:

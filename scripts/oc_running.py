@@ -9,7 +9,6 @@ import asyncio
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import urllib.request
@@ -63,81 +62,52 @@ def is_manager_session(session) -> bool:
         "conductor_sid", "conductor", "conductor_n", "seat_role"))
 
 
-# @beacon[
-#   id=oc-running@read_running_roots,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Optional bounded root identity/registry enrichment for active ownership candidates only; the live rows alone through the shared parser's history=False leg (current ownership, never full history), no reports, socket reads or renders.,
-# ]
-async def read_running_roots(handles):
-    from oc_view import Workflowy, extract_yaml_block
-    from oc_common import registry_from_note
-
-    facts = {}
-    notes = []
-
-    async def read():
-        total = 0
-        async with Workflowy() as wf:
-            for handle in handles[:ROOT_LIMIT]:
-                try:
-                    header = await wf.call("node", "read", {"node_handle": handle, "size_only": True})
-                    size = re.search(r"(\d+) bytes", header)
-                    if not size or int(size[1]) > ROOT_BYTES or total + int(size[1]) > ROOT_TOTAL_BYTES:
-                        notes.append("some program roots exceed the lightweight read budget")
-                        continue
-                    total += int(size[1])
-                    text = await wf.call("node", "read", {"node_handle": handle, "max_lines": 120})
-                    # Never parse a clamped/changed/oversized note as a complete registry.
-                    if len(text.encode("utf-8")) > ROOT_BYTES + 1024 or "[note:" in text or text.startswith("⚠"):
-                        continue
-                    iface, rows = registry_from_note(text, history=False)
-                    if not isinstance(iface, dict) or not isinstance(iface.get("sessions"), list):
-                        continue
-                    policy = (extract_yaml_block(text, "policy") or {}).get("policy")
-                    name = header.splitlines()[0]
-                    name = re.sub(r"^\[name:[^\]]*\]\s*", "", name)
-                    name = re.sub(r"^\[ap:[^\]]*\]\s*", "", name)
-                    name = re.sub(r"(?:\s+#[^\s#]+)+\s*$", "", name)
-                    ap = re.search(r"\[ap:[A-Z0-9]+\]", header.splitlines()[0], re.I)
-                    facts[handle] = {"validated": True, "name": name,
-                                     "canonical": program_handle(ap[0]) if ap else handle,
-                                     "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
-                                     "registry_rows": rows,
-                                     "registry": [row_session_id(r) for r in rows if row_session_id(r)]}
-                except Exception:
-                    notes.append("some program roots could not be verified")
-
-    if len(handles) > ROOT_LIMIT:
-        notes.append(f"program verification capped at {ROOT_LIMIT} roots")
-    if handles:
-        try:
-            await asyncio.wait_for(read(), timeout=WORKFLOWY_SECONDS)
-        except Exception:
-            notes.append("program verification unavailable/timed out; unverified labels retained")
-    return facts, list(dict.fromkeys(notes))
-
-
 async def verify_running_roots(handles):
-    """Isolate MCP cleanup too: it can outlive asyncio cancellation. No persistent cache.
+    """Room's own running program roots: canonical name, kind and tenure sessions, read in-process.
 
-    This is an ordinary read-only subprocess, not an OpenCode session or worker.
-    Killing only our probe on deadline cannot interrupt the server's live sessions.
-    """
+    No subprocess, no Workflowy root read and no persistent cache: the running set is Room.programs(running=True),
+    and each asked handle's projection is Room.program. An unreadable Room leaves the labels unverified, never
+    guessed."""
     if not handles:
         return {}, []
-    code = ("import asyncio,json,sys; from oc_running import read_running_roots; "
-            "print(json.dumps(asyncio.run(read_running_roots(json.loads(sys.argv[1])))))")
+    facts = {}
     try:
-        result = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", code, json.dumps(handles[:ROOT_LIMIT])],
-                                         cwd=str(Path(__file__).resolve().parent), capture_output=True,
-                                         text=True, encoding="utf-8", timeout=VERIFY_PROCESS_SECONDS, check=True)
-        facts, notes = json.loads(result.stdout)
-        if len(handles) > ROOT_LIMIT:
-            notes.append(f"program verification capped at {ROOT_LIMIT} roots")
-        return facts, notes
-    except Exception:
-        return {}, ["program verification unavailable/deadline exceeded; unverified labels retained"]
+        from engine.room import Room
+        room = Room.open()
+        try:
+            running, cursor = set(), None
+            while True:
+                answer = room.programs(running=True, limit=100, cursor=cursor)
+                if answer.get("ok") is False or answer.get("error"):
+                    raise RuntimeError((answer.get("error") or {}).get("message") or "programs unreadable")
+                for row in answer.get("items") or ():
+                    handle = row.get("program") if isinstance(row, dict) else None
+                    if handle:
+                        running.add(handle)
+                if not answer.get("has_more") or not answer.get("next_cursor"):
+                    break
+                cursor = answer["next_cursor"]
+            for handle in handles[:ROOT_LIMIT]:
+                if handle not in running:
+                    continue
+                answer = room.program(handle, index_only=True)
+                data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+                if not data:
+                    continue
+                facts[handle] = {"validated": True, "name": data.get("name") or "",
+                                 "canonical": data.get("program") or handle,
+                                 "quick": data.get("kind") == "quick",
+                                 "registry_rows": [],
+                                 "registry": [t["session"] for t in (data.get("tenures") or [])
+                                              if isinstance(t, dict) and t.get("session")]}
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — unverified labels stay visible, never a guess
+        facts = {}
+    notes = [f"program verification capped at {ROOT_LIMIT} roots"] if len(handles) > ROOT_LIMIT else []
+    if not facts:
+        notes.append("program verification unavailable/deadline exceeded; unverified labels retained")
+    return facts, notes
 
 
 def proxy_states():
