@@ -2,9 +2,11 @@
 import copy
 from dataclasses import replace
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tarfile
 import threading
 import time
@@ -340,6 +342,45 @@ def test_legacy_exclusion_is_a_held_kernel_fence_not_a_marker_check(archive_env,
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the whole-run shared fence really left
     finally:
         os.close(fd)
+
+
+def test_sweep_entry_trims_under_its_already_held_maintenance_lock(trim_env, monkeypatch):
+    e = trim_env
+    # The CLI loads oc_history as __main__; history_trim imports it again by name.
+    spec = importlib.util.spec_from_file_location('_history_sweep_entry', h.__file__)
+    entry = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, entry)
+    spec.loader.exec_module(entry)
+    assert entry._history_lock_held is not h._history_lock_held
+    monkeypatch.setattr(entry, 'tripwire_halt', lambda: None)
+    monkeypatch.setattr(entry, 'HISTORY_LOCK_WAIT_SECONDS', 0)
+    monkeypatch.setattr(h, 'HISTORY_LOCK_WAIT_SECONDS', 0)
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    h.meta_set(e.con, 'keep_rule_since', MS - 8 * 86400000)
+    h.meta_set(e.con, 'keep_rule_card_at', MS)
+    cfg = replace(settings(), trim_enabled=True)
+    calls = fake_oc_delete(e, monkeypatch)
+    plan, locked = t.plan, []
+
+    def plan_under_sweep_lock(*args, **kwargs):
+        fd = os.open(Path(cfg.lock_dir) / h.HISTORY_MAINTENANCE_LOCK_NAME, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked.append(True)
+        finally:
+            os.close(fd)
+        return plan(*args, **kwargs)
+
+    monkeypatch.setattr(t, 'plan', plan_under_sweep_lock)
+    result = entry.sweep(e.con, cfg, sources=e.sources, telemetry=e.telemetry,
+                         workflowy_factory=lambda: e.wf, host=e.host, pins=e.pins)
+    assert locked and result['failed'] == 0
+    assert result['trim']['deleted'] == [OC] and calls == [SID]
+    assert not result['trim']['failures']
+    assert h.meta_get(e.con, 'last_sweep_at') and h.meta_get(e.con, 'last_trim_at')
+    with h.history_lock(cfg, 'after sweep'):
+        pass
 
 
 def test_capture_inside_maintenance_does_not_reenter_its_own_admission(archive_env):

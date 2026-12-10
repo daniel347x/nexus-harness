@@ -2373,11 +2373,11 @@ def restore(key, *, con=None, settings=None, sources=None, host=None):
 #   id=history-trim@run,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=The one trim executor for the sweep and both CLI doors: lock each removal closure, replan, publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
+#   comment=The one trim executor for the sweep and both CLI doors: reuse the sweep's held maintenance lock or acquire it for standalone calls, then lock each removal closure, replan, publish and read back originals, verify again, ask the adapter to forget and observe completion before stamping. Capture admission stays independent. Automatic runs include the capability-gated native sweep and pack bookkeeping only after a program is wholly trimmed.,
 # ]
 def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
         older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False,
-        key=None, now=False):
+        key=None, now=False, lock_held=False):
     """Execute the one plan and pack fully trimmed programs, or write only its dry run. No confirmation or cap.
 
     Claude and Neon completion are observed once after forget (Claude: state shows archived without
@@ -2388,6 +2388,8 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
     The same Library star store is passed to every per-action recheck, which
     reads fresh standing and skips if the star list broke after planning.
     automatic is set only by sweep; explicit commands may trim restored rows.
+    lock_held passes the sweep's maintenance-lock ownership across the CLI/import
+    module boundary; standalone calls acquire their own maintenance lock.
     Maintenance admission never excludes captures. Publication locks cover each
     action's entire planned removal closure, from the fresh recheck through
     originals and deletion; a closure enlarged since planning is not deleted.
@@ -2412,7 +2414,7 @@ def run(con=None, settings=None, *, sources=None, host=None, workflowy_factory=N
     sources, host = sources or history.Sources(), host or HostConnection(host_socket())
     pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
     run_lock = ExitStack()   # serialize trim executors; capture has separate admission and per-key publication
-    if not dry_run:
+    if not dry_run and not lock_held:
         run_lock.enter_context(history.history_lock(settings, 'prune', wait_seconds=history.HISTORY_LOCK_WAIT_SECONDS))
     owned = con is None
     try:
