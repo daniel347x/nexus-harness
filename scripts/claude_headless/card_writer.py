@@ -342,7 +342,7 @@ def _neon_schedule(record, source):
 #   id=opc@card_writer.neon_card,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,
 #   kind=ast,
-#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence; an absent process never reads a running turn and a non-admitted mid-turn exit is named as a fault. Carry the public account with epoch and the stored context report bounded as evidence.,
+#   comment=Publish Neon card/1 from stored execution source and delivery facts, preserving own-turn, consumed-input, force-close, observation and schedule evidence; an absent process never reads a running turn and a non-admitted mid-turn exit of its own generation is named as a fault. Carry the public account with epoch and the stored context report bounded as evidence.,
 # ]
 def neon_card(record, *, source, delivery=None, context=None):
     """Build Neon's ``card/1`` (§3.5, rev 2.6), never observe, reconcile or decide a phase.
@@ -485,7 +485,9 @@ def neon_card(record, *, source, delivery=None, context=None):
     faults = []
     if process_state == 'absent':
         closing = record.get('close') if isinstance(record.get('close'), dict) else {}
-        if (record.get('turn_interrupted_by_exit') is True
+        interrupted = (record.get('turn_interrupted_by_exit') is True
+                       and record.get('turn_interrupted_by_exit_generation') in (None, generation))
+        if (interrupted
                 or (record.get('own_turn') == 'running' and closing.get('state') != 'closed'
                     and not record.get('operator_force_closed'))):
             faults.append({'code': 'turn_interrupted_by_exit',
