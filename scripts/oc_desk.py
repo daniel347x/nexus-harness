@@ -590,7 +590,13 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
                     sent = state_rows[0][0] if state_rows else delivery_row["state"]
                 else:
                     sent = seam_result.state
-        l5 = (ingest(cfg) if ingest is not None else ingest_level5(cfg, spawn=spawn)) if created_new else None
+        l5 = None
+        if created_new:
+            try:
+                l5 = ingest(cfg) if ingest is not None else ingest_level5(cfg, spawn=spawn)
+            except Exception as error:
+                # The ruling is already committed and delivered; a failed ingest handoff never fails it.
+                l5 = {"started": None, "error": str(error)}
         emit({"ruling": ruling_dict["id"], "outcome": ruling_dict["outcome"],
               "bar_met": ruling_dict.get("bar_met"), "sent": sent, "level5_ingest": l5}, args)
         return 1 if sent in ("failed", "uncertain") else 0

@@ -57,21 +57,26 @@ def test_html_brief_stores_the_literal_heredoc_in_its_report_page(tmp_path):
         """)
 
 
-def test_desk_fate_note_is_written_intact_to_the_ruling_file(tmp_path):
+def test_desk_fate_note_is_written_intact_to_the_ruling_record(tmp_path):
     run_prose_command(tmp_path, "desk close DR-20261202-001 --note-file -", f"""
         import pytest
-        from test_mem_desk import cfg, draft, commit_ruling, caller, NOW
-        from memory import formats
+        from test_mem_desk import cfg, caller, go_live, seed_run, seed_ruling
+        from engine.desk import Desk
         monkeypatch = pytest.MonkeyPatch()
         settings = cfg.__wrapped__(Path.cwd())
-        relative = commit_ruling(settings, draft.__wrapped__(), rid="DR-20261202-001",
-                                 outcome="settled", at_ms=NOW)
+        opened = Desk.open(settings["engine_store_path"])
+        go_live(opened)
+        seed_run(opened, run="DK-20261202-110000", refs=("B0231.1",))
+        ruling = seed_ruling(opened, run="DK-20261202-110000", ref="B0231.1", outcome="settled")
+        opened.close()
         cli.config.load = lambda: settings
         cli.seats.caller_details = caller()
         cli.seats.caller_category = lambda: "terminal"
         assert cli.main(arguments) == 0
-        saved = formats.parse_ruling_file((Path(settings["nexus_data"]) / relative).read_text(encoding="utf-8"))
-        assert saved["fate"]["note"] == {WORDS!r}
+        checked = Desk.open(settings["engine_store_path"])
+        saved = checked.ruling_by_id(ruling["id"])
+        checked.close()
+        assert saved["state"] == "answered" and saved["fate"]["note"] == {WORDS!r}
         """)
 
 

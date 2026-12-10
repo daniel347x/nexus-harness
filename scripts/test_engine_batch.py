@@ -571,8 +571,15 @@ def real_desk(tmp_path, *, start=None):
     import io
     import oc_desk
     cfg = {"nexus_data": str(tmp_path / "no-nexus"), "state_dir": str(tmp_path / "desk-state"), "fresh_days": 30,
+           "engine_store_path": str(tmp_path / "desk-store.sqlite3"),
            "workflowy": {"permission_page": "[ap:9CZAZP]", "working_parent": "[ap:U3KYEY]"},
            "seats": {"desk": {"model": "fake/desk", "effort": "xhigh", "context_target": 0.6}}}
+    # P2's live Desk gate: a private store, made exactly live the way the D-4 flip will.
+    from engine.desk import Desk
+
+    lived = Desk.open(cfg["engine_store_path"])
+    make_desk_live(lived.store)
+    lived.close()
     started = []
 
     def seat(kind, directory, first, **kwargs):
@@ -586,6 +593,9 @@ def real_desk(tmp_path, *, start=None):
         store = None
         if _ACTIVE_OFFER is not None:
             store, offer = _ACTIVE_OFFER
+            make_desk_live(store)
+            if store.path is not None:
+                cfg["engine_store_path"] = str(store.path)   # the run lands beside the queue it claims
             argv += ["--offer-token", offer["token"], "--offer-role", offer["role"], "--offer-batch", offer["batch"]]
         with contextlib.redirect_stdout(out):
             rc = oc_desk.cmd_run(oc_desk.build_parser().parse_args(argv), cfg,
@@ -593,6 +603,26 @@ def real_desk(tmp_path, *, start=None):
                                  engine_store=store)
         return rc, out.getvalue(), ""
     return runner, cfg, started
+
+
+def make_desk_live(store):
+    """Put the Desk schema beside the seats queue and set the exact live protocol on that same store."""
+    from engine.desk import Desk
+
+    Desk(store)
+    with store.write("desk") as tx:
+        tx.execute("INSERT INTO desk_counters VALUES ('cutover_state',1,'live',0)"
+                   " ON CONFLICT(key) DO UPDATE SET value=1, text_value='live'")
+
+
+def desk_run(store, run_id=None):
+    """The run row the Desk wrote, read from the store it was handed (run.json is retired)."""
+    if run_id is None:
+        rows = store.read("SELECT * FROM desk_runs ORDER BY started_at_ms DESC, run_id DESC LIMIT 1")
+    else:
+        rows = store.read("SELECT * FROM desk_runs WHERE run_id=?", (run_id,))
+    assert rows, "no Desk run was written"
+    return dict(rows[0])
 
 
 class Desk:
@@ -629,7 +659,8 @@ def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest
     runner, cfg, started = real_desk(tmp_path)
 
     assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 2 with the Desk"
-    directory, run = oc_desk.read_run(cfg)                 # the Desk's own copy of what it was handed
+    run = desk_run(s.store)                                # the Desk's own copy of what it was handed
+    directory = oc_desk.run_dir(cfg, run["run_id"])
     offered = oc_desk.read_json(directory / "batch.json")
     assert (offered["format"], offered["batch"], offered["source"]) == ("desk-batch/1", "B0001", "engine")
     assert [(i["ref"], i["inbox_n"], i["text"]) for i in offered["items"]] == [
@@ -639,16 +670,16 @@ def test_exit_0_the_desk_keeps_what_it_accepted_and_the_primary_is_sent_the_rest
 
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
     assert (row["state"], row["items"], row["desk"]["state"], row["desk"]["items"], row["desk"]["run"]) == (
-        "sent", [ask, addressed, other], "accepted", [ask, other], run["run"])
+        "sent", [ask, addressed, other], "accepted", [ask, other], run["run_id"])
     sent, = to_primary(backend)
     head, line = row["text"].splitlines()[0], next(x for x in composed.splitlines() if x.startswith("B0001.2 "))
     assert head.startswith("📦 Batch B0001 · 1 item · Inbox-001 · ")
-    assert head.endswith(f"· 2 more with the Desk ({run['run']})")
+    assert head.endswith(f"· 2 more with the Desk ({run['run_id']})")
     assert line in row["text"] and row["text"] in sent["message"]   # the rest exactly as composed, under its own number
     assert "B0001.1 ·" not in sent["message"] and "B0001.3 ·" not in sent["message"]
     items = queue.read(s.store, "inbox")["items"]
     assert [items[str(n)]["state"] for n in (ask, addressed, other)] == ["desk", "held", "desk"]
-    assert items[str(ask)]["desk_run"] == run["run"]
+    assert items[str(ask)]["desk_run"] == run["run_id"]
 
     # the primary answers what it was sent; the Desk's items are never asked about or carried again
     assert advance(s, T0 + 902, reader=answered("B0001.2 → allocator: Confirmed.")) == "B0001 answered: 1 line"
@@ -784,9 +815,9 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
         seen.append([m["message"] for m in to_primary(backend)])
         return real(path)
     said = advance(s, T0 + 1, desk=runner)
-    _, run = oc_desk.read_run(cfg)
+    run = desk_run(s.store)
     assert said == ("B0001 sent to Manager-Session-341 (delivered); its offer runs in a child; "
-                    f"B0001 offered after its at-once copy: 2 with the Desk ({run['run']})")
+                    f"B0001 offered after its at-once copy: 2 with the Desk ({run['run_id']})")
     copy, = to_primary(backend)                                  # one message: the copy, and nothing after it
     assert seen == [[copy["message"]]] and copy["when"] == "now"
     row = queue.read(s.store, "inbox")["batches"]["B0001"]
@@ -797,7 +828,7 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
                          "is for Dan's eyes: answer it `(noted)`, or your own line overrules the Desk")
     assert "B0001.1 · Conductor -001 of [ap:PROG01]" in row["text"] and "B0001.3 · Conductor -002" in row["text"]
     assert "B0001.2 ·" not in row["text"]                       # what is not urgent stays with the Desk, unseen
-    directory, _ = oc_desk.read_run(cfg)
+    directory = oc_desk.run_dir(cfg, desk_run(s.store)["run_id"])
     offered = oc_desk.read_json(directory / "batch.json")
     assert [(i["ref"], i["inbox_n"], i["urgent"]) for i in offered["items"]] == [
         ("B0001.1", urgent, True), ("B0001.2", other, False)]   # one addressed to the allocator: never offered
@@ -806,7 +837,7 @@ def test_an_urgent_batch_reaches_the_primary_first_then_its_urgent_item_is_offer
     assert "reply_to" not in row and "note" not in row["desk"]
     items = queue.read(s.store, "inbox")["items"]
     assert [items[str(n)]["state"] for n in (urgent, other, addressed)] == ["desk", "desk", "held"]
-    assert items[str(urgent)]["desk_run"] == run["run"]
+    assert items[str(urgent)]["desk_run"] == run["run_id"]
 
 
 def test_an_urgent_item_alone_is_offered_after_its_copy_and_a_later_word_of_the_primary_still_reaches_the_program():
@@ -1025,17 +1056,17 @@ def test_the_desk_commands_own_entry_points_take_the_allocators_notice_and_route
     assert advance(s, T0 + 900) == "B0001 composed (2 items)"
     runner, cfg, started = real_desk(tmp_path)
     assert advance(s, T0 + 901, desk=runner) == "B0001 sent to Manager-Session-341 (delivered); 1 with the Desk"
-    directory, run = oc_desk.read_run(cfg)
+    run = desk_run(s.store)
+    directory = oc_desk.run_dir(cfg, run["run_id"])
     item, = oc_desk.read_json(directory / "batch.json")["items"]    # the Desk's own copy of what it was handed
     assert (item["ref"], item["inbox_n"], item["sender"], item["sender_kind"], item["reply"]) == (
         "B0001.1", notice, "Seat allocator", "allocator", "role:allocator")
     assert oc_desk.target_of(item) == {"role": "allocator"}
-    assert [(i["ref"], i["accepted"]) for i in run["items"]] == [("B0001.1", True)]
+    assert [tuple(r) for r in s.store.read("SELECT item_ref, accepted FROM desk_run_items ORDER BY item_ref")] == [
+        ("B0001.1", 1)]
     assert "## B0001.1 · Seat allocator" in started[0] and "Program: role:allocator" in started[0]
-    for outcome, voice in (("decided", ["--rules", "--under", oc_steer.DESK_PERMISSION]), ("returned", ["--asks"])):
-        argv = oc_desk.steer_argv(item, run["desk"], outcome, tmp_path / "message.txt")
-        assert argv[0] == "role:allocator" and argv[3:3 + len(voice)] == voice
-        assert "--sid" not in argv and "--force" not in argv
+    # The address and voice argv are built by DeliverySeam from the delivery row, covered by the
+    # acceptance file's P1 delivery routes; the CLI no longer exposes an argv helper.
     resolved = s.resolve("role:allocator")              # what oc.sh steer's standing route does with role:allocator
     assert (resolved.kind, resolved.role, resolved.holder.session, resolved.redirect) == (
         "role", "allocator", ALLOCATOR_1, None)
