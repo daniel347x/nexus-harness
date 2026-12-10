@@ -687,6 +687,7 @@ def test_O01_opencode_programs_use_room_membership_and_keep_native_browser_ids(r
     assert all(row['key'].startswith('opencode:ses_') for row in session_evidence)
     assert len(session_evidence) == len(wanted)
     assert any(row.get('key', '').startswith('activity:opencode:') for row in evidence)
+    reader.close()
 
 
 def test_O02_room_inventory_preserves_week_month_all_and_whole_old_program_units(room_app):
@@ -721,6 +722,7 @@ def test_O02_room_inventory_preserves_week_month_all_and_whole_old_program_units
             rig.settings.view_window_days if view == "week" else
             rig.settings.view_wide_window_days if view == "month" else None
         )
+    reader.close()
 
 
 def writer_index(messages, *, created=10):
