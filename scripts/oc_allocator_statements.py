@@ -19,7 +19,6 @@ import tempfile
 import time
 
 import yaml
-import oc_registry
 from yaml.nodes import MappingNode, SequenceNode
 from yaml.tokens import FlowEntryToken
 from yaml.events import AliasEvent, MappingStartEvent, MappingEndEvent, SequenceStartEvent, SequenceEndEvent, ScalarEvent
@@ -83,36 +82,60 @@ def _required(note, key, where):
     return block
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows, cursor, seen = [], None, []
+        while True:
+            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
+            if answer.get("error") and not answer.get("ok"):
+                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
+            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
+            if not answer.get("has_more"):
+                return rows
+            cursor = answer.get("next_cursor")
+            if not cursor or cursor in seen:
+                raise RuntimeError("tenure pagination made no progress")
+            seen.append(cursor)
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads policy cast demand and fresh shared registry history while the running observation proceeds; unreadable or malformed history keeps the existing visible live-row fallback and Conductor precedence.,
+#   comment=Reads policy cast demand and every program tenure from Room.tenures (newest first) while the running observation proceeds; the newest tenure's recorded model/variant is the Conductor model, and an observed running row supplies it only when no tenure recorded one.,
 # ]
 async def _program(wf, root, running=None):
-    """Read cast, demand and explicit registry history; keep model precedence.
+    """Read cast, demand and the program's tenures; keep model precedence.
 
     Demand is carried verbatim, including unreadable values, for the compiler.
     No section adds no key. The living program_interface supplies only its
-    existing seed pointer and sessions, never a demand home. History uses this
-    same client, not the YAML compatibility seam, with its existing live-row
-    fallback for both read and parse errors. An awaitable running observation
-    is joined only after the note reads finish.
+    existing seed pointer and sessions, never a demand home. History is
+    Room.tenures, and the observed running row is the only other source of the
+    Conductor model. An awaitable running observation is joined only after the
+    note and tenure reads finish.
     """
     title, note = await wf.read_note(root)
     policy_block = extract_yaml_block(note, "policy") or {}
     policy = policy_block.get("policy") or {}
-    interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
-    try:
-        resolved, sessions = await oc_registry.read_registry(wf, note, history=True, cache=False)
-        interface = resolved or {}
-    except Exception as error:
-        # The old compatibility reader also falls back on malformed row numbers,
-        # which the registry currently reports as KeyError or ValueError.
-        sessions = interface.get("sessions") or []
-        pointer = oc_registry.archive_handle(interface)
-        print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
-              f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
+    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+    sessions = _room_tenures(root)
     result = {"title": title, "policy": policy, "policy_present": bool(policy_block), "cast": [],
               "conductor_model": policy.get("conductor_model"), "company_facing": company_facing(root)}
     if policy.get("profile") == "quick":
@@ -135,12 +158,13 @@ async def _program(wf, root, running=None):
                 if "demand" in stage:
                     result["demand"] = {"source": "stage_configuration", "section": stage["demand"]}
                 break
-    for session in reversed(sessions):
-        execution = session.get("execution") or {}
-        if execution.get("model"):
-            result["conductor_model"] = execution["model"]
-            if execution.get("variant"):
-                result["conductor_model"] += f"#{execution['variant']}"
+    for session in sessions:
+        model = session.get("model") or (session.get("execution") or {}).get("model")
+        variant = session.get("variant") or (session.get("execution") or {}).get("variant")
+        if model:
+            result["conductor_model"] = model
+            if variant:
+                result["conductor_model"] += f"#{variant}"
             break
     if asyncio.isfuture(running) or asyncio.iscoroutine(running):
         running = await running

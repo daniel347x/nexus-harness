@@ -16,7 +16,6 @@ import urllib.request
 from pathlib import Path
 
 from oc_client import OPENCODE_BASE, model_ref_str, oc_get, oc_list
-from oc_binding import row_session_id
 from session_kinds import has_trait
 
 ROOT_LIMIT = 4
@@ -63,18 +62,51 @@ def is_manager_session(session) -> bool:
         "conductor_sid", "conductor", "conductor_n", "seat_role"))
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
+    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    session = item.get("session")
+    row["execution"] = {"backend": item.get("backend"), "id": session,
+                        "model": item.get("model"), "variant": item.get("variant")}
+    row["opencode_session_id"] = session if str(session or "").lower().startswith("ses_") else None
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows, cursor, seen = [], None, set()
+        while True:
+            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
+            if answer.get("error") and not answer.get("ok"):
+                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
+            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
+            if not answer.get("has_more"):
+                return rows
+            cursor = answer.get("next_cursor")
+            if not cursor or cursor in seen:
+                raise RuntimeError("tenure pagination made no progress")
+            seen.add(cursor)
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=oc-running@read_running_roots,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Optional bounded root identity/registry enrichment for active ownership candidates only; the live rows alone through the shared parser's history=False leg (current ownership, never full history), no reports, socket reads or renders.,
+#   comment=Optional bounded root identity enrichment for active ownership candidates only: the root's own program_interface mapping is the identity gate (an empty sessions mirror still passes) and every tenure of the program is drained from Room.tenures into registry_rows/registry; no reports, socket reads or renders.,
 # ]
 async def read_running_roots(handles):
     from oc_view import Workflowy, extract_yaml_block
-    from oc_common import registry_from_note
 
     facts = {}
     notes = []
+    degraded = set()
 
     async def read():
         total = 0
@@ -91,8 +123,9 @@ async def read_running_roots(handles):
                     # Never parse a clamped/changed/oversized note as a complete registry.
                     if len(text.encode("utf-8")) > ROOT_BYTES + 1024 or "[note:" in text or text.startswith("⚠"):
                         continue
-                    iface, rows = registry_from_note(text, history=False)
-                    if not isinstance(iface, dict) or not isinstance(iface.get("sessions"), list):
+                    block = extract_yaml_block(text, "program_interface")
+                    iface = (block if isinstance(block, dict) else {}).get("program_interface")
+                    if not isinstance(iface, dict):
                         continue
                     policy = (extract_yaml_block(text, "policy") or {}).get("policy")
                     name = header.splitlines()[0]
@@ -100,14 +133,22 @@ async def read_running_roots(handles):
                     name = re.sub(r"^\[ap:[^\]]*\]\s*", "", name)
                     name = re.sub(r"(?:\s+#[^\s#]+)+\s*$", "", name)
                     ap = re.search(r"\[ap:[A-Z0-9]+\]", header.splitlines()[0], re.I)
+                    canonical = program_handle(ap[0]) if ap else handle
+                    try:
+                        rows = _room_tenures(canonical)
+                    except Exception:  # noqa: BLE001 — unreadable tenure rows are said, never a guessed registry
+                        rows = []
+                        degraded.add("the tenure rows of some program roots could not be read")
                     facts[handle] = {"validated": True, "name": name,
-                                     "canonical": program_handle(ap[0]) if ap else handle,
+                                     "canonical": canonical,
                                      "quick": isinstance(policy, dict) and policy.get("profile") == "quick",
                                      "registry_rows": rows,
-                                     "registry": [row_session_id(r) for r in rows if row_session_id(r)]}
+                                     "registry": [row["session"] for row in rows if row.get("session")]}
                 except Exception:
                     notes.append("some program roots could not be verified")
 
+    if degraded:
+        notes.extend(sorted(degraded))
     if len(handles) > ROOT_LIMIT:
         notes.append(f"program verification capped at {ROOT_LIMIT} roots")
     if handles:
