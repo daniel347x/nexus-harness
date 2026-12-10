@@ -1,25 +1,29 @@
-"""/api/marks/<kind>: the marks layer's one route, served for round-reads (sharded) and view-saved (the first single-document
-kind), with a scratch Library and WSL lock home only."""
-import scratch_settings  # Must precede every project import (including server's lazy stores).
-import http.client
-import json
-import os
-from pathlib import Path
+"""/api/marks/<kind>: the marks layer's one route over the migrated engine store.
+
+round-reads, view-saved and the legacy marks are served from one private, migrated ``engine.sqlite3``
+(``_mark_store_fixture``): no Library document, shard or lock file is read or written.
+"""
 import sys
 import tempfile
+import http.client
+import json
 import threading
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 import unittest
 from unittest import mock
 from urllib.parse import quote
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-import marks
-import server
-from oc_history_settings import load
-from mark_document import MarkDocument
-from round_reads import RoundReads
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _mark_store_fixture import T0, scenario, seed_view, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
+
+import marks  # noqa: E402
+import server  # noqa: E402
+from mark_document import MarkDocument  # noqa: E402
+from round_reads import RoundReads  # noqa: E402
+
 
 class Clock:
     def __init__(self, now=1000.0):
@@ -32,6 +36,7 @@ class Clock:
 ROUTE = '/api/marks/round-reads'
 SESSION = 'claude:cc-11111111-2222-4333-8444-555555555555'
 OTHER = 'opencode:ses_abcdefgh'
+SINCE = 1234.5
 
 
 def key(message, session=SESSION):
@@ -47,21 +52,19 @@ def body(changes, session=SESSION):
 
 
 class RouteCase(unittest.TestCase):
-    """An ephemeral pane server over a scratch Library, serving round-reads from self.store."""
+    """An ephemeral pane server over a private migrated engine store, serving round-reads from self.store."""
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(dir='/tmp/opencode')
-        self.addCleanup(folder.cleanup)
-        self.tmp = tmp = Path(folder.name)
-        config = tmp / 'history.json'
-        config.write_text(json.dumps({name: str(tmp / value) for name, value in (
-            ('library_dir', 'library'), ('lock_dir', 'locks'),
-            ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}))
-        patch = mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.settings = load()
-        self.store = RoundReads(clock=lambda: 1234.5)
+        folder = Path('/tmp/opencode')
+        folder.mkdir(parents=True, exist_ok=True)
+        self._folder = tempfile.TemporaryDirectory(dir=str(folder))
+        self.addCleanup(self._folder.cleanup)
+        self.tmp = tmp = Path(self._folder.name)
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        self.path, self.settings = scenario(tmp, patch)
+        sql_rows(self.path, "INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(SINCE), T0))
+        self.store = RoundReads(clock=lambda: SINCE)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store)})
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -102,6 +105,10 @@ class RouteCase(unittest.TestCase):
 
 
 class MarksRoute(RouteCase):
+    def round_rows(self, session=SESSION):
+        return sql_rows(self.path, "SELECT * FROM mark_marks WHERE kind='read' AND cleared_at IS NULL AND subject LIKE ?",
+                        ('turn:' + session.partition(':')[2] + '@%',))
+
     def test_oversized_upload_reads_the_real_413_after_peer_closed_during_send(self):
         original = http.client.HTTPConnection.endheaders
         for failure in (BrokenPipeError, ConnectionResetError):
@@ -118,10 +125,10 @@ class MarksRoute(RouteCase):
     def test_roundtrip_addressed_by_any_stamped_key(self):
         status, reply = self.request(of(key('msg_a')))
         assert status == 200 and reply == {'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION,
-                                           'since': 1234.5, 'revision': reply['revision'], 'reads': {}}
+                                           'since': SINCE, 'revision': reply['revision'], 'reads': {}}
         status, written = self.request(method='POST', data=body({key('msg_a'): True, key('msg_b'): False}))
-        assert status == 200 and written['reads'] == {key('msg_a'): {'read': True, 'at': 1234.5},
-                                                      key('msg_b'): {'read': False, 'at': 1234.5}}
+        assert status == 200 and written['reads'] == {key('msg_a'): {'read': True, 'at': SINCE},
+                                                      key('msg_b'): {'read': False, 'at': SINCE}}
         # A call key and an unrelated message of the same conversation address the same shard.
         for item in (key('msg_zzz'), key('msg_a') + '/toolu_01abc'):
             assert self.request(of(item)) == (200, written)
@@ -129,7 +136,7 @@ class MarksRoute(RouteCase):
         status, undone = self.request(method='POST', data=body({key('msg_a'): None}))
         assert status == 200 and set(undone['reads']) == {key('msg_b')}
         assert RoundReads().read(SESSION)['reads'] == undone['reads']  # What a restarted server would read.
-        assert self.store.path(SESSION).parent == Path(self.settings.app_marks_dir) / 'round-reads'
+        assert len(self.round_rows()) == 1
 
     def test_a_conversation_not_on_screen_is_read_by_its_session_key(self):
         # The Programs rows' unread counts (marks.js peek): the same shard and reply as of=, addressed by the session key.
@@ -139,7 +146,7 @@ class MarksRoute(RouteCase):
         assert self.request(by_session + '&rev=' + quote(written['revision'], safe=''))[1]['unchanged'] is True
         status, other = self.request(ROUTE + '?session=' + quote(OTHER, safe=''))
         assert status == 200 and other['session'] == OTHER and other['reads'] == {}
-        assert not self.store.path(OTHER).exists()  # a read writes nothing
+        assert not [row for row in self.round_rows(OTHER)]  # a read writes nothing
         for route in (ROUTE + '?session=', ROUTE + '?session=claude:cc-nope', ROUTE + '?session=' + quote(key('msg_a'), safe=''),
                       by_session + '&of=' + quote(key('msg_a'), safe=''), by_session + '&session=' + quote(OTHER, safe='')):
             status, reply = self.request(route)
@@ -170,7 +177,7 @@ class MarksRoute(RouteCase):
                                          raw=b'null' if data is None else None)
             assert (status, reply['status']) == (400, 'schema'), str(data)[:80]
         assert self.request(method='POST', raw=b'{not json')[0] == 400
-        assert not self.store.path(SESSION).exists()
+        assert self.round_rows() == []
 
     def test_unknown_kind_method_and_origin(self):
         for route in ('/api/marks/nope', '/api/marks/', '/api/marks/round-reads/x', '/api/marks/Round-Reads',
@@ -189,7 +196,7 @@ class MarksRoute(RouteCase):
             status, reply = self.request(route, method, body({key('msg_a'): True}) if method == 'POST' else None, headers)
             assert status == code, (route, method, headers)
             assert reply['schemaVersion'] == 1
-        assert not self.store.path(SESSION).exists()
+        assert self.round_rows() == []
 
     def test_the_phone_serve_policy(self):
         origin, login = 'https://pane.example.ts.net', 'dan@example.test'
@@ -209,51 +216,35 @@ class MarksRoute(RouteCase):
         status, reply = self.request(method='POST', data=many)
         assert status == 200 and len(reply['reads']) == 2000
 
-    def test_read_failures_answer_the_502_envelope(self):
-        self.request(method='POST', data=body({key('msg_a'): True}))
-        path = self.store.path(SESSION)
-        path.write_text('{broken')
-        status, reply = self.request(of(key('msg_a')))
-        assert (status, reply) == (502, {'schemaVersion': 1, 'status': 'read-failure', 'error': reply['error']})
-        assert path.read_text() == '{broken'  # A GET never copies aside or rewrites.
-
-        def unreadable(target):
-            if Path(target) == path:
-                return 'unreadable', None, PermissionError(13, 'Permission denied', str(path))
-            return real(target)
-        real = server.marks.round_reads.mark_files.read_document
-        with mock.patch.object(server.marks.round_reads.mark_files, 'read_document', unreadable):
-            assert self.request(of(key('msg_a')))[0] == 502
-            status, reply = self.request(method='POST', data=body({key('msg_b'): True}))
-            assert (status, reply['status']) == (502, 'read-failure')
-        assert path.read_text() == '{broken'  # Unreadable: the bytes unchanged.
-        status, reply = self.request(method='POST', data=body({key('msg_b'): True}))
-        assert status == 200 and list(reply['reads']) == [key('msg_b')]  # Unparseable: copied aside, then empty.
-        assert [p.read_text() for p in path.parent.glob(path.name + '.unreadable-*')] == ['{broken']
-
-    def test_the_server_registry_serves_round_reads_from_the_loader(self):
-        registry = marks.Registry()
-        kind = registry.kind('round-reads')
-        assert kind is registry.kind('round-reads') and isinstance(kind, marks.RoundReadsKind)
-        assert kind.store.folder == Path(self.settings.mark_path('round_reads'))
-        assert kind.store.lock_dir == Path(self.settings.mark_lock('round_reads'))
-        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'model-choices', 'item-tags', 'stars', 'showcase', 'bookmarks', 'session-notes', 'view-roots', 'item-favorites'}
-        saved = registry.kind('view-saved')
-        assert isinstance(saved, marks.ViewSavedKind) and isinstance(saved.store, MarkDocument)
-        assert saved.store.path == Path(self.settings.mark_path('view_saved'))
-        assert saved.store.lock_path == Path(self.settings.mark_lock('view_saved'))
+    def test_the_server_registry_serves_round_reads_from_the_shared_store(self):
+        kind = self.httpd.marks.kind('round-reads')
+        assert kind.store is self.store and isinstance(kind, marks.RoundReadsKind)
+        registry = marks.Registry({'round-reads': marks.RoundReadsKind(self.store),
+                                   'view-saved': marks.ViewSavedKind(MarkDocument('view-saved', 'view_saved'))})
+        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'model-choices', 'item-tags', 'stars', 'showcase',
+                                    'bookmarks', 'session-notes', 'view-roots', 'item-favorites'}
+        assert registry.kind('round-reads').store is self.store
+        assert isinstance(registry.kind('view-saved'), marks.ViewSavedKind)
 
 
 SAVED = '/api/marks/view-saved'
-VIEW = 'view:node:ap:ROOT01'
+VIEW_ID = 'vw_0123456789abcdef'
+VIEW = 'view:' + VIEW_ID
 
 
-def root(handle='[ap:ROOT01]', **extra):
-    return {'id': 1, 'root': True, 'kind': 'node', 'handle': handle, 'how': 'node', 'name': 'Root one', 'from': 'outside', **extra}
+def wire(reply):
+    return {key: value for key, value in reply.items() if key not in marks.note_saves.RESULT_FIELDS}
 
 
-def trail(*handles):
-    return [root()] + [{'id': i + 2, 'handle': h, 'how': 'node', 'name': h} for i, h in enumerate(handles)]
+def descriptor(ref='[ap:ROOT01]', *, note=None, device=None, title=None, spec=None):
+    value = {'root_kind': 'node', 'root_ref': ref, 'renderSpec': spec or {'root': ref}, 'whole': True}
+    if note is not None:
+        value['note'] = note
+    if device is not None:
+        value['device'] = device
+    if title is not None:
+        value['rootTitle'] = title
+    return value
 
 
 def saved(changes):
@@ -261,55 +252,60 @@ def saved(changes):
 
 
 class ViewSavedRoute(RouteCase):
-    """view-saved through the same route: one document, valued entries, the same envelopes and codes."""
+    """view-saved through the same route: the typed saved-view document, the same envelopes and codes."""
 
     def setUp(self):
         super().setUp()
         self.clock = Clock()
-        self.kind = marks.ViewSavedKind(MarkDocument('view-saved', 'view_saved', clock=self.clock))
+        self.kind = marks.ViewSavedKind(MarkDocument('view-saved', 'view_saved', clock=lambda: self.clock.now))
         self.httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store), 'view-saved': self.kind})
+        seed_view(self.path, ref='[ap:ROOT01]', view_id=VIEW_ID)
 
     def test_roundtrip_stamps_saved_and_noted_and_null_removes(self):
-        assert self.request(SAVED) == (200, {'schemaVersion': 1, 'kind': 'view-saved', 'revision': '0', 'entries': {}})
-        view = {'entries': trail('[ap:LINKA1]', '[ap:LINKB2]'), 'cursor': 1, 'note': '', 'device': 'phone'}
-        status, written = self.request(SAVED, 'POST', saved({VIEW: view}))
-        assert status == 200 and written['entries'] == {VIEW: {**view, 'saved': 1000.0}}
-        assert self.request(SAVED) == (200, {k: v for k, v in written.items() if k not in marks.note_saves.RESULT_FIELDS})
+        status, written = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='phone')}))
+        assert status == 200 and written['entries'][VIEW]['saved'] == 1000.0
+        assert written['entries'][VIEW]['root_ref'] == '[ap:ROOT01]'
+        assert self.request(SAVED) == (200, wire(written))
         assert self.request(SAVED + '?rev=' + quote(written['revision'], safe=''))[1] == {
             'schemaVersion': 1, 'kind': 'view-saved', 'revision': written['revision'], 'unchanged': True}
         # The note alone changes: saved and device stay (the trail was saved on the phone); noted is stamped.
         self.clock.now = 2000.0
-        status, noted = self.request(SAVED, 'POST', saved({VIEW: {**written['entries'][VIEW], 'note': '# why', 'device': 'desktop'}}))
-        assert noted['entries'][VIEW] == {**view, 'note': '# why', 'saved': 1000.0, 'noted': 2000.0}
-        # Save again from further down the trail: saved moves, the note and its time stay.
+        status, noted = self.request(SAVED, 'POST', saved({VIEW: {'text': '# why', 'base': ''}}))
+        assert noted['entries'][VIEW]['note'] == '# why'
+        assert noted['entries'][VIEW]['saved'] == 1000.0 and noted['entries'][VIEW]['device'] == 'phone'
+        assert noted['entries'][VIEW]['noted'] == 2000.0
+        # A later descriptor save moves 'saved' and keeps the note and its time.
         self.clock.now = 3000.0
-        again = {'entries': trail('[ap:LINKA1]', '[ap:LINKC3]'), 'cursor': 2, 'note': '# why', 'device': 'desktop'}
-        status, moved = self.request(SAVED, 'POST', saved({VIEW: again}))
-        assert moved['entries'][VIEW] == {**again, 'saved': 3000.0, 'noted': 2000.0}
-        # Unstar, then Undo writes the previous value back whole.
+        status, moved = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}))
+        assert moved['entries'][VIEW]['saved'] == 3000.0 and moved['entries'][VIEW]['noted'] == 2000.0
+        assert moved['entries'][VIEW]['rootTitle'] == 'Renamed'
+        # Unsave, then Undo writes the previous value back whole.
         status, gone = self.request(SAVED, 'POST', saved({VIEW: None}))
         assert status == 200 and gone['entries'] == {}
-        status, back = self.request(SAVED, 'POST', saved({VIEW: moved['entries'][VIEW]}))
-        assert back['entries'] == moved['entries']
-        assert marks.ViewSavedKind().read(None, None)['entries'] == back['entries']  # What a restarted server reads.
-        assert not self.store.path(SESSION).exists()  # round-reads untouched.
+        status, back = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}))
+        assert set(back['entries']) == {VIEW} and back['entries'][VIEW]['root_ref'] == '[ap:ROOT01]'
+        assert marks.ViewSavedKind().read(None, None)['entries'] == back['entries']  # what a restarted server reads
+        assert self.round_rows() == []  # round-reads untouched.
+
+    def round_rows(self):
+        return sql_rows(self.path, "SELECT * FROM mark_marks WHERE kind='read'")
 
     def test_query_body_and_key_schemas(self):
         for route in (SAVED + '?of=' + quote(key('msg_a'), safe=''), SAVED + '?x=1', SAVED + '?rev=', SAVED + '?rev=1&rev=2'):
             status, reply = self.request(route)
             assert (status, reply['status']) == (400, 'schema'), route
-        view = {'entries': trail(), 'cursor': 0, 'note': ''}
+        view = descriptor()
         for data in (None, [], {}, saved({}), {**saved({VIEW: view}), 'schemaVersion': 2}, {**saved({VIEW: view}), 'extra': 1},
                      {'schemaVersion': 1, 'session': SESSION, 'set': {VIEW: view}},
                      saved({key('msg_a'): view}), saved({'program:K8FSEV': view}), saved({'node:ap:ROOT01': view}),
                      saved({'view:node:ROOT01': view}), saved({f'view:node:ap:R{n:05d}': view for n in range(101)}),
                      saved({VIEW: {**view, 'cursor': 1}}), saved({VIEW: {**view, 'entries': []}}),
                      saved({VIEW: {**view, 'note': 'x' * 16001}}), saved({VIEW: {**view, 'device': 'watch'}}),
-                     saved({VIEW: {**view, 'extra': 1}}), saved({VIEW: {'cursor': 0}}), saved({VIEW: True}),
-                     saved({VIEW: {**view, 'entries': [root()] + [{'id': 2}]}})):
+                     saved({VIEW: {**view, 'extra': 1}}), saved({VIEW: {'whole': True}}), saved({VIEW: True}),
+                     saved({VIEW: {**view, 'root_kind': 'nope'}}), saved({VIEW: {**view, 'whole': False}})):
             status, reply = self.request(SAVED, 'POST', data, raw=b'null' if data is None else None)
             assert (status, reply['status']) == (400, 'schema'), str(data)[:120]
-        assert not self.kind.store.path.exists()
+        assert self.kind.store.read()['entries'][VIEW].get('note') == ''  # nothing malformed was written
         status, reply = self.request(SAVED, 'POST', saved({VIEW: {**view, 'note': 'x' * 16000}}))
         assert status == 200 and len(reply['entries'][VIEW]['note']) == 16000
 
@@ -318,77 +314,25 @@ class ViewSavedRoute(RouteCase):
                                              (SAVED, 'POST', (('Content-Type', 'text/plain'),), 403),
                                              (SAVED, 'GET', (('Origin', 'http://foreign.invalid'),), 403),
                                              (SAVED, 'OPTIONS', (), 403)):
-            status, reply = self.request(route, method, saved({VIEW: {'entries': trail(), 'cursor': 0}}) if method == 'POST' else None, headers)
+            status, reply = self.request(route, method, saved({VIEW: descriptor()}) if method == 'POST' else None, headers)
             assert (status, reply['schemaVersion']) == (code, 1), (route, method, headers)
-        status, reply = self.request(SAVED, 'POST', raw=json.dumps(saved({VIEW: {'entries': trail(), 'cursor': 0}}) | {'pad': 'x' * (512 * 1024)}).encode())
+        status, reply = self.request(SAVED, 'POST', raw=json.dumps(saved({VIEW: descriptor()}) | {'pad': 'x' * (512 * 1024)}).encode())
         assert (status, reply['status']) == (413, 'body-limit')
-        assert not self.kind.store.path.exists()
-
-    def test_read_failures_answer_the_502_envelope(self):
-        self.request(SAVED, 'POST', saved({VIEW: {'entries': trail(), 'cursor': 0}}))
-        path = self.kind.store.path
-        path.write_text('{broken')
-        status, reply = self.request(SAVED)
-        assert (status, reply) == (502, {'schemaVersion': 1, 'status': 'read-failure', 'error': reply['error']})
-        assert path.read_text() == '{broken'
-        status, reply = self.request(SAVED, 'POST', saved({VIEW: {'entries': trail(), 'cursor': 0}}))
-        assert status == 200 and list(reply['entries']) == [VIEW]
-        assert [p.read_text() for p in path.parent.glob(path.name + '.unreadable-*')] == ['{broken']
-
-    def test_uncached_sees_a_same_stamp_restore_and_a_rev_poll_stays_unchanged(self):
-        view = {'entries': trail(), 'cursor': 0, 'note': 'old-note!', 'device': 'phone'}
-        status, written = self.request(SAVED, 'POST', saved({VIEW: view}))
-        assert status == 200
-        rev = written['revision']
-        path = self.kind.store.path
-        stat = path.stat()
-        raw = path.read_bytes()
-        restored = raw.replace(b'old-note!', b'new-note!', 1)
-        assert restored != raw and len(restored) == len(raw)
-        path.write_bytes(restored)
-        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
-        assert self.request(SAVED + '?rev=' + quote(rev, safe=''))[1]['unchanged'] is True
-        status, fresh = self.request(SAVED + '?uncached=1&rev=' + quote(rev, safe=''))
-        assert status == 200 and fresh['entries'][VIEW]['note'] == 'new-note!'
-
-
-class RoundReadsUncached(RouteCase):
-    def test_uncached_sees_a_same_stamp_restore(self):
-        status, written = self.request(method='POST', data=body({key('msg_a'): True}))
-        assert status == 200
-        rev = written['revision']
-        path = self.store.path(SESSION)
-        stat = path.stat()
-        raw = path.read_bytes()
-        restored = raw.replace(b'1234.5', b'1234.6', 1)
-        assert restored != raw and len(restored) == len(raw)
-        path.write_bytes(restored)
-        os.utime(path, ns=(stat.st_mtime_ns, stat.st_mtime_ns))
-        assert self.request(of(key('msg_a'), rev))[1]['unchanged'] is True
-        status, fresh = self.request(of(key('msg_a')) + '&uncached=1')
-        assert status == 200 and fresh['reads'][key('msg_a')]['at'] == 1234.6
 
 
 class ItemFavoritesAlias(unittest.TestCase):
-    """U18: /api/item-stars and /api/marks/item-favorites are one injected store.
-
-    Fails before the kind exists (the marks URL is 404) and before a damaged index
-    stops reading as an empty list.
-    """
+    """U18: /api/item-stars and /api/marks/item-favorites are one injected store over the engine store."""
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(dir='/tmp/opencode')
-        self.addCleanup(folder.cleanup)
-        tmp = Path(folder.name)
-        config = tmp / 'history.json'
-        config.write_text(json.dumps({name: str(tmp / value) for name, value in (
-            ('library_dir', 'library'), ('lock_dir', 'locks'),
-            ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}))
-        patch = mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
-        patch.start()
-        self.addCleanup(patch.stop)
+        folder = Path('/tmp/opencode')
+        folder.mkdir(parents=True, exist_ok=True)
+        self._folder = tempfile.TemporaryDirectory(dir=str(folder))
+        self.addCleanup(self._folder.cleanup)
+        patch = pytest.MonkeyPatch()
+        self.addCleanup(patch.undo)
+        self.path, self.settings = scenario(Path(self._folder.name), patch)
         from item_stars import ItemStars
-        self.store = ItemStars(tmp / 'library' / 'item-favorites', tmp / 'locks' / 'items.lock', clock=lambda: 50)
+        self.store = ItemStars(clock=lambda: 50)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.item_stars = self.store
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -423,20 +367,6 @@ class ItemFavoritesAlias(unittest.TestCase):
         self.assertIn(self.key, alias['stars'])
         self.assertIn(self.key, kind['entries'])
         self.assertIs(self.httpd.item_stars, self.store)
-
-    def test_u18_malformed_index_get_is_unavailable(self):
-        self.store.star(self.key, lambda: (
-            {'kind': 'message', 'role': 'user', 'excerpt': 'hi', 'availability': 'full', 'session': 'opencode:ses_abcdefgh'},
-            {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': 'hi'}))
-        self.store.index_path.write_text('not-json', encoding='utf-8')
-        self.store._stamp = None
-        status, payload = self.request('/api/item-stars')
-        self.assertEqual(status, 502, payload)
-        self.assertEqual(payload.get('status'), 'read-failure')
-        self.assertNotEqual(payload.get('stars'), {})
-        kind_status, kind = self.request('/api/marks/item-favorites')
-        self.assertEqual(kind_status, 502, kind)
-        self.assertEqual(kind.get('status'), 'read-failure')
 
 
 if __name__ == '__main__':
