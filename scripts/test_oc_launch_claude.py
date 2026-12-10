@@ -143,10 +143,8 @@ class ConductorHost(FakeHost):
 
 @pytest.fixture(autouse=True)
 def _clear_registry_cache():
-    """The full-history reader caches one archive note per (handle, revision); a test never reuses another's."""
-    oc_registry._cache.clear()
+    """W4-A retired the archive reader and its process cache; there is nothing to clear between tests."""
     yield
-    oc_registry._cache.clear()
 
 
 @pytest.fixture
@@ -155,6 +153,12 @@ def env(tmp_path, monkeypatch):
     calls refuse unless a test installs them (a Claude launch must never create an OpenCode session)."""
     host = ConductorHost(tmp_path)
     wf = FakeWorkflowy(root_note())
+    # W4-A: the root's pre-cutover registry lands in the one tenure authority, so the launch reads history from it.
+    from fixtures.w1_fixtures import prepare_file_store, seed_tenures_from_note
+    store = prepare_file_store()
+    with store.write("seats") as tx:
+        seed_tenures_from_note(tx, wf.note, PROG)
+    store.close()
     star_path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
     config = tmp_path / 'history-settings.json'
     config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))

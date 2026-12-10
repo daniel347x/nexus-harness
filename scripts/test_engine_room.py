@@ -12,7 +12,7 @@ import pytest
 
 from engine.meta import Meta, index
 from engine.store import FILE_NAME, Store, WriteRefused
-from fixtures.w1_fixtures import T0, make_card1, make_meta_store
+from fixtures.w1_fixtures import T0, make_card1, make_meta_store, put_tenures
 
 P, S = "[ap:PROG01]", "[ap:SOCK01]"
 N = "agy-00000000-0000-4000-8000-000000000003"
@@ -272,7 +272,8 @@ def test_room_ended_holder_uses_newest_tenure_and_never_revives_older():
     with store.write("meta") as tx:
         index.put_sessions(tx, [{"id": C, "backend": "claude", "program": P, "state": "open",
                                  "facts": {"card1": make_card1(C, phase="running")}}])
-        index.put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N}])
+    with store.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N}])
     room = room_over(store)
     answer = room.program(P, index_only=True)
     h = answer["data"]["holder"]
@@ -920,8 +921,8 @@ def test_w1_f1_room_programs_status_rows(status, records, phase, want):
 def test_w1_f1_room_holds_program_active_retired_unknown_and_sealed(monkeypatch):
     from oc_room import exit_code
     store = conductor_store()
-    with store.write("meta") as tx:
-        index.put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N}])
+    with store.write("seats") as tx:
+        put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N}])
     room = room_over(store)
     assert room.holds(f"program:{P}", session=N, index_only=True)["data"]["ok"] is True
     retired = room.holds(P, session=C, index_only=True)

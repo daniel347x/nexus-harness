@@ -483,6 +483,8 @@ def meta_tables_outside(repo: Path, engine: Path, *, besides: tuple[Path, ...] =
     for path in python_files(repo):
         if (engine / "meta") in path.parents or path in besides or path.name.startswith("test_"):
             continue
+        if path == engine / "seats" / "tenures_backfill.py":
+            continue   # Tier 3(a): the one-time migration names the programs it reads; it never writes a meta table
         text = path.read_text(encoding="utf-8", errors="replace")
         for table in META_TABLES:
             if table in text:

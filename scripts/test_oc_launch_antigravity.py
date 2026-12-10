@@ -228,9 +228,8 @@ class FakeAgyHost:
 
 @pytest.fixture(autouse=True)
 def _clear_registry_cache():
-    oc_registry._cache.clear()
+    """W4-A retired the archive reader and its process cache; there is nothing to clear between tests."""
     yield
-    oc_registry._cache.clear()
 
 
 def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
@@ -312,6 +311,12 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
 def agy_env(tmp_path, monkeypatch):
     host = FakeAgyHost(tmp_path)
     wf = FakeWorkflowy(root_note())
+    # W4-A: the root's pre-cutover registry lands in the one tenure authority, so the launch reads history from it.
+    from fixtures.w1_fixtures import prepare_file_store, seed_tenures_from_note
+    store = prepare_file_store()
+    with store.write("seats") as tx:
+        seed_tenures_from_note(tx, wf.note, PROG)
+    store.close()
     _wire_agy_room(monkeypatch, host, wf)
     star_path = tmp_path / "library" / "app-marks" / "session-pins.json"
     config = tmp_path / "history-settings.json"

@@ -110,8 +110,9 @@ def meta_for(lk, win):
     is silent (no window at all: both)."""
     from test_engine_meta import card, meta_over
     roots = {lk["ap"]: {"name": f"{lk['ap']} {lk.get('title') or ''}", "note": "", "registry": lk.get("rows") or []}}
+    seated = {lk["ap"]: lk.get("rows") or []}
     if win is None:
-        return meta_over(roots=roots, silent=("claude", "opencode"))
+        return meta_over(roots=roots, silent=("claude", "opencode"), tenures=seated)
     claude = []
     for s in win.claude:
         rec = oc_claude_view.host_record(s["id"]) or {}
@@ -119,7 +120,7 @@ def meta_for(lk, win):
                            busy=bool(rec.get("primary_turn_open") or rec.get("native_session_state") == "running"),
                            waiting=bool(rec.get("background_tasks"))))
     silent = tuple(k for k in ("claude", "opencode") if win.source_status.get(k) != "ok")
-    return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent)
+    return meta_over(roots=roots, claude=claude, opencode=list(win.sessions), silent=silent, tenures=seated)
 
 
 def card_for(lk, win, *, rooms=None, asked=()):

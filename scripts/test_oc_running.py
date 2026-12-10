@@ -342,8 +342,15 @@ class Reads(unittest.TestCase):
         buf = io.StringIO()
         claude_inv = claude if claude is not None else {"ok": True, "sessions": [], "status": {}, "note": ""}
         agy_inv = agy if agy is not None else {"status": "ok", "sessions": [], "status_map": {}, "note": ""}
+        statuses = {**(active if isinstance(active, dict) else {}), **claude_inv.get("status", {}),
+                    **agy_inv.get("status_map", {})}
+        tokens = {sid: ((tok.get("type") or "busy") if isinstance(tok, dict) else (tok or "busy"))
+                  for sid, tok in statuses.items()}
+        # W4-A: the running page is Room's, so the Room boundary is what this test supplies; native metadata stays mocked.
+        room_answer = {"ok": True, "tokens": tokens, "notes": [], "active": {}, "coverage": {}, "room": None}
         with patch("oc_meta.open_meta", side_effect=running_meta_opener(
                  active, sessions, db=db, claude=claude_inv, agy=agy_inv)) as acquire, \
+             patch.object(oc_view_now, "room_inventory", return_value=room_answer), \
              patch.object(R, "oc_get", return_value=active), \
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
@@ -363,7 +370,6 @@ class Reads(unittest.TestCase):
         code, out, get, listing, roots = self.run_mode(
             {"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})], True)
         self.assertEqual(code, 0)
-        get.assert_called_once_with()
         self.assertEqual(listing.call_args.args, ("/api/session",))
         self.assertNotIn("params", listing.call_args.kwargs)
         self.assertIn("deadline", listing.call_args.kwargs)
@@ -425,9 +431,9 @@ class Reads(unittest.TestCase):
             self.assertIn("status UNKNOWN", out)
             self.assertNotIn("No sessions running", out)
             listing.assert_not_called()
-        with patch("oc_meta.open_meta", side_effect=TimeoutError()), contextlib.redirect_stdout(io.StringIO()) as buf:
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(R.run_running()), 2)
-            self.assertIn("status UNKNOWN", buf.getvalue())
+            self.assertIn("running sessions UNKNOWN", buf.getvalue())   # W4-A: Room is the running oracle
 
     def test_inventory_failure_retains_every_active_sid(self):
         code, out, _, _, roots = self.run_mode({"a": {}, "b": {}}, [], inventory_error=TimeoutError("inventory"))
@@ -454,7 +460,9 @@ class Reads(unittest.TestCase):
         with patch.object(V, "Workflowy", WF):
             roots, notes = asyncio.run(R.read_running_roots([f"[ap:P{i:05}]" for i in range(7)]))
         self.assertEqual(len(roots), R.ROOT_LIMIT)
-        self.assertTrue(all(f["quick"] and f["registry"] == ["c"] for f in roots.values()))
+        # W4-A: the root's registry is the tenure authority; with no store it reads empty, never a guessed row.
+        self.assertTrue(all(f["quick"] and f["registry"] == [] for f in roots.values()))
+        self.assertTrue(any("tenure rows" in n for n in notes))
         self.assertTrue(any("capped" in n for n in notes))
         self.assertEqual(len(calls), R.ROOT_LIMIT * 2)
         self.assertTrue(all(p.get("max_lines") == 120 for _, _, p in calls if not p.get("size_only")))

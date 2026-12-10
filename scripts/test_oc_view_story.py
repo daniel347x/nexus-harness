@@ -123,9 +123,25 @@ class FakeWF:
         return banner + row["name"] + "\n" + row["note"]
 
 
+def _registry_rows(rows):
+    """The root note's raw ``program_interface.sessions`` rows (W4-A: this is what Room.tenures answers with)."""
+    from oc_view import extract_yaml_block
+    note = (rows[0] if rows else {}).get("note") or ""
+    block = extract_yaml_block(note, "program_interface") or {}
+    interface = block.get("program_interface") if isinstance(block, dict) else {}
+    return list((interface or {}).get("sessions") or [])
+
+
 def gather(rows, *, interface=None, **kwargs):
     wf = kwargs.pop("wf", None) or FakeWF(rows)
-    return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current={"text": "", "messages": [], "errors": []}, **kwargs)), wf
+    # W4-A: the registry is seats_tenures via Room; these cases describe it in the root note they already build.
+    original = S._all_room_tenures
+    S._all_room_tenures = lambda program: _registry_rows(rows)
+    try:
+        return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf,
+                                            current={"text": "", "messages": [], "errors": []}, **kwargs)), wf
+    finally:
+        S._all_room_tenures = original
 
 
 def test_complete_numeric_registry_does_not_depend_on_native_survival_and_reports_are_whole():
@@ -587,89 +603,6 @@ def test_background_gather_is_one_complete_cached_program_read_with_no_unchanged
     assert result["watermark"]["modifiedAt"] is not None
 
 
-def test_archived_registry_handle_missing_discovery_is_read_whole_and_labelled():
-    rows, interface = program(2)
-    archived = rows.pop()
-    archived.update(archived=True, archive_file="fixture.json", parent_id=uid(888))
-    wf = FakeWF(rows, external=[archived])
-    result, _ = gather(rows, wf=wf)
-    report = next(item for item in result["items"] if item["conductor"] == 2 and item["class"] == "report")
-    assert report["id"] == archived["id"]
-    assert report["text"] == archived["note"]
-    assert report["provenance"]["kind"] == "archive"
-    assert "(archived)" in result["text"]
-    assert result["watermark"] == {"conductor": 2, "report": "[ap:RP0002]", "modifiedAt": archived["modified_at"]}
-    assert any(family == "node" and verb == "read" and params.get("max_lines") == 0 for family, verb, params in wf.calls)
-
-
-@pytest.mark.parametrize("archived", [False, True])
-def test_external_reference_prefers_complete_cached_self_note_and_preserves_archive_origin(archived):
-    rows, _ = program(2)
-    external = rows.pop()
-    external["note"] = "\n  Exact leading spaces.\n" + "Whole report line.\n" * 500 + "The final continuation.\n"
-    banner = "⚠️⚠️⚠️ ARCHIVED NODE: fixture archive" if archived else None
-
-    class CachedWF(FakeWF):
-        async def call(self, family, verb, params):
-            if verb == "scry" and params.get("depth") == 0:
-                self.calls.append((family, verb, params))
-                assert params["size_limit"] == 1
-                reply = {"success": True, "root": external, "children": [],
-                         "export_root_children_status": "truncated_by_max_nodes"}
-                if banner:
-                    reply.update(archive_warning=banner, archived=[{"uuid": external["id"], "archive_file": "fixture.json"}])
-                return json.dumps(reply)
-            return await super().call(family, verb, params)
-
-    wf = CachedWF(rows, external=[external])
-    result, _ = gather(rows, wf=wf)
-    report = next(item for item in result["items"] if item["class"] == "report" and item["conductor"] == 2)
-    assert report["full"] and report["text"] == external["note"]
-    assert report["provenance"]["kind"] == ("archive" if archived else "live-cache")
-    if archived:
-        assert report["provenance"]["_archive_banner"] == banner
-        assert report["provenance"]["archive_origin"][0]["archive_file"] == "fixture.json"
-        assert "(archived)" in result["text"]
-    assert not any(verb == "read" for _, verb, _ in wf.calls)
-    assert result["coverage"]["status"] == "complete"
-
-
-def test_cached_reference_wrong_identity_does_not_substitute_for_missing_canonical_metadata():
-    rows, _ = program(2)
-    external = rows.pop()
-
-    class NoMetadataWF(FakeWF):
-        async def call(self, family, verb, params):
-            if verb == "ancestors":
-                raise RuntimeError("Metadata unavailable")
-            return await super().call(family, verb, params)
-
-    result, wf = gather(rows, wf=NoMetadataWF(rows, external=[external]))
-    assert result["coverage"]["status"] == "partial"
-    assert result["reportVersions"]["2"]["pending"]
-    assert result["reportVersions"]["2"]["id"] is None
-    assert any(verb == "read" for _, verb, _ in wf.calls)
-
-
-def test_missing_archived_report_is_recovered_but_the_explanations_it_only_names_are_never_read():
-    """The packet renders the program's own material only (Dan, 2026-11-16): an archived registry report outside the
-    tree is read by its registry handle, but a human or Navigator account its note merely names is not read."""
-    rows, interface = program(2)
-    archived = rows.pop()
-    archived.update(archived=True, archive_path="fixture.json", parent_id=uid(888))
-    archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
-    human = node(20, "HUMAN1", "For the human", "A useful explanation.\nNavigator account: [ap:NAV001]\n",
-                 parent=102, tags=["prog-human"], archived=True)
-    navigator = node(21, "NAV001", "Navigator account", "The reason the repair changed direction.",
-                     tags=["prog-human"], archived=True)
-    result, wf = gather(rows, wf=FakeWF(rows, external=[archived, human, navigator]))
-    assert "A useful explanation." not in result["text"]
-    assert "The reason the repair changed direction." not in result["text"]
-    assert any(item["id"] == archived["id"] and item["provenance"]["kind"] == "archive" for item in result["items"])
-    reads = [params["node_handle"] for family, verb, params in wf.calls if (family, verb) == ("node", "read")]
-    assert reads == ["[ap:RP0002]"]
-
-
 def test_outside_context_a_record_names_is_never_read_into_the_packet():
     rows, _ = program(2)
     rows[-1]["note"] += "\nWorking notes: [ap:OTHER1]\n"
@@ -684,19 +617,6 @@ def test_outside_context_a_record_names_is_never_read_into_the_packet():
     assert result["coverage"]["status"] == "complete"
 
 
-def test_directly_recovered_untagged_registry_report_is_rendered_without_the_explanations_it_names():
-    rows, _ = program(2)
-    archived = rows.pop()
-    archived.update(archived=True, parent_id=uid(888))
-    archived["name"] = "[ap:RP0002] Untagged historical self note"
-    archived["note"] += "\nFor the human: [ap:HUMAN1]\n"
-    human = node(80, "HUMAN1", "Historical explanation", "Why this report changed the plan.", tags=["prog-human"], archived=True)
-    result, _ = gather(rows, wf=FakeWF(rows, external=[archived, human]))
-    assert "Why this report changed the plan." not in result["text"]
-    assert "For the human: [ap:HUMAN1]" in result["text"]
-    assert result["cut"]["nodes"][archived["id"]]["programRecord"]
-
-
 def test_exact_report_human_body_duplicate_is_omitted_before_the_primary_report():
     rows, interface = program(1)
     body = rows[-1]["note"]
@@ -706,17 +626,6 @@ def test_exact_report_human_body_duplicate_is_omitted_before_the_primary_report(
     assert result["text"].count("REPORT BODY 1\n") == 1
     assert not any(item["id"] == uid(20) for item in result["items"])
     assert any(item["id"] == uid(20) and "Exact explanatory body" in item["reason"] for item in result["coverage"]["omissions"])
-
-
-def test_missing_archived_report_is_pending_not_an_empty_healthy_source():
-    rows, interface = program(2)
-    rows.pop()
-    result, _ = gather(rows)
-    assert result["coverage"]["status"] == "partial"
-    assert result["reportVersions"]["2"]["pending"]
-    assert not result["reportVersions"]["2"]["incorporated"]
-    assert result["watermark"]["conductor"] == 2 and result["watermark"]["modifiedAt"] is None
-    assert any(item.get("handle") == "[ap:RP0002]" for item in result["coverage"]["missing"])
 
 
 def test_guarded_incomplete_scry_is_not_parsed_as_complete_and_qualified_root_survives():
@@ -991,7 +900,13 @@ def test_gather_injects_current_unreported_material_and_cut_message_ids():
     wf = FakeWF(rows)
     current = {"text": "The current Conductor is working beyond the last report.",
                "messages": [{"id": "msg_current", "sessionId": "ses_2", "at": NOW, "text": "Unreported work."}], "errors": []}
-    result = asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current=current))
+    result = None
+    original = S._all_room_tenures
+    S._all_room_tenures = lambda program: _registry_rows(rows)   # W4-A: the registry is Room's tenures
+    try:
+        result = asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current=current))
+    finally:
+        S._all_room_tenures = original
     assert result["text"].endswith(current["text"])
     assert result["cut"]["messages"]["msg_current"]["at"] == NOW
     assert result["cut"]["messages"]["msg_current"]["incorporated"]

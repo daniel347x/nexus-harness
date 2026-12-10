@@ -27,10 +27,8 @@ ARCH = 'archived_node_read_only'
 
 @pytest.fixture(autouse=True)
 def _clear_registry_cache():
-    """The full-history reader caches one archive note per (handle, revision); a test never reuses another's."""
-    oc_registry._cache.clear()
+    """W4-A retired the archive reader and its process cache; there is nothing to clear between tests."""
     yield
-    oc_registry._cache.clear()
 
 
 def root_note(seal=None, quick='done', escaped=False):
@@ -196,6 +194,12 @@ def env(monkeypatch, tmp_path):
     wf = FakeDaemon()
     wf.add(DOCK, '🔒 Seals of archived programs')
     wf.add(f'[ap:{CORE}]', '⚡ QUICK PROGRAM · Test program', root_note())
+    # W4-A: the root's pre-cutover registry lands in the one tenure authority, so the seal ends a real tenure.
+    from fixtures.w1_fixtures import prepare_file_store, seed_tenures_from_note
+    store = prepare_file_store()
+    with store.write("seats") as tx:
+        seed_tenures_from_note(tx, root_note(), f'[ap:{CORE}]')
+    store.close()
     state = {'quiet': (True, ['all quiet'], []), 'archives': []}
     monkeypatch.setattr(oc_seal, 'client', lambda: wf)
     real_quiescence = oc_seal.quiescence
@@ -205,7 +209,7 @@ def env(monkeypatch, tmp_path):
     async def verify(*a, **k):
         return 'ok', '244'
     monkeypatch.setattr(oc_seal, 'verify_manager_session', verify)          # never the real Manager-session stamp
-    monkeypatch.setattr(oc_seal, 'load_config', lambda: {'manager_session': '244'})
+    monkeypatch.setattr(oc_seal, '_primary_manager_session', lambda: '244')
 
     def args(*extra):
         parsed = oc_seal.parser().parse_args([CORE, '--via', 'app:phone', '--json', *extra])

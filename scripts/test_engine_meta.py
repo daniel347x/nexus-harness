@@ -310,12 +310,13 @@ def kinds(meta, since=0):
     return [(e.kind, e.session, e.subject) for e in meta.changes(since).events]
 
 
-def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=None):
+def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=None, tenures=None):
     """The real Meta on in-memory adapters holding these facts, for a rewired reader's own tests (never a stubbed
     answer): ``roots`` {handle: {name, note, registry, children}}, ``opencode`` the server's session dicts, ``claude``
     cards (``card()``'s shape: the host's records as the Catalog shows them), ``history`` History's pruned sessions
-    by program ({handle: [{id, backend, …}]}; None: no History adapter), ``silent`` the sources whose every read raises
-    (``claude`` · ``opencode`` · ``records`` · ``history``), so Meta's coverage reads them silent."""
+    by program ({handle: [{id, backend, …}]}; None: no History adapter), ``tenures`` program tenure rows
+    ({handle: [{number, session, state?}]}) seeded into ``seats_tenures``, ``silent`` the sources whose every read
+    raises (``claude`` · ``opencode`` · ``records`` · ``history``), so Meta's coverage reads them silent."""
     feeds = {"claude": MemoryClaude(claude), "opencode": MemoryOpenCode(opencode), "journal": MemoryJournal(),
              "records": MemoryRecords()}
     if history is not None:
@@ -323,6 +324,14 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
     for handle, root in (roots or {}).items():
         feeds["records"].roots[rules.program_handle(handle) or handle] = {"id": f"root-{handle}", "children": [],
                                                                           **root}
+    store = Store.memory()
+    if tenures:
+        from engine.seats import tenures as seated
+        from fixtures.w1_fixtures import put_tenures
+        seated.ensure(store)
+        with store.write("seats") as tx:
+            for handle, rows in tenures.items():
+                put_tenures(tx, handle, rows, now=now)
 
     def down(*_, **__):
         raise ConnectionError("this source is down")
@@ -339,14 +348,14 @@ def meta_over(*, roots=None, opencode=(), claude=(), silent=(), now=T0, history=
                 return _read(*a, **k)
             return asyncio.run(go())
         setattr(feeds["records"], verb, looped)
-    return Meta(Store.memory(), None, feeds=feeds, clock=lambda: now)
+    return Meta(store, None, feeds=feeds, clock=lambda: now)
 
 
-def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0, history=None):
+def meta_indexed(*, roots=None, opencode=(), claude=(), busy=(), seats=None, now=T0, history=None, tenures=None):
     """``meta_over``'s real Meta with its index built: the keeper's step run over these facts until every root it can
     read is indexed (one first-seen root a pass), so ``overview()`` lists the programs and every answer reads the index,
     as a display reader on the live store does. ``busy``: the OpenCode sessions in the active set at the step."""
-    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now, history=history)
+    meta = meta_over(roots=roots, opencode=opencode, claude=claude, now=now, history=history, tenures=tenures)
     meta.seats = seats
     meta.feeds["opencode"].busy = set(busy)
     for _ in range(len(roots or {}) + 1):

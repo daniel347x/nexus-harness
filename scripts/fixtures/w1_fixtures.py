@@ -1,6 +1,9 @@
 """Deterministic W1 fixtures, using the existing card constructor and each store owner's write seam."""
 from __future__ import annotations
 
+import json
+import re
+
 import session_card
 from engine.meta import Meta, index, rules
 from engine.store import Store
@@ -130,6 +133,88 @@ def make_meta_store(*, sessions=(), programs=(), tenures=(), seats_tenures=(), h
                        tuple(row.values()))
     if heartbeat_at is not None:
         plant_heartbeat(store, at=heartbeat_at)
+    return store
+
+
+def put_tenures(tx, program, rows, *, now=T0):
+    """Seed program tenures into ``seats_tenures`` (W4-A's one authority): the newest row open, older rows closed.
+
+    The retired ``index.put_tenures`` wrote the duplicate ``meta_tenures`` copy; a caller that seeded history only now
+    seeds the authority itself, inside the ``("seats")`` transaction it already owns."""
+    ordered = sorted(rows, key=lambda row: row.get("number") or 0)
+    newest = max((row.get("number") or 0 for row in ordered), default=0)
+    scope = f"program:{program}"
+    existing = {(row["number"], row["sub_ordinal"]) for row in tx.execute(
+        "SELECT number, sub_ordinal FROM seats_tenures WHERE scope=? AND role='conductor'", (scope,)).fetchall()}
+    opens_already = bool(tx.execute(
+        "SELECT 1 FROM seats_tenures WHERE scope=? AND role='conductor' AND state='open'", (scope,)).fetchone())
+    for row in ordered:
+        number = row.get("number")
+        execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+        sid = row.get("session") or execution.get("id") or row.get("opencode_session_id")
+        if not number or not sid:
+            continue
+        sub = row.get("sub_ordinal") or ""
+        if (number, sub) in existing:
+            continue
+        opens = number == newest and not opens_already and row.get("state") not in ("stopped", "ended")
+        if opens:
+            opens_already = True
+        existing.add((number, sub))
+        briefs = row.get("briefs") or []
+        if isinstance(briefs, str):
+            briefs = [briefs]
+        tx.execute(
+            "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, page, state, "
+            "started_at, ended_at, ending, source, version, report_ap, briefs_json, authority, entry_action, "
+            "human_present, model, variant) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?)",
+            (scope, "conductor", number, sub,
+             row.get("title") or f"Conductor -{number:03d}", sid, rules.backend_of(sid),
+             row.get("page"), "open" if opens else "ended", row.get("started_at", now), row.get("ended_at"),
+             None if opens else "unknown_backfill", "backfill",
+             row.get("report_ap", row.get("report")), json.dumps(list(briefs)), row.get("authority"),
+             row.get("entry_action"), row.get("human_present"),
+             row.get("model") or execution.get("model"), row.get("variant") or execution.get("variant")))
+
+
+def seed_tenures_from_note(tx, note, program, *, now=T0):
+    """A pre-cutover fixture root's raw ``program_interface.sessions`` rows → ``seats_tenures`` (newest open)."""
+    import yaml
+    interface = {}
+    for body in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S):
+        try:
+            value = yaml.safe_load(body)
+        except yaml.YAMLError:
+            continue
+        if isinstance(value, dict) and isinstance(value.get("program_interface"), dict):
+            interface = value["program_interface"]
+            break
+    rows = []
+    for row in (interface.get("sessions") or []):
+        if not isinstance(row, dict):
+            continue
+        execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+        rows.append({"number": row.get("number"),
+                     "session": row.get("opencode_session_id") or row.get("session") or execution.get("id"),
+                     "state": row.get("state"), "report_ap": row.get("report"), "briefs": row.get("briefs") or [],
+                     "authority": row.get("authority"), "entry_action": row.get("entry_action"),
+                     "human_present": row.get("human_present"), "model": execution.get("model"),
+                     "variant": execution.get("variant"), "sub_ordinal": row.get("sub_ordinal") or ""})
+    put_tenures(tx, program, rows, now=now)
+
+
+def prepare_file_store(path=None):
+    """Open the test's own file engine store and ensure every schema a producer path expects; → the store."""
+    from engine.store import Store, default_path
+    from engine.meta import index
+    from engine.meta import closes as meta_closes
+    from engine.msg import Mail
+    from engine.seats import tenures as seated
+    store = Store.open(path or default_path())
+    index.ensure(store)
+    seated.ensure(store)
+    meta_closes.ensure(store)
+    Mail.ensure(store)
     return store
 
 

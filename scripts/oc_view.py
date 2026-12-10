@@ -781,12 +781,11 @@ def _record_briefs(row) -> list[str]:
 
 
 def registry_pointer(interface) -> str:
-    """The Conductor sessions archive handle a root's program_interface names, in any writer spelling ('' if none).
+    """The Conductor sessions archive handle a root's program_interface names — always '' after W4-A.
 
-    One reader-side projection of `oc_registry.POINTER`: a bare handle, `{handle: …}`, or a one-item flow list (YAML
-    reads a hand-written `[ap:XXXX]` as a list). Writers still own the field; readers never guess it."""
-    from oc_registry import archive_handle
-    return archive_handle(interface)
+    Live tenure history is ``seats_tenures`` and the root keeps only the bounded human mirror; pre-cutover archive
+    parts stay frozen history that only ``oc_archive_daily`` owns. Kept as a symbol for story readers that asked it."""
+    return ""
 
 
 # @beacon[

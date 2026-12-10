@@ -131,7 +131,7 @@ def claude(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_ask, "SPILL_DIR", tmp_path / "spill")
     monkeypatch.setattr(oc_claude, "context_of", lambda eid, host: {"line": "context: 9,000 / 1,000,000 (1%) · measured: x"})
     monkeypatch.setattr(oc_claude_view, "messages", lambda eid: env.transcript)
-    monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "250"})
+    monkeypatch.setattr(oc_ask, "_primary_manager_stamp", lambda: "250")
     monkeypatch.setattr(oc_ask, "asker", lambda: dict(env.asker))   # never this test run's own session
     monkeypatch.setattr(oc_ask, "POLL", 0.0)
 
@@ -756,7 +756,7 @@ def test_no_certain_session_dock_still_answers_and_records_nothing(claude, capsy
     claude.asker = dict(MANAGER)
     claude.record = {**IDLE, "socket": None}
     claude.receipts["m1"] = done("391.")
-    monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "249"})   # stale: not the newest Dock
+    monkeypatch.setattr(oc_ask, "_primary_manager_stamp", lambda: "249")   # stale: not the newest Dock
     code, out = run(capsys, "cc-1", "--file", claude.question)
     assert code == 0 and "391." in out and not claude.recorded
     assert "no Q&A (no socket, and no certain Manager-Session-249 Dock)" in out

@@ -38,6 +38,12 @@ ROOTS = {P: {"name": f"{P} 🧪 Demo program #prog-root", "note": NOTE,
                           {"number": 2, "opencode_session_id": "ses_c2"}]}}
 
 
+def indexed(*args, **kwargs):
+    """The indexed Meta over these facts, the fixture registry seeded as ended tenures (W4-A's one authority)."""
+    kwargs.setdefault("tenures", {P: [dict(row, state="stopped") for row in ROOTS[P]["registry"]]})
+    return meta_indexed(*args, **kwargs)
+
+
 class WF:
     """The snapshot's own root read: name, #oc-persist and the Conductor Report pointers."""
 
@@ -66,7 +72,7 @@ def snapshot(monkeypatch):
 
 
 def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot):
-    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta = indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
     progs, rest, states, coverage = snapshot(meta)
     by = {p.handle: p for p in progs}
     assert set(by) == {P, Q} and [s["id"] for s in rest] == ["ses_title", "ses_probe01"]
@@ -89,7 +95,7 @@ def test_the_snapshots_programs_conductor_members_and_states_are_metas(snapshot)
 
 
 def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapshot):
-    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta = indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
 
     def down(*_, **__):
         raise ConnectionError("the server is down")
@@ -107,7 +113,7 @@ def test_an_unread_opencode_reads_unknown_never_idle_and_refuses_a_delete(snapsh
 
 
 def test_a_named_program_is_shown_alone_with_no_unattributed_group(snapshot):
-    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
+    meta = indexed(roots=ROOTS, opencode=SESSIONS)
     progs, rest, _, _ = snapshot(meta, ["[ap:PROGAA]"])
     assert [p.handle for p in progs] == [P] and rest == []
 
@@ -134,14 +140,14 @@ def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent
     ) == f"⚠️ Meta: antigravity {format_coverage(silent)}"
 
     # Real Meta + HostAntigravity + MemoryAntigravity end-to-end: predating host → no warning; host down → warns
-    meta_old = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta_old = indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
     meta_old.feeds["antigravity"] = F.HostAntigravity(F.MemoryAntigravity(feed=False))
     meta_old.step(T0 + 5)
     _, _, _, cov_old = snapshot(meta_old)
     assert is_not_offered(cov_old["antigravity"]) and format_coverage(cov_old["antigravity"]).startswith("not offered:")
     assert S.coverage_note(cov_old) == ""
 
-    meta_down = meta_indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
+    meta_down = indexed(roots=ROOTS, opencode=SESSIONS, busy={"ses_c1"})
     host = F.MemoryAntigravity(feed=True)
     meta_down.feeds["antigravity"] = F.HostAntigravity(host)
     meta_down.step(T0 + 5)
@@ -158,7 +164,7 @@ def test_coverage_note_ignores_not_offered_and_still_warns_on_antigravity_silent
 def test_delete_plan_accepts_attention_while_refusing_busy_waiting_and_unknown(snapshot):
     """P3 E2.1 / Leg B Proposal 4: an attention session's turn has ended, so --delete accepts it; busy, waiting and
     UNKNOWN stay refused."""
-    meta = meta_indexed(roots=ROOTS, opencode=SESSIONS)
+    meta = indexed(roots=ROOTS, opencode=SESSIONS)
     progs, _, states, _ = snapshot(meta)
     assert "attention" in S.DELETABLE
     plans, refused = S.delete_plan(["ses_probe01"], SESSIONS, progs, {**states, "ses_probe01": "attention"})

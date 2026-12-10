@@ -44,6 +44,14 @@ def run(awaitable):
     return asyncio.run(awaitable)
 
 
+@pytest.fixture(autouse=True)
+def _tenure_history(monkeypatch):
+    """W4-A: program tenures come from seats_tenures via Room; these cases supply the history they need here."""
+    supplied: dict[str, list[dict]] = {}
+    monkeypatch.setattr(statements, "_room_tenures", lambda program: list(supplied.get(program, [])))
+    return supplied
+
+
 def fixture_read():
     return FakeWorkflowy({
         "ladders": "Keep this opening.\n```yaml\nseat_ladders: {work: {preferred: [sol]}}\nroles: {implementer: work}\n```\nTail.",
@@ -140,17 +148,16 @@ def test_running_conductor_envelope_reaches_compiler_and_cockpit(case, agents):
         assert display == "conductor: claude-opus-5-5@xhigh"
 
 
-@pytest.mark.parametrize("source", ["policy", "program interface"])
-def test_declared_conductor_model_still_precedes_running_fallback(source):
+@pytest.mark.parametrize("source", ["policy", "seats tenures"])
+def test_declared_conductor_model_still_precedes_running_fallback(source, _tenure_history):
     note = "```yaml\npolicy: {conductor_model: anthropic/declared-model#max}\n```\n"
-    if source == "program interface":
-        note += ("```yaml\nprogram_interface:\n  sessions:\n"
-                 "    - execution: {model: anthropic/interface-model, variant: high}\n```\n")
+    if source == "seats tenures":
+        _tenure_history["p"] = [{"session": "ses_p", "model": "anthropic/interface-model", "variant": "high"}]
     running = {"sessions": [{"program": "p", "role": "conductor", "model": {
         "providerID": "anthropic", "id": "claude-opus-5-5", "variant": "xhigh",
     }}]}
     result = run(statements._program(FakeWorkflowy({"p": note}), "p", running))
-    expected = "anthropic/interface-model#high" if source == "program interface" else "anthropic/declared-model#max"
+    expected = "anthropic/interface-model#high" if source == "seats tenures" else "anthropic/declared-model#max"
     assert result["conductor_model"] == expected
     assert result["cast"] == [{"role": "Conductor", "model": expected}]
 
