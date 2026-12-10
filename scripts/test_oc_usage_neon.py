@@ -125,6 +125,126 @@ def test_a_file_change_reparses_the_file(source):
     assert reading["provider_data"]["totals"]["5h"]["calls"] == 2
 
 
+def test_transcript_growth_decodes_only_the_verified_suffix(source, monkeypatch):
+    _, transcript, _ = source
+    files = {}
+    first, _ = neon._transcript(transcript, NATIVE, files)
+    files[str(transcript)] = first
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2)) + "\n")
+    decoded = []
+    original = neon.json.loads
+
+    def counted(raw, *args, **kwargs):
+        decoded.append(raw)
+        return original(raw, *args, **kwargs)
+
+    monkeypatch.setattr(neon.json, "loads", counted)
+    second, hit = neon._transcript(transcript, NATIVE, files)
+    assert not hit and [call["step"] for call in second["calls"]] == [1, 2]
+    assert len(decoded) == 1
+
+
+def test_transcript_prefix_rewrite_with_growth_replays_and_pending_tail_completes(source):
+    _, transcript, _ = source
+    first, _ = neon._transcript(transcript, NATIVE, {})
+    changed = row(fresh=5)
+    transcript.write_text(json.dumps(changed) + "\n" + json.dumps(row(step=2))[:30])
+    second, _ = neon._transcript(transcript, NATIVE, {str(transcript): first})
+    assert second["calls"][0]["tokens"][0] == 5
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(row(step=2))[30:] + "\n")
+    third, _ = neon._transcript(transcript, NATIVE, {str(transcript): second})
+    assert [call["step"] for call in third["calls"]] == [1, 2]
+    assert third["calls"][0]["tokens"][0] == 5
+
+
+def test_transcript_truncation_and_replacement_do_not_reuse_old_counts(source):
+    _, transcript, _ = source
+    transcript.write_text(json.dumps(row()) + "\n" + json.dumps(row(step=2)) + "\n")
+    first, _ = neon._transcript(transcript, NATIVE, {})
+    transcript.write_text(json.dumps(row(fresh=7)) + "\n")
+    second, _ = neon._transcript(transcript, NATIVE, {str(transcript): first})
+    assert len(second["calls"]) == 1 and second["calls"][0]["tokens"][0] == 7
+    replacement = transcript.with_suffix(".replacement")
+    replacement.write_text(json.dumps(row(step=3)) + "\n" + json.dumps(row(step=4)) + "\n")
+    replacement.replace(transcript)
+    third, _ = neon._transcript(transcript, NATIVE, {str(transcript): second})
+    assert [call["step"] for call in third["calls"]] == [3, 4]
+
+
+def _records_revision_clock(db):
+    """The production record-set triggers, without any host/session state."""
+    db.executescript("""
+        CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY, records_version INTEGER);
+        INSERT INTO agy_versions SELECT DISTINCT host_uuid, 1 FROM agy_records;
+        CREATE TRIGGER agy_records_version_insert AFTER INSERT ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=NEW.host_uuid; END;
+        CREATE TRIGGER agy_records_version_update AFTER UPDATE ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid IN (NEW.host_uuid,OLD.host_uuid); END;
+        CREATE TRIGGER agy_records_version_delete AFTER DELETE ON agy_records BEGIN
+          UPDATE agy_versions SET records_version=records_version+1 WHERE host_uuid=OLD.host_uuid; END;
+    """)
+
+
+def test_native_scalar_memo_skips_unchanged_sources_and_rechecks_updates_and_deletes(source):
+    db, _, _ = source
+    _records_revision_clock(db)
+    trace = []
+    db.set_trace_callback(trace.append)
+    first = neon._native_rows(db, neon.HOST_DB, False)
+    trace.clear()
+    assert neon._native_rows(db, neon.HOST_DB, False) == first
+    assert not any("json_extract(body, '$.native_session_id'" in sql for sql in trace)
+    db.execute("UPDATE agy_records SET body=json_set(body,'$.input_tokens',17) WHERE kind='native'")
+    db.commit()
+    updated = neon._native_rows(db, neon.HOST_DB, False)
+    assert updated[0][4]["tokens"][0] == 17
+    db.execute("DELETE FROM agy_records WHERE kind='native'")
+    db.commit()
+    assert neon._native_rows(db, neon.HOST_DB, False) == []
+
+
+def test_native_scalar_memo_rechecks_only_changed_record_sets(source):
+    db, _, _ = source
+    put(db, "native", "second", json.loads(db.execute(
+        "SELECT body FROM agy_records WHERE kind='native'").fetchone()[0]), host="other")
+    _records_revision_clock(db)
+    neon._native_rows(db, neon.HOST_DB, False)
+    put(db, "receipt", "changed", {"write_intent": False})
+    trace = []
+    db.set_trace_callback(trace.append)
+    neon._native_rows(db, neon.HOST_DB, False)
+    projections = [sql for sql in trace if "json_extract(body, '$.native_session_id'" in sql]
+    assert len(projections) == 1 and "host_uuid='host-execution'" in projections[0]
+
+
+def test_native_scalar_memo_preserves_checkpoint_modes_and_execution_identity_checks(source):
+    db, transcript, _ = source
+    _records_revision_clock(db)
+    checkpoint = row(step=2) | {"type": "CHECKPOINT", "source": "SYSTEM", "model": None}
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(checkpoint) + "\n")
+    put(db, "native", "checkpoint", {
+        "native_session_id": NATIVE, "normalized": {key: checkpoint[key] for key in
+                                                  ("type", "source", "step_index", "model")},
+        **{key: checkpoint[key] for key in ("status", "created_at", "input_tokens",
+                                          "cache_read_tokens", "output_tokens")}})
+    assert len(neon.read_calls(neon.HOST_DB, {})[0]) == 1
+    assert len(neon.read_calls(neon.HOST_DB, {}, include_checkpoints=True)[0]) == 2
+    assert len(neon.read_calls(neon.HOST_DB, {})[0]) == 1
+    put(db, "execution", "", {"native_session_id": "different", "native_tier": {"name": "Google AI Ultra"}})
+    with pytest.raises(neon.api.ProviderError):
+        neon.read_calls(neon.HOST_DB, {})
+
+
+def test_unchanged_history_does_not_rewrite_the_existing_scalar_cache(source, monkeypatch):
+    neon.read_history(cache_dir=source[2])
+    monkeypatch.setattr(neon.api, "_save", lambda *a, **kw: pytest.fail("Unchanged scalars need no write"))
+    calls, evidence = neon.read_history(cache_dir=source[2])
+    assert len(calls) == 1 and evidence["cache_hits"] == 1
+
+
 def test_an_unfinished_tail_is_pending_not_unknown(source):
     _, transcript, _ = source
     with transcript.open("ab") as stream:

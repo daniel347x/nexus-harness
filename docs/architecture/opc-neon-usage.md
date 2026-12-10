@@ -12,10 +12,10 @@ flowchart TD
     Manual["neon-manual-calibration.json: named hand readings and pooled calibration"]
     Hand["Existing hand import: named observation or pooled calibration"]
     Host["Retained host SQLite execution, receipt, source and native records"]
-    Scan["read_history / read_calls: read-only host snapshot on every history read"]
-    Parse["_transcript: stat every source; parse full byte extent when changed"]
+    Scan["read_history / read_calls: read-only source references and usage revision checks"]
+    Parse["_transcript: stat sources; verify old prefix and decode appended rows"]
     Scalars["neon-native-scalars.json: scalar cache"]
-    SaveCache["read_history: rewrite complete scalar cache"]
+    SaveCache["read_history: save scalar cache only when changed"]
     History["parse_neon: separate pooled token diagnostic"]
     Registry["oc_subscriptions: one account registry, enrollment and operator declaration"]
     Adapter["Existing normalized subscription adapter"]
@@ -97,16 +97,22 @@ when the top-level usage response is refreshing. That pending check does not ins
 
 ## Retained-history cost is not an hourly quota read
 
-`read_history` opens the host database read-only and scans retained execution, receipt,
-source and native invocation evidence on every call. Recorded transcript paths are checked
-against execution identity. `_transcript` stats each source; a cache miss or changed file
-reads and JSON-decodes its whole recorded byte extent, not just its appended suffix.
-An unfinished trailing line stays for the next read. Only scalar parses persist in the
-cache, but source I/O and transient memory include the full file.
+`read_history` opens the host database read-only and rechecks retained execution, receipt
+and source evidence on every call. Native usage scalar projections are memoized in memory
+by database identity and the existing trigger-maintained `records_version` of their source
+rows. Only changed record sets are JSON-decoded again; updates, deletes and replacements
+invalidate them too. An older database without those triggers uses the original full query.
+The revision is an input-change witness, not a lifecycle or program-state decision.
 
-The complete scalar cache is loaded and rewritten under its own lock even on cache-hit
-history reads. Thus retained source count, growing transcript size, retained database rows
-and cache size are separate scaling dimensions. The normalized batch can compute the pooled
-host diagnostic even when named observations exist and posture later prefers them.
-The hourly native-command reservation does not bound these scans or cache writes.
-No pruning or session-reaping policy is implemented by this usage path.
+Recorded transcript paths are still checked against execution identity. `_transcript`
+stats each source and reuses unchanged scalars. On growth, an in-memory hash verifies the
+previous complete byte prefix before only the suffix is JSON-decoded. Prefix rewrites,
+replacement and truncation replay the file; an unfinished trailing line stays pending.
+Prefix verification still reads the old bytes, but does not decode them again. No transcript
+text is retained in either memo.
+
+The existing scalar cache is loaded under its lock and saved only when its file entries
+changed. Retained source count, changed record sets, transcript bytes and cache size remain
+separate scaling dimensions. The normalized batch can compute the pooled diagnostic even
+when named observations exist. The hourly native-command reservation is independent.
+No new store, pruning or session-reaping policy is introduced by this usage path.

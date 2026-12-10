@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from urllib.parse import quote
 
@@ -49,6 +50,11 @@ NOTES = [
 # (transcription-pane AGY_EFFORTS) and the native thought_level menu advertises; every level prices the same.
 MODELS = {"gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
           "gemini-4-neon-xhigh"}
+
+# Scalar usage inputs only. These memos never hold transcript text or lifecycle decisions.
+_NATIVE_SCALARS = {}
+_NATIVE_LOCK = threading.Lock()
+_TRANSCRIPT_PREFIXES = {}
 
 
 ERROR_INFO_TYPES = frozenset({"type.googleapis.com/google.rpc.ErrorInfo", "google.rpc.ErrorInfo"})
@@ -815,10 +821,10 @@ def _merge(calls, row):
 #   id=oc-usage-neon@_transcript,
 #   slice_labels=opc-neon-usage,
 #   kind=ast,
-#   comment=Reuse scalar parses for unchanged transcript identities; otherwise read and decode the complete recorded byte extent, leave an unfinished trailing row for later and retain deduplicated planner or optional checkpoint counts.,
+#   comment=Reuse unchanged scalar parses; on growth verify the previous complete byte prefix and decode only its suffix. Replacements rewrites and truncations replay from zero; unfinished trailing rows remain pending and only scalar counts plus in-memory prefix hashes survive.,
 # ]
 def _transcript(path, native, cached, *, include_checkpoints=False):
-    """Read an exact hook-recorded file, reusing unchanged scalar-only parses."""
+    """Read exact scalar usage, decoding only appended rows after a verified complete prefix."""
     path = Path(path)
     stat = path.stat()
     signature = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
@@ -826,12 +832,33 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
     if (old.get("signature") == signature and old.get("native") == native
             and (not include_checkpoints or "checkpoints" in old)):
         return old, True
+    prefix_key = (str(path), native, include_checkpoints)
+    previous = _TRANSCRIPT_PREFIXES.get(prefix_key)
+    offset, hasher = 0, hashlib.sha256()
     calls, checkpoints = {}, {}
     with path.open("rb") as stream:
+        if (previous is not None and previous[0] == old.get("signature")
+                and old.get("native") == native and signature[:2] == previous[0][:2]
+                and stat.st_size > previous[0][2]
+                and (not include_checkpoints or "checkpoints" in old)):
+            remaining = previous[1]
+            while remaining:
+                chunk = stream.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                remaining -= len(chunk)
+            if not remaining and hasher.digest() == previous[2].digest():
+                offset = previous[1]
+                calls = {(call["native"], call["step"]): call for call in old["calls"]}
+                checkpoints = {(call["native"], call["step"]): call for call in old.get("checkpoints", [])}
+            else:
+                stream.seek(0)
+                hasher = hashlib.sha256()
         # Snapshot the current byte extent; a later append belongs to the next read.
-        raw = stream.read(stat.st_size)
+        raw = stream.read(stat.st_size - offset)
         current = os.fstat(stream.fileno())
-    if (current.st_dev, current.st_ino) != (stat.st_dev, stat.st_ino) or len(raw) < stat.st_size:
+    if (current.st_dev, current.st_ino) != (stat.st_dev, stat.st_ino) or len(raw) < stat.st_size - offset:
         raise api.ProviderError("Neon transcript changed identity or shrank during the read")
     for line in raw.splitlines(keepends=True):
         if not line.endswith(b"\n"):
@@ -852,18 +879,84 @@ def _transcript(path, native, cached, *, include_checkpoints=False):
         call = _call(row, native, include_checkpoints=include_checkpoints)
         if call is not None:
             _merge(checkpoints if call.get("kind") == "checkpoint" else calls, call)
+        hasher.update(line)
+        offset += len(line)
+    _TRANSCRIPT_PREFIXES[prefix_key] = (signature, offset, hasher)
     return {"signature": signature, "native": native, "calls": list(calls.values()),
-            **({"checkpoints": list(checkpoints.values())} if include_checkpoints else {})}, False
+             **({"checkpoints": list(checkpoints.values())} if include_checkpoints else {})}, False
+
+
+# @beacon[
+#   id=oc-usage-neon@_native_rows,
+#   slice_labels=opc-neon-usage,
+#   kind=ast,
+#   comment=Memoize native usage scalar projections by database inode and the existing trigger-maintained records_version of their source rows. Requery only changed source record sets including updates deletes and replacements; older schemas use the original query. No lifecycle or program state is read or decided.,
+# ]
+def _native_rows(db, path, include_checkpoints):
+    """Reuse only unchanged usage inputs within the caller's read-only SQLite snapshot."""
+    query = (
+        "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
+        "'$.normalized.model', '$.status', '$.created_at', '$.input_tokens', "
+        "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source', "
+        "'$.generation') FROM agy_records WHERE kind='native' AND "
+        "((json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
+        "AND json_extract(body,'$.normalized.source')='MODEL')" +
+        (" OR (json_extract(body,'$.normalized.type')='CHECKPOINT' "
+         "AND json_extract(body,'$.normalized.source')='SYSTEM')" if include_checkpoints else "") + ")")
+
+    def extract(host=None):
+        rows = []
+        for owner, encoded in db.execute(query if host is None else query + " AND host_uuid=?",
+                                         () if host is None else (host,)):
+            native, step, model, status, created, fresh, cached, output, kind, origin, gen = json.loads(encoded)
+            call, error = None, None
+            try:
+                call = _call({"type": kind, "source": origin, "step_index": step,
+                              "model": model, "status": status, "created_at": created,
+                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native,
+                             include_checkpoints=include_checkpoints)
+            except api.ProviderError as failure:
+                error = str(failure)
+            rows.append((owner, native, step, gen, call, error))
+        return rows
+
+    # records_version is a record-set change witness, not a session status or lifecycle verdict.
+    # Its three existing triggers cover INSERT, UPDATE and DELETE, including older host writers.
+    triggers = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN "
+        "('agy_records_version_insert','agy_records_version_update','agy_records_version_delete')")}
+    if len(triggers) != 3:
+        return extract()
+    revisions = dict(db.execute("SELECT host_uuid, records_version FROM agy_versions"))
+    hosts = [row[0] for row in db.execute("SELECT DISTINCT host_uuid FROM agy_records WHERE kind='native'")]
+    stat = Path(path).stat()
+    identity = (str(Path(path).resolve()), stat.st_dev, stat.st_ino)
+    with _NATIVE_LOCK:
+        if _NATIVE_SCALARS.get("identity") != identity:
+            _NATIVE_SCALARS.clear()
+            _NATIVE_SCALARS["identity"] = identity
+        old = _NATIVE_SCALARS.get(include_checkpoints, {})
+        kept, rows = {}, []
+        for host in hosts:
+            revision = revisions.get(host)
+            entry = old.get(host)
+            if revision is None or entry is None or entry[0] != revision:
+                entry = (revision, extract(host))
+            if revision is not None:
+                kept[host] = entry
+            rows.extend(entry[1])
+        _NATIVE_SCALARS[include_checkpoints] = kept
+    return rows
 
 
 # @beacon[
 #   id=oc-usage-neon@read_calls,
 #   slice_labels=opc-basic,opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Classifies agy_records kind=source via agy_context.classify_source (P2 §5.3a) and enforces generation-independent possible_generations completeness: fails closed on corrupt rows, any possible generation with continuity_lost, or any possible generation without intact observed coverage at g'>=gen, while letting zero-work pathless attaches pass cleanly.,
+#   comment=Read the exact usage snapshot with native scalar projections reused only at unchanged record revisions and verified transcript suffixes. Source classification and possible-generation completeness stay unchanged; partial recovery never becomes a strict quota estimate.,
 # ]
 def read_calls(path, cache, *, partial=False, include_executions=False, include_checkpoints=False):
-    """Read one host snapshot; partial ledger recovery never turns incomplete history into a quota reading."""
+    """Read one exact usage snapshot incrementally; preserve strict and partial source semantics."""
     from claude_headless import agy_context
 
     calls, stored, sources, seen_sources = {}, {}, [], set()
@@ -918,27 +1011,15 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
                 if source_key not in seen_sources:
                     seen_sources.add(source_key)
                     sources.append(source_key)
-        for host, encoded in db.execute(
-                "SELECT host_uuid, json_extract(body, '$.native_session_id', '$.normalized.step_index', "
-                "'$.normalized.model', '$.status', '$.created_at', '$.input_tokens', "
-                "'$.cache_read_tokens', '$.output_tokens', '$.normalized.type', '$.normalized.source', "
-                "'$.generation') "
-                "FROM agy_records WHERE kind='native' AND "
-                "((json_extract(body,'$.normalized.type')='PLANNER_RESPONSE' "
-                "AND json_extract(body,'$.normalized.source')='MODEL')" +
-                (" OR (json_extract(body,'$.normalized.type')='CHECKPOINT' "
-                 "AND json_extract(body,'$.normalized.source')='SYSTEM')" if include_checkpoints else "") + ")"):
-            native, step, model, status_val, created, fresh, cached, output, kind, origin, gen = json.loads(encoded)
+        for host, native, step, gen, call, error_text in _native_rows(db, path, include_checkpoints):
             try:
                 if host not in executions or native != executions[host]["native"]:
                     raise api.ProviderError("Neon invocation and execution identities disagree")
                 possible_generations.setdefault(host, set()).add(gen)
-                call = _call({"type": kind, "source": origin, "step_index": step,
-                              "model": model, "status": status_val, "created_at": created,
-                              "input_tokens": fresh, "cache_read_tokens": cached, "output_tokens": output}, native,
-                             include_checkpoints=include_checkpoints)
+                if error_text is not None:
+                    raise api.ProviderError(error_text)
                 if call is not None:
-                    _merge(stored, call)
+                    _merge(stored, {**call, "tokens": list(call["tokens"])})
             except api.ProviderError as error:
                 if native and type(step) is int and (native, step) in stored:
                     rejected.add((native, step))
@@ -1022,11 +1103,11 @@ def read_calls(path, cache, *, partial=False, include_executions=False, include_
 #   id=oc-usage-neon@read_history,
 #   slice_labels=opc-basic,opc-neon-usage,
 #   kind=ast,
-#   comment=Recheck retained host rows and file identities on each read, reusing scalar parses for unchanged transcripts and rewriting the complete scalar cache; strict estimates and partial ledger recovery preserve distinct source-error semantics.,
+#   comment=Recheck usage source identities while reusing unchanged native scalar projections and verified transcript prefixes; save the existing scalar cache only when its files changed. Strict estimates and partial ledger recovery retain their distinct source-error semantics.,
 # ]
 def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partial=False,
                  include_executions=False, include_checkpoints=False):
-    """Read token history and optional launch metadata without any native command or source write."""
+    """Read incremental scalar history; unchanged files cause no scalar-cache rewrite or native command."""
     directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
     cache_path = directory / "neon-native-scalars.json"
     with api._locked(cache_path):
@@ -1037,10 +1118,11 @@ def read_history(*, path=None, cache_dir=api._CACHE_DEFAULT, force=False, partia
             cache = {}
         calls, evidence = read_calls(path or HOST_DB, cache, partial=partial, include_executions=include_executions,
                                     include_checkpoints=include_checkpoints)
-        try:
-            api._save(cache_path, {"schema": 1, "files": evidence["files"]})
-        except OSError:
-            evidence["cache_error"] = "The local scalar cache could not be saved; this read is not cached."
+        if cache != evidence["files"]:
+            try:
+                api._save(cache_path, {"schema": 1, "files": evidence["files"]})
+            except OSError:
+                evidence["cache_error"] = "The local scalar cache could not be saved; this read is not cached."
         return calls, evidence
 
 
