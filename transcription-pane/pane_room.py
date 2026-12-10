@@ -14,6 +14,12 @@ from engine.room import Room
 from engine.store import StoreError, default_path
 
 ROOM_READ_ERRORS = (StoreError, sqlite3.Error, OSError)
+# A drain asks for its inventory in large pages: Room.sessions projects every row of a page in one batched read, so
+# a few large pages cost far less than dozens of small ones (the same 2,000 pane_program_cards._DRAIN_PAGE walks with).
+# Measured on the live store (2026-12-10, 5,139 OpenCode sessions): page 200 · 865 ms and 63 MB peak, page 2,000 ·
+# 742 ms and 98 MB, page 20,000 · 763 ms and 168 MB — 2,000 is the fast one without the memory a single whole-index
+# page costs. A store larger than this still pages cleanly on has_more/next_cursor.
+DRAIN_PAGE = 2000
 
 
 def store_identity(path: str | os.PathLike | None = None) -> tuple[str, int, int] | None:
@@ -54,8 +60,8 @@ def drain_ok(ans: object) -> bool:
     return isinstance(ans, dict) and bool(ans.get("ok")) and isinstance(ans.get("items"), list)
 
 
-def drain_sessions(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
-    """Read every indexed session page, discarding partial results on failure."""
+def drain_sessions(room: Room, *, page_size: int = DRAIN_PAGE, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every indexed session page, discarding partial results on failure (one large page by default)."""
     items, cursor = [], None
     while True:
         ans = room.sessions(limit=page_size, cursor=cursor, **kwargs)
@@ -65,6 +71,29 @@ def drain_sessions(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[
         if not ans.get("has_more") or not ans.get("next_cursor"):
             return items, ans
         cursor = ans["next_cursor"]
+
+
+# @beacon[
+#   id=opc-room-api@pane_room.drain_programs,
+#   slice_labels=opc-room-api,opc-programs,
+#   kind=ast,
+#   comment=Read every program page from Room, discarding partial results on any failed page or a repeated cursor so a caller never mistakes a loop for complete coverage.,
+# ]
+def drain_programs(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every indexed program page, discarding partial results on failure or a repeated cursor."""
+    items, cursor, seen_cursors = [], None, set()
+    while True:
+        ans = room.programs(limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans.get("items") or ())
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        next_cursor = ans["next_cursor"]
+        if next_cursor == cursor or next_cursor in seen_cursors:
+            return [], ans
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
 
 
 def drain_socket(room: Room, handle: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:

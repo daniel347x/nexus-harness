@@ -82,9 +82,9 @@ def test_the_daily_unit_runs_once_a_day_and_install_starts_its_timer_beside_the_
     assert "/var/lib/opencode-companion/runtime" not in service
     assert "@" not in service
     commands = oc_engine.install_commands()
-    assert [c[3] for c in commands if c[2] == "tee"][-2:] == ["/etc/systemd/system/oc-engine-daily.service",
-                                                             "/etc/systemd/system/oc-engine-daily.timer"]
-    assert commands[-1] == ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"]
+    assert [c[3] for c in commands if c[2] == "tee"][-4:-2] == ["/etc/systemd/system/oc-engine-daily.service",
+                                                               "/etc/systemd/system/oc-engine-daily.timer"]
+    assert commands[-2] == ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"]
     assert not any("oc-engine-daily.service" in c for c in commands if c[2] == "systemctl")   # only its timer runs it
     job = {j.unit: j for j in oc_engine.JOBS}["oc-engine-daily"]       # and the minute check watches it like the rest
     assert job.every == DAY and not job.user

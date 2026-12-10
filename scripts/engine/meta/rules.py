@@ -677,16 +677,22 @@ class ConductorStatus(str, Enum):
     UNKNOWN = "unknown"
 
 
+# The four causes behind an UNKNOWN holder observation, kept distinct for ``holder.unknown_reason`` (W1-F3 §6.4).
+UNKNOWN_REASONS = ("backend_unreadable", "session_not_indexed", "card_missing", "lifecycle_unknown")
+
+
 class ConductorReading(tuple):
-    """``(tenure or None, why)`` carrying typed ``.status`` (``ConductorStatus``).
+    """``(tenure or None, why)`` carrying typed ``.status`` (``ConductorStatus``) and ``.unknown_reason``.
 
     Unpacks as ``(tenure, why)`` for display callers while every decision branches on ``.status``, never on a
     prefixed sentence.
     """
 
-    def __new__(cls, tenure: dict | None, why: str, status: ConductorStatus):
+    def __new__(cls, tenure: dict | None, why: str, status: ConductorStatus,
+                unknown_reason: str | None = None):
         obj = super().__new__(cls, (tenure, why))
         obj.status = status
+        obj.unknown_reason = unknown_reason if unknown_reason in UNKNOWN_REASONS else None
         return obj
 
     @property
@@ -706,7 +712,7 @@ class ConductorUnknown(LookupError):
 #   id=engine-meta@conductor_now,
 #   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Read only the newest bound tenure: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. Legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
+#   comment=Read only the newest bound tenure: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. The UNKNOWN verdict carries one of four typed unknown_reason causes (backend_unreadable, session_not_indexed, card_missing, lifecycle_unknown) while legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
 # ]
 def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
     """→ ``ConductorReading(tenure or None, why, status)`` (unpacks as ``(tenure, why)``; ``.status`` is a
@@ -727,8 +733,17 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
         said = None if state is None or said is None else bool(said) and state in ("starting", "open", "closed")
     row = f"row -{int(newest.get('number') or 0):03d} ({newest['session']})"
     if said is None:
-        return ConductorReading(None, (f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} "
-                                       "backend, which cannot be read now"), ConductorStatus.UNKNOWN)
+        reason = newest.get("unknown_reason")
+        if reason not in UNKNOWN_REASONS:
+            reason = "backend_unreadable" if live is not None else "lifecycle_unknown"
+        why_map = {
+            "backend_unreadable": f"UNKNOWN: {row}, the newest bound, is on the {backend_of(newest['session'])} "
+                                  "backend, which cannot be read now",
+            "session_not_indexed": f"UNKNOWN: {row}, the newest bound, is not yet indexed in meta_sessions",
+            "card_missing": f"UNKNOWN: {row}, the newest bound, has no stored card/1 in meta_sessions",
+            "lifecycle_unknown": f"UNKNOWN: {row}, the newest bound, has unknown lifecycle state",
+        }
+        return ConductorReading(None, why_map[reason], ConductorStatus.UNKNOWN, unknown_reason=reason)
     if said:
         return ConductorReading(newest, "", ConductorStatus.LIVE)
     return ConductorReading(None, f"the newest bound {row} has no live session", ConductorStatus.NOT_LIVE)
@@ -775,17 +790,19 @@ async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple
 #   id=engine-meta@acting_conductor,
 #   slice_labels=opc-engine,opc-basic,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Read Meta's current holder with additive lifecycle provenance and the unchanged ConductorReading shape: closed remains resumable; ended and unknown never become live. Missing registry coverage remains UNKNOWN rather than nobody home.,
+#   comment=Read Meta's current holder with additive lifecycle provenance and the unchanged ConductorReading shape: closed remains resumable; ended and unknown never become live. Missing registry coverage remains UNKNOWN with unknown_reason backend_unreadable rather than nobody home; the four typed causes are forwarded for holder attribution.,
 # ]
 def acting_conductor(view) -> ConductorReading:
     """→ ``ConductorReading({session, number, state}, "", ConductorStatus.LIVE)`` when the view names a Conductor;
     else ``ConductorReading(None, why, status)`` from ``conductor_now`` over the same tenures (``NO_ROW``,
     ``NOT_LIVE``, ``SEALED``, or ``UNKNOWN``). A view with no tenures whose records (Workflowy) coverage reads silent
-    never read its registry: ``ConductorStatus.UNKNOWN``, never ``NO_ROW``."""
+    never read its registry: ``ConductorStatus.UNKNOWN`` with ``unknown_reason='backend_unreadable'``, never
+    ``NO_ROW``."""
     current = getattr(view, "conductor", None)
     if current and "lifecycle_state" in current:
         reading = conductor_now([{**current, "live": current["lifecycle_state"] is not None}])
-        return ConductorReading(dict(current) if reading.tenure else None, reading.why, reading.status)
+        return ConductorReading(dict(current) if reading.tenure else None, reading.why, reading.status,
+                                unknown_reason=reading.unknown_reason)
     if current:
         return ConductorReading(dict(current), "", ConductorStatus.LIVE)
     tenures = getattr(view, "tenures", None) or ()
@@ -793,7 +810,7 @@ def acting_conductor(view) -> ConductorReading:
     records = (getattr(view, "coverage", None) or {}).get("workflowy")
     if not tenures and is_silent(records) and not sealed:
         return ConductorReading(None, f"UNKNOWN: its registry could not be read (Workflowy {format_coverage(records)})",
-                                ConductorStatus.UNKNOWN)
+                                ConductorStatus.UNKNOWN, unknown_reason="backend_unreadable")
     return conductor_now(tenures, sealed=sealed)
 
 

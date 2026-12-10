@@ -34,11 +34,15 @@ def parser():
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
-                 "programs", "holds", "health", "allocator", "close", "closes", "hold", "release-hold"):
+                 "programs", "holds", "health", "allocator", "policy", "close", "closes", "hold", "release-hold"):
         p = verbs.add_parser(name, parents=[common])
         if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds",
                     "close", "hold", "release-hold"):
             p.add_argument("target")
+        if name == "policy":
+            p.add_argument("target", nargs="?")
+            p.add_argument("program", nargs="?")
+            p.add_argument("--stage-config")
         if name == "close":
             p.add_argument("--mode", choices=("automatic", "handover", "operator", "force", "final", "setup_cleanup"),
                            default="operator")
@@ -223,6 +227,12 @@ def dispatch(room, args):
         if not a.get("target") or a.get("program"):
             raise ValueError("expected allocator PROGRAM, allocator set PROGRAM, or allocator import-legacy")
         return room.allocator(a["target"])
+    if verb == "policy":
+        if a.get("target") == "set":
+            return _policy_set(room, a)
+        if not a.get("target") or a.get("program"):
+            raise ValueError("expected policy PROGRAM or policy set PROGRAM --stage-config [ap:SC]")
+        return room.policy(a["target"], fresh=fresh, index_only=indexed)
     if verb == "close":
         why = a.get("why")
         if a.get("why_file"):
@@ -465,6 +475,37 @@ def _allocator_import(room, args):
                         error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
+# @beacon[
+#   id=oc-room@cmd_policy,
+#   slice_labels=opc-room-api,opc-program-core,
+#   kind=ast,
+#   comment=The explicit policy-adoption command: hold-fence the caller, validate the live StageConfiguration with zero writes on doubt, update ConductorState through oc_policy, cache the resolved policy through Meta, then remove only the superseded root stub; reads return the same Room.policy envelope.,
+# ]
+def _policy_set(room, args):
+    """`oc.sh room policy set PROGRAM --stage-config [ap:SC]`: one hold-fenced, validated adoption."""
+    import asyncio
+    from conductor_fence import require_conductor_hold
+    from engine.meta import calling_session
+    from engine.store import Store
+    from oc_common import WorkflowyHTTP
+    from oc_policy import adopt_stage_configuration
+
+    program, stage_config = args.get("program"), args.get("stage_config")
+    if not program or not stage_config:
+        raise ValueError("policy set requires PROGRAM and --stage-config [ap:SC]")
+    require_conductor_hold(program)
+
+    async def adopt():
+        async with WorkflowyHTTP() as wf:
+            with (Store.open(room.store.path) if room.store.path is not None
+                  else nullcontext(room.store)) as store:
+                return await adopt_stage_configuration(store, wf, program, stage_config,
+                                                       caller=calling_session())
+
+    asyncio.run(adopt())
+    return room.policy(program)
+
+
 def exit_code(answer):
     code = (answer.get("error") or {}).get("code")
     if code == "invalid_argument":
@@ -510,6 +551,11 @@ def present(answer, verb):
             lines.append(f"{data.get('program') or 'global'} · {data['state']}"
                          f" · closed: {', '.join(data['closed_families']) or 'none'}"
                          f" · policy version {data.get('policy_version')} · as of {at}")
+    elif verb == "policy" and data:
+        obs = data.get("observation") or {}
+        lines.append(f"{data.get('program')} · {data.get('kind')} · {data.get('policy_source') or 'no source'}"
+                     f" · stage {data.get('stage_config_handle') or 'none'}"
+                     f" · {obs.get('status') or 'unknown'} · {data.get('policy_coverage')} · as of {at}")
     elif verb == "holds" and data:
         verdict = {True: "holds", False: "does not hold", None: "unknown"}.get(data.get("ok"), "unknown")
         lines.append(f"{data.get('scope') or 'unknown scope'} · {data.get('role') or 'conductor'}"
@@ -542,6 +588,8 @@ def present(answer, verb):
             verb == "program" or str(data.get("canonical") or "").startswith("program:")) else (
                 data.get("canonical") or data.get("target") or "holder")
         lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
+        if holder.get("unknown_reason"):
+            lines.append(f"unknown_reason={holder['unknown_reason']}")
     elif data and verb in _MAIL_VERBS and _is_mail_data(data):
         if data.get("mail_id"):
             lines.append(_mail_line(data))
@@ -565,6 +613,24 @@ def present(answer, verb):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
         lines.append(f"{identity} · {_state(data)} · {data.get('phase') or 'unknown'} · as of {at}")
+    if verb == "session" and data:   # P3b: the card's projected facts, compact and additive beside the summary line
+        shown = " · ".join(part for part in (
+            f"generation {data['generation']}" if data.get("generation") is not None else "",
+            f"account {data['account'].get('label')}" if isinstance(data.get("account"), dict)
+            and data["account"].get("label") else "",
+            f"manager {data['manager_session']}" if data.get("manager_session") else "",
+            f"model {data['display'].get('actual_model')}" if isinstance(data.get("display"), dict)
+            and data["display"].get("actual_model") else "") if part)
+        if shown:
+            lines.append(shown)
+        ctx = data.get("context")
+        if isinstance(ctx, dict):
+            used, window = ctx.get("occupancy_tokens"), ctx.get("window_tokens")
+            tokens = f" · {used}/{window}" if isinstance(used, int) and isinstance(window, int) else ""
+            lines.append(f"context {ctx.get('state') or 'unknown'}{tokens}")
+        drift = data.get("prompt_drift")
+        if drift:
+            lines.append(f"prompt drift: {', '.join(str(mark) for mark in drift)}")
     if verb == "socket":
         lines.append(f"socket:{data.get('socket') or '?'} · {data.get('program') or 'no program'}"
                      f" · {data.get('status') or 'unknown'} · as of {at}")

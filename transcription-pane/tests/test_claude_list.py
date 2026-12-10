@@ -533,22 +533,6 @@ def test_cursors_of_different_views_pin_all_their_row_refs_during_lru_pressure(s
         assert any(r['role'] != 'Manager' for r in tail['sessions'])
 
 
-def test_a_new_model_window_rebuilds_rows_using_the_known_window_fallback(setup):
-    reader = row(1, last_completed_model_call={'generation': 1, 'model': 'fixture-model',
-                 'usage': {'input_tokens': 100, 'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0},
-                 'measured_at': NOW}, context_windows={})
-    source = row(2)
-    facade, host, clock = setup([reader, source])
-    rows, first = full(facade)
-    assert next(r for r in rows if r['executionId'] == reader['execution_id'])['lastContext']['window'] is None
-    source['context_windows'] = {'fixture-model': 1_000_000}
-    host.put(source)
-    facade.claude_list.follow()
-    delta = facade.sessions(storeRef=facade.store_ref, since=first['version'])
-    updated = next(r for r in delta['sessions'] if r['executionId'] == reader['execution_id'])
-    assert updated['lastContext']['window'] == 1_000_000
-
-
 def test_a_request_restarts_a_dead_follower(setup):
     facade, host, clock = setup()
     _, first = full(facade)

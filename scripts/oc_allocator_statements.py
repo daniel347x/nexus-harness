@@ -87,7 +87,7 @@ def _required(note, key, where):
 #   id=oc-allocator-statements@program,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads policy cast demand and fresh shared registry history while the running observation proceeds; unreadable or malformed history keeps the existing visible live-row fallback and Conductor precedence.,
+#   comment=Reads Room.policy's kind and policy (cast, demand, conductor_model) plus fresh shared registry history while the running observation proceeds; no root policy block or seed StageConfiguration read, and unreadable or malformed history keeps the existing visible live-row fallback and Conductor precedence.,
 # ]
 async def _program(wf, root, running=None):
     """Read cast, demand and explicit registry history; keep model precedence.
@@ -100,8 +100,6 @@ async def _program(wf, root, running=None):
     is joined only after the note reads finish.
     """
     title, note = await wf.read_note(root)
-    policy_block = extract_yaml_block(note, "policy") or {}
-    policy = policy_block.get("policy") or {}
     interface = (extract_yaml_block(note, "program_interface", history=False) or {}).get("program_interface") or {}
     try:
         resolved, sessions = await oc_registry.read_registry(wf, note, history=True, cache=False)
@@ -113,28 +111,23 @@ async def _program(wf, root, running=None):
         pointer = oc_registry.archive_handle(interface)
         print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
               f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
-    result = {"title": title, "policy": policy, "policy_present": bool(policy_block), "cast": [],
+    from engine.room import Room
+    room = Room.open()
+    try:
+        pol_ans = room.policy(root)
+    finally:
+        room.store.close()
+    pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+    policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
+    is_quick = pdata.get("kind") == "quick"
+    result = {"title": title, "policy": policy, "policy_present": bool(policy), "cast": [],
               "conductor_model": policy.get("conductor_model"), "company_facing": company_facing(root)}
-    if policy.get("profile") == "quick":
+    if is_quick:
         worker = policy.get("worker")
         if worker:
             result["cast"].append({"role": "quick worker", **(worker if isinstance(worker, dict) else {"agent": worker})})
     else:
-        pointer = ((interface.get("seed") or {}).get("stage_configuration") or {}).get("handle")
-        if pointer:
-            candidates = [pointer]
-        else:
-            children = await wf.children(root)
-            candidates = [child["uuid"] for child in children
-                          if "stageconfiguration" in re.sub(r"[\s_]", "", child.get("name", "")).casefold()]
-        for candidate in candidates:
-            _, child_note = await wf.read_note(candidate)
-            stage = (extract_yaml_block(child_note, "stage_configuration") or {}).get("stage_configuration")
-            if stage is not None:
-                result["cast"] = stage.get("cast") or []
-                if "demand" in stage:
-                    result["demand"] = {"source": "stage_configuration", "section": stage["demand"]}
-                break
+        result["cast"] = policy.get("cast") or []
     for session in reversed(sessions):
         execution = session.get("execution") or {}
         if execution.get("model"):

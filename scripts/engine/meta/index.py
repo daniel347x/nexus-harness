@@ -70,6 +70,15 @@ SCHEMA = (
      "WHERE socket IS NOT NULL AND socket != '' AND socket NOT LIKE '[ap:%]'"),
     # 7 · F2-B: the accepted assignment's clock; closes uses its own meta.closes namespace.
     ("ALTER TABLE meta_sessions ADD COLUMN assignment_at REAL",),
+    # 8 · W1-F3: cached authoritative program policy (reuses meta_programs.kind; zero profile column).
+    ("ALTER TABLE meta_programs ADD COLUMN stage_config_handle TEXT",
+     "ALTER TABLE meta_programs ADD COLUMN policy_source TEXT",
+     "ALTER TABLE meta_programs ADD COLUMN policy_json TEXT",
+     "ALTER TABLE meta_programs ADD COLUMN policy_coverage TEXT",
+     "ALTER TABLE meta_programs ADD COLUMN policy_revision TEXT",
+     "ALTER TABLE meta_programs ADD COLUMN superseded_root_policy INTEGER NOT NULL DEFAULT 0",
+     "ALTER TABLE meta_programs ADD COLUMN policy_as_of REAL",
+     "ALTER TABLE meta_programs ADD COLUMN policy_last_error TEXT"),
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
@@ -80,11 +89,13 @@ SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", 
                    "state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider",
                    "assignment_at")
 PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
-                   "conductor_n", "launched_by", "read_at", "version", "updated_at", "records")
+                   "conductor_n", "launched_by", "read_at", "version", "updated_at", "records",
+                   "stage_config_handle", "policy_source", "policy_json", "policy_coverage", "policy_revision",
+                   "superseded_root_policy", "policy_as_of", "policy_last_error")
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
                "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted", "execution_id",
                "message_uuid", "attributed", "note_revision")
-_JSON = {"facts", "problems", "promoted", "registry", "records", "state_source", "decider"}
+_JSON = {"facts", "problems", "promoted", "registry", "records", "state_source", "decider", "policy_json"}
 
 
 def ensure(store) -> None:
@@ -298,6 +309,38 @@ def put_program(tx, row: dict) -> None:
                tuple(dump(row.get(c)) if c in _JSON else row.get(c) for c in PROGRAM_COLUMNS))
 
 
+# @beacon[
+#   id=engine-meta-index@upsert_program_policy,
+#   slice_labels=opc-program-core,
+#   kind=ast,
+#   comment=Upsert only a program row's cached policy columns (Migration 8) without disturbing its root identity, records, registry or counters; the sole SQLite statement behind Meta.seed_program_policy and Meta.upsert_program_policy and never Workflowy-aware.,
+# ]
+def upsert_program_policy(tx, *, handle: str, core: str | None, kind: str | None,
+                          stage_config_handle: str | None, policy_source: str | None,
+                          policy_json: dict | None, policy_coverage: str | None,
+                          policy_revision: str | None, superseded_root_policy: int,
+                          policy_as_of: float | None, policy_last_error: str | None, now: float) -> None:
+    tx.execute(
+        "INSERT INTO meta_programs(handle, core, kind, stage_config_handle, policy_source, policy_json, "
+        "policy_coverage, policy_revision, superseded_root_policy, policy_as_of, policy_last_error, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(handle) DO UPDATE SET "
+        "core=COALESCE(excluded.core, meta_programs.core), "
+        "kind=COALESCE(excluded.kind, meta_programs.kind), "
+        "stage_config_handle=excluded.stage_config_handle, "
+        "policy_source=excluded.policy_source, "
+        "policy_json=excluded.policy_json, "
+        "policy_coverage=excluded.policy_coverage, "
+        "policy_revision=excluded.policy_revision, "
+        "superseded_root_policy=excluded.superseded_root_policy, "
+        "policy_as_of=excluded.policy_as_of, "
+        "policy_last_error=excluded.policy_last_error, "
+        "updated_at=excluded.updated_at",
+        (handle, core, kind, stage_config_handle, policy_source, dump(policy_json), policy_coverage,
+         policy_revision, int(bool(superseded_root_policy)), policy_as_of, policy_last_error, now),
+    )
+
+
 def bump(tx, handle: str, now: float) -> None:
     """A program's answer changed: its version moves (``Changes`` and the overview's cards carry it)."""
     tx.execute("UPDATE meta_programs SET version=version+1, updated_at=? WHERE handle=?", (now, handle))
@@ -308,9 +351,63 @@ def leg(store, socket: str) -> dict | None:
     return _row(rows[0]) if rows else None
 
 
+# @beacon[
+#   id=engine-meta-index@legs_by_socket,
+#   slice_labels=opc-engine,opc-room-api,
+#   kind=ast,
+#   comment=Read many indexed legs by socket handle in one grouped read per 500 (a batch's answer, never one query per session); each value is leg()'s own row.,
+# ]
+def legs_by_socket(store, sockets) -> dict[str, dict]:
+    """``leg(socket)`` for each handle at once: ``{socket: row}``, absent for a socket with no leg (one query per
+    500 handles, never one per session)."""
+    wanted = [socket for socket in dict.fromkeys(socket_handle(s) for s in sockets or ()) if socket]
+    out: dict[str, dict] = {}
+    for at in range(0, len(wanted), 500):      # SQLite's bound on parameters (as Meta.sessions' BATCH)
+        chunk = wanted[at:at + 500]
+        for r in _read(store, f"SELECT * FROM meta_legs WHERE socket IN ({','.join('?' * len(chunk))})", chunk):
+            out[r["socket"]] = _row(r)
+    return out
+
+
 def legs(store, program: str) -> list[dict]:
     return [_row(r) for r in _read(store, "SELECT * FROM meta_legs WHERE program=? ORDER BY dispatched_at, socket",
                                    (program,))]
+
+
+def legs_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed leg grouped by program, each program's in ``legs()``' own order, from one read (a listing's
+    batch, never one query per program)."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, "SELECT * FROM meta_legs WHERE program IS NOT NULL ORDER BY program, dispatched_at, socket"):
+        out.setdefault(r["program"], []).append(_row(r))
+    return out
+
+
+_SESSION_LIST_COLUMNS = ("id", "backend", "program", "socket", "parent", "kind", "role", "place", "line", "leg",
+                         "title", "created", "recency", "phase", "phase_at", "archived", "busy", "facts",
+                         "updated_at", "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason",
+                         "last_input")
+
+
+def sessions_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed session with a program grouped by that handle, each program's in ``sessions(program=)``' own
+    order, from one read of only the columns a program view reads."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, f"SELECT {','.join(_SESSION_LIST_COLUMNS)} FROM meta_sessions "
+                          "WHERE program IS NOT NULL ORDER BY program"):
+        out.setdefault(r["program"], []).append(_row(r))
+    for rows in out.values():          # the per-program order sessions(program=) answers with: age desc, id desc
+        rows.sort(key=lambda r: r["id"], reverse=True)
+        rows.sort(key=lambda r: -(r["recency"] if r.get("recency") is not None else (r.get("created") or 0)))
+    return out
+
+
+def tenures_by_program(store) -> dict[str, list[dict]]:
+    """Every indexed tenure grouped by program, each program's in ``tenures()``' own number order, from one read."""
+    out: dict[str, list[dict]] = {}
+    for r in _read(store, "SELECT * FROM meta_tenures ORDER BY program, number"):
+        out.setdefault(r["program"], []).append(dict(r))
+    return out
 
 
 def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:

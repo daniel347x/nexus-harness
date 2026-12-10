@@ -100,7 +100,6 @@ from oc_common import (
     parse_model,
     program_short_name,
     prose_flag,
-    quick_policy,
     registry_from_note,
     row_backend,
     row_binding,
@@ -318,33 +317,6 @@ def agy_records(host: "oc_backend.HostConnection | None", *, required: bool, ids
         return None, None, str(e).splitlines()[0][:200]
 
 
-def agy_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) -> tuple[list, list]:
-    """Antigravity-bound rows other than the caller's → (busy [(row, why)], unknown [(row, why)]).
-    Read-only: checks phase and oc_agy.socket_occupied on the state/card records already read."""
-    import oc_agy
-    busy, unknown = [], []
-    for r in rows:
-        if row_backend(r) != "antigravity" or row_session_id(r) == me_id:
-            continue
-        sid = row_session_id(r)
-        if records is None:
-            unknown.append((r, "the Antigravity host does not answer"))
-            continue
-        rec = records.get(sid)
-        if rec is None:
-            continue
-        phase = str(rec.get("phase") or "unknown")
-        reasons = rec.get("reasons") or []
-        if isinstance(reasons, str):
-            reasons = [reasons]
-        occupied = rec["occupied"] if isinstance(rec.get("occupied"), bool) else oc_agy.socket_occupied(rec)
-        if phase in ("starting", "running", "waiting", "unknown") or occupied:
-            why = ("; ".join(str(x) for x in reasons)[:160]
-                   or f"phase {phase}, owner {rec.get('owner') or 'unknown'}, own_turn {rec.get('own_turn') or 'unknown'}")
-            busy.append((r, why))
-    return busy, unknown
-
-
 def claude_records(host: "oc_backend.HostConnection | None", *, required: bool, ids=(),
                    program: str | None = None) -> tuple:
     """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError,
@@ -379,63 +351,6 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool, 
         if required:
             raise
         return None, None, str(e).splitlines()[0][:200]
-
-
-# @beacon[
-#   id=oc-launch@stopped_background_warning,
-#   slice_labels=opc-claude-seats,
-#   kind=ast,
-#   comment=The shared launch/preflight exception for a stopped Claude predecessor busy only with background tasks: reuse the host's own-turn classifier and name the row, tasks and newest bound successor in one warning, including after further handoffs. An open turn or other existing busy reason keeps its refusal.,
-# ]
-def stopped_background_warning(row: dict, record: dict, rows: list[dict]) -> str | None:
-    """One warning for a stopped predecessor's background-only work, otherwise no exception to the busy check.
-
-    Native running/requires_action can describe background work after the primary result; own_turn_busy is the
-    same classifier oc_steer uses, not a second interpretation of those native states. The newest bound successor
-    owns the workers after any further handoffs, not an intervening stopped row."""
-    from claude_headless.host import own_turn_busy
-
-    tasks = record.get("background_tasks") or {}
-    if str(row.get("state") or "").strip() != "stopped" or not (tasks or record.get("background_unsettled")):
-        return None
-    if own_turn_busy(record):
-        return None
-    if (record.get("owner") != "host" or record.get("state") != "ready"
-            or any(record.get(key) for key in ("pending_message_uuids", "pending_recovery", "native_retry_active",
-                                              "native_queued_turns", "native_wake_pending"))):
-        return None
-    later = [r for r in rows if int(r.get("number") or 0) > int(row.get("number") or 0) and row_binding(r)]
-    successor = max(later, key=lambda r: int(r.get("number") or 0)) if later else None
-    owner = (f"successor -{int(successor['number']):03d} ({row_session_id(successor)})"
-             if successor else "the successor")
-    count = f"{len(tasks)} background task(s) ({', '.join(tasks)})" if tasks else "background tasks (count unsettled)"
-    return (f"registry row -{int(row.get('number') or 0):03d} Claude Conductor {row_session_id(row)} has only {count}; "
-            f"its own turn is closed; {owner} owns its workers")
-
-
-def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) -> tuple[list, list]:
-    """Claude-bound rows other than the caller's → (busy [(row, why)], unknown [(row, why)]). A record the host no
-    longer has is gone (like a deleted OpenCode session); a running, recovering, background-waiting or
-    ownership-unknown Conductor is busy (oc_backend.seat_busy); a host that does not answer makes every one unknown.
-    A stopped predecessor with only background tasks prints one warning instead of joining the refusing rows."""
-    busy, unknown = [], []
-    for r in rows:
-        if row_backend(r) != "claude" or row_session_id(r) == me_id:
-            continue
-        sid = row_session_id(r)
-        if records is None:
-            unknown.append((r, "the Claude host does not answer"))
-            continue
-        rec = records.get(sid)
-        if rec is not None and oc_backend.seat_busy(rec):
-            warning = stopped_background_warning(r, rec, rows)
-            if warning:
-                print(f"⚠️ {warning}")
-                continue
-            why = "; ".join(oc_claude.busy_reasons(rec)) or ("a scheduled recovery" if rec.get("pending_recovery")
-                                                            else f"state {rec.get('state')}, owner {rec.get('owner')}")
-            busy.append((r, why))
-    return busy, unknown
 
 
 def conductor_matches_row(session: dict, *, program: str, n: int, claude: bool = False,
@@ -905,10 +820,31 @@ def seed_allocator_policy(program: str) -> None:
 
 
 # @beacon[
+#   id=oc-launch@seed_program_policy,
+#   slice_labels=opc-program-core,opc-room-api,
+#   kind=ast,
+#   comment=Seed a launched or adopted root's authoritative policy into the engine through Meta's sole policy writer, so Room.policy answers before the keeper's next pass; an unreadable engine is one warning on stderr, never a failed launch.,
+# ]
+def seed_program_policy(program: str, *, kind: str, root_note: str) -> None:
+    """Cache this root's policy now (SQLite only; no Workflowy write); a failure never unsets the bind."""
+    try:
+        from engine.meta import Meta
+        from engine.store import Store
+        store = Store.open()
+        try:
+            Meta(store).seed_program_policy(program, kind=kind, root_note=root_note)
+        finally:
+            store.close()
+    except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the policy row is bookkeeping
+        print(f"⚠️ {program}: the program policy row was not seeded "
+              f"({' '.join(str(error).split())[:160]}); the launch stands", file=sys.stderr)
+
+
+# @beacon[
 #   id=oc-launch@_run_launch,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. Fence a Conductor caller against its bound program before reserve or bind, then seed allocator policy once. After successor bind retire predecessor OpenCode shells excluding calling ancestry and admit handover close for every backend, recording best-effort retirement evidence in receipt tools without invalidating the bound receipt.,
+#   comment=Reserve or adopt a Conductor row and verify native identity before ignition and binding. Read the program's kind and policy from Room (never a root-note quick_policy), fence a Conductor caller against its bound program before reserve or bind, refuse on Room.active_conductor_blocker(fresh=True) while retired tenures only drain, then seed allocator policy once and either strip a superseded root policy stub through oc_policy or seed a new root's policy. After successor bind retire predecessor OpenCode shells excluding calling ancestry and admit handover close for every backend, recording best-effort retirement evidence in receipt tools without invalidating the bound receipt.,
 # ]
 async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
     program = args.program
@@ -955,11 +891,27 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if iface is None:
             raise SystemExit(f"{program}: root note has no program_interface block — not a seeded program root")
         # A QUICK PROGRAM root ([ap:XUWU84]) gets the quick ignition whenever this script launches it: first session,
-        # resume or self-resume alike. --quick only asserts that the root is one.
-        qp = quick_policy(root_note)
-        if args.quick and not qp:
-            raise SystemExit(f"--quick: {program}'s root note has no `policy:` block with `profile: quick` — not a quick program")
-        quick_job = (str(qp[0].get("job") or "").strip() or None) if qp else None
+        # resume or self-resume alike. --quick only asserts that the root is one. Room is the one authority for the
+        # program's kind and policy (W1-F3): no root-note `quick_policy` read remains.
+        def read_program_policy() -> tuple[dict, dict]:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                return room.policy(program), room.program(program)
+            finally:
+                room.store.close()
+        try:
+            pol_ans, prog_ans = await asyncio.to_thread(read_program_policy)
+        except Exception as error:  # noqa: BLE001 — an unreadable Room leaves the kind unknown, never a guess
+            pol_ans, prog_ans = {}, {"error": {"code": "unknown_coverage", "message": str(error)}}
+        pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+        prog_data = (prog_ans.get("data") or {}) if isinstance(prog_ans, dict) else {}
+        prog_kind = pdata.get("kind") or prog_data.get("kind")
+        is_quick = (pdata.get("kind") == "quick") or (prog_data.get("kind") == "quick")
+        pol_dict = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
+        if args.quick and not is_quick:
+            raise SystemExit(f"--quick: {program} is not a quick program (Room kind={prog_kind or 'unknown'})")
+        quick_job = (str(pol_dict.get("job") or "").strip() or None) if is_quick else None
         # A resume of a program sealed NOW refuses before anything is written; the seal's state decides, never the
         # pointer's presence (a reopened program keeps its pointer and always resumes). Unknown warns and proceeds.
         if args.resume:
@@ -1227,31 +1179,30 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if records is None and host_problem and not any(row_backend(r) == "claude" for r in rows):
             print(f"(note: the Claude host did not answer, so its Conductor labels were not checked: {host_problem})")
         me_id = row_session_id(me) if me is not None else None
-        busy_rows = [r for r in rows if row_backend(r) == "opencode" and row_session_id(r) in by_id
-                     and status_ok and status.get(row_session_id(r), "idle") != "idle"
-                     and not (me is not None and row_session_id(r) == me_id)]
-        cc_busy, cc_unknown = claude_busy_rows(rows, records, me_id)
-        agy_busy, agy_unknown = agy_busy_rows(rows, agy_recs, me_id)
-        # OpenCode down: an OpenCode-bound row not marked stopped may still be running, and nobody can tell.
-        oc_unknown = [r for r in rows if oc_down and row_backend(r) == "opencode"
-                      and str(r.get("state") or "").strip() != "stopped"
-                      and not (me is not None and row_session_id(r) == me_id)]
-        if (busy_rows or cc_busy or cc_unknown or agy_busy or agy_unknown or oc_unknown) and not args.force:
-            for r in busy_rows:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} session {row_session_id(r)} is still BUSY")
-            for r in oc_unknown:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} OpenCode Conductor {row_session_id(r)}: UNKNOWN "
-                      f"whether it still runs (OpenCode is unavailable: {oc_down})")
-            for r, why in cc_busy:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)} is still BUSY ({why})")
-            for r, why in cc_unknown:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} Claude Conductor {row_session_id(r)}: UNKNOWN whether "
-                      f"it still runs ({why}{': ' + host_problem if host_problem else ''})")
-            for r, why in agy_busy:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} Antigravity Conductor {row_session_id(r)} is still BUSY ({why})")
-            for r, why in agy_unknown:
-                print(f"❌ registry row -{int(r.get('number') or 0):03d} Antigravity Conductor {row_session_id(r)}: UNKNOWN whether "
-                      f"it still runs ({why}{': ' + agy_host_problem if agy_host_problem else ''})")
+        # The one active-Conductor predicate (W1-F3 §6.2.2): retired tenures drain without blocking; an active or
+        # unknown current holder refuses fail-closed. No backend-specific busy scan exists any more.
+        def read_active_blocker() -> dict:
+            from engine.room import Room
+            room = Room.open()
+            try:
+                return room.active_conductor_blocker(program, caller_session=me_id, fresh=True)
+            finally:
+                room.store.close()
+        try:
+            blocker_ans = await asyncio.to_thread(read_active_blocker)
+        except Exception as error:  # noqa: BLE001 — an unreadable guard refuses fail-closed, never guesses idle
+            blocker_ans = {"ok": False, "data": {"blocked": None, "code": "unknown_coverage",
+                                                 "reason": f"Room blocker could not be read: {error}",
+                                                 "retired_draining": []}}
+        bdata = (blocker_ans.get("data") or {}) if isinstance(blocker_ans, dict) else {}
+        for draining in bdata.get("retired_draining") or ():
+            print(f"ℹ️  retired conductor session {draining.get('session')} is still draining "
+                  f"({draining.get('state')}/{draining.get('phase')}); retired tenure does not block")
+        blocked = bdata.get("blocked")
+        if blocked in (True, None) and not args.force:
+            code = bdata.get("code") or "unknown_coverage"
+            why = bdata.get("reason") or (blocker_ans.get("error") or {}).get("message") or code
+            print(f"❌ active conductor blocker [{code}]: {why}")
             raise SystemExit("no second active conductor while the first may still be running ([ap:O2QNOF] §6) — "
                              "wait, or pass --force if you have confirmed it stopped; nothing written")
 
@@ -1276,7 +1227,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
             new_row = ""
             replacement = to_replace
 
-        if qp:
+        if is_quick:
             if briefs:
                 print(f"⚠️  a quick program's Conductor follows {QUICK_PAGE} and reads no brief: --brief {briefs} is not sent")
             ignition = compose_quick_ignition(program, quick_job, args.resume, n, args.human_present,
@@ -1298,11 +1249,11 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         agy_provenance: dict | None = None
         if backend == "claude":
             labels = claude_conductor_labels(title=title, program=program, n=n, entry_action=entry_action,
-                                             quick=bool(qp), choice=choice, composed=composed,
+                                             quick=is_quick, choice=choice, composed=composed,
                                              launcher=conductor_launcher(args))
         elif backend == "antigravity":
             labels, agy_provenance = agy_conductor_labels(title=title, program=program, n=n,
-                                                          entry_action=entry_action, quick=bool(qp),
+                                                          entry_action=entry_action, quick=is_quick,
                                                           choice=choice, composed=composed,
                                                           launcher=conductor_launcher(args))
         else:
@@ -1311,7 +1262,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if args.dry_run:
             print(f"DRY RUN · LAUNCH · {title}")
             print(f"  program: {program} ({short}) · {entry_action} · "
-                  + (f"ADOPTING reserved row -{n:03d} (unbound{'; hand-reserved at seeding' if qp else ''})"
+                  + (f"ADOPTING reserved row -{n:03d} (unbound{'; hand-reserved at seeding' if is_quick else ''})"
                      if adopt else f"new row -{n:03d}")
                   + f" · model {provider}/{model_id}" + (f"#{args.variant}" if args.variant else "")
                   + f" · human_present={'true' if args.human_present else 'false'}")
@@ -1333,7 +1284,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me_id}) will be closed after bind")
             if adopting is not None:
                 print(f"  ADOPTING {adopting['execution_id']}: created and ignited earlier; this run only binds it")
-            if not qp and not briefs:
+            if not is_quick and not briefs:
                 print("  briefs: [] (⚠️ none — the conductor will read no brief)")
             elif briefs:
                 print(f"  briefs: {briefs}")
@@ -1358,7 +1309,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         compacted = await move_closed_rows(wf, program)
         if compacted["moved"]:
             print(f"✅ archived {len(compacted['moved'])} closed registry row(s) at {compacted['archive']}")
-        if not qp:
+        if not is_quick:
             # MasterSpec §9.2: the root points at its one ConductorState; one line when changed or refused.
             state_line = await write_state_pointer(wf, program)
             if state_line and "(unchanged)" not in state_line:
@@ -1544,7 +1495,7 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         else:
             # ---- 3. create → verify title and model
             code, created = oc_create_session(title=title, agent=CONDUCTOR_AGENT, model=model_ref,
-                                              metadata=opencode_conductor_metadata(program=program, n=n, quick=bool(qp),
+                                              metadata=opencode_conductor_metadata(program=program, n=n, quick=is_quick,
                                                                                    target=args.target,
                                                                                    launcher=conductor_launcher(args)))
             if code != 200 or not isinstance(created, dict) or not created.get("id"):
@@ -1634,8 +1585,27 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
         seed_allocator_policy(f'[ap:{core.upper()}]')   # once per program; an existing policy is never overwritten
+        # W1-F3 §6.1.3–4: the StageConfiguration is the authority once it is live; the root's own stub is removed
+        # only through the shared exact-edit effect, and a birth that Room cannot see yet is seeded here instead.
+        sc_handle = pdata.get("stage_config_handle")
+        sc_core = ap_core(str(sc_handle)) if sc_handle else None
+        if (not is_quick and sc_core and sc_core != core.upper()
+                and pdata.get("superseded_root_policy_present")):
+            try:
+                import oc_policy
+                async with Workflowy() as wf_stub:
+                    stripped = await oc_policy.cleanup_superseded_root_stub(
+                        wf_stub, f'[ap:{core.upper()}]', str(sc_handle))
+                if stripped.get("changed"):
+                    print(f"✅ removed the superseded root policy stub; {sc_handle} is the authoritative "
+                          "StageConfiguration")
+            except Exception as error:  # noqa: BLE001 — the bind is committed; the keeper retries the stub
+                print(f"⚠️ the superseded root policy stub waits for the keeper: {transport_problem(error)}")
+        elif args.seeded and pdata.get("policy_source") != "stage_config":
+            seed_program_policy(f'[ap:{core.upper()}]', kind="quick" if is_quick else "full",
+                                root_note=note_final or root_note)
         from oc_allocator_queue import event
-        await event(f'[ap:{core.upper()}]', args, words=short, ensure=not bool(qp),
+        await event(f'[ap:{core.upper()}]', args, words=short, ensure=not is_quick,
                     resume=args.resume and not args.self_resume)
 
         # ---- 5. Retire only after the successor has bound. A failure cannot start another successor.

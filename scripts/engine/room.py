@@ -6,6 +6,7 @@ Room only selects and presents their answers; it never migrates or writes the st
 from __future__ import annotations
 
 import base64
+import copy
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
@@ -17,7 +18,7 @@ import session_card
 from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
-from .meta.views import coverage_state, format_coverage
+from .meta.views import coverage_entry, coverage_state, format_coverage
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
@@ -161,7 +162,20 @@ def _session_data(view):
             "problems": list(view.problems), "accounting_owner": view.accounting_owner,
             "turn_live": work.get("turn_live"), "settled": work.get("settled"),
             "process_kept": lifecycle.get("process_kept"), "socket_occupied": lifecycle.get("socket_occupied", True),
-            "watched_count": view.watched_count, "assessment": view.assessment}
+            "watched_count": view.watched_count, "assessment": view.assessment,
+            # W1-F2b: its own Conductor tenure row (None unless the registry binds it), the typed identity, and its
+            # typed fork source ("conductor" for a Conductor's self-fork, never promoted).
+            "tenure": dict(view.tenure) if isinstance(view.tenure, dict) else None,
+            "conductor_n": view.conductor_n, "is_conductor": bool(view.is_conductor),
+            "fork_source": view.fork_source,
+            # P3b: the card's projected display facts, strictly additive. ``context`` is deep-copied so a caller that
+            # mutates its answer never touches the cached SessionView; an OpenCode row has no card context (None).
+            "generation": view.generation,
+            "account": dict(view.account) if isinstance(view.account, dict) else None,
+            "manager_session": view.manager_session,
+            "display": dict(view.display) if isinstance(view.display, dict) else None,
+            "prompt_drift": list(view.prompt_drift) if isinstance(view.prompt_drift, (list, tuple)) else None,
+            "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None}
 
 
 def _program_data(view):
@@ -177,6 +191,7 @@ def _program_data(view):
               "state_at": current.get("state_at"), "state_source": current.get("state_source"),
               "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
               "since": current.get("since"), "page": current.get("page"),
+              "unknown_reason": reading.unknown_reason,
               "turn_live": None if reading.tenure is None or ph == "unknown" else ph in session_card.LIVE_PHASES}
     return {"program": view.handle, "name": view.name, "kind": view.kind, "status": view.status,
             "version": view.version,
@@ -187,6 +202,29 @@ def _program_data(view):
             "active_sessions": list(view.active_sessions), "open_legs": [asdict(leg) for leg in view.running],
             "counts": {"sessions": len(view.members), "tenures": len(view.tenures),
                        "open_legs": len(view.running), "active_sessions": len(view.active_sessions)}}
+
+
+def _policy_record(row: dict) -> dict:
+    """The cached policy columns of one program row in their resolved (non-SQL) vocabulary."""
+    return {"kind": row.get("kind"), "stage_config_handle": row.get("stage_config_handle"),
+            "policy_source": row.get("policy_source"), "policy": row.get("policy_json"),
+            "superseded_root_policy": int(bool(row.get("superseded_root_policy"))),
+            "policy_revision": row.get("policy_revision"), "policy_as_of": row.get("policy_as_of"),
+            "policy_coverage": row.get("policy_coverage"), "policy_last_error": row.get("policy_last_error")}
+
+
+def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> dict:
+    """The stable §5.2 Room.policy data shape, identical from the cache and a live read."""
+    error = record.get("policy_last_error")
+    if status == "stale" and error:
+        coverage = {**coverage, "workflowy": coverage_entry("stale", why=error)}
+    return {"program": program, "kind": record.get("kind"),
+            "stage_config_handle": record.get("stage_config_handle"),
+            "policy_source": record.get("policy_source"), "policy": record.get("policy"),
+            "superseded_root_policy_present": bool(record.get("superseded_root_policy")),
+            "policy_revision": record.get("policy_revision"), "policy_as_of": record.get("policy_as_of"),
+            "policy_coverage": record.get("policy_coverage"), "policy_last_error": error,
+            "observation": {"status": status, "as_of": record.get("policy_as_of"), "coverage": coverage}}
 
 
 # @beacon[
@@ -562,6 +600,76 @@ class Room:
                             error=("unknown_coverage", reading.why) if unknown else None)
 
     # @beacon[
+    #   id=engine-room@Room.policy,
+    #   slice_labels=opc-room-api,opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=The one authoritative program policy read: index-only, default cache-first with zero Workflowy HTTP on an indexed read, or explicit fresh; strictly read-only, strips allocator line caps, preserves a valid cached policy as stale across transient outages, and fails closed on an unindexed, missing or unparseable authority.,
+    # ]
+    def policy(self, program: str, *, fresh: bool = False, index_only: bool = False) -> dict:
+        """Read policy in three strictly read-only modes (cache, cold fallback, or explicit fresh)."""
+        try:
+            return self._policy(program, fresh=fresh, index_only=index_only)
+        except ValueError:
+            raise
+        except (StoreError, sqlite3.Error, OSError) as error:
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=[f"store: {error}"], error=("unknown_coverage", str(error)))
+
+    def _policy(self, program: str, *, fresh: bool, index_only: bool) -> dict:
+        _modes(fresh, index_only)
+        p = _handle(program)
+        if not fresh:
+            row = index.program(self.store, p)
+            if row is not None and row.get("policy_as_of") is not None:
+                record = _policy_record(row)
+                indexed = {"index": coverage_entry("ok")}
+                if (row.get("policy_coverage") == "stale_workflowy_unreadable"
+                        and record.get("policy") is not None):
+                    return self._policy_answer(p, record, status="stale", coverage=indexed)
+                if record.get("policy") is None:
+                    reason = (record.get("policy_last_error") or record.get("policy_coverage")
+                              or "program policy is unavailable")
+                    return self._policy_answer(p, record, status="unknown", coverage=indexed, reason=reason)
+                return self._policy_answer(p, record, status="current", coverage=indexed)
+            missing = {"kind": (row or {}).get("kind"), "policy": None, "policy_coverage": "not_indexed",
+                       "policy_last_error": "program policy is not indexed", "policy_as_of": None,
+                       "stage_config_handle": None, "policy_source": None, "policy_revision": None,
+                       "superseded_root_policy": 0}
+            if index_only:
+                return self._policy_answer(p, missing, status="unknown",
+                                           coverage={"index": coverage_entry("not_indexed")},
+                                           reason="program policy is not indexed")
+        try:
+            record = self.meta._fresh_policy(p)
+        except Exception as error:  # noqa: BLE001 — a failed read is typed coverage, never an exception
+            record = {"program": p, "kind": None, "stage_config_handle": None, "policy_source": None,
+                      "policy": None, "superseded_root_policy": 0, "policy_revision": None,
+                      "policy_coverage": "workflowy_unreadable", "policy_as_of": None,
+                      "policy_last_error": f"{type(error).__name__}: {error}"}
+        fresh_state = "silent" if record.get("policy_coverage") == "workflowy_unreadable" else "ok"
+        if fresh:
+            coverage = {"workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
+                                                    fresh=True)}
+        else:
+            coverage = {"index": coverage_entry("not_indexed"),
+                        "workflowy": coverage_entry(fresh_state, why=record.get("policy_last_error"),
+                                                    fresh=True)}
+        if record.get("policy") is None:
+            reason = (record.get("policy_last_error") or record.get("policy_coverage")
+                      or "program policy is unavailable")
+            return self._policy_answer(p, record, status="unknown", coverage=coverage, reason=reason)
+        return self._policy_answer(p, record, status="current", coverage=coverage)
+
+    def _policy_answer(self, program: str, record: dict, *, status: str, coverage: dict,
+                       reason: str | None = None) -> dict:
+        data = _policy_data(program, record, status=status, coverage=coverage)
+        stale = [reason] if status == "unknown" and reason else []
+        answer = self._answer(data=data, coverage=data["observation"]["coverage"], stale=stale,
+                              error=("unknown_coverage", reason) if status == "unknown" else None)
+        answer["ok"] = status in ("current", "stale") and record.get("policy") is not None
+        return answer
+
+    # @beacon[
     #   id=engine-room@allocator,
     #   slice_labels=opc-room-api,opc-allocator,opc-engine,
     #   kind=ast,
@@ -729,7 +837,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one prefixed session (cc-, ses_, agy-) from Meta (indexed, cold, or fresh=True) with canonical lifecycle, phase, assessment, and unknown_coverage error when lifecycle or card is unknown.,
+    #   comment=Read one prefixed session (cc-, ses_, agy-) from Meta (indexed, cold, or fresh=True) with canonical lifecycle, phase, assessment, and unknown_coverage error when lifecycle or card is unknown; a readable card whose live process outlives an unknown work phase presents its orthogonal lifecycle (open) rather than unknown.,
     # ]
     @_query
     def session(self, sid: str, *, fresh: bool = False, index_only: bool = False) -> dict:
@@ -737,6 +845,17 @@ class Room:
         view = self.meta.session(_sid(sid), fresh=fresh, index_only=index_only)
         data = _session_data(view)
         unknown = data["state"] == "unknown"
+        if unknown:
+            assessment = data.get("assessment") or {}
+            observation = assessment.get("observation") or {}
+            lifecycle = assessment.get("lifecycle") or {}
+            if (observation.get("status") == "current" and lifecycle.get("state") is None
+                    and lifecycle.get("process_state") in ("alive", "draining")):
+                # Orthogonal lifecycle: a readable live process is open even while its work coverage is unknown.
+                # session_card.lifecycle_state (W1-F3 P1) owns this rule at the source; this keeps the Room answer
+                # honest on a base where that fix has not landed.
+                data["state"] = "open"
+                unknown = False
         return self._answer(data=data, coverage=view.coverage,
                             stale=["session lifecycle or card is unknown"] if unknown else (),
                             error=("unknown_coverage", "session lifecycle is unknown") if unknown else None)
@@ -745,7 +864,7 @@ class Room:
     #   id=engine-room@Room.sessions,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
+    #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering; each page projects its own already-read rows in one batched view read (legs and close rows read grouped, never per session), so a large limit drains a whole inventory in one call. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
     # ]
     @_query
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
@@ -802,10 +921,111 @@ class Room:
             after = index.session_cursor(batch[-1])
         more = len(rows) > limit
         selected = rows[:limit]
-        views = self.meta.sessions([r["id"] for r in selected])
+        views = self.meta.sessions([r["id"] for r in selected], rows={r["id"]: r for r in selected})
         items = [_session_data(views[r["id"]]) for r in selected]
         return self._answer(items=items, coverage=coverage, more=more,
                             cursor=index.session_cursor(selected[-1]) if more else None)
+
+    # @beacon[
+    #   id=engine-room@Room.sessions_by_id,
+    #   slice_labels=opc-room-api,opc-engine,
+    #   kind=ast,
+    #   comment=Read many exact session ids in one batched view read (a display path's ids, never one session() call per id): the same canonical data session(id, index_only=True) answers, absent for an id the index does not hold.,
+    # ]
+    def sessions_by_id(self, ids) -> dict:
+        """``session(id, index_only=True)`` data for each of ``ids`` at once: ``{id: data}`` in one batched read, and
+        only ids the index holds (an absent id is the caller's to answer for). A store failure raises
+        ``StoreError``/``sqlite3.Error``: the caller's coverage decision, as ``_query``'s."""
+        wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
+        if not wanted:
+            return {}
+        rows = {}
+        for at in range(0, len(wanted), 500):
+            chunk = wanted[at:at + 500]
+            rows.update((r["id"], r) for r in index.sessions(self.store, ids=chunk))
+        views = self.meta.sessions(list(rows), rows=rows)
+        return {sid: _session_data(views[sid]) for sid in rows}
+
+    # @beacon[
+    #   id=engine-room@Room.active_conductor_blocker,
+    #   slice_labels=opc-room-api,opc-engine,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=The single active-Conductor launch guard: a total 7-rule predicate over the current open holder only, retired tenures reported as non-blocking diagnostics, unknown or non-current evidence failing closed, and an explicit block for a closed-but-socket-occupied holder.,
+    # ]
+    @_query
+    def active_conductor_blocker(self, program: str, caller_session: str | None = None, *,
+                                 fresh: bool = True, index_only: bool = False) -> dict:
+        """Whether another open Conductor currently blocks a launch: True, False, or fail-closed None."""
+        _modes(fresh, index_only)
+        p = _handle(program)
+        caller = _sid(caller_session) if caller_session is not None else None
+        prog = self.program(p, fresh=fresh, index_only=index_only)
+        holder = (prog.get("data") or {}).get("holder") or {}
+        try:
+            view = self.meta.program(p, index_only=True)
+        except NoSuchProgram:
+            view = None
+        retired = []
+        for tenure in (getattr(view, "tenures", None) or ()):
+            sid = tenure.get("session")
+            if not sid or sid == holder.get("session") or tenure.get("lifecycle_state") not in ("starting", "open"):
+                continue
+            try:
+                mine = self.holds(f"program:{p}", session=sid, index_only=True)
+            except (ValueError, NoSuchSession):
+                continue
+            if ((mine.get("data") or {}).get("ok")) is False:
+                retired.append({"session": sid, "number": tenure.get("number"),
+                                "state": tenure.get("lifecycle_state"), "phase": tenure.get("phase")})
+
+        blocked, code, reason = None, None, ""
+        sdata = None
+        if (prog.get("ok") is False or prog.get("error") is not None
+                or holder.get("status") == "unknown"):
+            blocked, code = None, "unknown_coverage"
+            reason = (holder.get("why") or (prog.get("error") or {}).get("message")
+                      or "program holder coverage is unknown")
+        elif holder.get("status") in ("no_row", "not_live", "sealed") or not holder.get("session"):
+            blocked = False
+            code = "sealed" if holder.get("status") == "sealed" else "no_open_holder"
+            reason = holder.get("why") or "no open Conductor holder"
+        elif caller is not None and holder["session"] == caller:
+            blocked, code = False, "caller_is_holder"
+            reason = f"caller {caller} is the current open Conductor holder"
+        else:
+            sess = self.session(holder["session"], fresh=fresh, index_only=index_only)
+            sdata = sess.get("data") or {}
+            assessment = sdata.get("assessment") or {}
+            obs = assessment.get("observation") or {}
+            obs_status = obs.get("status")
+            state = sdata.get("state")
+            turn_live = sdata.get("turn_live")
+            occupied = sdata.get("socket_occupied")
+            if (not sdata or obs_status != "current" or state not in ("starting", "open", "closed", "ended")
+                    or (state != "ended" and (turn_live is None or occupied is None))):
+                blocked, code = None, "holder_observation_unknown"
+                reason = (f"holder {holder['session']} observation is {obs_status or 'unknown'}"
+                          + (f": {obs['why']}" if isinstance(obs, dict) and obs.get("why") else ""))
+            elif state == "ended":
+                blocked, code = False, "holder_ended"
+                reason = f"the current holder {holder['session']} has ended"
+            elif turn_live is True or occupied is True:
+                blocked = True
+                code = "holder_turn_live" if turn_live is True else "holder_socket_occupied"
+                reason = (f"the current holder {holder['session']} is "
+                          + ("mid-turn" if turn_live is True else "holding its socket"))
+            else:
+                blocked, code = False, "holder_idle"
+                reason = f"the current holder {holder['session']} is idle and unoccupied"
+        answer = self._answer(data={"program": p, "blocked": blocked, "code": code, "reason": reason,
+                                    "holder": holder or None,
+                                    "session": sdata,
+                                    "retired_draining": retired},
+                              coverage={"index": coverage_entry("ok")},
+                              stale=[reason] if blocked is None else (),
+                              error=("unknown_coverage", reason) if blocked is None else None)
+        answer["ok"] = blocked is not None
+        return answer
 
     # @beacon[
     #   id=engine-room@Room.holds,

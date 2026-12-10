@@ -382,6 +382,12 @@ def test_a_halt_also_freezes_the_engine_keeper_and_a_default_config_lists_it(tmp
     assert 'oc-engine' in make_cfg(tmp_path).timers_system
 
 
+def test_a_halt_also_stops_the_desk_sweep_that_spawns_delivery_runs(tmp_path):
+    """The Desk's sweep spawns delivery, explain and abandoned-run work: a halt stops it too."""
+    assert 'oc-desk-sweep' in tw.DEFAULT_TIMERS['system']
+    assert 'oc-desk-sweep' in make_cfg(tmp_path).timers_system
+
+
 def test_a_halt_pauses_the_timers_that_start_agent_work(tmp_path):
     """The memory's claim writer (system) starts a seat and the fork-base warmer (user) a model turn: a halt pauses both."""
     assert 'oc-mem-claims' in tw.DEFAULT_TIMERS['system']

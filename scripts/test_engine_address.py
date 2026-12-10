@@ -386,6 +386,7 @@ def wo1_sealed_env(monkeypatch, *, state, outcome):
     assert index.session(store, COND1)["state"] == state
     seals = {"PROG01": {"outcome": outcome, "seal": "[ap:SEAL01]", "sealed_at": T0 * 1000}}
     monkeypatch.setattr(oc_seal_ledger, "latest", lambda: seals)
+    monkeypatch.setattr(oc_seal_ledger, "get", lambda core: seals.get(core))
     external = []
 
     class NoExternalIO:

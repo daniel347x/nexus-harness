@@ -296,7 +296,7 @@ class WriterSources:
 
         room = pane_room.open_room()
         try:
-            items, m_ans = pane_room.drain_sessions(room, page_size=200) if room is not None else ([], None)
+            items, m_ans = pane_room.drain_sessions(room, page_size=pane_room.DRAIN_PAGE) if room is not None else ([], None)
         finally:
             pane_room.close_room(room)
         if pane_room.drain_ok(m_ans):

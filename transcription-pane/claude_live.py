@@ -44,7 +44,7 @@ from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
 from claude_headless import errors as host_errors, rows as host_rows  # noqa: E402
 from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_status,
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
-from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
+from claude_headless.context import timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
 from claude_headless.catalog.rules import (in_window as host_in_window, is_kept as host_is_kept,
                                           LIST_WINDOW_DAYS)  # noqa: E402
@@ -119,12 +119,6 @@ def _run_project_through(source, sid, projector, *, stop=None, domain='rows'):
 # deadline instead. The envelope's continuation cursor resumes the rest.
 DRAIN_BUDGET_SECONDS = 2.0
 
-# The pane's native window scan is a bounded reverse read of the generation's raw stream
-# for the last result frame; the reported window is the CLI's own modelUsage value.
-HOST_CONTEXT_TAIL_BYTES = 16 * 1024 * 1024
-HOST_CONTEXT_CHUNK_BYTES = 256 * 1024
-HOST_WINDOW_CACHE_FILES = 8
-
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
 RECONNECT_OBSERVER_BUDGET = 60.0
@@ -170,6 +164,12 @@ class _ListRows:
             node = node[code & 15]
             code >>= 4
         return default
+
+    def __getitem__(self, key):
+        value = self.get(key)
+        if value is None:
+            raise KeyError(key)
+        return value
 
     def put(self, key, value):
         def put(node, code, depth):
@@ -276,11 +276,11 @@ def _row_newer(lookup, held, held_record=None):
 
 
 _BASE_SESSION_FIELDS = (
-    'cwd', 'workspace', 'first_launched_at', 'account', 'context_windows', 'context_target',
+    'cwd', 'workspace', 'first_launched_at', 'account', 'context_target',
     'collection_threshold_seconds', 'collected_settled_age_seconds', 'durability',
 )
 _BASE_GENERATION_FIELDS = (
-    'run_dir', 'context_generation_started_at', 'last_completed_model_call', 'context', 'choices',
+    'run_dir', 'context_generation_started_at', 'choices',
     'model', 'effort', 'actual_model', 'actual_effort',
     'setting_control_pending', 'settings_mismatch', 'controls_effective',
     'settings_unverified', 'settings_unverified_disclosure',
@@ -293,12 +293,43 @@ _BASE_GENERATION_FIELDS = (
 _STALE_CARD_CODES = frozenset(('read_unavailable', 'card1_missing', 'card_stale', 'card_pending'))
 
 
+def _valid_conductor_n(room_item) -> int | None:
+    """One Room item's Conductor number when it is a real registry number (never a bool or a stamp)."""
+    if not isinstance(room_item, dict):
+        return None
+    tenure = room_item.get('tenure')
+    for value in (room_item.get('conductor_n'),
+                  tenure.get('number') if isinstance(tenure, dict) else None):
+        if type(value) is int and 1 <= value <= 999:
+            return value
+    return None
+
+
+def _program_core(handle) -> str | None:
+    """The bare six-character core of one program handle, or None for anything else."""
+    found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', handle.strip()) if isinstance(handle, str) else None
+    return found.group(1) if found else None
+
+
+def _drain_reason(answer, error, fallback: str) -> str:
+    """One concrete reader message from a failed Room drain: its error message, the exception, or the fallback."""
+    if isinstance(answer, dict):
+        failure = answer.get('error')
+        if isinstance(failure, dict) and isinstance(failure.get('message'), str) and failure['message'].strip():
+            return failure['message']
+    if error is not None and str(error).strip():
+        return str(error)
+    return fallback
+
+
 def _card_to_record(card, base=None, *, now=None):
     """Project one card/1 into the host record shape consumed by ClaudeFacade (P3 W2.1/W2.2).
 
     Lifecycle phase, reasons and authority come strictly from card/1 and session_card (no shadow phase).
     ``base`` (the follower's held summary record for the same execution, when present) supplies only
-    complementary display/context metadata not carried by card/1 and never overrides card/1 lifecycle facts.
+    complementary generation-scoped host metadata not carried by card/1 and never overrides card/1 lifecycle
+    facts; card/1's own public account (never ``config_dir``), display, prompt drift and context displace any
+    stale base copies, and the retired window-learning fields are never carried.
     """
     if not isinstance(card, dict):
         return None
@@ -323,6 +354,19 @@ def _card_to_record(card, base=None, *, now=None):
         for key in _BASE_GENERATION_FIELDS:
             if key in base_dict:
                 out[key] = deepcopy(base_dict[key])
+
+    # Single-carrier card/1 facts win over any stale base copy: public account (never config_dir), the display
+    # fields, the neutral prompt drift, and the one context payload. The retired window-learning fields never
+    # ride along, so a base record cannot resurrect them.
+    if isinstance(card.get('account'), dict):
+        out['account'] = {key: value for key, value in card['account'].items()
+                          if key in ('label', 'identity', 'epoch')}
+    if isinstance(card.get('display'), dict):
+        for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+            if card['display'].get(key) is not None:
+                out[key] = card['display'][key]
+    out['prompt_drift'] = session_card.prompt_drift_of(card)
+    out['context'] = deepcopy(card['context']) if isinstance(card.get('context'), dict) else None
 
     identity = card.get('identity') if isinstance(card.get('identity'), dict) else {}
     labels = dict(card.get('labels')) if isinstance(card.get('labels'), dict) else {}
@@ -659,6 +703,12 @@ class ClaudeList:
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
         self.room_coverage = {}
+        self._running_program_cores: set[str] = set()  # Room programs running=True, refreshed with each program drain
+        self._room_error: str | None = None            # the last concrete lap-level Room read failure, cleared by a clean lap
+        self._programs_error: str | None = None        # the last program-drain failure, cleared only by a clean program drain
+        self._enrichment_error: str | None = None      # the last native host enrichment failure, cleared by a clean pass
+        self._enrichment_retry_at: float = -math.inf   # one bounded refill retry a minute while that error stands
+        self._room_observed_at: float | None = None    # the last successful Room observation behind the snapshot
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
@@ -877,6 +927,15 @@ class ClaudeList:
         parent = room_item.get('parent')
         if isinstance(parent, str) and parent:
             place['parent'] = parent
+        n = _valid_conductor_n(room_item)
+        if n is not None:
+            place['conductor_n'] = n
+        tenure = room_item.get('tenure')
+        if room_item.get('is_conductor') is True or (
+                isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
+            place['is_conductor'] = True
+        if isinstance(tenure, dict):
+            place['tenure'] = dict(tenure)
         return place or None
 
     def _apply_room_place(self, sid: str, room_item: dict) -> None:
@@ -895,7 +954,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._room_to_record,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
+    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; takes Room's promoted generation (a truthful 0 kept), public account, manager_session handle, display fields, neutral prompt drift and the one context payload as its only source, normalizes stamp codebook rows into host display roles, types a Conductor self-fork from Room's fork fields (fork labels, worker role, base number preserved) and never lets a non-Conductor's raw conductor role through, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
     # ]
     @staticmethod
     def _room_to_record(item: dict) -> dict:
@@ -913,14 +972,35 @@ class ClaudeList:
         recency = (float(recency_raw) if isinstance(recency_raw, (int, float))
                    and not isinstance(recency_raw, bool) else None)
         title = item.get('title') or sid
-        # Room's role can be a stamp row (IMPL.code, RECON_FALLBACK, MGR_TOOL.desk_report),
-        # not a host role. Keep only host vocabulary here; kind supplies the display fallback.
-        role = str(item.get('role') or '').lower()
+        # A Conductor's self-fork is typed by Room (fork_source), an explicit kind, or a fork lifetime class. It is
+        # never a Conductor slot: its labels keep the fork provenance and any raw wire conductor role is normalized.
+        fork_source = item.get('fork_source')
+        is_fork = (fork_source == 'conductor' or item.get('kind') == 'conductor_fork'
+                   or (item.get('kind') == 'fork' and item.get('lifetime_class') == 'conductor'))
+        excluded = (is_fork or item.get('kind') in ('fork', 'conductor_fork')
+                    or fork_source == 'conductor' or item.get('is_conductor') is False)
+        # Room's role can be a stamp row (IMPL.code, RECON_FALLBACK, MGR_TOOL.desk_report), not a host role.
+        # Keep only host vocabulary here; kind supplies the display fallback. A codebook CONDUCTOR stamp is a
+        # typed pre-sync Conductor and stays displayable, while the exact wire role 'conductor' never survives a
+        # non-Conductor or a fork.
+        raw_role = str(item.get('role') or '')
+        role = raw_role.lower()
         display_roles = ('manager', 'conductor', 'worker', 'helper', 'base')
         if role not in display_roles:
             role = item.get('kind') if item.get('kind') in display_roles else 'worker'
+        if raw_role.strip() == 'conductor' and excluded:
+            role = 'worker'
+        # Room's promoted session facts are the only source here: a typed generation (a truthful 0 stays 0), the
+        # public account keys, the display fields, the neutral drift and the one context payload. A Room that
+        # predates those keys simply carries none of them.
+        raw_gen = item.get('generation')
+        gen = raw_gen if type(raw_gen) is int and not isinstance(raw_gen, bool) else 0
+        raw_acct = item.get('account')
+        acct = ({key: value for key, value in raw_acct.items()
+                 if key in ('label', 'identity', 'epoch')}
+                if isinstance(raw_acct, dict) else {})
         out = {
-            'execution_id': sid, 'generation': 0, 'backend': 'antigravity' if is_agy else 'claude',
+            'execution_id': sid, 'generation': gen, 'backend': 'antigravity' if is_agy else 'claude',
             'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
             'role': 'Manager' if role == 'manager' else role,
             'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
@@ -930,8 +1010,42 @@ class ClaudeList:
                 ('program', item.get('program')), ('socket', item.get('socket')),
                 ('parent_seat', item.get('parent')), ('kind', item.get('kind')), ('title', title))
                 if v is not None},
-            'account': {}, '_room_state': rstate,
+            'account': acct, '_room_state': rstate,
         }
+        manager_session = item.get('manager_session')
+        if isinstance(manager_session, str) and manager_session.strip():
+            out['labels']['manager_session'] = manager_session.strip()
+        if isinstance(item.get('display'), dict):
+            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+                if item['display'].get(key) is not None:
+                    out[key] = item['display'][key]
+        out['prompt_drift'] = (list(item['prompt_drift'])
+                               if isinstance(item.get('prompt_drift'), (list, tuple)) else None)
+        out['context'] = deepcopy(item['context']) if isinstance(item.get('context'), dict) else None
+        if is_fork:
+            # Room's typed fork fields win over any host wire role: the row keeps the fork provenance and the
+            # base Conductor number below, and can never be read as a Conductor slot.
+            out['labels']['fork_source'] = 'conductor'
+            out['labels']['fork'] = True
+            out['role'] = 'worker'
+        tenure = item.get('tenure')
+        is_cond = (item.get('is_conductor') is True or (
+            isinstance(tenure, dict) and tenure.get('role') == 'conductor')
+        ) and item.get('kind') not in ('fork', 'conductor_fork') and fork_source != 'conductor'
+        n = _valid_conductor_n(item)
+        if is_cond:
+            out['role'] = 'conductor'
+            out['labels']['kind'] = 'conductor'
+            out['_room_is_conductor'] = True
+            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
+            if n is not None:
+                out['labels']['conductor_n'] = n
+                out['labels']['registry_n'] = n
+                out['_room_conductor_n'] = n
+        elif n is not None:
+            # A non-Conductor keeps its own role and only learns which Conductor it belongs to.
+            out['labels']['conductor_n'] = n
+            out['_room_conductor_n'] = n
         if rstate == 'ended':
             out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
                        own_turn='idle', state='exited', phase='gone')
@@ -963,7 +1077,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._merge_room_host,
     #   slice_labels=opc-programs,
     #   kind=ast,
-    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, and mutates no input records or follower maps.,
+    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; takes Room's typed generation, public account, manager_session handle, display fields, prompt drift and context as authoritative over a stale host record (a present-but-absent context clears the host copy), preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, never promotes a typed `conductor_fork` / `fork_source='conductor'` Room row, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
     # ]
     def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
         """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
@@ -980,6 +1094,17 @@ class ClaudeList:
         out['backend'] = base_room['backend']
         if type(out.get('generation')) is not int:
             out['generation'] = 0
+        # Room's promoted facts are authoritative over a stale or absent host record: a typed generation (never
+        # regressing a real >= 1 to 0, a truthful 0 kept), the public account keys, and — when the key is present
+        # at all — the neutral drift and the one context payload, so a card without context clears a stale host
+        # copy. A Room that predates those keys carries none and the host record stands.
+        raw_gen = room_item.get('generation')
+        if type(raw_gen) is int and not isinstance(raw_gen, bool):
+            out['generation'] = raw_gen
+        raw_acct = room_item.get('account')
+        if isinstance(raw_acct, dict):
+            out['account'] = {key: value for key, value in raw_acct.items()
+                              if key in ('label', 'identity', 'epoch')}
         labels = dict(out.get('labels') or {})
         was_fork = (labels.get('kind') == 'fork' or labels.get('fork') is True
                     or host_rec.get('kind') == 'fork')
@@ -1013,6 +1138,19 @@ class ClaudeList:
         if room_item.get('title') and not labels.get('title'):
             labels['title'] = room_item['title']
         out['labels'] = labels
+        raw_ms = room_item.get('manager_session')
+        if isinstance(raw_ms, str) and raw_ms.strip():
+            labels['manager_session'] = raw_ms.strip()
+        if isinstance(room_item.get('display'), dict):
+            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
+                if room_item['display'].get(key) is not None:
+                    out[key] = room_item['display'][key]
+        if 'prompt_drift' in room_item:
+            out['prompt_drift'] = (list(room_item['prompt_drift'])
+                                   if isinstance(room_item['prompt_drift'], (list, tuple)) else None)
+        if 'context' in room_item:
+            out['context'] = (deepcopy(room_item['context'])
+                              if isinstance(room_item['context'], dict) else None)
         out['_room_state'] = base_room['_room_state']
         lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
         out.update({key: base_room[key] for key in lifecycle})
@@ -1021,6 +1159,26 @@ class ClaudeList:
                 out[key] = base_room[key]
             else:
                 out.pop(key, None)
+        # Room's Conductor identity governs; the native wire role (Neon's stamped 'worker') never wins over it, and a
+        # typed Conductor self-fork is never promoted whatever its native record says.
+        tenure = room_item.get('tenure')
+        room_fork_source = room_item.get('fork_source')
+        room_is_cond = (room_item.get('is_conductor') is True or (
+            isinstance(tenure, dict) and tenure.get('role') == 'conductor')
+        ) and room_item.get('kind') not in ('fork', 'conductor_fork') and room_fork_source != 'conductor'
+        n = _valid_conductor_n(room_item)
+        if room_is_cond and not was_fork and labels.get('fork_source') != 'conductor':
+            out['role'] = 'conductor'
+            labels['kind'] = 'conductor'
+            out['_room_is_conductor'] = True
+            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
+            if n is not None:
+                labels['conductor_n'] = n
+                labels['registry_n'] = n
+                out['_room_conductor_n'] = n
+        elif n is not None:
+            out['_room_conductor_n'] = n
+            labels.setdefault('conductor_n', n)
         return out
 
     # @beacon[
@@ -1167,7 +1325,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both one-page drains (pane_room.DRAIN_PAGE rows, never 20-row pages) before changing publication, drains the running-program set beside the inventory, enriches through native selectors and records any native enrichment failure for the observation (a clean pass clears it), then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and marks its observation stale, a clean inventory clears the lap-level error, a failed or duplicate-cursor program drain retains the prior running cores and is reported apart from a Room read failure, and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1176,6 +1334,7 @@ class ClaudeList:
             room = pane_room.open_room()
             if room is None:
                 if self.room_store_id is not None:
+                    self._room_error = 'established Room store unavailable'
                     raise ReaderError(502, 'read-failure', 'established Room store unavailable')
             else:
                 store_id = pane_room.store_identity()
@@ -1188,23 +1347,44 @@ class ClaudeList:
                             and isinstance((probe.get('data') or {}).get('head'), int)
                             and not isinstance((probe.get('data') or {}).get('head'), bool))
                 try:
-                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=20)
+                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     cc_items, cc_ans = [], None
                 try:
-                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=20)
+                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     agy_items, agy_ans = [], None
                 if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                    self._room_error = 'Room inventory drain failed'
                     raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                # The inventory succeeded: this fill's lap-level Room read is clean even if the program drain below fails.
+                self._room_error = None
+                try:
+                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
+                except pane_room.ROOM_READ_ERRORS as error:
+                    # A program-drain failure never aborts a full fill: the prior running set stays and the
+                    # observation reports stale until a later drain succeeds.
+                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
+                else:
+                    if (pane_room.drain_ok(prog_ans)
+                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                        self._running_program_cores = {
+                            core for item in prog_items if isinstance(item, dict)
+                            and (core := _program_core(item.get('program')))}
+                        self._programs_error = None
+                        self._room_observed_at = float(self.clock())
+                    else:
+                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
+                enrichment_errors: list[str] = []
                 try:
                     for r in self._read('list', summary=True, role='Manager'):
                         if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                             host_by_id[r['execution_id']] = r
-                except ReaderError:
+                except ReaderError as error:
+                    enrichment_errors.append(f'native host enrichment failed: {error}')
                     self._host_error = None
                 covered = {'Manager'}
                 settings = self.facade.universe.settings
@@ -1221,7 +1401,8 @@ class ClaudeList:
                             if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                                 host_by_id[r['execution_id']] = r
                         covered.add(view)
-                    except ReaderError:
+                    except ReaderError as error:
+                        enrichment_errors.append(f'native host enrichment failed: {error}')
                         self._host_error = None
                 if self._agy_enabled():
                     try:
@@ -1232,7 +1413,8 @@ class ClaudeList:
                                     norm = normalize_agy_record(r)
                                     if isinstance(norm.get('execution_id'), str):
                                         host_by_id[norm['execution_id']] = norm
-                    except ReaderError:
+                    except ReaderError as error:
+                        enrichment_errors.append(f'native host enrichment failed: {error}')
                         self._host_error = None
                     for item in agy_items:
                         sid = item.get('id')
@@ -1242,9 +1424,13 @@ class ClaudeList:
                             for norm in self._agy_select_one(sid):
                                 if isinstance(norm.get('execution_id'), str):
                                     host_by_id[norm['execution_id']] = norm
-                        except ReaderError:
+                        except ReaderError as error:
+                            enrichment_errors.append(f'native host enrichment failed: {error}')
                             self._host_error = None
                             break
+                # Room-owned rows publish regardless; a native enrichment outage is named in the observation and
+                # clears on the next fully clean pass, so a transient host restart never latches the feed stale.
+                self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
 
                 reset = reset or (self.room_store_id is not None and store_id != self.room_store_id)
                 if reset:
@@ -1271,6 +1457,7 @@ class ClaudeList:
                 self.room_store_id = store_id
                 self.room_cursor = int(probe['data']['head'])
                 self.room_coverage = dict(cc_ans.get('coverage') or {})
+                self._room_observed_at = float(self.clock())
                 touched.update(previous)
                 return
         finally:
@@ -1360,7 +1547,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._membership,
     #   slice_labels=opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Close views over canonical projected evidence and Room program or exact session edges; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
+    #   comment=Close views over canonical projected evidence and Room program or exact session edges, admitting every running Room program's sessions into week whatever their age; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
     # ]
     def _membership(self, views, touched, force, *, room_full_fill=False):
         """Close program and parent edges without caching failed Room reads as covered."""
@@ -1370,6 +1557,10 @@ class ClaudeList:
             other = f.universe._rows['opencode']
             idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
         settings = f.universe.settings
+        running_cores = set(self._running_program_cores) | {
+            core for item in self._room_items.values()
+            if isinstance(item, dict) and item.get('turn_live') is True
+            and (core := _program_core(item.get('program')))}
         other_input = (id(other), int(now // 60))
         if self.other_input != other_input:
             # Activity timestamps moving inside the same window do not change
@@ -1381,7 +1572,8 @@ class ClaudeList:
             self.other_signature = tuple(sorted(by_key.items()))
             self.other_input = other_input
         inputs = (frozenset(pins), frozenset(ledger), self.other_signature, id(idle_cc), id(idle_oc),
-                  frozenset(views), int(now // 60), self.health.get('list_window_days'))
+                  frozenset(views), int(now // 60), self.health.get('list_window_days'),
+                  frozenset(running_cores))
         changed = force or inputs != self.inputs
         new_signatures = {}
         for execution in touched:
@@ -1392,7 +1584,8 @@ class ClaudeList:
             signature = (r['program'], r['parent_key'], r['manager'], r['live'],
                          r['last_at'] >= (now - settings.view_window_days * 86400) * 1000,
                          r['last_at'] >= (now - settings.view_wide_window_days * 86400) * 1000,
-                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])))
+                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])),
+                          r['program'] in running_cores)
             changed |= signature != self.signatures.get(execution)
             new_signatures[execution] = signature
         if not changed:
@@ -1410,6 +1603,8 @@ class ClaudeList:
         wanted_ids = {view: set(pinned_ids) for view in window_views}
         wanted_cores = {view: {key[len('program:'):] for key in pins if key.startswith('program:')}
                         for view in window_views}
+        if 'week' in wanted_cores:
+            wanted_cores['week'].update(running_cores)
         requested_ids = set(self.ids)
         requested_programs = set(self.programs)
         from universe import universe, unit_keys
@@ -1423,6 +1618,8 @@ class ClaudeList:
                 cc, oc = (*evidence, *idle_cc), (*other, *idle_oc)
                 assignments[view] = unit_keys((*cc, *oc))
                 selected[view] = universe(view, now * 1000, cc, oc, ledger, pins, settings=settings)
+                if view == 'week' and running_cores:
+                    selected[view] = selected[view] | {f'program:{core}' for core in running_cores}
                 wanted_cores[view].update(unit[len('program:'):] for unit in selected[view]
                                           if unit.startswith('program:'))
                 wanted_ids[view].update(r['parent_key'].split(':', 1)[1] for r in evidence
@@ -1581,13 +1778,6 @@ class ClaudeList:
         todo.update(k for k in set(successors) | set(self.successors)
                     if successors.get(k) != self.successors.get(k) and k in admitted)
         self.successors = successors
-        known = dict(getattr(f.history, 'known_windows', {}))
-        f._learn_windows(self.rows[k] for k in todo if k in self.rows)
-        learned = {model for model, window in getattr(f.history, 'known_windows', {}).items()
-                   if known.get(model) != window}
-        if learned:
-            todo.update(k for k in admitted if k in self.rows and
-                        (self.rows[k].get('last_completed_model_call') or {}).get('model') in learned)
         if not self._places_complete and todo:
             legacy_todo = [k for k in todo if k in self.rows and not self._is_room_provenance(k)]
             if legacy_todo:
@@ -1818,6 +2008,20 @@ class ClaudeList:
                                 seed_version = ver
                     if seed_identity is not None:
                         self.card_cursor['engine'] = {'identity': seed_identity, 'version': seed_version}
+                if store_name == 'antigravity':
+                    # W1-F3 P7: no Neon host-summary changes poll; each watched card is read exactly.
+                    for sid in store_ids:
+                        card = seat_turn.card(sid, fresh_if_stale=False)
+                        if 'not_found' not in (card.get('unknown') or ()):
+                            self._store_card(sid, card, force=True)
+                            version = _card_version(card)
+                            if version is not None:
+                                store = card.get('store')
+                                self.card_cursor['antigravity'] = {
+                                    'store': store.get('identity') if isinstance(store, dict) else store,
+                                    'version': version}
+                        recovering.discard(sid)
+                    continue
                 client.last_error = None
                 sub_cursor = {store_name: dict(self.card_cursor[store_name])} if store_name in self.card_cursor else {}
                 # Call seat_turn.changes per store so it runs synchronously on this thread (ContextVar preserved).
@@ -1868,7 +2072,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes and bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A successful coverage read stamps the observation time and the once-a-minute program drain keeps the running set current, retaining the prior cores on failure and never adding a second full inventory fill. A failed changed-session reconcile holds the cursor and names its concrete reason for the observation (cleared by the next clean lap), and a standing native-enrichment error earns one bounded refill retry a minute. A lap carrying any cc-/agy- event, including a coalesced session.context or a same-tx seat.ended, reloads that session's Room row and re-merges its single-carrier context with zero refill and zero host-summary poll. Preserve unknown lifecycle recovery reset refills degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -1888,6 +2092,7 @@ class ClaudeList:
                     room = pane_room.open_room()
                     if room is None:
                         if self.room_store_id is not None:
+                            self._room_error = 'established Room store unavailable'
                             raise ReaderError(502, 'read-failure', 'established Room store unavailable')
                         is_room = False
                     else:
@@ -1900,25 +2105,35 @@ class ClaudeList:
                         refill = (self.snapshot is None or self.room_cursor is None or reset_store)
                         if not refill and (views - self.loaded):
                             refill = True
+                        if (not refill and self._enrichment_error is not None
+                                and now - self._enrichment_retry_at >= 60):
+                            # One bounded retry a minute while native enrichment is down: a recovered host
+                            # re-enriches and clears the observation; a still-down one cannot fill-storm.
+                            refill = True
+                            self._enrichment_retry_at = now
                         force = refill
                         lap_feed = {}
                         changed_sessions, changed_programs, removed_sessions = set(), set(), set()
                         pending_cursor = self.room_cursor
                         reconcile_ok = True
+                        reconcile_error = None
                         if not refill:
                             since = self.room_cursor
                             while True:
                                 try:
                                     ans = room.changes(since=since, limit=100)
                                 except pane_room.ROOM_READ_ERRORS as error:
+                                    self._room_error = 'Room changes drain failed'
                                     raise ReaderError(502, 'read-failure', 'Room changes drain failed') from error
                                 if (not pane_room.drain_ok(ans)
                                         or (ans.get('coverage') or {}).get('store') == 'silent'
                                         or not isinstance(ans.get('data'), dict)):
+                                    self._room_error = 'Room changes drain failed'
                                     raise ReaderError(502, 'read-failure', 'Room changes drain failed')
                                 data = ans['data']
                                 head = data.get('head')
                                 if type(head) is not int:
+                                    self._room_error = 'Room changes returned invalid head'
                                     raise ReaderError(502, 'read-failure', 'Room changes returned invalid head')
                                 if data.get('reset') is True or head < since:
                                     refill = True
@@ -1937,14 +2152,17 @@ class ClaudeList:
                                 next_int = None
                                 if next_cur is not None:
                                     if isinstance(next_cur, bool):
+                                        self._room_error = 'Room changes returned invalid cursor'
                                         raise ReaderError(502, 'read-failure', 'Room changes returned invalid cursor')
                                     try:
                                         next_int = int(next_cur)
                                     except (TypeError, ValueError) as error:
+                                        self._room_error = 'Room changes returned invalid cursor'
                                         raise ReaderError(
                                             502, 'read-failure', 'Room changes returned invalid cursor') from error
                                 if ans.get('has_more'):
                                     if next_int is None or next_int <= since:
+                                        self._room_error = 'Room changes cursor did not advance'
                                         raise ReaderError(
                                             502, 'read-failure', 'Room changes cursor did not advance')
                                     since = pending_cursor = next_int
@@ -1962,6 +2180,30 @@ class ClaudeList:
                                             if pane_room.drain_ok(coverage_answer) else {})
                                 if coverage.get('store') == 'silent':
                                     coverage = {}  # a failed coverage read is unknown, not a failed event drain
+                                if (pane_room.drain_ok(coverage_answer)
+                                        and (coverage_answer.get('coverage') or {}).get('store') != 'silent'):
+                                    self._room_observed_at = float(self.clock())
+                                    self._room_error = None  # this lap's Room reads are clean: recover at once
+                                else:
+                                    self._room_error = 'Room coverage read failed'
+                                if self.minute != int(now // 60):
+                                    # Once a minute, not every one-second lap. Refill laps skip this: _fill
+                                    # has just drained the running programs, and this lap never does a second fill.
+                                    try:
+                                        prog_items, prog_ans = pane_room.drain_programs(
+                                            room, running=True, page_size=200)
+                                    except pane_room.ROOM_READ_ERRORS as error:
+                                        self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
+                                    else:
+                                        if (pane_room.drain_ok(prog_ans)
+                                                and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                                            self._running_program_cores = {
+                                                core for item in prog_items if isinstance(item, dict)
+                                                and (core := _program_core(item.get('program')))}
+                                            self._programs_error = None
+                                        else:
+                                            self._programs_error = _drain_reason(
+                                                prog_ans, None, 'Room programs drain failed')
                                 for sid, held in tuple(self.rows.items()):
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                     current = coverage.get(backend, 'unknown')
@@ -1980,8 +2222,10 @@ class ClaudeList:
                                     try:
                                         p_data, p_items, p_ans = pane_room.drain_program_sessions(
                                             room, prog, page_size=200, index_only=True)
-                                    except pane_room.ROOM_READ_ERRORS:
+                                    except pane_room.ROOM_READ_ERRORS as error:
                                         reconcile_ok = False
+                                        reconcile_error = reconcile_error or (
+                                            f'Room program sessions read failed for {prog}: {error}')
                                         continue
                                     if (pane_room.drain_ok(p_ans)
                                             and (p_ans.get('coverage') or {}).get('store') != 'silent'):
@@ -1999,11 +2243,15 @@ class ClaudeList:
                                     elif not (isinstance(p_ans, dict)
                                               and (p_ans.get('error') or {}).get('code') == 'not_found'):
                                         reconcile_ok = False
+                                        reconcile_error = reconcile_error or (
+                                            f'Room program sessions read failed for {prog}')
                                 for sid in sorted(changed_sessions):
                                     try:
                                         res = room.session(sid, index_only=True)
-                                    except pane_room.ROOM_READ_ERRORS:
+                                    except pane_room.ROOM_READ_ERRORS as error:
                                         reconcile_ok = False
+                                        reconcile_error = reconcile_error or (
+                                            f'Room session read failed for {sid}: {error}')
                                         continue
                                     cov = (res.get('coverage')
                                            if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
@@ -2046,6 +2294,12 @@ class ClaudeList:
                                             self.manager_selection.discard(sid)
                                     else:
                                         reconcile_ok = False
+                                        reconcile_error = reconcile_error or (f'Room session read failed for {sid}')
+                                if not reconcile_ok and reconcile_error:
+                                    # A failed changed-session reconcile holds the cursor back and names its concrete
+                                    # reason for this lap's observation; the next clean lap clears it at the coverage read.
+                                    parts = [p for p in (self._room_error, reconcile_error) if p]
+                                    self._room_error = '; '.join(dict.fromkeys(parts))
                 finally:
                     pane_room.close_room(room)
                     room = None
@@ -2445,6 +2699,42 @@ class ClaudeList:
             return row
         return entry.row
 
+    def _observation(self, snapshot):
+        """Honest endpoint observation: this App's backends only, with every degraded state named, never hidden."""
+        host_st = self.host_status(snapshot)
+        coverage = {}
+        for backend in ('claude', 'antigravity'):
+            entry = self.room_coverage.get(backend)
+            if isinstance(entry, dict):
+                state = entry.get('state')
+            else:
+                state = entry
+            coverage[backend] = str(state) if state else 'unknown'
+        observed = self._room_observed_at
+        if observed is None:
+            rows_as_of = snapshot.host.get('rowsAsOf') if isinstance(snapshot.host, dict) else None
+            observed = rows_as_of if rows_as_of is not None else self.clock()
+        reasons = [f'{backend}: {coverage[backend]}'
+                   for backend in ('claude', 'antigravity') if coverage[backend] != 'ok']
+        room_errors = [e for e in (self._room_error, self._programs_error, self._enrichment_error)
+                       if isinstance(e, str) and e.strip()]
+        reasons.extend(room_errors)
+        if host_st.get('state') in ('stalled', 'not-answering', 'error'):
+            reasons.append(f"host: {host_st['state']}")
+        reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
+        has_rows = next(iter(snapshot.records.items()), None) is not None
+        if (coverage['claude'] == 'ok' and coverage['antigravity'] == 'ok'
+                and not room_errors
+                and host_st.get('state') not in ('stalled', 'not-answering', 'error')):
+            status = 'current'
+        elif not has_rows and (room_errors or (
+                coverage['claude'] in ('silent', 'unknown')
+                and coverage['antigravity'] in ('silent', 'unknown'))):
+            status = 'unknown'
+        else:
+            status = 'stale'
+        return {'status': status, 'asOf': float(observed), 'coverage': coverage, 'reasons': reasons}
+
     def _envelope(self, snapshot, view, **fields):
         settings = self.facade.universe.settings
         window = (settings.view_window_days if view == 'week' else settings.view_wide_window_days
@@ -2453,7 +2743,7 @@ class ClaudeList:
         return envelope(diagnostics=[], listWindowDays=window,
                         hostLoad={k: load.get(k) for k in ('rows_behind_sets', 'loop_lag_ms_max_60s')}
                         if isinstance(load, dict) else None,
-                        host=self.host_status(snapshot), **fields)
+                        host=self.host_status(snapshot), observation=self._observation(snapshot), **fields)
 
     def _full(self, snapshot, view, workspace, cursor=None):
         observation = snapshot  # current host facts remain independent of a pinned row version
@@ -2668,7 +2958,7 @@ def _agy_url_epoch(raw_epoch):
 #   id=opc-pane@host_row_fields,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch; never selector guesses login paths hashes or credentials.,
+#   comment=Pure host-summary display fields shared by live inventory (Claude and Antigravity) and History including the generation's actual public account label/email/epoch and the manager_session handle in either numeric Manager-Session or [ap:...] form; never selector guesses login paths hashes or credentials.,
 # ]
 def host_row_fields(record, placed=None) -> dict:
     """Project record-derived sidebar fields and the generation's actual public login from a host summary.
@@ -2700,7 +2990,8 @@ def host_row_fields(record, placed=None) -> dict:
         fields['lineage'] = lineage
     if isinstance(record.get('socket'), str) and len(record['socket']) <= 128:
         fields['socket'] = record['socket']
-    if isinstance(labels.get('manager_session'), str) and re.fullmatch(r'[0-9]{1,6}(?:-[a-z])?', labels['manager_session']):
+    if isinstance(labels.get('manager_session'), str) and re.fullmatch(
+            r'(?:[0-9]{1,6}(?:-[a-z])?|\[ap:[A-Za-z0-9]{4,16}\])', labels['manager_session']):
         fields['managerSession'] = labels['manager_session']
     from engine.meta.rules import fork_boundary_epoch
     fork_at = fork_boundary_epoch(record)
@@ -3139,7 +3430,6 @@ class ClaudeFacade:
         self.lock = self.control_lock  # compatibility seam: the Send/target lane, not history
         self.handles, self.reverse, self.indexes = OrderedDict(), {}, OrderedDict()
         self.evictable_handles = OrderedDict()
-        self.window_cache = OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
         self.summary_limit = summary_limit
         # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
@@ -3567,7 +3857,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._display_role,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Sidebar role badge and grouping from the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
+    #   comment=Sidebar role badge and grouping from Room's Conductor identity first, then the host registry role refined by the oc_* seat labels (Conductor fork, quick worker, helper); a name mentioning a Manager Session never makes a session a Manager. Display only.,
     # ]
     @staticmethod
     def _display_role(record):
@@ -3581,6 +3871,8 @@ class ClaudeFacade:
         role = str(record.get('role') or '').lower()
         if labels.get('fork_source') == 'conductor':
             return 'conductor-fork'
+        if record.get('_room_is_conductor') is True:
+            return 'conductor'
         if role == 'manager':
             return 'manager'
         if role == 'conductor' or labels.get('kind') == 'conductor':
@@ -3607,7 +3899,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._lineage,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; the title prefix is only the fallback when neither Meta nor the labels give a number. Display only.,
+    #   comment=The sidebar tree's edge data for one host record: each of the tree's three facts (program core, Conductor number, parent) is Meta's answer where it has a value (placed: oc_meta.places, spec VXED27 §5 M13), else the immutable launch labels' reading (the parent by Meta's rule, rules.started_by over Meta's Claude adapter: a Conductor's launcher, a helper's lead, then the Conductor its start named), field by field, so a session Meta indexes but cannot place keeps its labels' place and never leaves the tree; the rest from the labels (Conductor id, helper's lead, seat role, quick/full, Manager Session, a Conductor's launched_by). A Room Conductor (placed.is_conductor or _room_is_conductor, never a fork) keeps kind conductor and its Room registry number over a stale launch label. A freestanding quick worker or helper (labels quick, no program) gets the same edges without a program. A Conductor fork (fork_source conductor) is marked conductorFork, never a Conductor slot. Malformed values drop out; a number is Meta's or the typed launch labels', never parsed from a title. Display only.,
     # ]
     @staticmethod
     def _lineage(record, placed=None):
@@ -3619,8 +3911,8 @@ class ClaudeFacade:
         where it has a well-formed value; every other field, and each of the three Meta leaves empty, comes from labels
         the oc_* scripts stamp at launch (immutable), the parent by Meta's own rule (``rules.started_by``), so a
         session Meta indexes but cannot place stays where its labels put it. A value of the wrong shape is dropped,
-        never guessed. The `[ap:CORE]-NNN` title prefix is read only when no number was given, and never for a
-        Conductor fork, which sits beneath its base by its stamped conductor_n and conductor_id."""
+        never guessed. A number is Meta's or the typed launch labels', never parsed from a title; a Conductor fork
+        sits beneath its base by its stamped conductor_n and conductor_id."""
         from engine.meta.rules import session_of, started_by  # Meta's Claude adapter and its "who started it" rule
         labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
         placed = placed if isinstance(placed, dict) else {}
@@ -3638,8 +3930,10 @@ class ClaudeFacade:
                 return None
             core = None
         fork = labels.get('fork_source') == 'conductor'   # a Conductor's fork of itself: the Conductor at work
+        is_conductor = (not fork) and (placed.get('is_conductor') is True
+                                       or record.get('_room_is_conductor') is True or role == 'conductor')
         kind = labels.get('kind') if labels.get('kind') in ('conductor', 'seat', 'worker', 'helper') else None
-        kind = 'seat' if fork else 'conductor' if role == 'conductor' else 'helper' if role == 'helper' else kind or 'seat'
+        kind = 'seat' if fork else 'conductor' if is_conductor else 'helper' if role == 'helper' else kind or 'seat'
         lineage = {'program': core, 'kind': kind} if core else {'kind': kind}
         if fork:
             lineage['conductorFork'] = True
@@ -3648,10 +3942,15 @@ class ClaudeFacade:
             return value if type(value) is int and 1 <= value <= 999 else None
 
         title = labels.get('title') if isinstance(labels.get('title'), str) and len(labels['title']) <= 4096 else None
-        # Field by field: Meta's number where it has one, else the typed launch labels (never parsed from title).
+        # Field by field: Meta's or Room's number where it has one, else the typed launch labels (never parsed from
+        # title); a Room Conductor's own number wins over a stale launch label.
         n = number(placed.get('conductor_n'))
         if n is None:
+            n = number(record.get('_room_conductor_n'))
+        if n is None:
             n = number(labels.get('registry_n') if kind == 'conductor' else labels.get('conductor_n'))
+        if n is None and kind == 'conductor':
+            n = number(labels.get('conductor_n'))
         if n is not None:
             lineage['conductorN'] = n
         parent = placed.get('parent')            # Meta's parent where it has one, else the labels' by Meta's rule
@@ -4407,44 +4706,20 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._row_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): this generation's host-recorded last completed call (input + cache) over its recorded or already-learned window, from the inventory record in hand; never a transcript or stream read, so a closed Manager's figure is only what the host still holds.,
+    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): the ONE card/1.context / Room._session_data context payload for both Claude and Neon, measured occupancy over its reported window, or nothing at all when the state is unknown, pruned or unmeasured; never a host call, a learned window, a raw stream or a transcript read.,
     # ]
     def _row_context(self, record):
-        """{tokens, window, at} from the record's own last completed model call, else None."""
-        if execution_backend(record.get('execution_id'), record) == 'antigravity':
-            ctx = record.get('context')
-            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
-                window = ctx.get('reported_window')
-                return {'tokens': ctx['occupancy'],
-                        'window': window if type(window) is int and window > 0 else None,
-                        'at': timestamp_seconds(ctx.get('source_timestamp')) or ctx.get('as_of')}
+        """{tokens, window, at} from single-carrier card/1.context / Room._session_data['context'], else None."""
+        ctx = record.get('context') if isinstance(record, dict) else None
+        if not isinstance(ctx, dict) or ctx.get('state') != 'measured':
             return None
-        call = record.get('last_completed_model_call')
-        if not isinstance(call, dict) or call.get('generation') != record.get('generation'):
+        used = ctx.get('occupancy_tokens')
+        if type(used) is not int or isinstance(used, bool) or used < 0:
             return None
-        used = context_input_tokens(call.get('usage'))
-        if used is None:
-            return None
-        model = call.get('model')
-        windows = record.get('context_windows') if isinstance(record.get('context_windows'), dict) else {}
-        window = windows.get(model)
-        if not (type(window) is int and window > 0):
-            known = getattr(self.history, 'known_windows', None)
-            window = known.get(model) if isinstance(known, dict) else None
-        return {'tokens': used, 'window': window if type(window) is int and window > 0 else None,
-                'at': timestamp_seconds(call.get('measured_at'))}
-
-    def _learn_windows(self, records):
-        """Remember each model's CLI-reported context window from host records (display only)."""
-        known = getattr(self.history, 'known_windows', None)
-        if not isinstance(known, dict):
-            return
-        for record in records:
-            windows = record.get('context_windows') if isinstance(record, dict) else None
-            if isinstance(windows, dict):
-                for model, window in windows.items():
-                    if isinstance(model, str) and len(model) <= 128 and type(window) is int and window > 0:
-                        known[model] = window
+        window = ctx.get('window_tokens')
+        return {'tokens': used,
+                'window': window if type(window) is int and not isinstance(window, bool) and window > 0 else None,
+                'at': timestamp_seconds(ctx.get('measured_at'))}
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade._order_records,
@@ -5071,8 +5346,6 @@ class ClaudeFacade:
             return None
         return total
 
-    # Bounded LRU of native window scans: (uuid, run_dir) -> (stdout signature, {model: window}).
-
     @staticmethod
     def _host_generation_cutoff(state):
         """The exact start of a host session's current generation.
@@ -5095,149 +5368,50 @@ class ClaudeFacade:
             return None
         return float(created) if created > 0 else None
 
-    @staticmethod
-    def _scan_result_windows(path, size):
-        """Bounded reverse scan of one raw stream for its latest result frame's windows."""
-        floor = max(0, size - HOST_CONTEXT_TAIL_BYTES)
-        base, buffer = size, b""
-        try:
-            with path.open("rb") as stream:
-                while True:
-                    candidates = buffer.split(b"\n")[:-1]
-                    for index in range(len(candidates) - 1, (-1 if base == 0 else 0) - 1, -1):
-                        line = candidates[index]
-                        if b'"modelUsage"' not in line:
-                            continue
-                        try:
-                            frame = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue
-                        if not isinstance(frame, dict) or frame.get("type") != "result":
-                            continue
-                        usage = frame.get("modelUsage")
-                        if not isinstance(usage, dict):
-                            continue
-                        windows = {}
-                        for model, detail in usage.items():
-                            window = detail.get("contextWindow") if isinstance(detail, dict) else None
-                            if isinstance(model, str) and type(window) is int and window > 0:
-                                windows[model] = window
-                        if windows:
-                            return windows
-                    if base <= floor:
-                        return None
-                    new_base = max(floor, base - HOST_CONTEXT_CHUNK_BYTES)
-                    stream.seek(new_base)
-                    chunk = stream.read(base - new_base)
-                    if not chunk:
-                        return None
-                    buffer = chunk + buffer
-                    base = new_base
-        except OSError:
-            return None
-
-    def _host_context_windows(self, state):
-        """The CLI's own reported context window per model, from the raw stream's result tail.
-
-        `modelUsage[model].contextWindow` is the actual window; a bounded reverse scan of
-        the current generation's stdout is read-only and stat-cached. Unknown (None) beats
-        an assumed 1M — the pane still shows measured tokens without a window. This
-        facade's cache uses short maps sections; the file scan stays outside them.
-        """
-        run_dir = state.get("run_dir") if isinstance(state, dict) else None
-        uuid = state.get("native_uuid") if isinstance(state, dict) else None
-        if not isinstance(run_dir, str) or not run_dir.startswith("/") or not isinstance(uuid, str):
-            return None
-        path = Path(run_dir) / "stdout.bin"
-        try:
-            st = os.stat(path)
-        except OSError:
-            return None
-        signature = (st.st_ino, st.st_size, st.st_mtime_ns)
-        key = (uuid, run_dir)
-        with self.maps_lock:
-            cached = self.window_cache.get(key)
-            if cached is not None and cached[0] == signature:
-                self.window_cache.move_to_end(key)
-                return cached[1]
-        windows = self._scan_result_windows(path, st.st_size)
-        with self.maps_lock:
-            self.window_cache[key] = (signature, windows)
-            self.window_cache.move_to_end(key)
-            while len(self.window_cache) > HOST_WINDOW_CACHE_FILES:
-                self.window_cache.popitem(last=False)
-        return windows
-
     # @beacon[
     #   id=opc-pane@ClaudeFacade.host_context_readout,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Host context for the pane: matching-generation host call first, else a bounded cutoff-checked native transcript read with the CLI's own modelUsage window; rides the first events page.,
+    #   comment=The pane's contextReadout from the ONE card/1.context / Room._session_data context payload for both Claude and Neon: a measured call for the current generation, or an honest unknown carrying the recorded window, reason and source; never a host call, a learned window, a raw stream or a transcript read; rides the first events page.,
     # ]
     def _host_context_readout(self, state, generation):
-        """The last completed model call for a host session: matching-generation snapshot first.
-
-        A host-recorded call for THIS generation is exact, so it wins outright. Otherwise the
-        native transcript is read through the shared bounded witness scan, cut off at the
-        exact generation start; a call from a previous generation is never borrowed, and an
-        unknown cutoff refuses rather than guesses. The window prefers the host-recorded
-        `context_windows`, else the CLI's own modelUsage value from the raw stream's result
-        tail. The figure arrives with the first page, independent of the durable-feed index.
-        """
-        if execution_backend(state.get('execution_id'), state) == 'antigravity':
-            ctx = state.get('context') if isinstance(state.get('context'), dict) else None
-            window = ctx.get('reported_window') if isinstance(ctx, dict) else None
-            window_tokens = window if type(window) is int and window > 0 else None
-            if isinstance(ctx, dict) and ctx.get('ok') is True and type(ctx.get('occupancy')) is int:
-                measured_at = timestamp_seconds(ctx.get('source_timestamp'))
-                if measured_at is None and type(ctx.get('as_of')) in (int, float):
-                    measured_at = float(ctx['as_of'])
-                inv = ctx.get('invocation') if isinstance(ctx.get('invocation'), dict) else {}
-                out = {
-                    'state': 'measured',
-                    'occupancy_tokens': ctx['occupancy'],
-                    'window_tokens': window_tokens,
-                    'measured_at': measured_at,
-                    'model': inv.get('model') or state.get('model'),
-                    'source': 'antigravity native invocation',
-                }
-                if isinstance(ctx.get('planning_reference'), dict):
-                    out['planning_reference'] = ctx['planning_reference']
-                if isinstance(ctx.get('advisory'), dict):
-                    out['advisory'] = ctx['advisory']
-                return out
-            return {
-                'state': 'unknown',
-                'occupancy_tokens': None,
+        """Single-carrier contextReadout from card/1.context / Room._session_data['context'] (Claude & Neon)."""
+        is_agy = execution_backend(state.get('execution_id'), state) == 'antigravity'
+        default_source = 'neon_host' if is_agy else 'claude_host'
+        ctx = state.get('context') if isinstance(state, dict) and isinstance(state.get('context'), dict) else None
+        raw_win = ctx.get('window_tokens') if ctx else None
+        window_tokens = raw_win if type(raw_win) is int and not isinstance(raw_win, bool) and raw_win > 0 else None
+        if (ctx is not None and ctx.get('state') == 'measured'
+                and type(ctx.get('occupancy_tokens')) is int and not isinstance(ctx.get('occupancy_tokens'), bool)
+                and (ctx.get('generation') is None or generation is None or ctx.get('generation') == generation)):
+            out = {
+                'state': 'measured',
+                'occupancy_tokens': ctx['occupancy_tokens'],
                 'window_tokens': window_tokens,
-                'reason': (ctx.get('reason') if isinstance(ctx, dict) and isinstance(ctx.get('reason'), str)
-                           else 'no completed native invocation yet'),
-                'source': 'antigravity native invocation',
+                'measured_at': timestamp_seconds(ctx.get('measured_at')),
+                'model': ctx.get('model'),
+                'message_id': ctx.get('message_id'),
+                'source': ctx.get('source') or default_source,
             }
-        record = {key: state.get(key) for key in ("execution_id", "generation", "role", "context_target")}
-        record["native_uuid"] = state.get("native_uuid")
-        windows = state.get("context_windows") if isinstance(state.get("context_windows"), dict) else None
-        try:
-            call = state.get("last_completed_model_call")
-            if not windows or (isinstance(call, dict) and call.get("model") not in windows):
-                observed = self._host_context_windows(state)
-                windows = {**(windows or {}), **(observed or {})} or None
-            if (isinstance(call, dict) and call.get("generation") == generation
-                    and isinstance(call.get("usage"), dict) and call["usage"]):
-                return self.history.context_report(
-                    call["usage"], call.get("measured_at"), record=record,
-                    source=call.get("source") or "host completed model call", windows=windows,
-                    model=call.get("model"), message_id=call.get("message_id"))
-            cutoff = self._host_generation_cutoff(state)
-            if cutoff is None:
-                return self.history._context_unavailable(
-                    record, "native-transcript",
-                    "no matching-generation host call and the generation cutoff is unknown")
-            return self.history.context_readout_for_uuid(
-                state.get("native_uuid"), cwd=state.get("cwd"), record=record,
-                windows=windows, not_before=cutoff)
-        except Exception as error:  # noqa: BLE001 — the context line never breaks the live page
-            return self.history._context_unavailable(record, "native-transcript", "context read failed: " + str(error)[:120])
+            if isinstance(ctx.get('planning_reference'), dict):
+                out['planning_reference'] = deepcopy(ctx['planning_reference'])
+            if isinstance(ctx.get('advisory'), dict):
+                out['advisory'] = deepcopy(ctx['advisory'])
+            return out
+        out = {
+            'state': 'unknown',
+            'occupancy_tokens': None,
+            'window_tokens': window_tokens,
+            'reason': (ctx.get('reason') if ctx and isinstance(ctx.get('reason'), str) and ctx.get('reason')
+                       else 'no measured model call in current generation'),
+            'source': (ctx.get('source') if ctx and isinstance(ctx.get('source'), str) and ctx.get('source')
+                       else default_source),
+        }
+        if ctx and isinstance(ctx.get('planning_reference'), dict):
+            out['planning_reference'] = deepcopy(ctx['planning_reference'])
+        if ctx and isinstance(ctx.get('advisory'), dict):
+            out['advisory'] = deepcopy(ctx['advisory'])
+        return out
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,

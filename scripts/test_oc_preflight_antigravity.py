@@ -72,58 +72,19 @@ def _wire_preflight_room(monkeypatch, states, registry):
     return coverage
 
 
-def test_other_busy_conductors_checks_antigravity_read_only_without_collection_or_wait_ready(monkeypatch):
-    assert not hasattr(oc_preflight, "_agy_state_busy")
-    states = {AGY_1: agy_running(AGY_1, "running"), AGY_2: agy_idle(AGY_2)}
-    connect_calls = []
-    monkeypatch.setattr(oc_agy, "connect", lambda **kw: connect_calls.append(kw) or object())
-    monkeypatch.setattr(oc_agy, "state", lambda _host, sid: states.get(sid))
-    monkeypatch.setattr(oc_agy, "collection", lambda *a, **k: pytest.fail("preflight must never call oc_agy.collection"))
-    monkeypatch.setattr(oc_agy, "wait_ready", lambda *a, **k: pytest.fail("preflight must never call oc_agy.wait_ready"))
-
-    r1 = {"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}}
-    r2 = {"number": 2, "execution": {"backend": "antigravity", "id": AGY_2}}
-    r3 = {"number": 3, "opencode_session_id": "ses_new3"}
-    coverage = _wire_preflight_room(monkeypatch, states, [r1, r2, r3])
-    found = oc_preflight.other_busy_conductors([r1, r2, r3], r3, {}, True, {})
-    assert len(found) == 1 and AGY_1 in found[0][0] and "(Antigravity)" in found[0][0]
-    assert connect_calls == [{"wait": False}]
-
-    # Proved gone or absent record is not busy; unproved gone or unknown ownership IS busy
-    states[AGY_1] = agy_gone_proved(AGY_1)
-    assert oc_preflight.other_busy_conductors([r1, r2, r3], r3, {}, True, {}) == []
-
-    states[AGY_1] = {"execution_id": AGY_1, "owner": "gone", "durability": "verified", "phase": "done"}
-    found_unproved = oc_preflight.other_busy_conductors([r1, r3], r3, {}, True, {})
-    assert len(found_unproved) == 1 and AGY_1 in found_unproved[0][0]
-
-    states[AGY_1] = {"execution_id": AGY_1, "owner": "unknown", "durability": "verified", "phase": "unknown"}
-    found_unknown = oc_preflight.other_busy_conductors([r1, r3], r3, {}, True, {})
-    assert len(found_unknown) == 1 and "unknown" in found_unknown[0][1]
-
-    states.pop(AGY_1)
-    assert oc_preflight.other_busy_conductors([r1, r3], r3, {}, True, {}) == []
-
-    # Host unreachable leaves every older Antigravity row reported as "cannot say"
-    def absent(**_kw):
-        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
-    coverage["down"] = True
-    monkeypatch.setattr(oc_agy, "connect", absent)
-    found_down = oc_preflight.other_busy_conductors([r1, r3], r3, {}, True, {})
-    assert len(found_down) == 1 and "(Antigravity)" in found_down[0][0] and "cannot say" in found_down[0][1]
-
-
-def test_prior_session_branches_on_antigravity_and_recognises_own_conductor_caller(monkeypatch):
+def test_prior_session_reads_one_room_active_conductor_verdict(monkeypatch):
     row = {"number": 2, "execution": {"backend": "antigravity", "id": AGY_2}}
     older = {"number": 1, "execution": {"backend": "antigravity", "id": AGY_1}}
     rows = [older, row]
+    answers = {"next": {}}
 
-    states = {AGY_1: agy_gone_proved(AGY_1), AGY_2: agy_idle(AGY_2)}
-    coverage = _wire_preflight_room(monkeypatch, states, rows)
-    monkeypatch.setattr(oc_agy, "connect", lambda **kw: object())
-    monkeypatch.setattr(oc_agy, "state", lambda _host, sid: states.get(sid))
-    monkeypatch.setattr(oc_agy, "collection", lambda *a, **k: pytest.fail("must not call collection"))
-    monkeypatch.setattr(oc_agy, "wait_ready", lambda *a, **k: pytest.fail("must not call wait_ready"))
+    class FakeRoom:
+        store = SimpleNamespace(close=lambda: None)
+
+        def active_conductor_blocker(self, program, caller_session=None, fresh=True):
+            return answers["next"]
+
+    monkeypatch.setattr("engine.room.Room.open", classmethod(lambda cls: FakeRoom()))
 
     def run_prior(who=None):
         r, out = oc_preflight.Report(), io.StringIO()
@@ -134,35 +95,53 @@ def test_prior_session_branches_on_antigravity_and_recognises_own_conductor_call
                                                    sessions=[], status_ok=True, status={}))
         return r, out.getvalue()
 
-    # Idle prior Antigravity Conductor -> passes and records r.antigravity
+    # An idle or absent prior holder passes and names Room's code.
+    answers["next"] = {"ok": True, "data": {"blocked": False, "code": "no_open_holder",
+                                            "reason": "no open Conductor holder", "holder": {}}}
     r, out = run_prior()
-    assert r.fail == 0 and r.antigravity and f"prior conductor -002 {AGY_2} (Antigravity) done" in out
+    assert r.fail == 0 and "no_open_holder" in out
 
-    # Busy prior Antigravity Conductor -> fails
-    states[AGY_2] = agy_running(AGY_2, "running")
+    # An active or socket-occupied holder refuses.
+    holder = {"number": 2, "session": AGY_2}
+    answers["next"] = {"ok": False, "data": {"blocked": True, "code": "holder_turn_live",
+                                             "reason": f"the current holder {AGY_2} is mid-turn", "holder": holder}}
     r, out = run_prior()
-    assert r.fail == 1 and f"❌ prior conductor -002 {AGY_2} (Antigravity) running" in out
+    assert r.fail == 1 and "holder_turn_live" in out and "no second active Conductor" in out
 
-    # Calling from that Antigravity Conductor itself (MOU3W0 standing_role=conductor identity) -> exempted as a note
+    # Unknown coverage fails closed.
+    answers["next"] = {"ok": False, "data": {"blocked": None, "code": "unknown_coverage",
+                                             "reason": "program holder coverage is unknown", "holder": holder}}
+    r, out = run_prior()
+    assert r.fail == 1 and "unknown_coverage" in out
+
+    # The calling Conductor of this program is a note, never counted.
     own = oc_managers.identity_of(
         {"conversation": AGY_2, "backend": "antigravity", "manager": False, "numbers": []},
-        {"role": "worker", "program": PROG, "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 2}},
+        {"role": "worker", "program": PROG,
+         "labels": {"standing_role": "conductor", "result_required": "false", "registry_n": 2}},
     )
+    answers["next"] = {"ok": True, "data": {"blocked": False, "code": "caller_is_holder",
+                                            "reason": f"caller {AGY_2} is the current open Conductor holder",
+                                            "holder": holder}}
     r, out = run_prior(who=own)
-    assert r.fail == 0 and "prior conductor -002 is the caller (this program's own Conductor): not counted" in out
+    assert r.fail == 0 and "(this program's own Conductor): not counted" in out
 
-    # Missing record on live_row -> fails loudly as "cannot say"
-    states[AGY_2] = None
+    # A retired tenure drains and never blocks.
+    answers["next"] = {"ok": True, "data": {
+        "blocked": False, "code": "no_open_holder", "reason": "no open Conductor holder", "holder": {},
+        "retired_draining": [{"session": AGY_1, "number": 1, "state": "closed", "phase": "done"}]}}
     r, out = run_prior()
-    assert r.fail == 1 and "the Antigravity host cannot say: no record for this session" in out
+    assert r.fail == 0 and "retired conductor" in out and "does not block launch" in out
 
-    # Unreachable host -> fails loudly as "cannot say"
-    def absent(**_kw):
-        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
-    coverage["down"] = True
-    monkeypatch.setattr(oc_agy, "connect", absent)
+    # An unreadable guard is a failure, never a pass.
+    class Broken:
+        store = SimpleNamespace(close=lambda: None)
+
+        def active_conductor_blocker(self, *args, **kwargs):
+            raise TimeoutError("store busy")
+    monkeypatch.setattr("engine.room.Room.open", classmethod(lambda cls: Broken()))
     r, out = run_prior()
-    assert r.fail >= 1 and "the Antigravity host cannot say" in out
+    assert r.fail == 1 and "could not be read" in out
 
 
 @pytest.mark.parametrize("variant, expected", [(None, "xhigh"), ("xhigh", "xhigh"), ("high", "high")])

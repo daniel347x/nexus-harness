@@ -342,6 +342,15 @@ class Reads(unittest.TestCase):
         buf = io.StringIO()
         claude_inv = claude if claude is not None else {"ok": True, "sessions": [], "status": {}, "note": ""}
         agy_inv = agy if agy is not None else {"status": "ok", "sessions": [], "status_map": {}, "note": ""}
+        def room_item(sid):
+            native = next((s for s in sessions if s.get("id") == sid), {})
+            prog = (native.get("metadata") or {}).get("program")
+            return {"id": sid, "title": native.get("title") or "",
+                    "program": (f"[ap:{prog}]" if prog and not str(prog).startswith("[ap:") else prog)}
+
+        room_page = {"ok": True, "active": {sid: room_item(sid) for sid in (active or {})},
+                     "tokens": {sid: "running" for sid in (active or {})},
+                     "notes": [], "coverage": {}, "room": None}
         with patch("oc_meta.open_meta", side_effect=running_meta_opener(
                  active, sessions, db=db, claude=claude_inv, agy=agy_inv)) as acquire, \
              patch.object(R, "oc_get", return_value=active), \
@@ -355,6 +364,7 @@ class Reads(unittest.TestCase):
              patch.object(oc_view_now, "db_sessions", return_value=db), \
              patch.object(V, "oc_messages", side_effect=AssertionError("history forbidden")), \
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \
+             patch.object(oc_view_now, "room_inventory", return_value=room_page), \
              contextlib.redirect_stdout(buf):
             code = asyncio.run(R.run_running(no_workflowy, verify_programs))
         return code, buf.getvalue(), acquire, listing, roots
@@ -363,7 +373,6 @@ class Reads(unittest.TestCase):
         code, out, get, listing, roots = self.run_mode(
             {"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001", md={"program": "PROG01", "kind": "conductor"})], True)
         self.assertEqual(code, 0)
-        get.assert_called_once_with()
         self.assertEqual(listing.call_args.args, ("/api/session",))
         self.assertNotIn("params", listing.call_args.kwargs)
         self.assertIn("deadline", listing.call_args.kwargs)
@@ -407,17 +416,6 @@ class Reads(unittest.TestCase):
         self.assertIn("  job ·", out)
         roots.assert_not_called()
 
-    def test_verification_process_hard_deadline_covers_mcp_cleanup(self):
-        with patch.object(R.subprocess, "run", side_effect=R.subprocess.TimeoutExpired("probe", 3.5)) as run:
-            facts, notes = asyncio.run(R.verify_running_roots(["[ap:PROG01]"]))
-        self.assertEqual(facts, {})
-        self.assertIn("deadline exceeded", notes[0])
-        self.assertEqual(run.call_args.kwargs["timeout"], R.VERIFY_PROCESS_SECONDS)
-        self.assertEqual(run.call_args.args[0][-1], '["[ap:PROG01]"]')
-        with patch.object(R.subprocess, "run") as run:
-            self.assertEqual(asyncio.run(R.verify_running_roots([])), ({}, []))
-        run.assert_not_called()
-
     def test_active_failure_is_unknown_not_zero(self):
         for response in (None, [], "bad"):
             code, out, _, listing, _ = self.run_mode(response, [])
@@ -427,7 +425,7 @@ class Reads(unittest.TestCase):
             listing.assert_not_called()
         with patch("oc_meta.open_meta", side_effect=TimeoutError()), contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(asyncio.run(R.run_running()), 2)
-            self.assertIn("status UNKNOWN", buf.getvalue())
+            self.assertIn("UNKNOWN", buf.getvalue())
 
     def test_inventory_failure_retains_every_active_sid(self):
         code, out, _, _, roots = self.run_mode({"a": {}, "b": {}}, [], inventory_error=TimeoutError("inventory"))
@@ -436,77 +434,6 @@ class Reads(unittest.TestCase):
         self.assertEqual(sum(line.startswith("  ") for line in out.splitlines()), 2)
         self.assertIn("active SIDs retained", out)
         roots.assert_not_called()
-
-    def test_root_read_size_count_time_bounds_and_no_render(self):
-        calls = []
-        text = ('[name: not editable] [ap:PROG01] Program\n```yaml\nprogram_interface:\n'
-                '  sessions: [{opencode_session_id: c}]\n```\n```yaml\npolicy:\n  profile: quick\n```')
-        class WF:
-            def __init__(self, **kwargs): pass
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def call(self, family, verb, params):
-                calls.append((family, verb, params))
-                assert (family, verb) == ("node", "read")
-                if params.get("size_only"):
-                    return "[name: not editable] [ap:PROG01] Program\n[note: 1 lines, 1000 bytes, ~333 tokens]"
-                return text
-        with patch.object(V, "Workflowy", WF):
-            roots, notes = asyncio.run(R.read_running_roots([f"[ap:P{i:05}]" for i in range(7)]))
-        self.assertEqual(len(roots), R.ROOT_LIMIT)
-        self.assertTrue(all(f["quick"] and f["registry"] == ["c"] for f in roots.values()))
-        self.assertTrue(any("capped" in n for n in notes))
-        self.assertEqual(len(calls), R.ROOT_LIMIT * 2)
-        self.assertTrue(all(p.get("max_lines") == 120 for _, _, p in calls if not p.get("size_only")))
-
-    def test_large_roots_and_clamped_notes_are_not_parsed(self):
-        calls = []
-        class WF:
-            def __init__(self, **kwargs): pass
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def call(self, family, verb, params):
-                calls.append(params)
-                if params.get("size_only"):
-                    size = R.ROOT_BYTES + 1 if params["node_handle"] == "large" else 100
-                    return f"Name\n[note: {size} bytes]"
-                return "Name\n[note: lines elided]\n```yaml\nprogram_interface: {sessions: []}\n```"
-        with patch.object(V, "Workflowy", WF):
-            roots, notes = asyncio.run(R.read_running_roots(["large", "clamped"]))
-        self.assertEqual(roots, {})
-        self.assertEqual(len(calls), 3)
-        self.assertTrue(notes)
-
-    def test_total_root_bytes_are_bounded_even_when_each_root_is_small(self):
-        calls = []
-        class WF:
-            async def __aenter__(self): return self
-            async def __aexit__(self, *args): pass
-            async def call(self, family, verb, params):
-                calls.append(params)
-                if params.get("size_only"):
-                    return f"Name\n[note: {R.ROOT_BYTES} bytes]"
-                return "Name\n```yaml\nprogram_interface: {sessions: []}\n```"
-        with patch.object(V, "Workflowy", WF):
-            roots, notes = asyncio.run(R.read_running_roots(["a", "b", "c", "d"]))
-        self.assertEqual(len(roots), R.ROOT_TOTAL_BYTES // R.ROOT_BYTES)
-        self.assertEqual(len(calls), 7)
-        self.assertTrue(notes)
-
-    def test_root_failure_and_timeout_degrade_without_failing_status(self):
-        class Broken:
-            def __init__(self, **kwargs): raise RuntimeError("offline")
-        with patch.object(V, "Workflowy", Broken):
-            roots, notes = asyncio.run(R.read_running_roots(["[ap:PROG01]"]))
-        self.assertEqual(roots, {})
-        self.assertIn("unverified labels retained", notes[0])
-        class Slow:
-            def __init__(self, **kwargs): pass
-            async def __aenter__(self): await asyncio.sleep(1)
-            async def __aexit__(self, *args): pass
-        with patch.object(V, "Workflowy", Slow), patch.object(R, "WORKFLOWY_SECONDS", .01):
-            roots, notes = asyncio.run(R.read_running_roots(["[ap:PROG01]"]))
-        self.assertTrue(notes)
 
     def test_proxy_unavailable_is_optional_and_single_batch_request(self):
         with patch.object(R.urllib.request, "urlopen", side_effect=TimeoutError()) as opening:

@@ -223,7 +223,7 @@ check after publication to populate the new check; future binary changes use the
 | Antigravity · ACP methods and capabilities | `antigravity.KNOWN_ACP_METHODS` in `Native.project` | A missing `systemPrompt.append` capability fails the setup. A method the inventory lacks is recorded (`antigravity/acp_method/‹method›`, `recorded`) and drives nothing. |
 | Antigravity · `sessionUpdate` kinds | Surface `session_update` | Any other kind changes nothing; the register records it (`antigravity/session_update/‹kind›`, `recorded`, after the `session/load` replay return). The raw frame stays in the run folder. |
 | Antigravity · hook events | `antigravity.HOOK_EVENTS`, a view of surface `hook_event` | An event outside the six is never registered, so it never arrives; a hook post naming one is refused and recorded (`antigravity/hook_event/‹event›`, `refused`). |
-| Antigravity · transcript step types and statuses | `agy_context.KNOWN_STEP_TYPES` / `KNOWN_STEP_STATUSES` (views of surfaces `step_type` and `step_status`), read in the live `Transcript.observe`; `GENERIC_ENDS` from the status view | A type the inventory lacks is normalized, kept, recorded (`antigravity/step_type/‹type›`) and drives nothing. An unknown status is refused by the reader as an unavailable record before any row is normalized, so it leaves no record. The observer's shadow transcript and `context_report` carry no register and write nothing. |
+| Antigravity · transcript step types and statuses | `agy_context.KNOWN_STEP_TYPES` / `KNOWN_STEP_STATUSES` / `KNOWN_TERMINAL_STATUSES` (views of surfaces `step_type` and `step_status`), read in the live `Transcript.observe` | A type the inventory lacks is normalized, kept, recorded (`antigravity/step_type/‹type›`) and drives nothing. `KNOWN_TERMINAL_STATUSES` (`DONE`/`ERROR`/`INVALID`/`CANCELED`) is admitted across every step type without fabricating `DONE`; occupancy, `context_epoch` and delivery consumption still require `DONE`. An unknown status persists as `unrecognized_step` (`prefix_ok=True`, `continuity_lost=False`) and registers `effect='observation_blocked'` on BOTH the live `Transcript.observe` path and the observer-first `Runtime.apply_frame` path (`ObservedTranscript.native_register is None`). The observer's shadow transcript and `context_report` carry no register and write nothing. |
 | Antigravity · environment names | The inventory's `env` entries (each is a session name), read by `service_env.child_environment` | Dropped from the child and recorded (`‹runtime›/env/‹name›`, `dropped`); the static check reports a new `AGY_` or `ANTIGRAVITY_` literal the inventory lacks. |
 | OpenCode · API and plugin contract | `oc_upgrade_checks.py`'s rows | A failed row at upgrade time. |
 | OpenCode · shell markers | The inventory's `env` entries | Declared names are dropped from a child; the advisory `UP-19` prints a candidate's own new shell env name and never fails the upgrade. |
@@ -232,6 +232,11 @@ Every vocabulary in this table is a surface of the one reviewed file, read by th
 readers, the collector, the update checks and the reading; the checks read it and never edit it. Each
 module keeps its constant name as a view computed at import, so a reader's text stays true and the
 literal list lives in one place only (NP4).
+
+W1-F3's `session_card.prompt_drift_of(card)` is runtime-neutral: it normalizes a comma-separated string or a
+list into the ordered, deduplicated markers, and `oc_claude.info`, `oc_agy.info`, `oc_managers`,
+`oc_engage` and the App all render the same neutral DOCTRINE DRIFT line from `card/1` /
+`Room._session_data`. It never enters `faults`, `phase`, `lifecycle_state`, `may_send` or `may_close`.
 
 ## 4. Where an unknown surfaces
 

@@ -19,7 +19,7 @@ from oc_common import (PRIMARY_WORKER_CLAUSE, Workflowy, ap_core, cap_line, cap_
                         extract_yaml_block, hms, model_ref_str, msg_cost, msg_text, msg_type, oc_create_session, oc_messages,
                        oc_request, oc_sessions, oc_status, parse_model_ref, profile_target, resolve_sid, resolve_session_id,
                        split_session_turns, MANAGER_SESSIONS_DOCK, cached_children, newest_session_index, note_json,
-                       parse_session_id, quick_policy, run_bounded, WorkflowyHTTP, read_text_source, prose_flag)
+                       parse_session_id, run_bounded, WorkflowyHTTP, read_text_source, prose_flag)
 from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session, parse_manifest,  # noqa: E402
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import (OpenCodeError, confirm_prompt, new_message_id, oc_get, oc_inbox, oc_models,  # noqa: E402
@@ -4448,12 +4448,17 @@ def conductor_fork_prompt(*, sid: str, base: str, n: int, program: str, returns:
 
 
 def root_is_quick(program: str) -> bool:
-    """Whether the program root's `policy:` block says `profile: quick` now (one read; oc_common.quick_policy): the
-    first message's variant. Never the base's `quick_program` label, which stays true after a promotion."""
-    async def read() -> str:
-        async with Workflowy() as wf:
-            return (await wf.read_note(program))[1]
-    return quick_policy(asyncio.run(read())) is not None
+    """Whether Room.program(program) reads kind quick: the first message's variant. Never a Workflowy read and never
+    the base's `quick_program` label, which stays true after a promotion."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+        try:
+            return (room.program(program).get("data") or {}).get("kind") == "quick"
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — an unreadable Room is not a quick program
+        return False
 
 
 class ConductorFork(NamedTuple):
@@ -5778,24 +5783,22 @@ def socket_job_text(socket: str | None) -> str | None:
         return None
 
 
-def program_quick_maps(program: str | None) -> list[str]:
-    """The Project Maps a program root's policy names, for a fresh worker's first message or a fork's restamp; [] when none. A quick
-    program's, and still its own after the program is promoted in place to the full procedure ([ap:XUWU84])."""
+def _program_policy_maps(program: str | None) -> list[str]:
+    """The Project Maps Room's policy for a program names, for a fresh worker's first message or a fork's restamp;
+    [] when none or unreadable. Promotions keep their maps (policy_maps carries the legacy scalar map too)."""
     if not program:
         return []
-
-    async def _read() -> str:
-        async with Workflowy() as wf:
-            _, note = await wf.read_note(program)
-            return note
-    return root_policy_maps(asyncio.run(_read()))
-
-
-def root_policy_maps(root_note: str) -> list[str]:
-    """Every policy.maps entry, or legacy scalar policy.map, whatever the profile; [] when absent or null."""
     from oc_common import policy_maps
-    pol = (extract_yaml_block(root_note or "", "policy") or {}).get("policy")
-    return policy_maps(pol) if isinstance(pol, dict) else []
+    from engine.room import Room
+    try:
+        room = Room.open()
+        try:
+            data = room.policy(program).get("data") or {}
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — an unavailable default map never prevents a start
+        return []
+    return policy_maps(data.get("policy")) if isinstance(data.get("policy"), dict) else []
 
 
 # @beacon[
@@ -5944,7 +5947,7 @@ def cmd_quick(a) -> int:
             map_handles = []
         else:
             try:
-                map_handles = program_quick_maps(program)
+                map_handles = _program_policy_maps(program)
             except (Exception, SystemExit):
                 map_handles = []
         rec = getattr(a, "_receipt", None)
@@ -5974,7 +5977,7 @@ def cmd_quick(a) -> int:
                       flush=True)
             else:
                 try:
-                    map_handles = program_quick_maps(program)
+                    map_handles = _program_policy_maps(program)
                 except (Exception, SystemExit):
                     pass   # an unavailable default map never prevents a start
                 if not map_handles:
@@ -6680,13 +6683,25 @@ def quick_result(sid: str, root: str | None = None) -> None:
             if "conductor" not in (role, labels.get("kind")) or not labels.get("quick_program") or not root:
                 return
 
+        from engine.room import Room
+        room = Room.open()
+        try:
+            kind = (room.program(root).get("data") or {}).get("kind")
+        finally:
+            room.store.close()
+        if kind != "quick":
+            return
+
         async def read() -> str:
             async with WorkflowyHTTP() as wf:
                 return (await wf.read_note(root))[1]
-        quick = quick_policy(run_bounded(read, QUICK_RESULT_WAIT_S))
+        note = run_bounded(read, QUICK_RESULT_WAIT_S)
+        state = ((extract_yaml_block(note, "quick_state") or {}).get("quick_state")
+                 or (extract_yaml_block(note, "policy") or {}).get("quick_state") or {})
+        if not isinstance(state, dict):
+            state = {}
     except Exception:  # noqa: BLE001 — a courtesy line: the Conductor's own last line still names its job
         return
-    state = (quick or (None, {}))[1]
     if state.get("state"):
         result = state.get("result")
         print(f"📌 {'result ' + str(result) if result else 'no result yet'} · quick_state {state['state']} · "

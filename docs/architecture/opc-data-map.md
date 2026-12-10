@@ -8,11 +8,15 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 [Desk rulings](opc-desk-rulings.md).
 
 **Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
-here on 2026-12-07, and the joined W1-G close/release authority delta shown below (R1 engine ledger, R2 host, Syncer
-and App actuators); the Desk rows and diagram reflect the post-D-4 cutover (live `desk_*` in `engine.sqlite3`,
-2026-12-10). This is the system as it actually runs, landed `Room` reads and remaining gaps included; it draws
-no unbuilt future proposals. The other inventory paths retain their recorded baseline; joined publication and resident
-activation are separate. Row counts, sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`, `strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed alongside the existing senders; live senders remain untouched until W2-B/W2-C (invariant A3).
+here on 2026-12-07, the joined W1-G close/release authority delta shown below (R1 engine ledger, R2 host, Syncer and
+App actuators), the post-D-4 Desk cutover (`desk_*` in `engine.sqlite3`, 2026-12-10), and the W1-F2b Room
+Conductor-tenure projection and Manager App C6 observation delta (`Meta._session_view` → `Room._session_data`,
+`pane_room.drain_programs`, `ClaudeList`, `OpenCodePrograms`, `sessions.js`, `running-strip.js`). This is the system as
+it actually runs, landed `Room` reads and remaining gaps included; it draws no unbuilt future proposals. The other
+inventory paths retain their recorded baseline; joined publication and resident activation are separate. Row counts,
+sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`,
+`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed alongside the existing
+senders; live senders remain untouched until W2-B/W2-C (invariant A3).
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -166,12 +170,25 @@ flowchart LR
 parent's program or stamped lane for helpers/subagents) with display names from `config/session_kinds.toml` and
 `config/standing_roles.toml` while pre-cutover rows stay unchanged.
 
-On `0a974099`, `Room` (`scripts/engine/room.py`, 17 read-only verbs over `Store.reader()`), `Meta`
-(`rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
+`Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
+(`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
+`kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
+Conductor self-forks and codebook workers and keeping Neon's `role=worker` host wire stamp untouched; plus
+`rules.acting_conductor`, `rules.conductor_now`, `rules.current_conductor`, `oc_common.current_conductor`), and
 `Seats.resolve` (`engine/seats/address.py`) provide the shared three-runtime read layer across Claude, OpenCode, and
-Neon. Remaining gaps: `oc_launch` and `oc_preflight` still inspect native busy/occupancy beside `Room`,
-program policy reads are still scattered across callers (`Room.policy` not yet built), and `meta_tenures.since`/`until`
-are not yet populated.
+Neon. Manager App readers (`ClaudeList`, `OpenCodePrograms` via `pane_room.py` incl. `drain_programs(running=True)`,
+`sessions.js`, and `running-strip.js` on desktop and `/m`) consume Room Conductor tenure and C6 `observation`
+envelopes directly. W1-F3 closes the policy and blocker gaps: `Room.policy(P)` (indexed cache, read-only fresh
+fallback, fail-closed `unknown`) is the one policy reader for Groups 1–7, `Room.active_conductor_blocker` is the one
+active-Conductor launch guard (7 rules over 36 cells, retired tenures drained), and `scripts/oc_policy.py` is the
+only Workflowy-writing policy orchestrator while `Meta.upsert_program_policy` owns the SQLite write.
+`meta_tenures.since`/`until` remain unpopulated. Migration #8 adds the eight policy columns to `meta_programs`
+(`stage_config_handle`, `policy_source`, `policy_json`, `policy_coverage`, `policy_revision`,
+`superseded_root_policy`, `policy_as_of`, `policy_last_error`), `Meta._plan` coalesces a 12-field
+`_card_context_fingerprint` into one `session.context` event (`oc_inbox_agent.RECORD_ONLY`; suppressed when
+`seat.ended` fires in the same transaction), the fat `AGY_FACTS['context']` copy is deleted, and `card/1` carries the
+single-carrier `context` (≤ 512 B), `display`, public `account` (`{label, identity, epoch?}`, zero `config_dir`) and
+`prompt_drift` projected through `Room._session_data`.
 
 ```mermaid
 flowchart TD
@@ -197,7 +214,7 @@ flowchart TD
     OCMD --> HS
 
     subgraph ANS["Shared three-runtime read layer on 0a974099"]
-        ROOM["Room (scripts/engine/room.py, 17 read-only verbs over Store.reader)<br/>oc_meta.open_room / room_holder / members / on_sockets · oc.sh room"]
+        ROOM["Room (scripts/engine/room.py, read-only verbs over Store.reader + close/hold commands)<br/>_session_data projects Conductor tenure/conductor_n/is_conductor across 3 runtimes;<br/>oc_meta.open_room / room_holder / members / on_sockets · oc.sh room"]
         META_ANS["Meta & rules: acting_conductor, conductor_now,<br/>rules.current_conductor & oc_common.current_conductor (delegate to Meta)"]
         ADDR["Seats.resolve / deliver (engine/seats/address.py) · Switchboard._resolve"]
         COPY["oc_claude_view.conversation (sole 3-runtime copy reader beneath Room.turns)"]
@@ -215,11 +232,11 @@ flowchart TD
         ENG["oc_engage.conductor_card / build_card (Room, 3 runtimes)"]
         VIEW["oc_view_now.window_inventory / program_sessions ·<br/>oc_running.collect_running (Room + exact-ID native joins)"]
         PEEK["oc_peek / oc_search (Room membership + oc_claude_view.conversation)"]
-        PANE["Manager App via pane_room.py (Room / Store.reader):<br/>ClaudeList, OpenCodePrograms, SnapshotBuilder, view_writer,<br/>ClaudeGlance & /api/claude/turns (zero meta_* SQL)"]
+        PANE["Manager App via pane_room.py (Room / Store.reader + drain_programs):<br/>ClaudeList, OpenCodePrograms (Conductor slots + C6 observation),<br/>sessions.js + running-strip.js (desktop & /m), SnapshotBuilder,<br/>view_writer, ClaudeGlance & /api/claude/turns (zero meta_* SQL)"]
         FRZ["oc_freeze.live_sessions · oc_seal.quiescence<br/>(Room + native durability/in-flight diagnostics)"]
         FORK["oc_seat.conductor_of / start_conductor_fork ·<br/>oc_manager_fork.start_conductor · seat_turn.read_state · oc_standing.read_session"]
         SNAP["oc_sessions.programs_from_meta · oc_telemetry · oc_doorbells · oc_optimizer"]
-        LPRE["oc_launch / oc_preflight (Room holder + private native busy/occupancy checks)"]
+        LPRE["oc_launch / oc_preflight (Room.active_conductor_blocker + Room.policy; zero private native busy/occupancy probes)"]
     end
     ADDR --> STEER
     ROOM --> ENG
@@ -299,7 +316,7 @@ flowchart TB
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
 | Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
-| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (read via read-only `Room` / `Store.reader` in `oc_meta.py` and `pane_room.py`, zero direct `meta_*` SQL in App readers) | `Meta.step` |
+| Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (`meta_tenures` 6-column registry projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step`, `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |

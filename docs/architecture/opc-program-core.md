@@ -260,6 +260,20 @@ and asks the host for tenure and base holds (both Claude and Neon hosts now impl
 advertise `hold` and `release`; it stays inert only against an older resident host that does
 not list `hold`, re-checking once a minute).
 
+W1-F3 adds the program policy cache and the card-fact fingerprint. `Meta.seed_program_policy` inserts a
+born-full program's `meta_programs` row at launch (`policy_source='seed_stub'`, `kind='full'`) so
+`Room.policy(P, index_only=True)` answers before the first step; `Meta.upsert_program_policy` is the only
+writer of Migration #8's eight policy columns; `Meta.step` preserves a cached policy across a transient
+Workflowy error (`observation.status='stale'`, `policy_coverage='stale_workflowy_unreadable'`) and switches
+authority to a directly edited `ConductorState.stage_configuration` at the next 5 s pass
+(`superseded_root_policy=1`). `Meta._plan` compares the full 12-field `_card_context_fingerprint` and emits ONE
+coalesced `session.context` (`META_KINDS` + `oc_inbox_agent.RECORD_ONLY`) when any field changes, suppressing it
+when `seat.ended` already fires in the same transaction while committing `facts['card1']` atomically;
+`AGY_FACTS['context']` is deleted. `rules.conductor_now` carries the four typed `unknown_reason` values
+(`backend_unreadable`, `session_not_indexed`, `card_missing`, `lifecycle_unknown`), and `Room._session_data`
+promotes `generation`, `account`, `manager_session`, `display`, `prompt_drift` and `context` beside the W1-F2b
+Conductor tenure fields.
+
 The watch intake follows each commit in a short `seats` transaction, using
 `index.session_changes` and a cursor in the role's existing findings. Its cursor,
 queue rows and key index commit together: a stop between the Meta commit and the

@@ -383,6 +383,14 @@ def _save(session):
                     session._release_saved_state = (current.get('state'), current.get('owner'))
                 if record.get('start_failure'):
                     current['start_failure'] = copy.deepcopy(record['start_failure'])
+                for key in ('own_turn', 'own_turn_end_source', 'stop_omission_due_at'):
+                    if key in record:
+                        current[key] = record[key]
+                for key in ('turn_interrupted_by_exit', 'turn_interrupted_by_exit_generation'):
+                    if key in record:
+                        current[key] = record[key]
+                    else:
+                        current.pop(key, None)
                 _merge_items(current, record)
                 if _neon(session):
                     store.agy_put('execution', session.sid, current)
@@ -401,8 +409,39 @@ def _state(owner):
             setattr(owner, name, {})
 
 
+def _clear_neon_own_turn(record, *, finished_by=None, prior_close_state=None):
+    """A closed or lost Neon process owns no turn: clear it, stop any omission and keep the crash witness.
+
+    ``prior_close_state`` is the close row read strictly before the caller mutates it. A natural exit that cut
+    through a running turn whose close was not already admitted is the one interruption recorded as
+    ``process_absent``; every other clearing records ``close_admitted``. The witness is generation-scoped: only the
+    same generation keeps ``process_absent`` through a later close, and a resumed generation drops a previous
+    generation's crash fault instead of inheriting it.
+    """
+    gen = record.get('generation')
+    was_closing_or_closed = prior_close_state in ('closing', 'closed')
+    interrupted = (record.get('own_turn') == 'running' and finished_by == 'natural_exit'
+                   and not was_closing_or_closed and not record.get('operator_force_closed'))
+    record['own_turn'] = 'idle'
+    record['stop_omission_due_at'] = None
+    if interrupted:
+        record['own_turn_end_source'] = 'process_absent'
+        record['turn_interrupted_by_exit'] = True
+        record['turn_interrupted_by_exit_generation'] = gen
+    elif (record.get('own_turn_end_source') == 'process_absent'
+          and record.get('turn_interrupted_by_exit_generation') == gen):
+        pass
+    else:
+        record['own_turn_end_source'] = 'close_admitted'
+        if record.get('turn_interrupted_by_exit_generation') != gen:
+            record.pop('turn_interrupted_by_exit', None)
+            record.pop('turn_interrupted_by_exit_generation', None)
+
+
 def _close(session, **changes):
     record = session.record
+    prior_close = record.get('close') if isinstance(record.get('close'), dict) else {}
+    prior_close_state = prior_close.get('state')
     value = {'state': 'closing', 'step': 'rpc', 'generation': record['generation'],
              'timed_out': False, 'finished_by': None, 'decider': decider('unknown'),
              'requested_at': time.time(), 'closed_at': None, **(record.get('close') or {})}
@@ -412,6 +451,8 @@ def _close(session, **changes):
         value['decider'] = decider('unknown')
     value.update(changes)
     record['close'] = value
+    if _neon(session) and (value.get('state') == 'closed' or record.get('owner') == 'gone'):
+        _clear_neon_own_turn(record, finished_by=value.get('finished_by'), prior_close_state=prior_close_state)
     _save(session)
     return value
 
@@ -861,7 +902,7 @@ def release_tick(owner):
 #   id=opc@close_task.terminal,
 #   slice_labels=opc-session-lifecycle,opc-neon-host,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=The shared terminal owner for an exit observer and its close task: one binding census that never collects this host or its own service children (recording child failures without fabricating a clean census or stranding release), settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits.,
+#   comment=The shared terminal owner for an exit observer and its close task: one binding census that never collects this host or its own service children (recording child failures without fabricating a clean census or stranding release), settled drains, checked owner evidence and an idempotent per-generation release checklist batched into single deferred Syncer commits; a lost Neon process's own turn is cleared to idle with its crash witness preserved for that generation only.,
 # ]
 async def terminal(owner, session, *, finished_by='natural_exit'):
     """The exit observer and close task share this one census-and-release owner per generation."""
@@ -877,7 +918,11 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
             store = _store_of(session)
             with _batch(store):
                 record.setdefault('exited_at', time.time())
+                prior_close = record.get('close') if isinstance(record.get('close'), dict) else {}
+                prior_close_state = prior_close.get('state')
                 begin_release(owner, session)
+                if _neon(session):
+                    _clear_neon_own_turn(record, finished_by=finished_by, prior_close_state=prior_close_state)
                 _close(session, step='release', finished_by=finished_by)
             found = await census_once(owner, session)  # ends binding orphans before they can hold an output pipe forever
             drains = [task for task in getattr(session, 'tasks', ())[1:3] if task is not None]
@@ -915,6 +960,10 @@ async def terminal(owner, session, *, finished_by='natural_exit'):
                 record['owner_evidence'] = fresh
             with _batch(store):
                 record['owner'] = 'gone'
+                if _neon(session) and record.get('own_turn') != 'idle':
+                    record['own_turn'] = 'idle'
+                    record['stop_omission_due_at'] = None
+                    record.setdefault('own_turn_end_source', 'close_admitted')
                 evidence = record.get('owner_evidence') or {}
                 if not census_error and not evidence.get('binding_processes'):
                     _end_items(session, {'close_stuck'})

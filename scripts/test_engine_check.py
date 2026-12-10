@@ -567,9 +567,10 @@ def test_install_writes_the_checks_timer_beside_the_keeper_and_starts_only_the_t
     assert "OnCalendar=*-*-* *:*:00" in timer and "WantedBy=timers.target" in timer
     commands = oc_engine.install_commands()
     assert [c[3] for c in commands if c[2] == "tee"] == [f"/etc/systemd/system/{n}" for n in oc_engine.UNITS]
-    assert commands[-3:] == [["sudo", "-n", "systemctl", "enable", "oc-engine.service"],
+    assert commands[-4:] == [["sudo", "-n", "systemctl", "enable", "oc-engine.service"],
                              ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-check.timer"],
-                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"]]
+                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"],
+                             ["sudo", "-n", "systemctl", "enable", "--now", "oc-desk-sweep.timer"]]
     import oc_tripwire
     assert "oc-engine-check" not in oc_tripwire.DEFAULT_TIMERS["system"]   # a halt leaves it reading the freeze
 

@@ -209,7 +209,7 @@ def test_only_holder_disposes(monkeypatch, capsys):
 def test_failed_act_records_nothing(monkeypatch):
     import seat_turn
     w, seats = watch(), held_seats()
-    n = w.raise_item(seats.store, item(), source="card")
+    n = w.raise_item(seats.store, item("socket_unresolved"), source="card")
     monkeypatch.setattr(seat_turn, "close", lambda *a, **kw: {"ok": False, "code": "not_advertised", "exit": 8})
     with pytest.raises(w.ActFailed) as got:
         w.act(seats, n, session=C1, how="default", at=T0 + 1)
@@ -363,7 +363,7 @@ def test_a_missed_intake_replays_committed_rows_without_a_new_host_card(monkeypa
     assert len(queue.read(meta.store, "watch")["items"]) == 1
 
 
-def test_opencode_unknown_and_never_started_use_program_core_and_the_shared_bound():
+def test_opencode_unknown_uses_program_core_and_the_shared_bound():
     from session_card import QUIET
     from engine.meta import index
     from engine.meta import items as intake
@@ -372,7 +372,8 @@ def test_opencode_unknown_and_never_started_use_program_core_and_the_shared_boun
     index.ensure(meta.store)
     source = {"format": "card/1", "id": "ses_unknown", "class": "job", "generation": None,
               "process": {"state": "none"}, "turn": {"state": "idle"}, "episode": {"state": "none"},
-              "work": {"coverage": "unknown"}, "items": []}
+              "work": {"coverage": "unknown"}, "items": [],
+              "faults": [{"code": "never_started", "detail": "synthetic"}]}
     with meta.store.write("meta") as tx:
         index.put_sessions(tx, [{"id": "ses_unknown", "backend": "opencode", "facts": {"card1": source},
                                  "created": T0, "updated_at": T0}])
@@ -381,7 +382,7 @@ def test_opencode_unknown_and_never_started_use_program_core_and_the_shared_boun
     assert not queue.open_items(queue.read(meta.store, "watch"))
     intake.sync(meta, T0 + QUIET, report)
     opened = queue.open_items(queue.read(meta.store, "watch"))
-    assert {entry["item"]["reason"] for entry in opened} == {"work_unknown", "never_started"}
+    assert {entry["item"]["reason"] for entry in opened} == {"work_unknown"}
     assert all(entry["source"] == "program_core" for entry in opened)
     assert report["errors"] == []
     # A new card version with the same still-open causes never clears and re-admits our own indexed items.

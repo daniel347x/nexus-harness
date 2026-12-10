@@ -2397,7 +2397,7 @@ class Native:
     #   id=opc-neon-host@Native.reconcile_receipts,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Read unsettled current-generation receipts (skipping terminal not-admitted and never-written pre-write refusals) and each unconsumed receipt's bounded native step range via agy_event_order; maintain both pending_inputs and unconsumed_inputs and save the execution.,
+    #   comment=Read unsettled current-generation receipts (skipping terminal not-admitted and never-written pre-write refusals) and each unconsumed receipt's bounded native step range via agy_event_order; match consumption only to a DONE USER_EXPLICIT step so a failed, invalid or canceled input never consumes a receipt; maintain both pending_inputs and unconsumed_inputs and save the execution.,
     # ]
     def reconcile_receipts(self):
         """Reconcile only unsettled current-generation receipts inside each receipt's bounded turn step range."""
@@ -2425,6 +2425,7 @@ class Native:
                         if type(nxt.get('native_before_step')) is int and nxt['native_before_step'] > lower:
                             upper = nxt['native_before_step'] if upper is None else min(upper, nxt['native_before_step'])
                     candidates = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
+                                  and row.get('status') == 'DONE'
                                   and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)]
                     matches = _match_receipt_rows(receipt, candidates)
                     if len(matches) == 1:
@@ -2533,6 +2534,7 @@ class Native:
                 rows = agy_context.native_rows_range(
                     self.store, self.record, start_step=lower + 1, end_step=upper)
                 candidates = [row for row in rows if row['type'] == 'USER_INPUT' and row['source'] == 'USER_EXPLICIT'
+                              and row.get('status') == 'DONE'
                               and row['step_index'] > lower and (upper is None or row['step_index'] <= upper)]
                 matches = _match_receipt_rows(receipt, candidates)
                 if len(matches) == 1:
@@ -2562,7 +2564,7 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Admit active mid-turn inputs when only_if_idle=False and no input is unconsumed; retain typed pre-input pending_input and all named active/parked-wait boundaries, continuous-turn input membership and the original turn step, validated mail_meta separate from stamp, multi-RPC tasks and Condition 4a transcript reconcile; idle-only sends keep the synchronous writer gate and exact duplicate re-admission after rollback.,
+    #   comment=Linearize only_if_idle admission through one synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; admit active mid-turn inputs when only_if_idle=False and no input is unconsumed; reconcile the transcript before capturing native_before_step on parked-wait sends (Condition 4a) so turn_reply never reads empty; keep unconsumed_inputs, active_responses, typed pre-input pending_input and the named active/parked-wait boundaries across continuous turns and multi-RPC tasks; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback; persist validated mail_meta separate from stamp and stamp the generation context epoch beside the accepted clock.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
                    only_if_idle=False, result_boundary=None, mail_meta=None):
@@ -2670,6 +2672,7 @@ class Native:
                        'accepted': True, 'durable': True, 'admitted': False, 'write_intent': True,
                        'written': False, 'possible_write': False, 'consumed': False, 'responded': False,
                        'completed': False, 'status': 'accepted', 'accepted_at': time.time(),
+                       'context_epoch': self.record.get('context_epoch', 0),
                        'native_before_step': before_step}
             if validated_mail is not None:
                 receipt['mail'] = validated_mail
@@ -3194,6 +3197,133 @@ def birth_proof_record(record) -> bool:
     return never_turned_record(record)
 
 
+def _finite_real(value) -> bool:
+    """One durable wall-clock figure: a real number, never a bool, NaN or infinity."""
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+# @beacon[
+#   id=opc-neon-host@reconstruct_pre_upgrade_turn_window,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Reconstruct a pre-upgrade turn's durable window from its retained native hook: the exact agy_events time of that cursor row for this host and generation, plus the turn's last step (initialNumSteps - 1); any untyped, missing or ambiguous fact answers (None, None), never a zero default.,
+# ]
+def reconstruct_pre_upgrade_turn_window(store, sid, generation, hook_row) -> tuple[float | None, int | None]:
+    """The (turn start time, last turn step) a pre-upgrade hook row proves, or (None, None) when it proves neither."""
+    if not isinstance(sid, str) or not sid or type(generation) is not int or not isinstance(hook_row, dict):
+        return (None, None)
+    cursor = hook_row.get('cursor')
+    if type(cursor) is not int:
+        return (None, None)
+    payload = hook_row.get('payload')
+    if not isinstance(payload, dict):
+        return (None, None)
+    init_steps = payload.get('initialNumSteps')
+    if type(init_steps) is not int:
+        return (None, None)
+    db = getattr(store, 'db', None)
+    if db is None:
+        return (None, None)
+    rows = db.execute("SELECT time FROM agy_events WHERE seq=? AND host_uuid=? AND generation=? "
+                      "AND kind='native hook'", (cursor, sid, generation)).fetchall()
+    if len(rows) != 1:
+        return (None, None)
+    turn_at = rows[0][0]
+    if not _finite_real(turn_at):
+        return (None, None)
+    return (turn_at, init_steps - 1)
+
+
+# @beacon[
+#   id=opc-neon-host@unconsumed_inputs_checkpoint_excluded,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,
+#   kind=ast,
+#   comment=The pure five-part receipt-bound CHECKPOINT proof: every unconsumed input must be a typed pre-invocation receipt whose accepted clock precedes the turn and is covered by a verified CHECKPOINT between its captured step and the turn, proven by ACP end_turn or a compacted result naming the receipt; missing or untyped facts answer False and nothing is mutated.,
+# ]
+def unconsumed_inputs_checkpoint_excluded(store, record, *, generation, turn_step, turn_at, done_step) -> bool:
+    """True only when every unconsumed input is provably covered by one verified CHECKPOINT of this turn."""
+    if not isinstance(record, dict):
+        return False
+    unconsumed = record.get('unconsumed_inputs')
+    if not isinstance(unconsumed, list):
+        return False
+    if len(unconsumed) == 0:
+        return True
+    if not (type(generation) is int and type(turn_step) is int and _finite_real(turn_at)
+            and type(done_step) is int and turn_step < done_step):
+        return False
+    sid = record.get('host_uuid')
+    if not isinstance(sid, str) or not sid:
+        return False
+    entries = agy_context.native_entries_range(store, record)
+    results = store.agy_records('result', sid)
+    checkpoints = []
+    for cp in entries:
+        if not isinstance(cp, dict) or cp.get('generation') != generation:
+            continue
+        norm = cp.get('normalized')
+        if not (isinstance(norm, dict) and norm.get('type') == 'CHECKPOINT'
+                and type(norm.get('step_index')) is int and _finite_real(cp.get('arrival_at'))):
+            continue
+        if norm.get('status') not in (None, 'DONE') and cp.get('status') != 'DONE':
+            continue
+        checkpoints.append(cp)
+    for mid in unconsumed:
+        if not isinstance(mid, str) or not mid:
+            return False
+        r = store.agy_get('receipt', sid, mid)
+        if not isinstance(r, dict) or r.get('message_uuid') != mid:
+            return False
+        if r.get('generation') != generation:
+            return False
+        r_before = r.get('native_before_step')
+        if type(r_before) is not int:
+            return False
+        r_at = r.get('accepted_at')
+        if not _finite_real(r_at):
+            return False
+        if not (r_before < turn_step and r_at < turn_at):
+            return False
+        acp_ok = (r.get('responded') is True and r.get('response_error') is None
+                  and isinstance(r.get('response'), dict)
+                  and r['response'].get('stopReason') == 'end_turn'
+                  and _finite_real(r.get('response_at')) and r_at <= r['response_at'] < turn_at)
+        r_epoch = r.get('context_epoch')
+        has_r_epoch = type(r_epoch) is int
+        proven = False
+        for cp in checkpoints:
+            cp_step = cp['normalized']['step_index']
+            if not (r_before < cp_step <= turn_step < done_step):
+                continue
+            if not r_at < cp['arrival_at']:
+                continue
+            if has_r_epoch and not (type(cp.get('context_epoch')) is int and r_epoch < cp['context_epoch']):
+                continue
+            if acp_ok:
+                proven = True
+                break
+            for res in results:
+                if not (isinstance(res, dict) and res.get('generation') == generation
+                        and res.get('input_uuid') == mid and res.get('state') == 'compacted'):
+                    continue
+                proof = res.get('proof') if isinstance(res.get('proof'), dict) else {}
+                intervening = proof.get('intervening_checkpoint')
+                intervening = intervening if isinstance(intervening, dict) else {}
+                if not (res.get('reason') == 'compacted_by_checkpoint'
+                        or intervening.get('step_index') == cp_step):
+                    continue
+                if has_r_epoch and not (type(res.get('context_epoch')) is int
+                                        and res['context_epoch'] == r_epoch):
+                    continue
+                proven = True
+                break
+            if proven:
+                break
+        if not proven:
+            return False
+    return True
+
+
 # @beacon[
 #   id=opc@AntigravityRuntime,
 #   slice_labels=opc-claude-seats,opc-manager,
@@ -3704,7 +3834,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.apply_frame,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Apply one observer frame in one loop step: the attempt, the generation, records_version, each record key's in-memory digest, and (for a birth-proof frame) no hook reference and the live never-turned birth predicate are checked first, else the rest of the job is void; then file creates (exclusive), the capture append, the already-encoded puts in one transaction, and the record keys assigned in memory. Decodes no body; reads no file.,
+    #   comment=Apply one observer frame in one loop step: the attempt, the generation, records_version, each record key's in-memory digest, and (for a birth-proof frame) no hook reference and the live never-turned birth predicate are checked first, else the rest of the job is void; then file creates (exclusive), the capture append, the already-encoded puts in one transaction, and the record keys assigned in memory. Decodes no body except a source put whose text carries an unrecognized_step marker, which is registered once as observation_blocked so the worker-only path keeps the live transcript's durable evidence; reads no file.,
     # ]
     def apply_frame(self, header, payload):
         """One frame, in one synchronous loop step (§5.6 step 3). Answers True when it was written."""
@@ -3733,6 +3863,20 @@ class Runtime:
                 if frame['raw'] is not None:
                     self.store.agy_raw_append(*frame['raw'])
                 self.store.agy_put_encoded(frame['puts'])
+                register = getattr(self.host, 'native_register', None)
+                if register is not None:
+                    for put_kind, _put_sid, _put_key, put_text, _put_facts in frame['puts']:
+                        if put_kind == 'source' and 'unrecognized_step' in put_text:
+                            try:
+                                parsed_source = json.loads(put_text)
+                            except ValueError:
+                                continue
+                            unrec = parsed_source.get('unrecognized_step') if isinstance(parsed_source, dict) else None
+                            if isinstance(unrec, dict) and isinstance(unrec.get('status'), str) and unrec['status']:
+                                register.observe('antigravity', 'step_status', unrec['status'],
+                                                 effect='observation_blocked',
+                                                 session=session.record.get('execution_id') or session.record.get('id'),
+                                                 version=session.record.get('binary_version'))
             except (OSError, ValueError, sqlite3.Error):
                 self._observer_void(job, 'the frame could not be written')
                 self._observer_backoff(self.watches.get(sid))
@@ -4688,10 +4832,11 @@ class Runtime:
     #   id=opc-neon-host@Runtime._warm_backfill_slice,
     #   slice_labels=opc-neon-host,opc-host-store,
     #   kind=ast,
-    #   comment=Reuse the bounded startup warm-list walk to mark only gone executions whose stored release is missing from an otherwise published card. The existing publisher repairs that cache; no lifecycle state changes or second historical scan.,
+    #   comment=Reuse the bounded startup warm-list walk to mark every published non-forgotten execution whose stored release is missing from its card (gone rows only) or whose card1.context is not yet an object (both owned and gone rows). The existing publisher repairs that cache; no lifecycle state changes or second historical scan.,
     # ]
     def _warm_backfill_slice(self, *, budget_s=0.015):
-        """Fill warm lists and repair omitted release publication in the existing <= 20 ms, 64-row slices."""
+        """Fill warm lists and repair omitted release or card1.context publication in the existing <= 20 ms,
+        64-row slices; live rows never enter the warm lists."""
         if self._warm_done:
             return 0
         started = time.monotonic()
@@ -4701,7 +4846,8 @@ class Runtime:
                 "SELECT e.host_uuid, json_extract(e.body,'$.owner'), json_extract(e.body,'$.channels') IS NULL, "
                 "json_type(e.body,'$.release')='object' "
                 "AND COALESCE(json_type(c.body,'$.card1.release'),'null')!='object' "
-                "AND b.card=1 AND b.forgotten=0 "
+                "AND b.card=1 AND b.forgotten=0, "
+                "COALESCE(json_type(c.body,'$.card1.context'),'null')!='object' AND b.card=1 AND b.forgotten=0 "
                 "FROM agy_records e LEFT JOIN agy_cards c ON c.host_uuid=e.host_uuid "
                 "LEFT JOIN agy_backfill b ON b.host_uuid=e.host_uuid "
                 "WHERE e.kind='execution' AND e.record_key='' AND e.host_uuid>? "
@@ -4711,7 +4857,8 @@ class Runtime:
             if not rows:
                 self._warm_done = True
                 break
-            republish = [sid for sid, owner, is_pipe, missing_release in rows if owner == 'gone' and missing_release]
+            republish = [sid for sid, owner, is_pipe, missing_release, missing_context in rows
+                         if (owner == 'gone' and missing_release) or missing_context]
             if republish:
                 with self.store.deferred(), self.store.batch():
                     self.store.db.executemany(
@@ -4719,7 +4866,7 @@ class Runtime:
                         [(sid,) for sid in republish])
                 for sid in republish:
                     self.card_mark(sid)
-            for sid, owner, is_pipe, missing_release in rows:
+            for sid, owner, is_pipe, missing_release, missing_context in rows:
                 self._warm_cursor = sid
                 if owner != 'gone':
                     continue
@@ -4920,7 +5067,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.reconcile_owned,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Observe and reconcile incrementally over a live or shadow view, never from a read (skipping forgotten tombstones, P4 N1.2); fold only new rows into schedule_scan, Delivery.reconcile, receipts and task_scan, read keyed open calls only for missing hooks, and persist reconciled_through_step.,
+    #   comment=Observe and reconcile incrementally over a live or shadow view, never from a read (skipping forgotten tombstones, P4 N1.2); fold only new rows into schedule_scan, Delivery.reconcile, receipts and task_scan, read keyed open calls only for missing hooks, persist reconciled_through_step, and answer the reconciled source view (reconciled True) rather than the observation's pre-reconcile dict.,
     # ]
     def reconcile_owned(self, view):
         """The one observe-and-reconcile sequence ([ap:NQ6Z23] §5.6, N2; P2 H3.2), over ``view`` (a ReconcileView):
@@ -4930,7 +5077,8 @@ class Runtime:
         effect goes through ``view.store``. The context report is not stored here: the card publisher computes it in
         ``card_body`` (DECISION [ap:MBACWL] item 1). Called at native boundaries (the hook, the prompt response, the
         bound ``context``, the exit, a fork's source) and by the observer on a shadow view; never from a read.
-        Answers the observation's continuity; a forgotten execution's tombstone (P4 N1.2) is skipped: None."""
+        Answers the reconciled source view (reconciled True with its frontier); a forgotten execution's tombstone
+        (P4 N1.2) is skipped: None."""
         if view.record.get('forgotten'):
             return None
         generation = view.record['generation']
@@ -5009,7 +5157,8 @@ class Runtime:
         session = self.sessions.get(view.sid)
         if session is not None and session.record is view.record:
             self.observer_note(session, source)  # a boundary's run: the observer's baseline or its backoff
-        return source
+        # The answer is the reconciled view: the observation's own dict is the pre-reconcile fact (reconciled False).
+        return updated if stored is not None else source
 
     # @beacon[
     #   id=opc-neon-host@Runtime.store_card,
@@ -5335,7 +5484,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.hook,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop (stamping CF-32 own_turn_stopped + reconciled own_turn_stop_step on positively consumed active receipts at clean post-admission Stop(fullyIdle=False) while keeping wire responded/completed truthful), raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
+    #   comment=Retain a generation-bound native hook with a keyed hook_sha duplicate lookup (one legacy index build per execution), reconcile evidence, account schedule denials and effective post-hooks, update open call membership, stamp turned_generation and attribute PreInvocation and Stop (stamping CF-32 own_turn_stopped + reconciled own_turn_stop_step on positively consumed active receipts at clean post-admission Stop(fullyIdle=False) while keeping wire responded/completed truthful), stamp the hook's durable clock (hook.recorded_at equals the agy_events time it indexes, and PreInvocation records turn_started_at, turn_context_epoch and turn_pre_invocation_step), raise work_cut_by_close on a closing or closed generation, and durably retain the response and index together; callback emission is separate from native acceptance.,
     # ]
     async def hook(self, *, execution_id, generation, binding, raw, instance_id):
         """Keep the existing response owner by keyed generation and raw SHA, and update open calls at tool hooks."""
@@ -5387,10 +5536,11 @@ class Runtime:
             return {'callback_id': key, 'response_text': '{}', 'duplicate_response_owner': True}
         run = Path(record['run_dir'])
         offset = self.store.append_raw(run / 'hooks.bin', 'hooks', raw.encode() + b'\n')
+        hook_at = time.time()
         cursor = self.store.agy_event(sid, generation, 'native hook', {
-            'event': event, 'offset': offset, 'bytes': len(raw.encode()) + 1, 'callback_id': key})
+            'event': event, 'offset': offset, 'bytes': len(raw.encode()) + 1, 'callback_id': key}, at=hook_at)
         hook = {'callback_id': key, 'instance_id': instance_id, 'raw_sha256': fingerprint, 'generation': generation,
-                'event': event, 'payload': payload, 'cursor': cursor, 'state': 'observed'}
+                'event': event, 'payload': payload, 'cursor': cursor, 'state': 'observed', 'recorded_at': hook_at}
         if record.get('state') in ('closing', 'closed') or (record.get('close') or {}).get('state') in ('closing', 'closed'):
             from session_card import add_item, item
             target = session.record if session is not None else record
@@ -5468,7 +5618,11 @@ class Runtime:
                                 and not receipt.get('responded') for receipt in self.store.agy_records('receipt', sid))
                     session.record.update(own_turn='running', fully_idle=None, fully_idle_step=None,
                                           turn_started_by='input' if admitted else 'runtime',
-                                          turned_generation=generation)
+                                          turned_generation=generation,
+                                          turn_started_at=hook_at,
+                                          turn_context_epoch=session.record.get('context_epoch', 0),
+                                          turn_pre_invocation_step=(source.get('last_step')
+                                                                    if type(source.get('last_step')) is int else -1))
                     self.missing_hooks(session, cursor)
                     response = session.delivery.prepare(payload, key, continuity=source, watermark=cursor)
                 elif event == 'Stop':
@@ -5669,7 +5823,7 @@ class Runtime:
     #   id=opc@agy_close,
     #   slice_labels=opc-claude-seats,opc-neon-host,
     #   kind=ast,
-    #   comment=Execute exact generation engine closes with the shared gate and deferred writer. Witnessed absence retires obsolete causes; explicit readmission after preemption rechecks current work. Preserve legacy fences and the forced latch; handover cancels recovery after admission.,
+    #   comment=Execute exact generation engine closes with the shared gate and deferred writer. Witnessed absence retires obsolete causes; explicit readmission after preemption rechecks current work. Preserve legacy fences and the forced latch; handover cancels recovery after admission. Every early answer (already closing/closed, already gone, exact-close absence) first clears a stale own turn and omission deadline durably through close_task._clear_neon_own_turn.,
     # ]
     async def close(self, execution_id, *, generation=None, only_if_idle=True, force=False,
                     decider=None, binding=None, timeout=30.0, _internal_mode=None, close_id=None, mode=None, **extra):
@@ -5699,15 +5853,24 @@ class Runtime:
                                           card=card if generation == record['generation'] else None)
                 if (prior is not None and not
                         (prior['status'] == 'preempted' and mode in close_task.READMISSION_MODES)):
-                    if prior['absence_proved'] and close_task.retire_collection_items(record, generation, at=time.time()):
-                        with self.store.deferred():
-                            self.store.agy_put('execution', sid, record)
-                        changed = getattr(self.host, 'changed', None)
-                        if changed is not None:
-                            changed.set()
-                        syncer = getattr(self.host, 'syncer', None)
-                        if syncer is not None:
-                            await syncer.durable()
+                    if prior['absence_proved']:
+                        retired = close_task.retire_collection_items(record, generation, at=time.time())
+                        if record.get('own_turn') != 'idle' or record.get('stop_omission_due_at') is not None:
+                            close_task._clear_neon_own_turn(
+                                record,
+                                finished_by=(record.get('close') or {}).get('finished_by') or (
+                                    'natural_exit' if record.get('owner') == 'gone' else None),
+                                prior_close_state=(record.get('close') or {}).get('state'))
+                            retired = True
+                        if retired:
+                            with self.store.deferred():
+                                self.store.agy_put('execution', sid, record)
+                            changed = getattr(self.host, 'changed', None)
+                            if changed is not None:
+                                changed.set()
+                            syncer = getattr(self.host, 'syncer', None)
+                            if syncer is not None:
+                                await syncer.durable()
                     return prior
                 if record['generation'] != generation:
                     raise ValueError('Antigravity generation does not match')
@@ -5751,10 +5914,34 @@ class Runtime:
                     'closed': closing.get('state') == 'closed' and card['process']['absence_proved'],
                     'timed_out': closing.get('timed_out', False), 'close': closing, 'card': card}
 
+        def settle_dead_own_turn():
+            """A closing/closed or gone execution owns no turn: clear it durably before any early answer."""
+            target = (session.record if session is not None
+                      and (record.get('close') or {}).get('state') in ('closing', 'closed')
+                      else session.record if session is not None and session.record.get('owner') == 'gone'
+                      else record)
+            if target.get('own_turn') != 'idle' or target.get('stop_omission_due_at') is not None:
+                close_task._clear_neon_own_turn(
+                    target,
+                    finished_by=(target.get('close') or {}).get('finished_by') or (
+                        'natural_exit' if target.get('owner') == 'gone' else None),
+                    prior_close_state=(target.get('close') or {}).get('state'))
+                self.store.agy_put('execution', sid, target)
+                if session is not None and target is not session.record:
+                    mirror = {key: target[key] for key in (
+                        'own_turn', 'stop_omission_due_at', 'own_turn_end_source',
+                        'turn_interrupted_by_exit', 'turn_interrupted_by_exit_generation') if key in target}
+                    session.record.update(mirror)
+                    for key in ('own_turn_end_source', 'turn_interrupted_by_exit',
+                                'turn_interrupted_by_exit_generation'):
+                        if key not in mirror:
+                            session.record.pop(key, None)
+            return target
+
         if (record.get('close') or {}).get('state') in ('closing', 'closed'):
-            return answer(session.record if session is not None else record)  # no second admission
+            return answer(settle_dead_own_turn())  # no second admission
         if record.get('owner') == 'gone':
-            return answer(record)
+            return answer(settle_dead_own_turn())
         created_witness = False
         if session is None:
             if gate_mode not in ('forced', 'final'):
@@ -6164,6 +6351,8 @@ class Runtime:
                               'close_authority', 'ownership_reason', 'exit_code', 'exit_code_unknown',
                               'exited_at', 'owner_evidence', 'protocol_unknown_reason', 'native_model_mismatch',
                               'setup_native_candidate', 'load_replay_updates', 'account',
+                              'turn_interrupted_by_exit', 'turn_interrupted_by_exit_generation',
+                              'own_turn_end_source',
                               'observation_unavailable'):  # the ended generation's; this one's obligation is fresh
                 record.pop(stale_key, None)
             if reopen:  # archived in the history entry just appended; the new generation is not force-closed

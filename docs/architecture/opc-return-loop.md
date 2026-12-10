@@ -18,7 +18,7 @@ flowchart TD
     POL["Program policy field: return_loop adopted"] --> RULE["conductor_return_rules.return_loop_adopted(policy, switch)"]
     SW["oc.sh switchboard return-status --json: the switch field"] --> LIVE["return_loop_live(switch): opted in, not off, stage 2"]
     LIVE --> RULE
-    READ["conductor_bookkeeping._context: quick policy, root policy, else StageConfiguration"] --> POL
+    READ["conductor_bookkeeping._context: Room.policy(P) (quick/full; no root-stub or seed fallback)"] --> POL
     RULE --> STEP["BookkeepingRuntime.return_loop_enabled: oc.sh step"]
     RULE --> ASK["oc_ask.digest_adopted: the question's digest"]
     RULE --> FORK["conductor_forks.adoption: the fork lane"]
@@ -32,9 +32,16 @@ read beside it. A missing or unreadable field, an unknown switch or a failed rea
 is simply not adopted, with no refusal and no warning. The stage-2 switch alone
 never adopts, and nothing in the code writes the policy field.
 
+W1-F3 removes the last host-RPC context read from the path: `engine.switchboard.checks.context_of` passes
+`card/1.context` straight to `oc_ask.context_reading` for BOTH Claude (`claude_host`) and Neon (`neon_host`), with
+`state == 'measured'` and a non-negative int occupancy; window is a positive `window_tokens`, else Neon-only
+`planning_reference.tokens`/`498303`, and a Claude card without a positive window returns `None` rather than
+inventing one. There is zero live Claude host RPC and zero `facts['context']` fallback. `oc_inbox_agent.RECORD_ONLY`
+includes `session.context`, so a coalesced context event is retained without inbox ring or default-log duplication.
+
 Sources: `scripts/conductor_return_rules.py:return_loop_adopted,return_loop_live`;
 `scripts/conductor_bookkeeping.py:BookkeepingRuntime.return_loop_enabled,_context`;
-`scripts/oc_ask.py:digest_adopted,QuestionDigest`;
+`scripts/oc_ask.py:digest_adopted,context_reading,QuestionDigest`;
 `scripts/engine/switchboard/conductor_forks.py:adoption`.
 
 ## Custody: the step hands its waits to the Switchboard

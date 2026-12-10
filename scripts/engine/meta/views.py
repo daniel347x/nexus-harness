@@ -222,6 +222,22 @@ class SessionView:
     accounting_owner: str | None = None
     watched_count: int = 0
     assessment: dict | None = None
+    # W1-F2b: its own Conductor tenure row (``{"role", "scope", "number", "sub_ordinal", "current"}``) when the
+    # registry binds it, else None; ``is_conductor`` is the typed identity (a Conductor's fork stays false and keeps
+    # its base's number). ``current`` is registry order (the program's newest bound number), never liveness.
+    tenure: dict | None = None
+    is_conductor: bool = False
+    # W1-F2b: the typed fork source its launch facts carry (``conductor`` for a Conductor's own fork); None otherwise.
+    # Display consumers use it to keep a self-fork out of the Conductor slot without promoting or guessing.
+    fork_source: str | None = None
+    # P3b: the card/1 facts Meta projects for display and the Switchboard, strictly additive. An OpenCode row's card
+    # carries no context group (``engine.meta.opencode.card_of``), so ``context`` is None there.
+    generation: int | None = None
+    account: dict | None = None
+    manager_session: str | None = None
+    display: dict | None = None
+    prompt_drift: list[str] | None = None
+    context: dict | None = None
 
 
 @dataclass(frozen=True)

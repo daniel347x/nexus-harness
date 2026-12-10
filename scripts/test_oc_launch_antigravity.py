@@ -293,9 +293,10 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
              "state": r.get("state") or "running", "since": T0}
             for r in reg if oc_binding.row_session_id(r)
         ]
+        kind = "quick" if (wf is not None and oc_common.quick_policy(wf.note or "") is not None) else "full"
         s = make_meta_store(
             sessions=rows,
-            programs=[{"handle": program, "name": "Neon test", "kind": "full", "registry": reg,
+            programs=[{"handle": program, "name": "Neon test", "kind": kind, "registry": reg,
                        "note": wf.note if wf is not None else "", "status": "running"}],
             tenures=tenures,
             silent_feeds=silent,
@@ -306,6 +307,12 @@ def _wire_agy_room(monkeypatch, host, wf=None, *, program=PROG, silent=()):
         return Meta(s, Seats(s), feeds=feeds, clock=lambda: T0)
 
     monkeypatch.setattr(oc_meta, "open_meta", _open_agy_meta)
+    from engine.room import Room
+
+    def opened(cls, path=None):
+        meta = _open_agy_meta()
+        return Room.over(meta.store, meta=meta, seats=meta.seats, clock=meta.clock)
+    monkeypatch.setattr(Room, "open", classmethod(opened))
 
 
 @pytest.fixture
@@ -589,7 +596,7 @@ def test_b2_busy_agy_conductor_refuses_second_launch_until_idle(agy_env):
     buf = io.StringIO()
     with redirect_stdout(buf), pytest.raises(SystemExit, match="no second active conductor"):
         asyncio.run(oc_launch.run(make_args()))
-    assert f"Antigravity Conductor {AGY_1} is still BUSY" in buf.getvalue()
+    assert "holder_turn_live" in buf.getvalue()
     assert not agy_env.wf.writes
 
 

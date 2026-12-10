@@ -30,9 +30,9 @@ flowchart LR
         Hist["useSource(true): 📦 History pages, on switch"]
     end
     subgraph Server["App server (one process, every tab)"]
-        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(Room-backed snapshot + 10-min change log + reaping + card flags);<br/>/api/claude/turns + ClaudeGlance keep local fast paths + Room.turns fallback"]
+        CR["Handler._claude_route<br/>→ ClaudeFacade.sessions → ClaudeList.answer<br/>(Room-backed snapshot + Conductor tenure/slots + 10-min change log +<br/>reaping + card flags + C6 observation);<br/>/api/claude/turns + ClaudeGlance keep local fast paths + Room.turns fallback"]
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
-        OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + HTTP enrich, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
+        OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + running-program union +<br/>Conductor tenure + HTTP enrich + C6 observation, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
@@ -104,8 +104,8 @@ flowchart TD
     Health["health every 10 s (best-effort, 10 s backoff on outage)"]
     Changes["Warm Room delta: Room.changes(since, limit=100) via pane_room.py,<br/>paged; reset refills on retention gap / backward head / store replacement;<br/>initial no-store start keeps legacy host changes"]
     Cards["_sync_cards (P3 W2.1 + A7): watched card/1 map ({session: card}, 600 s);<br/>seat_turn.changes(cursor, ids=…, hold_s=0) per store (+ read-only engine index<br/>for OpenCode), then _overlay_unknown_cards enforces Room-unknown precedence"]
-    Fill["_fill: complete Room.sessions drains for Claude and all Neon roles (fixes F28)<br/>validated before publication, enriched locally via host selectors;<br/>fail-closed retention on established store loss"]
-    Members["_membership: universe() per view over canonical session_key evidence;<br/>closes missing program/session edges via Room.program / Room.session<br/>(A7 unknown excluded from live view)"]
+    Fill["_fill: complete Room.sessions drains (Claude + all Neon roles) +<br/>pane_room.drain_programs(running=True), validated before publication,<br/>enriched locally via host selectors (Room Conductor tenure wins over wire role);<br/>fail-closed retention + C6 observation on store or drain errors"]
+    Members["_membership: universe() per view over canonical session_key evidence +<br/>Room.programs(running=True) / turn_live cores admitted to view=week;<br/>closes missing program/session edges via Room.program / Room.session<br/>(A7 unknown excluded from live view)"]
     Activity["program_activity every universe_idle_scan_minutes"]
      Project["_refresh_projections: every held row each lap,<br/>Room.session(index_only=True), no host fallback;<br/>canonical changes dirty rows even when host bytes stay identical"]
     Build["_build: projected records for live membership, order and successors;<br/>Room provenance protected from legacy placement overwrites;<br/>changed rows, immutable snapshot + seq log + cards/card_rev"]
@@ -134,12 +134,23 @@ browser's 3-second list read only reads its snapshot, and server session-state r
 `_agy_context` checks) read the snapshot's watched `card/1` map with zero host `state`
 polls (P3 W2.1 + W2.2). When the engine store is present, `ClaudeList` reads read-only
 `Room` and `Room.changes` through `pane_room.py`: `_fill` drains all Claude and Neon roles
-(fixing F28 non-Manager Neon discovery), `_membership` closes program and parent edges via
-`Room.program` and `Room.session`, `follow` tracks paged `Room.changes` deltas with clean
-reset refills on retention gaps, backward heads or store replacement (retaining the prior
-list fail-closed if an established store disappears), and `_sync_cards` overlays A7
-`unknown` precedence over host `card/1` enrichment even when host cards are absent or the
-host is unavailable (initial no-store startups keep the legacy host follower). An exact-row
+plus `pane_room.drain_programs(running=True)` (refreshed once a minute in `follow` with
+separate lap-level `_room_error` and `_programs_error` tracking), `_room_place`,
+`_room_to_record`, `_merge_room_host`, `_display_role` and `_lineage` project Room's
+Conductor tenure (`tenure`, `conductor_n`, `is_conductor`) over stale native wire roles
+while preserving Conductor self-fork and codebook-worker exclusions, `_membership` admits
+`Room.programs(running=True)` and `turn_live` cores into `view=week` regardless of age and
+closes program and parent edges via `Room.program` and `Room.session`, `follow` tracks
+paged `Room.changes` deltas with clean reset refills on retention gaps, backward heads or
+store replacement (retaining the prior list fail-closed if an established store disappears),
+`_envelope` emits additive C6 `observation: {status, asOf, coverage, reasons}` consumed by
+`sessions.js` (unified `rowBackend`/`backendName` chips and labels, `backgroundCount -> null`
+and `own: 'unknown'` on degraded observation, `opcSidebar.running()` `stale`/`unavailable`
+propagation) and `running-strip.js` (keeping held rows under `dataset.source = 'stale'`
+with diagnostic tooltips and never relabeling degraded reads `'live'`, identically on
+desktop and `/m`), and `_sync_cards` overlays A7 `unknown` precedence over host `card/1`
+enrichment even when host cards are absent or the host is unavailable (initial no-store
+startups keep the legacy host follower). An exact-row
 lookup (one execution, such as a just-launched Manager's row or a non-Manager Neon worker)
 that the snapshot lacks is read by the asking request itself, the lookup lane (P3 W2.6 +
 W2.1, `ClaudeList.lookup`): positional `Room.session` plus optional stored `seat_turn.card`
@@ -153,12 +164,62 @@ Room projection refreshes do not advance the host observation timestamp. Closed 
 Managers display as sleeping; other closed or ended Managers display as ended, with
 same-workspace live successor metadata drawn from projected records.
 
+### W1-F3 single-carrier projection and the program policy
+
+The App's host links now carry one session-fact source. `ClaudeList._card_to_record` reads
+`card/1`'s `context`, `display`, public `account` and `prompt_drift_of(card)` directly;
+`_room_to_record` / `_merge_room_host` consume `Room._session_data`'s `generation`,
+`account`, `manager_session`, `display`, `prompt_drift` and `context`, deleting the
+hardcoded `'generation': 0` / `'account': {}` and never borrowing a previous generation.
+`follow()` refreshes both `lastContext` and `contextReadout` on a coalesced
+`session.context` event (and same-tx `seat.ended`) with zero `_fill()` refill and zero
+host-summary polling; Neon compaction flips immediately to `state='unknown'`, and pruned
+rows stay honestly unknown. `_BASE_SESSION_FIELDS` no longer carries `context_windows`,
+`_BASE_GENERATION_FIELDS` no longer carries `last_completed_model_call`/`context`, and
+`_learn_windows`, `_host_context_windows` and `context_readout_for_uuid` are deleted.
+Program policy reads follow `Room.policy(P)`: a `--full` launch writes `seed_stub: true`
+in its root policy and seeds `meta_programs` immediately, so the first 5 s step is not a
+gap; `oc_policy.{adopt_stage_configuration,cleanup_superseded_root_stub}` are the only
+Workflowy-writing policy orchestrators, and they persist through
+`Meta.upsert_program_policy` without naming `meta_*` tables.
+
+```mermaid
+flowchart LR
+    subgraph HOSTS["Runtime Host Core (Warm Restart Restages)"]
+        CL_STORE["host.sqlite3:sessions<br/>last_completed_model_call + context_windows<br/>CARD_FORMAT 4→5 background restage"]
+        NE_STORE["host.sqlite3:agy_records + agy_cards<br/>agy_context.context_report (fat host-internal)<br/>Runtime._warm_backfill_slice card1.context restage"]
+        DIAG["Host RPC ONLY: agy_reads.answer<br/>mcp_context_context_status · oc_agy --diagnostics · oc_ask"]
+        NE_STORE -->|"fat sibling (host-internal)"| DIAG
+    end
+    subgraph CARD["Pure Single Carrier (session_card.py)"]
+        ADP_C["card_writer._claude_context"]
+        ADP_N["card_writer._neon_context"]
+        SC["session_card.card(..., context=None)<br/>_context() &lt;=512 B · prompt_drift_of()"]
+        CL_STORE --> ADP_C --> SC
+        NE_STORE --> ADP_N --> SC
+    end
+    subgraph ENGINE["Engine Room (store.py + meta + room)"]
+        META["Meta._plan (1 SQLite BEGIN IMMEDIATE tx)<br/>facts['card1'] (AGY_FACTS['context'] DELETED)<br/>full _card_context_fingerprint → META_KINDS 'session.context'<br/>(suppressed if seat.ended already fired for sid)"]
+        EV["engine_events<br/>'session.context' in oc_inbox_agent.RECORD_ONLY"]
+        RM["Room._session_data<br/>generation · account · display · prompt_drift · context"]
+        SC --> META --> EV
+        META --> RM
+    end
+    subgraph READERS["Zero-Fallback Consumers"]
+        APP["ClaudeList.follow(:1815–1925)<br/>reloads any cc-/agy- event → _merge_room_host<br/>lastContext & contextReadout (unknown if None;<br/>context_readout_for_uuid DELETED)"]
+        SB["switchboard/checks.py:context_of<br/>reads card/1.context (Claude RPC DELETED)"]
+        CLI["oc_claude · oc_agy · oc_managers · oc_engage<br/>Room._session_data (neutral prompt_drift copy)"]
+        EV --> APP
+        RM --> APP & SB & CLI
+    end
+```
+
 ## OpenCode rows, cards and seals
 
 ```mermaid
 flowchart LR
-    Read["OpenCodePrograms._read_snapshot / _publish_snapshot (background)<br/>Room.sessions + Room.program drains via pane_room.py (ownership/placement),<br/>optional OpenCode HTTP enrichment (httpDegraded on outage),<br/>single-lock publication with A7 unknown precedence over busy/shell waits"]
-    Row["opencode_row + project_turn_truth + opencode_evidence:<br/>Room program/parent precedence (including agy- parents);<br/>canonical phase and turn_live, unknown lifecycle suppression"]
+    Read["OpenCodePrograms._read_snapshot / _publish_snapshot (background)<br/>Room.sessions + drain_programs(running=True) + Room.program via pane_room.py,<br/>session_card.LIVE_PHASES / turn_live, optional OpenCode HTTP enrichment,<br/>single-lock publication with C6 observation and A7 unknown precedence"]
+    Row["opencode_row + project_turn_truth + opencode_evidence:<br/>Room program/parent + top-level Conductor kind/conductorN (forks excluded);<br/>canonical phase and turn_live, unknown lifecycle suppression"]
     Universe["universe(): one membership rule over canonical session_key:<br/>live or waiting · ★ or 📌 · unsealed activity<br/>inside idle_unsealed_days · the view's age window"]
     Scan["SealScan: every 30 min a niced child<br/>oc.sh seal --unsealed --json<br/>--root-cache PATH, last --changed-since MARK"]
     Roots["Child-owned seal-roots.json<br/>{program: {version, root, read_at}}<br/>write beside, then rename"]
@@ -180,11 +241,16 @@ flowchart LR
 ```
 
 `OpenCodePrograms` treats read-only `Room` (`pane_room.py`) as the authority for OpenCode
-session membership, placement and lifecycle: `_read_snapshot` drains `Room.sessions` and
-`Room.program`, enriches optionally from OpenCode HTTP (retaining Room rows with
-`httpDegraded: true` when HTTP is down, and retaining the last coherent cache on failed
-Room drains), and `_publish_snapshot` commits rows, unknown IDs and universe evidence under
-one lock so A7 `unknown` suppresses native busy/shell waits and `/api/opencode/activity`.
+session membership, placement, Conductor tenure and lifecycle: `_read_snapshot` drains
+`Room.sessions`, `pane_room.drain_programs(running=True)` (retaining pre-window running
+programs in snapshots and `view=week` via `turn_live` and `session_card.LIVE_PHASES`), and
+`Room.program`, passes Room `is_conductor` and `conductor_n` through `places` so
+`opencode_row` emits top-level `kind='conductor'` and `conductorN` (forks excluded),
+enriches optionally from OpenCode HTTP (retaining Room rows with `httpDegraded: true` when
+HTTP is down and emitting additive C6 `observation`), and `_publish_snapshot` commits rows,
+unknown IDs, running cores and universe evidence under one lock (marking retained caches
+`observation.status = 'stale'` and no-cache errors `'unknown'` on `roomDegraded`) so A7
+`unknown` suppresses native busy/shell waits and `/api/opencode/activity`.
 W2.7's delta from base `6a9e1839` is recorded in [ap:7CJ1T2], including the landed commit and fixture evidence.
 The pane keeps only MARK and the final status rows; the seal child owns the root-read file under
 `$XDG_STATE_HOME/opencode-companion/pane/` (`~/.local/state` when unset).

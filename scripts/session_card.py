@@ -43,6 +43,7 @@ DECIDER_KINDS = ('collector', 'keeper', 'watch_seat', 'manager', 'dan', 'history
 HOLD_CLASSES = ('tenure', 'base', 'stays')
 CLOSE_MODES = ('automatic', 'handover', 'operator', 'forced', 'final')
 STORE_KINDS = ('host_claude', 'host_neon', 'engine')
+_STORE_OF_RUNTIME = {'claude': 'host_claude', 'neon': 'host_neon', 'opencode': 'engine'}
 
 PROCESS_STATES = ('starting', 'alive', 'draining', 'absent', 'unknown', 'none')
 TRANSPORTS = ('channels', 'pipe', None)
@@ -60,6 +61,9 @@ CLOSE_STATES = ('none', 'closing', 'closed')
 CLOSE_STEPS = (None, 'rpc', 'terminate', 'kill', 'exit', 'release')
 FINISHED_BY = (None, 'reply', 'rpc_bound', 'sigterm', 'sigkill', 'natural_exit', 'reconstruct',
                'no_process', 'abandoned')
+CONTEXT_STATES = ('measured', 'unknown')
+CONTEXT_SOURCES = ('claude_host', 'neon_host', 'opencode')
+CONTEXT_MAX_BYTES = 512      # a card's context evidence is one small typed record, never a fat report
 
 STATE_GROUPS = ('process', 'turn', 'episode', 'work', 'schedule')
 IDENTITY_KEYS = ('program', 'socket', 'parent', 'role', 'agent')
@@ -103,6 +107,31 @@ def _count(value):
 
 def _text(value):
     return value if isinstance(value, str) else None
+
+
+def _cap_str(value, limit):
+    """A nonempty string cut to ``limit`` characters, else None."""
+    return value[:limit] if isinstance(value, str) and value else None
+
+
+def prompt_input_tokens(usage):
+    """``input + cache_read + cache_creation``: the card's one prompt-input occupancy figure, never output.
+
+    All three counters must be non-negative ints; anything else reads None (unknown), never zero.
+    """
+    keys = ('input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens')
+    if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in keys):
+        return None
+    return sum(usage[key] for key in keys)
+
+
+def epoch_seconds(value):
+    """A finite, non-bool number of wall-clock seconds, else None.
+
+    The card stores the moment its producer already read (``time.time()``); it never parses a text timestamp, so a
+    non-numeric value reads None (the measurement time is unknown) rather than an invented instant.
+    """
+    return value if _number(value) is not None else None
 
 
 def _one_of(name, value, allowed):
@@ -248,7 +277,11 @@ def lifetime_class(labels, role=None):
 # ---------------------------------------------------------------------------------------------- the format (§3.2)
 
 def _account(given):
-    """A ``{identity, label}`` Neon account stamp (rev 2.5 §3.2, §4.8.2 (b)), or None."""
+    """A ``{identity, label}`` Neon account stamp with an optional ``epoch`` (rev 2.5 §3.2, §4.8.2 (b)), or None.
+
+    Only those public facts survive: ``config_dir``, credentials and every other host record key are dropped here,
+    so a card can never carry the login it was built from.
+    """
     if given is None:
         return None
     if not isinstance(given, dict):
@@ -256,7 +289,122 @@ def _account(given):
     identity, label = given.get('identity'), given.get('label')
     if not isinstance(identity, str) or not identity or not isinstance(label, str) or not label:
         raise ValueError("a card/1's account needs nonempty string identity and label")
-    return {'identity': identity, 'label': label}
+    built = {'identity': identity, 'label': label}
+    if type(given.get('epoch')) is int:
+        built['epoch'] = given['epoch']
+    return built
+
+
+def _display(given):
+    """A card/1's public ``display`` stamp: cwd, actual model/effort and Workflowy readiness, or None.
+
+    A dict always reads back as the four-key shape (a caller may ask for one field), other keys are dropped, and a
+    non-dict is refused. ``None`` stays None so a card omits the key entirely.
+    """
+    if given is None:
+        return None
+    if not isinstance(given, dict):
+        raise ValueError("a card/1's display is None or a dict")
+    ready = given.get('workflowy_ready')
+    return {'cwd': _text(given.get('cwd')), 'actual_model': _text(given.get('actual_model')),
+            'actual_effort': _text(given.get('actual_effort')),
+            'workflowy_ready': ready if type(ready) is bool else None}
+
+
+def _fit_context(out):
+    """Hold one context record to ``CONTEXT_MAX_BYTES`` by trimming prose fields in a fixed order."""
+    for field, nested in (('reason', False), ('source', True), ('message_id', False), ('model', False)):
+        if _size(out) <= CONTEXT_MAX_BYTES:
+            return out
+        holder = out.get('planning_reference') if nested else out
+        if not isinstance(holder, dict) or not holder.get(field):
+            continue
+        while _size(out) > CONTEXT_MAX_BYTES and holder.get(field):
+            text = holder[field][:-1]
+            if text:
+                holder[field] = text
+            elif nested:
+                holder.pop(field)
+                break
+            else:
+                holder[field] = None
+                break
+    size = _size(out)
+    if size > CONTEXT_MAX_BYTES:
+        raise ValueError(f'card/1 context is at most {CONTEXT_MAX_BYTES} bytes; this one is {size}')
+    return out
+
+
+# @beacon[
+#   id=opc@session_card._context,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Normalize the card/1 context evidence into one typed measured-or-unknown record: one bounded occupancy figure, compact planning reference and advisory and a hard 512-byte trim; evidence only, never a lifecycle or Send rule.,
+# ]
+def _context(value):
+    """A card/1's ``context`` evidence (W1-F3 §6.6): one small typed record of prompt-input occupancy.
+
+    ``measured`` carries a non-negative int occupancy and a finite measurement time; ``unknown`` carries neither and
+    says why. Occupancy is prompt input only (its producer applies one formula); planning reference and advisory are
+    compacted to their public numbers, and the whole record is held to ``CONTEXT_MAX_BYTES``.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("a card/1's context is None or a dict")
+    state = _one_of('context.state', value.get('state'), CONTEXT_STATES)
+    source = _one_of('context.source', value.get('source'), CONTEXT_SOURCES)
+    generation = value.get('generation')
+    if generation is not None and type(generation) is not int:
+        raise ValueError('context.generation is an int or None')
+    window_tokens = value.get('window_tokens')
+    if window_tokens is not None and (type(window_tokens) is not int or window_tokens <= 0):
+        raise ValueError('context.window_tokens is a positive int or None')
+    measured_at = value.get('measured_at')
+    if measured_at is not None and _number(measured_at) is None:
+        raise ValueError('context.measured_at is a finite number or None')
+    if state == 'measured':
+        occupancy_tokens = value.get('occupancy_tokens')
+        if type(occupancy_tokens) is not int or occupancy_tokens < 0:
+            raise ValueError('measured context.occupancy_tokens is a non-negative int')
+        measured_at = _number(measured_at)
+        message_id = _cap_str(value.get('message_id'), 64)
+    else:
+        occupancy_tokens, measured_at, message_id = None, None, None
+    out = {'state': state, 'generation': generation, 'occupancy_tokens': occupancy_tokens,
+           'window_tokens': window_tokens, 'measured_at': measured_at,
+           'model': _cap_str(value.get('model'), 64), 'message_id': message_id,
+           'source': source, 'reason': _cap_str(value.get('reason'), 96)}
+    reference = value.get('planning_reference')
+    if isinstance(reference, dict):
+        tokens = reference.get('tokens')
+        if type(tokens) is not int or tokens <= 0:
+            raise ValueError('context.planning_reference.tokens is a positive int')
+        compact = {'tokens': tokens}
+        for key in ('clean_recall', 'first_checkpoint'):
+            if type(reference.get(key)) is int and reference[key] > 0:
+                compact[key] = reference[key]
+        reference_source = _cap_str(reference.get('source'), 48)
+        if reference_source is not None:
+            compact['source'] = reference_source
+        out['planning_reference'] = compact
+    advisory = value.get('advisory')
+    if isinstance(advisory, dict):
+        compact = {}
+        for key in ('target_fraction', 'preparation_fraction', 'strong_landing_fraction'):
+            fraction = _number(advisory.get(key))
+            if fraction is not None and 0 < fraction <= 1:
+                compact[key] = fraction
+        target = advisory.get('target_tokens')
+        if type(target) is int and target > 0:
+            compact['target_tokens'] = target
+        elif 'target_fraction' in compact and 'planning_reference' in out:
+            derived = int(out['planning_reference']['tokens'] * compact['target_fraction'])
+            if derived > 0:
+                compact['target_tokens'] = derived
+        compact['fraction_used'] = _number(advisory.get('fraction_used')) if state == 'measured' else None
+        out['advisory'] = compact
+    return _fit_context(out)
 
 
 def _process(given):
@@ -415,13 +563,15 @@ def _shed(card):
 def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknown', identity=None, labels=None,
          account=None, process=None, turn=None, episode=None, work=None, schedule=None, settled_since=None,
          close=None, holds=(), items=(), faults=(), forgotten=None, unknown=(), store=None, version=0,
-         updated_at=None, operator_force_closed=None, release=None):
+         updated_at=None, operator_force_closed=None, release=None, display=None, context=None):
     """Build one ``card/1`` with every base key present. Unstated facts read
     ``unknown`` (the state groups, the coverages and the wake) or empty (lists), never settled; ``unknown`` lists each
     state group that reads unknown beside the writer's own codes. Lists are capped (``CAPS``) with their full length
     under ``<name>_count``, items keeping the open ones first; vocabularies are checked (``ValueError``); the card is
     held to 16 KiB. ``writer`` is answer-time only; optional force and generation
-    release evidence is omitted when absent, never replaced by a fabricated empty checklist."""
+    release evidence is omitted when absent, never replaced by a fabricated empty checklist. ``display`` and
+    ``context`` are additive session facts, normalized by their own pure helpers and never folded into ``faults``
+    or ``unknown``; a missing ``store.kind`` defaults to the runtime's own store."""
     if not isinstance(id, str) or not id:
         raise ValueError("a card/1's id is the session's id")
     _one_of('runtime', runtime, RUNTIMES)
@@ -430,12 +580,20 @@ def card(*, id, runtime, native_id=None, generation=None, lifetime_class='unknow
         raise ValueError("a card/1's generation is an int, or None for OpenCode")
     identity = identity if isinstance(identity, dict) else {}
     store = store if isinstance(store, dict) else {}
+    if store.get('kind') is None:
+        store = {'kind': _STORE_OF_RUNTIME[runtime], 'identity': store.get('identity')}
     built = {
         'format': FORMAT, 'id': id, 'runtime': runtime, 'native_id': _text(native_id), 'generation': generation,
         'class': lifetime_class, 'identity': {key: _text(identity.get(key)) for key in IDENTITY_KEYS},
         'labels': copy.deepcopy(labels) if isinstance(labels, dict) else {}, 'account': _account(account),
         'process': _process(process), 'turn': _turn(turn), 'episode': _episode(episode), 'work': _work(work),
         'schedule': _schedule(schedule), 'settled_since': _stamp(settled_since), 'close': _close(close, generation)}
+    shown = _display(display)
+    if shown is not None:
+        built['display'] = shown
+    evidence = _context(context)
+    if evidence is not None:
+        built['context'] = evidence
     if release is not None:
         built['release'] = copy.deepcopy(release)
     if operator_force_closed is not None:
@@ -490,6 +648,34 @@ def unknown_card(*, id, runtime, native_id=None, generation=None, identity=None,
 
 
 # ------------------------------------------------------------------------------------------ the pure functions (§3.3)
+
+# @beacon[
+#   id=opc@session_card.prompt_drift_of,
+#   slice_labels=opc-session-lifecycle,
+#   kind=ast,
+#   comment=Read a card's launch prompt-drift labels as ordered de-duplicated tokens from one comma string or a list of them; evidence only, never a lifecycle Send or close rule.,
+# ]
+def prompt_drift_of(card) -> list[str] | None:
+    """The launch prompt's drift labels (``labels.prompt_drift``) as tokens, or None.
+
+    The stored label is one comma-separated string or a list/tuple of them; pieces are stripped, empty pieces are
+    dropped and the first occurrence wins. It is evidence on the card, never an admission rule.
+    """
+    if not isinstance(card, dict):
+        return None
+    labels = card.get('labels')
+    if not isinstance(labels, dict):
+        return None
+    raw = labels.get('prompt_drift')
+    if isinstance(raw, str):
+        pieces = raw.split(',')
+    elif isinstance(raw, (list, tuple)):
+        pieces = [piece for entry in raw if isinstance(entry, str) for piece in entry.split(',')]
+    else:
+        return None
+    tokens = list(dict.fromkeys(piece.strip() for piece in pieces if piece.strip()))
+    return tokens or None
+
 
 def _not_current(card):
     """The card is not a decision basis: not ``card/1``, or the read path found its writer stalled or behind."""
@@ -586,43 +772,56 @@ def effective_phase(card: dict | None, *, watched_count: int = 0) -> str:
 #   id=opc@lifecycle_state,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The sole lifecycle truth table: preserve starting and open work, end unspawned failed Claude launches and unattached absent Neon sessions, and keep resumable closed generations distinct.,
+#   comment=The sole lifecycle truth table: an alive or draining process reads open strictly before any unknown work phase, unknown ownership and stale observation stay fail-closed, and unspawned failed Claude launches, unreleased absent Neon generations, closed OpenCode sessions and resumable closed generations stay distinct.,
 # ]
 def lifecycle_state(card: dict | None, *, archived: bool = False,
                     fresh_socket_gone: bool = False) -> tuple[str | None, str | None]:
     """Project lifecycle separately from work phase and Send admission, without any I/O."""
-    if fresh_socket_gone:
+    if fresh_socket_gone:                                                                        # 1
         return 'ended', 'fresh_socket_gone'
-    ph = phase(card)
-    if not isinstance(card, dict) or card.get('format') != FORMAT or ph == 'unknown':
+    if not isinstance(card, dict) or card.get('format') != FORMAT or _not_current(card):           # 2
         return None, None
-    if card.get('operator_force_closed'):
+    if card.get('operator_force_closed'):                                                         # 3
         return 'ended', 'force_closed'
     forgotten = card.get('forgotten') or {}
     reason = 'trimmed' if (forgotten.get('decider') or {}).get('kind') == 'history' else 'forgotten'
-    if forgotten:
+    if forgotten:                                                                                 # 4
         return 'ended', reason
-    if archived:
+    if archived:                                                                                  # 5
         return 'ended', 'archived'
-    if ph == 'gone':
+    ph = phase(card)
+    if ph == 'gone':                                                                              # 6
         return 'ended', reason
-    if ph == 'starting':
+    process = _get(card, 'process', 'state')
+    if process == 'starting' or ph == 'starting':                                                  # 7
         return 'starting', None
-    if ph in LIVE_PHASES:
+    if process in ('alive', 'draining') and not (                                                  # 8
+            card.get('runtime') == 'opencode' and _get(card, 'close', 'state') == 'closed'):
         return 'open', None
-    runtime, process = card.get('runtime'), _get(card, 'process', 'state')
-    if runtime == 'claude' and process == 'absent':
+    if process == 'unknown':                                                                       # 9
+        return None, None
+    if ph in LIVE_PHASES:                                                                          # 10
+        return 'open', None
+    runtime = card.get('runtime')
+    if runtime == 'claude' and process == 'absent':                                                # 11
         if card.get('generation') == 0 and any(
                 isinstance(f, dict) and f.get('code') == 'launch_failed'
                 and (not isinstance(f.get('detail'), dict) or f['detail'].get('has_run_dir') is not True)
                 for f in card.get('faults') or ()):
             return 'ended', 'launch_failed'
         return 'closed', None
-    if runtime == 'neon' and process == 'absent' and not socket_occupied(card) and ph in ('done', 'attention'):
-        return ('closed', None) if card.get('native_id') else ('ended', 'no_native_id')
-    if runtime == 'opencode' and _get(card, 'close', 'state') == 'closed':
-        return 'closed', None
-    return 'open', None
+    if runtime == 'neon' and process == 'absent':                                                  # 12
+        if ph == 'unknown':
+            return None, None
+        if (not socket_occupied(card) and _count(_get(card, 'process', 'unreleased_generations')) == 0
+                and ph in ('done', 'attention')):
+            return ('closed', None) if card.get('native_id') else ('ended', 'no_native_id')
+        return 'open', None
+    if runtime == 'opencode':                                                                      # 13
+        if ph == 'unknown':
+            return None, None
+        return ('closed', None) if _get(card, 'close', 'state') == 'closed' else ('open', None)
+    return (None, None) if ph == 'unknown' else ('open', None)
 
 
 def _plural(count, word):
@@ -786,19 +985,22 @@ def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
 #   id=opc@session_card.socket_occupied,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Socket writer exclusion over card/1 for all three runtimes; an absent process releases only with proof and unknown is occupied.,
+#   comment=Socket writer exclusion over card/1 for all three runtimes; an absent process releases only with proof and no unreleased generation, and unknown is occupied.,
 # ]
 def socket_occupied(card):
     """Whether a writer may still hold the session's socket (§3.3; ``oc_agy.socket_occupied``'s rule, now one function
-    for three runtimes). Unknown is occupied: a card that is not current, an absent process without proof, a process
-    whose owner is unknown (today's rule: an owner neither owned nor gone occupies), and any other state whose turn,
-    inputs, tasks, wake and coverage are not positively empty."""
+    for three runtimes). Unknown is occupied: a card that is not current, an absent process without proof or with a
+    generation release still outstanding (``process.unreleased_generations > 0``: a proved-absent owner does not free
+    a socket no generation released), a process whose owner is unknown (today's rule: an owner neither owned nor gone
+    occupies), and any other state whose turn, inputs, tasks, wake and coverage are not positively empty."""
     if _not_current(card):
         return True
     if card.get('forgotten'):
         return False
     process = _get(card, 'process', 'state')
     if process == 'absent':
+        if _count(_get(card, 'process', 'unreleased_generations')) > 0:
+            return True
         return _get(card, 'process', 'absence_proved') is not True
     if process == 'unknown':
         return True
@@ -811,15 +1013,16 @@ def socket_occupied(card):
 #   id=opc@session_card.may_close,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=The sole close gate for engine admission and atomic host recheck. Handover bypasses recovery background waits and grace but preserves active turns pending inputs retry unknown coverage schedules advisories and holds; force is normalized to forced at the caller boundary.,
+#   comment=The sole close gate for engine admission and atomic host recheck. Handover bypasses one idle parked background-wait open episode plus recovery background waits and grace but preserves active turns pending inputs retry unknown coverage schedules advisories and holds; force is normalized to forced at the caller boundary.,
 # ]
 def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
     """Return the sole mode-specific close verdict, with every clock supplied by the caller.
 
-    Handover preserves rules 0–4, 6, pending inputs in 7, 9–12, 14, 15a and 16. Only recovery in
-    rule 7, background waits in rule 8 and settlement/grace in rules 18–19 are bypassed.
-    ``force`` is not a card mode: database/RPC callers normalize it to historical ``forced``.
-    Automatic mode needs host ``now_mono`` and ``boot_id``; ``not_before`` is its epoch floor.
+    Handover preserves rules 0–4, 6, pending inputs in 7, 9–12, 14, 15a and 16. Only an idle parked
+    background-wait open episode in rule 6, recovery in rule 7, background waits in rule 8 and
+    settlement/grace in rules 18–19 are bypassed. ``force`` is not a card mode: database/RPC callers
+    normalize it to historical ``forced``. Automatic mode needs host ``now_mono`` and ``boot_id``;
+    ``not_before`` is its epoch floor.
     """
     if mode not in CLOSE_MODES:
         raise ValueError(f"may_close's mode is one of {', '.join(CLOSE_MODES)}, not {mode!r}")
@@ -843,7 +1046,15 @@ def may_close(card, *, mode, now_mono=None, boot_id=None, not_before=None):
         return ok if terminal and _get(card, 'process', 'witness') else no('not_ready')
     if terminal:                                                                                # 5
         return ok
-    if _get(card, 'turn', 'state') != 'idle' or _get(card, 'episode', 'state') == 'open':        # 6
+    parked_wait = (mode == 'handover' and _get(card, 'turn', 'state') == 'idle'
+                   and _get(card, 'episode', 'state') == 'open'
+                   and _count(_get(card, 'work', 'pending_inputs')) == 0
+                   and _count(_get(card, 'work', 'unconsumed_inputs')) == 0
+                   and (_count(_get(card, 'work', 'running')) > 0
+                        or _get(card, 'work', 'wake') != 'none'
+                        or _get(card, 'work', 'native_idle') is not True))
+    if (_get(card, 'turn', 'state') != 'idle'
+            or (_get(card, 'episode', 'state') == 'open' and not parked_wait)):                  # 6
         return no('own_turn')
     if (_count(_get(card, 'work', 'pending_inputs')) > 0                                      # 7
             or (mode != 'handover' and _get(card, 'work', 'recovery'))):
@@ -964,7 +1175,7 @@ def _close_eligibility(card, context, watched_count):
 #   id=opc@assess,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock.,
+#   comment=Pure six-group assessment of thirteen orthogonal facts from card/1 and explicit context, including the card's launch prompt-drift labels as evidence; unknown coverage masks stored phase reasons while preserving writer currency reasons, never becomes idle or authorized, and reads no process or clock.,
 # ]
 def assess(card: dict | None, *, context: dict | None = None,
            observed_at: float | None = None, now: float | None = None) -> dict:
@@ -1034,7 +1245,8 @@ def assess(card: dict | None, *, context: dict | None = None,
         'identity': {'id': c.get('id'), 'runtime': c.get('runtime'), 'native_id': c.get('native_id'),
                      'generation': c.get('generation'), 'lifetime_class': c.get('class', 'unknown'),
                      **{k: identity.get(k) for k in IDENTITY_KEYS},
-                     'accounting_owner': ctx.get('accounting_owner') or labels.get('accounting_owner')},
+                     'accounting_owner': ctx.get('accounting_owner') or labels.get('accounting_owner'),
+                     'prompt_drift': prompt_drift_of(c)},
         'observation': {'status': status, 'as_of': _number(now),
                         'observed_at': _number(observed_at) if observed_at is not None else _number(c.get('updated_at')),
                         'source_revision': ctx.get('source_revision') or c.get('version'), 'coverage': coverage,

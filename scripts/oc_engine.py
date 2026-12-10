@@ -87,9 +87,11 @@ HERE = Path(__file__).resolve().parent
 UNIT = "oc-engine"
 CHECK = "oc-engine-check"
 DAILY = "oc-engine-daily"
+SWEEP = "oc-desk-sweep"
 UNIT_FILE = HERE / "systemd" / f"{UNIT}.service"
 UNITS = (f"{UNIT}.service", f"{CHECK}.service", f"{CHECK}.timer",
-         f"{DAILY}.service", f"{DAILY}.timer")                      # what install writes, in this order
+         f"{DAILY}.service", f"{DAILY}.timer",
+         f"{SWEEP}.service", f"{SWEEP}.timer")                      # what install writes, in this order
 UNIT_DIR = Path("/etc/systemd/system")
 SHOWN = ("LoadState", "UnitFileState", "ActiveState", "SubState", "FreezerState", "NRestarts", "Result",
          "ActiveEnterTimestamp", "ExecMainStartTimestamp", "ExecMainExitTimestamp", "ExecMainStatus",
@@ -156,11 +158,11 @@ def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: s
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer and the daily pass's oc-engine-daily.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day).,
+#   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer, the daily pass's oc-engine-daily.service and .timer and the Desk's oc-desk-sweep.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day), then the Desk's sweep (every minute; it acts on what the Desk store says is due).,
 # ]
 def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
     """What `install` runs, in order (each through sudo -n): write each unit, reload, enable the keeper at boot (never
-    start it), enable and start the check's timer, then the daily pass's."""
+    start it), enable and start the check's timer, the daily pass's, then the Desk's sweep."""
     commands = []
     for name in UNITS:
         target = unit_dir / name
@@ -168,7 +170,8 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
     return commands + [["sudo", "-n", "systemctl", "daemon-reload"],
                        ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
                        ["sudo", "-n", "systemctl", "enable", "--now", f"{CHECK}.timer"],
-                       ["sudo", "-n", "systemctl", "enable", "--now", f"{DAILY}.timer"]]
+                       ["sudo", "-n", "systemctl", "enable", "--now", f"{DAILY}.timer"],
+                       ["sudo", "-n", "systemctl", "enable", "--now", f"{SWEEP}.timer"]]
 
 
 # @beacon[
@@ -2576,8 +2579,8 @@ def main(argv=None) -> int:
                                             "for what a script gets wrong; it may fix documentation, never a script, "
                                             "and tells the inbox when something is really wrong")
     daily_.add_argument("--dry-run", action="store_true", help="print what it would look at; start and write nothing")
-    install = verbs.add_parser("install", help="install oc-engine.service (enabled, not started), the check's timer "
-                                               "and the daily pass's timer (both enabled and started)")
+    install = verbs.add_parser("install", help="install oc-engine.service (enabled, not started), the check's timer, "
+                                               "the daily pass's timer and the Desk sweep's timer (enabled and started)")
     install.add_argument("--print", action="store_true", help="show the units and the commands; change nothing")
     args = parser.parse_args(argv)
 
@@ -2604,7 +2607,9 @@ def main(argv=None) -> int:
               f"{CHECK}.timer installed, enabled and started: the engine check looks every minute "
               f"(oc.sh engine status shows it)\n"
               f"{DAILY}.timer installed, enabled and started: the daily pass looks once a day at 11:30 UTC "
-              f"(oc.sh engine daily --dry-run shows what it looks at)")
+              f"(oc.sh engine daily --dry-run shows what it looks at)\n"
+              f"{SWEEP}.timer installed, enabled and started: the Desk's recovery sweep acts every minute "
+              f"on what the Desk store says is due (the engine check watches it with the other background jobs)")
         return 0
 
     if args.verb == "daily":
