@@ -324,7 +324,8 @@ def legs_by_program(store) -> dict[str, list[dict]]:
 
 _SESSION_LIST_COLUMNS = ("id", "backend", "program", "socket", "parent", "kind", "role", "place", "line", "leg",
                          "title", "created", "recency", "phase", "phase_at", "archived", "busy", "facts",
-                         "updated_at", "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason")
+                         "updated_at", "state", "state_at", "state_source", "closed_at", "ended_at", "end_reason",
+                         "last_input")
 
 
 def sessions_by_program(store) -> dict[str, list[dict]]:
