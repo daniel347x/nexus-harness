@@ -63,7 +63,7 @@ import time
 from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand")  # each writes only tables named "<module>_…"
+MODULES = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand", "dk", "prog")  # each writes only tables named "<module>_…"
 RESTORE_MARKER_NAME = "restore-marker.json"   # the Group N restore's one marker, beside the store file (W2-A §6.2)
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
@@ -123,12 +123,16 @@ MSG_KINDS: tuple = ("mail.sent", "mail.delivered", "mail.withdrawn", "mail.retur
                     "review_presentation_retry")
 # The strand's loss record: strand.recorded, written by the strand package alone.
 STRAND_KINDS: tuple = ("strand.recorded",)
-EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS
+# The program records' facts (W4-B §2.1): each written by the prog package alone, beside its own rows in one
+# transaction — plus the queue's own invalidation so W4-E's SnapshotBuilder hears every SealQueue change.
+PROG_KINDS: tuple[str, ...] = ("prog.record_changed", "prog.wait_changed", "prog.sealed", "prog.reopened",
+                               "prog.seal_request_changed")
+EVENT_KINDS: tuple = META_KINDS + SB_KINDS + ALLOC_KINDS + MSG_KINDS + STRAND_KINDS + PROG_KINDS
 # kind → the module that may record it: one writer per kind (§7). steer.arrived is Meta's alone: the watches read it
 # (§19), and never write it.
 WRITERS: dict = {**{k: ("meta",) for k in META_KINDS}, **{k: ("sb",) for k in SB_KINDS},
                  **{k: ("alloc",) for k in ALLOC_KINDS}, **{k: ("msg",) for k in MSG_KINDS},
-                 **{k: ("strand",) for k in STRAND_KINDS}}
+                 **{k: ("strand",) for k in STRAND_KINDS}, **{k: ("prog",) for k in PROG_KINDS}}
 
 _NAME = re.compile(r"^(?P<module>[a-z]+)(?:\.[a-z][a-z0-9_]*)?$")
 _TRUSTED, _READ_ONLY = object(), object()
@@ -159,6 +163,18 @@ class StoreError(Exception):
 
 class WriteRefused(StoreError):
     """A write outside the writing module's own tables, or any write through ``read``: nothing was written."""
+
+
+class ProgError(StoreError):
+    """The base of every ``engine.prog`` error (W4-B): the program records' domain failure, said plainly."""
+
+
+class ProgNotMigrated(ProgError):
+    """The program records are not migrated yet (``prog_meta['records_migrated_at']`` unset): every writer and every
+    replacement reader refuses with zero side effects (CLI exit 75, App HTTP 503), never an empty answer.
+
+    Defined here, not in ``engine.prog``, so ``Watches.step`` and ``MailWorker.deliver`` import it from
+    ``engine.store`` with no ``engine.prog`` import and no circular ``msg → prog`` import."""
 
 
 class OnceRefused(StoreError):
@@ -398,7 +414,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg and strand: additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, alloc, desk, msg, strand, dk and prog (PROG_KINDS are journaled by prog alone, and ProgError/ProgNotMigrated live here so W4-B readers in switchboard and msg import them with no engine.prog import): additive schemas, prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting, and a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
