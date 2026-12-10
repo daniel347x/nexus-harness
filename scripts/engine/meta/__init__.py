@@ -2402,6 +2402,7 @@ class Meta:
         if program and tenures is not None and program not in tenures:
             tenures[program] = index.tenures(self.store, program)
         bound = (tenures.get(program) if tenures is not None else index.tenures(self.store, program)) if program else ()
+        tenure, is_conductor, conductor_n, kind, fork_source = _conductor_identity(row, facts, program, bound)
         owner, watched = _accounting_owner(row), _watched(row)
         assessment = session_card.assess(_card(row), context={
             "watched_count": watched, "coverage_state": coverage_state(evidence.get(_backend(row))),
@@ -2420,11 +2421,12 @@ class Meta:
                            _reading(row, evidence),
                            row.get("created"), row.get("launched_by"), _holding(holds),
                            tuple(row.get("problems") or ()), coverage,
-                           rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")),
+                           conductor_n,
                            _lifetime(row), _lifecycle_read(row, evidence), row.get("state_at"), row.get("state_source"),
                            row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"),
-                           _canonical_phase(row, evidence), row.get("parent"), row.get("kind"),
-                           row.get("recency"), row.get("title"), owner, watched, assessment)
+                           _canonical_phase(row, evidence), row.get("parent"), kind,
+                           row.get("recency"), row.get("title"), owner, watched, assessment,
+                           tenure=tenure, is_conductor=is_conductor, fork_source=fork_source)
 
     # @beacon[
     #   id=engine-meta@_program_view,
@@ -3138,6 +3140,50 @@ def _accounting_owner(row: dict) -> str | None:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
+
+
+def _tenure_number(value) -> int | None:
+    """One registry number as an int (``meta_tenures.number``); None when it is not one."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number
+
+
+def _conductor_identity(row: dict, facts: dict, program: str | None,
+                        bound) -> tuple[dict | None, bool, int | None, str | None, str | None]:
+    """A session's Conductor identity (W1-F2b P1), decided from typed facts and its program's registry tenures only:
+    its own tenure row when the registry binds it (``current`` is the newest bound number, registry order, never
+    liveness or a closed state), else the typed Conductor predicate for one the registry has not caught up with, else a
+    plain session. A Conductor's fork is never promoted (it keeps its base's number for display). Never writes and never
+    reads a tenure column the six-column registry does not hold: ``sub_ordinal`` is the literal 0. → (tenure or None,
+    is_conductor, conductor_n, kind, its typed fork source or None)."""
+    labels = facts.get("labels") if isinstance(facts.get("labels"), dict) else {}
+    metadata = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
+    typed = {**metadata, **labels}
+    typed_fork = facts.get("fork_source") or typed.get("fork_source")
+    fork_source = typed_fork if isinstance(typed_fork, str) and typed_fork.strip() else (
+        "conductor" if row.get("kind") == "conductor_fork" else None)
+    session = {**facts, "id": row.get("id"), "role": row.get("role"), "kind": row.get("kind")}
+    number = rules.conductor_number(session, bound or (), row.get("conductor"))
+    if (facts.get("fork_source") == "conductor" or typed.get("fork_source") == "conductor"
+            or typed.get("kind") == "fork" or typed.get("fork") is True
+            or rules.has_trait(row.get("kind"), "is_fork") or rules.has_trait(typed.get("kind"), "is_fork")):
+        return None, False, number, row.get("kind"), fork_source
+    if program:
+        mine = [t for t in bound or () if t.get("session") == row.get("id")]
+        own = max(mine, key=lambda t: _tenure_number(t.get("number")) or 0) if mine else None
+        own_n = _tenure_number(own.get("number")) if own is not None else None
+        if own_n is not None:
+            numbers = [n for n in (_tenure_number(t.get("number")) for t in bound or () if t.get("session"))
+                       if n is not None]
+            current = own_n == max(numbers) if numbers else False
+            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n, "sub_ordinal": 0,
+                     "current": current}, True, own_n, "conductor", fork_source)
+        if rules.is_conductor_session(session):
+            return None, True, number, "conductor", fork_source
+    return None, False, (None if program is None else number), row.get("kind"), fork_source
 
 
 def _member_turn_live(row: dict, coverage: dict) -> bool | None:
