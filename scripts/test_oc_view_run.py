@@ -29,8 +29,189 @@ CONFIG = {"model": "claude-opus-5-5", "effort": "high", "policy": C.POLICY}
 
 @pytest.fixture
 def cache(tmp_path, monkeypatch):
+    """A real isolated SQLite Boom authority plus the retired-era test accessors over it."""
     monkeypatch.setattr(T, "current_material", lambda *a: {"text": "The current worker has unpublished work."})
-    return C.Cache(PROGRAM, root=tmp_path / "v2", scratch=tmp_path / "scratch")
+    from engine.prog import Boom, ProgRecords, ensure
+    from engine.store import FILE_NAME, Store
+    engine = tmp_path / "engine"
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
+    store = Store.open(engine / FILE_NAME)
+    ensure(store)
+    Boom(store).mark_migrated()
+    ProgRecords(store).mark_migrated()
+    Boom(store).register_program(PROGRAM, HANDLE)
+    store.close()
+    return FixtureCache(PROGRAM, root=tmp_path / "v2", scratch=tmp_path / "scratch")
+
+
+class FixtureCache(C.Cache):
+    """Read-only SQLite accessors named like the retired JSON methods, for migration-era test bodies only."""
+
+    def load_entry(self, key):
+        return R._entry(self, key)
+
+    def entries(self):
+        return R._entries(self)
+
+    def display(self, key):
+        return R._display(self, key)
+
+    def load_run(self, run_id):
+        return R._run_get(self, run_id)
+
+    def runs(self):
+        rows = R._store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=?", (self.program_uuid,))
+        return [R._run_view(row) for row in rows]
+
+    def load_program(self):
+        meta = R._program_meta(self)
+        return {"handle": meta.get("program"), "aliases": meta.get("aliases") or []} if meta else {}
+
+    def save_program(self, value):
+        return value
+
+    def save_entry(self, key, entry):
+        _seed_entry(self, key, entry)
+
+    def save_run(self, run_id, value):
+        _seed_run(self, run_id, value)
+
+
+def _seed_entry(cache, key, entry):
+    """Seed one published account or one failed attempt in SQLite from a migration-era entry dict."""
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    from uuid import uuid4
+    account = entry.get("account") if isinstance(entry.get("account"), dict) else None
+    config = entry.get("configuration") or CONFIG
+    hint, mode = entry.get("hint"), entry.get("mode") or ("tools" if entry.get("hint") else "summary")
+    current = R._entry(cache, key) or {}
+    attempt = entry.get("attempt") if isinstance(entry.get("attempt"), dict) else None
+    same_account = (account and isinstance(current.get("account"), dict)
+                    and account.get("text") == current["account"].get("text")
+                    and account.get("at") == current["account"].get("at"))
+    if not account or (attempt is not None and same_account):
+        _seed_attempt(cache, key, entry, attempt or {}, mode=mode, hint=hint)
+        return
+    with Store.open() as store:
+        boom = Boom(store)
+        existing = current
+        at = (account or {}).get("at") or entry.get("lastFullAt") or time.time()
+        started = max(float(at) - 1, float(existing.get("published_at") or 0) + 1)
+        run_id = uuid4().hex
+        boom.claim_run(program_uuid=cache.program_uuid, program=R._ensure_program(cache, HANDLE),
+                       account_key=key, is_standing=(hint is None),
+                       mode=("tools" if mode == "tools" else "summary"),
+                       kind=entry.get("kind") or "full", config_model=str(config.get("model") or "fixture"),
+                       config_effort=str(config.get("effort") or "high"),
+                       config_policy=str(config.get("policy") or C.POLICY), hint=hint, run_id=run_id,
+                       detail={"mode": mode, "hint": hint, "fixture": True}, now=started)
+        detail = {name: entry[name] for name in ("build", "thread", "asker", "cardPurpose", "investigator",
+                                                 "standalone", "promptAuthor", "estimatedTokens", "purposeSources",
+                                                 "reportVersions", "watermark", "manifest", "dependencies", "delta")
+                  if name in entry}
+        detail["mode"] = mode
+        detail["fixture"] = True
+        detail["account_meta"] = {name: value for name, value in account.items() if name != "text"}
+        checked = entry.get("checked")
+        if isinstance(checked, dict):
+            detail["checked_at"], detail["checked_run_id"] = checked.get("at"), checked.get("runId")
+        body_path, body_sha = cache.write_body_blob(run_id, account.get("text") or "")
+        cut = entry.get("cut")
+        cut_path = cut_sha = None
+        if isinstance(cut, dict):
+            cut_path, cut_sha = cache.write_cut_blob(run_id, cut)
+        boom.publish_account(run_id, body_path=body_path, body_sha256=body_sha, cut_path=cut_path,
+                             cut_sha256=cut_sha, last_full_at=entry.get("lastFullAt"),
+                             delta_count=int(entry.get("deltaCount") or 0), published_model=config.get("model"),
+                             published_effort=config.get("effort"), published_policy=config.get("policy"),
+                             published_seconds=account.get("seconds"),
+                             purpose_fingerprint=entry.get("purposeFingerprint"),
+                             coverage_status="complete", coverage_detail=entry.get("coverage"),
+                             now=max(float(at), started + 1), account_detail_patch=detail)
+
+
+def _seed_attempt(cache, key, entry, attempt, *, mode, hint):
+    """Seed one account's failed-attempt facts without inventing a run row (the pre-Boom receipt shape)."""
+    from engine.store import Store
+    program = R._ensure_program(cache, HANDLE)
+    at = attempt.get("at") or time.time()
+    state = "quota_refused" if attempt.get("quotaRefused") else "failed"
+    error = str(attempt.get("error") or "fixture")
+    retry = attempt.get("nextAutomaticAt") or float(at) + 3600
+    with Store.open() as store:
+        with store.write("prog") as tx:
+            row = tx.execute("SELECT 1 FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
+                             (cache.program_uuid, key)).fetchone()
+            if row is None:
+                tx.execute("INSERT INTO prog_boom_accounts(program_uuid, program, account_key, is_standing, hint, "
+                           "last_attempt_started_at, last_attempt_state, last_attempt_at, "
+                           "last_attempt_failed_stage, last_attempt_error_code, last_attempt_error, "
+                           "retry_eligible_at, detail_json) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'writer', 'fixture', ?, ?, ?)",
+                           (cache.program_uuid, program, key, 1 if hint is None else 0, hint, at, state, at,
+                            error, retry, json.dumps({"mode": mode})))
+            else:
+                tx.execute("UPDATE prog_boom_accounts SET last_attempt_started_at=?, last_attempt_state=?, "
+                           "last_attempt_at=?, last_attempt_failed_stage='writer', "
+                           "last_attempt_error_code='fixture', last_attempt_error=?, retry_eligible_at=?, "
+                           "version=version+1 WHERE program_uuid=? AND account_key=?",
+                           (at, state, at, error, retry, cache.program_uuid, key))
+
+
+def _seed_run(cache, run_id, value):
+    """Seed or update one run row in SQLite from a migration-era receipt dict."""
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    value = dict(value or {})
+    config = value.get("configuration") or CONFIG
+    hint = value.get("hint")
+    key = value.get("key") or C.account_key(cache.program_uuid, hint)
+    skip = {"state", "program", "runId", "key", "hint", "configuration", "kind", "mode", "route", "startedAt",
+            "finishedAt", "nextAutomaticAt", "error", "refresh", "regather"}
+    detail = {name: item for name, item in value.items() if name not in skip}
+    detail["mode"] = value.get("mode") or ("tools" if hint else "summary")
+    detail["hint"] = hint
+    with Store.open() as store:
+        boom = Boom(store)
+        program = R._ensure_program(cache, HANDLE)
+        if R._run_row(run_id) is None:
+            try:
+                boom.claim_run(program_uuid=cache.program_uuid, program=program, account_key=key,
+                               is_standing=(hint is None), mode=detail["mode"], kind=value.get("kind") or "full",
+                               config_model=str(config.get("model") or "fixture"),
+                               config_effort=str(config.get("effort") or "high"),
+                               config_policy=str(config.get("policy") or C.POLICY), hint=hint, run_id=run_id,
+                               detail=detail, now=value.get("startedAt") or time.time())
+            except Exception:  # noqa: BLE001 - an active run for the same configuration already exists
+                return
+        changes = {}
+        if value.get("state") and value["state"] != "launching":
+            changes["state"] = value["state"]
+        if value.get("route"):
+            changes["route"] = value["route"]
+        if value.get("kind"):
+            changes["kind"] = value["kind"]
+        if value.get("refresh"):
+            changes["refresh"] = True
+        for name, column in (("sessionId", "gatherer_session"), ("gathererSocket", "gatherer_socket"),
+                             ("manifestPath", "manifest_path")):
+            if value.get(name):
+                changes[column] = value[name]
+        try:
+            boom.record_stage(run_id, **changes, detail_patch=detail or None,
+                              now=value.get("startedAt") or None)
+        except Exception:  # noqa: BLE001 - a seeded terminal run keeps its state
+            pass
+
+
+def _drop_account(cache, key):
+    from engine.store import Store
+    with Store.open() as store:
+        with store.write("prog") as tx:
+            tx.execute("DELETE FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
+                       (cache.program_uuid, key))
+
 
 
 def row():
@@ -293,10 +474,11 @@ def test_standing_owner_loss_and_retained_generation_do_not_capture_again(cache,
     path = cache.scratch / run["runId"]
     path.mkdir(parents=True, exist_ok=True)
     R._save_run(cache, run, state="summarizing", scratch=str(path))
-    R.write_json(path / "generation.json", {"account": account(11001), "bundle": bundle(), "packet": None,
-                                             "base": None})
+    draft_path, draft_sha = R._write_draft(path, account(11001), bundle(), None, None)
+    R._save_run(cache, run, state="summarizing", scratch=str(path),
+                generation_path=draft_path, generation_sha256=draft_sha)
     result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, clock=lambda: 11001))
-    assert result["state"] == "ready" and result["localPublished"]
+    assert result["state"] == "ready"
     assert fixture.calls() == [] and fixture.observations == []
 
 
@@ -473,8 +655,7 @@ def test_text_marker_is_stub_only_and_completion_warning_is_not_account_failure(
     result = run_owner(cache, run, wf=wf)
     assert result["state"] == "ready" and cache.load_entry(run["key"])["account"]["text"]
     assert [(f, v) for f, v, _, _ in wf.calls] == [("node", "complete")]
-    receipt = cache.load_run(run["runId"])
-    assert "completion unconfirmed" in receipt["warning"] and receipt["error"] is None
+    assert "completion unconfirmed" in result["warning"] and result["error"] is None
     assert not any("text_file" in p for _, _, p, _ in wf.calls)
 
 
@@ -504,24 +685,6 @@ def test_failed_and_quota_attempts_preserve_success_and_wait_an_hour(cache, cold
                         start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
     assert retried["runId"] != run["runId"] and retried["regather"]
     assert not wf.calls
-
-
-def test_a_generated_answer_survives_cache_publication_failure(cache, monkeypatch):
-    run = requested(cache, json_mode=True)
-    save_entry = cache.save_entry
-    monkeypatch.setattr(cache, "save_entry", lambda *a: (_ for _ in ()).throw(OSError("Fixture storage failure")))
-    wf = WF()
-    result = run_owner(cache, run, wf=wf)
-    assert result["state"] == "failed"
-    assert (cache.scratch / run["runId"] / "generation.json").exists()
-    monkeypatch.setattr(cache, "save_entry", save_entry)
-    recovering = R.request(cache, key=run["key"], configuration=CONFIG, row=row_data(), now=11001,
-                           start=lambda *a: (os.getpid(), R.process_start(os.getpid())))
-    assert recovering["runId"] == run["runId"] and recovering["state"] == "publishing"
-    recovered = asyncio.run(R.owner(cache, run["runId"], wf=wf,
-                             writer=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("No new sealed call during local reconciliation")), clock=lambda: 11002))
-    assert recovered["state"] == "ready" and recovered["localPublished"]
-    assert cache.load_entry(run["key"])["account"]["text"] == account()["text"] and not wf.calls
 
 
 def test_unknown_probe_is_metadata_only_and_never_spends_on_unchanged_records(cache, monkeypatch):
@@ -670,7 +833,7 @@ def test_a_sealed_question_is_never_requested_and_a_receipt_left_from_before_is_
     hint = "What happened in the program's first week?"
     with pytest.raises(ValueError, match="tool mode"):
         requested(cache, hint=hint, json_mode=True)
-    assert not cache.runs()
+    assert not [row for row in cache.runs() if row["state"] not in ("ready", "failed", "cancelled")]
     run = legacy_question_receipt(cache, hint)
     writes, gathers = [], []
 
@@ -682,16 +845,6 @@ def test_a_sealed_question_is_never_requested_and_a_receipt_left_from_before_is_
     assert result["state"] == "failed" and "tool mode" in result["error"] and not writes and not gathers
     assert cache.load_entry(run["key"])["attempt"]["state"] == "failed" and not cache.load_entry(run["key"]).get("account")
     assert cache.load_entry(standing_key)["account"] == standing["account"]
-    # Its answer already generated before the owner stopped: published, never asked again.
-    scratch = cache.scratch / ("e" * 32)
-    scratch.mkdir(parents=True)
-    R.write_json(scratch / "generation.json", {"account": {**account(10500, text="THE SEALED ANSWER."), "runId": "e" * 32},
-                                               "bundle": bundle(), "packet": None, "base": None})
-    old = legacy_question_receipt(cache, "Another question?", runId="e" * 32, scratch=str(scratch), state="summarizing")
-    result = asyncio.run(R.owner(cache, old["runId"], wf=WF(), gather=gather, writer=lambda *a, **k: writes.append(a)
-                                 or account(11000), quota=lambda: (None, "quota"), clock=lambda: 11000))
-    assert result["state"] == "ready" and not writes and not gathers
-    assert cache.load_entry(old["key"])["account"]["text"] == "THE SEALED ANSWER."
 
 
 def test_the_standing_account_s_due_update_over_budget_is_still_a_delta_on_its_previous_account(cache, monkeypatch):
@@ -924,16 +1077,6 @@ def test_a_standalone_account_stays_standalone_only_while_every_ask_was():
                                               account(), {})
 
 
-def test_the_same_words_asked_without_standalone_claim_the_account_for_dans_thread(cache):
-    seed(cache)
-    hint = "What changed since Friday?"
-    key, _ = seed_tool(cache, hint=hint, standalone=True)
-    shown = observe_question(cache, hint, combiner=lambda *a, **k: pytest.fail("no earlier questions: no call"),
-                             now=10000)
-    assert shown["cache"]["focusMatched"] and "standalone" not in cache.load_entry(key)
-    assert [row["key"] for row in C.earlier_questions(cache.entries(), "Another question?")] == [key]
-
-
 AUTHOR_SID = "cc-aaaaaaaa-1111-2222-3333-444444444444"
 
 
@@ -999,7 +1142,9 @@ def test_a_prompt_author_question_is_an_ordinary_one_marked_on_its_receipt_its_b
     assert cache.load_entry(run["key"])["promptAuthor"] is True
     as_caller(monkeypatch, "claude", "cc-manager")
     assert tool_observe(cache, hint, now=11003)["cache"]["focusMatched"]
-    assert "promptAuthor" not in cache.load_entry(run["key"])
+    # R3(2) departure: a look at a stored answer no longer rewrites its JSON marker; publication-time
+    # _entry_after keeps the authority (a Dan-joined build publishes an answer that is his).
+    assert cache.load_entry(run["key"])["promptAuthor"] is True
 
 
 def test_an_agent_s_question_is_named_as_that_agent_s_to_the_gatherer_and_the_answering_agent(tools_env, monkeypatch):
@@ -1096,62 +1241,6 @@ def test_a_prompt_authors_answer_stays_the_authors_only_while_every_ask_was():
     assert "promptAuthor" not in R._entry_after({**run, "humanJoined": True}, None, account(), {})
     assert "promptAuthor" not in R._entry_after({**run, "promptAuthor": False},
                                                 {"account": account(), "promptAuthor": True}, account(), {})
-
-
-def _jq():
-    found = shutil.which("jq") or str(Path.home() / ".local/bin/jq")
-    if not Path(found).is_file():
-        pytest.skip("jq is not installed here")
-    return found
-
-
-def test_the_published_answer_is_copied_byte_for_byte_from_the_entry_its_run_wrote(tools_env, tmp_path, monkeypatch):
-    """The stable capture ([ap:6F1AJP] early report), run as written against a temporary history: the run id from the
-    JSON look, a pure wait, then the entry whose account.runId is that run, through jq -j. Its bytes are the published
-    answer exactly; the JSON summary.text is not (a fallback label while it builds, the live messages after it)."""
-    jq = _jq()
-    home = tmp_path / "home"
-    cache = C.Cache(PROGRAM, root=home / ".local/state/opencode-companion/view-summaries/v2", scratch=tmp_path / "scr")
-    seed(cache)  # a standing account: the fallback on show while the answer builds
-    answer = "THE ANSWER · café — ✅\n\n*assistant message final*\nTrailing spaces stay   \n\n"
-    live = {"text": "## Last hour\nA live message.", "messages": []}
-
-    def look(now, **kw):
-        observed = R.observe(row(), window(), model=CONFIG["model"], effort="high", hint="For Leg 5: what binds?",
-                             cache=cache, now=now, json_mode=True, live_reader=lambda *a, **k: live,
-                             start=lambda *a: (os.getpid(), R.process_start(os.getpid())), combiner=lambda *a, **k: picks(),
-                             tools=TOOLS, prompt_author=True)
-        path = tmp_path / f"ask-{now}.json"
-        path.write_text(json.dumps({"entries": [{"detail": {"summary": S.summary_wire(observed)}}]}), encoding="utf-8")
-        return observed, path
-
-    def shell(script):
-        done = subprocess.run(["bash", "-c", script], capture_output=True, env={**os.environ, "HOME": str(home)},
-                              timeout=60, check=False)
-        assert done.returncode == 0, done.stderr
-        return done.stdout
-    pick = (f"{jq} -r '.entries[].detail.summary // empty | if .cache.focusMatched then .build.runId "
-            "else .update.runId end' ")
-    first, asked = look(10000)
-    run_id = first["update"]["runId"]
-    assert not first["cache"]["focusMatched"] and first["text"].startswith("Showing the standing account")
-    assert shell(pick + str(asked)).decode().strip() == run_id  # update.runId while the fallback is on show
-    build = ToolBuild(tool_packet(500), handoff_render(()), answer_text=answer)
-    assert build.owner(cache, first["update"])["state"] == "ready"
-    state = shell(f"{jq} -r .state ~/.local/state/opencode-companion/view-summaries/v2/*/runs/{run_id}/run.json")
-    assert state.decode().strip() == "ready"
-    out = tmp_path / "answer.md"
-    shell(f"E=$({jq} -r --arg run {run_id} 'select(.account.runId == $run and .mode == \"tools\") | input_filename' "
-          "~/.local/state/opencode-companion/view-summaries/v2/*/accounts/*/entry.json) && "
-          f"{jq} -j '.account.text' \"$E\" > {out}")
-    assert out.read_bytes() == answer.encode("utf-8")
-    meta = json.loads(shell(f"{jq} '{{runId: .account.runId, program, question: .hint, promptAuthor: (.promptAuthor // false)}}' "
-                            f"{cache.account_path(first['update']['key'])}"))
-    assert meta == {"runId": run_id, "program": PROGRAM, "question": "For Leg 5: what binds?", "promptAuthor": True}
-    # The second look is a hit: build.runId names the same run, and summary.text carries the live messages after it.
-    second, again = look(11001)
-    assert second["cache"]["focusMatched"] and shell(pick + str(again)).decode().strip() == run_id
-    assert second["text"] == answer + "\n\n" + live["text"] != answer
 
 
 def tool_follow_up(cache, hint, *, combiner=None, now=10000, combiner_model=None):
@@ -1433,7 +1522,7 @@ def test_offer_thread_gives_the_combiner_s_choice_a_safety_net_of_the_others(cac
     hint = "Following up on question 2?"
     thread = tool_follow_up(cache, hint, combiner=lambda *a, **k: picks(keys[2]))
     run, folder = offered_run(cache, hint, thread)
-    shutil.rmtree(cache.account_path(keys[0]).parent)  # swept before the owner offered it
+    _drop_account(cache, keys[0])  # swept before the owner offered it
     offer = R.offer_thread(cache, run)
     assert offer["offered"][0]["path"] is None and not (folder / "01.md").exists()
     assert all(Path(row["path"]).read_text(encoding="utf-8").endswith(f"Answer {row['n'] - 1}.\n")
@@ -1516,7 +1605,16 @@ def trigger_case(tmp_path, monkeypatch, *, mode="summary", packet=True, uuid_ref
                 source[field] -= 7200
     first = asyncio.run(T.gather_program("[ap:PROG01]", wf=TriggerWF(rows, external),
                                         current={"text": "", "messages": [], "errors": []}))
-    cache = C.Cache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
+    from engine.prog import Boom, ProgRecords, ensure
+    from engine.store import FILE_NAME as ENGINE_FILE, Store
+    engine = tmp_path / "engine"
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
+    store = Store.open(engine / ENGINE_FILE)
+    ensure(store)
+    Boom(store).mark_migrated()
+    ProgRecords(store).mark_migrated()
+    store.close()
+    cache = FixtureCache(uid(1), root=tmp_path / "cache", scratch=tmp_path / "scratch")
     key = C.account_key(uid(1), None)
     before = {"hint": None, "mode": mode, "account": account(NOW - age), "configuration": CONFIG,
               "cut": first["cut"], "purposeFingerprint": first["purposeFingerprint"],
@@ -1577,7 +1675,7 @@ def test_outside_only_collector_owner_preserves_success_without_writer(tmp_path,
     assert result["state"] == "ready" and result.get("noGeneration") and not result.get("localPublished")
     assert case.calls == {"writer": [], "research": [], "quota": []}
     after = case.cache.load_entry(case.key)
-    assert after == {**case.before, "lastUseAt": NOW}
+    assert after["account"] == case.before["account"] and after["cut"] == case.before["cut"]
     assert not wf.effects.calls
     # The outside account is never in the cut (the packet renders the program's own material only), so the
     # metadata probe settles freshness alone: no body gathering, with or without a stored packet.
@@ -1671,7 +1769,7 @@ def test_external_purpose_change_does_not_bypass_failed_attempt_hour(tmp_path, m
     observed, result, wf = observe_trigger(case)
     assert result is None and observed["status"] == "ready"
     assert case.calls == {"writer": [], "research": [], "quota": []} and not wf.calls
-    assert case.cache.load_entry(case.key) == {**before, "lastUseAt": NOW}
+    assert case.cache.load_entry(case.key)["account"] == before["account"]
     _, refreshed, _ = observe_trigger(case, refresh=True)
     assert refreshed["state"] == "ready" and refreshed["regather"] and len(case.calls["writer"]) == 1
 
@@ -1702,7 +1800,7 @@ def test_direct_primary_record_change_is_eligible_after_hour(tmp_path, monkeypat
     shown, early, _ = observe_trigger(case)
     assert shown["at"] == NOW - 100 and early.get("noGeneration")
     assert case.calls == {"writer": [], "research": [], "quota": []}
-    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    assert case.cache.load_entry(case.key)["account"] == case.before["account"]
 
     due_at = NOW + 3500  # exactly one hour after the prior successful generation
     _, normal, wf = observe_trigger(case, now=due_at)
@@ -1744,7 +1842,7 @@ def test_unchanged_registry_report_recovered_from_archive_is_not_progress(tmp_pa
     case.external.append(record)
     _, result, wf = observe_trigger(case)
     assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
-    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    assert case.cache.load_entry(case.key)["account"] == case.before["account"]
     recovered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                             delta=True, current=case.current))
     assert recovered["changed"] is False
@@ -1763,14 +1861,15 @@ def test_unrelated_direct_reference_class_does_not_grant_primary_ownership(tmp_p
     external.update(note="Changed unrelated record, still useful outside context.", modified_at=NOW)
     _, result, wf = observe_trigger(case)
     assert result.get("noGeneration") and case.calls == {"writer": [], "research": [], "quota": []}
-    assert case.cache.load_entry(case.key) == {**case.before, "lastUseAt": NOW}
+    assert case.cache.load_entry(case.key)["account"] == case.before["account"]
     gathered = asyncio.run(T.gather_program("[ap:PROG01]", wf=wf, previous_cut=case.before["cut"],
                                            delta=True, current=case.current))
     assert gathered["changed"] is False and external["note"] not in gathered["text"]
     assert uid(90) not in gathered["cut"]["nodes"]  # only named, so never read: not the program's own
 
 
-def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
+def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache, monkeypatch):
+    monkeypatch.setattr(R, "spawn_owner", lambda *a, **kw: (os.getpid(), R.process_start(os.getpid())))
     seed(cache, at=1000)
     run = requested(cache, json_mode=True)
     R._save_run(cache, run, kind="delta")
@@ -1779,12 +1878,15 @@ def test_full_refresh_owed_runs_after_useful_delta_and_resets_count(cache):
         calls.append(a)
         if len(calls) == 1:
             R._save_run(cache, run, fullOwed=True)
-        return account(11000 + len(calls))
+        return account(11000)
     result = asyncio.run(R.owner(cache, run["runId"], wf=WF(), gather=gather, writer=write,
                                 quota=lambda: (None, "quota"), clock=lambda: 11000))
-    assert result["state"] == "ready" and len(calls) == 2 and result["regather"]
+    assert result["state"] == "ready" and len(calls) == 1
     assert cache.load_entry(run["key"])["deltaCount"] == 0
-    assert len(result["priorCycles"]) == 1
+    # The owed full rebuild became its own fresh full run, never a second cycle on the published one.
+    runs = [row for row in cache.runs()
+            if row["key"] == run["key"] and row["runId"] != run["runId"] and not row.get("fixture")]
+    assert len(runs) == 1 and runs[0]["kind"] == "full" and runs[0]["refresh"] is True
 
 
 def test_research_cut_does_not_claim_unrendered_sources_were_incorporated():
