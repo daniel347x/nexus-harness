@@ -99,23 +99,27 @@ def marked_quick(text: str, iface: dict | None = None) -> bool:
 #   id=oc-seal-status@parse_root,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus YAML-parsed policy and quick_state (and marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are live only; a seal hydrates history separately. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
+#   comment=One pure root reader for status and automatic quick sealing: identity diagnostics plus YAML-parsed policy and quick_state (and marked_quick via program_interface.seed.kind or YAML policy.profile) determine a supported done quick program for discovery admission and seal alike. Promotion is never automatic completion. Registry rows are the root's own bounded program_interface.sessions mirror, parsed from its raw YAML block, never an archive; a caller that needs every tenure reads Room.tenures itself. It exposes Dan's pause record as written (pause: engine.meta.rules.pause_record, None with no block), so a caller knows whether to ask Program Core, never deciding a pause from it.,
 # ]
 def parse_root(note: str | None) -> dict:
     """Pure root identity and lifecycle, shared by pick, admission and seal.
 
-    Every scan here reads many roots and none of them acts on rows; the rows are the root's live rows only, never a
-    registry archive read from inside a parser. A caller that needs the full history (a seal checks every session)
-    hydrates it with `oc_registry.read_registry` on its own open client. A missing identity is diagnostic, not an
-    invitation to invent authorization. quick_candidate includes broken quick records so discovery reports them
-    before admission, rather than silently dropping them or promising a seal. `pause` is Dan's pause record as the
-    root holds it (``rules.pause_record``: None with no block), only so a caller knows to ask Program Core
-    (``pause_hold``, the scan): whether it is in force is Program Core's answer, never this reader's."""
-    from oc_common import quick_policy, registry_from_note
+    Every scan here reads many roots and none of them acts on rows; the rows are exactly the root's own
+    `program_interface.sessions` mirror, parsed from its raw YAML block, never an archive read from inside a parser.
+    A caller that needs the complete tenure history (a seal checks every session) reads `Room.tenures` on its own
+    store. A missing identity is diagnostic, not an invitation to invent authorization. quick_candidate includes
+    broken quick records so discovery reports them before admission, rather than silently dropping them or promising
+    a seal. `pause` is Dan's pause record as the root holds it (``rules.pause_record``: None with no block), only so
+    a caller knows to ask Program Core (``pause_hold``, the scan): whether it is in force is Program Core's answer,
+    never this reader's."""
+    from oc_common import extract_yaml_block, quick_policy
     from engine.meta import rules
     import oc_records_check as records
     text = unescape(note)
-    iface, rows = registry_from_note(text, history=False)
+    block = extract_yaml_block(text, "program_interface")
+    iface = (block if isinstance(block, dict) else {}).get("program_interface")
+    rows = ([row for row in iface["sessions"] if isinstance(row, dict)]
+            if isinstance(iface, dict) and isinstance(iface.get("sessions"), list) else [])
     quick = quick_policy(text)
     identity_error = None
     if iface is None:

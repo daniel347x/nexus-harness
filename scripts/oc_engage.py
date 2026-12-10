@@ -111,6 +111,36 @@ async def read_card(wf, root: str, core: str | None) -> dict:
     return {"parts": None, "source": "unknown", "error": why}
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report/execution."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    row["execution"] = {"backend": item.get("backend"), "id": item.get("session"),
+                        "model": item.get("model"), "variant": item.get("variant")}
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows, cursor, seen = [], None, set()
+        while True:
+            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
+            if answer.get("error") and not answer.get("ok"):
+                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
+            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
+            if not answer.get("has_more"):
+                return rows
+            cursor = answer.get("next_cursor")
+            if not cursor or cursor in seen:
+                raise RuntimeError("tenure pagination made no progress")
+            seen.add(cursor)
+    finally:
+        room.store.close()
+
+
 async def read_program(wf, handle: str) -> dict:
     """One program's Workflowy facts → a look: handle, ap, uuid, title, kind, archived, note facts, seal, card; or
     {"handle", "error"} when the handle is not a readable program root."""
@@ -133,11 +163,10 @@ async def read_program(wf, handle: str) -> dict:
         seal = ("unknown", crop(error, 160))
     policy = ((extract_yaml_block(html.unescape(root["note"]), "policy") or {}).get("policy")) or {}
     rows, rows_error = parsed["rows"], None
-    try:   # a sealed or long program keeps its older rows in its registry archive: the newest row may be there
-        from oc_registry import read_registry
-        _, rows = await read_registry(wf, html.unescape(root["note"]))
-    except Exception as error:  # noqa: BLE001 — the live rows stand, and the card says so
-        rows_error = f"its registry history could not be read ({crop(error, 120)}); live rows only"
+    try:   # every tenure of the program, from Room: the root's own mirror is bounded to two rows
+        rows = _room_tenures(ap or handle)
+    except Exception as error:  # noqa: BLE001 — the mirror rows stand, and the card says so
+        rows_error = f"its tenure rows could not be read ({crop(error, 120)}); the root's mirror rows only"
     return {"handle": handle, "error": None, "ap": ap or handle, "uuid": root.get("id"),
             "title": program_title(name) or crop(name, 160), "kind": parsed["kind"],
             "archived": bool(root.get("archived")), "rows": rows, "rows_error": rows_error,

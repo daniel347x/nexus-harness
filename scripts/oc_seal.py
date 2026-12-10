@@ -116,7 +116,6 @@ import oc_history_settings
 from session_card import LIVE_PHASES
 from oc_common import (
     find_yaml_key,
-    load_config,
     note_json,
     program_short_name,
     prose_flag,
@@ -128,18 +127,70 @@ from oc_common import (
     WorkflowyHTTP,
     CONFIG_SOURCE,
 )
-from oc_registry import RegistryError, move_closed_rows, read_registry
 from workflowy_invocation import WorkflowyErrorText, tool_error, tool_error_code
 from workflowy_read import split_node_read
 
 SEAL_NAME = "Program Seal"
 
 
+def _tenure_row(item: dict) -> dict:
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report/execution."""
+    row = dict(item)
+    row["report"] = item.get("report_ap")
+    row["execution"] = {"backend": item.get("backend"), "id": item.get("session"),
+                        "model": item.get("model"), "variant": item.get("variant")}
+    return row
+
+
+def _room_tenures(program: str) -> list[dict]:
+    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        rows, cursor, seen = [], None, set()
+        while True:
+            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
+            if answer.get("error") and not answer.get("ok"):
+                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
+            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
+            if not answer.get("has_more"):
+                return rows
+            cursor = answer.get("next_cursor")
+            if not cursor or cursor in seen:
+                raise RuntimeError("tenure pagination made no progress")
+            seen.add(cursor)
+    finally:
+        room.store.close()
+
+
+def _primary_manager_session() -> str | None:
+    """The primary Manager's current tenure (``NNN`` or ``NNN-x``), or None while nobody holds it or the store
+    cannot be read. Room.holder('primary') is the authority; ``scripts/.oc_config.json`` is not read."""
+    from engine.room import Room
+    try:
+        room = Room.open()
+        try:
+            answer = room.holder("primary", index_only=True)
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — an unreadable store is "unknown", never a guessed number
+        return None
+    data = answer.get("data") if isinstance(answer, dict) else None
+    if not isinstance(data, dict) or not data.get("session"):
+        return None
+    try:
+        number = int(data.get("number"))
+    except (TypeError, ValueError):
+        return None
+    sub = str(data.get("sub_ordinal") or "").strip()
+    return f"{number}-{sub}" if sub else str(number)
+
+
 def session_number(args: argparse.Namespace) -> str:
-    """--session → scripts/.oc_config.json → '(Manager-Session)'. A label only; never authority."""
+    """--session → the primary Manager tenure → '(Manager-Session)'. A label only; never authority."""
     raw = args.session
     if raw is None:
-        raw = load_config().get("manager_session")
+        raw = _primary_manager_session()
     if raw is None:
         return "(Manager-Session ?)"
     try:
@@ -536,41 +587,60 @@ def seal_block(note: str) -> dict | None:
 #   id=oc_seal@registry_history,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Every Conductor registry row of the program — live root rows and archived closed rows — through this run's open client; a registry that cannot be read complete refuses before any write, so a seal never checks only the rows still in the root.,
+#   comment=Every Conductor tenure of the program, drained from Room.tenures on every page; a history that cannot be read complete refuses before any write, so a seal never checks only the rows the root's bounded mirror still shows.,
 # ]
-async def registry_history(wf, root_note: str) -> list[dict]:
-    """The program's complete registry (live and archived) for quiescence and the seal's own counts."""
+async def registry_history(wf, program: str) -> list[dict]:
+    """The program's complete tenure history for quiescence and the seal's own counts.
+
+    ``wf`` stays for the caller's existing shape; every row now comes from Room.tenures, never an archive."""
     try:
-        return (await read_registry(wf, root_note))[1]
-    except RegistryError as error:
+        return _room_tenures(program)
+    except Exception as error:  # noqa: BLE001 — a seal must know every tenure before it writes
         text = " ".join(str(error).split())
         cls = oc_seal_status.classify_error(error)
-        raise Refusal(cls, f"The program's registry history could not be read ({text[:180]}). Nothing written.") from None
+        raise Refusal(cls, f"The program's tenure history could not be read ({text[:180]}). Nothing written.") from None
 
 
 # @beacon[
 #   id=oc_seal@archive_registry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Closes and archives every remaining registry row of a live root after the seal has landed; a repeat press finishes an interrupted move, dry runs and archived roots write nothing, and a failed archive is a warning plus a retryable refusal instead of a seal that quietly lost rows.,
+#   comment=Ends the program's open Conductor tenure with ending 'sealed' after the seal has landed (a repeat press finds nothing open and only repairs the mirror), leaves dry runs and archived roots untouched, syncs the root's two-row mirror from the complete tenure history, and refuses retryably when the store or the mirror cannot be written.,
 # ]
 async def archive_registry(wf, args, reply, core: str) -> None:
-    """A sealed live root keeps no session rows; the rows stay whole in the writable sessions archive."""
+    """A sealed program holds no open Conductor tenure; its root carries only the bounded mirror."""
     if args.dry_run or reply.data.get("root_archived"):
         return
+    from engine.room import Room
+    from engine.seats import mirror
+    from engine.seats import tenures as seat_tenures
+    program, scope = f"[ap:{core.upper()}]", f"program:[ap:{core.upper()}]"
+    room = Room.open_commands()
     try:
-        moved = await move_closed_rows(wf, f"[ap:{core}]", close_all=True,
-                                       reason=f"program sealed {today()} by oc_seal.py")
-    except Exception as error:  # noqa: BLE001 — the seal stands; the next press finishes the move
+        held = seat_tenures.holder(room.store, room.seats.roles, "conductor", scope=scope)
+        if held is not None:
+            seat_tenures.end(room.store, room.seats.roles, scope=scope, role="conductor",
+                             expect=held.number, ending="sealed")
+    except Exception as error:  # noqa: BLE001 — the seal stands; the next press finishes the close
         detail = " ".join(str(error).split())[:200]
-        reply.warn(f"the registry rows could not be archived: {detail}")
-        raise Refusal("transient", f"Sealed in Workflowy ({reply.data['seal']}), but the registry rows could not be "
-                                   f"archived ({detail[:120]}). Press again to finish; the move is retry-safe and "
-                                   "no copy is deleted before its readback.") from None
-    if moved["moved"]:
-        reply.wrote("registry")
-        reply.note(f"{len(moved['moved'])} registry row(s) closed and kept whole in the Conductor sessions archive "
-                   f"{moved['archive']}")
+        reply.warn(f"the Conductor tenure could not be ended sealed: {detail}")
+        raise Refusal("transient", f"Sealed in Workflowy ({reply.data['seal']}), but the program's Conductor tenure "
+                                   f"could not be ended sealed ({detail[:120]}). Press again to finish.") from None
+    finally:
+        room.store.close()
+    try:
+        rows = _room_tenures(program)
+        synced = await mirror._sync_root_mirror_async(wf, program, rows)
+    except Exception as error:  # noqa: BLE001 — the seal stands; the next press repairs the mirror
+        detail = " ".join(str(error).split())[:200]
+        reply.warn(f"the root mirror could not be synced: {detail}")
+        raise Refusal("transient", f"Sealed in Workflowy ({reply.data['seal']}), but the root mirror could not be "
+                                   f"synced ({detail[:120]}). Press again to finish.") from None
+    reply.wrote("registry")
+    if held is not None:
+        reply.note(f"Conductor {held.number:03d} ended sealed; the root mirror carries {synced['rows']} tenure row(s).")
+    else:
+        reply.note(f"No Conductor tenure was open; the root mirror carries {synced['rows']} tenure row(s).")
 
 
 # ----------------------------------------------------------------------------- writes
@@ -955,9 +1025,9 @@ async def run_seal(args, reply: Reply, *, workflowy=None, check_root=None) -> in
             if hold:
                 raise Paused(f"{program}: {hold['why']}: not sealed by age; Dan's own seal still works. Nothing "
                              "written.", hold)
-        # Every row the program ever had, archived ones included: quiescence and the seal's own counts never check
-        # only what is still in the root. One read through this run's open client, before outcome or quiescence.
-        parsed["rows"] = await registry_history(wf, root["note"])
+        # Every tenure the program ever had is in seats_tenures: quiescence and the seal's own counts never check
+        # only what the root's two-row mirror still shows. One Room read, before outcome or quiescence.
+        parsed["rows"] = await registry_history(wf, program)
         title = title_of(root["name"], program)
         reply.say(f"SEAL · {program}  {title}{' · 🗄️ record archived' if root['archived'] else ''}")
         latest = oc_seal_ledger.latest()
@@ -1493,7 +1563,7 @@ async def run(args: argparse.Namespace) -> int:
             args.nnn = ""
             if not args.via.startswith("app:"):
                 raw_session, session_source = ((args.session, "--session") if args.session is not None
-                                               else (load_config().get("manager_session"), CONFIG_SOURCE))
+                                               else (_primary_manager_session(), CONFIG_SOURCE))
                 if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced first
                     try:
                         await verify_manager_session(str(raw_session), session_source)
