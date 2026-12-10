@@ -127,18 +127,36 @@ def _unit_census():
     return result
 
 
-def _seat_census(store, *, manager_transitions=None):
-    """Read non-archived Meta rows, including unstamped Managers and Manager forks, under one Step 4 witness rule.
+def _seat_census(store, *, state=None, manager_transitions=None):
+    """Exclude proved idle historical Desk seats, not live or active-run-owned seats, from the Meta census.
 
     The optional mapping is keyed by exact session ID, with ``last_input`` and ``launcher`` in each value.
     It records the runbook's confirmed switch to unpinned oc.sh, not an exemption for the calling Manager.
     A missing or stale witness leaves an open/resumable Manager in the blocking cohort.
+    Run references override closed/idle proof: a running Desk can resume its closed proxy. An unreadable
+    run cannot disprove ownership of any Desk/proxy seat, so those seats remain blocking.
     """
+    import session_card
     from ..meta import index, rules
     from published_source import stable_entry
     exists = store.read("SELECT 1 FROM engine_schema WHERE name='meta.index'")
     rows = index.sessions(store) if exists else []
     result = {"active_seats": [], "manager_seats": [], "transitioned_managers": []}
+    active_run_seats, terminal_run_seats, unreadable_run = set(), set(), False
+    if state is not None:
+        for path in sorted((Path(state) / "desk/runs").glob("DK-*/run.json")):
+            try:
+                run = _read_json(path)
+                if not isinstance(run, dict):
+                    raise ValueError("A Desk run must be a mapping")
+                sessions = [run.get(key) for key in ("desk_session", "session", "proxy_session")]
+                if any(sid is not None and not isinstance(sid, str) for sid in sessions):
+                    raise ValueError("Desk run session references must be session IDs")
+            except (OSError, ValueError):
+                unreadable_run = True
+                continue
+            terminal = run.get("state") in ("finished", "failed", "withdrawn", "none accepted", "abandoned")
+            (terminal_run_seats if terminal else active_run_seats).update(sid for sid in sessions if sid)
     transitions = manager_transitions or {}
     launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
     for row in rows:
@@ -155,7 +173,15 @@ def _seat_census(store, *, manager_transitions=None):
                                           or labels.get("fork_source") == "manager"))
                    or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts))))
         if kind in ("desk", "proxy"):
-            result["active_seats"].append(row.get("id"))
+            phases = (row.get("phase"), session_card.effective_phase(
+                facts.get("card1"), watched_count=facts.get("watched") or 0))
+            active = (bool(row.get("busy")) or row.get("state") == "starting"
+                      or any(phase in session_card.LIVE_PHASES for phase in phases)
+                      or row["id"] in active_run_seats or unreadable_run)
+            idle = (row.get("state") == "closed" or row["id"] in terminal_run_seats
+                    or any(phase in ("done", "attention", "gone") for phase in phases))
+            if active or not idle:
+                result["active_seats"].append(row["id"])
         elif manager:
             witness = transitions.get(row["id"])
             transitioned = (isinstance(witness, dict) and row.get("last_input") is not None
@@ -174,7 +200,7 @@ def _preflight(store, state, checks, *, dry_run=False, manager_transitions=None)
         raise CutoverBlocked("Pending Desk S10 requests: " + ", ".join(pending))
     defaults = {}
     if "active_seats" not in checks or "manager_seats" not in checks:
-        defaults = _seat_census(store, manager_transitions=manager_transitions)
+        defaults = _seat_census(store, state=state, manager_transitions=manager_transitions)
     report = {"pending_requests": pending, "malformed_requests": malformed,
               "transitioned_managers": defaults.get("transitioned_managers", [])}
     for key, reader in (("active_seats", lambda: defaults["active_seats"]),
@@ -750,7 +776,7 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import with real Meta census excluding archived rows and requiring input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
+#   comment=Offline Desk import with real Meta census excluding archived and proved idle historical Desk/proxy rows while blocking busy live-phase unproved or active-run-owned seats including closed proxies; unreadable runs fail closed. Require input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:
