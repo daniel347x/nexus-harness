@@ -665,6 +665,12 @@ database does not turn an estimate into a provider meter. Pace fields are additi
 `null` when the database is missing, and a reading never fails for lack of pace.
 `OC_USAGE_PACE=0` omits them.
 
+Repeated pace reads on the Tokens worker's open connection reuse the same quota
+series in memory until the database changes. Sliding clocks and historical cuts
+still recompute their exact projections from those readings; no new cache file,
+table or sampler is involved. One-shot readers and connections that write keep
+ordinary SQL reads.
+
 ## Prices and targeting
 
 GLM plan rates are credits per 10,000 tokens: plain GLM-5.3 uses 6.9 fresh,

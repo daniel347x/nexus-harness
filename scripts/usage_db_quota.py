@@ -42,6 +42,9 @@ Public entry points
 ``pace_report(db, aim=PACE_AIM_DEFAULT, now=None) -> list[dict]``
     The same pace straight from the database for every window and balance that
     has readings — the ``oc.sh usage_db pace`` surface, no live reading.
+    Repeated reads on one caller-supplied, never-written connection reuse that
+    connection's in-memory series memo (no file, table or store), validated
+    against every commit by another connection.
 
 ``peak_for_reading(reading, now=None) -> dict | None``
     The reading's pool peak clock ``{now, next_start, next_end, multiplier}``
@@ -96,7 +99,10 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1175,27 +1181,149 @@ def _until_clause(column: str, until: float | None, *, inclusive: bool = True) -
     return f" AND {column}{'<=' if inclusive else '<'}?", (float(until),)
 
 
-def _series_points(conn: sqlite3.Connection, provider: str, account: str, window: str,
-                   since: float, until: float | None = None) -> list[tuple[float, float, float | None]]:
-    """One window's (observed_at, percent, resets_at) series, oldest first; ``until`` cuts a replay."""
-    cut, cut_args = _until_clause("observed_at", until)
+# Remember exact SQL rows per connection identity and PRAGMA data_version.
+# A strong reference prevents id reuse; only two caller-owned connections stay.
+# Connections that have written bypass the memo: own commits do not advance
+# data_version, and total_changes cannot distinguish tentative rows from rollback.
+# Self-opened one-shot connections also bypass it, so usage refreshes cannot evict
+# the Tokens worker. Entries are unbounded above: since/until are bisect filters,
+# and only a lower since or a changed database requires another series read.
+# No file, table, writer or timer is introduced.
+
+_MEMO_CONNECTIONS = 2          # newest N connections kept; one pane worker uses one
+_MEMOS: "OrderedDict[int, _SeriesMemo]" = OrderedDict()
+_MEMO_LOCK = threading.Lock()
+
+
+class _SeriesEntry:
+    """One read's remembered rows and the floor it was read from."""
+
+    __slots__ = ("floor", "rows", "times", "tail")
+
+    def __init__(self, floor: float, rows: list[tuple]) -> None:
+        self.floor, self.rows = floor, rows
+        self.times = [row[0] for row in rows]   # the same float objects, for bisect
+        self.tail: int | None = None            # start of the last period, once found
+
+
+class _SeriesMemo:
+    """One connection's memo: the generation it stands for and its entries by exact key."""
+
+    __slots__ = ("conn", "pid", "generation", "entries")
+
+    def __init__(self, conn: sqlite3.Connection, generation: tuple[int, int]) -> None:
+        self.conn, self.pid, self.generation, self.entries = conn, os.getpid(), generation, {}
+
+
+def _generation(conn: sqlite3.Connection) -> tuple[int, int] | None:
+    """(this connection's writes, other connections' commits); None when it cannot be read."""
+    try:
+        return conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
+    except (sqlite3.Error, AttributeError):
+        return None
+
+
+def _memo_snapshot(conn: sqlite3.Connection, key: tuple) -> tuple[_SeriesMemo | None, tuple | None, _SeriesEntry | None]:
+    """(the memo, its generation, the entry for ``key``) under the one lock, refreshed or emptied on a change.
+
+    None for the memo when the connection cannot be watched or has ever written:
+    an own write advances total_changes only, and a rollback reverts the rows
+    without changing it or data_version, so no generation can tell the two
+    apart exactly — a writer's reads must stay SQL."""
+    generation = _generation(conn)
+    if generation is None or generation[0]:
+        with _MEMO_LOCK:
+            _MEMOS.pop(id(conn), None)
+        return None, None, None
+    with _MEMO_LOCK:
+        memo = _MEMOS.get(id(conn))
+        if memo is None or memo.conn is not conn or memo.pid != os.getpid():
+            memo = _SeriesMemo(conn, generation)
+            _MEMOS[id(conn)] = memo
+        _MEMOS.move_to_end(id(conn))
+        while len(_MEMOS) > _MEMO_CONNECTIONS:
+            _MEMOS.popitem(last=False)
+        if memo.generation != generation:
+            memo.generation, memo.entries = generation, {}
+        return memo, generation, memo.entries.get(key)
+
+
+def _read_series(conn: sqlite3.Connection, kind: str, provider: str, account: str,
+                 window: str, floor: float) -> list[tuple]:
+    """Read one window's series, unbounded above, with the exact SQL the memo must reproduce."""
+    if kind == "balance":
+        rows = conn.execute(
+            "SELECT observed_at, remaining FROM quota_readings "
+            "WHERE provider=? AND account=? AND window=? AND remaining IS NOT NULL "
+            "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
+            (provider, account, window, floor)).fetchall()
+        return [(float(row[0]), float(row[1])) for row in rows]
     rows = conn.execute(
         "SELECT observed_at, used_percent, resets_at FROM quota_readings "
         "WHERE provider=? AND account=? AND window=? AND used_percent IS NOT NULL "
-        "AND observed_at IS NOT NULL AND observed_at>=?" + cut + " ORDER BY observed_at",
-        (provider, account, window, since) + cut_args).fetchall()
+        "AND observed_at IS NOT NULL AND observed_at>=? ORDER BY observed_at",
+        (provider, account, window, floor)).fetchall()
     return [(float(row[0]), float(row[1]), _num(row[2])) for row in rows]
 
 
+# @beacon[
+#   id=usage-db@_series_entry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The process-local series memo: one exact unbounded-above query's rows remembered per connection identity and data_version, reused when the remembered floor covers a caller's since and sliced for since/until by the same float comparisons, so sliding now, historical until and other connections' inserts, updates and deletes read exactly as fresh SQL; writers and self-opened connections are never memoized.,
+# ]
+def _series_entry(conn: sqlite3.Connection, kind: str, provider: str, account: str,
+                  window: str, since: float, until: float | None, *, memo: bool = True) -> _SeriesEntry:
+    """One series read, remembered per connection identity and content generation."""
+    if not memo or since != since or (until is not None and until != until):
+        # NaN binds as SQL NULL in a comparison (no rows). ±inf are real numeric
+        # bounds: a -inf floor reads and remembers every row, and the bisect
+        # filters below keep >= -inf (all), >= +inf (none), <= +inf (all) and
+        # <= -inf (none) exactly as SQL compares them.
+        return _SeriesEntry(since, _read_series(conn, kind, provider, account, window, since))
+    key = (kind, provider, account, window)
+    memo_state, generation, old = _memo_snapshot(conn, key)
+    if old is not None and old.floor <= since:
+        return old
+    floor = since if old is None else min(old.floor, since)
+    rows = _read_series(conn, kind, provider, account, window, floor)
+    entry = _SeriesEntry(floor, rows)
+    if memo_state is not None and _generation(conn) == generation:
+        with _MEMO_LOCK:
+            if memo_state.conn is conn and memo_state.generation == generation:
+                memo_state.entries[key] = entry
+    return entry
+
+
+def _window(entry: _SeriesEntry, since: float, until: float | None) -> list[tuple]:
+    """The entry's rows at or after ``since`` and, when ``until`` is given, at or before it."""
+    if since != since or (until is not None and until != until):
+        return []                                # NaN binds as SQL NULL: no rows (±inf are bounds)
+    lo = bisect_left(entry.times, since)
+    hi = len(entry.rows) if until is None else bisect_right(entry.times, until, lo)
+    return entry.rows[lo:hi] if lo < hi else []
+
+
+def _series_points(conn: sqlite3.Connection, provider: str, account: str, window: str,
+                   since: float, until: float | None = None, *, memo: bool = True,
+                   ) -> list[tuple[float, float, float | None]]:
+    """One window's (observed_at, percent, resets_at) series, oldest first; ``until`` cuts a replay.
+
+    Served from the connection's series memo; the rows and their order are the
+    query's own (see ``_series_entry``)."""
+    entry = _series_entry(conn, "percent", provider, account, window, since, until, memo=memo)
+    return _window(entry, since, until)
+
+
 def _balance_points(conn: sqlite3.Connection, provider: str, account: str, balance_id: str,
-                    since: float, until: float | None = None) -> list[tuple[float, float]]:
-    cut, cut_args = _until_clause("observed_at", until)
-    rows = conn.execute(
-        "SELECT observed_at, remaining FROM quota_readings "
-        "WHERE provider=? AND account=? AND window=? AND remaining IS NOT NULL "
-        "AND observed_at IS NOT NULL AND observed_at>=?" + cut + " ORDER BY observed_at",
-        (provider, account, "balance:" + balance_id, since) + cut_args).fetchall()
-    return [(float(row[0]), float(row[1])) for row in rows]
+                    since: float, until: float | None = None, *, memo: bool = True,
+                    ) -> list[tuple[float, float]]:
+    """One balance's (observed_at, remaining) series, oldest first; ``until`` cuts a replay.
+
+    Served from the connection's series memo (see ``_series_entry``)."""
+    window = "balance:" + balance_id
+    entry = _series_entry(conn, "balance", provider, account, window, since, until, memo=memo)
+    return _window(entry, since, until)
 
 
 WOBBLE_TOLERANCE_POINTS = 5.0  # minor downward reconciliation inside one unchanged billing period
@@ -1203,6 +1331,15 @@ WOBBLE_TOLERANCE_POINTS = 5.0  # minor downward reconciliation inside one unchan
 
 def _reset_moved(later: float | None, earlier: float | None) -> bool:
     return (later is not None and earlier is not None and abs(later - earlier) > 21600)
+
+
+def _splits(earlier: tuple[float, float, float | None], later: tuple[float, float, float | None]) -> bool:
+    """Whether ``later`` starts a new period after ``earlier`` under the meter segmentation rules."""
+    expired = earlier[2] is not None and later[0] > earlier[2]
+    moved = _reset_moved(later[2], earlier[2])
+    same_anchor = earlier[2] is not None and later[2] is not None and not expired and not moved
+    dropped = (earlier[1] - later[1] >= WOBBLE_TOLERANCE_POINTS) if same_anchor else (later[1] < earlier[1])
+    return dropped or expired or moved
 
 
 def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tuple[float, float, float | None]]]:
@@ -1214,18 +1351,58 @@ def _segments(points: list[tuple[float, float, float | None]]) -> list[list[tupl
     WOBBLE_TOLERANCE_POINTS stays in the same period so server-side reconciliation does not wipe burns."""
     segments: list[list[tuple[float, float, float | None]]] = []
     for point in points:
-        if segments:
-            last = segments[-1][-1]
-            expired = last[2] is not None and point[0] > last[2]
-            moved = _reset_moved(point[2], last[2])
-            same_anchor = last[2] is not None and point[2] is not None and not expired and not moved
-            dropped = (last[1] - point[1] >= WOBBLE_TOLERANCE_POINTS) if same_anchor else (point[1] < last[1])
-            if dropped or expired or moved:
-                segments.append([])
-        else:
+        if segments and _splits(segments[-1][-1], point):
+            segments.append([])
+        elif not segments:
             segments.append([])
         segments[-1].append(point)
     return segments
+
+
+def _last_segment(entry: _SeriesEntry, since: float, until: float | None, splits) -> list[tuple]:
+    """The last period of the entry's rows between ``since`` and ``until``, as a fresh list.
+
+    A boundary is a property of the adjacent pair before it, so filtering the
+    remembered rows to a higher ``since`` or a lower ``until`` keeps every later
+    boundary: the last period of the filtered rows is the tail of the remembered
+    last period, cut at ``since``. The last period's start is remembered on the
+    entry, and any cut at or after it is that period (O(1)); only a cut before
+    it scans back, once per such call."""
+    if since != since or (until is not None and until != until):
+        return []                                # NaN binds as SQL NULL: no rows (±inf are bounds)
+    times = entry.times
+    hi = len(times) if until is None else bisect_right(times, until)
+    if not hi:
+        return []
+    if entry.tail is None:
+        start = len(times) - 1
+        while start and not splits(entry.rows[start - 1], entry.rows[start]):
+            start -= 1
+        entry.tail = start
+    if hi - 1 >= entry.tail:
+        start = entry.tail
+    else:
+        start = hi - 1
+        while start and not splits(entry.rows[start - 1], entry.rows[start]):
+            start -= 1
+    lo = bisect_left(times, since, 0, hi)
+    if start < lo:
+        start = lo
+    return entry.rows[start:hi] if start < hi else []
+
+
+def _series_last_segment(conn: sqlite3.Connection, provider: str, account: str, window: str,
+                         since: float, until: float | None = None, *, memo: bool = True) -> list[tuple]:
+    """One window's live period (the newest one at ``until``), without the rows before it."""
+    entry = _series_entry(conn, "percent", provider, account, window, since, until, memo=memo)
+    return _last_segment(entry, since, until, _splits)
+
+
+def _append_point(segment: list[tuple], point: tuple) -> list[tuple]:
+    """``segment`` plus one later point, split off when that point starts a new period."""
+    if segment and _splits(segment[-1], point):
+        return [point]
+    return segment + [point]
 
 
 def _burns(segment: list[tuple[float, float, float | None]], now: float | None = None,
@@ -1295,19 +1472,26 @@ def _pace_from_segment(segment, *, now: float, resets_at: float | None, percent_
             "projected_percent_at_reset": projections, "state": state, "estimated": bool(estimated)}
 
 
-def _balance_pace(points: list[tuple[float, float]], now: float) -> dict | None:
-    """Dollars a day over the last 1 and 7 days from a balance's remaining series; positive is
-    spending, negative a net top-up, and a rise (a top-up) starts a new period."""
-    if not points:
-        return None
+def _balance_splits(earlier: tuple[float, float], later: tuple[float, float]) -> bool:
+    """Whether ``later`` starts a new balance period: a rise is a top-up."""
+    return later[1] > earlier[1]
+
+
+def _balance_segments(points: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+    """Split a balance series into periods; a rise (a top-up) starts a new period."""
     segments: list[list[tuple[float, float]]] = []
     for point in points:
-        if segments and point[1] > segments[-1][-1][1]:
+        if segments and _balance_splits(segments[-1][-1], point):
             segments.append([])
         elif not segments:
             segments.append([])
         segments[-1].append(point)
-    segment = segments[-1]
+    return segments
+
+
+def _balance_rates(segment: list[tuple[float, float]], now: float) -> dict:
+    """Dollars a day over the last 1 and 7 days from one balance period; positive is spending,
+    negative a net top-up."""
     t_now, remaining_now = segment[-1]
     rates: dict[str, dict[str, float] | None] = {}
     for key, seconds in BALANCE_LOOKBACKS:
@@ -1325,6 +1509,23 @@ def _balance_pace(points: list[tuple[float, float]], now: float) -> dict | None:
                       {"rate": round((baseline[1] - remaining_now) / days, 2),
                        "measured_over_hours": round(days * 24.0, 2)})
     return {"burn_per_day": rates, "estimated": False}
+
+
+def _balance_last_segment(conn: sqlite3.Connection, provider: str, account: str, balance_id: str,
+                          since: float, until: float | None = None, *, memo: bool = True,
+                          ) -> list[tuple[float, float]]:
+    """One balance's newest period at ``until``, without the rows before it."""
+    window = "balance:" + balance_id
+    entry = _series_entry(conn, "balance", provider, account, window, since, until, memo=memo)
+    return _last_segment(entry, since, until, _balance_splits)
+
+
+def _balance_pace(points: list[tuple[float, float]], now: float) -> dict | None:
+    """Dollars a day over the last 1 and 7 days from a balance's remaining series; positive is
+    spending, negative a net top-up, and a rise (a top-up) starts a new period."""
+    if not points:
+        return None
+    return _balance_rates(_balance_segments(points)[-1], now)
 
 
 def _estimated_series(conn: sqlite3.Connection, provider: str, account: str, window: str,
@@ -1357,7 +1558,8 @@ def _estimated_series(conn: sqlite3.Connection, provider: str, account: str, win
 
 
 def _window_pace(conn: sqlite3.Connection, provider: str, account: str, window: dict, *,
-                 now: float, aim: float, status: str, observed_at: float | None, since: float) -> dict | None:
+                 now: float, aim: float, status: str, observed_at: float | None, since: float,
+                 memo: bool = True) -> dict | None:
     """One window's pace: the live series, or, for a stale meter with an estimate spec, the estimate."""
     window_id = str(window.get("id") or "window")
     percent_now = _num(window.get("percent_used"))
@@ -1365,9 +1567,9 @@ def _window_pace(conn: sqlite3.Connection, provider: str, account: str, window: 
     limit_value = _num(window.get("limit"))
     if limit_value is None and str(window.get("unit") or "percent") == "percent":
         limit_value = 100.0
-    points = _series_points(conn, provider, account, window_id, since)
-    if percent_now is not None and observed_at is not None and (not points or observed_at > points[-1][0]):
-        points.append((observed_at, percent_now, resets_at))
+    segment = _series_last_segment(conn, provider, account, window_id, since, memo=memo)
+    if percent_now is not None and observed_at is not None and (not segment or observed_at > segment[-1][0]):
+        segment = _append_point(segment, (observed_at, percent_now, resets_at))
     stale_spec = STALE_METERS.get(provider) if status != "ok" else None
     if stale_spec is not None:
         estimate = _estimated_series(conn, provider, account, window_id, stale_spec, now)
@@ -1378,9 +1580,8 @@ def _window_pace(conn: sqlite3.Connection, provider: str, account: str, window: 
                                       aim=aim, estimated=True)
             pace["estimated_percent_used"] = round(estimate["estimated_percent"], 2)
             return pace
-    if not points:
+    if not segment:
         return None
-    segment = _segments(points)[-1]
     return _pace_from_segment(segment, now=now,
                               resets_at=resets_at if resets_at is not None else segment[-1][2],
                               percent_now=segment[-1][1], limit_value=limit_value, aim=aim)
@@ -1415,7 +1616,7 @@ def peak_for_reading(reading: dict, now: float | None = None) -> dict | None:
 #   id=usage-db@attach_pace,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon, skipping live pace attachment for signed-out Neon accounts. Stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
+#   comment=Attaches pacing from the full 40-day reading series retained inside the 45-day horizon, skipping live pace attachment for signed-out Neon accounts. Series come through the process-local memo only on a caller-supplied, never-written connection; stale token estimates use exact narrow retired witnesses through the totals seam; ledger and pooled Neon estimates remain marked.,
 # ]
 def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
                 now: float | None = None) -> dict:
@@ -1427,6 +1628,9 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
     ``db`` accepts a path or an open connection (tests pass their own). The default
     aim is the provider data's landing aim, converted to percent. Ledger-derived
     pace and pooled Neon pace remain explicitly estimated even when their source database is current.
+    A caller-supplied connection shares its series memo (see ``_series_entry``) with
+    ``pace_report``; a path opens a connection here that is closed before return and is
+    never memoized, so a one-shot refresh cannot displace a caller's memo.
     """
     now = time.time() if now is None else now
     reading["peak"] = peak_for_reading(reading, now)
@@ -1454,17 +1658,20 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
         conn, owns = _connect(target)
         _ensure_schema(conn)
         since = now - PACE_SERIES_DAYS * 86400
+        use_memo = not owns          # a connection opened and closed here can never be reused
         for window in reading.get("windows") or []:
             if isinstance(window, dict):
                 window["pace"] = _window_pace(conn, provider, account, window, now=now, aim=aim,
-                                              status=status, observed_at=observed_at, since=since)
+                                              status=status, observed_at=observed_at, since=since,
+                                              memo=use_memo)
                 if (provider == "ledger" or (reading.get("provider_data") or {}).get("estimated")) and isinstance(window["pace"], dict):
                     window["pace"]["estimated"] = True
         for balance in reading.get("balances") or []:
             if not isinstance(balance, dict) or not balance.get("id"):
                 continue
-            points = _balance_points(conn, provider, account, str(balance["id"]), since)
-            balance["pace"] = _balance_pace(points, now)
+            segment = _balance_last_segment(conn, provider, account, str(balance["id"]), since,
+                                            memo=use_memo)
+            balance["pace"] = _balance_rates(segment, now) if segment else None
     except Exception:  # noqa: BLE001 - pace is additive; any database problem leaves the Nones in place
         pass
     finally:
@@ -1477,7 +1684,7 @@ def attach_pace(reading: dict, *, db: Any = None, aim: float = PACE_AIM_DEFAULT,
 #   id=usage-db@pace_report,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads the unchanged 40-day windows and balances series, with exact stale token estimates through the totals seam and typed Neon provenance. Historical replay keeps its moment cut and never promotes an estimate to an independent meter.,
+#   comment=Reads the 40-day windows and balances series through the process-local connection memo (a caller-supplied, never-written connection only) — exact remembered rows re-filtered for sliding now and a historical until — with exact stale token estimates through the totals seam and typed Neon provenance. A replay keeps its moment cut and never promotes an estimate to an independent meter.,
 # ]
 def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None,
                 until: float | None = None, *, read_only: bool = False) -> list[dict]:
@@ -1490,12 +1697,18 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
     database's original observation clock for freshness, even after a failed read.
     Native, hand and pooled Neon readings retain their typed attribution and estimate marker.
     A read-only caller supplies an existing connection and skips schema setup.
+    Repeated reads on one caller-supplied, never-written connection reuse that connection's
+    series memo (see ``_series_entry``): a fresh query's rows, generation-checked against
+    every commit by another connection, with ``until`` applied only as a filter, so a
+    sliding ``now`` and a historical ``until`` still read as they would fresh. A writer's
+    reads, and a path's own one-shot connection, always go to SQL.
     """
     now = time.time() if now is None else now
     conn, owns = _connect(db)
     try:
         if not read_only:
             _ensure_schema(conn)
+        use_memo = not owns          # a connection opened and closed here can never be reused
         since = now - PACE_SERIES_DAYS * 86400
         cut, cut_args = _until_clause("observed_at", until)
         groups = conn.execute(
@@ -1507,12 +1720,13 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
             provider, account, window = str(provider), str(account), str(window)
             peak = peak_clock(provider, now) if provider in PEAK_CLOCKS else None
             if window.startswith("balance:"):
-                points = _balance_points(conn, provider, account, window[len("balance:"):], since, until)
-                if not points:
+                segment = _balance_last_segment(conn, provider, account, window[len("balance:"):],
+                                                since, until, memo=use_memo)
+                if not segment:
                     continue
                 rows.append({"provider": provider, "account": account, "window": window,
                              "unit": "usd", "kind": "balance",
-                             "remaining": points[-1][1], "pace": _balance_pace(points, now),
+                             "remaining": segment[-1][1], "pace": _balance_rates(segment, now),
                              "peak": peak})
                 continue
             newest = conn.execute(
@@ -1529,8 +1743,8 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
             window_meta = normalize_window_identity(provider, {**raw_window, "id": raw_window.get("id") or window})
             if ledger:
                 peak = peak_for_reading({"provider": provider, "provider_data": data}, now)
-            points = _series_points(conn, provider, account, window, since, until)
-            if not points and not ledger:
+            segment = _series_last_segment(conn, provider, account, window, since, until, memo=use_memo)
+            if not segment and not ledger:
                 continue
             limit = _num(limit_value)
             if limit is None and str(unit or "percent") == "percent":
@@ -1544,9 +1758,9 @@ def pace_report(db: Any, aim: float = PACE_AIM_DEFAULT, now: float | None = None
                                           percent_now=estimate["estimated_percent"], limit_value=limit,
                                           aim=aim, estimated=True)
                 pace["estimated_percent_used"] = round(estimate["estimated_percent"], 2)
-            elif points:
-                pace = _pace_from_segment(_segments(points)[-1], now=now,
-                                          resets_at=_num(resets_at), percent_now=points[-1][1],
+            elif segment:
+                pace = _pace_from_segment(segment, now=now,
+                                          resets_at=_num(resets_at), percent_now=segment[-1][1],
                                           limit_value=limit, aim=aim, estimated=ledger or bool(raw.get("estimated")))
             else:
                 pace = None

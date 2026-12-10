@@ -690,3 +690,183 @@ def test_segments_tolerates_minor_downward_wobble_under_unchanged_reset_and_spli
     expired_reset = [(NOW - 6 * HOUR, 30.00, NOW - HOUR), (NOW, 29.50, resets)]
     assert len(quota._segments(expired_reset)) == 2
 
+# ---------------------------------------------------------------- series memo
+
+def _fresh(path):
+    """A connection to a prepared database that has never written: its reads are memoized."""
+    return sqlite3.connect(path)
+
+
+def _sql_series(conn, provider, account, window, since, until=None):
+    """The exact query _series_points must reproduce, read straight from the database."""
+    cut, args = quota._until_clause("observed_at", until)
+    rows = conn.execute(
+        "SELECT observed_at, used_percent, resets_at FROM quota_readings "
+        "WHERE provider=? AND account=? AND window=? AND used_percent IS NOT NULL "
+        "AND observed_at IS NOT NULL AND observed_at>=?" + cut + " ORDER BY observed_at",
+        (provider, account, window, since) + args).fetchall()
+    return [(float(row[0]), float(row[1]), quota._num(row[2])) for row in rows]
+
+
+def test_series_memo_reproduces_the_query_under_sliding_bounds(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    writer = connect(path)
+    points = [(NOW - hours * HOUR, 10.0 + (72 - hours) / 6.0) for hours in range(72, -1, -1)]
+    seed(writer, "claude", "personal", "weekly", points, resets=NOW + 84 * HOUR)
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    since = NOW - 48 * HOUR
+    for cut in (None, NOW - 30 * HOUR, NOW - 6 * HOUR + 17, NOW - 100 * HOUR):
+        # a live call first, then a tighter cut: both must equal the query read fresh
+        assert quota._series_points(reader, "claude", "personal", "weekly", since) == \
+            _sql_series(reader, "claude", "personal", "weekly", since)
+        assert quota._series_points(reader, "claude", "personal", "weekly", since, cut) == \
+            _sql_series(reader, "claude", "personal", "weekly", since, cut)
+    assert any(m.conn is reader for m in quota._MEMOS.values())     # the reader was memoized
+    # NaN binds as SQL NULL; ±inf remain numeric bounds. Each case must equal the query.
+    for since_arg, until_arg in ((float("nan"), None), (since, float("nan")),
+                                 (float("-inf"), None), (since, float("inf")),
+                                 (float("inf"), None), (since, float("-inf")),
+                                 (float("-inf"), float("inf"))):
+        rows = _sql_series(reader, "claude", "personal", "weekly", since_arg, until_arg)
+        assert quota._series_points(reader, "claude", "personal", "weekly", since_arg, until_arg) == rows
+        assert quota._series_last_segment(reader, "claude", "personal", "weekly", since_arg, until_arg) == \
+            (quota._segments(rows)[-1] if rows else [])
+    reader.close()
+
+
+def test_series_memo_sees_another_connections_writes_and_a_writer_reads_fresh(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    writer = connect(path)
+    seed(writer, "claude", "personal", "weekly", [(NOW - 6 * HOUR, 20.0)], resets=NOW + 84 * HOUR)
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY) == \
+        [(NOW - 6 * HOUR, 20.0, NOW + 84 * HOUR)]
+    other = sqlite3.connect(path, isolation_level=None)
+    # another connection's insert, update and delete are each seen by the next read
+    other.execute("INSERT INTO quota_readings (id, observed_at, provider, account, window, used_percent, resets_at)"
+                  " VALUES ('x1', ?, 'claude', 'personal', 'weekly', 21.0, ?)", (NOW - 5 * HOUR, NOW + 84 * HOUR))
+    other.commit()
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY)[-1][:2] == (NOW - 5 * HOUR, 21.0)
+    other.execute("UPDATE quota_readings SET used_percent=22.0 WHERE id='x1'")
+    other.commit()
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY)[-1][:2] == (NOW - 5 * HOUR, 22.0)
+    other.execute("DELETE FROM quota_readings WHERE id='x1'")
+    other.commit()
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY) == \
+        [(NOW - 6 * HOUR, 20.0, NOW + 84 * HOUR)]
+    # a connection that writes is never memoized: its own reads are the SQL reads
+    other.execute("INSERT INTO quota_readings (id, observed_at, provider, account, window, used_percent, resets_at)"
+                  " VALUES ('x2', ?, 'claude', 'personal', 'weekly', 23.0, ?)", (NOW - 4 * HOUR, NOW + 84 * HOUR))
+    assert quota._series_points(other, "claude", "personal", "weekly", NOW - DAY) == \
+        _sql_series(other, "claude", "personal", "weekly", NOW - DAY)
+    assert not any(m.conn is other for m in quota._MEMOS.values())
+    reader.close()
+    other.close()
+
+
+def test_series_memo_never_keeps_rows_a_rollback_removes(tmp_path):
+    """A memo built before an uncommitted write must not survive that write's rollback."""
+    path = tmp_path / "usage.sqlite"
+    writer = connect(path)
+    seed(writer, "claude", "personal", "weekly", [(NOW - 6 * HOUR, 20.0)], resets=NOW + 84 * HOUR)
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY) == \
+        [(NOW - 6 * HOUR, 20.0, NOW + 84 * HOUR)]
+    before = reader.total_changes
+    reader.execute("INSERT INTO quota_readings (id, observed_at, provider, account, window, used_percent, resets_at)"
+                   " VALUES ('rolled', ?, 'claude', 'personal', 'weekly', 21.0, ?)",
+                   (NOW - 5 * HOUR, NOW + 84 * HOUR))
+    # the uncommitted row is visible (SQL semantics) and must not be memoized past a rollback
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY) == \
+        _sql_series(reader, "claude", "personal", "weekly", NOW - DAY)
+    assert len(quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY)) == 2
+    reader.rollback()
+    assert reader.total_changes > before                                   # rollback does not advance it back
+    assert quota._series_points(reader, "claude", "personal", "weekly", NOW - DAY) == \
+        [(NOW - 6 * HOUR, 20.0, NOW + 84 * HOUR)]                          # the rolled-back row is gone
+    reader.close()
+
+
+def test_pace_report_memo_matches_a_fresh_connection_across_now_until_and_writes(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    writer = connect(path)
+    seed(writer, "claude", "personal", "weekly", series(10.0, 48), resets=NOW + 84 * HOUR)
+    seed(writer, "zai", "main", "weekly", series(20.0, 48, step_percent=0.5), unit="credits",
+         limit=140000.0, resets=NOW + 60 * HOUR)
+    seed_balance(writer, "openrouter", "main", "credits",
+                 [(NOW - 100 * HOUR, 500.0), (NOW - 25 * HOUR, 450.0), (NOW - HOUR, 430.0)])
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    assert quota.pace_report(reader, now=NOW) == quota.pace_report(path, now=NOW)
+    # a sliding now on the same connection, then a historical replay, each equal to a fresh read
+    assert quota.pace_report(reader, now=NOW + 7.0) == quota.pace_report(path, now=NOW + 7.0)
+    assert quota.pace_report(reader, now=NOW - 10 * HOUR, until=NOW - 10 * HOUR) == \
+        quota.pace_report(path, now=NOW - 10 * HOUR, until=NOW - 10 * HOUR)
+    # another connection's new reading is seen by the next memoized report
+    other = sqlite3.connect(path, isolation_level=None)
+    seed(other, "claude", "personal", "weekly", [(NOW + 30.0, 19.5)], resets=NOW + 84 * HOUR)
+    other.close()
+    assert quota.pace_report(reader, now=NOW + 30.0) == quota.pace_report(path, now=NOW + 30.0)
+    assert any(m.conn is reader for m in quota._MEMOS.values())
+    reader.close()
+
+
+def test_until_never_rereads_and_self_opened_connections_are_not_memoized(tmp_path, monkeypatch):
+    path = tmp_path / "usage.sqlite"
+    writer = connect(path)
+    seed(writer, "claude", "personal", "weekly", series(10.0, 48), resets=NOW + 84 * HOUR)
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    calls = []
+    original = quota._read_series
+    monkeypatch.setattr(quota, "_read_series", lambda *a, **k: calls.append(a) or original(*a, **k))
+    quota.pace_report(reader, now=NOW, until=NOW)                # the pane's now == until shape
+    warmed = len(calls)
+    assert warmed > 0
+    quota.pace_report(reader, now=NOW, until=NOW - HOUR)         # a tighter until is only a filter
+    quota.pace_report(reader, now=NOW + 60.0, until=NOW + 60.0)   # a later until must not re-read
+    assert len(calls) == warmed
+    quota.pace_report(reader, now=NOW - 10 * HOUR, until=NOW - 10 * HOUR)   # a floor below it re-reads
+    assert len(calls) > warmed
+    # a path opens its own connection and closes it: it must not take a memo slot
+    quota._MEMOS.clear()
+    quota.pace_report(path, now=NOW)
+    assert not quota._MEMOS
+    live = reading("claude", label="personal", windows=[window("weekly", percent=19.0, resets=NOW + 84 * HOUR)],
+                   balances=[{"id": "credits", "remaining": 430.0}])
+    quota.attach_pace(live, db=path, now=NOW)
+    assert not quota._MEMOS
+    reader.close()
+
+
+def test_last_segment_equals_segments_of_the_filtered_points(tmp_path):
+    path = tmp_path / "usage.sqlite"
+    resets = NOW + 84 * HOUR
+    points = [(NOW - hours * HOUR, 40.0 + (72 - hours) / 6.0) for hours in range(72, 40, -1)]
+    points += [(NOW - hours * HOUR, 10.0 + (40 - hours) / 6.0) for hours in range(40, 10, -1)]  # a drop at 40h
+    points += [(NOW - hours * HOUR, 2.0 + (10 - hours) / 6.0) for hours in range(10, -1, -1)]    # and at 10h
+    writer = connect(path)
+    seed(writer, "claude", "personal", "weekly", points, resets=resets)
+    seed_balance(writer, "openrouter", "main", "credits",
+                 [(NOW - 60 * HOUR, 500.0), (NOW - 40 * HOUR, 450.0), (NOW - 20 * HOUR, 460.0),
+                  (NOW - 10 * HOUR, 440.0), (NOW, 430.0)])
+    writer.commit()
+    writer.close()
+    reader = _fresh(path)
+    for since in (NOW - 72 * HOUR, NOW - 50 * HOUR, NOW - 30 * HOUR, NOW - 5 * HOUR, NOW - HOUR):
+        for until in (None, NOW, NOW - 20 * HOUR, NOW - 41 * HOUR):
+            points_now = quota._series_points(reader, "claude", "personal", "weekly", since, until)
+            assert quota._series_last_segment(reader, "claude", "personal", "weekly", since, until) == \
+                (quota._segments(points_now)[-1] if points_now else [])
+            balances = quota._balance_points(reader, "openrouter", "main", "credits", since, until)
+            assert quota._balance_last_segment(reader, "openrouter", "main", "credits", since, until) == \
+                (quota._balance_segments(balances)[-1] if balances else [])
+    reader.close()
