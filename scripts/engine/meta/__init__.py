@@ -63,6 +63,7 @@ It reads Seats through ``holder()`` on the object it is handed, and live sources
 """
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -742,7 +743,7 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership.,
+    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership. Emit one coalesced session.context when a tracked live session's twelve card/1.context figures changed and no other event for it already fired in the pass.,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -787,6 +788,7 @@ class Meta:
             plan.sessions[sid] = row
             if not row["tracked"]:
                 continue
+            prior_event_count = len(plan.events)     # P3b: any event this pass already carries the session's change
             program = row["program"]
             if program and not row.get("backfill"):            # history read late (a backfill) touches no program
                 plan.touched.add(program)
@@ -875,18 +877,25 @@ class Meta:
                 card = _card(row) if observed else None     # an OpenCode card unread this pass: nothing decided
                 phase = rules.turn_ended(card, watched=_watched(row))
                 reasons = _reasons(card, _watched(row)) if phase else ()
-                if phase == "waiting" and waiting and not (was_busy or took):
-                    continue                     # still waiting on its own background work: no new turn end
-                if phase in ENDED_PHASES:
-                    row["phase"], row["phase_at"] = ENDED_PHASES[phase], now
-                    plan.events.append(("seat.ended", now, {**who, "phase": ENDED_PHASES[phase],
-                                                            "reasons": list(reasons),
-                                                            **({"native": _native(row)} if backend == "antigravity"
-                                                               else {})}))
-                    if phase == "gone" and backend != "antigravity":   # §2.6: its records deleted (404 / tombstone)
-                        self._forgotten_outside_history(sid, row, who, plan, now, report)
-                else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
-                    row["phase"], row["phase_at"] = UNREAD, now
+                # still waiting on its own background work: no new turn end (a changed context figure still shows below)
+                if not (phase == "waiting" and waiting and not (was_busy or took)):
+                    if phase in ENDED_PHASES:
+                        row["phase"], row["phase_at"] = ENDED_PHASES[phase], now
+                        plan.events.append(("seat.ended", now, {**who, "phase": ENDED_PHASES[phase],
+                                                                "reasons": list(reasons),
+                                                                **({"native": _native(row)}
+                                                                   if backend == "antigravity" else {})}))
+                        if phase == "gone" and backend != "antigravity":   # §2.6: its records deleted (404 / tombstone)
+                            self._forgotten_outside_history(sid, row, who, plan, now, report)
+                    else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
+                        row["phase"], row["phase_at"] = UNREAD, now
+            # P3b §6.6.3: ONE coalesced context record per session per pass, and none when a lifecycle event for this
+            # session already carries the pass (its same-tx commit carries the updated card/1 figures).
+            if (old is not None and not row.get("backfill") and not baseline
+                    and backend not in silent
+                    and len(plan.events) == prior_event_count
+                    and _card_context_fingerprint(_card(old)) != _card_context_fingerprint(_card(row))):
+                plan.events.append(("session.context", now, {**who, "backend": row["backend"]}))
         return plan
 
     # @beacon[
@@ -2389,7 +2398,8 @@ class Meta:
         ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``). Canonical phase and metadata come
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
-        is terminal evidence from History itself, independent of the live backend's current availability."""
+        is terminal evidence from History itself, independent of the live backend's current availability. P3b projects
+        the card's generation, account, manager_session, display, prompt_drift and (deep-copied) context beside it."""
         facts = row.get("facts") or {}
         evidence = {"history": coverage.get("history")} if row.get("history") == "pruned" else coverage
         state = _lifecycle_read(row, evidence)
@@ -2404,7 +2414,21 @@ class Meta:
         bound = (tenures.get(program) if tenures is not None else index.tenures(self.store, program)) if program else ()
         tenure, is_conductor, conductor_n, kind, fork_source = _conductor_identity(row, facts, program, bound)
         owner, watched = _accounting_owner(row), _watched(row)
-        assessment = session_card.assess(_card(row), context={
+        # P3b §6.6.3: the card's projected display facts, strictly additive beside W1-F2b's Conductor identity. The
+        # assess call keeps the raw card (None stays None); the extraction reads a dict copy-or-empty.
+        card = _card(row)
+        shown = card or {}
+        gen = shown.get("generation")
+        generation = gen if type(gen) is int else None
+        account = dict(shown["account"]) if isinstance(shown.get("account"), dict) else None
+        labels = shown.get("labels") if isinstance(shown.get("labels"), dict) else {}
+        raw_manager_session = labels.get("manager_session")
+        manager_session = (raw_manager_session.strip() if isinstance(raw_manager_session, str)
+                           and raw_manager_session.strip() else None)
+        display = dict(shown["display"]) if isinstance(shown.get("display"), dict) else None
+        prompt_drift = _prompt_drift(shown)
+        context = copy.deepcopy(shown["context"]) if isinstance(shown.get("context"), dict) else None
+        assessment = session_card.assess(card, context={
             "watched_count": watched, "coverage_state": coverage_state(evidence.get(_backend(row))),
             "source_revision": row.get("version"), "archived": bool(row.get("archived")),
             "fresh_socket_gone": row.get("end_reason") == "fresh_socket_gone",
@@ -2426,7 +2450,9 @@ class Meta:
                            row.get("closed_at"), row.get("ended_at"), row.get("end_reason"), row.get("decider"),
                            _canonical_phase(row, evidence), row.get("parent"), kind,
                            row.get("recency"), row.get("title"), owner, watched, assessment,
-                           tenure=tenure, is_conductor=is_conductor, fork_source=fork_source)
+                           tenure=tenure, is_conductor=is_conductor, fork_source=fork_source,
+                           generation=generation, account=account, manager_session=manager_session,
+                           display=display, prompt_drift=prompt_drift, context=context)
 
     # @beacon[
     #   id=engine-meta@_program_view,
@@ -2929,18 +2955,18 @@ def _opencode_row(s: dict, active) -> dict:
             "busy": 1 if s.get("id") in active else 0, "facts": dict(s)})
 
 
-# the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness
+# the host's stored native facts an Antigravity row keeps verbatim (its card's names), with their freshness. The legacy
+# ``context`` side-copy is retired (P3b, [ap:CTTBDO] §6.6.3): ``facts['card1']['context']`` is the one carrier.
 AGY_FACTS = ("execution_id", "owner", "durability", "state", "phase", "delivery_attention", "occupied", "own_turn",
              "fully_idle", "wake_pending", "tasks", "pending_inputs", "delivery", "terminal_error", "reasons",
-             "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid",
-             "context")   # the stored context_report (part 1 §5.5), unchanged in form: the Neon watchdog reads it (E2.8)
+             "native_session_id", "generation", "agy_version", "updated_at", "last_input_uuid")
 
 
 # @beacon[
 #   id=engine-meta@_antigravity_row,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=Map a stored Neon row through the part-2 card adapter and shared lifecycle derivation with bracketed socket identity. Keep native facts, context, launch boundary and card provenance; an absent unoccupied done or attention owner is closed and resumable, forgotten is ended, and a pending or behind card remains unknown.,
+#   comment=Map a stored Neon row through the part-2 card adapter and shared lifecycle derivation with bracketed socket identity. Keep native facts, the launch boundary and card provenance; card1.context alone carries the context figures (no legacy side-copy), an absent unoccupied done or attention owner is closed and resumable, forgotten is ended, and a pending or behind card remains unknown.,
 # ]
 def _antigravity_row(card: dict, *, store_identity=None) -> dict:
     s = rules.agy_session(card)
@@ -3118,6 +3144,50 @@ def _card(row: dict | None) -> dict | None:
     """A session row's card/1 (``facts.card1``: P3 [ap:Y1I5DT] E2.1), None while its writer has not written one."""
     card = ((row or {}).get("facts") or {}).get("card1")
     return card if isinstance(card, dict) else None
+
+
+# @beacon[
+#   id=engine-meta@_card_context_fingerprint,
+#   slice_labels=opc-engine,
+#   kind=ast,
+#   comment=The twelve projected card/1.context fields as one comparable tuple (None without a context dict), so Meta emits one coalesced session.context event per pass exactly when a displayed figure changed.,
+# ]
+def _card_context_fingerprint(card: dict | None) -> tuple | None:
+    """One card's projected display figures (P3b, [ap:CTTBDO] §6.6.3) as a comparable 12-tuple (``state``,
+    ``generation``, ``occupancy_tokens``, ``window_tokens``, ``measured_at``, ``model``, ``message_id``, ``source``,
+    ``reason``, ``planning_reference.tokens``, ``advisory.target_fraction``, ``advisory.fraction_used``); None while the
+    card or its context is not a dict. Comparing two cards' tuples is how ``Meta._plan`` decides a ``session.context``."""
+    if not isinstance(card, dict):
+        return None
+    ctx = card.get("context")
+    if not isinstance(ctx, dict):
+        return None
+    ref = ctx.get("planning_reference") if isinstance(ctx.get("planning_reference"), dict) else {}
+    adv = ctx.get("advisory") if isinstance(ctx.get("advisory"), dict) else {}
+    return (ctx.get("state"), ctx.get("generation"), ctx.get("occupancy_tokens"), ctx.get("window_tokens"),
+            ctx.get("measured_at"), ctx.get("model"), ctx.get("message_id"), ctx.get("source"), ctx.get("reason"),
+            ref.get("tokens"), adv.get("target_fraction"), adv.get("fraction_used"))
+
+
+def _prompt_drift(card: dict | None) -> list[str] | None:
+    """A card's declared prompt-drift markers, normalized (P3b, [ap:CTTBDO] §6.6.3): ``session_card.prompt_drift_of``
+    once P1 lands, else the card's ``labels['prompt_drift']`` (a comma-separated string or a list of strings), each
+    stripped and deduplicated in order; None when the card declares none."""
+    if not isinstance(card, dict):
+        return None
+    reader = getattr(session_card, "prompt_drift_of", None)
+    if callable(reader):
+        return reader(card)
+    labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}
+    raw = labels.get("prompt_drift")
+    if isinstance(raw, str):
+        values = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        return None
+    marks = [value.strip() for value in values if isinstance(value, str) and value.strip()]
+    return list(dict.fromkeys(marks)) or None
 
 
 def _stored(card: dict) -> dict:

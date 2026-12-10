@@ -62,23 +62,21 @@ def _note(ctx: Ctx, handle: str) -> str:
 #   id=engine-sb@context_of,
 #   slice_labels=opc-host-callers,
 #   kind=ast,
-#   comment=Read the context watchdog's measured fraction and handoff target. Neon uses only Meta's stored card context, never a host call or an OpenCode route; Claude retains its context report and OpenCode its session/messages reading. Missing evidence is unread, never a passing check.,
+#   comment=Read the context watchdog's measured fraction and handoff target from the one stored card/1.context for BOTH Claude and Neon (zero host call, zero legacy side-copy), OpenCode from its session/messages reading. Missing evidence is unread, never a passing check.,
 # ]
 def context_of(session: str, *, card: dict | None = None) -> tuple[float | None, float]:
     """(the window fraction in use, the role's hand-off target) for one session, the measure context_status uses
-    (``oc_ask.context_reading``): Claude from the host's context report, OpenCode from its newest assistant message's
-    tokens and its model; Neon from the stored card's context report, with no host call. A fraction of None is unread."""
+    (``oc_ask.context_reading``): Claude and Neon from Meta's stored card/1.context with no host call, OpenCode from
+    its newest assistant message's tokens and its model. A fraction of None is unread."""
     from oc_ask import RECENT, context_reading
-    if str(session).startswith("agy-"):
+    if str(session).startswith(("agy-", "cc-")):
         card = stored_card(session) if card is None else card
-        report = card.get("context") if card else None
-        reading = context_reading(report=report, session={"execution_id": session, **(card.get("labels") or {})}) \
-            if isinstance(report, dict) else None
-    elif str(session).startswith("cc-"):
-        import oc_claude
-        host = oc_claude.connect(require_seats=False, wait=False)
-        record = host.call("state", execution_id=session, wait=False) or {}
-        reading = context_reading(report=oc_claude.context_report(host, session, record, wait=False), session=record)
+        report = card.get("context") if isinstance(card, dict) else None
+        role = ((card.get("identity") or {}).get("role")
+                if isinstance(card, dict) and isinstance(card.get("identity"), dict) else None)
+        labels = card.get("labels") if isinstance(card, dict) and isinstance(card.get("labels"), dict) else {}
+        sess = {"execution_id": session, **({"role": role} if role else {}), **labels}
+        reading = context_reading(report=report, session=sess) if isinstance(report, dict) else None
     else:
         from oc_client import oc_get, oc_recent_messages
         meta = oc_get(f"/api/session/{session}", timeout=20) or {}
@@ -90,7 +88,7 @@ def context_of(session: str, *, card: dict | None = None) -> tuple[float | None,
 
 
 def stored_card(session: str, *, store=None) -> dict:
-    """The card already indexed by Meta, plus its raw stored context. Never perform a fresh host observation."""
+    """The card already indexed by Meta (``facts.card1``) and nothing else. Never perform a fresh host observation."""
     from ..meta import index
     from ..store import Store
     owned = store is None
@@ -98,7 +96,7 @@ def stored_card(session: str, *, store=None) -> dict:
         store = Store.reader() if owned else store
         row = index.session(store, session)
         facts = (row or {}).get("facts") or {}
-        return {**(facts.get("card1") or {}), "context": facts.get("context", (facts.get("card1") or {}).get("context"))}
+        return dict(facts.get("card1") or {})
     finally:
         if owned and store is not None:
             store.close()
@@ -212,7 +210,8 @@ def no_live_conductor(ctx: Ctx) -> Check:
 
 def context_past_target(ctx: Ctx) -> Check:
     session = (ctx.event or {}).get("session")
-    if "context" not in ctx.world and str(session).startswith("agy-"):
+    if "context" not in ctx.world and str(session).startswith(("agy-", "cc-")):
+        # P3b §6.6.3: the same stored card/1.context for both host runtimes, reusing this check's Store (no extra reader).
         fraction, target = context_of(session, card=stored_card(session, store=ctx.store))
     else:
         fraction, target = (ctx.world.get("context") or context_of)(session)

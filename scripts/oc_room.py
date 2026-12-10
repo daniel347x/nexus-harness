@@ -376,6 +376,24 @@ def present(answer, verb):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
         lines.append(f"{identity} · {_state(data)} · {data.get('phase') or 'unknown'} · as of {at}")
+    if verb == "session" and data:   # P3b: the card's projected facts, compact and additive beside the summary line
+        shown = " · ".join(part for part in (
+            f"generation {data['generation']}" if data.get("generation") is not None else "",
+            f"account {data['account'].get('label')}" if isinstance(data.get("account"), dict)
+            and data["account"].get("label") else "",
+            f"manager {data['manager_session']}" if data.get("manager_session") else "",
+            f"model {data['display'].get('actual_model')}" if isinstance(data.get("display"), dict)
+            and data["display"].get("actual_model") else "") if part)
+        if shown:
+            lines.append(shown)
+        ctx = data.get("context")
+        if isinstance(ctx, dict):
+            used, window = ctx.get("occupancy_tokens"), ctx.get("window_tokens")
+            tokens = f" · {used}/{window}" if isinstance(used, int) and isinstance(window, int) else ""
+            lines.append(f"context {ctx.get('state') or 'unknown'}{tokens}")
+        drift = data.get("prompt_drift")
+        if drift:
+            lines.append(f"prompt drift: {', '.join(str(mark) for mark in drift)}")
     if verb == "socket":
         lines.append(f"socket:{data.get('socket') or '?'} · {data.get('program') or 'no program'}"
                      f" · {data.get('status') or 'unknown'} · as of {at}")

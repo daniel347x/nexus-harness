@@ -6,6 +6,7 @@ Room only selects and presents their answers; it never migrates or writes the st
 from __future__ import annotations
 
 import base64
+import copy
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
@@ -104,7 +105,15 @@ def _session_data(view):
             # typed fork source ("conductor" for a Conductor's self-fork, never promoted).
             "tenure": dict(view.tenure) if isinstance(view.tenure, dict) else None,
             "conductor_n": view.conductor_n, "is_conductor": bool(view.is_conductor),
-            "fork_source": view.fork_source}
+            "fork_source": view.fork_source,
+            # P3b: the card's projected display facts, strictly additive. ``context`` is deep-copied so a caller that
+            # mutates its answer never touches the cached SessionView; an OpenCode row has no card context (None).
+            "generation": view.generation,
+            "account": dict(view.account) if isinstance(view.account, dict) else None,
+            "manager_session": view.manager_session,
+            "display": dict(view.display) if isinstance(view.display, dict) else None,
+            "prompt_drift": list(view.prompt_drift) if isinstance(view.prompt_drift, (list, tuple)) else None,
+            "context": copy.deepcopy(view.context) if isinstance(view.context, dict) else None}
 
 
 def _program_data(view):
