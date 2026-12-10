@@ -52,11 +52,13 @@
                                      Git, the archives and the sizes. It may fix
                                      documentation, never a script, and tells the inbox when something is really wrong.
                                      --dry-run prints what it would look at; it starts nothing and writes nothing.
-    oc.sh engine install [--print]   write oc-engine.service, the check's oc-engine-check.service and .timer and the
-                                     daily pass's oc-engine-daily.service and .timer into /etc/systemd/system (sudo -n),
+    oc.sh engine install [--print]   write oc-engine.service, the check's oc-engine-check.service and .timer, the
+                                     daily pass's oc-engine-daily.service and .timer, the three on-demand mail worker
+                                     templates oc-mail-{claude,opencode,antigravity}.service (never enabled) and the
+                                     Desk sweep's oc-desk-sweep.{service,timer} into /etc/systemd/system (sudo -n),
                                      reload, enable the keeper at boot without starting it (`sudo systemctl start
-                                     oc-engine` starts it), and enable and start both timers. --print shows the units and
-                                     the commands, changing nothing.
+                                     oc-engine` starts it), and enable and start the check, daily and sweep timers.
+                                     --print shows the units and the commands, changing nothing.
 """
 from __future__ import annotations
 
