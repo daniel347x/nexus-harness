@@ -34,7 +34,7 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + HTTP enrich, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
+        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together;<br/>the Room walk repeats only when Room.listing_revision (or a mark) moved"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
@@ -104,7 +104,7 @@ flowchart TD
     Health["health every 10 s (best-effort, 10 s backoff on outage)"]
     Changes["Warm Room delta: Room.changes(since, limit=100) via pane_room.py,<br/>paged; reset refills on retention gap / backward head / store replacement;<br/>initial no-store start keeps legacy host changes"]
     Cards["_sync_cards (P3 W2.1 + A7): watched card/1 map ({session: card}, 600 s);<br/>seat_turn.changes(cursor, ids=…, hold_s=0) per store (+ read-only engine index<br/>for OpenCode), then _overlay_unknown_cards enforces Room-unknown precedence"]
-    Fill["_fill: complete Room.sessions drains for Claude and all Neon roles (fixes F28)<br/>validated before publication, enriched locally via host selectors;<br/>fail-closed retention on established store loss"]
+    Fill["_fill: complete Room.sessions drains for Claude and all Neon roles (fixes F28),<br/>reused without a read while Room.listing_revision's session counter is unchanged;<br/>validated before publication, enriched locally via host selectors;<br/>fail-closed retention on established store loss"]
     Members["_membership: universe() per view over canonical session_key evidence;<br/>closes missing program/session edges via Room.program / Room.session<br/>(A7 unknown excluded from live view)"]
     Activity["program_activity every universe_idle_scan_minutes"]
      Project["_refresh_projections: every held row each lap,<br/>Room.session(index_only=True), no host fallback;<br/>canonical changes dirty rows even when host bytes stay identical"]
@@ -157,7 +157,7 @@ same-workspace live successor metadata drawn from projected records.
 
 ```mermaid
 flowchart LR
-    Read["OpenCodePrograms._read_snapshot / _publish_snapshot (background)<br/>Room.sessions + Room.program drains via pane_room.py (ownership/placement),<br/>optional OpenCode HTTP enrichment (httpDegraded on outage),<br/>single-lock publication with A7 unknown precedence over busy/shell waits"]
+    Read["OpenCodePrograms._read_snapshot / _publish_snapshot (background)<br/>Room.sessions + Room.program drains via pane_room.py (ownership/placement),<br/>reused without a read while Room.listing_revision's session counter is unchanged;<br/>optional OpenCode HTTP enrichment (httpDegraded on outage),<br/>single-lock publication with A7 unknown precedence over busy/shell waits"]
     Row["opencode_row + project_turn_truth + opencode_evidence:<br/>Room program/parent precedence (including agy- parents);<br/>canonical phase and turn_live, unknown lifecycle suppression"]
     Universe["universe(): one membership rule over canonical session_key:<br/>live or waiting · ★ or 📌 · unsealed activity<br/>inside idle_unsealed_days · the view's age window"]
     Scan["SealScan: every 30 min a niced child<br/>oc.sh seal --unsealed --json<br/>--root-cache PATH, last --changed-since MARK"]
@@ -181,7 +181,9 @@ flowchart LR
 
 `OpenCodePrograms` treats read-only `Room` (`pane_room.py`) as the authority for OpenCode
 session membership, placement and lifecycle: `_read_snapshot` drains `Room.sessions` and
-`Room.program`, enriches optionally from OpenCode HTTP (retaining Room rows with
+`Room.program` — or reuses the last validated drain while `Room.listing_revision`'s session
+counter is unchanged, so an idle refresh reads no session rows — enriches optionally from
+OpenCode HTTP (retaining Room rows with
 `httpDegraded: true` when HTTP is down, and retaining the last coherent cache on failed
 Room drains), and `_publish_snapshot` commits rows, unknown IDs and universe evidence under
 one lock so A7 `unknown` suppresses native busy/shell waits and `/api/opencode/activity`.
@@ -201,8 +203,12 @@ The pane keeps only MARK and the final status rows; the seal child owns the root
   HTTP pages of 500 for display evidence, retaining live sessions outside
   the selected age window. Native activity never overrides canonical work truth.
 - `/api/opencode/activity` separately refreshes Room projections for live, shell-owning
-  and cached inventory sessions from the local index. Canonical idle parents may show
+  and cached inventory sessions from the local index, reusing each id's envelope until the
+  session revision moves. Canonical idle parents may show
   best-effort waiting over active descendants; unknown projections never borrow native busy.
+- Every follower's Room read is gated on `Room.listing_revision` (two index counters advanced
+  by the writes a listing can show, never by an engine heartbeat), so an idle store costs a
+  primary-key read, not a rebuild or a drain.
   The raw HTTP activity cache retains its independent clocks and failure disclosures;
   Room-unknown native activity is excluded after its condition is released.
 - `SealScan`: every 30 minutes, one local version read and all local status inputs; Workflowy root reads only for

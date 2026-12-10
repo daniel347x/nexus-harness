@@ -114,6 +114,8 @@ def _cas(store, row, **changes):
         changed = tx.execute("UPDATE meta_session_closes SET " + ", ".join(columns) + ", version=version+1 "
                              "WHERE session_id=? AND generation=? AND version=?",
                              (*args, row["session_id"], row["generation"], row["version"])).rowcount
+        if changed:      # the receipt is part of a session listing's lifecycle projection
+            index.advance(tx, index.LISTING_SESSIONS)
     return _one(store, row["session_id"], row["generation"]) if changed else None
 
 
@@ -336,9 +338,11 @@ class Close:
         now = float(self.clock() if now is None else now)
         ensure(self.store)
         with self.store.write("meta") as tx:
-            tx.execute("INSERT INTO meta_session_closes(session_id,generation,close_id,mode,decider,admitted_at,state) "
-                       "VALUES (?,?,?,?,?,?,'admitted') ON CONFLICT(session_id,generation) DO NOTHING",
-                       (sid, generation, f"close:{sid}:{generation}", mode, _dump(decider), now))
+            admitted = tx.execute("INSERT INTO meta_session_closes(session_id,generation,close_id,mode,decider,admitted_at,state) "
+                                  "VALUES (?,?,?,?,?,?,'admitted') ON CONFLICT(session_id,generation) DO NOTHING",
+                                  (sid, generation, f"close:{sid}:{generation}", mode, _dump(decider), now)).rowcount
+            if admitted:      # the receipt is part of a session listing's lifecycle projection
+                index.advance(tx, index.LISTING_SESSIONS)
         row = _one(self.store, sid, generation)
         if row["state"] == "cancelled" and mode in ("automatic", "operator", "handover", "force"):
             row = _cas(self.store, row, state="admitted", mode=mode, decider=decider, admitted_at=now,

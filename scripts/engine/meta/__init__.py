@@ -1717,7 +1717,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs and close rows of the whole batch read in one grouped read each. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows and (across more than one program) tenures of the whole batch read in one grouped read each. Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -1739,7 +1739,11 @@ class Meta:
         sockets = [r.get("socket") for r in read.values() if r.get("socket")]
         legs = index.legs_by_socket(self.store, sockets) if sockets else {}
         closes = close_state.by_session(self.store, list(read))
-        out, tenures = {}, {}
+        # A batch spanning more than one program reads every program's tenures once (a grouped read), never one
+        # index.tenures query per program as `_session_view`'s lazy fill would (P0 #3, 2026-12-10).
+        programs = {r.get("program") for r in read.values() if r.get("program")}
+        tenures = index.tenures_by_program(self.store) if len(programs) > 1 else {}
+        out = {}
         for sid in wanted:
             row = read.get(sid)
             out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, legs=legs, closes=closes) if row \
@@ -2364,7 +2368,7 @@ class Meta:
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage.,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. Opted-in member details read their legs and close rows once for the whole member batch, never one query per session. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False, seals: dict | None = None,
@@ -2546,8 +2550,14 @@ class Meta:
             view_shape = fold.shape_of(self, handle, row=row, legs=legs)
         session_views = ()
         if sessions:
+            # One grouped read of the batch's legs and close rows, never one query per member (P0 #3, 2026-12-10:
+            # the Claude list follower's Room.program was the App's hottest per-session stack).
             holds, bound = self._holds(), {handle: tenures}
-            session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound) for m in members)
+            sockets = [m.get("socket") for m in members if m.get("socket")]
+            member_legs = index.legs_by_socket(self.store, sockets) if sockets else {}
+            member_closes = close_state.by_session(self.store, [m["id"] for m in members]) if members else {}
+            session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound,
+                                                     legs=member_legs, closes=member_closes) for m in members)
         return ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),
@@ -2765,7 +2775,7 @@ class Meta:
         says a read reached the list's end, or when there is no index (nothing of it was listed)."""
         if not index.present(self.store):
             return coverage
-        floor = _num((index.cursors(self.store).get(HISTORY) or {}).get("cursor"))
+        floor = _num(index.cursor(self.store, HISTORY))
         if floor == 0:
             return coverage
         current = coverage.get("opencode")

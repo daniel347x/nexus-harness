@@ -563,27 +563,31 @@ def projected_activity(record, projection):
 def room_sessions(ids):
     """Room's canonical session envelopes for these ids, or {} when Room cannot answer.
 
-    The one accepted source (Lead correction): ``Room.session(id, index_only=True)`` per id, read-only. No direct
-    Meta, Store or default_path access and no fallback of any kind; an unreadable Room is unknown
-    evidence, never a guessed state."""
+    The one accepted source (Lead correction): one batched ``Room.sessions_by_id`` read, never one
+    ``Room.session`` call per displayed id (the request-thread storm behind the 2026-12-10 CPU peg), read-only.
+    An id the index does not hold takes its own canonical ``Room.session(index_only=True)`` answer (unknown),
+    the cold id alone and never the common path. No direct Meta, Store or default_path access and no fallback
+    of any kind; an unreadable Room is unknown evidence, never a guessed state."""
     wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
     if not wanted:
         return {}
     room = pane_room.open_room()
     if room is None:
         return {}
-    out = {}
     try:
-        for sid in wanted:
+        data = room.sessions_by_id(wanted) or {}
+        for sid in [sid for sid in wanted if sid not in data]:
             try:
-                data = (room.session(sid, index_only=True) or {}).get('data')
-            except Exception:  # noqa: BLE001 — one unread id is unknown, never a failed page
-                data = None
-            if isinstance(data, dict):
-                out[sid] = data
+                found = (room.session(sid, index_only=True) or {}).get('data')
+            except Exception:  # noqa: BLE001 — one unread cold id is unknown, never a failed page
+                found = None
+            if isinstance(found, dict):
+                data[sid] = found
+        return data
+    except Exception:  # noqa: BLE001 — one unreadable batch is unknown evidence, never a failed page
+        return {}
     finally:
         pane_room.close_room(room)
-    return out
 
 
 class _LapCardClient:
@@ -658,6 +662,7 @@ class ClaudeList:
         self.host_store, self.host_version, self.process = None, None, None
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
+        self._fill_revision = None       # (store identity, Room sessions counter) the last validated Room drain read
         self.room_coverage = {}
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
         self.health, self.health_at = {}, -math.inf
@@ -1167,7 +1172,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the probe and both one-page drains (pane_room.DRAIN_PAGE rows, never 20-row pages) before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the probe, then reuses the last validated drain without a read while Room.listing_revision's session counter is unchanged, else drains both backends in pane_room.DRAIN_PAGE rows (never 20-row pages), enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1187,16 +1192,30 @@ class ClaudeList:
                             and (probe.get('coverage') or {}).get('store') != 'silent'
                             and isinstance((probe.get('data') or {}).get('head'), int)
                             and not isinstance((probe.get('data') or {}).get('head'), bool))
-                try:
-                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=pane_room.DRAIN_PAGE)
-                except pane_room.ROOM_READ_ERRORS:
-                    cc_items, cc_ans = [], None
-                try:
-                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
-                except pane_room.ROOM_READ_ERRORS:
-                    agy_items, agy_ans = [], None
-                if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
-                    raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                revision = pane_room.listing_revision(room)
+                rev_key = None if revision is None else revision.get('sessions_rev')
+                reuse = (rev_key is not None and self._fill_revision == (store_id, rev_key)
+                         and self.room_store_id == store_id)
+                if reuse:
+                    # The index still holds what the last validated drain read: reuse those items, read no session
+                    # rows (P0 #3: an idle refill of 5,500 sessions is zero store reads).
+                    held = list(self._room_items.values())
+                    cc_items = [item for item in held if item.get('backend') != 'antigravity']
+                    agy_items = [item for item in held if item.get('backend') == 'antigravity']
+                    cc_ans = agy_ans = None
+                    if not probe_ok:
+                        raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                else:
+                    try:
+                        cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=pane_room.DRAIN_PAGE)
+                    except pane_room.ROOM_READ_ERRORS:
+                        cc_items, cc_ans = [], None
+                    try:
+                        agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
+                    except pane_room.ROOM_READ_ERRORS:
+                        agy_items, agy_ans = [], None
+                    if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                        raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
@@ -1270,7 +1289,9 @@ class ClaudeList:
                 self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
                 self.room_store_id = store_id
                 self.room_cursor = int(probe['data']['head'])
-                self.room_coverage = dict(cc_ans.get('coverage') or {})
+                if cc_ans is not None:
+                    self.room_coverage = dict(cc_ans.get('coverage') or {})
+                self._fill_revision = (store_id, rev_key) if rev_key is not None else None
                 touched.update(previous)
                 return
         finally:

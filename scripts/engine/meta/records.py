@@ -17,6 +17,7 @@ import time
 
 from anchor_ids import canonical_ap, own_ap
 from ..store import RETENTION_DELETE_LIMIT, StoreError
+from . import index
 from .kinds import RULE_ORDER, classify, evidence, load_kinds, tags_of, title_of
 
 
@@ -71,6 +72,8 @@ def put(tx, rows, *, findings=None) -> int:
             + ",".join(f"{c}=excluded.{c}" for c in COLUMNS if c != "ap")
             + " WHERE excluded.source='birth' AND meta_records.source IN ('inferred','backfill')",
             values).rowcount
+    if count:      # a leg a program listing shows is kept or dropped by its stored kind
+        index.advance(tx, index.LISTING_PROGRAMS)
     return count
 
 
@@ -229,6 +232,7 @@ def retype(store, ap, kind, by, why) -> dict:
                    (ap, kind, catalog.list_version, "retype", now, by))
         tx.execute("INSERT INTO meta_retypes(ap,at,by,old,new,why) VALUES (?,?,?,?,?,?)",
                    (ap, now, by, old["kind"] if old else None, kind, why))
+        index.advance(tx, index.LISTING_PROGRAMS)   # a leg a program listing shows is kept or dropped by its kind
         answer = _row(tx.execute("SELECT * FROM meta_records WHERE ap=?", (ap,)).fetchone())
     return answer
 

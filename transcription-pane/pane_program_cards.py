@@ -229,7 +229,7 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
 
 
 class _EnginePauseCache:
-    """Cache canonical Room pauses behind the existing index witness and read-only connection lifecycle."""
+    """Cache canonical Room pauses behind Room's O(1) listing revision and read-only connection lifecycle."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -269,7 +269,7 @@ class _EnginePauseCache:
         return self._conn, cid
 
     def all_paused(self, db_path: Path, seals_stamp):
-        """Return canonical pauses only after the existing cheap pause witness changes."""
+        """Return canonical pauses only after Room's O(1) listing revision (their records live in program rows) moves."""
         with self._lock:
             try:
                 store, cid = self._connection(db_path)
@@ -280,12 +280,14 @@ class _EnginePauseCache:
                     self._pause_witness = None
                     self._data_mark = None
                     return self._token, self._all_paused
-                dv = store.read('PRAGMA data_version')[0][0]
-                data_mark = (cid, dv, seals_stamp)
+                revision = pane_room.listing_revision(self._room)
+                # A pause can end through a program's own write (its record, a leg) or through a member session's
+                # start (rules.worked_at), so the witness is the combined one; a heartbeat moves neither counter.
+                data_mark = (cid, None if revision is None else revision.get('combined'), seals_stamp)
                 if data_mark == self._data_mark:
                     return self._token, self._all_paused
                 from engine.meta import index
-                if not index.present(store):
+                if revision is None or not index.present(store):
                     witness = ('no_table', seals_stamp)
                     candidates = ()
                 else:
@@ -657,7 +659,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is a cached read-only pane_room whose Room.programs walk is skipped while (store_identity, PRAGMA data_version, seal-ledger stamp) is unchanged, and a store_identity of None delegates through room_programs() without caching. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is a cached read-only pane_room whose Room.programs walk is skipped while (store_identity, Room.listing_revision's combined counter, seal-ledger stamp) is unchanged, and a store_identity of None delegates through room_programs() without caching. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -743,9 +745,10 @@ class SnapshotBuilder:
                 if room is None:
                     return MappingProxyType({})
                 self._room, self._room_store_id = room, cid
-            dv = self._room.store.read('PRAGMA data_version')[0][0]
+            revision = pane_room.listing_revision(self._room)
             seals_stamp = _seals_ledger_stamp()
-            mark = None if seals_stamp is _UNMARKED else (cid, dv, seals_stamp)
+            mark = (None if seals_stamp is _UNMARKED or revision is None
+                    else (cid, revision.get('combined'), seals_stamp))
             if (self._built_once and mark is not None and mark == self._room_data_mark
                     and self._programs_cache is not None):
                 return self._programs_cache
@@ -768,7 +771,8 @@ class SnapshotBuilder:
         ledger_mark = _ledger_mark(self.evidence)
         programs_now = self._programs()
         programs_dirty = (programs_now is not None
-                          and (not self._built_once or programs_now != self._programs_cache))
+                          and (not self._built_once or (programs_now is not self._programs_cache
+                                                        and programs_now != self._programs_cache)))
 
         cards_dirty = (not self._built_once or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
         pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
