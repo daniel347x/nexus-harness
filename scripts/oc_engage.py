@@ -302,7 +302,7 @@ def is_conductor(session: dict, numbers: dict) -> bool:
 
 # @beacon[
 #   id=oc-engage@conductor_card,
-#   slice_labels=opc-engage,opc-addressing,opc-room-api,
+#   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Project an engage Conductor from the collected Room holder across all three backends, retaining legacy ProgramView inputs. Preserve attention as needs attention, unknown as undecided and closed as current and resumable; context capacity is metadata only.,
 # ]

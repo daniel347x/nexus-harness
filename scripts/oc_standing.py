@@ -98,7 +98,7 @@ def _seat_identity(session: str, evidence: dict | None) -> tuple[str | None, str
 
 # @beacon[
 #   id=oc-standing@read_session,
-#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,
+#   slice_labels=opc-seat-lifecycle,opc-engine,opc-host-callers,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Read canonical Room session lifecycle and separate holder existence from resumable holder health; alive is a fixed compatibility alias for resumable_holder rather than a caller-dependent process verdict. Missing or unread evidence stays unknown.,
 # ]

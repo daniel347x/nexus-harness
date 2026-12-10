@@ -1221,7 +1221,7 @@ def _clone_to_staging(e_path: Path, staging: Path, expected_head: str) -> None:
 #   id=oc-export-relocate@relocate,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Crash-safe, drvfs-safe S10.5 relocation of nexus-data from E: to Linux ext4 under exclusive export/relocate.lock: locks dedicated .git/nexus-export-locks/{run,writer}.lock outside .git/nexus-export/ (with live legacy-lock drain) so NTFS directory renames never hit EACCES; classifies durable state (Classes 1-4 + universal is_ancestor commit-preservation guard); refuses standing git-intent.json or dirty/untracked E: artifacts unless --allow-dirty-view pauses publication; runs the 5-step atomic clone/fence/RETIRED//proc-fd-proof handoff, ordered 4a-4c clean abort with zero Linux commits, and pre-RETIRED error-path unwind (clearing E: fence, restoring E: dir, removing fresh zero-commit clone, and restarting oc-export.timer).,
+#   comment=Crash-safe, drvfs-safe relocation of nexus-data from E: to Linux ext4 under exclusive export/relocate.lock: locks dedicated .git/nexus-export-locks/{run,writer}.lock outside .git/nexus-export/ (with live legacy-lock drain) so NTFS directory renames avoid EACCES; classifies durable state with universal is_ancestor commit-preservation guard; refuses standing git-intent.json or dirty/untracked E: artifacts unless --allow-dirty-view pauses publication; runs the 5-step atomic clone/fence/RETIRED/proc-fd handoff, clean abort, and pre-RETIRED error unwind.,
 # ]
 def relocate(
     *,

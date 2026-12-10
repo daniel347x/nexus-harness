@@ -40,7 +40,7 @@ def recording_pure(monkeypatch):
     codec, evidence = types.ModuleType('codec recording fake'), types.ModuleType('evidence recording fake')
     calls = []
 
-    def partition(raw, budget=6000):
+    def partition(raw, budget=real_codec.DEFAULT_BUDGET):
         assert raw in (b'alpha', b'bravo', b'late', b'changed')
         return [{'index': 0, 'start': 0, 'end': len(raw), 'sha256': sha(raw), 'text': raw.decode()}]
 
@@ -422,8 +422,10 @@ def test_actual_p3_boundary(tmp_path):
     record = record_at(tmp_path)
     try:
         owner = Delivery(store, record)
-        owner.retain(post(tmp_path, record, b'a' * 14000), 1)
-        owner.retain(post(tmp_path, record, ('é\r\n' * 4000).encode(), call='call unicode', step=3), 2)
+        owner.retain(post(tmp_path, record, b'a' * 48317), 1)
+        owner.retain(post(tmp_path, record, ('é\r\n' * 12000).encode(), call='call unicode', step=3), 2)
+        assert [r['manifest']['budget'] for r in owner.results()] == [24000, 24000]
+        assert [len(owner.chunks(r)) for r in owner.results()] == [3, 2]
         response = owner.prepare({'initialNumSteps': 4, 'invocationNum': 1}, 'actual pure batch',
                                  continuity={'ok': True}, watermark=2)
         rows = [{'cursor': f'native:{i}', 'step_index': i, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
@@ -440,11 +442,12 @@ def test_actual_p3_boundary(tmp_path):
         store.db.close()
 
 
-def test_manifest_and_version_pins_survive_process_exit(tmp_path, monkeypatch):
-    """Real abrupt child exit: legacy saved bytes survive a new partition default and mixed v2 work."""
+@pytest.mark.parametrize('version', [1, 2])
+def test_manifest_and_version_pins_survive_process_exit(tmp_path, version):
+    """Real abrupt child exit: saved 6,000 B v1/v2 bytes survive the actual 24,000 B default."""
     from claude_headless import agy_result_codec as codec
     root = tmp_path / 'crash-store'
-    snapshot = tmp_path / 'saved-v1-response.json'
+    snapshot = tmp_path / 'saved-response.json'
     child = os.fork()
     if child == 0:
         try:
@@ -456,14 +459,16 @@ def test_manifest_and_version_pins_survive_process_exit(tmp_path, monkeypatch):
             owner = Delivery(store, record)
             owner.retain(post(tmp_path, record, b'a' * 14000), 1)
             old = owner.results()[0]
-            old.pop('frame_version')
-            old['manifest'].pop('frame_version')
-            old['manifest'].pop('budget')
-            owner.put(old)  # The actual pre-upgrade cohort has no version fields.
+            if version == 1:
+                old.pop('frame_version')
+                old['manifest'].pop('frame_version')
+                old['manifest'].pop('budget')
+                owner.put(old)  # The actual pre-upgrade cohort has no version fields.
             response = owner.prepare({'initialNumSteps': 3}, 'legacy callback',
                                      continuity={'ok': True}, watermark=1)
             assert len(response['injectSteps']) == 3
-            assert response['injectSteps'][0]['userMessage'].startswith('BEGIN TOOL RESULT DATA\n')
+            prefix = 'BEGIN TOOL RESULT DATA\n' if version == 1 else 'BEGIN TOOL RESULT DATA v2\n'
+            assert response['injectSteps'][0]['userMessage'].startswith(prefix)
             rows = [{'cursor': f'saved-v1:{i}', 'step_index': i, 'type': 'USER_INPUT',
                      'source': 'SYSTEM_SDK', 'content_texts': [item['userMessage']], 'model': None}
                     for i, item in enumerate(response['injectSteps'], 3)]
@@ -484,8 +489,7 @@ def test_manifest_and_version_pins_survive_process_exit(tmp_path, monkeypatch):
     _, status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(status) == 0, 'legacy preparation child did not reach its crash point'
     saved = json.loads(snapshot.read_bytes())
-    monkeypatch.setattr(codec.partition_utf8, '__defaults__', (12000,))
-    monkeypatch.setattr(codec, 'DEFAULT_BUDGET', 12000)
+    assert codec.DEFAULT_BUDGET == 24000 and codec.partition_utf8.__defaults__ == (24000,)
     store = Store(root)
     try:
         record = store.agy_get('execution', saved['record']['host_uuid'])
@@ -497,7 +501,7 @@ def test_manifest_and_version_pins_survive_process_exit(tmp_path, monkeypatch):
         old = store.agy_get('result', owner.sid, saved['result_id'])
         assert [(chunk['start'], chunk['end']) for chunk in owner.chunks(old)] == [
             (0, 6000), (6000, 12000), (12000, 14000)]
-        assert owner.frame_version(old) == 1
+        assert owner.frame_version(old) == version
         owner.reconcile(saved['rows'], {'ok': True})
         old = store.agy_get('result', owner.sid, saved['result_id'])
         assert old['state'] == 'delivered', old
@@ -506,16 +510,16 @@ def test_manifest_and_version_pins_survive_process_exit(tmp_path, monkeypatch):
         owner.retain(post(tmp_path, record, b'b' * 30000, call='new v2 call', step=7), 2)
         new = next(result for result in owner.results() if result['tool_call_id'] == 'new v2 call')
         assert new['frame_version'] == new['manifest']['frame_version'] == 2
-        assert new['manifest']['budget'] == 12000
+        assert new['manifest']['budget'] == 24000
         response = owner.prepare({'initialNumSteps': 8}, 'new callback',
                                  continuity={'ok': True}, watermark=2)
-        assert len(response['injectSteps']) == 3
+        assert len(response['injectSteps']) == 2
         assert all(item['userMessage'].startswith('BEGIN TOOL RESULT DATA v2\n') for item in response['injectSteps'])
         rows = saved['rows'] + [
             {'cursor': f'new-v2:{i}', 'step_index': i, 'type': 'USER_INPUT', 'source': 'SYSTEM_SDK',
              'content_texts': [item['userMessage']], 'model': None}
             for i, item in enumerate(response['injectSteps'], 8)]
-        rows.append({'cursor': 'new consuming invocation', 'step_index': 11,
+        rows.append({'cursor': 'new consuming invocation', 'step_index': 10,
                      'type': 'PLANNER_RESPONSE', 'source': 'MODEL', 'content_texts': [],
                      'model': 'gemini-4-neon-xhigh'})
         owner.reconcile(rows, {'ok': True})
@@ -666,7 +670,7 @@ def test_complete_prefix_proves_new_delivery_before_a_later_mutable_gap(tmp_path
     record = record_at(tmp_path)
     try:
         owner = Delivery(store, record)
-        payload = post(tmp_path, record, b'a' * 14000, step=2)
+        payload = post(tmp_path, record, b'a' * 48317, step=2)
         source_at(tmp_path, record, [
             {'step_index': 0, 'status': 'DONE', 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
              'content': 'synthetic assignment'}, model_row(1),

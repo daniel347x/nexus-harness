@@ -630,7 +630,7 @@ class _LapCardClient:
 
 # @beacon[
 #   id=opc-pane@ClaudeList,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,
+#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,opc-room-api,
 #   kind=ast,
 #   comment=One shared Room list and card-map mirror: drain Room changes track backend coverage and enrich watched native cards while reconciling canonical projections from the follower's own Room inventory (self._room_items) even on quiet laps, reading Room through pane_room only for held IDs that inventory does not back and never on a steady healthy lap. Projected records govern membership ordering and Manager successors; immutable snapshots serve every tab and initial no-store startup retains native inventory only.,
 # ]
@@ -893,7 +893,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._room_to_record,
-    #   slice_labels=opc-programs,opc-room-api,
+    #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Pure Room inventory projection into the existing Claude and Neon display record; normalizes stamp codebook rows into host display roles, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
     # ]
@@ -961,7 +961,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._merge_room_host,
-    #   slice_labels=opc-programs,opc-room-api,
+    #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, and mutates no input records or follower maps.,
     # ]
@@ -1025,7 +1025,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._room_card,
-    #   slice_labels=opc-programs,opc-room-api,
+    #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Overlay current Room-unknown lifecycle onto card/1 while preserving its native version and store; after recovery replace missing or synthetic native facts with an honest version-zero room_only card, including request-local records without follower mutation.,
     # ]
@@ -1103,7 +1103,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._drain_lookups,
-    #   slice_labels=opc-programs,opc-room-api,
+    #   slice_labels=opc-programs,
     #   kind=ast,
     #   comment=Follower intake of newer lookup rows holds Room lifecycle and placement before card storage, enrolls transient cold native failures for recovery and clears recovery on real native cards. Known equal-version cards replace recovered Room overlays; obsolete Room-unknown lookups are ignored. Publishes with existing membership without host reads.,
     # ]
@@ -1165,7 +1165,7 @@ class ClaudeList:
 
     # @beacon[
     #   id=opc-programs@ClaudeList._fill,
-    #   slice_labels=opc-programs,opc-room-api,
+    #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
     #   comment=Room-owned Claude and Neon inventory refill validates the probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; established Room loss retains the prior list and initial no-store start keeps legacy host fill.,
     # ]

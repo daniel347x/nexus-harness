@@ -149,7 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=backup@main,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Thin <=250-line CLI dispatcher over the scripts/backup package covering init, run, library, status (read-only; exit 0 on ok|degraded, 1 on red), verify, prune, ack, units (dynamic discovery), list, restore, unaccounted, decide, and apply-decisions with zero PREFILTER tokens.,
+#   comment=Thin <=250-line CLI dispatcher over the scripts/backup package covering init, run, library, status (read-only; exit 0 on ok|degraded, 1 on red), verify, prune, ack, units (dynamic discovery), list, restore, unaccounted, decide, and apply-decisions.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments and dispatch directly to `scripts/backup/*`."""

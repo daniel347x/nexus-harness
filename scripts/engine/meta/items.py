@@ -123,7 +123,7 @@ def detail_of(meta, row: dict) -> dict:
 #   id=engine-meta-items@program_state,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=End audit 2 F1 (V2FQPR): the program state the watch's default judgment reads is Program Core's one status rule, the indexed ProgramView.status (Meta.program: lifecycle, seal, pause, card verdict, open work), never the raw meta_programs.status column. None while the program is not indexed or its view cannot be read, never a manufactured done or sealed; no cold source read from the keeper's pass.,
+#   comment=Read the program state used by watch default judgment from Program Core's canonical indexed ProgramView.status (lifecycle, seal, pause, card verdict, open work), never the raw meta_programs.status column. Returns None while unindexed or unreadable, never fabricating done or sealed; performs no cold source reads during a keeper pass.,
 # ]
 def program_state(meta, program: str | None) -> str | None:
     """Program Core's derived state for ``program`` (``Meta.program(...).status``), or None: not indexed, unreadable."""
@@ -190,7 +190,7 @@ def facts_of(meta, entry: dict, states: dict | None = None) -> dict | None:
 #   id=engine-meta-items@judge,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5 (L4), each keeper pass after tx B: Meta's facts for every new watch row whose subject is a session, and for OpenCode's own items in any state (the keeper's deadline abort reads fresh facts), handed to the watch owner's judge, which judges the default again when its program's derived state (program_state: card, seal, pause, open work; end audit 2 F1) or the session's facts changed, at a reopen and at the 24-hour step. Indexed reads only, one program view per program a pass; no host read.,
+#   comment=After Meta tx B on each keeper pass, pass indexed session and derived program_state facts to watch.judge for every new session watch row and OpenCode's own items so default dispositions and deadlines re-evaluate when program state or session facts change, at reopens, and at the 24-hour step. Uses one indexed program view per program per pass with no host reads.,
 # ]
 def judge(meta, now: float) -> list[int]:
     """Hand the watch owner Meta's facts for the rows it judges → the rows it judged again."""
@@ -247,7 +247,7 @@ def _core(meta, row: dict, now: float) -> None:
 #   id=engine-meta-items@sync,
 #   slice_labels=opc-program-core,opc-watch-items,
 #   kind=ast,
-#   comment=After Meta tx A and tx B, project committed session changes through the watch owner's intake_page transaction and cursor. Only current item evidence raises or clears a card cause; stale, pending or absent evidence keeps its key and disposition. A stay releases early only on current hold evidence, while explicit expiry still reopens without a card. OpenCode's own causes use program_core and the shared QUIET bound. After tx B, reopen ended terms and hand the owner facts for rejudgment (P3 rev 2.5 L4). The owner alone writes its queue and intake memory; no host read.,
+#   comment=After Meta tx A and tx B, project committed session changes into the watch queue through the watch owner's intake_page transaction and cursor. Only current item evidence raises or clears a card cause; stale, pending, or absent evidence preserves key and disposition; stays release early only on current hold evidence; OpenCode causes use program_core and QUIET; after tx B reopens expired terms and invokes watch rejudgment with no host reads.,
 # ]
 def sync(meta, now: float, report: dict, *, terms: bool = True) -> None:
     """Project current item/hold evidence after a Meta commit; unavailable evidence ends neither cause nor stay.

@@ -88,7 +88,7 @@ def read_landing(note: str | None, *, first: bool = False) -> Landing:
 #   id=oc-landing@result_boundary,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=The one result boundary for every runtime (P3 E1.3, NP4; moved from oc_agy unchanged in shape and text): {execution_id, socket, message_uuid, marker}, the episode a socket's Result belongs to, named by the session id (agy-, cc-, ses_) and the input id chosen before the send (a UUID, or OpenCode's msg_ id). Its marker is the line rules.landing_attribution reads after a Result heading.,
+#   comment=Build the shared result boundary for all three runtimes: {execution_id, socket, message_uuid, marker} identifying the exact episode (session id cc-/agy-/ses_ and pre-send input id UUID/msg_) whose Result heading carries the attribution line parsed by rules.landing_attribution.,
 # ]
 def result_boundary(session_id: str, socket: str, input_id: str) -> dict:
     """The fresh assignment's output identity, retained with its existing input and launch labels: the session and the

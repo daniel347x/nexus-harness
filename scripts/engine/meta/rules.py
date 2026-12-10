@@ -108,7 +108,7 @@ def socket_core(handle) -> str | None:
 #   id=engine-meta@session_socket,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=A session's socket by §4's row (its socket, line and leg): reads only the typed launch stamp / metadata / record socket (an [ap:] handle, or a node's UUID or 8-hex prefix); never parses prompt prose. → (handle or None, False).,
+#   comment=Read a session's assigned socket solely from typed launch stamp, metadata, or host record fields (an [ap:] handle, UUID, or 8-hex prefix); never parses prompt prose. Returns (handle or None, False).,
 # ]
 def session_socket(session, first_prompt=None) -> tuple[str | None, bool]:
     """A session's socket (§4 "its socket, line and leg"): its typed launch stamp / metadata / record ``socket``
@@ -704,7 +704,7 @@ class ConductorUnknown(LookupError):
 
 # @beacon[
 #   id=engine-meta@conductor_now,
-#   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,
+#   slice_labels=opc-engine,opc-basic,opc-program-core,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Read only the newest bound tenure: starting open and closed lifecycle states are resumable holders; ended is not live and unread lifecycle or backend is UNKNOWN. Legacy callers retain explicit live evidence and tuple unpacking; authored registry state never proves liveness.,
 # ]
@@ -736,7 +736,7 @@ def conductor_now(tenures, live=None, *, sealed=None) -> ConductorReading:
 
 # @beacon[
 #   id=engine-meta@current_conductor,
-#   slice_labels=opc-engine,opc-addressing,
+#   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=3-backend current Conductor lookup delegating to Meta (program(program, fresh=True) + acting_conductor) across Claude, OpenCode, and Antigravity; returns (session, number) or None, raising ConductorUnknown on UNKNOWN.,
 # ]
@@ -773,7 +773,7 @@ async def current_conductor(program: str, *, workflowy=None, meta=None) -> tuple
 
 # @beacon[
 #   id=engine-meta@acting_conductor,
-#   slice_labels=opc-engine,opc-basic,opc-addressing,
+#   slice_labels=opc-engine,opc-basic,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Read Meta's current holder with additive lifecycle provenance and the unchanged ConductorReading shape: closed remains resumable; ended and unknown never become live. Missing registry coverage remains UNKNOWN rather than nobody home.,
 # ]
@@ -1072,7 +1072,7 @@ LEG_STATES = ("dispatched", "running", "done", "continues", "partial", "failed",
 #   id=engine-meta@leg_status,
 #   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
-#   comment=A leg's status and its newest marker heading (§4) through the shared oc_landing.read_landing reader (no title-word status fallback): Result → done, PARTIAL → partial, none (including a later Continuation) → running once a session started, dispatched before. → (status, heading).,
+#   comment=Compute a socket leg's status and newest marker heading via oc_landing.read_landing (no title-word status fallback): Result -> done, PARTIAL -> partial, none (including a later Continuation) -> running once a session started or dispatched before. Returns (status, heading).,
 # ]
 def leg_status(note: str | None, title: str | None = None, *, started: bool = False) -> tuple[str, str | None]:
     """A leg's status and its newest marker heading (§4) through ``oc_landing.read_landing``: a socket whose newest
@@ -1126,7 +1126,7 @@ def _input_ref(value) -> str | None:
 #   id=engine-meta@landing_attribution,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=The episode a socket's newest Result or PARTIAL names (E7O4O0 §3.2, all three runtimes): typed execution_id and message_uuid header lines right after the landed heading (outside fences), else Neon's one Result execution line (oc_agy.result_boundary's marker), for any session id (cc-, agy-, ses_) and input id (UUID, msg_). → {execution_id, message_uuid} or None. Never prose elsewhere in the note.,
+#   comment=Parse the episode named by a socket's newest Result or PARTIAL heading across all three runtimes: reads typed execution_id and message_uuid header lines right after the heading (outside fences), or the single Result execution line from oc_landing.result_boundary, for any session id (cc-, agy-, ses_) and input id (UUID, msg_). Returns {execution_id, message_uuid} or None; never reads prose elsewhere.,
 # ]
 def landing_attribution(note: str | None) -> dict | None:
     """The episode the newest landing names → ``{execution_id, message_uuid}``; None when it names none (or names one
@@ -1193,7 +1193,7 @@ def current_episode(sessions) -> tuple[str, str | None] | None:
 #   id=engine-meta@landing_counts,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Whether a socket's attributed landing is its current episode's (E7O4O0 §3.2): with no attribution or no session on the socket it counts (today's reading); another session's landing, or the same session's for an input other than its current assignment, is an earlier episode's and does not. Unknown current input counts.,
+#   comment=Determine whether a socket's attributed landing belongs to its current episode: an unattributed landing or a socket with no current session counts; a landing naming another session or an input other than the current assignment belongs to an earlier episode and does not count; unknown current input counts.,
 # ]
 def landing_counts(attribution: dict | None, episode: tuple | None) -> bool:
     if not attribution or not attribution.get("execution_id") or episode is None:
@@ -1234,7 +1234,7 @@ def _ap_in(value) -> str | None:
 
 # @beacon[
 #   id=engine-meta@socket_marks,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-program-core,
 #   kind=ast,
 #   comment=A socket note's landing marks (R7 of [ap:2QSGA4], what unit 1's ring compared) via oc_landing.read_landing: landed (Result, PARTIAL or None; a later Continuation cancels), marker (the newest marker line as ‹line›:‹heading›, so a second landing on one socket is told apart) and human (the landed Result section's own For the human → pointer, never a prompt example, an older Result or a fenced record).,
 # ]
@@ -1804,7 +1804,7 @@ def _phase_of(card, stalled: bool, watched) -> str:
 #   id=engine-meta@reading,
 #   slice_labels=opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Meta's reading of a session (busy, waiting, idle, ended, attention, UNKNOWN) for every runtime: phase(card), part 2's pure function, through PHASE_READINGS, the one table (P3 Y1I5DT E2.1). No card, or a stalled writer (its feed silent), reads UNKNOWN; a done session that owns open Switchboard watches reads waiting (Program Core's claim, VXED27 §18).,
+#   comment=Map a session's card/1 to Meta's canonical reading (busy, waiting, idle, ended, attention, UNKNOWN) across all runtimes via session_card.phase and PHASE_READINGS. Missing cards or stalled feeds read UNKNOWN; a done session owning open Switchboard watches reads waiting.,
 # ]
 def reading(card, *, stalled: bool = False, watched: int = 0) -> str:
     """busy · waiting · idle · ended · attention · UNKNOWN: ``phase(card)`` through ``PHASE_READINGS``. ``stalled``:

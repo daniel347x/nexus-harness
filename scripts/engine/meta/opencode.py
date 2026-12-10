@@ -71,7 +71,7 @@ def _kind(message) -> str:
 #   id=engine-meta-opencode@observe,
 #   slice_labels=opc-seat-lifecycle,opc-opencode-sessions,opc-program-core,
 #   kind=ast,
-#   comment=The OpenCode card writer's one decision (E7O4O0 §2.5) and its card/1 (P3 Y1I5DT E2.1): from the session record (None: 404), its active membership and three injected reads (inbox, history, its location's shells) → Observation: gone only on 404; archive a separate fact; running on an owned execution; waiting on a pending input, a running shell or a watch it owns; done only when all three work reads say empty and the newest message is the closing idle witness; unknown when a work read fails or the last execution left active without its witness; starting/attention before any input. Reads are made lazily in that order. Its card (session_card's constructors) reads the same phase, a closing turn's error making it attention.,
+#   comment=OpenCode card writer's single observation decision and card/1 builder: lazily reads session record (None on 404), active membership, inbox, newest messages, and location shells to return gone (404 only), running (owned execution), waiting (pending input, running shell, or owned watch), done (all empty plus closing idle witness), attention (closing turn error or pre-input fault), or unknown (failed work read or missing witness). Archive stays a separate fact.,
 # ]
 def observe(session: dict | None, *, active: bool, inbox, messages, shells, watched=None,
             now: float | None = None, sid: str | None = None) -> Observation:

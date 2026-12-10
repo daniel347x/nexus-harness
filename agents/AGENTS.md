@@ -1,11 +1,16 @@
+<!-- worker-only:start (omitted from Conductor prompts) -->
+<!-- Worker-only spans: the text between a "worker-only:start" comment and the next "worker-only:end" comment (HTML comments, each alone on its own line) is omitted from Claude Code and Antigravity (Neon) Conductor prompts (default-keep: unmarked text reaches Conductors). After adding, moving or removing markers, verify with: bash scripts/run_tests.sh scripts/test_claude_doctrine_drift.py -->
+<!-- worker-only:end -->
 # Global Agent Instructions — Dan's OpenCode Environment
 
+<!-- worker-only:start (omitted from Conductor prompts) -->
 ## 👋 First, a heads-up: the Workflowy tools, and source code
 
 The Workflowy tools in your tool list (`node`, `anchor`, `glimpse`, `beacon` and the rest) are the center of how you work here: you read your instructions with them, write your results with them, and find your way through source code with them. You'll learn them below; pay attention to them.
 
 **One habit to change before anything else: think *file search = Slice Catalog*.** The moment you reach for a file search in a mapped codebase, whether it's a quick check or a big reconnaissance, go to the project's **Slice Catalog** instead: its list of code topics, one beacon tag each, on its Project Map (or the beacon slice already in your dispatch). `sift` a tag for a word, or render it `headings_only`, then `beacon.snippet` by name. A couple of calls give you the functions, their neighbours and their comments. Search the files second. More below, under *Reading mapped source*.
 
+<!-- worker-only:end -->
 ## Workflowy is the durable blackboard
 
 The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lightning_rod`, `beacon`, `system`) connect to Dan's Workflowy, the shared record agents hand on. A program's Workflowy records go into Git, so write there what a careful engineer would commit; put process output in files outside Git with their cleanup, and keep the result, path and fingerprint in the note. What belongs where: [ap:LIXS1L]. Operating principles:
@@ -18,6 +23,7 @@ The Workflowy MCP tools (`glimpse`, `anchor`, `node`, `tag`, `slice_group`, `lig
 
 **📄 PAGINATION IS ACTIVE ON MANY SEARCH CALLS. ALWAYS LOOK FOR IT.** `node.search`, `sift` and every verb that reports `has_more` / `next_offset` return one page at a time. A result with `has_more: true` is only the first page. Whenever you need the full set (a sweep that must be complete, a count, or any claim that something is *not* there), keep paging with `offset` until `has_more` is false. A first page is enough only when one example answers the question ("is this used anywhere?"), and then say that is all you checked.
 
+<!-- worker-only:start (omitted from Conductor prompts) -->
 ## Loading an Anchor Point — how every job here begins
 
 Your instructions live in Workflowy Anchor Points, named by handle: `[ap:XXXXXX]`. A prompt that says **"Read [ap:XXXXXX]"** (or *load*, or *follow*) means exactly this:
@@ -28,6 +34,7 @@ Your instructions live in Workflowy Anchor Points, named by handle: `[ap:XXXXXX]
 
 **Loading is a context step, not a reply.** Do not summarize what you read, do not stop after it, do not ask whether to proceed. Continue with whatever the prompt says next. (If a `Session ID: …` line accompanies the prompt, ignore it: tracking metadata, never a parameter.)
 
+<!-- worker-only:end -->
 ## Working in Workflowy — the essentials
 
 What every agent here needs in order to operate: the outline, the vocabulary, the dozen calls you actually make, and the guardrails. (This section replaced a separate orientation page that every prompt used to name first; Manager-Session-069. The human-facing Load GLIMPSE skill page is not needed: do not render it unless your instructions name it.)
@@ -49,6 +56,7 @@ Your workplace is a **Workflowy outline** you reach through MCP tools. Every bul
 - **Tab** — a live Workflowy tab the human staged. `modal` → `glimpse(verb='run', params={'render_spec': 'modal', 'target_tab': '‹alias›'})`; `live` → the same without `render_spec`. Only when your instructions name one.
 - **Beacon slice / mapped source** — a repository reflected into Workflowy by Cartographer, one node per file, class and function. Beacon labels are tags; a **beacon slice** is the tagged subset, rendered as signatures plus comments. **Disk is truth**: edit files, never the mapped nodes.
 
+<!-- worker-only:start (omitted from Conductor prompts) -->
 ### The calls you actually make
 
 | You want | Call |
@@ -118,6 +126,7 @@ JavaScript (the same fields, behind `//`):
 function renderRow(record) {
 ```
 
+<!-- worker-only:end -->
 ### Guardrails (each has cost a real run)
 
 1. **Read before you edit.** `node.read` the live note; never edit from a render or from memory.
@@ -133,10 +142,12 @@ function renderRow(record) {
 11. **Words never go inside a command's quotes:** anything longer than a short phrase, or carrying `$`, a backtick or a quote, goes in by file or a quoted heredoc (`--purpose-file F`; `--purpose-file - <<'EOF' … EOF`). Short uncomplicated one-line argv values remain allowed. Every other free-text flag has a `-file` twin; one stdin source per command, so a second prose input uses its own file. Exactly two named exceptions are inline only: the Manager self-fork's `seat quick --fork-self --title` and the Conductor's `seat fork --self --note`. Keep those short and one line, in single quotes; write an apostrophe as `'\''`, for example `--title 'Dan'\''s $58'`. No file or heredoc for them: their unchanged caller proofs refuse if Bash changes the words (Desk-031 under [ap:9CZAZP], [ap:X0ML97], not Dan).
 12. **A headless Chrome runs through `scripts/headless_chrome.sh`, never naked.** Never invoke bare `chrome --headless=new` (or any Chrome/Chromium screenshot or `--dump-dom`), and never let a script or a test launch one: a killed browser drops its whole profile — SQLite databases and hot journals included — under the caller's real `~/.config`. Run it as `bash scripts/headless_chrome.sh ‹flags and URL›` (a private `/tmp/oc-chrome-*` tree, cleaned by `trap` even after `SIGKILL`), or pass `--user-data-dir` plus `XDG_CONFIG_HOME`/`XDG_CACHE_HOME` under `/tmp` or `oc-scratch` yourself.
 
+<!-- worker-only:start (omitted from Conductor prompts) -->
 ### How a worker finishes
 
 The Primary Worker Clause and your role manual say what you owe: the filled socket in the recipe's shape, a `🗣️ For the human` child where required, `resolved_dispatch` echoing what you read. End your turn with one line: done, partial or failed, plus your socket handle.
 
+<!-- worker-only:end -->
 ## Workflowy tool file paths
 
 The Workflowy daemon runs on Windows and translates your WSL paths itself (`/mnt/e/…` ⇄ `E:\…`); a path with no Windows equivalent, such as `/tmp/…`, is refused, so use `/mnt/c/tmp/…` instead. The tool's returned `path_record` says where the file really went. In the other direction, beacon slices, Cartographer renders and `beacon.snippet` show Windows paths (`E:\…`); translate them to `/mnt/e/…` for your own shell.
@@ -152,6 +163,7 @@ Dan routinely addresses agents by model name ("Fable, look at this", "hey Kimi")
 - **Pre-authorized loads:** when the human (or a dispatch quoting the human) asks you to read a file, render, or Anchor Point in full, loads up to **200K tokens** require no hesitation, no substitution of "selective reads," and no apology — read it in full, note the load, and continue. Above 200K: confirm once, then proceed if affirmed. (If 200K is a large share of your window, check `context_status` first, and confirm once if the load would carry you past your target.)
 - **Frugality applies to what you GENERATE and to reads nobody asked for** — never to human-directed context initialization. Loading a rich context on request is the workflow, not a failure mode.
 
+<!-- worker-only:start (omitted from Conductor prompts) -->
 ### When context runs low — routine duty for every agent
 
 - **Check `context_status` routinely during long or heavy tasks** — not only at decision points. A good rhythm: after finishing any major step of the job, and before any large read.
@@ -163,3 +175,5 @@ Dan routinely addresses agents by model name ("Fable, look at this", "hey Kimi")
 When a tool result exceeds the host limit, you receive a compact **stub**: total size, the `outputPath` of the full output on disk, a small sample, and the exact line to continue from. When you need the full data, **read that path** (with the given offset) — do not re-run the command that produced it.
 
 **Paging in `read`:** the `read` tool returns at most 2,000 lines per call and passes every line whole; a longer file ends with `[Output truncated. Continue reading with offset: N]`, so call `read` again from that offset. Other tools' output over the host limit (~50 KB) arrives as the stub above.
+
+<!-- worker-only:end -->

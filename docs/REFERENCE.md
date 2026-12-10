@@ -1737,8 +1737,15 @@ for its period and an hour more, a systemd unit in `JOBS` is not installed (`Loa
 a service stays down, or the exporter's bookmark stands still while the journal grows,
 and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
 `--uninstall` raises `UNINSTALLED` until reinstalled or removed from `JOBS`). `JOBS` also holds the seven parts with no
-systemd unit described here, the four Tailscale rows (below) and `native-surface` (`docs/native-surface.md`): 40 rows in
-all. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
+systemd unit described here, the four Tailscale rows (below), `native-surface` (`docs/native-surface.md`) and, since the
+Desk cutover of 2026-12-10 (`47d6b4e0`), the Desk's two rows: `oc-desk-sweep` (a system timer running `oc.sh desk sweep`
+every minute) and `desk-health` (`desk_health_reading`, a read-only look at the Desk's tables in `engine.sqlite3`;
+`docs/architecture/opc-engine-check.md` §3): 42 rows in all. `desk-health` is quiet (`off`) until the Desk's protocol
+reads live; after that it reports a problem when the sweep has stamped no heartbeat (or its heartbeat is five minutes
+old while deliveries are active), when a delivery has been pending or dispatched for ten minutes, when a delivery is
+uncertain or failed, when any run is `abandoned` (legacy runs imported at the cutover included), or when
+`memory/rulings` or `memory/desk-modes.yaml` is still in nexus-data's `HEAD`. A problem lasting five minutes
+(`STALE_AFTER`) makes the row down. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
 daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
 host's health with its session counts, set against the native `claude` processes counted in `/proc` and judged as two

@@ -448,7 +448,7 @@ class PreparedUnit:
 
 # @beacon[
 #   id=oc-export@Exporter,
-#   slice_labels=opc-export,
+#   slice_labels=opc-export,opc-data-map,
 #   kind=ast,
 #   comment=nexus-data's engine: splits every export, sweep and checkpoint unit into Prepare (holding only run.lock: journal, Workflowy reads/renders staged under .git/nexus-export/render/<unit>/) and Apply (holding writer.lock via Repo.bulk: reconcile folder by AP-ID with HEAD, recompute removals, promote+commit under the unified Journal-Through trailer rule, advance cursor, drain pending foreground requests); releases writer.lock between units; housekeeping runs outside both locks.,
 # ]
@@ -1619,7 +1619,7 @@ def _pending_request_metrics(memory_state_dir: Path | None, now: float) -> tuple
 #   id=oc-export@write_status,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run (S10.6/S10.5): folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and E: view publication fields (view_head, view_behind_s, view_blocked, late_e_artifacts when configured).,
+#   comment=Atomically writes ~/.local/state/opencode-companion/export/status.json after every export run: folds 24h apply durations and Repo.foreground() waits, active pending request counts/age, 7-day record churn (churn_7d), and E: view publication fields (view_head, view_behind_s, view_blocked, late_e_artifacts when configured).,
 # ]
 def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None,
                  memory_state_dir: Path | None = None, status_path: Path | None = None,
@@ -1665,7 +1665,7 @@ def write_status(repo: Repo, *, ok: bool, run_s: float, error: str | None = None
 #   id=oc-export@publish_view,
 #   slice_labels=opc-export,opc-stores,
 #   kind=ast,
-#   comment=S10.5 read-only E: clone fast-forward publication entry point delegating to oc_export_relocate.publish_view; takes no lock on the Linux copy, never overwrites or restores E: files, and raises/clears one nexus:view standing item on block/resume.,
+#   comment=Read-only E: clone fast-forward publication entry point delegating to oc_export_relocate.publish_view; takes no lock on the Linux copy, never overwrites or restores E: files, and raises/clears one nexus:view standing item on block/resume.,
 # ]
 def publish_view(repo: Repo, settings: Settings | None = None, *, view_path: Path | None = None,
                  paused: bool | None = None, now: float | None = None, intake=None,

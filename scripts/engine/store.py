@@ -276,7 +276,7 @@ def _dump(value: Any) -> str:
 
 # @beacon[
 #   id=engine@Store,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
 #   comment=The engine's one SQLite store including module desk: additive schemas and prefix-authorized BEGIN IMMEDIATE writes; read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). Nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]

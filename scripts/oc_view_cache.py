@@ -957,7 +957,7 @@ def _remove(path, counts, kind):
 
 # @beacon[
 #   id=oc-view-cache@cache_sweep,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-stores,
 #   kind=ast,
 #   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); never removes the history (questions/): it first writes the slim record of every stored question that lacks one, and keeps an entry whose record could not be written; checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
 # ]

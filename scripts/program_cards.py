@@ -835,7 +835,7 @@ def _episode(card):
 
 # @beacon[
 #   id=program-cards@ProgramCards,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-data-map,
 #   kind=ast,
 #   comment=One per-program Library projection with WSL locks and the shared caller-bound Conductor fence before local or Workflowy writes, including a new root's card. Preserve strict previous-card reads and verified atomic publication, cache-only healing, exact resume stamps and local typed stop wait and milestone sections. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]

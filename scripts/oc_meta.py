@@ -162,7 +162,7 @@ def _room_pages(fetch) -> tuple[list[dict], list[dict]]:
 
 # @beacon[
 #   id=oc-meta@_room_typed_coverage,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-addressing,
 #   kind=ast,
 #   comment=Bridge every Room page's current coverage back to typed Meta metadata without re-reading membership or lifecycle. Preserve incomplete floors and original reasons while cold successful reads clear never-read source metadata; any degraded page wins and store failures never become complete listings.,
 # ]

@@ -3295,7 +3295,7 @@ class Host:
     #   id=opc-neon-host@Host.reinstate_neon,
     #   slice_labels=opc-neon-host,opc-history,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N1.3's host side of a Neon restore, in pages (never one packet): {execution_id, part: records|events, rows} pages (at most 200 rows and 1 MiB, P1 §5.3 shapes, the original's order) each one transaction under the tombstone, the first marking forgotten.reinstating; then {execution_id, commit: {record}} puts the execution row back, clears forgotten and owes the card and kept order again. Answers from 'live' for an execution not forgotten, refuses a pending forget; a page that does not continue the half restore, or any page or commit that meets the mark after a host start, hands the half restore to the forget's deleter and is refused, so the restore starts again.,
+    #   comment=Host side of a paged Neon restore: accepts {execution_id, part: records|events, rows} pages (at most 200 rows and 1 MiB, original order) each in one transaction under the tombstone (the first marking forgotten.reinstating), then {execution_id, commit: {record}} restores the execution row, clears forgotten, and re-marks card and event order owed. Answers live for non-forgotten executions and refuses pending forgets; interrupted or mismatched half-restores hand off to the forget deleter.,
     # ]
     def reinstate_neon(self, params):
         """The host's side of a Neon restore (P4 rev 2.8 §6.1 N1.3; the index's seam 7 ``[binding]``), in pages:
@@ -3397,7 +3397,7 @@ class Host:
     #   id=opc-neon-host@Host.forget_neon,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N1.2's admission of one agy- execution: refuses unknown, already-forgotten and not-ended (its stored card/1 not closed with proof); under the host's launch lock (resume, load and launch take it) and the live session's command lock (close and send take it) it re-reads the record and commits the tombstone (forgotten {at, decider, pending: true}), its card at a new version, no kept order and agy_backfill.forgotten in one transaction. Never an original check: History verifies its original before it asks.,
+    #   comment=Admit one Neon execution forget: refuses unknown, already-forgotten, and not-ended executions (stored card/1 must read closed with proof); under the host launch lock and session command lock it re-reads the record and commits the tombstone (forgotten {at, decider, pending: true}), a new card version, cleared event order, and agy_backfill.forgotten in one transaction. History verifies the original before calling.,
     # ]
     async def forget_neon(self, eid, decider):
         """Admit one ``agy-`` execution (P4 rev 2.7 §6.1 N1.2), or answer why not: ``unknown``, ``already-forgotten``
@@ -3460,7 +3460,7 @@ class Host:
     #   id=opc-neon-host@Host.remove_neon_files,
     #   slice_labels=opc-neon-host,opc-stores,
     #   kind=ast,
-    #   comment=Executor-only file step of an agy- forget: the execution's run folder claude-headless/antigravity/<host_uuid>/ and nothing else. Nothing under ~/.gemini is touched: the native conversation's .db, -wal, -shm, brain/<id>/ and Antigravity's shared files are N1.4's, not cleared, and a missing one is no failure. A folder already gone is success, so a retry after a crash mid-removal finishes; fails if the folder remains.,
+    #   comment=Executor-only file step of a Neon forget: deletes the execution's run folder claude-headless/antigravity/<host_uuid>/ and nothing else. Leaves ~/.gemini untouched (native .db, -wal, -shm, brain/<id>/, and shared summaries); an already-absent folder succeeds so crash retries complete.,
     # ]
     def remove_neon_files(self, host_uuid):
         """Run only in the executor (P4 rev 2.8 §6.1 N1.2): the execution's run folder, nothing else. The native
@@ -3486,7 +3486,7 @@ class Host:
     #   id=opc-neon-host@Host.run_neon_forget,
     #   slice_labels=opc-neon-host,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=The background deleter's agy- branch: the execution's other agy_records rows (every kind, hook_sha included) and its agy_events in measured Store.forget_batch slices, then remove_neon_files off the loop (the run folder only; nothing under ~/.gemini, N1.4 not cleared), then Store.agy_forget_finish clears pending in its last batch's transaction and republishes the tombstone card, which keeps the recorded native conversation id. For a tombstone marked forgotten.reinstating (a restore that stopped before its commit, N1.3) it removes the half restore's rows the same way and clears the mark in that last batch; no file is touched and the restore can start again.,
+    #   comment=Background deleter's Neon branch: deletes non-execution agy_records and agy_events in measured Store.forget_batch slices, removes the execution run folder off-loop via remove_neon_files (leaving ~/.gemini untouched), then clears forgotten.pending via Store.agy_forget_finish and republishes the tombstone card (keeping the native conversation id). Also cleans up interrupted forgotten.reinstating half-restores without touching files.,
     # ]
     async def run_neon_forget(self, host_uuid):
         """One admitted Neon forget, resumable from its tombstone at any point (P4 rev 2.8 §6.1 N1.2). ``pending`` stays
@@ -3526,6 +3526,12 @@ class Host:
             await asyncio.sleep(0)
         self.changed.set()
 
+    # @beacon[
+    #   id=opc@Host.remove_forget_files,
+    #   slice_labels=opc-claude-host-sessions,opc-stores,
+    #   kind=ast,
+    #   comment=Executor-only file removal step of a Claude forget: deletes the forgotten conversation's run folder, native transcript, and native subagent transcripts after History verified the full original.,
+    # ]
     def remove_forget_files(self, record):
         """Run only in the executor: the complete run folder, transcript and native subagents."""
         sid = record['native_uuid']
@@ -3884,7 +3890,7 @@ class Host:
     #   id=opc@Host.maintain_working_store,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=Bounded core working-store maintenance on the existing event loop (250-entry/20 ms cooperative slice budget across both discovery and retirement, deferred durability under group sync, yielding to live I/O): fetches bounded candidate/legacy pages from Projector link in file mode or own backend inline, advances resumable selection keys through empty skipped/retired pages without advancing past unprocessed or deferred entries, finishes active in_progress streams without clobbering same-sid state, persists within-origin inline row_parts cursors, honors forget precedence, runs N1.1's closure point (closure_slice: a closed-with-proof generation's hook, hook_sha, delivered batch and responded control rows, with retired coverage, in at most half the remaining budget), then N2's three once-only slices (maintain_once_slices: the stored duplicate observation_inventoried rows below the 01:13Z floor, forgotten sessions' observations, finished observer_recoveries past 30 days) and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
+    #   comment=Bounded core working-store maintenance on the event loop (250-entry / 20 ms cooperative slice budget, deferred durability under group sync, yielding to live I/O): retires closed-stream and legacy Claude row sets, honors forget precedence, runs closure_slice (pruning closed-generation Neon hook, hook_sha, delivered batch, and responded control rows with retired coverage), runs maintain_once_slices (duplicate observation_inventoried cleanup, forgotten sessions' observations, and 30-day finished observer_recoveries), and executes deferred incremental page reclamation under Syncer checkpoint ownership.,
     # ]
     async def maintain_working_store(self, *, limit=ROW_PAGE_EVENTS):
         """One bounded cooperative maintenance pass on the core event loop; never blocks startup or live I/O."""
@@ -4160,7 +4166,7 @@ class Host:
     #   id=opc@Host.maintain_once_slices,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,
     #   kind=ast,
-    #   comment=N2's three bounded slices inside maintain_working_store's deadline: one 250-row downward range of the duplicate observation_inventoried walk below this store's 01:13Z floor (none on a store with no floor; sessions under forget skipped), one step of the one-time pass deleting forgotten sessions' observations by owner through observations_by_owner (cursor in meta), and one observer_recoveries row of an hourly pass that deletes a finished row 30 days after its last write.,
+    #   comment=Three bounded cleanup slices inside maintain_working_store's deadline: one 250-row downward step deduplicating legacy observation_inventoried rows below the store's recorded floor, one step deleting forgotten sessions' observations via observations_by_owner (cursor in meta), and one hourly step expiring finished observer_recoveries rows 30 days after their last write.,
     # ]
     async def maintain_once_slices(self, deadline, summary):
         """One bounded step of each N2 piece (P4 rev 2.7 §12), in order, while ``deadline`` allows; the store's own
@@ -4254,7 +4260,7 @@ class Host:
     #   id=opc@Host.closure_slice,
     #   slice_labels=opc-rows,opc-host-store,opc-stores,opc-neon-host,
     #   kind=ast,
-    #   comment=N1.1's closure point (P4 rev 2.8 §6.1) inside maintain_working_store's budget: walk the executions holding hook, hook_sha, batch or control rows (primary-key skip-scan, wrapping cursor), read each one's bound from its current, not owed card (agy_reads.closure_bound), and in 64-row key windows delete the rows of generations at or below it: hook_sha with its hook row, hook, delivered batch, responded control. Never a pending batch, an unanswered or generation-less (permission) control row, an event, hooks.bin, or a kept kind. Each window is one transaction that first writes retired {generations, kinds} for a generation it does not list, through the resident session's own save or agy_put. Selects by state and never skips a listed generation; skips tombstones and forgets in progress; remembers quiet executions and a quiet store by their facts.,
+    #   comment=Bounded Neon row-retirement slice inside maintain_working_store: walks executions holding hook, hook_sha, batch, or control rows (primary-key skip-scan with wrapping cursor), reads each bound from its current card via agy_reads.closure_bound, and deletes closed-generation hook_sha, hook, delivered batch, and responded control rows in 64-row windows while recording retired {generations, kinds} first. Never deletes pending batches, unanswered or generation-less permission controls, events, hooks.bin, or kept kinds; skips tombstones and active forgets.,
     # ]
     async def closure_slice(self, deadline, summary):
         """Bounded steps of P4 rev 2.8 §6.1 N1.1's closure point while ``deadline`` allows: one execution's rows at a

@@ -882,12 +882,6 @@ class TreeRemovalTally:
         return f"{len(self.errors)} residual error(s): {head}{more}"
 
 
-# @beacon[
-#   id=backup@_unlink_tree_by_fd,
-#   slice_labels=opc-backup,
-#   kind=ast,
-#   comment=Resilient bottom-up directory walk via dir_fd + O_NOFOLLOW: one child's open/unlink/rmdir OSError is recorded in the shared TreeRemovalTally and the walk continues with every accessible sibling, never discarding accumulated counters; a directory with child errors is left in place instead of rmdir'd; GuardError (inode/parent swap) stays loud and unswallowed.,
-# ]
 def _unlink_tree_by_fd(dir_fd: int, display_path: str, tally: TreeRemovalTally) -> None:
     """Recursively remove directory contents bottom-up via dir_fd + O_NOFOLLOW, isolating per-child OSErrors."""
     try:
@@ -949,12 +943,6 @@ def _unlink_tree_by_fd(dir_fd: int, display_path: str, tally: TreeRemovalTally) 
                 tally.files += 1
 
 
-# @beacon[
-#   id=backup@_remove_pinned_target,
-#   slice_labels=opc-backup,
-#   kind=ast,
-#   comment=O_NOFOLLOW + dir_fd + fstat (st_dev, st_ino) pinned removal of one verified target: re-checks parent/root identity immediately before each unlink/rmdir (GuardError stays loud), accumulates truthful counters and per-child residual errors in a shared TreeRemovalTally, and never removes a root directory whose children failed.,
-# ]
 def _remove_pinned_target(
     canonical: str,
     expected_dev: int,
@@ -1041,7 +1029,7 @@ def _remove_pinned_target(
 #   id=backup@execute_approved_delete,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes an approved DecisionRecord v1 delete strictly outside run.lock: claims targets via pure boolean claim_for_vault (<1 ms decisions.lock, zero timers), verifies witness and live holders, deletes bottom-up via O_NOFOLLOW + dir_fd + fstat inode pinning (zero shell rm) while isolating every child OSError so one stuck file never aborts accessible siblings, records truthful cumulative files/bytes plus residual errors (never a false 0/0 after real progress), keeps partially-completed targets unconsumed with their caught progress persisted on DecisionTarget for same-approval monotonic resume, prepares §5.5 strict shrink credits from cumulative totals, writes/mirrors receipt LAST, and finalizes via complete_vault_delete.,
+#   comment=Executes an approved DecisionRecord v1 delete strictly outside run.lock: claims targets via pure boolean claim_for_vault (<1 ms decisions.lock, zero timers), verifies witness and live holders, deletes bottom-up via O_NOFOLLOW + dir_fd + fstat inode pinning (zero shell rm) while isolating every child OSError so one stuck file never aborts accessible siblings, records truthful cumulative files/bytes plus residual errors, keeps partially-completed targets unconsumed with caught progress on DecisionTarget for same-approval monotonic resume, prepares strict shrink credits from cumulative totals, writes/mirrors receipt LAST, and finalizes via complete_vault_delete.,
 # ]
 def execute_approved_delete(
     decision: DecisionRecord,
@@ -1795,7 +1783,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), moves old database and -wal/-shm/-journal aside under unique dated names, hard-links verified staged copy in, and atomically writes Group N's L1 restore-marker.json (0600).,
+#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, moves old database and -wal/-shm/-journal aside under unique dated names, hard-links the verified staged copy in, runs post-link quick_check, and then atomically writes Group N's L1 restore-marker.json (0600).,
 # ]
 def restore_in_place(
     cat: Catalog,

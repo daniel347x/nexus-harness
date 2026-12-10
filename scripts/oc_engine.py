@@ -154,7 +154,7 @@ def unit_text(name: str = f"{UNIT}.service", *, user: str | None = None, home: s
 
 # @beacon[
 #   id=oc-engine@install_commands,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=What oc.sh engine install runs, in order, each through sudo -n: write oc-engine.service, the check's oc-engine-check.service and .timer and the daily pass's oc-engine-daily.service and .timer (tee, chmod 0644), daemon-reload, enable the keeper at boot without ever starting it, enable --now the check's timer (every minute; it only reads and tells), then the daily pass's (once a day).,
 # ]
@@ -173,7 +173,7 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 
 # @beacon[
 #   id=oc-engine@unit_state,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=systemctl's one reading of a unit (systemctl show --timestamp=unix; a user unit through systemctl --user, its manager found at XDG_RUNTIME_DIR, which a system unit's environment lacks): installed, enabled, active and its sub-state, frozen (FreezerState: the tripwire's halt freezes oc-engine), restarts (NRestarts: systemd's own restarts since the unit's last start), result, since (when it last became active), started (when its current or last run began), exited and status (ExecMainExitTimestamp, ExecMainStatus: when its last run's main process ended and its exit status, None while a run goes or before any: the engine check's record of a job whose journal holds no runs), main_pid (MainPID, None when there is none: for oc-engine the keeper's Python, since oc.sh execs it, which engine capture verifies); a failed reading says so in error. Read by engine status, the engine check (the keeper's unit, and each background job's service and timer) and engine capture/restart.,
 # ]
@@ -559,7 +559,7 @@ def _tailscale_command(argv: list[str], *, timeout: float = 8.0) -> dict:
 
 # @beacon[
 #   id=oc-engine@tailscale_read,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=The minute check's one shared Windows Tailscale snapshot: service state, backend and health, persistent Serve handlers, and complete HTTPS GETs through all three watched tailnet addresses. Windows curl verifies TLS and finishes each body within five seconds; a separate loopback /m GET distinguishes an App failure. Independent JOBS rows keep one broken dashboard from hiding a later Manager App outage. Reads only; never copies authentication or peer data into check memory.,
 # ]
@@ -643,7 +643,7 @@ def tailscale_read() -> dict:
 
 # @beacon[
 #   id=oc-engine@repair_tailscale,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=Extend the existing minute check with Tailscale recovery, never a new daemon: pause and reread a failed snapshot, restart a non-running Windows service and restore only absent Serve entries, log each attempt and outcome to the existing journal, pause and verify again. A running service is not bounced for a backend state, health warning, App error or dashboard error; those still alarm. Dry runs only describe the proposed recheck; existing alarm and recovery delivery stays the owner.,
 # ]
@@ -690,7 +690,7 @@ def repair_tailscale(seen: dict, *, dry_run: bool = False) -> dict:
 
 # @beacon[
 #   id=oc-engine@answer,
-#   slice_labels=opc-engine,opc-host-callers,
+#   slice_labels=opc-engine,opc-host-callers,opc-engine-check,
 #   kind=ast,
 #   comment=Observe component answers for the external minute check: one shared Windows Tailscale/Serve HTTP snapshot, OpenCode info, daemon control, broker pages, the native surface's one reading (oc_native.reading, its own host health call), the Desk's read-only post-cutover health (desk_health_reading), and host health with one paged live Claude inventory counting live excess and overdue owners for separate latency and leak verdicts. The Claude rows share one answer, as do the Tailscale rows; no per-Neon state scan is requested. job_readings bounds each complete read. Other ports stay connection-only and task files use mtimes; this reader never closes, restarts or starts anything (the native check starts from check).,
 # ]
@@ -1017,7 +1017,7 @@ def _format_refusals(raw, total: int = 0) -> str:
 
 # @beacon[
 #   id=oc-engine@claude_processes,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=Count native Claude processes cheaply from proc by exact comm or executable argument basename; never count context MCP children or a shell merely mentioning Claude. Exiting processes are normal races; unreadable coverage is a failed reading rather than a fabricated low count.,
 # ]
@@ -1041,7 +1041,7 @@ def claude_processes() -> int:
 
 # @beacon[
 #   id=oc-engine@process_cpu,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=Read OpenCode process CPU ticks and exact boot/PID/start identity from WSL proc without a sleep or PowerShell. A saved identity lets a timed-out API still expose CPU; PID reuse or unreadable proc stays unavailable and never becomes an alarm.,
 # ]
@@ -1063,9 +1063,9 @@ def process_cpu(pid: int, expected: dict | None = None) -> dict:
 
 # @beacon[
 #   id=oc-engine@job_readings,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read each JOBS service and its own or parent schedule timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all four Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID. No invented child timer or continuous-service requirement for a chained job.,
+#   comment=Read each JOBS service and its own or declared timer, reading journal runs only while that timer is active. Answer rows share one bounded probe per address, including all four Tailscale rows sharing one parallel Windows service/backend/Serve snapshot within TAILSCALE_WAIT. OpenCode CPU uses the answering or remembered PID.,
 # ]
 def job_readings(memory: dict | None = None) -> dict:
     """What systemd says of every job of JOBS → {unit: {service, timer, runs, positions}}: each unit's one reading
@@ -1132,7 +1132,7 @@ def diagnose(unit: dict, readable: bool, restarting: bool) -> str:
 
 # @beacon[
 #   id=oc-engine@judge,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=The engine check's decision, pure: silent when the keeper has not been seen passing for five minutes (health.STALE_AFTER, the heartbeat's one rule), counted from the later of its newest pass seen (the store's heartbeat, or the check's memory while the store cannot be opened) and a deliberate start of oc-engine (a start or the boot, never systemd's own restart: NRestarts grew); systemd restarting it at every look for five minutes is silence too. Diagnosed stopped · unreadable · restarting · frozen · hung; frozen while the tripwire's halt stands is halted (quiet); a keeper that passes but whose heartbeat carries its delivery table's error (health.TABLE) is the table outage; one whose heartbeat has said its passes cannot reach Workflowy (health.WORKFLOWY) at every look for fifteen minutes (WORKFLOWY_AFTER, from the first look that saw it; a readable heartbeat without it starts the count again, an unreadable store leaves it) is the workflowy outage; one with any other error on its heartbeat (a step that raised, whatever the keeper names it) at a look and still there at a later look two passes on (the keeper says a pass's errors until the next pass ends, so one failing pass is gone by then) is the step outage, never a single look's; a look that cannot tell (an unreadable store, or a pass that missed Workflowy, whose steps' errors are the workflowy outage's) leaves that count, a readable heartbeat without the error ends it, a silent keeper starts it again; else passing (with the counts so far) or starting.,
 # ]
@@ -1240,7 +1240,7 @@ def judge_jobs(now: float, readings: dict, halt: str | None, memory: dict) -> di
 
 # @beacon[
 #   id=oc-engine@_job_verdict,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=One job's verdict under judge_jobs: halted while tripwire halt stands; systemd JOBS distinguish missing units, omitted readings and disabled schedules, and judge scheduled runs or continuous services. Answer rows retain separate Claude latency and leak verdicts, one workspace replacement per episode, port or task-file freshness, and the native-surface row: any item tells at once as kind unreviewed, unread alone is watching, and its unchecked check items ride out as the verdict's checks (a sibling of facts, never persisted); a retell on a told outage lists the keys the last alarm did not hand over first. Tailscale service and three HTTPS rows judge their own facts from one shared snapshot under the existing five-minute outage and one-recovery rule; a broken dashboard cannot hide a later App failure.,
 # ]
@@ -1770,7 +1770,7 @@ def tab_words(record: dict, now: float) -> str:
 
 # @beacon[
 #   id=oc-engine@replace_workspace_tab,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=The minute check's one act on Dan's desktop: when the workspace tab row's verdict asks (no workspace tab in a broker read made in time, none launched this episode, no halt), one oc_workflowy_tab.replace_tab under the workspace seam: read the broker so a returning tab wins, resolve the one enabled personal NEXUS profile, read again, then one open_tab at the replacement route; no wait for registration (the next look sees it). Its outcome rides the row's memory and words: opened or failed spends the episode's one launch until the row is ok again; a broker or profile failure before any launch is said and tried again at the next look. A dry run opens nothing. Never closes or changes a tab.,
 # ]
@@ -1811,6 +1811,12 @@ def replace_workspace_tab(now: float, verdict: dict, *, dry_run: bool = False) -
             "facts": {**facts, "answer": f"{facts['answer']}; {words}" if facts.get("answer") else words}}
 
 
+# @beacon[
+#   id=oc-engine@start_native_checks,
+#   slice_labels=opc-engine,opc-engine-check,opc-runtime-compat,
+#   kind=ast,
+#   comment=Start each unchecked native-surface runtime static check as its own detached transient user unit oc-native-check-<runtime>-<sha12> (timeout 600 over stable_entry claude_version.sh or agy_version.sh; never agy itself or a model), recording check_started in engine-check memory; a failed start records nothing so the next look retries.,
+# ]
 def start_native_checks(now: float, row: dict, row_memory: dict, *, dry_run: bool = False) -> dict:
     """The native-surface row's one act (§6.4): for each ``check`` item the reading says is unchecked, start that
     runtime's static check as its own detached transient unit ``oc-native-check-‹runtime›-‹sha12›`` (``timeout 600``
@@ -1861,7 +1867,7 @@ def _family(kind: str) -> str:
 
 # @beacon[
 #   id=oc-engine@advance,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=The told-once machine for the keeper and every background job: memory after a look and what is owed the primary. One alarm per outage until handed over, then only when the verdict asks (Claude leaks risen CLAUDE_PROCESS_EXCESS above the leaks last told; a native-surface unreviewed item whose key the alarm did not hand over, or 24 hours since it did); one recovery when the outage ends (the native surface's when the last item closes). Keeper fault families stay separate; each job's faults are one outage.,
 # ]
@@ -1959,7 +1965,7 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 
 # @beacon[
 #   id=oc-engine@check,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
 #   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
 # ]
@@ -2172,9 +2178,9 @@ def _restarted_source(before_pid: int | None, target: str | None, *, confirm: fl
 
 # @beacon[
 #   id=oc-engine@restart,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine restart, the hung keeper's one remedy (Dan, [ap:16HJLP]; the hung and unreadable alarms name it): capture_keeper first (engine.capture.take: stacks and pending asyncio tasks saved under captures/), then sudo -n systemctl restart oc-engine; the restart's outcome is added to the capture's capture.json, and, from a published snapshot, the new MainPID's /proc cmdline or refreshed heartbeat must name the bound commit, reported as observed evidence. A failed capture is said first and never holds the restart (a hung keeper serves no standing role while it waits); run= is the restart's runner, faked in tests.,
+#   comment=oc.sh engine restart, the hung keeper's remedy: capture_keeper first (engine.capture.take: stacks and pending asyncio tasks saved under captures/), then sudo -n systemctl restart oc-engine; the restart's outcome is added to capture.json and, from a published snapshot, the new MainPID's /proc cmdline or refreshed heartbeat must name the bound commit. A failed capture is said first and never holds the restart; run= is the restart's runner, faked in tests.,
 # ]
 def restart(*, run=None, patience: float = PATIENCE, confirm: float = CONFIRM_SOURCE_S, sleep=time.sleep) -> dict:
     """`engine restart` → {capture: its receipt, restart: {ok, command, detail, source}}. The capture always comes
@@ -2262,6 +2268,12 @@ def _check_word(memory: dict) -> str:
                                                                        counts.most_common()) + ".", *faults])
 
 
+# @beacon[
+#   id=oc-engine@daily_brief,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Build the daily pass's first message with canonical stable_entry paths, the minute check's latest summary (so known alarms are not repeated), non-systemd status commands, landed-vs-live unit/pinned-copy/daemon drift checks, and dated policy-expiry inspections.,
+# ]
 def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict | None,
                 booted: float | None) -> str:
     """The daily pass's first message: its run, where to look, what to check, and the minute check's word at its last
@@ -2362,9 +2374,9 @@ def _seat_busy(session: str) -> bool:
 
 # @beacon[
 #   id=oc-engine@daily,
-#   slice_labels=opc-engine,opc-addressing,
+#   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): the daily pass Dan asked for ([ap:ZHTJD0]) on top of the minute check. Writes a run folder beside the engine's store (daily/DP-‹UTC stamp›: run.json, brief.md) and starts ONE fresh frontier-model Claude seat (Opus 5.5 xhigh) through the Desk's launcher, memory.seats.start_seat, kind engine-daily (its system prompt is the doctrine agents/memory/engine-daily.md: documentation only, never a script; tell the inbox with oc.sh steer --manager when something is really wrong; write report.md), then returns. Its first message (daily_brief, resolving all reusable repo/script/systemd/status paths via published_source.stable_entry) says where to look and what to check: the system up and documented, the docs against the scripts, the scripts against their files, the files against the databases, the listed sentinels, the health of the six with no systemd unit (OpenCode, the payload proxy, the Manager App, the Claude host, the Windows tasks, the NEXUS daemon) through their own status commands, landed-vs-live drift (installed unit templates, root-installed pinned copies oc-tripwire and oc-memory-cap, startup-pinned resident daemon commit lag verified by component path diff, and expired dated policy exceptions), the runs, Git, the archives and the sizes, with the minute check's word at its last look. Starts nothing while the previous pass's seat is busy, another start holds the lock, or the tripwire's halt stands; a seat that cannot start is its record's failure and exit 3 (the minute check then tells the primary). --dry-run prints the brief, starting and writing nothing.,
+#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): writes a run folder beside the engine's store (daily/DP-<UTC stamp>: run.json, brief.md) and starts one fresh frontier Claude seat (Opus xhigh) via memory.seats.start_seat (kind engine-daily; doctrine agents/memory/engine-daily.md) using daily_brief with canonical stable_entry paths to inspect documentation, scripts, files, databases, sentinels, non-systemd services, landed-vs-live drift, expired policy exceptions, archives, and sizes. Skips while the previous seat is busy, locked, or halted; --dry-run prints the brief without writing or starting.,
 # ]
 def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
     """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,
@@ -2440,6 +2452,12 @@ def _daily_word(last: dict) -> str:
 
 # ---------------------------------------------------------------------------------------------- status
 
+# @beacon[
+#   id=oc-engine@status,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=oc.sh engine status: report the keeper's heartbeat, MainPID /proc source cross-check, oc-engine-check timer and latest engine-check.json summary, and oc-engine-daily timer and newest daily run (JSON or concise text; exit 2 when the keeper heartbeat is stale or unreadable).,
+# ]
 def status(as_json: bool) -> int:
     """`engine status`: the keeper's heartbeat and unit (and the source it says it runs, cross-checked against the live
     MainPID's cmdline), the check's timer and memory, and the daily pass's timer and newest run."""
@@ -2520,7 +2538,7 @@ def status(as_json: bool) -> int:
 
 # @beacon[
 #   id=oc-engine@main,
-#   slice_labels=opc-engine,opc-runtime-code,
+#   slice_labels=opc-engine,opc-runtime-code,opc-engine-check,
 #   kind=ast,
 #   comment=Engine entry executing from the bound published snapshot: keeper writes startup source into its heartbeat, restart refreshes origin/main before capture and systemctl replacement with source readback, install writes canonical stable_entry units, and daily prints canonical stable_entry wait and doctrine paths.,
 # ]

@@ -680,7 +680,7 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
 # @beacon[
 #   id=auto-beacon@resolve_conductor-0hda,
 #   role=resolve_conductor,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Legacy Meta fallback for isolated tests and explicit targets (OpenCode, Claude, or Antigravity agy-): resolves the program's acting Conductor across all 3 backends through _meta_program_now without _agy_without_meta_feed or --sid error remedies (production CLI paths route through Seats.resolve in run()).,
 # ]
@@ -994,9 +994,9 @@ def _expand_explicit_sid(explicit_sid: str, sessions: list[dict] | None, oc_erro
 
 # @beacon[
 #   id=oc_steer@claude_queue,
-#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,
+#   slice_labels=opc-basic,opc-claude-seats,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=--queue's watch on Claude, held in this process with no hidden host queue: Desk-408 logical target re-resolution per lap and before admission (live handover switch and retired/sealed refusal) with SendBusy handling; returns open/resume gate, still-mid-turn at deadline, or UNKNOWN when unavailable.,
+#   comment=Process-memory --queue watch on Claude with no hidden host queue: re-resolves logical targets per lap and before admission (switching live on handover across backends and refusing retired/sealed targets) with SendBusy handling; returns open/resume gate, still-mid-turn at deadline, or UNKNOWN when unavailable.,
 # ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
                  clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
@@ -1768,9 +1768,9 @@ def _agy_deadline_unknown_line(max_s: float, why: str) -> str:
 
 # @beacon[
 #   id=oc_steer@agy_queue,
-#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-addressing,
+#   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Native queue admission follows stored card/1 versions via seat_turn.follow, fails closed on behind/stalled/unreadable cards with distinct card-updating vs host-outage wording, reads the full admission record via oc_agy.state (closing the follow-to-state currency race) for agy_gate parity, and preserves Desk-408 logical re-resolution per hold and before admission.,
+#   comment=Native queue admission following stored card/1 versions via seat_turn.follow: fails closed on behind/stalled/unreadable cards, reads the full admission record via oc_agy.state for agy_gate parity, and re-resolves logical targets per hold and before admission (following handovers live across backends and refusing retired/sealed targets).,
 # ]
 def agy_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
               clock=None, manager: bool = False, reresolve=None) -> tuple[str, str, dict] | None:
@@ -3111,7 +3111,7 @@ async def _opencode_call(call, seconds: float):
 
 # @beacon[
 #   id=oc_steer@run_opencode,
-#   slice_labels=opc-basic,opc-opencode-sessions,opc-host-callers,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-host-callers,opc-data-questions,
 #   kind=ast,
 #   comment=Send one labelled OpenCode steer or next-turn queue item and confirm its exact msg_ in inbox or history, not by answer text. The default send and confirmation share a 60 s wall-clock budget (_opencode_call); an explicit --deliver-wait sets the delivery observation window while sending remains bounded at 60 s. No send receipt is NOT confirmed with acceptance unknown; an accepted msg_ whose delivery watch expires is pending, never delivered or resent. Foreground active state controls idle-worker admission; confirmed Conductor delivery updates allowed card and queue facts while Dan's words and Manager steers retain their existing recording policy. Sending arms no completion bell.,
 # ]

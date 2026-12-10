@@ -255,7 +255,7 @@ def manager_session() -> str:
 
 # @beacon[
 #   id=oc-seat@conductor_of,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-room-api,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Read the fresh canonical Room Conductor holder across all three backends, preserving the optional tuple and the existing lookup-failure note.,
 # ]
@@ -2754,7 +2754,7 @@ def result_stamp(session: str, socket: str, input_id: str, attachment: str | Non
 
 # @beacon[
 #   id=oc-seat@record_first_input,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-stores,
 #   kind=ast,
 #   comment=Persist the exact first input and native ids before creation or delivery; retain socket result boundaries and an inline memory seat's doctrine and directory for same-id recovery. Existing ordinary backend behavior stays unchanged.,
 # ]
@@ -4474,7 +4474,7 @@ class EngineConductorFork(ConductorFork):
 
 # @beacon[
 #   id=oc-seat@start_conductor_fork,
-#   slice_labels=opc-claude-seats,opc-room-api,
+#   slice_labels=opc-claude-seats,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Start a genuine Conductor self-fork only after passing the host-proven Conductor caller identity into the fail-closed index-only Room hold fence across all three native doors; native call binding room and capability proofs remain separate from authority. Preserve conductor_fork attribution fork-never-forks policy and adopted returns' serial handling action and packet.,
 # ]
@@ -7727,7 +7727,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   id=oc-seat@follow_up_text,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=P3 E1.3 for follow-ups (TELNDI ruling 1): the text cmd_resume and cmd_resume_claude send, with the result boundary stamped on the follow-up's own input at send time as cmd_resume_agy does. The standard follow-up asks for the attribution line of oc_landing.result_boundary(session, socket, input id chosen before the send) when it names a socket and the seat owes a Result (no result_required false label); a caller's own message (BACK, a relay) is sent unchanged. No first-input record: a follow-up is not a first input.,
+#   comment=Build follow-up message text for cmd_resume and cmd_resume_claude with the pre-send oc_landing.result_boundary attribution line stamped on the follow-up's input (matching cmd_resume_agy) whenever it names a socket owing a Result; caller-provided messages (BACK, relays) pass unchanged, and no first-input record is written.,
 # ]
 def follow_up_text(sid: str, socket: str | None, input_id: str, message: str | None, labels: dict | None) -> str:
     """A follow-up's text with the result boundary stamped on its own input at send time (P3 [ap:Y1I5DT] E1.3, the
@@ -8105,7 +8105,7 @@ def _caller_kind(caller: str) -> str:
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,opc-program-core,
 #   kind=ast,
-#   comment=`oc.sh seat close ID [--force] [--why REF] [--decider dan|manager]` (P3 E1.6, seam 6): the one by-hand close, through seat_turn.close. The decider is the calling session (its private binding passed so the host records {manager | session, its id, attested true}; the CLI's own derivation from the stamped class serves only callers the host cannot prove); with no calling session --decider is required and recorded as told, --why its reference. Refusals (no_process for OpenCode, not_advertised until the host lists hold) close nothing.,
+#   comment=CLI handler for oc.sh seat close ID [--force] [--why REF] [--decider dan|manager] routed through seat_turn.close: passes the calling session's private binding so the host records an attested decider (requiring --decider when invoked outside a session), and returns clean refusals (no_process for OpenCode, not_advertised if a host does not list hold) without closing anything.,
 # ]
 def cmd_close(a) -> int:
     import seat_turn

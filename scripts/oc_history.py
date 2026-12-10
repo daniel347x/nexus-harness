@@ -1347,7 +1347,7 @@ def _older_capture(new, old):
 
 # @beacon[
 #   id=opc-history@write_session,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-data-map,
 #   kind=ast,
 #   comment=The one session writer: take its publication lock without waiting so trimming defers only this key; preserve restored_at and commit row/body/compact-copy facts/unit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
 # ]

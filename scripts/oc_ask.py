@@ -370,7 +370,7 @@ def _how_for_resolved(res) -> str:
 
 # @beacon[
 #   id=oc_ask@resolve,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-data-questions,
 #   kind=ast,
 #   comment=Resolves oc.sh ask targets through the single unified Seats.resolve(..., meta=meta, fresh=True) engine resolver across roles, manager, programs, sockets, and session/page records; redirects retired standing holders and superseded workers visibly and refuses terminal non-live or UNKNOWN targets.,
 # ]

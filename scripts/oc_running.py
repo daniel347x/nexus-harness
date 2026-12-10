@@ -374,7 +374,7 @@ def render_running(active, sessions, roots=None, proxy=None, notes=(), pools=Non
 
 # @beacon[
 #   id=oc-running@collect_running,
-#   slice_labels=opc-basic,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=One three-backend running observation shared by text JSON and records: Room's running page alone proves work while exact-ID native metadata enriches Room-owned identity and placement. Preserve independent source coverage partial results and retained live IDs; unreadable canonical inventory is UNKNOWN rather than zero running.,
 # ]

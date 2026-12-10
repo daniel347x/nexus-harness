@@ -127,7 +127,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 
 # @beacon[
 #   id=opc-pane@ItemStars,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
 #   comment=The one ☆ Library store under thread and WSL locks: unchanged paged reads compare the index revision before parsing or copying; full reads use that same cache and revision to copy at most 200 entries. A changed or uncached index is read strictly and malformed bytes remain unavailable rather than empty. Strict fresh mutations preserve damaged indexes and first saved bodies. A missing or hash-bad body is restored only from its hash-matched .unreadable copy. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; ordinary unstar retains the note and no recovery record authorizes replay.,
 # ]

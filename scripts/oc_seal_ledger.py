@@ -31,7 +31,7 @@ _cache: dict[str, dict] = {}
 
 # @beacon[
 #   id=opc-history@oc_seal_ledger.append,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-data-map,
 #   kind=ast,
 #   comment=Append one Library seal-index JSON line (optional via/outcome extras, or a reopen line that keeps the original sealed_at) under the settings' WSL seal lock with one O_APPEND write plus fsync; no retries. The same lock serializes cut-over rewrites; failures remain the seal caller's to report without undoing its seal.,
 # ]

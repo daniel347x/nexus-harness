@@ -1638,7 +1638,7 @@ def cache_source_removed(sid: str, sources: dict) -> bool:
 
 # @beacon[
 #   id=oc-telemetry@cache_sweep,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-stores,
 #   kind=ast,
 #   comment=Silent six-hour cross-process cache GC: removes superseded parses and removed or archived sources plus seven-day idle entries and abandoned temps; recent hits/publications and concurrent reads/writes are spared. Only regenerable telemetry is unlinked.,
 # ]

@@ -256,18 +256,19 @@ flowchart LR
 `Delivery.retain` commits exact `original.bin` bytes and an immutable chunk manifest
 before returning the compact retained pointer. New injected results carry
 `frame_version: 2` on both record and manifest, plus the compile-time budget
-(`DEFAULT_BUDGET`, 6,000 source bytes). `Delivery.chunks` slices only the committed
+(`DEFAULT_BUDGET`, 24,000 source bytes). `Delivery.chunks` slices only the committed
 manifest's ranges and checks full source and chunk SHA-256 values; it never
 re-partitions an injected record using today's default. Legacy records with neither
 version field select v1, preserving their committed ranges and already prepared
 responses across process exits and warm restarts. Missing or malformed metadata
 leaves that result explicitly incomplete, without preventing valid neighbors from
 being prepared or proved.
-The build probe did not certify a higher budget: native input normalization removed
-U+0001 from the control-byte corpus, and strict probe isolation was not established.
-The unchanged 6,000 B default is a conservative retained selection, not a verified
-universal insertion ceiling; normalization still reports incomplete delivery rather
-than silently accepting changed bytes.
+The 24,000 B default uses the retained live proof [ap:0XWN0S], approved for Unit 7
+[ap:XCR6KX]: ASCII and multibyte Unicode/emoji/CRLF results up to 48,317 B were byte-exact.
+Dan waived U+0001 stripping (identical at 6,000 B) and ordinary single-account OAuth
+refresh; no new live probe was run. This is not a universal insertion ceiling or a
+claim that control bytes survive native normalization: changed bytes still report
+incomplete delivery. Existing 6,000 B v1 and v2 manifests keep their exact ranges.
 
 V2 frames have a two-line compact JSON header with a 16-hex chunk digest prefix.
 The pointer carries the returned-data/existing-source-delegation qualification once

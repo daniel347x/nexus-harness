@@ -407,7 +407,12 @@ def _agy_status(value: dict, *, card: bool = False) -> str | None:
     return None
 
 
-
+# @beacon[
+#   id=oc-view-now@_agy_card_status,
+#   slice_labels=opc-addressing,
+#   kind=ast,
+#   comment=Read one Neon compatibility status through canonical Room session evidence, retaining only known-done recorded-watch waits. Tombstones remain quiet, unknown remains explicit, and no raw-record turn RPC is made.,
+# ]
 def _agy_card_status(card: dict) -> str | None:
     """Compatibility lookup of one canonical Neon phase, without the retired raw-record turn RPC."""
     import oc_meta
@@ -549,7 +554,7 @@ def display_status(window: Window) -> dict:
 
 # @beacon[
 #   id=oc-view-now@program_sessions,
-#   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-engine,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Drain Room program member pages including History before exact-ID native metadata joins across all three backends. Preserve OpenCode SQL batching, parent and socket links, lower-bound failure handles and per-backend UNKNOWN coverage without title-based membership.,
 # ]
@@ -655,7 +660,7 @@ def program_sessions(handles, claude=(), agy=(), *, window=None, failed=None) ->
 
 # @beacon[
 #   id=oc-view-now@_room_window_rows,
-#   slice_labels=opc-room-api,opc-addressing,
+#   slice_labels=opc-addressing,
 #   kind=ast,
 #   comment=Drain canonical Room session pages and verify exact cold native candidates before NOW joins metadata. Keep all page coverage, explicit unknown and ended states, and only known-open shell or recorded-watch waiting overlays.,
 # ]
@@ -688,7 +693,7 @@ def _room_window_rows(candidates, shells):
 
 # @beacon[
 #   id=oc-view-now@window_inventory,
-#   slice_labels=opc-basic,opc-addressing,opc-room-api,
+#   slice_labels=opc-basic,opc-addressing,opc-room-api,opc-data-questions,
 #   kind=ast,
 #   comment=Build the three-backend NOW window from fully paged Room identity and phase evidence with exact-ID native metadata joins; Room's running page alone proves work and retains live sessions missed by native inventory. Preserve independent coverage named-program all-age members and native shell diagnostics without private work verdicts.,
 # ]
@@ -862,6 +867,12 @@ def launchers(sessions) -> set:
     return found
 
 
+# @beacon[
+#   id=oc-view-now@_program_execution,
+#   slice_labels=opc-addressing,
+#   kind=ast,
+#   comment=Read Room.program for each listed handle and project its canonical turn_live quiet_since active_sessions holder and status without a second derivation; preserve UNKNOWN when no answer is readable, with an optional shared Room for one batch.,
+# ]
 def _program_execution(handles: list[str], *, room=None) -> dict[str, dict]:
     """Room's canonical program answer for each listed program: ``turn_live``, ``quiet_since``,
     ``active_sessions`` and the Conductor holder, exactly as ``Room.program`` projects them — the read that carries

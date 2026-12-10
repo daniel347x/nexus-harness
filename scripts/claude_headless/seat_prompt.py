@@ -14,8 +14,8 @@ OpenCode-only mechanics replaced by native ones:
   bullets plus helpers forked from a seat base or started quick, ``--parent-seat cc-…``) and the
   binding.
 - **Conductor** (:func:`compose_conductor_prompt`, U2a, for ``oc_launch``): the ``conductor`` agent
-  body, the same ``agents/AGENTS.md`` (an OpenCode Conductor reads it too) with its seven worker-only
-  sections stripped by exact heading, and the native CONDUCTOR runtime: dispatch by script only, wait in
+  body, the same ``agents/AGENTS.md`` (an OpenCode Conductor reads it too) with its worker-only spans
+  removed (:func:`strip_worker_only_spans`), and the native CONDUCTOR runtime: dispatch by script only, wait in
   background Bash and end the turn. Role policy ``replace``: Claude Code's own coding prompt is dropped,
   so this prompt stands on its own.
 - **Antigravity Conductor** (:func:`compose_agy_conductor_prompt`, for ``oc_launch`` with an
@@ -29,12 +29,15 @@ override is skipped, the prompt carries the passage in its OpenCode wording, and
 warning names it (stderr and the seat's ``prompt_drift`` label); ``test_claude_doctrine_drift.py`` fails on
 it, so whoever edits a doctrine sees it at edit time. A short residual watchlist reports OpenCode-only
 text that a new doctrine edit brought in (``strict`` refuses it, and drift). A Conductor reads ONE copy of
-``agents/AGENTS.md`` (:data:`CONDUCTOR_OMIT_SECTIONS` names the seven worker-only sections
-:func:`strip_markdown_sections` removes by their exact heading lines; a renamed heading is the same loud
-drift), never a second Conductor doctrine file. The seat's own ``cc-…`` id is NOT in the
-system prompt: it arrives in the first message (a Conductor's is bound into its registry row), so
-every session of one kind and agent shares one system prompt (and its prompt cache). Nothing here
-talks to the host.
+``agents/AGENTS.md``, never a second Conductor doctrine file, and the doctrine itself says what a Conductor does
+not need: a worker-only span, from a ``<!-- worker-only:start … -->`` line to the next
+``<!-- worker-only:end -->`` line (:data:`WORKER_ONLY_MARKER`), is removed and every unmarked line stays, so a
+heading inside or beside a span can be renamed, split, demoted or reordered with no drift and no lost guardrail.
+A malformed marker set (an unclosed or nested start, a stray end, a marker not on a line of its own, no span at
+all) keeps the text whose span is in doubt and is the same loud drift, worded as a marker fault, never as an
+override. Workers (cast, quick, OpenCode) read the doctrine as written, markers included. The seat's own ``cc-…`` id
+is NOT in the system prompt: it arrives in the first message (a Conductor's is bound into its registry row), so every
+session of one kind and agent shares one system prompt (and its prompt cache). Nothing here talks to the host.
 """
 from __future__ import annotations
 
@@ -295,23 +298,6 @@ RESIDUAL_OPENCODE_MARKERS = (
     ('plugin-provided context tool', re.compile(r"plugin-provided", re.IGNORECASE)),
 )
 """Deliberately short watchlist of OpenCode-only mechanics; ``oc_seat.sh`` and OpenCode helpers are legitimate."""
-
-CONDUCTOR_OMIT_SECTIONS = (
-    ('omit-heads-up', '## 👋 First, a heads-up: the Workflowy tools, and source code'),
-    ('omit-loading-ap', '## Loading an Anchor Point — how every job here begins'),
-    ('omit-calls-table', '### The calls you actually make'),
-    ('omit-slice-catalog', '### 🗺️ Think: file search = Slice Catalog'),
-    ('omit-worker-finishes', '### How a worker finishes'),
-    ('omit-low-context', '### When context runs low — routine duty for every agent'),
-    ('omit-oversized-output', '## Oversized tool output'),
-)
-"""The seven worker-only sections of ``agents/AGENTS.md`` a Conductor does not carry (name, exact heading line):
-:func:`strip_markdown_sections` removes each from the ONE doctrine, so there is no second Conductor copy of it.
-Where a Conductor meets the same rule instead: a Conductor boots from ``conductor.md`` and its INIT page (both
-runtimes carry the missing-Workflowy-tools stop rule); the Workflowy call table, the Slice Catalog pep talk and its
-beacon-authoring examples are file search for workers (both runtimes carry the root-search guard); *How a worker
-finishes* and *When context runs low* are the Primary Worker Clause's (a Conductor follows INIT and its runtime's
-context-and-handoff bullet); oversized output is stated in both runtimes."""
 
 CONDUCTOR_PREAMBLE = """\
 # You are a Claude Code Conductor started by `oc_launch`
@@ -582,13 +568,19 @@ _CONDUCTOR_CONTEXT_REPLACEMENTS = {
     'antigravity': ("In native Antigravity it is `mcp_context_context_status`, bound to this execution; the runtime "
                     "section at the end of this prompt says how to call it and what it reports."),
 }
+# What the worker-only spans of agents/AGENTS.md hold today, and where a Conductor meets the same rule instead (the
+# spans in the doctrine, never this comment, are the authority): a Conductor boots from ``conductor.md`` and its INIT
+# page (both runtimes carry the missing-Workflowy-tools stop rule); the Workflowy call table, the Slice Catalog pep talk
+# and its beacon-authoring examples are file search for workers (both runtimes carry the root-search guard); *How a
+# worker finishes* and *When context runs low* are the Primary Worker Clause's (a Conductor follows INIT and its
+# runtime's context-and-handoff bullet); oversized output is stated in both runtimes.
 CONDUCTOR_CAST_OVERRIDES = tuple(
     (name, anchor, _CONDUCTOR_CONTEXT_REPLACEMENTS['claude'])
     for name, anchor, _replacement in CAST_OVERRIDES if name == 'native-context'
 )
 """The cast overrides a Conductor still applies over the cut agents/AGENTS.md: only ``native-context``, the one whose
-anchor survives :data:`CONDUCTOR_OMIT_SECTIONS` (the tools, search and oversized-output passages go with their
-sections; the runtimes carry those rules). It shares CAST_OVERRIDES' anchor and defers to *Native context binding*
+anchor lies outside the worker-only spans (the tools, search and oversized-output passages go with their spans; the
+runtimes carry those rules). It shares CAST_OVERRIDES' anchor and defers to *Native context binding*
 instead of repeating what the tool measures."""
 
 AGY_CONDUCTOR_CAST_OVERRIDES = tuple(
@@ -610,11 +602,19 @@ def without_frontmatter(source: str, path: Path) -> str:
     return source[match.end():]
 
 
-def drift_warning(what: str, name: str, path: Path, found: int, composer: str = 'scripts/claude_headless/seat_prompt.py') -> str:
-    """The loud line for one override whose anchor no longer matches its doctrine exactly once."""
-    return (f'DOCTRINE DRIFT: the {what} override {name!r} was skipped: its anchor must match exactly once in {path} '
-            f'(found {found}), so this prompt carries that passage in its OpenCode wording. Update the anchor in '
-            f'{composer} to the doctrine\'s new wording (test_claude_doctrine_drift.py names every one).')
+def drift_warning(what: str, name: str, path: Path, found: int | None = None, *, problem: str = '',
+                  composer: str = 'scripts/claude_headless/seat_prompt.py') -> str:
+    """The loud line for one doctrine drift, in one of two kinds that never read alike. ``problem`` empty: the ``what``
+    OpenCode wording override ``name`` was skipped, because its anchor does not match ``path`` exactly once (``found``
+    matches). ``problem`` given: ``name`` labels a fault in the worker-only markers of ``path`` and ``problem`` says what
+    the stripper did instead; no override is involved, and the fix is in the doctrine, not in this file."""
+    if problem:
+        return (f'DOCTRINE DRIFT (worker-only markers): {name!r} in {path}: {problem.rstrip(".")}. '
+                f'Verify with: bash scripts/run_tests.sh scripts/test_claude_doctrine_drift.py.')
+    return (f'DOCTRINE DRIFT (OpenCode wording override): the {what} override {name!r} was skipped: its anchor must '
+            f'match exactly once in {path} (found {found}), so this prompt carries that passage in its OpenCode wording. '
+            f'Update the anchor in {composer} to the doctrine\'s new wording (test_claude_doctrine_drift.py names every '
+            f'one).')
 
 
 def apply_overrides(text: str, overrides: tuple, *, what: str, path: Path, prefix: str = '') -> tuple[str, list[str], list[str], list[str]]:
@@ -633,75 +633,106 @@ def apply_overrides(text: str, overrides: tuple, *, what: str, path: Path, prefi
     return text, applied, skipped, drift
 
 
-_ATX_HEADING = re.compile(r' {0,3}(#{1,6})(?:[ \t]+|$)')
-_CODE_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})(.*)$')
-_SEAM_BLANK_RUN = re.compile(r'(?:\r?\n){3,}\Z')
+WORKER_ONLY_MARKER = re.compile(r'[ \t]*<!--[ \t]*worker-only:(?P<kind>start|end)(?P<note>[^>]*)-->[ \t]*')
+"""A worker-only marker is a whole line of the doctrine (whitespace at either end aside): ``worker-only:start`` opens a
+span, ``worker-only:end`` closes it, and either may carry a note (free text without ``>``) before ``-->``, e.g.
+``<!-- worker-only:start (omitted from Conductor prompts) -->`` or the bare ``<!-- worker-only:start -->``. The
+doctrine's top notice says the same for its editors."""
+_WORKER_ONLY_HEAD = re.compile(r'<!--[ \t]*worker-only:(?:start|end)')
 
 
-def _markdown_headings(lines: list[str]):
-    """``(line index, level)`` of every ATX heading outside fenced code blocks: a ``#`` line inside a fenced block is
-    code (a beacon example, for instance), not a heading."""
-    fence = None
-    for index, line in enumerate(lines):
-        stripped = line.rstrip('\r\n')
-        barrier = _CODE_FENCE.match(stripped)
-        if fence is not None:
-            if (barrier and barrier.group(1)[0] == fence[0] and len(barrier.group(1)) >= fence[1]
-                    and not barrier.group(2).strip()):
-                fence = None
-            continue
-        if barrier:
-            fence = (barrier.group(1)[0], len(barrier.group(1)))
-            continue
-        heading = _ATX_HEADING.match(stripped)
-        if heading:
-            yield index, len(heading.group(1))
+def _marker(line: str) -> str | None:
+    """``'start'`` or ``'end'`` for a marker line, ``'inline'`` for a marker head that shares its line with other text
+    (so it is not a marker), None for any other line."""
+    body = line.rstrip('\r\n')
+    if match := WORKER_ONLY_MARKER.fullmatch(body):
+        return match.group('kind')
+    return 'inline' if _WORKER_ONLY_HEAD.search(body) else None
 
 
-def strip_markdown_sections(
-    text: str, headings: tuple[tuple[str, str], ...], *, what: str, path: Path, prefix: str = ''
-) -> tuple[str, list[str], list[str], list[str]]:
-    """(text, section names removed, names skipped, drift warnings): each ``(name, exact heading line)`` in
-    ``headings`` loses its whole section, from that heading line through the line before the next heading of the
-    same or a higher level (fenced code aside; the end of the text otherwise), leaving one blank line at the seam.
-    A heading that is missing or repeated (doctrine drift) keeps its section and warns exactly as a drifted
-    override does: never a refused launch. ``prefix`` labels the names, as in :func:`apply_overrides`."""
-    applied, skipped, drift = [], [], []
-    for name, heading in headings:
-        lines = text.splitlines(keepends=True)
-        marks = list(_markdown_headings(lines))
-        found = [index for index, _level in marks if lines[index].rstrip('\r\n') == heading]
-        if len(found) != 1:
-            skipped.append(prefix + name)
-            drift.append(drift_warning(what, name, path, len(found)))
-            continue
-        start = found[0]
-        level = len(heading) - len(heading.lstrip('#'))
-        end = next((index for index, other in marks if index > start and other <= level), len(lines))
-        head = ''.join(lines[:start])
-        text = _SEAM_BLANK_RUN.sub(lambda run: '\r\n\r\n' if '\r' in run.group(0) else '\n\n', head) \
-            + ''.join(lines[end:])
-        applied.append(prefix + name)
-    return text, applied, skipped, drift
+# @beacon[
+#   id=seat-prompt@strip_worker_only_spans,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Conductor's cut of one doctrine file: every closed worker-only span goes (start marker line through end marker line) and no other line changes; an unclosed or nested start, a stray end, an inline marker or no span at all keeps the text whose span is in doubt and is one loud DOCTRINE DRIFT marker fault each.,
+# ]
+def strip_worker_only_spans(text: str, *, path: Path) -> tuple[str, list[str], list[str], list[str]]:
+    """(text, names of the spans removed, fault names, drift warnings) for a Conductor's copy of one doctrine file. Each
+    closed ``worker-only`` span goes, from its start marker line through its end marker line, and every other line stays
+    byte for byte (the blank line before a start marker belongs to the text before it, so a span laid out that way
+    leaves one blank line at the seam). A fault never costs a line whose span is in doubt: an unclosed span keeps its
+    text and everything after it, a nested start leaves the outer span unclosed (kept) and removes only the inner one,
+    a stray end marker loses its own line alone, and an inline marker stays as written. Each fault is one warning,
+    named in ``faults`` (``worker-only:no-spans`` when the text holds no start marker at all). A marker line counts
+    wherever it stands, inside a fenced code block too: the stripper keeps no fence state (:data:`WORKER_ONLY_MARKER`
+    is the whole grammar)."""
+    kept, removed, faults, drift, span, opened, any_start = [], [], [], [], [], None, False
+
+    def fault(name: str, problem: str) -> None:
+        faults.append(name)
+        drift.append(drift_warning('', name, path, problem=problem))
+
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        marker = _marker(line)
+        if opened is None and marker == 'start':
+            opened, span, any_start = number, [], True
+        elif opened is None and marker == 'end':
+            fault('worker-only:end-without-start',
+                  f'line {number} closes a span that was never opened: only that marker line was removed, and the text '
+                  'around it is in this prompt. Add its start marker, or delete it.')
+        elif opened is None and marker == 'inline':
+            fault('worker-only:inline-marker',
+                  f'line {number} carries a marker that is not on a line of its own, so it is no marker: nothing was '
+                  'stripped there and the line is in this prompt as written. Put the marker alone on its own line.')
+            kept.append(line)
+        elif marker == 'start':
+            fault('worker-only:nested-start',
+                  f'line {number} opens a span inside the one opened at line {opened}: spans never nest. The outer span '
+                  'was left unclosed (its text is in this prompt) and the inner one is removed to its end marker. Give '
+                  'each its own start and end.')
+            kept.extend(span)
+            opened, span = number, []
+        elif marker == 'end':
+            removed.append(f'worker-only-span-{len(removed) + 1}')
+            opened, span = None, []
+        elif opened is None:
+            kept.append(line)
+        else:
+            span.append(line)
+    if opened is not None:
+        fault('worker-only:start-without-end',
+              f'line {opened} opens a span that nothing closes: the span was kept, so its text and everything after it '
+              'is in this prompt (only the marker lines went). Add its end marker.')
+        kept.extend(span)
+    if not any_start:
+        fault('worker-only:no-spans',
+              'no worker-only span is marked, so this prompt carries the whole doctrine, worker-only sections included. '
+              'Restore the markers.')
+    return ''.join(kept), removed, faults, drift
 
 
 # @beacon[
 #   id=seat-prompt@adapt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One doctrine file, first with the named sections stripped by exact heading (a Conductor's worker-only sections; none for a worker), then with its exact-anchor overrides applied; a missing or repeated heading or anchor (doctrine drift) skips that one step with a loud DOCTRINE DRIFT warning, never a refused launch.,
+#   comment=One doctrine file, first with its worker-only spans removed when a Conductor reads it (strip_worker_only_spans; a worker keeps the doctrine as written), then with its exact-anchor overrides applied; a marker fault or a missing or repeated anchor (doctrine drift) is one loud DOCTRINE DRIFT warning each, never a refused launch.,
 # ]
-def adapt(path: Path, overrides: tuple, *, what: str, omit: tuple = ()) -> tuple[str, list[str], str, list[str], list[str]]:
-    """(adapted text, names of the sections removed then the overrides applied, source SHA-256, names skipped, drift
-    warnings) for one doctrine file: the ``omit`` sections go first (:func:`strip_markdown_sections`; none by
-    default), then the overrides. An empty doctrine still refuses: there is nothing to compose."""
+def adapt(path: Path, overrides: tuple, *, what: str,
+          strip_worker_only: bool = False) -> tuple[str, list[str], str, list[str], list[str]]:
+    """(adapted text, names of the spans removed then the overrides applied, source SHA-256, names skipped, drift
+    warnings) for one doctrine file. A Conductor's copy (``strip_worker_only``) loses its ``worker-only`` spans first
+    (:func:`strip_worker_only_spans`); a worker's keeps the doctrine as written, markers included. Then the overrides.
+    An empty doctrine still refuses: there is nothing to compose."""
     raw = Path(path).read_bytes()
     text = raw.decode('utf-8')
     if not text.strip():
         raise ValueError(f'{what} doctrine {path} is empty; refusing to compose a seat prompt')
-    text, removed, omit_skipped, omit_drift = strip_markdown_sections(text, omit, what=what, path=path)
+    if strip_worker_only:
+        text, removed, marker_faults, marker_drift = strip_worker_only_spans(text, path=path)
+    else:
+        removed, marker_faults, marker_drift = (), [], []
     text, applied, skipped, drift = apply_overrides(text, overrides, what=what, path=path)
-    return text, removed + applied, _sha256(raw), omit_skipped + skipped, omit_drift + drift
+    return text, list(removed) + applied, _sha256(raw), marker_faults + skipped, marker_drift + drift
 
 
 def agent_body(agent: str) -> tuple[str, str, Path]:
@@ -741,8 +772,8 @@ def assemble(*, kind: str, agent: str | None, parts: list[str], runtime: str, so
 
 
 def drift_label(composed: dict) -> str | None:
-    """The seat label naming the overrides a doctrine drift skipped (None when nothing drifted), so `oc_seat info`
-    shows it beside the seat for as long as the seat lives."""
+    """The seat label naming the overrides and worker-only marker faults a doctrine drift left unapplied (None when
+    nothing drifted), so `oc_seat info` shows it beside the seat for as long as the seat lives."""
     drifted = composed.get('drifted') or []
     return ', '.join(drifted)[:2000] if drifted else None
 
@@ -775,12 +806,13 @@ def compose_quick_worker_prompt(agent: str, *, strict: bool = False, source: Pat
 #   id=seat-prompt@compose_cast_worker_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Doctrine drift skips that override with a loud warning.,
+#   comment=The Claude system prompt of a fresh seat (oc_seat dispatch: an ordinary program worker or a fresh lead seat): top-level preamble · the cast agent's body · agents/AGENTS.md whole (its worker-only markers included) with its OpenCode-only passages replaced · the native cast runtime (cc- id, helpers forked or quick with --parent-seat cc-…) · the context binding. Doctrine drift skips that override with a loud warning.,
 # ]
 def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path | None = None) -> dict:
     """The system prompt appended to Claude Code's own for a dispatched cast worker or a fresh lead seat
     (``oc_seat dispatch``; the OpenCode equivalent: the agent body plus ``~/AGENTS.md``). Workers and lead seats share
-    it: the first message says which. Same record and refusals as :func:`compose_quick_worker_prompt`."""
+    it: the first message says which. The doctrine arrives as written, worker-only spans and their markers included:
+    the cut is the Conductor's alone. Same record and refusals as :func:`compose_quick_worker_prompt`."""
     body, body_sha, body_path = agent_body(agent)
     path = Path(source) if source else CAST_SOURCE
     doctrine, applied, doctrine_sha, skipped, drift = adapt(path, CAST_OVERRIDES, what='worker')
@@ -794,14 +826,14 @@ def compose_cast_worker_prompt(agent: str, *, strict: bool = False, source: Path
 #   id=seat-prompt@compose_conductor_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The Claude Conductor system prompt (role policy replace): preamble · conductor agent body · agents/AGENTS.md with worker-only sections stripped by exact heading and OpenCode-only passages replaced · deduplicated native CONDUCTOR runtime · context binding. Missing or repeated strip/override anchors skip with a loud DOCTRINE DRIFT warning.,
+#   comment=The Claude Conductor system prompt (role policy replace): preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and OpenCode-only passages replaced · deduplicated native CONDUCTOR runtime · context binding. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
 # ]
 def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                              agent_source: Path | None = None) -> dict:
     """The whole system prompt of a Claude Code Conductor (``oc_launch``; role ``conductor``, policy ``replace``).
     The OpenCode equivalent is the ``conductor`` agent body, which replaces OpenCode's coding prompt, followed by
-    ``~/AGENTS.md``. The doctrine here is the one ``agents/AGENTS.md`` with its seven worker-only sections stripped
-    (:data:`CONDUCTOR_OMIT_SECTIONS`) and the one surviving cast override applied (:data:`CONDUCTOR_CAST_OVERRIDES`).
+    ``~/AGENTS.md``. The doctrine here is the one ``agents/AGENTS.md`` with its marked worker-only spans removed
+    (:func:`strip_worker_only_spans`) and the one surviving cast override applied (:data:`CONDUCTOR_CAST_OVERRIDES`).
     Same record and refusals as :func:`compose_quick_worker_prompt`; ``source`` / ``agent_source`` substitute the two
     doctrine files (tests). The Conductor's own id is never in it: it is bound into the registry."""
     body_path = Path(agent_source) if agent_source else AGENT_DIR / f'{CONDUCTOR_AGENT}.md'
@@ -811,7 +843,7 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
                                                     prefix='conductor:')
     path = Path(source) if source else CAST_SOURCE
     doctrine, doctrine_applied, doctrine_sha, doctrine_skipped, doctrine_drift = adapt(
-        path, CONDUCTOR_CAST_OVERRIDES, what='worker', omit=CONDUCTOR_OMIT_SECTIONS)
+        path, CONDUCTOR_CAST_OVERRIDES, what='worker', strip_worker_only=True)
     return assemble(kind='conductor', agent=CONDUCTOR_AGENT, parts=[CONDUCTOR_PREAMBLE, body.strip(), doctrine],
                     runtime=NATIVE_CONDUCTOR_RUNTIME, overrides=applied + doctrine_applied, strict=strict,
                     markers=CONDUCTOR_RESIDUAL_MARKERS, drifted=skipped + doctrine_skipped,
@@ -824,15 +856,15 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
 #   id=seat-prompt@compose_agy_conductor_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The native Antigravity Conductor systemPrompt.append overlay: concise coding-persona override preamble · conductor agent body · agents/AGENTS.md with worker-only sections stripped by exact heading and Antigravity overrides applied · deduplicated Antigravity CONDUCTOR runtime. Missing or repeated strip/override anchors skip with a loud DOCTRINE DRIFT warning.,
+#   comment=The native Antigravity Conductor systemPrompt.append overlay: concise coding-persona override preamble · conductor agent body · agents/AGENTS.md with the worker-only spans marked in the doctrine itself removed (strip_worker_only_spans) and Antigravity overrides applied · deduplicated Antigravity CONDUCTOR runtime. A malformed marker or a missing or repeated override anchor skips with a loud DOCTRINE DRIFT warning.,
 # ]
 def compose_agy_conductor_prompt(*, strict: bool = False, source: Path | None = None,
                                  agent_source: Path | None = None) -> dict:
     """The ``systemPrompt.append`` overlay of a native Antigravity Conductor (``oc_launch``; host ``role: worker``,
     labels ``standing_role: conductor`` + ``result_required: 'false'``, never reusing ``kind``).
 
-    Reuses ``agents/agent/conductor.md``, the one ``agents/AGENTS.md`` with its seven worker-only sections stripped
-    (:data:`CONDUCTOR_OMIT_SECTIONS`) and the one surviving Antigravity cast override applied
+    Reuses ``agents/agent/conductor.md``, the one ``agents/AGENTS.md`` with its marked worker-only spans removed
+    (:func:`strip_worker_only_spans`) and the one surviving Antigravity cast override applied
     (:data:`AGY_CONDUCTOR_CAST_OVERRIDES`), the shared body overrides and the Conductor dispatch/message doctrine, so
     one doctrine serves both Claude Code and Antigravity. Because Antigravity exposes only ``systemPrompt.append``
     (no replace mode), the preamble explicitly overrides the built-in coding persona by instruction. Returns the same
@@ -844,7 +876,7 @@ def compose_agy_conductor_prompt(*, strict: bool = False, source: Path | None = 
                                                     path=body_path, prefix='conductor:')
     path = Path(source) if source else CAST_SOURCE
     doctrine, doctrine_applied, doctrine_sha, doctrine_skipped, doctrine_drift = adapt(
-        path, AGY_CONDUCTOR_CAST_OVERRIDES, what='Antigravity worker', omit=CONDUCTOR_OMIT_SECTIONS)
+        path, AGY_CONDUCTOR_CAST_OVERRIDES, what='Antigravity worker', strip_worker_only=True)
     adapted_body = SEPARATOR.join(p.strip() for p in (AGY_CONDUCTOR_PREAMBLE, body.strip(), doctrine) if p and p.strip())
     all_drift = drift + doctrine_drift
     warnings = list(all_drift) + residual_opencode_warnings(adapted_body, CONDUCTOR_RESIDUAL_MARKERS)

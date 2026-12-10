@@ -46,13 +46,14 @@ CONTROLS = {"claude": ("CLAUDE_CODE_SESSION_ID",),
 
 CHECKS = {
     "claude": ("session_lists", "namespace_literals", "cli_flags"),
-    "antigravity": ("namespace_literals", "cli_flags", "login_shape"),
+    "antigravity": ("namespace_literals", "cli_flags", "login_shape", "delivery_literals"),
 }
 REQUIRED = {
     "session_lists": True,
     "namespace_literals": True,
     "cli_flags": True,    # P5 §6.3: required from V4, when the inventory carries each launch flag.
     "login_shape": True,
+    "delivery_literals": True,
 }
 
 NAME_BYTES = re.compile(rb'"([A-Z][A-Z0-9_]+)"')
@@ -281,6 +282,21 @@ def cli_flags(runtime: str, data: bytes, inventory, *, binary_path: Path | None 
             "coverage": f"{len(flags)} flag(s) checked as byte literals; {bare} matched by bare name only"}
 
 
+# @beacon[
+#   id=native-check@delivery_literals,
+#   slice_labels=opc-runtime-compat,
+#   kind=ast,
+#   comment=Check the six Antigravity delivery literals in already-read binary bytes; each absent literal becomes a named missing verdict item without launching agy or gating work.,
+# ]
+def delivery_literals(data: bytes, inventory) -> dict:
+    """Check the declared delivery literals, not native behavior; never executes the artifact."""
+    literals = sorted(inventory.names("antigravity", "delivery_literal", "consumed"))
+    found = [{"surface": "delivery_literal", "name": literal, "change": "missing", "evidence": "embedded"}
+             for literal in literals if literal.encode("utf-8") not in data]
+    return {"state": "found" if found else "ok", "found": found,
+            "coverage": f"{len(literals)} delivery literal(s) checked as byte literals"}
+
+
 def check_login_shape(path: Path) -> dict:
     """§6.3 `login_shape`: `antigravity.check_login_structure` bound to this artifact; never spawns `agy`."""
     try:
@@ -401,12 +417,13 @@ def _retain(root: Path, runtime: str) -> None:
 #   id=native-check@run,
 #   slice_labels=opc-runtime-compat,
 #   kind=ast,
-#   comment=Runs one runtime's checks on one artifact and writes its verdict, then its names file by rename; unavailable is never ok; nothing is refused,
+#   comment=Runs one runtime's checks on one artifact, including Antigravity's six delivery literals from the same binary bytes, and writes its verdict and names file by rename; unavailable is never ok; nothing is refused.,
 # ]
 def run(runtime: str, path, *, version=None, mode="static", checks=None, state_root=None, inventory=None,
         companion_commit=None, before_finish=None, session_list_extractor=None) -> dict:
     """Run `checks` (default: all of the runtime's) on exactly `path` and write its verdict.
 
+    Antigravity's delivery check reuses the binary bytes and the inventory's consumed literal names.
     → the verdict dict; or `{"aborted": "changed", "sha12": ...}` when the artifact changed while it was read, in
     which case nothing at all was written for the old hash. An unknown runtime or check id raises ValueError before
     the artifact is read.
@@ -444,6 +461,8 @@ def run(runtime: str, path, *, version=None, mode="static", checks=None, state_r
             result = namespace_literals(runtime, data, surface, root, sha12, session_names)
         elif ident == "cli_flags":
             result = cli_flags(runtime, data, surface, binary_path=resolved)
+        elif ident == "delivery_literals":
+            result = delivery_literals(data, surface)
         else:
             result = check_login_shape(resolved)
         results.append({"id": ident, "required": REQUIRED[ident], **result})

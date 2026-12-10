@@ -236,9 +236,9 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@step,
-    #   slice_labels=opc-engine,opc-host-callers,opc-program-core,
+    #   slice_labels=opc-engine,opc-host-callers,opc-program-core,opc-data-map,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and A1 failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes.,
+    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -893,7 +893,7 @@ class Meta:
     #   id=engine-meta@_forgotten_outside_history,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=E7O4O0 §2.6/§3.3: a session the step finds gone (OpenCode's 404, Claude's tombstone) is forgotten; when History's own record shows it pruned, that record's fact is the forgetting (session.forgotten with decider history, from the hourly History read), so nothing is recorded here; with no such record (deleted outside History) session.forgotten is recorded now with decider unknown. History unread: nothing recorded, named.,
+    #   comment=Record session.forgotten when a step finds a session gone (OpenCode 404, Claude tombstone) outside History: if History's archive shows it pruned, the hourly History read records decider history and nothing is written here; otherwise records session.forgotten now with decider unknown. Leaves unrecorded and named when History is unread.,
     # ]
     def _forgotten_outside_history(self, sid: str, row: dict, who: dict, plan: "_Plan", now: float,
                                    report: dict) -> None:
@@ -919,7 +919,7 @@ class Meta:
     #   id=engine-meta@_history_facts,
     #   slice_labels=opc-program-core,opc-history,
     #   kind=ast,
-    #   comment=E7O4O0 §3.3's History facts, read hourly from History's own archive past a cursor (meta_cursors history.facts, ms; the first read starts now, replaying nothing): session.captured for each session filed under a program whose capture moved (archived_at), session.forgotten for each pruned one with its typed decider history (ref its pruned_at). Read-only on History; an unread archive is a named error and moves nothing.,
+    #   comment=Read History facts hourly past meta_cursors history.facts (ms; first read starts now, replaying nothing): emits session.captured when a program session's capture moved (archived_at) and session.forgotten with typed decider history (ref pruned_at) for pruned sessions. Read-only on History; an unread archive is named and advances no cursor.,
     # ]
     def _history_facts(self, now: float, report: dict) -> None:
         """The facts History alone holds (§3.3 of [ap:E7O4O0]): a conversation captured (its archive written again) and
@@ -958,7 +958,7 @@ class Meta:
     #   id=engine-meta@_parked,
     #   slice_labels=opc-program-core,opc-opencode-sessions,
     #   kind=ast,
-    #   comment=Ledger BTDR9K CF-06 (E7O4O0 §2.5): an OpenCode session whose update time advanced while it was idle, with no new history input and no turn to end, is read from the card its writer has just written this pass (its inbox read first, P3 Y1I5DT E2.1): a parked input (the Manager App's queued send, resume=False) or other own work makes it waiting, so its next change is read as a turn end; otherwise nothing changes. No read of its own and no event: no turn ended.,
+    #   comment=Inspect an idle OpenCode session whose update time advanced with no new history input and no turn end, reading the card written this pass (inbox read first): a parked input (queued send with resume=False) or other own work sets waiting so its next change reads as a turn end; otherwise unchanged with no event emitted.,
     # ]
     def _parked(self, row: dict, now: float) -> None:
         """An idle OpenCode session updated since Meta last saw it (CF-06 of the Ledger [ap:BTDR9K]), read from the card
@@ -1138,7 +1138,7 @@ class Meta:
 
     # @beacon[
     #   id=engine-meta@_holds,
-    #   slice_labels=opc-room-api,opc-engine,
+    #   slice_labels=opc-engine,
     #   kind=ast,
     #   comment=Read standing holders from the attached Seats object using its current declared role names on every call. Minimal holder-only readers use the TOML names dynamically; no Seats import, fallback vocabulary or independent holder policy.,
     # ]
@@ -1321,7 +1321,7 @@ class Meta:
     #   id=engine-meta@_read_children,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=Discover direct root children whose own AP the stored record kinds type as socket (piece 6 of 7R7RDY, E7O4O0 §2.3 item 8; one read of meta_records for the listing), else, for an AP not typed yet, kinds.classify's one-time judgment in memory, as initially dispatched legs; a tag or title word in the name decides only when no kind can be read at all (the #prog-result tag, for that pass). Indexed rows keep their status; the keeper's infer callback types absent APs in the same loop. Not recursive nested-socket discovery; title status words never establish completion.,
+    #   comment=Discover direct root children whose own AP is typed socket in meta_records (one table read per listing), else judge untyped APs in memory via kinds.classify (falling back to #prog-result only when kinds are unreadable) as initially dispatched legs. Indexed rows keep their status; the keeper's infer callback persists untyped APs in the same loop. Not recursive nested-socket discovery; title status words never establish completion.,
     # ]
     def _read_children(self, handle: str, out: "_Plan", now: float, *, announce: bool = True,
                        every: bool = False, infer=None) -> None:
@@ -1429,7 +1429,7 @@ class Meta:
     #   id=engine-meta@_judge_landing,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=One socket note's attributed landing (E7O4O0 §3.2), shared by the step's socket read, a cold socket read and the fresh program read: status and heading by the marker headings, the landing marks and the note revision, and the episode the newest landing belongs to (named by its own header; else the one recorded for the same marker; else the socket's current episode, observed). A landing of an earlier episode (another session, or an input before the current assignment) reads running once a session started.,
+    #   comment=Judge one socket note's attributed landing (shared by Meta.step, cold socket reads, and fresh program reads): computes status and heading from marker headings, landing marks, and note revision, and attributes the newest landing to its named header episode, else the recorded episode for that marker, else the socket's current episode (observed). An earlier episode's landing reads running once a new session started.,
     # ]
     def _judge_landing(self, found: dict, on, leg: dict | None = None) -> dict:
         """A socket read's leg fields: ``status`` and ``heading`` (``rules.leg_status`` over its marker headings), its
@@ -1744,7 +1744,7 @@ class Meta:
     #   id=engine-meta@Meta.claims,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=E7O4O0 §3.3's claims for many sessions at once, read-only: index rows, Seats' holders, the seat-base map (the last one read when unreadable, E1.4), and the Switchboard owner's batch watch counts, each read once. Claims are a standing tenure, a registered base or an armed watch; every claim reads admitted False (admit_holds asks the owner for tenure and base).,
+    #   comment=Read-only batch claims for many sessions at once: reads index rows, Seats' holders, the seat-base map (falling back to the last readable copy when unreadable), and Switchboard's owned watch counts once each. Claims cover standing tenures, registered bases, and armed watches; every claim reads admitted False (admit_holds handles tenure and base holds).,
     # ]
     def claims(self, ids) -> dict[str, list[dict]]:
         """The claims (§3.3 of [ap:E7O4O0]) each of ``ids`` carries that Program Core can read, ``{id: [claim]}`` in
@@ -1782,7 +1782,7 @@ class Meta:
     #   id=engine-meta@Meta.admit_holds,
     #   slice_labels=opc-program-core,
     #   kind=ast,
-    #   comment=P3 E1.5's hold step after Meta.step, inert until hold is advertised. Compare tenure and registered-base claims with stored holds; ask seat_turn once per admit/release, with keeper attribution for recorded endings. Record existing hold.* events and the step cursor, then feed remembered two-pass hold_orphaned causes through the watch queue's program_core intake. An unreadable base map changes nothing for bases.,
+    #   comment=Run the hold-reconciliation step after Meta.step (checking host hold advertisement first; no-op against hosts that do not advertise hold): compares tenure and registered-base claims against stored holds, calls seat_turn once per admit/release with keeper attribution for recorded endings, emits hold.* events and step cursor, and routes two-pass hold_orphaned causes into the watch queue's program_core intake.,
     # ]
     def admit_holds(self, now: float | None = None) -> dict:
         """The hold step (P3 [ap:Y1I5DT] E1.5) → ``{did, errors}``. Does nothing while no host lists ``hold``. Claims
@@ -2857,7 +2857,7 @@ def _closed(row: dict | None) -> bool:
 #   id=engine-meta@_close_fact,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=session.closed's proof and typed decider from the card that proved the close (E7O4O0 §3.3, P3 §4.4): the owner's own facts as the row states them, and the decider its card/1 records on its close carried unchanged, all three keys (a decider without attested is carried attested false; one that does not type is unknown), else the collector when Claude's typed close_reason is collected, else unknown. Never read from prose.,
+#   comment=Extract session.closed proof and typed decider from the closing card: carries the owner's facts and the card's recorded close decider (three keys; absent attested becomes false; non-typing deciders become unknown), else decider collector when Claude's typed close_reason is collected, else unknown. Never reads prose.,
 # ]
 def _close_fact(row: dict) -> dict:
     """``session.closed``'s fields: ``proof`` (the row's owner facts) and ``decider`` (``holds.decider``): the decider
@@ -2954,7 +2954,7 @@ def _record_kind(child: dict, program: str, known: str | None, *, judge: bool) -
 #   id=engine-meta@_socket_legs,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Piece 6 of 7R7RDY for the views: the index's leg rows less those whose page a stored record kind types as something other than socket (a retype, a page indexed by an earlier title rule), one meta_records read per call. A row with no stored kind stays (records doctrine: no stored answer, the caller's own reading), so a deleted page never typed, such as IXYTQC, is still listed.,
+#   comment=Filter indexed leg rows for Meta views by excluding pages whose stored record kind in meta_records is not socket (e.g. retyped or legacy title-indexed pages; one meta_records read per call). Rows with no stored kind remain listed so untyped or deleted sockets stay visible.,
 # ]
 def _socket_legs(store: Store, legs) -> list[dict]:
     """The index's legs that stored kinds do not contradict (§2.3 item 8 of [ap:E7O4O0]): a row whose AP the durable

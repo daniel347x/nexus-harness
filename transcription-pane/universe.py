@@ -24,7 +24,7 @@ from showcase import Showcase
 
 # @beacon[
 #   id=opc-pane@session_key,
-#   slice_labels=opc-pane,opc-programs,opc-room-api,
+#   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
 #   comment=Canonical three-runtime session keys from native IDs or already canonical keys; excludes empty prefixes and session pin keys.,
 # ]
