@@ -191,11 +191,13 @@ def test_cutover_terminal_runs_prove_cardless_desk_seats_idle(legacy, monkeypatc
     assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
 
 
-@pytest.mark.parametrize("backend", ["claude", "opencode"])
+@pytest.mark.parametrize("backend,phase", [
+    ("claude", "done"), ("claude", "cardless"), ("opencode", "done"), ("opencode", "attention"),
+])
 @pytest.mark.parametrize("kind", ["desk", "proxy"])
-def test_cutover_idle_desk_seats_need_no_run_when_completion_is_proved(legacy, monkeypatch, backend, kind):
+def test_cutover_idle_desk_seats_need_no_run_when_completion_is_proved(legacy, monkeypatch, backend, phase, kind):
     desk, cfg, _, _ = legacy
-    runtime_desk_seat(desk.store, backend, kind)
+    runtime_desk_seat(desk.store, backend, kind, phase=phase)
     (Path(cfg["state_dir"]) / "desk/runs" / RUN / "run.json").unlink()
     monkeypatch.setattr(migrate, "_unit_census", lambda: [])
     monkeypatch.setattr(migrate, "_proc_census", lambda: [])
@@ -236,7 +238,7 @@ def test_cutover_active_runtime_desk_seats_block_without_mutation(legacy, monkey
             run.pop("proxy_session", None)
         if reason == "additional running run":
             # A terminal witness in the original run must never outweigh a second live run.
-            write(run_path.with_name("run.json"), {**run, "state": "finished"})
+            write(run_path, {**run, "state": "finished"})
             run_path = run_path.parent.parent / "DK-another-run/run.json"
     elif reason.startswith("unproved "):
         row["facts"].pop("card1", None)
@@ -262,40 +264,68 @@ def test_cutover_active_runtime_desk_seats_block_without_mutation(legacy, monkey
     assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == status and path.exists()
 
 
-def runtime_meta_seat(store, backend, cohort, *, archived=False, state=None):
+def runtime_meta_seat(store, backend, cohort, *, archived=False, state=None, traits=None):
     """Use the runtime adapters and ownership projection that actually populate Meta, including pre-stamp Managers."""
-    from engine.meta import _claude_row, _opencode_row, _own, index, rules
-    sid = SESSION if backend == "claude" else "ses_manager_census"
+    import session_card
+    from engine.meta import _claude_row, _opencode_row, _antigravity_row, _own, index, rules
+    sid = {"claude": SESSION, "opencode": "ses_manager_census", "antigravity": "agy-manager-census"}[backend]
     kind = {"unstamped": None, "manager": "manager", "manager_fork": "manager_fork",
-            "legacy_fork": "fork", "facts_fork": "fork", "ordinary_fork": "fork",
-            "place_manager": None, "place_fork": None, "place_forklift": None}[cohort]
-    labels = {"last_input": "input-step-4"}
+             "legacy_fork": "fork", "facts_fork": "fork", "ordinary_fork": "fork",
+             "unstamped_unplaced": None, "unstamped_role_only": None, "unstamped_agent_only": None,
+             "worker": "worker", "helper": "helper", "conductor": "conductor",
+             "place_manager": None, "place_fork": None, "place_forklift": None}[cohort]
+    manager = cohort == "manager" or cohort.startswith("unstamped")
+    labels = {"last_input": "input-step-4", "manager_session": "401"}
+    if manager:
+        labels.update(lifetime_class="manager", result_required="false")
     if kind is not None:
         labels["kind"] = kind
     if cohort in ("legacy_fork", "ordinary_fork"):
         labels["fork_source"] = "manager" if cohort == "legacy_fork" else "conductor"
-    manager = cohort in ("manager", "unstamped")
+    if cohort in ("ordinary_fork", "conductor"):
+        labels["program"] = "[ap:OTHER1]"
+    labels.update(traits or {})
+    host_relationships = {"program": labels.get("program"), "socket": labels.get("socket"),
+                          "parent": labels.get("parent_seat")}
+    if backend != "opencode" and labels.get("conductor_sid"):
+        labels["conductor_id"] = labels["conductor_sid"]
+    role = "Manager" if manager and cohort != "unstamped_agent_only" else "conductor" if cohort == "conductor" else "worker"
+    agent = None if cohort == "unstamped_role_only" else "manager" if manager else "quick-sol61-xhigh"
     if backend == "claude":
-        row = _claude_row({"id": sid, "role": "Manager" if manager else "worker",
-                           "agent": "manager" if manager else "quick-sol61-xhigh", "labels": labels,
-                           "created": NOW/1000-3600, "last_input_uuid": "input-step-4",
-                           "archived": archived})
-    else:
-        row = _opencode_row({"id": sid, "agent": "manager" if manager else "quick-sol61-xhigh",
-                             "metadata": labels, "time": {"created": NOW-3600000}}, set())
+        row = _claude_row({"id": sid, "role": role, "agent": agent, "labels": labels, **host_relationships,
+                            "created": NOW/1000-3600, "last_input_uuid": "input-step-4",
+                            "archived": archived})
+    elif backend == "opencode":
+        row = _opencode_row({"id": sid, "agent": agent,
+                              "metadata": labels, "time": {"created": NOW-3600000}}, set())
         row["archived"] = int(archived)  # The index's archival column, independent of any lifecycle card.
-    owner = rules.Owner("manager", "401") if cohort != "ordinary_fork" else rules.Owner("program", "[ap:OTHER1]")
-    row = _own(row, owner)
+    else:
+        card = session_card.card(
+            id=sid, runtime="neon", native_id="native-manager-census", lifetime_class="manager" if manager else "job",
+            identity={"role": role, "agent": agent}, labels=labels, process={"state": "absent"},
+            turn={"state": "idle"}, episode={"state": "closed", "outcome": "succeeded"},
+            work={"coverage": "complete", "running": 0, "pending_inputs": 0, "wake": "none", "native_idle": True},
+            close={"state": "closed"}, store={"kind": "host_neon", "identity": "census-fixture"})
+        row = _antigravity_row({"id": sid, "role": role, "agent": agent, "labels": labels, **host_relationships,
+                               "created": NOW/1000-3600, "last_input_uuid": "input-step-4", "archived": archived,
+                               "native_session_id": "native-manager-census", "occupied": False,
+                               "card1": card, "version": 1, "card_version": 1, "card_pending": False})
+    row = _own(row, rules.RunningOwners([row["facts"]]).owner(sid))
     if cohort.startswith("place_"):
         row["place"] = {"place_manager": "MANAGER", "place_fork": "FORK",
                         "place_forklift": "FORKLIFT"}[cohort]
     elif cohort == "facts_fork":
         row["facts"]["fork_source"] = "manager"
         row["place"] = "UNPLACED"
-    elif cohort == "unstamped":
-        assert row["kind"] is None and rules.is_manager(row["facts"])
-        # Prove that facts still identify an old Manager whose place has not yet been projected.
-        row["place"] = None
+    elif cohort.startswith("unstamped") and not traits:
+        assert row["kind"] is None
+        if backend == "antigravity":
+            assert not rules.is_manager(row["facts"]) and row["place"] == "QUICK_JOB"
+            if cohort == "unstamped_unplaced":
+                row["place"] = "UNPLACED"  # An older index may not have projected ownership yet.
+        else:
+            assert rules.is_manager(row["facts"])
+            row["place"] = None  # Prove that stored facts still identify an unprojected old Manager.
     if state is not None:
         row["state"] = state
     index.ensure(store)
@@ -304,16 +334,20 @@ def runtime_meta_seat(store, backend, cohort, *, archived=False, state=None):
     return index.session(store, sid)
 
 
-@pytest.mark.parametrize("backend", ["claude", "opencode"])
-@pytest.mark.parametrize("cohort", ["manager", "unstamped", "manager_fork", "legacy_fork", "facts_fork",
-                                    "place_manager", "place_fork", "place_forklift"])
+@pytest.mark.parametrize("backend,cohort", [
+    (backend, cohort) for backend in ("claude", "opencode", "antigravity")
+    for cohort in ("manager", "unstamped", "manager_fork", "legacy_fork", "facts_fork",
+                   "place_manager", "place_fork", "place_forklift")
+] + [("antigravity", cohort) for cohort in ("unstamped_unplaced", "unstamped_role_only", "unstamped_agent_only")])
 def test_cutover_runtime_manager_cohorts_require_exact_transition_witness(legacy, monkeypatch, backend, cohort):
     desk, cfg, _, path = legacy
     row = runtime_meta_seat(desk.store, backend, cohort, state="closed")
     monkeypatch.setenv("OPENCODE_SESSION_ID", row["id"])
     monkeypatch.setattr(migrate, "_unit_census", lambda: [])
     monkeypatch.setattr(migrate, "_proc_census", lambda: [])
-    before = snapshot_db(desk)
+    state, repo = Path(cfg["state_dir"]), Path(cfg["nexus_data"])
+    before = snapshot_db(desk, all_tables=True)
+    files, head, status = (snapshot_files(state), snapshot_files(repo)), git(repo, "rev-parse", "HEAD"), git(repo, "status", "--porcelain")
     witness = manager_witness(row)
     stale = deepcopy(witness)
     stale[row["id"]]["last_input"] = "previous-input"
@@ -322,7 +356,9 @@ def test_cutover_runtime_manager_cohorts_require_exact_transition_witness(legacy
     for transitions in ({}, stale, pinned):
         with pytest.raises(CutoverBlocked, match="manager_seats"):
             import_legacy(desk.store, {**cfg, "desk_manager_transitions": transitions}, flip=True, now_ms=NOW)
-        assert snapshot_db(desk) == before and path.exists()
+        assert snapshot_db(desk, all_tables=True) == before and path.exists()
+        assert (snapshot_files(state), snapshot_files(repo)) == files
+        assert git(repo, "rev-parse", "HEAD") == head and git(repo, "status", "--porcelain") == status
     dry = import_legacy(desk.store, {**cfg, "desk_manager_transitions": witness}, dry_run=True, now_ms=NOW)
     assert dry.preflight["manager_seats"] == []
     assert dry.preflight["transitioned_managers"] == [row["id"]]
@@ -330,8 +366,8 @@ def test_cutover_runtime_manager_cohorts_require_exact_transition_witness(legacy
     assert result.phase == "live" and not path.exists()
 
 
-@pytest.mark.parametrize("backend", ["claude", "opencode"])
-@pytest.mark.parametrize("kind", ["desk", "manager", "manager_fork"])
+@pytest.mark.parametrize("backend", ["claude", "opencode", "antigravity"])
+@pytest.mark.parametrize("kind", ["desk", "manager", "unstamped", "manager_fork"])
 def test_cutover_cardless_archived_runtime_rows_never_block(legacy, monkeypatch, backend, kind):
     from engine.meta import index
     desk, cfg, _, _ = legacy
@@ -353,11 +389,29 @@ def test_cutover_cardless_archived_runtime_rows_never_block(legacy, monkeypatch,
     assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
 
 
-@pytest.mark.parametrize("backend", ["claude", "opencode"])
-def test_cutover_ordinary_program_forks_are_not_manager_seats(legacy, backend):
-    desk, _, _, _ = legacy
-    runtime_meta_seat(desk.store, backend, "ordinary_fork")
+@pytest.mark.parametrize("backend", ["claude", "opencode", "antigravity"])
+@pytest.mark.parametrize("cohort", ["ordinary_fork", "worker", "helper", "conductor"])
+def test_cutover_ordinary_program_forks_are_not_manager_seats(legacy, monkeypatch, backend, cohort):
+    desk, cfg, _, _ = legacy
+    runtime_meta_seat(desk.store, backend, cohort)
     assert migrate._seat_census(desk.store)["manager_seats"] == []
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
+
+
+@pytest.mark.parametrize("traits", [
+    {"program": "[ap:OTHER1]"}, {"conductor_sid": "agy-conductor"},
+    {"socket": "[ap:SOCKET1]", "seat_role": "helper"},
+    {"program": "[ap:OTHER1]", "fork_source": "conductor", "forked_from": "agy-conductor"},
+])
+def test_cutover_neon_nonmanager_traits_override_unstamped_identity(legacy, monkeypatch, traits):
+    desk, cfg, _, _ = legacy
+    runtime_meta_seat(desk.store, "antigravity", "unstamped", traits=traits)
+    assert migrate._seat_census(desk.store)["manager_seats"] == []
+    monkeypatch.setattr(migrate, "_unit_census", lambda: [])
+    monkeypatch.setattr(migrate, "_proc_census", lambda: [])
+    assert import_legacy(desk.store, cfg, flip=True, now_ms=NOW).phase == "live"
 
 
 @pytest.mark.parametrize("kind,state,key", [

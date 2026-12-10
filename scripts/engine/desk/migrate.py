@@ -135,9 +135,12 @@ def _seat_census(store, *, state=None, manager_transitions=None):
     A missing or stale witness leaves an open/resumable Manager in the blocking cohort.
     Run references override closed/idle proof: a running Desk can resume its closed proxy. An unreadable
     run cannot disprove ownership of any Desk/proxy seat, so those seats remain blocking.
+    Pre-stamp Neon Managers use the shared Manager predicate directly: Meta's older place projection
+    excludes that backend. A role-only card supplies the Manager agent only when the stored agent is absent.
     """
     import session_card
     from ..meta import index, rules
+    from oc_running import is_manager_session
     from published_source import stable_entry
     exists = store.read("SELECT 1 FROM engine_schema WHERE name='meta.index'")
     rows = index.sessions(store) if exists else []
@@ -167,11 +170,16 @@ def _seat_census(store, *, state=None, manager_transitions=None):
         if isinstance(labels, str):
             labels = json.loads(labels)
         kind = labels.get("memory_role") or labels.get("kind") or row.get("kind")
+        identity = _mapping(_mapping(facts.get("card1")).get("identity"))
+        neon_manager = (row.get("backend") == "antigravity" and kind is None
+                        and is_manager_session({**facts, "agent": facts.get("agent") or (
+                            "manager" if identity.get("role") == "Manager" else None)}))
         manager = (kind in ("manager", "manager_fork")
                    or row.get("place") in ("FORK", "FORKLIFT")
                    or (kind == "fork" and (facts.get("fork_source") == "manager"
                                           or labels.get("fork_source") == "manager"))
-                   or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts))))
+                   or (kind is None and (row.get("place") == "MANAGER" or rules.is_manager(facts)))
+                   or neon_manager)
         if kind in ("desk", "proxy"):
             phases = (row.get("phase"), session_card.effective_phase(
                 facts.get("card1"), watched_count=facts.get("watched") or 0))
@@ -776,7 +784,7 @@ def import_from_path(cfg, *, flip=False, dry_run=False):
 #   id=engine-desk@import_legacy,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Offline Desk import with real Meta census excluding archived and proved idle historical Desk/proxy rows while blocking busy live-phase unproved or active-run-owned seats including closed proxies; unreadable runs fail closed. Require input-bound canonical-launcher witnesses for every stamped or unstamped Manager and Manager fork. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
+#   comment=Offline Desk import with real Meta census excluding archived and proved idle historical Desk/proxy rows while blocking busy live-phase unproved or active-run-owned seats including closed proxies; unreadable runs fail closed. Require input-bound canonical-launcher witnesses for stamped and unstamped Claude OpenCode and Neon Managers and Manager forks independent of stale Neon placement. Read-only dry runs report exclusions without self-blocking or locks; staging and flip enforce them under the four-lock protocol. Final Phase 2 rebuilds staged data and witnesses from one frozen generation while preserving store_id; archive and resumable request moves precede the live flip. Fresh file opens resolve S10 aliases on a closed-after-use read-only Seats snapshot; absent tenure schemas stay empty and internal errors propagate. Primary Manager sends remain direct; other roles and malformed routes stay uncertain. Post-live reruns are read-only.,
 # ]
 def import_legacy(store, cfg, *, flip=False, dry_run=False, check_preconditions=True,
                   preflight_checks=None, now_ms=None) -> ImportSummary:
