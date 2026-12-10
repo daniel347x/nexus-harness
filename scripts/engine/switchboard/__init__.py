@@ -20,19 +20,17 @@ names it (§18, §30.6). Before that every watch is mirrored (stage 1) and ``com
 What it hides: its tables (``sb_*``, one store), the journal cursor, the rules file and its closed lists (``rules``,
 ``checks``, ``actions``), the commitments' life, once-only actions, the digest, the mirror node, unit 1's Manager on
 duty's watches (``watches``) now fed by Meta's events, the death signals (``death``) and the timers (the context
-watchdog). Owners are addresses, resolved when they are needed: ``conductor:[ap:P]`` through Meta (a successor in a
-dead Conductor's place), ``manager`` and ``role:…`` through Seats, ``session:‹id›`` (its program's Conductor once it
-can take no input).
+watchdog). Owners are addresses, resolved when they are needed: ``program:[ap:P]`` through Room (never a retired
+Conductor's own session), ``manager`` and ``role:…`` through Seats, ``session:‹id›`` for a genuine non-Conductor.
+Wakes and rings are enqueued on the injected mailbox (``mail``), never a native Door send.
 
 Imports: the Store, the Door, Seats and Meta (§9), never the keeper.
 """
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
-from functools import partial
 
 from workflowy_invocation import missed_since, pass_mark
 
@@ -62,6 +60,23 @@ def _core(handle) -> str | None:
     return commitments.core(handle)
 
 
+def _ap(value) -> str | None:
+    """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
+    core = _core(value)
+    return f"[ap:{core}]" if core else None
+
+
+def _canonical_owner(owner) -> str:
+    """A wake's owner as a Mail recipient: ``conductor:[ap:P]`` is the program's address, ``program:[ap:P]``; every
+    other canonical form is kept as it is."""
+    text = str(owner or "").strip()
+    if text.startswith("conductor:"):
+        rest = text[len("conductor:"):].strip()
+        core = _core(rest)
+        return f"program:[ap:{core}]" if core else ""
+    return text
+
+
 def ensure(store: Store) -> None:
     watches.ensure(store)
     commitments.ensure(store)
@@ -84,7 +99,7 @@ class Switchboard:
     death signals), ``note``/``admission``/``context`` (checks), ``door`` (the mirror's capture door),
     ``sessions_on``/``runner`` (a start)."""
 
-    def __init__(self, store: Store, seats=None, meta=None, *, rules=None, world: dict | None = None):
+    def __init__(self, store: Store, seats=None, meta=None, *, rules=None, world: dict | None = None, mail=None):
         self.store = store
         self.seats = seats
         self.meta = meta
@@ -93,6 +108,8 @@ class Switchboard:
         self.digest = digest.Digest(store, meta)
         self.hang_checked: dict[str, float] = {}
         self.watches = watches.Watches(store, seats, meta)
+        self._mail = None
+        self.mail = mail                 # injected sender: one address, propagated to the watches (Guard 2)
         self.returns = return_lanes.ReturnLanes(self)   # U2's return lanes (contract YTGG90 §6.11)
 
     @classmethod
@@ -102,6 +119,16 @@ class Switchboard:
         store = Store.open()
         seats = Seats(store)
         return cls(store, seats, Meta(store, seats), **kw)
+
+    @property
+    def mail(self):
+        """The mailbox every wake and ring is enqueued on (injected by the keeper; never imported here, Guard 2)."""
+        return self._mail
+
+    @mail.setter
+    def mail(self, value) -> None:
+        self._mail = value
+        self.watches.mail = value
 
     @property
     def rules(self) -> _rules.Rules:
@@ -271,22 +298,30 @@ class Switchboard:
         return sw["opted_in"] and not sw["off"]
 
     def owner_of(self, session: str | None) -> str:
-        """The caller's address (§10): a program's current Conductor → conductor:[ap:P]; a Manager → manager; any
-        other session → session:‹id›."""
+        """The caller's canonical address: a Manager → ``manager``; a program's Conductor → ``program:[ap:P]``; any
+        other session → ``session:‹id›``. A Conductor's hold is read through Room (index_only), never assumed from the
+        registry alone, so a retired Conductor is addressed as its program (or the Manager), never as its own session."""
         if not session:
             return "manager"
         try:
             view = self.meta.session(session)
         except Exception:  # noqa: BLE001 — an unread caller is itself: its own session
             return f"session:{session}"
-        if view.place == "MANAGER":
+        if getattr(view, "place", None) == "MANAGER":
             return "manager"
-        if view.program:
-            try:
-                if (self.meta.program(view.program).conductor or {}).get("session") == session:
-                    return f"conductor:{view.program}"
-            except Exception:  # noqa: BLE001
-                pass
+        program = getattr(view, "program", None)
+        conductor = getattr(view, "place", None) == "CONDUCTOR" or getattr(view, "role", None) == "conductor"
+        if program or conductor:
+            if program:
+                try:
+                    res = watches.room_over(self.store, meta=self.meta, seats=self.seats).holds(
+                        f"program:{program}", session=session, index_only=True)
+                    if (res.get("data") or {}).get("ok") is True:
+                        return f"program:{program}"
+                except Exception:  # noqa: BLE001 — unread authority: a Conductor never falls back to its session
+                    pass
+            if conductor:
+                return f"program:{program}" if program else "manager"
         return f"session:{session}"
 
     # ================================================================== the keeper's step (§15)
@@ -326,7 +361,6 @@ class Switchboard:
         elif last is not None:                             # after every reader took them: a crash replays, never skips
             self._set_cursor("events", last, now)
         part("landings", lambda: self._landings(now))     # held landings whose owner resolves now
-        part("deferred_wakes", lambda: self._deferred_wakes(now))   # pre-Door deferred/crashed wakes (index_only)
         part("returns", lambda: self._returns(now, events, world))   # U2's return lanes (contract YTGG90 §6.11)
         part("timers", lambda: self._timers(now, world))
         part("hang", lambda: self._hang_check(now, world))
@@ -716,149 +750,33 @@ class Switchboard:
     #   id=engine-sb@switchboard_wake,
     #   slice_labels=opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=One wake of an owner resolved via unified _resolve (index_only=True): ResolveStatus.UNKNOWN inserts non-terminal sb_actions state='deferred' with immutable evidence['wake']={text, prepared}, zero engine_once intent and zero digest consumption; terminal non-live finishes failed; LIVE inserts state='intended' with immutable evidence['wake'] and PID+ticks wake_claim before digest.attach, actions.wake and Door.send.,
+    #   comment=One wake of an owner through the injected Mail (Mail.send): conductor:[ap:P] canonicalized to program:[ap:P], a deterministic sb:wake key from rule/event/commitment/program/owner/second, one system wake with wake_landed=False, returning {state:'sent', mail_id, message_id, recipient, receipt:{state}}; never a native Door send, a digest consume, a deferred sb_actions row, or a session wake for a retired Conductor.,
     # ]
     def _wake(self, owner: str, text: str, *, event, program, commitment=None, rule=None, now=None,
               session: str | None = None, again: bool = False, prepared=None) -> dict | None:
-        """One wake of ``owner`` (resolved via ``_resolve``, unless ``session`` already is it), once per cause.
+        """One wake of ``owner`` through the mailbox: one ``Mail.send``, once per its deterministic key.
 
-        Transient ``ResolveStatus.UNKNOWN`` writes a non-terminal ``sb_actions.state='deferred'`` row carrying
-        immutable ``evidence["wake"] = {"text": text, "prepared": prepared}`` with zero ``engine_once`` intent and
-        zero digest consumption; ``_deferred_wakes`` recovers and dispatches it on a later pass.
+        ``session`` and ``prepared`` remain accepted so the U2 return lanes keep calling this one owner; the session
+        no longer decides the address (a retired Conductor is addressed as its program) and the digest no longer
+        attaches (P4 retires its writes). No Mail injected: nothing is sent and nothing native is reached.
         """
         at = time.time() if now is None else now
-        wake_payload = {"text": text, "prepared": prepared}
-        if session is None:
-            res = self._resolve(owner)
-            if res.status == ResolveStatus.UNKNOWN:
-                return actions.defer(
-                    self.store, "wake", event=event, commitment=commitment, rule=rule, program=program,
-                    target=owner,
-                    evidence={"wake": wake_payload, "deferred_why": res.reason, "deferred_since": at},
-                    now=at,
-                )
-            if res.status != ResolveStatus.LIVE or not res.session:
-                row = actions.intend(self.store, "wake", event=event, commitment=commitment, rule=rule,
-                                     program=program, target=owner, now=at)
-                if row is None and again:
-                    row = actions.reopen(self.store, "wake", event=event, commitment=commitment, rule=rule, now=at)
-                if row is None:
-                    return None
-                return actions.finish(
-                    self.store, row, "failed",
-                    evidence={"status": res.status.value, "why": res.reason or f"{owner} resolves to nobody"},
-                    now=at,
-                )
-            session = res.session
-        claim = return_actions._witness(os.getpid()) or {"pid": os.getpid(), "start": -1}
-        ev = {"wake": wake_payload, "wake_claim": claim}
-        row = actions.intend(self.store, "wake", event=event, commitment=commitment, rule=rule, program=program,
-                             target=owner, state="intended", evidence=ev, now=at)
-        if row is None and again:
-            row = actions.reopen(self.store, "wake", event=event, commitment=commitment, rule=rule, now=at)
-            if row is not None:
-                with self.store.write("sb") as tx:
-                    tx.execute("UPDATE sb_actions SET evidence=? WHERE id=? AND state='intended'",
-                               (json.dumps(ev, sort_keys=True), row["id"]))
-                row = {**row, "evidence": ev}
-        if row is None:
+        mail = self.mail
+        if mail is None:
             return None
-        if prepared is None:
-            send_text, taken = self.digest.attach(session, text, program=program)
-        else:
-            send_text, taken = prepared["message"], partial(self.digest.take, prepared["digest_ids"])
-        got = actions.wake(self.store, self.seats.door, row, session, send_text, label=LABEL, now=at)
-        taken((got.get("receipt") or {}).get("state"), row["key"])
-        return got
-
-    # @beacon[
-    #   id=engine-sb@deferred_wakes,
-    #   slice_labels=opc-engine,opc-addressing,
-    #   kind=ast,
-    #   comment=Quiet-system retry and crash recovery for sb_actions wake rows in state IN ('deferred','intended') carrying immutable evidence['wake'] with zero engine_once row: yields to live PID+ticks wake_claim across I/O, recovers dead claimants via atomic SQLite CAS preserving evidence['wake'], keeps any engine_once-present uncertain send strictly query-only, and dispatches once via Door.,
-    # ]
-    def _deferred_wakes(self, now: float) -> list[str]:
-        """Drain deferred and pre-Door crashed wakes on ``Switchboard.step`` with crash-safe ``wake_claim`` CAS."""
-        said: list[str] = []
-        alive_fn = self.world.get("alive")
-        raw_rows = self.store.read(
-            "SELECT * FROM sb_actions WHERE kind='wake' AND would=0 AND state IN ('deferred', 'intended') ORDER BY id"
-        )
-        for raw in raw_rows:
-            raw_ev = raw["evidence"]
-            evidence = json.loads(raw_ev) if raw_ev else None
-            if not isinstance(evidence, dict) or "wake" not in evidence:
-                continue
-            with self.store.once(raw["key"]) as act:
-                if act.intent is not None or act.outcome is not None:
-                    continue   # Door.send already committed engine_once: strictly query-only, NEVER replay
-            if raw["state"] == "intended":
-                claim = evidence.get("wake_claim")
-                if claim is not None and return_actions.claimant_alive(claim, alive=alive_fn) is not False:
-                    continue   # live overlapping drain owns it across I/O
-            res = self._resolve(raw["target"])
-            if res.status == ResolveStatus.UNKNOWN:
-                if raw["state"] == "deferred":
-                    continue   # no-op: zero DB write churn while still unknown
-                new_ev = {k: v for k, v in evidence.items() if k != "wake_claim"}
-                new_ev["deferred_why"] = res.reason
-                new_ev.setdefault("deferred_since", now)
-                with self.store.write("sb") as tx:
-                    tx.execute(
-                        "UPDATE sb_actions SET state='deferred', evidence=? "
-                        "WHERE id=? AND state=? AND COALESCE(evidence,'')=?",
-                        (json.dumps(new_ev, sort_keys=True), raw["id"], raw["state"], raw_ev or ""),
-                    )
-                continue
-            if res.status != ResolveStatus.LIVE or not res.session:
-                fin_ev = {"status": res.status.value, "why": res.reason or f"{raw['target']} resolves to nobody"}
-                with self.store.write("sb") as tx:
-                    changed = tx.execute(
-                        "UPDATE sb_actions SET state='failed', done_at=?, receipt=NULL, evidence=? "
-                        "WHERE id=? AND state=? AND COALESCE(evidence,'')=?",
-                        (now, json.dumps(fin_ev), raw["id"], raw["state"], raw_ev or ""),
-                    ).rowcount
-                    if changed:
-                        tx.event("action.done", at=now, program=raw["program"], session=raw["target"],
-                                 subject=raw["key"], action=raw["kind"], state="failed", would=False,
-                                 commitment=raw["commitment"], rule=raw["rule"], receipt=None, evidence=fin_ev)
-                if changed:
-                    said.append(f"{raw['key']}: deferred wake failed ({res.status.value}: {fin_ev['why']})")
-                continue
-            mine = return_actions._witness(os.getpid()) or {"pid": os.getpid(), "start": -1}
-            claimed_row = None
-            with self.store.write("sb") as tx:
-                cur = tx.execute("SELECT * FROM sb_actions WHERE id=?", (raw["id"],)).fetchone()
-                if cur is None or cur["state"] != raw["state"] or (cur["evidence"] or "") != (raw_ev or ""):
-                    continue
-                cur_ev = json.loads(cur["evidence"]) if cur["evidence"] else {}
-                if "wake" not in cur_ev:
-                    continue
-                new_ev = {**cur_ev, "wake_claim": mine}   # preserves cur_ev["wake"] unchanged
-                changed = tx.execute(
-                    "UPDATE sb_actions SET state='intended', intended_at=?, evidence=? "
-                    "WHERE id=? AND state=? AND COALESCE(evidence,'')=?",
-                    (now, json.dumps(new_ev, sort_keys=True), raw["id"], raw["state"], raw_ev or ""),
-                ).rowcount
-                if changed != 1:
-                    continue
-                claimed_row = actions._view(tx.execute("SELECT * FROM sb_actions WHERE id=?", (raw["id"],)).fetchone())
-            if claimed_row is None:
-                continue
-            with self.store.once(claimed_row["key"]) as act:
-                if act.intent is not None or act.outcome is not None:
-                    continue
-            wake_data = (claimed_row.get("evidence") or {}).get("wake") or {}
-            text = wake_data.get("text") or ""
-            prepared = wake_data.get("prepared")
-            if prepared is None:
-                send_text, taken = self.digest.attach(res.session, text, program=claimed_row.get("program"))
-            else:
-                send_text, taken = prepared["message"], partial(self.digest.take, prepared["digest_ids"])
-            got = actions.wake(self.store, self.seats.door, claimed_row, res.session, send_text, label=LABEL, now=now)
-            taken((got.get("receipt") or {}).get("state"), claimed_row["key"])
-            said.append(f"{claimed_row['key']}: deferred wake → {got['state']} ({res.session})")
-        return said
+        mail.require_live()
+        recipient = _canonical_owner(owner)
+        if not recipient:
+            return None
+        prog = _ap(program)
+        body = " ".join(str(text or "").split())
+        key = (f"sb:wake:{rule or 'rule'}:{event if event is not None else 'ev'}:{commitment or 'c'}:"
+               f"{program or recipient}:{int(at)}")
+        row = mail.send(key=key, kind="wake", when="now", sender="engine", recipient=recipient, program=prog,
+                        body=body, authority="system", sender_actor="engine", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
+        return {"state": "sent", "mail_id": f"M-{row['id']}", "message_id": row["id"], "recipient": recipient,
+                "receipt": {"state": row.get("state")}}
 
     # @beacon[
     #   id=engine-sb@switchboard_resolve,

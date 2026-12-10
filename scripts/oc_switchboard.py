@@ -77,21 +77,6 @@ def run_verb(argv) -> tuple[int, str]:
     return done.returncode, (done.stdout or "").strip() or (done.stderr or "").strip()
 
 
-def _claims_authority(request) -> str | None:
-    """Why a note request is not a quiet note at all (contract §6.7: Dan's words and rulings take the existing
-    immediate send, never filed as its substitute): its supplied sender label claims Dan, or its text's label head is
-    Dan's words or a ruling. None: a note. Read off the steer's own label grammar, never a prose guess."""
-    import oc_steer
-    sender = (request.get("sender") or {}) if isinstance(request, dict) else {}
-    label = " ".join(str(sender.get("label") or "").split())
-    if re.match(r"(?i)dan\b", label) or "relayed by" in label:
-        return f"the sender label {label!r} claims Dan's words"
-    head = oc_steer.LABEL_HEAD.match(str(request.get("text") or "") if isinstance(request, dict) else "")
-    if head and (head.group("dan") or head.group("kind") == "rules"):
-        return "its text is Dan's words or a ruling"
-    return None
-
-
 DEFAULT_STATUS_WATCHES = 15
 DEFAULT_STATUS_EVENTS = 20
 
@@ -178,10 +163,6 @@ def _message_verb(a) -> int:
                     return_lanes._core(a.program) or request.get("id") != a.note_id:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
                                       code="malformed_rule", field="id")
-            if why := _claims_authority(request):
-                raise ReturnRuleError(f"Not a quiet note: {why}; Dan's words and rulings go at once with oc.sh steer "
-                                      "(never filed in place of their delivery).", code="malformed_rule",
-                                      field="sender.label")
             got = sb.returns.note(request, by=by)
             say(got, f"🗒️ note {got['note']} {got['state']} · queued as digest {got['digest_id']} · frozen")
         elif a.verb == "return-message":

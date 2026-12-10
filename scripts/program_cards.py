@@ -2,7 +2,7 @@
 
 Workflowy owns the text. ProgramCards.write is the text-writing door's plumbing;
 sync heals the local projection, and resume changes only its local resume stamp
-(resumed_at, and how it came: resumed_how). stop, typed_wait and milestone write the
+(resumed_at, and how it came: resumed_how). stop, typed_wait, scheduled_wait and milestone write the
 record's local-only typed sections (U04: the Stop, typed waits, milestone evidence),
 which every write, sync and resume carries and the note grammar never renders.
 The card rule (group) groups a program by its card, its lifecycle and its pause,
@@ -23,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import threading
 import textwrap
@@ -1226,6 +1227,69 @@ class ProgramCards:
                 card['waits'] = waits
             card['written_at'] = self.clock()
             return self._save(card)
+
+    # @beacon[
+    #   id=program-cards@ProgramCards.scheduled_wait,
+    #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
+    #   kind=ast,
+    #   comment=Schedule or clear one typed scheduled-event wait under the program flock, with the card's JSON commit FIRST and the Mail wake SECOND: require_live is read before any mutation, --until appends a w-… wait with id/wait_id/due_at/reason/wake_key and enqueues its prog-wait wake, --clear ends every active scheduled wait and withdraws each pending wait wake; the flock is held across JSON and SQLite.,
+    # ]
+    def scheduled_wait(self, root, *, until=None, why=None, clear=False, by=None):
+        """Local-only, cutover-gated (P4): add or clear this program's scheduled-event waits.
+
+        ``--until`` (epoch seconds): append one typed wait and enqueue its ``prog-wait:‹program›:‹wait_id›`` wake.
+        ``--clear``: end every active scheduled wait and withdraw its pending wake. The program flock is taken first,
+        the card's JSON is the authoritative commit before any Mail row is written, and a pre-cutover mailbox fails
+        closed (``MailNotLive``) with zero JSON mutation. → the card record after the change."""
+        core = core_of(root)
+        prog = f'[ap:{core}]'
+        self._require_hold(core)
+        from engine.msg import Mail
+        from engine.seats import Seats
+        from engine.store import Store
+        with self._locked(core):
+            card = self.load(core, strict=True)
+            if card is None:
+                raise ValueError(f'{root}: no card record, so no scheduled wait is written')
+            now = float(self.clock())
+            waits = list(card.get('waits') or [])
+            with Store.open() as store:
+                Mail.ensure(store)
+                mail = Mail(store, Seats(store))
+                mail.require_live()
+                if clear:
+                    cleared = []
+                    for item in waits:
+                        if (isinstance(item, dict) and item.get('wait_kind') == 'scheduled_event'
+                                and item.get('ended') is None):
+                            item['ended'] = {'why': 'cleared', 'at': now}
+                            cleared.append(str(item.get('wait_id') or item.get('id')))
+                    if cleared:
+                        card['waits'] = waits
+                        card['written_at'] = now
+                        self._save(card)                      # authoritative JSON first
+                        for wait_id in cleared:
+                            pending = store.read("SELECT id FROM msg_messages WHERE kind='wake' "
+                                                 "AND state='pending' AND program=? AND about=?",
+                                                 (prog, f'wait:{wait_id}'))
+                            for row in pending:
+                                mail.withdraw(row['id'], by='engine', why='wait_cleared')
+                    return display_card(card)
+                if until is None:
+                    raise ValueError('a scheduled wait needs --until or --clear')
+                wait_id = f'w-{int(until)}-{secrets.token_hex(4)}'
+                wake_key = f'prog-wait:{prog}:{wait_id}'
+                waits.append({'id': wait_id, 'wait_id': wait_id, 'wait_kind': 'scheduled_event', 'source': 'typed',
+                              'since': now, 'due_at': float(until), 'reason': why, 'ref': None,
+                              'wake_key': wake_key, 'ended': None})
+                card['waits'] = waits
+                card['written_at'] = now
+                self._save(card)                              # authoritative JSON first
+                mail.send(key=wake_key, kind='wake', when='now', not_before=float(until), sender='engine',
+                          recipient=f'program:{prog}', program=prog, about=f'wait:{wait_id}', body=why or '',
+                          authority='system', sender_actor='engine', sender_class='system',
+                          author_kind='system_notice', wake_landed=False)
+                return display_card(card)
 
     # @beacon[
     #   id=program-cards@ProgramCards.typed_wait,
