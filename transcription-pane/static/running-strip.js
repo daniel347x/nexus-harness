@@ -27,7 +27,7 @@
   const RECENT_FILTERS = Object.freeze([['programs', 'Programs'], ['pinned', 'Pinned'], ['favorites', 'Favorites'], ['all', 'All']]);
   const KIND = Object.freeze({full: 'full program', quick: 'quick program', 'quick-worker': 'quick worker', fork: 'fork worker', forklift: 'forklift'});
   const PLURAL = Object.freeze({full: 'full programs', quick: 'quick programs', 'quick-worker': 'quick workers', fork: 'fork workers', forklift: 'forklifts'});
-  const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History'});
+  const SOURCE = Object.freeze({unavailable: 'Programs list not loaded', loading: 'reading the Programs list…', history: 'paused while Programs shows 📦 History', stale: 'stale'});
   function element(doc, tag, text, cls) { const node = doc.createElement(tag); if (text !== undefined) node.textContent = text; if (cls) node.className = cls; return node; }
   // "busy", "2 busy", "waiting", "1 busy · 1 waiting": what its Programs row's badges count.
   function stateText(item) {
@@ -99,7 +99,7 @@
   //   id=opc-pane@mountRunningStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-    //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Desktop Programs rollover is attached only to the time widget, not the row body; spark gauges and keyboard focus keep their existing handlers. Reports keep their sibling button and owner. A pinned program card carries its shape through opcSidebar.programShape, read on pin and refreshed only when that item's list facts change, never on a tick or hover. Recently finished keeps its existing filters windows and counts, and shared seal markers admit before counting. No new server read store or poll here.,
+  //   comment=One desktop and phone Running and Recently finished component with keyed rows filters gauges and shared Programs actions and selection. Desktop Programs rollover is attached only to the time widget, not the row body; spark gauges and keyboard focus keep their existing handlers. Reports keep their sibling button and owner. A pinned program card carries its shape through opcSidebar.programShape, read on pin and refreshed only when that item's list facts change, never on a tick or hover. Recently finished keeps its existing filters windows and counts, and shared seal markers admit before counting. No new server read store or poll here. A held list is never relabelled live: a degraded read marks the strip stale with its count and reason, a first hard failure shows unavailable, and a throwing recent() reader is named in the finished header until a read answers.,
   // ]
   function mount(doc = document, {frame = () => doc.getElementById('claude-sessions-frame'), storage = globalThis.localStorage, timers = globalThis,
     revealPane = pane => globalThis.opcRevealPane?.(pane), gauges, clock = () => globalThis.performance.now(),
@@ -137,6 +137,7 @@
     recentCountSelect.value = String(recentCount);
     recentSelect.value = recentRange; recentHead.append(recentToggle, recentSummary, recentKinds, recentSealed, recentCountSelect, recentSelect); recentBox.append(recentHead, recentList);
     let recentAll = [], recent = {items: [], total: 0}, recentAvail = 0, recentMap = new Map();
+    let recentError = null;                       // the last readRecent() throw, shown in the section's title until a read answers
     const recentRows = new Map();
     // The fold is marked at once: the section's height follows the toggle (running-strip.css), even before the list answers.
     toggle.textContent = (open ? '▾' : '▸') + ' Running'; toggle.setAttribute('aria-expanded', String(open));
@@ -151,18 +152,25 @@
     const sidebar = () => { try { return frame()?.contentWindow?.opcSidebar || null; } catch (_) { return null; } };
     function read() {
       const api = sidebar();
-      if (typeof api?.running !== 'function') return {source: 'unavailable', items: []};
-      try { const snap = api.running(); return snap?.schemaVersion === 1 && Array.isArray(snap.items) ? snap : {source: 'unavailable', items: []}; }
-      catch (_) { return {source: 'unavailable', items: []}; }
+      if (typeof api?.running !== 'function') return {source: 'unavailable', items: [], error: 'sidebar frame not ready', preMount: true};
+      try {
+        const snap = api.running();
+        if (snap?.schemaVersion === 1 && Array.isArray(snap.items) && (snap.source === 'live' || Object.hasOwn(SOURCE, snap.source))) return snap;
+        return {source: 'unavailable', items: [], error: 'invalid running snapshot schema', invalidShape: true};
+      } catch (err) { return {source: 'unavailable', items: [], error: String(err?.message || err || 'running() threw')}; }
     }
     // The finished entries from the same frame; null when it has none to give (an older frame, loading, History).
     function readRecent() {
-      const api = sidebar(); if (typeof api?.recent !== 'function') return null;
-      try { const snap = api.recent(); return snap?.schemaVersion === 1 && snap.source === 'live' && Array.isArray(snap.items) ? snap.items : null; }
-      catch (_) { return null; }
+      const api = sidebar();
+      if (typeof api?.recent !== 'function') { recentError = null; return null; }
+      try {
+        const snap = api.recent(); recentError = null;
+        return snap?.schemaVersion === 1 && snap.source === 'live' && Array.isArray(snap.items) ? snap.items : null;
+      } catch (err) { recentError = String(err?.message || err || 'recent() threw'); return null; }
     }
     function summaryText(snap) {
       if (note && Date.now() < note.until) return '· ' + note.text;
+      if (snap.source === 'stale') return snap.items.length > 0 ? '· ' + (open ? String(snap.items.length) : counted(snap.items)) + ' · stale' : '· stale';
       if (snap.source !== 'live') return '· ' + (SOURCE[snap.source] || SOURCE.unavailable);
       if (!snap.items.length) return '· nothing running';
       return '· ' + (open ? String(snap.items.length) : counted(snap.items));
@@ -337,17 +345,20 @@
       recentList.hidden = !recentOpen || !ordered.length;
     }
     function paint(snap, force = false) {
-      const signature = JSON.stringify([open, selecting, snap, note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recentHideSealed, recent, recentAvail]);
+      const signature = JSON.stringify([open, selecting, snap, snap.source, snap.error || '', recentError || '', note && Date.now() < note.until ? note.text : null, Math.floor(Date.now() / 60000), recentOpen, recentRange, recentCount, recentFilter, recentHideSealed, recent, recentAvail]);
       if (!force && signature === shown) return; shown = signature;
       items = new Map(snap.items.map(item => [item.key, item]));
       toggle.textContent = (open ? '▾' : '▸') + ' Running';
       toggle.setAttribute('aria-expanded', String(open));
       summary.textContent = summaryText(snap);
+      box.dataset.source = snap.source;
+      summary.title = (snap.source === 'stale' || snap.source === 'unavailable') ? (snap.error || 'last observation stale; refreshing') : '';
+      recentSummary.title = recentError || '';
       // Lines are kept by key and moved only when the order changes, so the one under the pointer keeps its hover.
       for (const [key, row] of rows) if (!items.has(key)) { row.remove(); rows.delete(key); parts.delete(row); gauges?.drop(key); }
       const ordered = snap.items.map(item => { let row = rows.get(item.key); if (!row) { row = line(item); rows.set(item.key, row); } fill(row, item); return row; });
       // Past a dotted line, the Recently finished section, whenever a program finished within its longest window.
-      const showRecent = snap.source === 'live' && recentAvail > 0;
+      const showRecent = (snap.source === 'live' || snap.source === 'stale') && recentAvail > 0;
       if (showRecent) paintRecent(); else { for (const [key, row] of recentRows) { parts.delete(row); if (!items.has(key)) gauges?.drop(key); } recentRows.clear(); recentMap = new Map(); recentList.replaceChildren(); }
       const kids = showRecent ? [...ordered, recentBox] : ordered;
       if (kids.some((row, i) => list.children[i] !== row) || list.children.length !== kids.length) list.replaceChildren(...kids);
@@ -357,6 +368,14 @@
         if (!row || list.hidden || !row.isConnected) hideCard();
         else { hover.anchor = row; const item = items.get(hover.key) || recentMap.get(hover.key); loadShape(item, true); fillCard(item); place(row); }
       }
+    }
+    // The snapshot the strip displays: while it holds rows, a live read is its own list under the 30-second hold, History stays
+    // History, and every degraded read is shown as 'stale' over the rows it already holds, with its reason kept for the tooltip.
+    function heldSnap(snap) {
+      if (!liveItems) return snap;
+      return {schemaVersion: 1, source: snap.source === 'live' ? 'live' : snap.source === 'history' ? 'history' : 'stale',
+        items: [...liveItems.values()],
+        ...(snap.source === 'live' || snap.source === 'history' ? {} : {error: snap.error || 'last observation stale; refreshing'})};
     }
     function tick(force = false) {
       const native = enabled();
@@ -375,8 +394,8 @@
         // Map.set updates without moving an existing key; genuinely new keys append in this read's order.
         for (const [key, item] of incoming) liveItems.set(key, item);
       } else if (snap.source === 'history') absentSince.clear(); // an intentional pause is not evidence of absence
-      // Only live reads can remove rows. A missing/loading producer cannot empty or hide a list already shown.
-      if (liveItems) snap = {schemaVersion: 1, source: snap.source === 'history' ? 'history' : 'live', items: [...liveItems.values()]};
+      // The displayed rows: a held list survives every degraded read as 'stale'; only live reads can remove rows.
+      snap = heldSnap(snap);
       // The finished entries, held through missing reads like the list; never one the list holds right now (its 30-second hold included).
       const recentRead = readRecent(); if (recentRead) recentAll = recentRead;
       const runningKeys = new Set(snap.items.map(item => item.key)), nowMs = Date.now();
@@ -392,7 +411,7 @@
       recent = recentView(candidates, recentRange, nowMs, runningKeys, recentCount,
         item => !recentHideSealed || !sealFor(item.key)?.querySelector('.program-seal-marker'));
       recentAvail = recentView(recentAll, '3d', nowMs, runningKeys).total;
-      box.hidden = !liveItems && snap.source !== 'history';
+      box.hidden = !liveItems && (snap.source === 'loading' || !!snap.preMount || !!snap.invalidShape);
       if (box.hidden) { hideCard(); gauges?.sync([], false); return; }
       // Marks and notes are already loaded by Programs. Enrich held rows too, so a saved note follows immediately.
       if (api !== selectionApi) { selectionHost.replaceChildren(); selectionApi = api; }
