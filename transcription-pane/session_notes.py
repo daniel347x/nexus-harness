@@ -1,8 +1,16 @@
-"""One note per session, kept apart from the star file so a note outlives its star."""
-from oc_pins import SessionPins
-import note_saves
-import mark_files
+"""One note per session, held in the engine's mark tables so a note outlives its star.
 
+SessionNotes writes `mark_notes(subject_kind='session')` through MarkStore and never touches
+`SessionPins.set`/`_write`, never creates a `kind='star'` row, and keeps no Library note file or
+`app-marks/recovery/` folder: exact versions are `mark_history`.
+"""
+from __future__ import annotations
+
+import time
+
+import mark_document
+import note_saves
+from oc_pins import SessionPins
 
 NOTE_LIMIT = 16000
 
@@ -11,15 +19,18 @@ NOTE_LIMIT = 16000
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes use their existing SessionPins thread and WSL locks and unchanged notes payload. C8 preserves exact versions before replacement and returns a locked snapshot; first pinned_at stays and noted changes only with text. Legacy note normalization and empty deletion remain; no star Cards universe or trim effects.,
+#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with their C8 versions in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Never calls SessionPins.set/_write and never touches the Library notes file or a recovery folder.,
 # ]
-class SessionNotes(SessionPins):
+class SessionNotes:
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
 
-    # Keeps each entry's note on read. retained holds only program: keys, which _check_key refuses here.
-    _retain_programs = True
-    _store_name = 'session_notes'
-    _payload = 'notes'
+    kind = 'session-notes'
+    rev_kind = 'session'
+
+    def __init__(self, path=None, lock_path=None, clock=time.time):
+        self.path = path          # accepted from callers that still pass a Library path; never read
+        self.lock_path = lock_path
+        self.clock = clock
 
     @staticmethod
     def _check_key(key):
@@ -27,40 +38,55 @@ class SessionNotes(SessionPins):
         if not key.startswith('session:'):
             raise ValueError('a session:<session key> note key is required')
 
+    @classmethod
+    def _native(cls, key):
+        """The prefixed session id a wire session key names (cc-…, agy-…, ses_…)."""
+        cls._check_key(key)
+        return key[len('session:'):].partition(':')[2]
+
+    @staticmethod
+    def _entry(row):
+        return {'pinned_at': row.created_at, 'note': row.text, 'noted': row.noted_at or row.updated_at}
+
+    def _entries(self, marks):
+        from engine.mark.addresses import to_wire
+        return {to_wire(row.subject): self._entry(row) for row in marks.list_notes()
+                if row.subject_kind == 'session' and row.text}
+
+    def get(self, key):
+        native = self._native(key)
+        with mark_document.open_marks(self.clock) as marks:
+            row = marks.get_note('session', native)
+        return self._entry(row) if row is not None and row.text else None
+
+    def all(self):
+        with mark_document.open_marks(self.clock) as marks:
+            return self._entries(marks)
+
+    def snapshot(self):
+        """Entries, state and the store's own revision captured in one read, as a marks GET needs."""
+        with mark_document.open_marks(self.clock) as marks:
+            return {'state': 'ok', 'pins': self._entries(marks), 'path': '', 'detail': '',
+                    'revision': marks.revision(self.rev_kind)}
+
     def set_note(self, key, text):
         """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
         return self.save_note(key, {'note': text})['notes'].get(key)
 
     def save_note(self, key, payload):
-        """Save only this session's note under its inherited locks and fresh read; ACK the published snapshot."""
-        self._check_key(key)
+        """Save only this session's note under the C8 rules in one mark transaction; ACK the snapshot."""
+        native = self._native(key)
         request = note_saves.request('session', key, payload, normalize=note_saves.normalized)
-
-        def change(notes):
-            entry = notes.get(key)
-            current = (entry or {}).get('note') or ''
-            result = note_saves.save(request, current, self.path.parent / 'recovery')
-            if result['current'] != current:
-                if not result['current']:
-                    notes.pop(key, None)
-                else:
-                    notes[key] = {**(entry or {'pinned_at': self.clock()}),
-                                  'note': result['current'], 'noted': self.clock()}
-                # The inherited _change owns both locks/read. Publish here so its callback can also capture
-                # revision and entries before unlocking; False prevents a second inherited publication.
-                self._write(notes)
-            reply = note_saves.attach({'schemaVersion': 1, 'notes': {k: dict(v) for k, v in notes.items()}},
-                                      {key: result}, note_saves.revision(self.path))
-            return reply, False
-
-        return self._change(change)
+        with mark_document.open_marks(self.clock) as marks:
+            _row, outcome = marks.put_note('session', native, text=request.text, parts=request.parts,
+                                           base=None if request.base is note_saves.MISSING else request.base,
+                                           operation_id=request.operationId, retry=request.retry)
+            reply = {'schemaVersion': 1, 'notes': self._entries(marks)}
+            revision = marks.revision(self.rev_kind)
+        return note_saves.attach(reply, {key: note_saves.map_outcome(outcome)}, revision)
 
     def note_versions(self, key):
-        self._check_key(key)
-        with self.lock, self._sidecar():
-            state, data, error = mark_files.read_document(self.path)
-            if state != 'absent' and not (state == 'ok' and isinstance(data, dict)):
-                raise OSError(f'session notes cannot be read: {error or state}')
-            notes = (data or {}).get('notes') or {}
-            return note_saves.versions(self.path.parent / 'recovery', 'session', key,
-                                       (notes.get(key) or {}).get('note') or '', note_saves.revision(self.path))
+        """This session's exact C8 versions from mark_history; no recovery files."""
+        native = self._native(key)
+        with mark_document.open_marks(self.clock) as marks:
+            return marks.note_versions('session', native)
