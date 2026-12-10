@@ -88,12 +88,14 @@ def _quick_policy(root_note: str | None):
 
 def _reading(*, program: str, kind: str | None, stage_config_handle: str | None, policy_source: str | None,
              policy: dict | None, superseded_root_policy: int, policy_coverage: str,
-             policy_last_error: str | None, policy_as_of: float | None = None) -> dict:
+             policy_last_error: str | None, policy_as_of: float | None = None,
+             policy_nodes: dict | None = None) -> dict:
     return {"program": program, "kind": kind, "stage_config_handle": stage_config_handle,
             "policy_source": policy_source, "policy": policy,
             "superseded_root_policy": int(bool(superseded_root_policy)),
             "policy_revision": _policy_revision(policy), "policy_coverage": policy_coverage,
-            "policy_last_error": policy_last_error, "policy_as_of": policy_as_of}
+            "policy_last_error": policy_last_error, "policy_as_of": policy_as_of,
+            "policy_nodes": dict(policy_nodes or {})}
 
 
 # @beacon[
@@ -176,7 +178,13 @@ def resolve_policy_docs(*, program_handle: str, root_note: str, kind_hint: str |
 def _fail(program: str, coverage: str, as_of: float, error: str) -> dict:
     return _reading(program=program, kind=None, stage_config_handle=None, policy_source=None, policy=None,
                     superseded_root_policy=0, policy_coverage=coverage, policy_last_error=error,
-                    policy_as_of=as_of)
+                    policy_as_of=as_of, policy_nodes={})
+
+
+def _node_id(node: dict | None) -> str | None:
+    """A records read's node UUID (``id``; a child listing's ``uuid`` as a fallback), or None."""
+    value = (node or {}).get("id") or (node or {}).get("uuid")
+    return str(value) if value else None
 
 
 def _read_node(port, handle: str) -> dict | None:
@@ -193,7 +201,7 @@ def _read_node(port, handle: str) -> dict | None:
 #   id=engine-meta@fresh_policy,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=Read a program's policy from live records now, strictly read-only: root, its ConductorState pointer, and a distinct StageConfiguration; a transport failure reads workflowy_unreadable rather than falling back to a cached stub or the historical seed pointer.,
+#   comment=Read a program's policy from live records now, strictly read-only: root, its ConductorState pointer, and a distinct StageConfiguration; a transport failure reads workflowy_unreadable rather than falling back to a cached stub or the historical seed pointer, and a successful read returns the resolved state/stage-config node UUIDs for the keeper's targeted refresh.,
 # ]
 def fresh_policy(records_port, program_handle: str, *, root: dict | None = None,
                  now: float | None = None) -> dict:
@@ -213,6 +221,7 @@ def fresh_policy(records_port, program_handle: str, *, root: dict | None = None,
     interface = parsed.get("program_interface") if status == "ok" and isinstance(parsed, dict) else None
     state_handle = _canonical_ap(interface.get("state")) if isinstance(interface, dict) else None
     conductor_state = None
+    state_node = None
     if quick is None and state_handle:
         try:
             state_node = _read_node(records_port, state_handle)
@@ -225,6 +234,7 @@ def fresh_policy(records_port, program_handle: str, *, root: dict | None = None,
     state = conductor_state if isinstance(conductor_state, dict) else {}
     sc = _canonical_ap(state.get("stage_configuration"))
     stage_config_note = None
+    config_node = None
     if sc is not None and _core(sc) != _core(program):
         try:
             config_node = _read_node(records_port, sc)
@@ -236,6 +246,8 @@ def fresh_policy(records_port, program_handle: str, *, root: dict | None = None,
                                    conductor_state_doc=conductor_state, stage_config_handle=sc,
                                    stage_config_note=stage_config_note, stage_config_error=None)
     resolved["policy_as_of"] = as_of
+    # The keeper refreshes a cached policy when the journal names either node, even outside the root's own subtree.
+    resolved["policy_nodes"] = {"state": _node_id(state_node), "stage_config": _node_id(config_node)}
     return resolved
 
 

@@ -1167,7 +1167,9 @@ class Meta:
         """Journal lines under a tracked root: its registry and records, its children or one socket re-read once this
         pass; a write to one of the root's children (its 📇 card among them) re-reads the card's local file only. An
         edit names no parent (the write journal's ``parent`` is a create's or a move's): the node above its target is
-        read from its ``ancestors``, so ``oc.sh card``'s edit of the 📇 card re-reads it (I0OST4)."""
+        read from its ``ancestors``, so ``oc.sh card``'s edit of the 📇 card re-reads it (I0OST4). A direct edit to a
+        cached ConductorState or StageConfiguration node refreshes that program's cached policy, even outside the
+        root's own subtree (W1-F3)."""
         out = _Plan()
         progs = {p["root_id"]: p for p in index.programs(self.store) if p.get("root_id")}
         legs = {}
@@ -1176,17 +1178,34 @@ class Meta:
                 if leg.get("node"):
                     legs[leg["node"]] = leg
         registry, children, sockets, cards = set(), set(), set(), set()
+        # Policy nodes (W1-F3 §6.1.3): a direct MCP edit to a cached ConductorState or StageConfiguration
+        # refreshes the program's policy even when it is nested outside the root or the root itself is untouched.
+        policy_nodes = {}
+        for p in progs.values():
+            nodes = (p.get("records") or {}).get("policy_nodes") or {}
+            for node in (nodes.get("state"), nodes.get("stage_config")):
+                if node:
+                    policy_nodes.setdefault(str(node), p["handle"])
+        policy_refresh = set()
         for line in lines:
             if line.get("outcome") not in (None, "accepted"):
                 continue
             target, parent = line.get("target"), line.get("parent")
             if target in progs:
                 registry.add(progs[target]["handle"])
+            if target in policy_nodes:
+                policy_refresh.add(policy_nodes[target])
             under = parent or _above(line)
             if under in progs:
-                cards.add(progs[under]["handle"])
+                handle = progs[under]["handle"]
+                cards.add(handle)
+                cached = (progs[under].get("records") or {}).get("policy_nodes") or {}
+                is_card = "prog-card" in (line.get("tags") or ())
+                if (progs[under].get("kind") == "full" and not is_card
+                        and (not cached.get("state") or not cached.get("stage_config"))):
+                    policy_refresh.add(handle)   # an incomplete map: a direct child could be the policy node
                 if line.get("kind") == "create":
-                    children.add(progs[under]["handle"])
+                    children.add(handle)
             for node in (target, parent):
                 if node in legs:
                     sockets.add(legs[node]["socket"])
@@ -1195,6 +1214,11 @@ class Meta:
                 self._read_registry(handle, out, now)
             except Exception as error:  # noqa: BLE001
                 report["errors"].append(f"registry {handle}: {type(error).__name__}")
+        for handle in sorted(policy_refresh - registry):
+            try:
+                self._refresh_policy(handle, out, now)
+            except Exception as error:  # noqa: BLE001
+                report["errors"].append(f"policy {handle}: {type(error).__name__}")
         for handle in sorted(cards - registry):   # a root re-read reads its card too
             try:
                 self._read_card(handle, out, now)
@@ -1263,21 +1287,9 @@ class Meta:
             resolved = policy.fresh_policy(self.feeds["records"], handle, root=root, now=now)
         except Exception as error:  # noqa: BLE001 — a policy read never fails the program row
             resolved = policy._fail(handle, "workflowy_unreadable", now, f"{type(error).__name__}: {error}")
-        if resolved.get("policy_coverage") == "workflowy_unreadable" and old.get("policy_json") is not None:
-            row.update({key: old.get(key) for key in (
-                "stage_config_handle", "policy_source", "policy_json", "policy_revision",
-                "superseded_root_policy", "policy_as_of")})
-            row.update(policy_coverage="stale_workflowy_unreadable",
-                       policy_last_error=resolved.get("policy_last_error"))
-        else:
-            row.update(stage_config_handle=resolved.get("stage_config_handle"),
-                       policy_source=resolved.get("policy_source"),
-                       policy_json=resolved.get("policy"),
-                       policy_coverage=resolved.get("policy_coverage"),
-                       policy_revision=resolved.get("policy_revision"),
-                       superseded_root_policy=int(bool(resolved.get("superseded_root_policy"))),
-                       policy_as_of=resolved.get("policy_as_of"))
-            row["policy_last_error"] = resolved.get("policy_last_error")
+        fields, nodes = _policy_fields(resolved, old, held.get("policy_nodes"))
+        row.update(fields)
+        records["policy_nodes"] = nodes
         if not first and old and held.get("pause") != pause:
             out.events.append(("pause.changed", now, {"program": handle, "now": pause, "before": held.get("pause")}))
         tenures = [{"number": t["number"], "session": t["session"], "state": t["state"]} for t in rules.tenures(rows)]
@@ -1355,6 +1367,38 @@ class Meta:
             raise
         if root is not None:
             self._program_row(handle, root, out, now)
+
+    # @beacon[
+    #   id=engine-meta@Meta._refresh_policy,
+    #   slice_labels=opc-program-core,
+    #   kind=ast,
+    #   comment=Refresh one already-indexed program's cached policy after a direct ConductorState or StageConfiguration edit: one read-only fresh resolution, the exact stale_workflowy_unreadable preservation, updated policy-node UUIDs in records, and zero Workflowy writes from the keeper.,
+    # ]
+    def _refresh_policy(self, handle: str, out: "_Plan", now: float) -> None:
+        """Recompute one program's policy after a direct policy-node edit; read-only toward Workflowy."""
+        row = out.programs.get(handle) or index.program(self.store, handle)
+        if not row:
+            return
+        try:
+            root = self.feeds["records"].root(handle)
+        except Exception as error:
+            if row.get("policy_json") is not None:
+                fields, nodes = _policy_fields(
+                    policy._fail(handle, "workflowy_unreadable", now, f"{type(error).__name__}: {error}"),
+                    row, (row.get("records") or {}).get("policy_nodes"))
+                records = dict(row.get("records") or {})
+                records["policy_nodes"] = nodes
+                out.programs[handle] = {**row, **fields, "records": records, "updated_at": now}
+                out.touched.add(handle)
+            raise
+        resolved = (policy.fresh_policy(self.feeds["records"], handle, root=root, now=now)
+                    if root is not None else
+                    policy._fail(handle, "stage_config_missing", now, f"program root {handle} is missing"))
+        fields, nodes = _policy_fields(resolved, row, (row.get("records") or {}).get("policy_nodes"))
+        records = dict(row.get("records") or {})
+        records["policy_nodes"] = nodes
+        out.programs[handle] = {**row, **fields, "records": records, "updated_at": now}
+        out.touched.add(handle)
 
     def _card(self, handle: str) -> tuple[dict, dict | None]:
         """One read of the 📇 card's local file → (the records' card fields, the raw record). The fields: its Result
@@ -3317,6 +3361,29 @@ def calling_session() -> str | None:
 def _core(value) -> str | None:
     m = _re.search(r"\[?ap:([A-Za-z0-9]+)\]?", str(value or ""))
     return m.group(1).upper() if m else None
+
+
+_POLICY_COLUMNS = ("stage_config_handle", "policy_source", "policy_json", "policy_revision",
+                   "superseded_root_policy", "policy_as_of")
+
+
+def _policy_fields(resolved: dict, old: dict, fallback_nodes) -> tuple[dict, dict]:
+    """One resolved policy read's row columns and tracked node UUIDs (W1-F3 §6.1.3).
+
+    A transient unreadable source keeps the last good cached policy exactly as stale, including its node map.
+    """
+    if resolved.get("policy_coverage") == "workflowy_unreadable" and old.get("policy_json") is not None:
+        fields = {key: old.get(key) for key in _POLICY_COLUMNS}
+        fields.update(policy_coverage="stale_workflowy_unreadable",
+                      policy_last_error=resolved.get("policy_last_error"))
+        return fields, dict(fallback_nodes or {})
+    return {"stage_config_handle": resolved.get("stage_config_handle"),
+            "policy_source": resolved.get("policy_source"), "policy_json": resolved.get("policy"),
+            "policy_coverage": resolved.get("policy_coverage"),
+            "policy_revision": resolved.get("policy_revision"),
+            "superseded_root_policy": int(bool(resolved.get("superseded_root_policy"))),
+            "policy_as_of": resolved.get("policy_as_of"),
+            "policy_last_error": resolved.get("policy_last_error")}, dict(resolved.get("policy_nodes") or {})
 
 
 def _name(value) -> str | None:

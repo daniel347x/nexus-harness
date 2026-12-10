@@ -25,6 +25,11 @@ def _canonical(value) -> str | None:
     return rules._ap_in(value)
 
 
+def _core(value) -> str | None:
+    found = _canonical(value)
+    return found[4:-1] if found else None
+
+
 async def _note(wf, handle: str) -> str:
     """One exact note through the Workflowy client, or the adapter's own error."""
     _name, note = await wf.read_note(handle)
@@ -55,7 +60,13 @@ async def _edit(wf, handle: str, old: str, new: str) -> None:
 
 
 async def _state_handle(wf, program: str, root_note: str) -> tuple[str | None, bool]:
-    """(handle, pinned): ``program_interface.state`` when pinned, else the one titled root child."""
+    """(handle, pinned): ``program_interface.state`` when pinned, else the one titled root child.
+
+    Real ``Workflowy.children()`` rows are ``{uuid, name}``: match the title through ``oc_registry.STATE_TITLE``
+    after stripping the AP-ID, then take the child's AP-ID from its name (falling back to its UUID).
+    """
+    from oc_archive_inventory import title
+    from oc_registry import STATE_TITLE
     from oc_view import extract_yaml_block
 
     parsed = extract_yaml_block(root_note, "program_interface") or {}
@@ -64,10 +75,11 @@ async def _state_handle(wf, program: str, root_note: str) -> tuple[str | None, b
     if pointer:
         return pointer, True
     children = await wf.children(program)
-    titled = [child for child in children
-              if "ConductorState ·" in str(child.get("name") or "")]
+    titled = [child for child in children if STATE_TITLE.match(title(child))]
     if len(titled) == 1:
-        return _canonical(titled[0].get("ap_id") or titled[0].get("id")), False
+        child = titled[0]
+        handle = _canonical(child.get("ap_id") or child.get("name") or child.get("id")) or child.get("uuid")
+        return (str(handle) if handle else None), False
     return None, False
 
 
@@ -93,7 +105,7 @@ async def cleanup_superseded_root_stub(wf, program: str, stage_config_handle: st
 #   id=oc-policy@adopt_stage_configuration,
 #   slice_labels=opc-program-core,opc-room-api,
 #   kind=ast,
-#   comment=The hold-fenced explicit policy adoption: validate the live StageConfiguration with zero writes on doubt, set ConductorState.stage_configuration, cache the resolved policy through Meta.upsert_program_policy, then remove only the superseded root stub; never opens a meta table or falls back to the historical seed pointer.,
+#   comment=The hold-fenced explicit policy adoption: refuse a quick program, a self-handle, or any non-stage_config resolution with zero writes, validate the live StageConfiguration, set ConductorState.stage_configuration, cache the resolved policy through Meta.upsert_program_policy, then remove only the superseded root stub; never opens a meta table or falls back to the historical seed pointer.,
 # ]
 async def adopt_stage_configuration(store, wf, program: str, stage_config_handle: str, *,
                                     caller: str | None = None) -> dict:
@@ -104,6 +116,8 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
     config = _canonical(stage_config_handle)
     if config is None:
         raise ValueError("expected a StageConfiguration [ap:CORE] handle")
+    if _core(config) == _core(program):
+        raise ValueError(f"{config} is the program root; adoption requires a distinct StageConfiguration [ap:SC]")
     caller = caller or calling_session()
     if not caller:
         raise PermissionError("policy adoption needs a calling Conductor session")
@@ -113,6 +127,8 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
         raise PermissionError(f"the caller does not hold program {program}: {refusal or 'refused'}")
 
     root_note = await _note(wf, program)
+    if authority.resolve_policy_docs(program_handle=program, root_note=root_note).get("kind") == "quick":
+        raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
     state_handle, pinned = await _state_handle(wf, program, root_note)
     if not state_handle:
         raise RuntimeError(f"program {program} has no single ConductorState")
@@ -129,6 +145,10 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
     if resolved.get("policy_coverage") != "ok":
         raise RuntimeError(resolved.get("policy_last_error") or
                            f"StageConfiguration {config} is not authoritative")
+    if resolved.get("kind") == "quick":
+        raise RuntimeError(f"{program} is a quick program: it has no separate StageConfiguration policy")
+    if _core(config) != _core(program) and resolved.get("policy_source") != "stage_config":
+        raise RuntimeError(f"StageConfiguration {config} did not resolve as the program's stage_config source")
 
     edit = _stage_configuration_edit(state_note, config)
     if edit is not None:
@@ -151,5 +171,6 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
     Meta(store).upsert_program_policy(program, resolved=resolved, superseded_root_policy=0,
                                       now=time.time())
     cleanup = await cleanup_superseded_root_stub(wf, program, config)
-    return {"program": program, "stage_config_handle": config, "policy_source": "stage_config",
+    return {"program": program, "stage_config_handle": config,
+            "policy_source": resolved.get("policy_source"),
             "policy": resolved.get("policy"), "cleanup": cleanup}
