@@ -1,0 +1,808 @@
+"""The durable mailbox core (W2-A §6.3, §6.6): ``Mail``, ``WorkerWitness`` and the mailbox's state machine on one store.
+
+What a caller learns:
+
+- ``Mail.ensure(store)``: apply the mailbox schema (module ``"msg"``); ``Mail(store, seats, …)``: the one mailbox.
+- ``Mail.send(…)``: validate the recipient and the closed envelope, then commit one ``msg_messages`` row, its
+  ``msg_records`` anchors and a ``mail.sent`` event in one ``store.write("msg")`` — or in the caller's enclosing
+  outbox transaction when ``tx`` is passed (the Strand's declared ``("strand", "msg")`` pair). A repeated ``key``
+  returns the stored row unchanged: a settled or tombstoned message is never resurrected.
+- ``Mail.withdraw`` / ``Mail.answer`` / ``Mail.resolve``: the reviewed state changes; ``Mail.answer`` settles its
+  ask first-settlement-wins (``answered_by IS NULL`` CAS).
+- ``Mail.resolve_handover``: re-resolves the live holder INSIDE ``BEGIN IMMEDIATE`` and accepts ``handled``/``moot``
+  only from that holder, or from ``caller_role == "manager"`` only when the same transaction positively proves the
+  address unheld; never from a stale ``owner_session``/``owner_tenure`` column.
+- ``Mail.settle``: record one delivery outcome (and its attempt) atomically; an attached mirror runs inside the same
+  transaction, so its failure rolls the whole settlement back.
+- ``Mail.step(now)``: the keeper's bounded pass with ZERO native I/O — dead-custody classification, due pending
+  selection and ``waiting_for`` maintenance, 15-minute overdue surfacing, the finite ``(cursor, H]`` handover wrap
+  scan with definite carry and proved-unadmitted notice-only rearm, and detached worker launches only.
+- ``Mail.prune_step(now, after)``: one bounded retention step — clear settled bodies at 30 days and prune child rows
+  at 90 days while keeping every message header/key tombstone and every protected row.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import time
+from typing import Any, Iterator
+import uuid
+
+import proc_witness
+
+from ..meta.views import source_silent
+from ..seats import address
+from ..store import (
+    RETENTION_DELETE_LIMIT,
+    RETENTION_EXAMINE_LIMIT,
+    RetentionStep,
+    Store,
+    Tx,
+    WriteRefused,
+)
+from .schema import MSG_SCHEMA
+from .vocab import (
+    RECORD_ROLES,
+    InvalidEnvelope,
+    InvalidRecipient,
+    InvalidTransition,
+    UnauthorizedAction,
+    _AP_RE,
+    parse_recipient,
+    validate_envelope,
+)
+
+BODY_RETENTION_S = 30 * 86400.0     # 2_592_000 s: a settled body is cleared
+ROW_RETENTION_S = 90 * 86400.0      # 7_776_000 s: settled child rows are pruned, the header/key tombstone stays
+OVERDUE_NOW_S = 900.0               # 15 minutes: a manager/Dan `when='now'` row pending past this surfaces once
+HANDOVER_PAGE = 50                  # the finite wrap scan's page size
+ACTIVE_PAGE = 100                   # the keeper pass's bounded candidate page
+
+
+@dataclass(frozen=True)
+class WorkerWitness:
+    """One worker's identity as the kernel states it: comparable only on the boot that recorded it."""
+    boot_id: str
+    pid: int
+    start_ticks: int
+    unit: str
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _runtime_of(session: str | None) -> str | None:
+    """The runtime adapter a destination session id belongs to, or None for an unrecognized form."""
+    if not session:
+        return None
+    if session.startswith("cc-"):
+        return "claude"
+    if session.startswith("agy-"):
+        return "antigravity"
+    if session.startswith("ses_"):
+        return "opencode"
+    return None
+
+
+def _program_tenure_number(meta, program: str | None, session: str | None) -> int | None:
+    """The program's tenure number for ``session`` when the current Conductor (or a listed tenure) is that session."""
+    if meta is None or not program or not session:
+        return None
+    try:
+        pview = meta.program(program, index_only=True)
+    except Exception:  # noqa: BLE001 — an unreadable program gives no tenure number
+        return None
+    current = getattr(pview, "conductor", None)
+    if isinstance(current, dict) and current.get("session") == session and current.get("number") is not None:
+        return int(current["number"])
+    for entry in getattr(pview, "tenures", ()) or ():
+        if isinstance(entry, dict) and entry.get("session") == session and entry.get("number") is not None:
+            return int(entry["number"])
+    return None
+
+
+# @beacon[
+#   id=msg@Mail,
+#   slice_labels=opc-mail,opc-engine,
+#   kind=ast,
+#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement mirror, the bounded Mail.step keeper pass (dead custody, due pending, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones.,
+# ]
+class Mail:
+    """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
+
+    def __init__(self, store: Store, seats=None, *, meta=None, door=None, clock=time.time, desk_valid=None,
+                 instruction_valid=None, desk_mirror=None, spawn=None):
+        self.store = store
+        self.seats = seats
+        self.meta = meta
+        self.door = door
+        self.clock = clock
+        self.desk_valid = desk_valid
+        self.instruction_valid = instruction_valid
+        self.desk_mirror = desk_mirror
+        self.spawn = spawn
+        # finite handover scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
+        self._handover_cursor: int = 0
+        self._handover_high: int = 0
+
+    @classmethod
+    def ensure(cls, store: Store) -> int:
+        """Apply the mailbox schema (module ``"msg"``) and return its version."""
+        return store.schema("msg", MSG_SCHEMA)
+
+    # ------------------------------------------------------------------ transactions
+
+    @contextmanager
+    def _tx_ctx(self, tx: Tx | None) -> Iterator[Tx]:
+        """Run inside the caller's open outbox transaction when given, else open one literal ``"msg"`` write."""
+        if tx is not None:
+            yield tx
+            return
+        with self.store.write("msg") as inner:
+            yield inner
+
+    # ------------------------------------------------------------------ admission
+
+    # @beacon[
+    #   id=msg@Mail.send,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Validates the canonical recipient, the closed envelope and any record anchors before any write, then commits one pending message, its msg_records and a mail.sent event in one literal msg transaction (or the caller's enclosing outbox tx); a repeated key returns the stored row unchanged, so a settled or tombstoned message is never resurrected.,
+    # ]
+    def send(self, *, key: str, kind: str, sender: str, recipient: str, body: str, authority: str,
+             sender_actor: str, sender_class: str, author_kind: str, when: str | None = None,
+             program: str | None = None, sender_session: str | None = None, stamp: dict | None = None,
+             not_before: float | None = None, reply_to: int | None = None, repeats: int | None = None,
+             about: str | None = None, about_rev: int | None = None, policy_kinds: Sequence[str] = (),
+             delegation_ap: str | None = None, resume_grant: str = "none", follow_up_ap: str | None = None,
+             disposition: str | None = None, wake_landed: bool = False, no_redirect: bool = False,
+             intended_session: str | None = None, intended_leg: str | None = None,
+             records: Sequence[Mapping[str, Any]] = (), legacy: bool = False, tx: Tx | None = None) -> dict:
+        """Admit one message; raises ``InvalidRecipient``/``InvalidEnvelope`` before any row is written."""
+        roles = getattr(getattr(self.seats, "roles", None), "roles", None)
+        canonical_recipient = parse_recipient(recipient, roles=roles)
+        envelope = validate_envelope(
+            key=key, kind=kind, sender=sender, body=body, authority=authority, sender_actor=sender_actor,
+            sender_class=sender_class, author_kind=author_kind, when=when, program=program,
+            policy_kinds=policy_kinds, delegation_ap=delegation_ap, resume_grant=resume_grant,
+            follow_up_ap=follow_up_ap, disposition=disposition, wake_landed=wake_landed,
+        )
+        prepared_records = []
+        for record in records:
+            if not isinstance(record, Mapping):
+                raise InvalidEnvelope("each record is a mapping")
+            role = record.get("role")
+            if role not in RECORD_ROLES:
+                raise InvalidEnvelope(f"record role {role!r} is not one of {', '.join(sorted(RECORD_ROLES))}")
+            parent_uuid, node_uuid = record.get("parent_uuid"), record.get("node_uuid")
+            if not (isinstance(parent_uuid, str) and parent_uuid):
+                raise InvalidEnvelope("record parent_uuid is a non-empty string")
+            if not (isinstance(node_uuid, str) and node_uuid):
+                raise InvalidEnvelope("record node_uuid is a non-empty string")
+            node_ap = record.get("node_ap")
+            if node_ap is not None and not (isinstance(node_ap, str) and _AP_RE.fullmatch(node_ap)):
+                raise InvalidEnvelope("record node_ap must be an uppercase Anchor Point handle")
+            created_at = record.get("created_at")
+            if created_at is not None and not _is_number(created_at):
+                raise InvalidEnvelope("record created_at is an epoch-second number")
+            updated_at, frozen_at = record.get("updated_at"), record.get("frozen_at")
+            for name, value in (("updated_at", updated_at), ("frozen_at", frozen_at)):
+                if value is not None and not _is_number(value):
+                    raise InvalidEnvelope(f"record {name} is an epoch-second number or None")
+            prepared_records.append((role, parent_uuid, node_uuid, node_ap, created_at, updated_at, frozen_at))
+        with self._tx_ctx(tx) as cur_tx:
+            existing = cur_tx.execute("SELECT * FROM msg_messages WHERE key = ?", (key,)).fetchone()
+            if existing is not None:
+                return dict(existing)
+            now = float(self.clock())
+            due_at = max(now, float(not_before)) if not_before is not None else now
+            body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            stamp_json = json.dumps(stamp, sort_keys=True, separators=(",", ":")) if stamp is not None else None
+            cursor = cur_tx.execute(
+                "INSERT INTO msg_messages(key, kind, sender, sender_session, stamp, authority, sender_actor, "
+                "sender_class, author_kind, policy_kinds, delegation_ap, resume_grant, follow_up_ap, disposition, "
+                "recipient, program, \"when\", not_before, body, body_sha, reply_to, repeats, about, about_rev, "
+                "wake_landed, no_redirect, intended_session, intended_leg, state, version, created_at, due_at, "
+                "legacy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?,?,?)",
+                (key, envelope["kind"], sender, sender_session, stamp_json, authority, sender_actor,
+                 sender_class, author_kind, envelope["policy_kinds"], envelope["delegation_ap"],
+                 envelope["resume_grant"], envelope["follow_up_ap"], envelope["disposition"],
+                 canonical_recipient, envelope["program"], envelope["when"], not_before, body, body_sha,
+                 reply_to, repeats, about, about_rev, envelope["wake_landed"], int(bool(no_redirect)),
+                 intended_session, intended_leg, now, due_at, int(bool(legacy))),
+            )
+            msg_id = int(cursor.lastrowid)
+            for role, parent_uuid, node_uuid, node_ap, created_at, updated_at, frozen_at in prepared_records:
+                cur_tx.execute(
+                    "INSERT INTO msg_records(message_id, role, parent_uuid, node_uuid, node_ap, created_at, "
+                    "updated_at, frozen_at) VALUES (?,?,?,?,?,?,?,?)",
+                    (msg_id, role, parent_uuid, node_uuid, node_ap,
+                     now if created_at is None else float(created_at), updated_at, frozen_at),
+                )
+            cur_tx.event("mail.sent", at=now, program=envelope["program"], session=sender_session,
+                         subject=f"M-{msg_id}", module="msg", key=key, message_kind=envelope["kind"],
+                         recipient=canonical_recipient, when=envelope["when"])
+            return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg_id,)).fetchone())
+
+    def withdraw(self, message_id: int, *, by: str, why: str, auto: bool = False, tx: Tx | None = None) -> dict:
+        """Withdraw a non-terminal message and fence its unmarked sending attempt; terminal rows are refused."""
+        with self._tx_ctx(tx) as cur_tx:
+            row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                raise InvalidTransition(f"M-{message_id} does not exist")
+            if row["state"] in ("delivered", "withdrawn", "returned"):
+                raise InvalidTransition(f"M-{message_id} is already {row['state']}")
+            if not auto and by not in {row["sender"], "manager", "desk", "dan", "engine"}:
+                raise UnauthorizedAction(f"{by!r} may not withdraw M-{message_id}")
+            now = float(self.clock())
+            cur_tx.execute(
+                "UPDATE msg_messages SET state='withdrawn', why=?, settled_at=?, waiting_for=NULL, "
+                "version=version+1 WHERE id=?", (why, now, message_id),
+            )
+            cur_tx.execute(
+                "UPDATE msg_attempts SET state='abandoned', version=version+1 "
+                "WHERE message=? AND state='sending' AND write_started_at IS NULL", (message_id,),
+            )
+            cur_tx.event("mail.withdrawn", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
+                         by=by, why=why, auto=bool(auto))
+            return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+
+    def answer(self, message_id: int, *, body: str, sender: str, authority: str, sender_actor: str,
+               sender_class: str, author_kind: str, sender_session: str | None = None,
+               disposition: str | None = None, key: str | None = None, tx: Tx | None = None) -> dict:
+        """Commit one answer to ``message_id`` and settle its ask first-settlement-wins."""
+        with self._tx_ctx(tx) as cur_tx:
+            parent = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
+            if parent is None:
+                raise InvalidTransition(f"M-{message_id} does not exist")
+            answer_key = key or f"answer:M-{message_id}:{uuid.uuid4()}"
+            try:
+                recipient = parse_recipient(parent["sender"])
+            except InvalidRecipient:
+                recipient = "manager"
+            answer_row = self.send(
+                key=answer_key, kind="answer", sender=sender, recipient=recipient, body=body,
+                authority=authority, sender_actor=sender_actor, sender_class=sender_class,
+                author_kind=author_kind, program=parent["program"], reply_to=message_id,
+                disposition=disposition, sender_session=sender_session, tx=cur_tx,
+            )
+            now = float(self.clock())
+            cur_tx.execute(
+                "UPDATE msg_messages SET answered_by = ?, answered_at = ?, version = version + 1 "
+                "WHERE id = ? AND answered_by IS NULL", (answer_row["id"], now, message_id),
+            )
+            cur_tx.event("mail.answered", at=now, program=parent["program"], session=sender_session,
+                         subject=f"M-{message_id}", module="msg", answer_id=answer_row["id"],
+                         disposition=disposition)
+            return answer_row
+
+    def resolve(self, message_id: int, *, as_state: str, by: str, why: str,
+                evidence: Mapping[str, Any] | None = None, tx: Tx | None = None) -> dict:
+        """Resolve a held/uncertain message as admitted, not admitted (or resend), or withdrawn."""
+        if as_state not in ("admitted", "not_admitted", "withdrawn", "send"):
+            raise InvalidEnvelope(f"as_state {as_state!r} is not one of admitted, not_admitted, withdrawn, send")
+        with self._tx_ctx(tx) as cur_tx:
+            row = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                raise InvalidTransition(f"M-{message_id} does not exist")
+            if by not in {row["sender"], "manager", "desk", "dan"}:
+                raise UnauthorizedAction(f"{by!r} may not resolve M-{message_id}")
+            if row["state"] not in ("held", "uncertain"):
+                raise InvalidTransition(f"M-{message_id} is {row['state']}, not held or uncertain")
+            now = float(self.clock())
+            ev_json = json.dumps(dict(evidence), sort_keys=True) if evidence is not None else None
+            if as_state == "admitted":
+                cur_tx.execute(
+                    "UPDATE msg_messages SET state='delivered', delivered_at=COALESCE(delivered_at, ?), "
+                    "settled_at=?, why=?, waiting_for=NULL, version=version+1 WHERE id=?",
+                    (now, now, why, message_id),
+                )
+                resolved_as = "admitted"
+            elif as_state in ("not_admitted", "send"):
+                cur_tx.execute(
+                    "UPDATE msg_messages SET state='pending', why=NULL, waiting_for=NULL, settled_at=NULL, "
+                    "version=version+1 WHERE id=?", (message_id,),
+                )
+                resolved_as = "not_admitted"
+            else:
+                cur_tx.execute(
+                    "UPDATE msg_messages SET state='withdrawn', why=?, waiting_for=NULL, settled_at=?, "
+                    "version=version+1 WHERE id=?", (why, now, message_id),
+                )
+                resolved_as = "withdrawn"
+            cur_tx.execute(
+                "UPDATE msg_attempts SET state='resolved', resolved_as=?, resolved_by=?, resolved_why=?, "
+                "evidence=COALESCE(?, evidence), version=version+1 WHERE message=? AND state='uncertain'",
+                (resolved_as, by, why, ev_json, message_id),
+            )
+            cur_tx.event("mail.resolved", at=now, program=row["program"], subject=f"M-{message_id}", module="msg",
+                         as_state=as_state, by=by, why=why, duplicate_risk=as_state in ("not_admitted", "send"))
+            return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+
+    # @beacon[
+    #   id=msg@Mail.resolve_handover,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Settles one open handover review as handled or moot inside BEGIN IMMEDIATE: re-resolves the live holder through engine.seats.address (never trusting stored owner columns), accepts the current holder only, and accepts Manager only with positive in-transaction proof of an unheld address; the reviewed message's admission facts are never touched.,
+    # ]
+    def resolve_handover(self, message_id: int, *, resolution: str, caller_session: str | None,
+                         caller_role: str | None, evidence: str, tx: Tx | None = None) -> dict:
+        """Resolve ``M-<message_id>``'s open handover review from the live qualified holder (or proved-unheld Manager)."""
+        if resolution not in ("handled", "moot"):
+            raise InvalidEnvelope(f"resolution {resolution!r} is not one of handled, moot")
+        if not (isinstance(evidence, str) and evidence):
+            raise InvalidEnvelope("evidence is a non-empty string")
+        with self._tx_ctx(tx) as cur_tx:
+            obligation = cur_tx.execute(
+                "SELECT * FROM msg_handover_obligations WHERE message = ?", (message_id,)).fetchone()
+            if obligation is None or obligation["state"] != "open":
+                raise InvalidTransition(f"M-{message_id} has no open handover review")
+            msg = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
+            if msg is None:
+                raise InvalidTransition(f"M-{message_id} does not exist")
+            resolved = self._resolve_addr(msg["recipient"], fallback_program=msg["program"])
+            if resolved is None:
+                raise UnauthorizedAction("the address cannot be re-resolved in this transaction")
+            if resolved.status == address.ResolveStatus.LIVE and resolved.session:
+                if not (caller_session is not None and caller_session == resolved.session):
+                    raise UnauthorizedAction(
+                        f"{caller_session or caller_role!r} is not the current qualified holder ({resolved.session})")
+            elif resolved.status in (address.ResolveStatus.UNHELD, address.ResolveStatus.NOT_LIVE,
+                                     address.ResolveStatus.SEALED, address.ResolveStatus.NO_ROW):
+                if caller_role != "manager":
+                    raise UnauthorizedAction(
+                        "only the Manager may resolve a review whose address is positively proved unheld")
+            else:
+                raise UnauthorizedAction(
+                    "the address has no positive proof of a live holder or of being unheld; refusing")
+            now = float(self.clock())
+            resolved_by = caller_session or caller_role
+            cur_tx.execute(
+                "UPDATE msg_handover_obligations SET state='resolved', resolution=?, resolved_at=?, "
+                "resolved_by=?, evidence=?, version=version+1 WHERE message=? AND state='open'",
+                (resolution, now, resolved_by, evidence, message_id),
+            )
+            cur_tx.event("mail.handover_resolved", at=now, program=msg["program"], session=caller_session,
+                         subject=f"M-{message_id}", module="msg", resolution=resolution,
+                         resolved_by=resolved_by)
+            return dict(cur_tx.execute(
+                "SELECT * FROM msg_handover_obligations WHERE message = ?", (message_id,)).fetchone())
+
+    def settle(self, message_id: int, *, attempt_id: int | None, state: str, delivered_to: str | None = None,
+               delivered_scope: str | None = None, delivered_tenure: int | None = None,
+               native_message_id: str | None = None, consumed_state: str | None = None,
+               delivered_via: int | None = None, mirror_fn=None, extra_modules: tuple[str, ...] = ()) -> dict:
+        """Record one delivery outcome and its attempt atomically; an attached mirror runs inside this transaction."""
+        if state not in ("delivered", "withdrawn", "returned", "held", "uncertain", "pending"):
+            raise InvalidEnvelope(f"settle state {state!r} is not a mailbox state")
+        if extra_modules:
+            raise WriteRefused("Mail.settle opens only literal 'msg' writes in W2-A; OUTBOX_WRITES allows only "
+                               "('strand', 'msg')")
+        with self.store.write("msg") as cur_tx:
+            msg = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
+            if msg is None:
+                raise InvalidTransition(f"M-{message_id} does not exist")
+            ts = float(self.clock())
+            assignments = ["state = ?", "waiting_for = NULL", "version = version + 1"]
+            args: list[Any] = [state]
+            for column, value in (("delivered_to", delivered_to), ("delivered_scope", delivered_scope),
+                                  ("delivered_tenure", delivered_tenure), ("native_message_id", native_message_id),
+                                  ("consumed_state", consumed_state), ("delivered_via", delivered_via)):
+                if value is not None:
+                    assignments.append(f"{column} = COALESCE(?, {column})")
+                    args.append(value)
+            if state == "delivered":
+                assignments.append("delivered_at = COALESCE(delivered_at, ?)")
+                args.append(ts)
+                assignments.append("settled_at = COALESCE(settled_at, ?)")
+                args.append(ts)
+                if consumed_state == "consumed":
+                    assignments.append("consumed_at = COALESCE(consumed_at, ?)")
+                    args.append(ts)
+            elif state in ("withdrawn", "returned"):
+                assignments.append("settled_at = COALESCE(settled_at, ?)")
+                args.append(ts)
+            else:
+                assignments.append("settled_at = NULL")
+            args.append(message_id)
+            cur_tx.execute(f"UPDATE msg_messages SET {', '.join(assignments)} WHERE id = ?", tuple(args))
+            updated_msg = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+            attempt_row = None
+            if attempt_id is not None:
+                attempt_state = "admitted" if state == "delivered" else (
+                    "uncertain" if state == "uncertain" else "resolved")
+                cur_tx.execute(
+                    "UPDATE msg_attempts SET state = ?, "
+                    "admitted_at = CASE WHEN ? = 'delivered' THEN COALESCE(admitted_at, ?) ELSE admitted_at END, "
+                    "consumed_at = CASE WHEN ? = 'consumed' THEN COALESCE(consumed_at, ?) ELSE consumed_at END, "
+                    "next_look_at = CASE WHEN ? IN ('consumed', 'not_consumed') "
+                    "OR ? IN ('withdrawn', 'returned') THEN NULL ELSE next_look_at END, "
+                    "version = version + 1 WHERE id = ?",
+                    (attempt_state, state, ts, consumed_state, ts, consumed_state, state, attempt_id),
+                )
+                found = cur_tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone()
+                attempt_row = dict(found) if found is not None else None
+            mirror = mirror_fn or self.desk_mirror
+            if mirror is not None:
+                mirror(cur_tx, updated_msg, attempt_row)
+            cur_tx.event("mail.delivered" if state == "delivered" else "mail.resolved", at=ts,
+                         program=updated_msg["program"], session=delivered_to or updated_msg["delivered_to"],
+                         subject=f"M-{message_id}", module="msg", state=state, attempt_id=attempt_id,
+                         consumed_state=consumed_state)
+            return updated_msg
+
+    # ------------------------------------------------------------------ keeper pass
+
+    # @beacon[
+    #   id=msg@Mail.step,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once, run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers.,
+    # ]
+    def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
+        """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
+        ts = float(self.clock()) if now is None else float(now)
+        dead_classified = 0
+        overdue_notices = 0
+        handover_scanned = 0
+        deliverable_runtimes: set[str] = set()
+        # Phase 1 — classify dead worker custody from the one process witness
+        for attempt in self.store.read(
+                "SELECT * FROM msg_attempts WHERE state = 'sending' ORDER BY taken_at, id LIMIT ?", (ACTIVE_PAGE,)):
+            alive = proc_witness.witness_matches({"pid": attempt["worker_pid"],
+                                                  "start_ticks": attempt["worker_start_ticks"],
+                                                  "boot_id": attempt["worker_boot_id"]})
+            if alive is None or alive is True:
+                continue
+            with self.store.write("msg") as tx:
+                if attempt["write_started_at"] is None:
+                    changed = tx.execute(
+                        "UPDATE msg_attempts SET state='abandoned', version=version+1 "
+                        "WHERE id=? AND state='sending' AND write_started_at IS NULL", (attempt["id"],)).rowcount
+                    if changed == 1:
+                        dead_classified += 1
+                        tx.execute("UPDATE msg_messages SET state='pending', version=version+1 "
+                                   "WHERE id=? AND state='delivering'", (attempt["message"],))
+                else:
+                    changed = tx.execute(
+                        "UPDATE msg_attempts SET state='uncertain', next_look_at=?, unknown_since=?, "
+                        "version=version+1 WHERE id=? AND state='sending' AND write_started_at IS NOT NULL",
+                        (ts, ts, attempt["id"])).rowcount
+                    if changed == 1:
+                        dead_classified += 1
+                        tx.execute("UPDATE msg_messages SET state='uncertain', version=version+1 "
+                                   "WHERE id=? AND state='delivering'", (attempt["message"],))
+        # Phase 2 — select due pending rows and maintain waiting_for
+        for row in self.store.read(
+                'SELECT * FROM msg_messages WHERE state = ? AND "when" IN (?, ?) AND due_at <= ? '
+                'AND (not_before IS NULL OR not_before <= ?) ORDER BY due_at, id LIMIT ?',
+                ("pending", "now", "idle", ts, ts, ACTIVE_PAGE)):
+            if self.seats is None:
+                continue
+            resolved = self._resolve_addr(row["recipient"], fallback_program=row["program"],
+                                          wake_landed=bool(row["wake_landed"]),
+                                          no_redirect=bool(row["no_redirect"]))
+            if resolved is None:
+                continue
+            status = resolved.status
+            if status == address.ResolveStatus.LIVE and resolved.session:
+                runtime = _runtime_of(resolved.session)
+                if runtime is not None:
+                    deliverable_runtimes.add(runtime)
+                if row["waiting_for"] in ("no_live_holder", "unknown_coverage", "not_before"):
+                    with self.store.write("msg") as tx:
+                        tx.execute("UPDATE msg_messages SET waiting_for = NULL WHERE id = ? AND state = 'pending'",
+                                   (row["id"],))
+                continue
+            if status == address.ResolveStatus.SEALED or getattr(status, "value", "") == "landed":
+                with self.store.write("msg") as tx:
+                    current = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
+                    if current is None or current["state"] != "pending":
+                        continue
+                    why = resolved.reason or getattr(status, "value", str(status))
+                    tx.execute(
+                        "UPDATE msg_messages SET state='returned', settled_at=?, why=?, waiting_for=NULL, "
+                        "version=version+1 WHERE id = ? AND state = 'pending'", (ts, why, row["id"]))
+                    tx.event("mail.returned", at=ts, program=current["program"], subject=f"M-{row['id']}",
+                             module="msg", why=why)
+                continue
+            target = "no_live_holder" if status in (address.ResolveStatus.UNHELD, address.ResolveStatus.NOT_LIVE) \
+                else ("unknown_coverage" if status == address.ResolveStatus.UNKNOWN else None)
+            if target is None:
+                continue
+            if row["waiting_for"] != target:
+                with self.store.write("msg") as tx:
+                    tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
+                               (target, row["id"]))
+        # Phase 3 — 15-minute when='now' overdue surfacing (idempotent key, never a manager self-loop)
+        for row in self.store.read(
+                'SELECT * FROM msg_messages WHERE state = ? AND "when" = ? '
+                "AND sender IN ('manager', 'role:primary', 'role:inbox', 'dan') AND recipient != 'manager' "
+                "AND (not_before IS NULL OR not_before <= ?) "
+                "AND (? - CASE WHEN not_before IS NOT NULL AND not_before > created_at "
+                "THEN not_before ELSE created_at END) > ? ORDER BY id LIMIT ?",
+                ("pending", "now", ts, ts, OVERDUE_NOW_S, ACTIVE_PAGE)):
+            notice_key = f"pending-now-overdue:M-{row['id']}"
+            if self.store.read("SELECT 1 FROM msg_messages WHERE key = ?", (notice_key,)):
+                continue
+            try:
+                self.send(key=notice_key, kind="notice", when="now", sender="engine", recipient="manager",
+                          body=f"Message M-{row['id']} ({row['kind']} to {row['recipient']}) has been pending "
+                               f"past 900s.",
+                          authority="system", sender_actor="engine", sender_class="system",
+                          author_kind="system_notice", program=row["program"])
+            except sqlite3.IntegrityError:
+                continue
+            overdue_notices += 1
+        # Phase 4 — finite (cursor, H] wrap scan for handover reviews, carry and notice-only rearm
+        if self._handover_high == 0 or self._handover_cursor >= self._handover_high:
+            self._handover_high = int(self.store.read("SELECT COALESCE(MAX(id), 0) FROM msg_messages")[0][0])
+            self._handover_cursor = 0
+        if self._handover_high > 0:
+            candidates = [int(row["id"]) for row in self.store.read(
+                "SELECT id FROM ("
+                "SELECT id FROM msg_messages WHERE state = 'delivered' "
+                "AND (consumed_state IS NULL OR consumed_state != 'consumed') "
+                "AND (recipient LIKE 'program:%' OR recipient LIKE 'role:%' OR recipient = 'manager') "
+                "AND (about IS NULL OR about NOT LIKE 'handover:M-%') "
+                "UNION "
+                "SELECT message AS id FROM msg_handover_obligations WHERE state = 'open'"
+                ") WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
+                (self._handover_cursor, self._handover_high, HANDOVER_PAGE))]
+            for mid in candidates:
+                handover_scanned += 1
+                try:
+                    with self.store.write("msg") as tx:
+                        self._handover_candidate(tx, mid, ts)
+                except Exception:  # noqa: BLE001 — one row's failure rolls back that row only, retried after a wrap
+                    continue
+            if len(candidates) == HANDOVER_PAGE and candidates[-1] < self._handover_high:
+                self._handover_cursor = candidates[-1]
+            else:
+                self._handover_cursor = 0
+                self._handover_high = 0
+        # Phase 5 — due looks and detached runtime worker launches only (never inline delivery)
+        for row in self.store.read(
+                "SELECT DISTINCT adapter FROM msg_attempts WHERE next_look_at IS NOT NULL AND next_look_at <= ? "
+                "AND adapter IN ('claude', 'opencode', 'antigravity')", (ts,)):
+            deliverable_runtimes.add(row["adapter"])
+        for runtime in sorted(deliverable_runtimes):
+            argv = ["/bin/bash", str(Path(__file__).resolve().parents[2] / "oc.sh"), "mail_worker",
+                    "--runtime", runtime]
+            if self.spawn is not None:
+                self.spawn(argv, unit_name=f"oc-mail-{runtime}")
+            elif os.environ.get("OC_ENGINE_SENDS") != "off":
+                import oc_usage_wake
+                oc_usage_wake._SPAWN(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, unit_name=f"oc-mail-{runtime}")
+        return {"dead_classified": dead_classified, "overdue_notices": overdue_notices,
+                "handover_scanned": handover_scanned, "launched": sorted(deliverable_runtimes)}
+
+    def _resolve_addr(self, addr: str, fallback_program: str | None = None, wake_landed: bool = False,
+                      no_redirect: bool = False):
+        """The one address resolution seam: forwards P5-only keywords only when ``address.resolve`` declares them."""
+        if self.seats is None:
+            return None
+        kwargs: dict[str, Any] = {"meta": self.meta, "index_only": True, "fallback_program": fallback_program}
+        try:
+            parameters = inspect.signature(address.resolve).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "wake_landed" in parameters:
+            kwargs["wake_landed"] = wake_landed
+        if "no_redirect" in parameters:
+            kwargs["no_redirect"] = no_redirect
+        return address.resolve(self.seats, addr, **kwargs)
+
+    def _holder_tuple(self, message) -> tuple[str | None, int | None, str | None]:
+        """The current canonical holder tuple ``(owner_scope, owner_tenure, owner_session)`` for one message."""
+        resolved = self._resolve_addr(message["recipient"], fallback_program=message["program"])
+        if resolved is None or not (resolved.status == address.ResolveStatus.LIVE and resolved.session):
+            return (None, None, None)
+        if resolved.kind == "role":
+            holder = resolved.holder
+            return (f"role:{resolved.role}", holder.number if holder is not None else None, resolved.session)
+        if resolved.kind == "program":
+            return (f"program:{resolved.program}",
+                    _program_tenure_number(self.meta, resolved.program, resolved.session), resolved.session)
+        return (None, None, None)
+
+    def _handover_candidate(self, tx: Tx, mid: int, ts: float) -> None:
+        """One reviewed message inside its own transaction; never mutates the reviewed message itself."""
+        message = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (mid,)).fetchone()
+        if message is None:
+            return
+        obligation = tx.execute("SELECT * FROM msg_handover_obligations WHERE message = ?", (mid,)).fetchone()
+        if message["consumed_state"] == "consumed":
+            if obligation is not None and obligation["state"] == "open":
+                tx.execute(
+                    "UPDATE msg_handover_obligations SET state='resolved', resolution='consumed', resolved_at=?, "
+                    "resolved_by='engine', version=version+1 WHERE message=? AND state='open'", (ts, mid))
+                tx.event("mail.handover_resolved", at=ts, program=message["program"], subject=f"M-{mid}",
+                         module="msg", resolution="consumed")
+            return
+        logical_scope = message["recipient"]
+        owner_scope, owner_tenure, owner_session = self._holder_tuple(message)
+        delivered = (message["delivered_scope"], message["delivered_tenure"], message["delivered_to"])
+        if delivered == (owner_scope, owner_tenure, owner_session):
+            return
+        if message["consumed_state"] == "not_consumed":
+            predecessor, can_carry = message["delivered_to"], False
+            if self.meta is not None and predecessor:
+                try:
+                    view = self.meta.session(predecessor, index_only=True)
+                    if (view is not None and not source_silent(view, view.backend, backend=view.backend)
+                            and getattr(view, "lifecycle_state", None) in ("closed", "ended")):
+                        can_carry = True
+                except Exception:  # noqa: BLE001 — an unreadable predecessor is not positive proof of non-open
+                    can_carry = False
+            if can_carry:
+                about = message["about"] or ""
+                checker = self.desk_valid if about.startswith(("DR-", "desk:")) else (
+                    self.instruction_valid if about.startswith(("D-", "dk:")) else None)
+                allowed = True
+                if checker is not None:
+                    try:
+                        allowed = bool(checker(dict(message)))
+                    except Exception:  # noqa: BLE001 — a failed validity check fails closed, zero carry
+                        allowed = False
+                if not allowed:
+                    return
+                self.send(
+                    key=f"carry:M-{mid}", kind=message["kind"], sender=message["sender"],
+                    sender_session=message["sender_session"],
+                    stamp=json.loads(message["stamp"]) if message["stamp"] else None,
+                    authority=message["authority"], sender_actor=message["sender_actor"],
+                    sender_class=message["sender_class"], author_kind=message["author_kind"],
+                    policy_kinds=json.loads(message["policy_kinds"] or "[]"),
+                    delegation_ap=message["delegation_ap"], resume_grant=message["resume_grant"],
+                    follow_up_ap=message["follow_up_ap"], disposition=message["disposition"],
+                    recipient=message["recipient"], program=message["program"], when=message["when"],
+                    body=message["body"] or "", reply_to=message["reply_to"], repeats=mid,
+                    about=message["about"], about_rev=message["about_rev"],
+                    wake_landed=bool(message["wake_landed"]), no_redirect=bool(message["no_redirect"]), tx=tx,
+                )
+                if obligation is None:
+                    tx.execute(
+                        "INSERT INTO msg_handover_obligations(message, scope, owner_scope, owner_tenure, "
+                        "owner_session, state, opened_at, resolved_at, resolved_by, resolution, version) "
+                        "VALUES (?, ?, ?, ?, ?, 'resolved', ?, ?, 'engine', 'carried', 1)",
+                        (mid, logical_scope, owner_scope, owner_tenure, owner_session, ts, ts))
+                else:
+                    tx.execute(
+                        "UPDATE msg_handover_obligations SET state='resolved', resolution='carried', "
+                        "resolved_at=?, resolved_by='engine', version=version+1 WHERE message=?", (ts, mid))
+                tx.event("mail.handover_resolved", at=ts, program=message["program"], session=owner_session,
+                         subject=f"M-{mid}", module="msg", owner_scope=owner_scope,
+                         owner_tenure=owner_tenure, resolution="carried")
+                return
+        if obligation is None:
+            tx.execute(
+                "INSERT INTO msg_handover_obligations(message, scope, owner_scope, owner_tenure, owner_session, "
+                "state, opened_at, version) VALUES (?, ?, ?, ?, ?, 'open', ?, 1)",
+                (mid, logical_scope, owner_scope, owner_tenure, owner_session, ts))
+            tx.event("mail.handover_opened", at=ts, program=message["program"], session=owner_session,
+                     subject=f"M-{mid}", module="msg", scope=logical_scope, owner_scope=owner_scope,
+                     owner_tenure=owner_tenure)
+        if owner_session and owner_scope and owner_tenure is not None:
+            notice_key = (f"inherit:M-{mid}:{logical_scope}:{owner_scope}:{owner_tenure}:{owner_session}")
+            existing = tx.execute("SELECT * FROM msg_messages WHERE key = ?", (notice_key,)).fetchone()
+            if existing is None:
+                notice = self.send(
+                    key=notice_key, kind="notice", when="now", sender="engine", recipient=owner_scope,
+                    program=message["program"], about=f"handover:M-{mid}",
+                    body=(f"Handover review required for M-{mid} (admitted to {message['delivered_to']} under "
+                          f"receipt {message['native_message_id']}; consumption "
+                          f"{message['consumed_state'] or 'unknown'}). Inspect M-{mid} and run "
+                          f"oc.sh room mail resolve-handover M-{mid} --resolution handled|moot."),
+                    authority="system", sender_actor="engine", sender_class="system",
+                    author_kind="system_notice", intended_session=owner_session, tx=tx)
+                active_notice_id = notice["id"]
+            else:
+                active_notice_id = existing["id"]
+                unaccepted = (existing["state"] in ("withdrawn", "returned")
+                              and ((existing["state"] == "withdrawn" and existing["why"] == "review_owner_changed")
+                                   or (existing["state"] == "returned"
+                                       and existing["why"] == "review_route_unavailable")))
+                if unaccepted and existing["legacy"] == 0:
+                    attempts = tx.execute(
+                        "SELECT * FROM msg_attempts WHERE message = ? ORDER BY n", (active_notice_id,)).fetchall()
+
+                    def proved_unadmitted(attempt) -> bool:
+                        if attempt["write_started_at"] is None and attempt["state"] in (
+                                "sending", "abandoned", "refused"):
+                            return True
+                        if attempt["state"] == "refused":
+                            return True
+                        return (attempt["state"] == "resolved"
+                                and attempt["resolved_as"] == "not_admitted")
+
+                    if all(proved_unadmitted(attempt) for attempt in attempts):
+                        tx.execute(
+                            "UPDATE msg_attempts SET state='abandoned', version=version+1 "
+                            "WHERE message=? AND state='sending' AND write_started_at IS NULL",
+                            (active_notice_id,))
+                        tx.execute(
+                            "UPDATE msg_messages SET state='pending', why=NULL, settled_at=NULL, waiting_for=NULL, "
+                            "version=version+1 WHERE id=?", (active_notice_id,))
+                        tx.event("review_presentation_retry", at=ts, program=message["program"],
+                                 session=owner_session, subject=f"M-{mid}", module="msg",
+                                 notice=active_notice_id, key=notice_key)
+            tx.execute(
+                "UPDATE msg_handover_obligations SET owner_scope=?, owner_tenure=?, owner_session=?, notice=?, "
+                "version=version+1 WHERE message=? AND state='open'",
+                (owner_scope, owner_tenure, owner_session, active_notice_id, mid))
+            tx.execute(
+                "UPDATE msg_messages SET state='withdrawn', why='review_owner_changed', settled_at=?, "
+                "waiting_for=NULL, version=version+1 WHERE about=? AND id != ? AND state='pending'",
+                (ts, f"handover:M-{mid}", active_notice_id))
+
+    # ------------------------------------------------------------------ retention
+
+    def prune_step(self, now: float, after: tuple[float, int] | None = None) -> RetentionStep:
+        """One bounded retention step: clear 30-day settled bodies, prune 90-day child rows, keep every tombstone."""
+        body_cutoff = float(now) - BODY_RETENTION_S
+        row_cutoff = float(now) - ROW_RETENTION_S
+        reference_cutoff = float(now) - ROW_RETENTION_S
+        protected = (
+            "(m.state NOT IN ('delivered','withdrawn','returned') OR m.settled_at IS NULL"
+            " OR (m.kind = 'ask' AND m.answered_by IS NULL)"
+            " OR EXISTS (SELECT 1 FROM msg_handover_obligations o WHERE o.message = m.id AND o.state = 'open')"
+            " OR EXISTS (SELECT 1 FROM msg_handover_obligations o WHERE o.state = 'open'"
+            "            AND m.about = 'handover:M-' || o.message)"
+            " OR EXISTS (SELECT 1 FROM msg_messages r"
+            "            WHERE (r.reply_to = m.id OR r.repeats = m.id OR r.delivered_via = m.id)"
+            "              AND (r.state NOT IN ('delivered','withdrawn','returned') OR r.settled_at IS NULL"
+            "                   OR r.settled_at > ? OR (r.kind = 'ask' AND r.answered_by IS NULL))))"
+        )
+        examined = 0
+        acted = 0
+        last_cursor = after
+        with self.store.write("msg") as tx:
+            # 30-day body clear
+            where = ["m.settled_at IS NOT NULL", "m.settled_at <= ?", "m.body IS NOT NULL"]
+            args: list[Any] = [reference_cutoff, body_cutoff]
+            if after is not None:
+                where.append("(m.settled_at > ? OR (m.settled_at = ? AND m.id > ?))")
+                args.extend([float(after[0]), float(after[0]), int(after[1])])
+            args.append(RETENTION_EXAMINE_LIMIT)
+            for row in tx.execute(
+                    f"SELECT m.id, m.settled_at, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected "
+                    f"FROM msg_messages m WHERE {' AND '.join(where)} ORDER BY m.settled_at, m.id LIMIT ?",
+                    tuple(args)).fetchall():
+                examined += 1
+                last_cursor = (float(row["settled_at"]), int(row["id"]))
+                if row["_protected"] or acted >= RETENTION_DELETE_LIMIT:
+                    continue
+                tx.execute("UPDATE msg_messages SET body = NULL WHERE id = ?", (row["id"],))
+                tx.execute("UPDATE msg_attempts SET composed_body = NULL WHERE message = ?", (row["id"],))
+                acted += 1
+            # 90-day child-row prune, keeping every msg_messages header/key tombstone
+            if examined < RETENTION_EXAMINE_LIMIT and acted < RETENTION_DELETE_LIMIT:
+                remaining = RETENTION_EXAMINE_LIMIT - examined
+                for row in tx.execute(
+                        f"SELECT m.id, CASE WHEN {protected} THEN 1 ELSE 0 END AS _protected FROM msg_messages m "
+                        "WHERE m.settled_at IS NOT NULL AND m.settled_at <= ? "
+                        "AND (m.stamp IS NOT NULL "
+                        "     OR EXISTS (SELECT 1 FROM msg_attempts a WHERE a.message = m.id) "
+                        "     OR EXISTS (SELECT 1 FROM msg_records r WHERE r.message_id = m.id)) "
+                        "ORDER BY m.settled_at, m.id LIMIT ?",
+                        (reference_cutoff, row_cutoff, remaining)).fetchall():
+                    examined += 1
+                    if row["_protected"] or acted >= RETENTION_DELETE_LIMIT:
+                        continue
+                    tx.execute("DELETE FROM msg_attempts WHERE message = ?", (row["id"],))
+                    tx.execute("DELETE FROM msg_records WHERE message_id = ?", (row["id"],))
+                    tx.execute("UPDATE msg_messages SET body = NULL, stamp = NULL WHERE id = ?", (row["id"],))
+                    acted += 1
+        exhausted = examined < RETENTION_EXAMINE_LIMIT and acted < RETENTION_DELETE_LIMIT
+        return RetentionStep(examined=examined, deleted=acted, cursor=last_cursor, exhausted=exhausted)
