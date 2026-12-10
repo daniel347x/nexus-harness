@@ -436,8 +436,9 @@ def oc_mcp() -> list[dict]:
     return oc_get("/api/mcp", timeout=30) or []
 
 
-def oc_models() -> list[dict]:
-    return oc_get("/api/model", timeout=60) or []
+def oc_models(directory: str | None = None, *, timeout: float = 60) -> list[dict]:
+    """Available models at the default or explicit Location; an optional timeout shares the caller's budget."""
+    return oc_get("/api/model" + _query({"location[directory]": directory}), timeout=timeout) or []
 
 
 # ----------------------------------------------------------------------------- models
