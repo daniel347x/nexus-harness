@@ -18,20 +18,32 @@ from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_sess
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
 from .meta.views import coverage_state, format_coverage
+from .prog.bookkeeping import (Bookkeeping, BookkeepingConflict, BookkeepingInvalid, BookkeepingNotFound,
+                               normalize_outcome)
 from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
 from .seats.tenures import Hold, Tenure
-from .store import Store, StoreError
+from .store import ProgNotMigrated, Store, StoreError
 
 
 def _query(method):
-    """Keep argument, missing-target and unavailable-store failures in the same answer envelope."""
+    """Keep argument, missing-target, migration-pending and unavailable-store failures in the same answer envelope."""
     @wraps(method)
     def read(self, *args, **kwargs):
         try:
             return method(self, *args, **kwargs)
+        except ProgNotMigrated as error:
+            # Fail closed before the store clause: a prog answer that is not migrated is never "unknown coverage".
+            return self._answer(error=("prog_migration_pending", str(error)),
+                                coverage={"prog": "migration_pending"})
+        except BookkeepingInvalid as error:   # also a ValueError: the bookkeeping code is the precise one
+            return self._answer(error=("invalid_argument", str(error)))
+        except BookkeepingNotFound as error:
+            return self._answer(error=("not_found", str(error)))
+        except BookkeepingConflict as error:
+            return self._answer(error=("conflict", str(error)))
         except (NoSuchSession, NoSuchProgram, NoSuchSocket) as error:
             return self._answer(error=("not_found", str(error)))
         except ValueError as error:
@@ -475,16 +487,19 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons.,
+    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons. Always projects the bounded Conductor history Dock handle (None cleanly before migration) and, with baton=True, the full bookkeeping baton plus handoff_stuck counted from the open Conductor tenure and its indexed liveness; the baton read is strictly read-only and fails closed prog_migration_pending before cutover.,
     # ]
     @_query
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
                 state: str | None = None, limit: int = 20,
                 cursor: str | None = None, fresh: bool = False, index_only: bool = False,
-                include_history: bool = False) -> dict:
+                include_history: bool = False, baton: bool = False) -> dict:
         _modes(fresh, index_only)
         _limit(limit)
         p = _handle(handle)
+        if baton:
+            # The baton is authoritative only after cutover: fail closed before any Workflowy or native read.
+            Bookkeeping.require_migrated(self.store)
         view = self.meta.program(p, fresh=fresh, index_only=index_only, sessions=sessions)
         reading = rules.acting_conductor(view)
         data = _program_data(view)
@@ -518,6 +533,13 @@ class Room:
                 )[0][0])
                 inherited_reviews = {"open": open_n}
         data.update(messages_waiting=messages_waiting, inherited_reviews=inherited_reviews)
+        # The bounded history Dock is a plain projection of the bookkeeping state: None before cutover, never a write.
+        data["conductor_history_dock"] = Bookkeeping.history_dock(self.store, p)
+        if baton:
+            baton_data = Bookkeeping.get_baton(self.store, p)
+            if baton_data is not None:
+                baton_data["handoff_stuck"] = self._handoff_stuck(p, baton_data)
+            data["baton"] = baton_data
         items, more, next_cursor, session_stale = None, False, None, []
         if data["allocator"] is None:
             session_stale.append("allocator: " + (allocator.get("error") or {}).get("message", "unknown coverage"))
@@ -560,6 +582,57 @@ class Room:
         return self._answer(data=data, items=items, coverage=view.coverage, more=more, cursor=next_cursor,
                             stale=[*session_stale, *([reading.why] if unknown else [])],
                             error=("unknown_coverage", reading.why) if unknown else None)
+
+    # @beacon[
+    #   id=engine-room@Room.bookkeeping_journals,
+    #   slice_labels=opc-room-api,opc-program-core,
+    #   kind=ast,
+    #   comment=Page one program's operation journals newest-first through opaque keyset cursors strictly on the read-only store, fail-closed prog_migration_pending before cutover; never opens a writer store or writes SQLite.,
+    # ]
+    @_query
+    def bookkeeping_journals(self, program: str, *, outcome: str | None = None, limit: int = 20,
+                             cursor: str | None = None) -> dict:
+        """Page one program's operation journals from the authoritative SQLite ledger, 20 per page."""
+        _limit(limit)
+        p = _handle(program)
+        Bookkeeping.require_migrated(self.store)
+        wanted = normalize_outcome(outcome) if outcome is not None else None
+        items, more, next_cursor = Bookkeeping.list_journals(self.store, p, outcome=wanted, limit=limit,
+                                                             cursor=cursor)
+        return self._answer(data={"program": p, "outcome": wanted}, items=items, coverage={"prog": "ok"},
+                            more=more, cursor=next_cursor)
+
+    def _open_program_tenure(self, program: str) -> dict | None:
+        """The program's open Conductor tenure, read from the one authority without admission or any write."""
+        if not self._has_table("seats_tenures"):
+            return None
+        rows = self.store.read(
+            "SELECT number, session FROM seats_tenures "
+            "WHERE scope = ? AND role = 'conductor' AND state = 'open' "
+            "ORDER BY number DESC, sub_ordinal DESC LIMIT 1", (f"program:{program}",))
+        return dict(rows[0]) if rows else None
+
+    def _session_live(self, session: str | None) -> bool:
+        """Whether a tenure's session is still live: closed is resumable, absent or unknown is not live."""
+        if not session:
+            return False
+        try:
+            view = self.meta.session(session, index_only=True)
+        except (NoSuchSession, NoSuchProgram, NoSuchSocket):
+            return False
+        return getattr(view, "lifecycle_state", None) in ("starting", "open", "closed")
+
+    def _handoff_stuck(self, program: str, baton: dict) -> bool:
+        """A live baton nobody will take: no open Conductor, another number, or a dead successor."""
+        if not baton.get("handoff_active"):
+            return False
+        successor = baton.get("handoff_successor_n")
+        holder = self._open_program_tenure(program)
+        if holder is None:
+            return True
+        if successor is not None and int(holder.get("number") or 0) != int(successor):
+            return True
+        return not self._session_live(holder.get("session"))
 
     # @beacon[
     #   id=engine-room@allocator,
