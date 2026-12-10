@@ -455,6 +455,7 @@ class Store:
             db.execute(f"PRAGMA busy_timeout={int(BUSY_SECONDS * 1000)}")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA foreign_keys=ON")
             os.chmod(resolved, 0o600)
             store = cls(db, resolved)
             store._consume_restore_marker()
@@ -490,8 +491,9 @@ class Store:
     @classmethod
     def memory(cls) -> "Store":
         """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
-        return cls(sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False),
-                   None)
+        db = sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False)
+        db.execute("PRAGMA foreign_keys=ON")
+        return cls(db, None)
 
     def restore_marker_state(self) -> str | None:
         """Read-only fail-closed restore-marker check: ``None`` | ``'restore_pending'`` | ``'restore_marker_corrupt'``.

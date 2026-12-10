@@ -78,6 +78,7 @@ from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadl
 
 from .meta import Meta
 from .msg import Mail
+from .prog import Boom
 from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy
 from .store import (FILE_NAME, RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, STORE_DIR_ENV,
@@ -196,7 +197,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents (message intents through the Door only while the mailbox authority is not live), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention; W4-C adds the zero-I/O Boom.step owner/publication recovery on every pass and the SQLite-only prog:boom_runs / prog:boom_blobs housekeeping slots. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -224,6 +225,9 @@ class Keeper:
         from proc_witness import boot_id
         self.closes.boot_id = boot_id()   # startup I/O only; Close.step never reads /proc
         self.clock = clock
+        # W4-C Boom authority: constructed before the housekeeping slots, whose lambdas call it. Only constructing it
+        # here; Boom.step and the prog:boom_runs / prog:boom_blobs slots run on the pass and stay SQLite-only.
+        self.boom = Boom(store, clock=clock)
         # The durable mailbox consumer (W2-A §6.7, W2-B §4.1): `meta` and `door` are this keeper's own readers. The
         # Desk mirror and the Seats return mirror are wired through runtime getattr (A1), so neither companion must
         # exist first; the mailbox is injected into the seats and the Switchboard for their migrated senders. Its
@@ -279,6 +283,7 @@ class Keeper:
             self._step(report, "holds", lambda: self.meta.admit_holds(now))   # P3 E1.5: inert until the host lists hold
             self._step(report, "closes", lambda: self._close_pass(now))
             self._step(report, "switchboard", lambda: self.switchboard.step(now, world=self.world.get("switchboard")))
+            self._step(report, "boom", lambda: self.boom.step(now))   # W4-C: zero-I/O owner/publication recovery
             recover = self._is_ready(now) and now >= self.next_recovery
             if recover:
                 self.next_recovery = now + RECOVERY_EVERY
@@ -514,6 +519,8 @@ class Keeper:
                            f"journal event(s) older than {JOURNAL_DAYS} days"),
             _RetentionSlot("mail:retention", lambda now, after: self.mail.prune_step(now, after),
                            "settled mail message(s)"),
+            _RetentionSlot("prog:boom_runs", lambda now, after: self.boom.prune_runs_step(now, after=after),
+                           "old boom run row(s) older than 30 days"),
         ]
         for role in self.seats.queue_roles():
             slots.append(_PieceSlot(f"seats:queue:{role}", lambda now, r=role: self.seats.prune_queue(r, now)))
@@ -523,6 +530,7 @@ class Keeper:
             _PieceSlot("switchboard", lambda now: self.switchboard.housekeeping(now)),
             _PieceSlot("meta:history", lambda now: self.meta.housekeeping_history(now)),
             _PieceSlot("meta:kinds", lambda now: self.meta.housekeeping_kinds_step(now)),
+            _PieceSlot("prog:boom_blobs", lambda now: self.boom.sweep_idle_blobs(now)),
         ])
         return slots
 
@@ -565,7 +573,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the five retention tables (seats_deliveries, seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each stepped retention table (the seats delivery/recovery tables, the engine once/event journal tables, the mail message table and prog_boom_runs) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, stepped Meta kinds-and-carriers, and the SQLite-only prog:boom_blobs sweep each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""
