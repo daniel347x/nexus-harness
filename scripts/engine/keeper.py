@@ -34,6 +34,10 @@ simply run again:
     mailbox schema on first use, classifies dead worker custody, refreshes due ``waiting_for`` states, surfaces
     manager/Dan ``when='now'`` rows pending past 900 s once, advances the finite ``(cursor, H]`` handover wrap scan
     (including proved-unadmitted notice-only rearm), and launches detached ``oc-mail-<runtime>`` units only.
+3c. **Docket** (``Docket.step``, W3-A §6.7): one bounded pass with zero Workflowy source reads — settles paid, moot
+    and sealed resume debts, sends each keyed 30-minute reminder and 60-minute Manager review once, and emits one
+    handover snapshot per new conductor tenure. The mailbox consumes the same ``instruction_valid`` fence, so a
+    detached worker acts only on the effective revision of an open decision.
 4. **Housekeeping** (hourly): what is closed and older than seven days leaves the store (the journal keeps 30 days) and settled mail messages (30-day body clear / 90-day tombstone prune via ``mail:retention``).
 5. **Heartbeat** (``engine_heartbeat``): written as the pass starts and as it ends, with its steps and errors. Health
    reads it: a pass older than five minutes makes every role read ``unknown``. Every error of a pass (a step that
@@ -72,6 +76,7 @@ import time
 
 from workflowy_invocation import PassDeadline, current_pass_deadline, pass_deadline
 
+from .dk import Docket
 from .meta import Meta
 from .msg import Mail
 from .room import Room
@@ -192,7 +197,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle intents, ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only) and the docket pass (Docket.step: resume debts and one handover snapshot per new conductor tenure, ZERO Workflowy source reads and no card resume). Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Install the Door digest hook and expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -225,6 +230,14 @@ class Keeper:
         # `oc.sh engine status` builds one over whatever store it was handed.
         self.mail = Mail(store, self.seats, meta=self.meta, door=self.seats.door, clock=self.clock)
         self._mail_ready = False
+        # The docket's keeper pass (W3-A §6.7): one Docket over this keeper's own readers. `desk` is read from an
+        # optional attribute a caller may set and is never assigned here: the keeper composes no Desk of its own.
+        # The mailbox consumes the same fence, so a detached worker acts only on an effective revision.
+        self.docket = Docket(store, mail=None, desk=getattr(self, "desk", None),
+                             meta=self.meta, seats=self.seats, clock=self.clock)
+        self.docket.mail = self.mail
+        self.mail.instruction_valid = self.docket.instruction_valid
+        self._docket_ready = False
         self.boot_at = _quiet(boot_time) if boot_at is READ else boot_at
         beat = self.heartbeat()
         self.number = int(beat["pass"]) if beat else 0
@@ -277,6 +290,7 @@ class Keeper:
                                                                 recover_=recover and not detached,
                                                                 world=seats_world))
             self._step(report, "mail", lambda: self._mail_step(now))
+            self._step(report, "docket", lambda: self._docket_step(now))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
             if self._housekeeping_due(now):
@@ -404,6 +418,34 @@ class Keeper:
         if launched:
             did.append("launched " + ", ".join(str(r) for r in launched))
         return {"did": did, "errors": []}
+
+    def _docket_step(self, now: float) -> dict:
+        """One bounded docket pass in the keeper loop (W3-A §6.7): resume debts and handover snapshots, no card reads.
+
+        ``Keeper._step`` reads ``did``/``errors`` from a mapping, while ``Docket.step`` answers six counters, so they
+        are turned into step lines here. The step is said even when every counter is zero (``checked 0``), so
+        ``report["steps"]["docket"]`` always proves the pass ran it.
+        """
+        if not self._docket_ready:
+            Docket.ensure(self.store)   # the docket's tables, once, at the first pass that steps it
+            self._docket_ready = True
+        summary = self.docket.step(now, world=self.world.get("docket"))
+        if not isinstance(summary, dict):
+            return {"did": [str(summary)] if summary else ["checked 0"], "errors": []}
+        did: list[str] = []
+        if summary.get("debts_checked"):
+            did.append(f"{summary['debts_checked']} resume debt(s) checked")
+        if summary.get("closed"):
+            did.append(f"{summary['closed']} resume debt(s) closed")
+        if summary.get("reminded"):
+            did.append(f"{summary['reminded']} resume reminder(s)")
+        if summary.get("escalated"):
+            did.append(f"{summary['escalated']} resume review(s) escalated")
+        if summary.get("watermarks_seeded"):
+            did.append(f"{summary['watermarks_seeded']} handover watermark(s) seeded")
+        if summary.get("handovers_sent"):
+            did.append(f"{summary['handovers_sent']} handover snapshot(s) sent")
+        return {"did": did or ["checked 0"], "errors": []}
 
     def _is_ready(self, now: float) -> bool:
         """Before the first recovery: OpenCode, the Claude host and a Workflowy tab answer (asked every 30 s)."""

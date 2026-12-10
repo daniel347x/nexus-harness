@@ -21,6 +21,9 @@ Each source is read once; one that cannot be read shows `unknown` with its reaso
             note's live registry rows, quick_state, seal pointer and policy.job (oc_seal_status.parse_root).
   seal      oc_seal_status.sealed_now: the seal index, else the note the root pointer names.
   card      the root's 📇 Card child (cache-only), else the Library's local copy (program_cards).
+  docket    the program's open formal decisions (Room.decisions, read-only, cache-free): its first decision is the
+            question a halted state names, ahead of the card's stale Dan: prose; an unreadable docket says unknown,
+            never the prose. No engine store at all (an offline run) leaves the card's prose as before.
   sessions  which sessions are the program's: Meta's members (program(p).members, from its index, as the Conductor
             below), each read from the NOW inventory, once for every program (oc_view_now.window_inventory: both
             backends, any age, one fast Claude host attempt). Workers are the members still there other than its
@@ -57,6 +60,7 @@ import asyncio
 import html
 import json
 import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -404,20 +408,36 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit:
 
 # ----------------------------------------------------------------------------- the judgment: state and moves
 
-def owed_question(card: dict | None) -> str | None:
+def owed_question(card: dict | None, *, decisions: list[dict] | None = None) -> str | None:
+    """The one question the program waits on: its first open formal decision, else the card's `Dan:` prose.
+
+    ``decisions`` is the program's open docket (``Room.decisions(open_only=True)``): a formal question is answered
+    from the facts, ahead of any prose on the card. An empty list is a genuinely empty docket, so the prose stands;
+    ``None`` (no docket read at all) keeps the legacy prose answer.
+    """
+    if decisions:
+        first = decisions[0]
+        summary = first.get("summary") or first.get("body_summary")
+        detail = f" · {crop(str(summary), 160)}" if summary else ""
+        return f"{first.get('id')} · decider {first.get('decider')}{detail}"
     for item in ((card or {}).get("owed") or {}).get("items") or []:
         if str(item).startswith("Dan:"):
             return re.sub(r"^Dan:\s*(?:answer\s*[—-]\s*)?", "", str(item)).strip() or None
     return None
 
 
-def state_of(look: dict, conductor: dict) -> dict:
+def state_of(look: dict, conductor: dict, *, decisions: list[dict] | None = None,
+             decisions_error: str | None = None) -> dict:
     """{"word": running | waiting | done | sealed | archived | unknown, "text"} ([ap:NO3P6I] §2.8's state line)."""
     seal, card = look["seal"], (look.get("card") or {}).get("parts") or {}
     if look["archived"]:
         return {"word": "archived", "text": "archived" + (" · sealed" if seal["state"] == "sealed" else "")}
     if seal["state"] == "sealed":
         return {"word": "sealed", "text": "sealed"}
+    if decisions_error:
+        # An unread docket is not an empty one: say so, never fall back to prose that may be stale.
+        return {"word": "unknown", "question": None, "decisions_error": decisions_error,
+                "text": f"unknown (the formal docket could not be read: {decisions_error})"}
     busy = conductor["status"] in ("mid-turn", "background")
     is_live = conductor.get("live") if isinstance(conductor.get("live"), bool) else (conductor["status"] in LIVE)
     stopped = "" if is_live else " · no live Conductor"
@@ -427,14 +447,15 @@ def state_of(look: dict, conductor: dict) -> dict:
     word = None
     if look["kind"] == "quick" and quick.get("state"):
         word = {"halted": "waiting", "done": "done", "running": "running", "seeded": "running"}.get(quick["state"])
-        question = quick.get("question") or owed_question(card)
+        question = quick.get("question") or owed_question(card, decisions=decisions)
     else:
         word = {"halted": "waiting", "done": "done"}.get(result, "running")
-        question = owed_question(card)
+        question = owed_question(card, decisions=decisions)
     if word == "done" and busy:
         word = "running"
     if word == "waiting":
-        return {"word": "waiting", "text": f"waiting on Dan: {question or 'its question is on its card'}" + tail,
+        who = decisions[0].get("decider") if decisions else "Dan"
+        return {"word": "waiting", "text": f"waiting on {who}: {question or 'its question is on its card'}" + tail,
                 "question": question}
     if word in ("done", "running"):
         return {"word": word, "text": word + (stopped if word == "running" else "") + tail}
@@ -561,11 +582,46 @@ def moves_of(card: dict) -> list[dict]:
     return out
 
 
+def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
+    """The program's open formal decisions (W3-A §6.3), read-only: ``(decisions, error)``.
+
+    A NOW window that already carries one opened reader (``window.room["room"]``) is used as is and never closed;
+    otherwise one strict reader is opened for this look and closed here. A missing engine store is the only silent
+    case (an offline ``oc.sh engage`` has no docket and keeps the card's prose); an envelope error is said, never
+    taken as an empty docket.
+    """
+    reader = ((getattr(window, "room", None) or {}).get("room") if window is not None else None)
+    opened = None
+    try:
+        if reader is None:
+            from engine.room import Room
+            from engine.store import StoreError
+            try:
+                opened = reader = Room.open()
+            except (StoreError, OSError, sqlite3.Error):
+                return None, None
+        if not hasattr(reader, "decisions"):
+            return None, None
+        answer = reader.decisions(program=look.get("ap"), open_only=True)
+    except Exception as error:  # noqa: BLE001 — an unread docket is said as unknown, never taken as empty
+        return None, f"unknown_coverage: {crop(str(error), 160)}"
+    finally:
+        if opened is not None:
+            try:
+                opened.store.close()
+            except Exception:  # noqa: BLE001 — a failed close never changes an answer already read
+                pass
+    error = (answer or {}).get("error") or {}
+    if error:
+        return None, f"{error.get('code') or 'unknown_coverage'}: {error.get('message') or 'docket unread'}"
+    return list(answer.get("items") or []), None
+
+
 # @beacon[
 #   id=oc-engage@build_card,
 #   slice_labels=opc-engage,opc-addressing,opc-room-api,
 #   kind=ast,
-#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence and exact-ID NOW metadata. Preserve legacy ProgramView callers, context readings, worker projections, state and open moves.,
+#   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence, exact-ID NOW metadata and the program's open formal docket (Room.decisions read-only, ahead of card prose; an unread docket is unknown, never prose). Preserve legacy ProgramView callers, context readings, worker projections, the exact 17-key card, state and open moves.,
 # ]
 def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: str | None = None,
                questions=None, view=None, view_error: str | None = None, all_workers: bool = False) -> dict:
@@ -588,12 +644,13 @@ def build_card(look: dict, window, *, rooms: Rooms | None = None, window_error: 
                                                    f"Meta could not answer ({view_error or 'not read'})")
     workers, more = (workers_of(look, window, sessions, rooms, limit=None if all_workers else WORKERS_SHOWN)
                      if window is not None and view is not None else ([], 0))
+    decisions, decisions_error = _open_decisions(look, window)
     card = {"handle": look["ap"], "uuid": look.get("uuid"), "title": look["title"], "kind": look["kind"],
             "root": "archived" if look["archived"] else "live", "sealed": look["seal"], "conductor": conductor,
             "workers": workers, "workers_more": more, "workers_unknown": unknown,
             "card": look.get("card") or {"parts": None, "source": "unknown", "error": "not read"},
             "job": look.get("job"), "company_facing": company_facing(look["ap"], look.get("uuid"))}
-    card["state"] = state_of(look, conductor)
+    card["state"] = state_of(look, conductor, decisions=decisions, decisions_error=decisions_error)
     try:
         from oc_view_cache import Cache, asked_row
         records = (questions or (lambda uuid: Cache(uuid).questions(limit=ASKED_SHOWN)))(look.get("uuid")) \
