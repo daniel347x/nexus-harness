@@ -36,6 +36,7 @@ flowchart LR
         Proxy["payload proxy :4097<br/>(stream_observation tap)"]
         Cond["conductor_bookkeeping<br/>OperationJournal"]
         Views["oc_view_cache · oc_telemetry"]
+        Prog["ProgramCards · oc_seal_ledger · SealQueue<br/>(ProgRecords, scripts/engine/prog/;<br/>atomic 4-module seal)"]
         Pub["published_source.py"]
         WT["workers · Conductors<br/>(git worktree add)"]
         Seat["oc_seat quick starts<br/>(record_first_input)"]
@@ -50,6 +51,7 @@ flowchart LR
         AGY[("Antigravity native store<br/>conversations/, brain/,<br/>the shared summaries index")]
         HIS[("history/archive.sqlite3<br/>+ full originals")]
         ENG[("engine.sqlite3")]
+        PRG[("engine.sqlite3<br/>prog_records / prog_meta<br/>(6 lean kinds; records_migrated_at gate)")]
         IDX[("memory index.sqlite3<br/>+ vectors/ + state")]
         CAPDB[("memory-cap events.sqlite3")]
         WFA[("ManagerLibrary\\workflowy\\*.json")]
@@ -73,6 +75,7 @@ flowchart LR
     Usage --> LED
     Hist --> HIS
     Eng --> ENG
+    Prog --> PRG
     Mem --> IDX
     Cap --> CAPDB
     Daemon --> WFA
@@ -103,6 +106,8 @@ flowchart LR
 | Antigravity's native store, `~/.gemini/antigravity-cli/`: `conversations/‹id›.db`, `brain/‹id›/`, `annotations/`, and the shared `conversation_summaries.db`, `cache/conversation_metadata.json`, `jetbox_summaries_proto.pb` | the `agy` binary only | `agy` itself (a startup reconciliation of the summaries index, seen in its log); History's original copies one conversation's `.db` and `brain/`; the census reads the index's header and counts `.db` names | **none active today.** `Host.remove_neon_files` deletes nothing here; `history_trim.NeonTrim.unnamed` stays gated until the host advertises `forget_native` (not yet implemented); `agy`'s own `conversations clean` is never called; History's restore is the only writer of ours and replaces nothing. See [the trim](opc-trim.md) | — | **C** (15 min changed, daily; Library daily delta + weekly transcripts) captures optional `conversations/`, `brain/`, `annotations/`; shared index/cache files (`conversation_summaries.db`, `cache/`, `jetbox_summaries_proto.pb`) are not in any group |
 | `history/archive.sqlite3` + full originals | `oc_history.capture` → `write_session`; `history_trim._write_originals` before a trim | the App's History, `oc_search`, the engine feeds, memory L1 | none: permanent (rows are marked pruned, not removed); originals permanent; the sweep removes day-old hidden publication temps only | `oc-history-capture.timer` (15 min); `oc-history-sweep.timer` (daily export and trim; atomic `trim-status.json` for `history:trim`) | D (15 min, daily); Library monthly images |
 | `engine/engine.sqlite3` | the engine keeper's `Store.write` | Meta, Seats, Switchboard, Room (`Store.reader`), `oc.sh engine` | `Keeper._housekeeping`: at most one step or hourly piece per pass — 500-of-2,000 indexed `(age, rowid)` steps for deliveries/recoveries/once (7 days) and `meta_sessions`/journal (30 days); per-role `queue.edit`, `policy.prune`, `Switchboard.housekeeping`, History facts and stepped Meta kinds/carriers each in their own pass | `oc-engine.service` | **N** (dedicated SQLite group: 15 min, daily; Library daily; `restore.in_place_enabled: false` until the engine reads `restore-marker.json`) |
+| `engine.sqlite3` `prog_records` + `prog_meta` | `ProgRecords` (`scripts/engine/prog/`), the sole `prog_*` writer; `ProgramCards`, `oc_seal_ledger` and `SealQueue` write through it | `ProgramCards`' local sections, `oc_seal_ledger`, `Room.seal*`/`Room.prog_records`, the Manager App `SealQueue`, and `pane_program_cards`' O(1) witnesses | `SealQueue`'s `queue_mutate` prunes finished `seal_request` entries past `KEEP_FINISHED = 400` inside the same transaction; no age deleter removes record rows; `program-seals.jsonl` and `seal-queue.json` are retired | `oc-engine.service` (keeper and CLI) and the App's SealQueue | **N** (the `engine.sqlite3` SQLite group: 15 min, daily; Library daily) |
+| `ManagerLibrary/app-marks/program-cards/<CORE>.json` | `ProgramCards.write` / `sync` (a rebuildable Workflowy card cache) | `ProgramCards.load` / `all` and the App's card builder | rebuilt from Workflowy plus `prog_records`; deleting it loses no local section | the App builder / `oc.sh card sync` | lives in the Library |
 | memory `index.sqlite3` + `vectors/` (`~/.cache/opencode-companion/memory/`) | `oc.sh mem ingest` / `embed` | `oc.sh mem search`, Desk quotation check | `memory/retention.prune`: per-level windows `L1 none · L2 2y · L3 180d · L4 none · L5 2y · L6 none` delete aged-out docs whole and refresh `vectors/`; census lines `store:memory-index` (42 GB) and `store:memory-vectors` (10 GB) | `oc-mem-*` timers (`cmd_ingest`) | M (daily; Library newest 3) |
 | `~/.local/state/opencode-companion/memory/` (`desk/runs/`, `desk/requests/`, `ingest.log`, `claims/`) | `oc_mem`, `oc_desk`, `oc-mem-claims` | Desk runs, delivery queue, diagnostics | mapped as `store:memory-state` (1 GB) and `memory:trim`; state-folder pruner not built yet | — | **S** (daily delta) for `memory/desk` and `memory/claims`; `ingest.log` is ephemeral (`*.log`) |
 | `memory-cap/events.sqlite3` | `oc_memory_cap.watch` | `oc_memory_cap.status` | `oc_memory_cap.prune`: command rows older than 7 days whose cgroup is gone | `oc-memory-cap-watch.service` | **S** (daily delta) |
