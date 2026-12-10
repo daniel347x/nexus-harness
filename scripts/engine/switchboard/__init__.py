@@ -28,6 +28,7 @@ Imports: the Store, the Door, Seats and Meta (§9), never the keeper.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -129,6 +130,7 @@ class Switchboard:
     def mail(self, value) -> None:
         self._mail = value
         self.watches.mail = value
+        self.digest.mail = value
 
     @property
     def rules(self) -> _rules.Rules:
@@ -470,8 +472,8 @@ class Switchboard:
                 watches.close_row(self.store, w["id"], now=now)
                 actions.would(self.store, "wake", event=e["id"], rule=f"doorbell:{w['id']}", program=program,
                               target=self._resolve(w.get("owner")).session, why="switched off", now=now)
-                digest.add(self.store, program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
-                           now=now)
+                self._queue_note(program, f"{blanks['socket']} landed: {blanks['title']}. {blanks['state']}.",
+                                 key=f"sb:doorbell:{w['id']}:off", now=now)
                 said.append(f"{program}: {w['target']} ended while switched off: told at its Conductor's next message")
                 continue
             held = watches.update(self.store, w["id"], landing={"event": e["id"], "rule": f"doorbell:{w['id']}",
@@ -494,7 +496,7 @@ class Switchboard:
             watches.close_row(self.store, w["id"], now=now)
             actions.would(self.store, "wake", event=landing["event"], rule=landing["rule"], program=program,
                           target=w.get("owner"), why="switched off", now=now)
-            digest.add(self.store, program, landing["digest"], now=now)
+            self._queue_note(program, landing["digest"], key=f"sb:doorbell:{w['id']}:off", now=now)
             return f"{program}: {w['target']}'s held landing queued for its Conductor's next message (switched off)"
         if now < float(landing.get("retry_at") or 0):   # refused a moment ago: tried again after RETRY_AFTER
             return None
@@ -630,7 +632,7 @@ class Switchboard:
         how = "" if not adopted else (f" ({adopted} was already on its socket: adopted, never a second start)"
                                       if ev.get("why") else f" (its start's reply was lost; {adopted} on its socket "
                                                             "confirms the start)")
-        with self.store.write("sb"):
+        with self.store.write(("sb", "msg")) as tx:
             current = commitments.get(self.store, c["id"])
             if not current or current["state"] != "armed":
                 return []
@@ -639,9 +641,10 @@ class Switchboard:
             self._release(c, now)
             watches.open_row(self.store, target=target, program=c["program"], owner=f"conductor:{c['program']}",
                              mode="deliver", by=c["label"], rule="doorbell", now=now)
-            digest.add(self.store, c["program"], self.rules.text(
+            self._queue_note(c["program"], self.rules.text(
                 rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=author, target=target,
-                agent=c.get("agent"), commitment=c["label"]) + how, now=now)
+                agent=c.get("agent"), commitment=c["label"]) + how, key=f"sb:commitment:{c['id']}:started", now=now,
+                tx=tx)
         return [f"{c['label']}: started {target} on {c.get('agent')}; its Conductor is told at its next message"]
 
     def _settled_starts(self, now: float) -> list[str]:
@@ -668,7 +671,8 @@ class Switchboard:
             self._wake(f"conductor:{c['program']}", text, event=cause["id"], commitment=c["id"],
                        program=c["program"], now=now)
         else:
-            digest.add(self.store, c["program"], text, now=now)
+            self._queue_note(c["program"], text,
+                             key=f"sb:commitment:{c['id']}:{state}:{(cause or {}).get('id')}", now=now)
         return [f"{c['label']}: {state} ({reason})"]
 
     def _release(self, c: dict | None, now: float | None) -> None:
@@ -697,7 +701,7 @@ class Switchboard:
                     {})
         what, held = self._landing(e)
         if held:
-            digest.add(self.store, program, held, held=True, now=now)
+            self._queue_note(program, held, key=f"sb:gone:{_core(program)}:{e.get('id')}", held=True, now=now)
         cause_ = e.get("cause") or death.stop_cause(gone.get("session") or "", now, death.restarts(world)) or \
             "its session ended or is gone"
         row = actions.intend(self.store, "wake", event=None, rule=f"conductor_gone:{_core(program)}:"
@@ -745,6 +749,37 @@ class Switchboard:
             what = f"{e.get('session')} ended its turn ({e.get('phase')})"
             return what, what
         return f"its Conductor {e.get('session')} is gone", None
+
+    # @beacon[
+    #   id=engine-sb@queue_note,
+    #   slice_labels=opc-engine,opc-addressing,
+    #   kind=ast,
+    #   comment=One fact queued for a program's Conductor as a real with_next Mail note (P4's digest replacement): the one Mail.send through the injected mailbox, keyed deterministically when the caller gives no key, returning the message id (0 with no program or no mailbox); a pre-cutover mailbox refuses loudly and nothing is queued.,
+    # ]
+    def _queue_note(self, program: str | None, text: str, *, key: str | None = None, about: str | None = None,
+                    held: bool = False, now: float | None = None, tx=None) -> int:
+        """One line for the program's next message: a durable ``note``/``with_next`` Mail row, never a digest row.
+
+        ``held`` is the call sites' held-line parity: a with_next note is the held line already (delivered with the
+        Conductor's next message). No mailbox, or no program core, queues nothing."""
+        prog = _ap(program)
+        if not prog:
+            return 0
+        mail = self.mail
+        if mail is None:
+            return 0
+        mail.require_live()
+        at = time.time() if now is None else now
+        if key is None:
+            digest_hex = hashlib.sha256(f"{prog}:{text}:{int(at)}".encode("utf-8")).hexdigest()[:12]
+            key = f"sb:note:{_core(prog)}:{digest_hex}"
+        row = mail.send(
+            key=key, kind="note", when="with_next", sender="engine",
+            recipient=f"program:{prog}", program=prog, body=text, about=about,
+            authority="system", sender_actor="engine", sender_class="system",
+            author_kind="system_notice", wake_landed=False, tx=tx,
+        )
+        return int(row["id"])
 
     # @beacon[
     #   id=engine-sb@switchboard_wake,

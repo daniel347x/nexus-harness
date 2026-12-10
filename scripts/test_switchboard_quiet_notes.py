@@ -116,7 +116,7 @@ def no_live_observation_file(tmp_path, monkeypatch):
 @pytest.fixture()
 def board(monkeypatch):
     """An opted-in fixture program whose Door is instrumented, its Workflowy the fake daemon, its record home the
-    program's 📁 Working notes; ``oc.sh switchboard`` opens this very board."""
+    program's 📁 Working notes, its mailbox live; ``oc.sh switchboard`` opens this very board."""
     sb, store, meta, seats, adapter, notes, runs = base.opted()
     wf = FakeWorkflowy()
     # the two Workflowy seams are new with the note (production None): raising=False keeps a base run's red on
@@ -127,7 +127,19 @@ def board(monkeypatch):
     monkeypatch.setattr(return_lanes, "BOARD", lambda s: sb)
     monkeypatch.setattr(Switchboard, "open", classmethod(lambda cls, *a, **k: sb))
     monkeypatch.setenv("CC_CONTEXT_EXECUTION_ID", SENDER["session"])
-    return NS(sb=sb, store=store, meta=meta, seats=seats, adapter=adapter, wf=wf)
+    mail = live_mail(sb)
+    return NS(sb=sb, store=store, meta=meta, seats=seats, adapter=adapter, wf=wf, mail=mail)
+
+
+def live_mail(sb):
+    """The board's mailbox at the live cutover (P1's one gate), injected the way ``oc_switchboard`` wires it."""
+    from engine.msg import Mail
+    Mail.ensure(sb.store)
+    with sb.store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    mail = Mail(sb.store, sb.seats, door=getattr(sb.seats, "door", None))
+    sb.mail = mail
+    return mail
 
 
 def cli(argv, capsys):
@@ -241,3 +253,50 @@ def quiet_steer(b, monkeypatch, who=CONDUCTOR):
 # ---------------------------------------------------------------- P5: the question boundary (§6.7)
 
 from test_oc_ask import IDLE as ASK_IDLE, claude, done as ask_done  # noqa: E402,F401  (claude: the ask's host)
+
+
+# ---------------------------------------------------------------- W2-B Chain 1 Track C: the note's real Mail rows
+
+
+def test_note_pre_cutover_exits_75_before_any_workflowy_capture(board, capsys, tmp_path):
+    """WO-7: the note verb checks the mailbox live before it captures or freezes; pre-cutover it exits 75 and
+    records and queues nothing."""
+    b = board
+    b.sb.mail = None                        # the CLI builds its own mailbox, still at (0, 'pre_cutover')
+    with b.store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=0, text_value='pre_cutover' WHERE key='cutover_state'")
+    code, out = cli(["note", "--program", P, "--id", "n-1", "--file", note_file(tmp_path)], capsys)
+    assert code == 75 and "NOT LIVE" in out
+    assert b.wf.writes() == [] and b.wf.nodes == {}
+    assert b.store.read("SELECT * FROM msg_messages") == []
+
+
+def test_note_live_captures_freezes_and_queues_a_with_next_mail_row(board, capsys, tmp_path):
+    """§6.7 live: the record is captured, read back and frozen, and its one line is a real note/with_next row whose
+    about names the record AP."""
+    b = board
+    assert b.mail.cutover_status() == (1, "live")
+    code, out = cli(["note", "--program", P, "--id", "n-1", "--file", note_file(tmp_path)], capsys)
+    assert code == 0, out
+    assert "queued as Mail M-" in out and "(with_next)" in out and "frozen" in out
+    msg, = b.store.read("SELECT * FROM msg_messages")
+    assert (msg["kind"], msg["when"], msg["recipient"], msg["about"], msg["state"]) == (
+        "note", "with_next", f"program:{P}", "note:[ap:NOTE01]", "pending")
+    assert f"M-{msg['id']}" in out
+    assert msg["body"] == f"Recorded note from {SENDER['label']} · [ap:NOTE01] · no answer requested."
+    assert any((f, v) == ("anchor", "point.capture") for f, v, *_ in b.wf.calls)
+    assert any((f, v) == ("node", "freeze") for f, v, *_ in b.wf.calls)
+    assert b.store.read("SELECT * FROM sb_digest") == []
+
+
+def test_note_retry_under_the_same_id_adopts_the_mail_row_and_record(board, capsys, tmp_path):
+    """A repeat of the same note id adopts its message row and its record: one node, one row, no second line."""
+    b = board
+    path = note_file(tmp_path)
+    first, first_out = cli(["note", "--program", P, "--id", "n-1", "--file", path], capsys)
+    second, second_out = cli(["note", "--program", P, "--id", "n-1", "--file", path], capsys)
+    assert (first, second) == (0, 0), (first_out, second_out)
+    assert "adopted" in second_out and "queued as Mail M-" in second_out
+    assert len(b.store.read("SELECT * FROM msg_messages")) == 1
+    assert len([n for n in b.wf.nodes.values() if n["parent"] == WORKING]) == 1
+    assert b.store.read("SELECT * FROM sb_digest") == []

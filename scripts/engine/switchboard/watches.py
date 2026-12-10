@@ -437,7 +437,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor, never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits, its stop and its Seal): changed facts (a finish only when it is one the watch does not hold), an error stop, attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits or question that already rang; one telling per logical halt with its told:id:halt:program once key and the ProgramCards.stop record; the delivery table classes each event (log only is journalled and never rung; anything else rings, said as its own kind), and a ring is enqueued on the injected Mail as one durable Manager notice when the caller injected no native ring owner (never oc_inbox_agent.ring then). Each pass also canonicalizes conductor: owners, retires a delivered session watch whose session no longer holds its program through Room.holds (never a session wake), advances the durable sb_unsettled_episodes (600 s quiet grace opens it; with a live holder one Conductor notice at +1800 s and one Manager escalation at +3600 s, with no holder the Manager escalation at +1800 s; each enqueue and its row update in ONE literal (sb,msg) transaction; a positive non-nudge settlement closes the row and a nudge-only cosmetic update never resets episode_quiet_since or opened_at), and level-triggers scheduled waits every 5 s under ProgramCards._locked (flock FIRST, the card's JSON commit before any SQLite wake, a cleared wait never resurrected). An unread listing or hold never guesses and never wakes a retired session.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor, never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits, its stop and its Seal): changed facts (a finish only when it is one the watch does not hold), an error stop, attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits or question that already rang; one telling per logical halt with its told:id:halt:program once key and the ProgramCards.stop record; the delivery table classes each event (log only is journalled and never rung; anything else rings, said as its own kind), and a ring is enqueued on the injected Mail as one durable Manager notice when the caller injected no native ring owner (never oc_inbox_agent.ring then). Each pass also canonicalizes conductor: owners, retires a delivered session watch whose session no longer holds its program through Room.holds (never a session wake), advances the durable sb_unsettled_episodes (600 s quiet grace opens it; with a live holder one Conductor notice at +1800 s and one Manager escalation at +3600 s, with no holder the Manager escalation at +1800 s; each enqueue and its row update in ONE literal (sb,msg) transaction; a positive non-nudge settlement closes the row, a nudge-only cosmetic update never resets episode_quiet_since or opened_at, and a Conductor's own nudge-only live turn — its notice as the latest admitted input, read from the records or the mailbox — never settles it), and level-triggers scheduled waits every 5 s under ProgramCards._locked (flock FIRST, the card's JSON commit before any SQLite wake, a cleared wait never resurrected); a pre-cutover mailbox makes none of these writes. An unread listing or hold never guesses and never wakes a retired session.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -575,8 +575,10 @@ class Watches:
         """The durable unsettled episodes (P4): a program quiet past its grace opens one row; a live holder gets ONE
         Conductor notice at +1800 s and the Manager escalates at +3600 s, an absent holder's Manager escalates at
         +1800 s; each enqueue and its episode UPDATE share ONE literal ("sb","msg") transaction, so a failure rolls
-        back both. A positive non-nudge settlement deletes the row; a nudge-only cosmetic update never moves
-        ``episode_quiet_since`` or ``opened_at``."""
+        back both, and a pre-cutover mailbox escalates nothing. A positive non-nudge settlement deletes the row; a
+        nudge-only cosmetic update never moves ``episode_quiet_since`` or ``opened_at``, and a Conductor's own
+        nudge-only live turn (its notice as the latest admitted input, from the program's records or the mailbox)
+        never counts as settlement."""
         for p in self._episode_source():
             prog = p.get("program")
             if not prog or p.get("status") != "running":
@@ -587,6 +589,29 @@ class Watches:
                 records = p.get("records") or {}
                 card = records.get("card") or {}
                 waits = (records.get("waits") or {}).get("items") or []
+                last_in = p.get("last_admitted_input_id") or records.get("last_admitted_input_id")
+                if last_in is None and ep is not None and ep.get("conductor_notice_id") is not None:
+                    try:
+                        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                            mrows = self.store.read(
+                                "SELECT id FROM msg_messages WHERE program=? AND state='delivered' "
+                                "AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, id DESC LIMIT 1",
+                                (prog,),
+                            )
+                            if mrows:
+                                last_in = f"M-{mrows[0]['id']}"
+                    except Exception:  # noqa: BLE001 — unreadable mail table never falsifies settlement
+                        pass
+                holder = p.get("holder") or {}
+                holder_sid = holder.get("session")
+                active_sessions = list(p.get("active_sessions") or [])
+                non_conductor_active = any(s and s != holder_sid for s in active_sessions)
+                is_nudge_only = (
+                    ep is not None
+                    and ep.get("conductor_notice_id") is not None
+                    and last_in == ep["conductor_notice_id"]
+                )
+                conductor_turn_active = bool(p.get("turn_live") or active_sessions)
                 settled = (
                     bool((p.get("lifecycle") or {}).get("sealed"))
                     or bool(p.get("paused") or (p.get("pause") or {}).get("in_force"))
@@ -595,12 +620,13 @@ class Watches:
                     or bool(p.get("scheduled_wait") and p["scheduled_wait"].get("ended") is None)
                     or any(isinstance(i, dict) and i.get("wait_kind") == "scheduled_event" and i.get("ended") is None
                            for i in waits)
-                    or bool(p.get("turn_live") or p.get("open_legs") or p.get("active_sessions"))
+                    or bool(p.get("open_legs"))
+                    or non_conductor_active
+                    or (conductor_turn_active and not is_nudge_only)
                     or (ep is not None and (p.get("work_facts") or {}).get("latest_at") is not None
                         and float(p["work_facts"]["latest_at"]) > float(ep["opened_at"]))
                 )
                 if ep is not None and ep.get("conductor_notice_id") is not None and not settled:
-                    last_in = p.get("last_admitted_input_id") or records.get("last_admitted_input_id")
                     if last_in is not None and last_in != ep["conductor_notice_id"]:
                         settled = True
                 if settled:
@@ -623,7 +649,14 @@ class Watches:
                 report["errors"].append(f"episode {prog}: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
 
     def _escalate_episode(self, p: dict, ep: dict, now: float) -> None:
-        """One episode's next durable step, enqueued with its row update in ONE ("sb","msg") transaction."""
+        """One episode's next durable step, enqueued with its row update in ONE ("sb","msg") transaction.
+        A pre-cutover mailbox writes nothing: the durable step waits for the cutover."""
+        try:
+            self.mail.require_live()
+        except Exception as err:
+            if type(err).__name__ == "MailNotLive":
+                return
+            raise
         prog = p["program"]
         ep_quiet = float(ep["episode_quiet_since"])
         elapsed = now - ep_quiet
@@ -688,9 +721,16 @@ class Watches:
     def _reconcile_waits(self, now: float, report: dict) -> None:
         """Level-triggered scheduled waits (5 s pass): under the program's flock, re-read the card and withdraw a
         pending wake whose wait ended, or enqueue the wake of an active wait with none. The flock is taken FIRST, the
-        card's JSON commit precedes any SQLite write, and a cleared wait is never resurrected."""
+        card's JSON commit precedes any SQLite write, and a cleared wait is never resurrected; a pre-cutover mailbox
+        withdraws and sends nothing."""
         if self.mail is None:
             return
+        try:
+            self.mail.require_live()
+        except Exception as err:
+            if type(err).__name__ == "MailNotLive":
+                return
+            raise
         from program_cards import ProgramCards
         cards = ProgramCards()
         for prog in self._wait_candidates():

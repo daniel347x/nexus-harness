@@ -42,6 +42,12 @@ def _core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def _ap(value) -> str | None:
+    """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
+    core = _core(value)
+    return f"[ap:{core}]" if core else None
+
+
 def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None,
         key: str | None = None) -> int:
     """Retired writer (P4): the digest queues nothing any more; kept as its callers' no-op returning 0 until W2-C
@@ -88,14 +94,15 @@ def _nothing(state, key=None) -> int:
 #   id=engine-sb@Digest,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The digest, W2-A's sb_digest writer, retired by P4: attach(session, message, program=None, stamp=None) returns the message unchanged with a no-op taker (a Manager's stamp still suspends the program's armed commitments, the one write it keeps); prepare returns {"message": message, "digest_ids": []}; take marks nothing. queued/block stay read-safe so W2-C can drop sb_digest cleanly; nothing here queues, reads or consumes a digest line on a send path any more.,
+#   comment=The digest, W2-A's sb_digest writer, retired by P4: attach(session, message, program=None, stamp=None) returns the message unchanged with a no-op taker (a Manager's stamp still suspends the program's armed commitments, the one write it keeps, each suspension line queued as a with_next Mail note when the injected mailbox is live); prepare returns {"message": message, "digest_ids": []}; take marks nothing. queued/block stay read-safe so W2-C can drop sb_digest cleanly; nothing here queues, reads or consumes a digest line on a send path any more.,
 # ]
 class Digest:
     """The digest on one store; P4 retires its writes (``add``/``prepare``/``take`` are no-ops)."""
 
-    def __init__(self, store: Store, meta=None):
+    def __init__(self, store: Store, meta=None, mail=None):
         self.store = store
         self.meta = meta
+        self.mail = mail               # injected by Switchboard.mail (Guard 2: never imported here); None = no send
 
     def attach(self, session: str, message: str, *, program: str | None = None, stamp=None):
         """The digest is retired (P4): the message goes unchanged and the taker marks nothing."""
@@ -113,7 +120,8 @@ class Digest:
 
     def _suspend(self, session: str, program: str | None, stamp) -> None:
         """§23.1 at the source: a Manager's word (by the message's own send stamp) on its way to a program's Conductor
-        suspends the program's armed commitments now, each with its line queued so it rides on this message."""
+        suspends the program's armed commitments now, each with its line queued as a ``with_next`` Mail note when the
+        injected mailbox is live, so it rides on this message."""
         from ..meta.rules import cause
         from . import checks, commitments
         from . import rules as _rules
@@ -127,9 +135,19 @@ class Digest:
         if not mine:
             return
         rules, why = _rules.load(), f"a Manager's message ({cause(stamp)}) is reaching its Conductor"
+        mail = self.mail
         for c in mine:
             commitments.change(self.store, c["id"], "suspended", reason=why)
-            add(self.store, c["program"], rules.text("suspended", commitment=c["label"], n=c["id"], why=why))
+            if mail is None or not mail.is_live():
+                continue
+            prog = _ap(c["program"])
+            if not prog:
+                continue
+            mail.send(key=f"sb:suspend:{c['id']}", kind="note", when="with_next", sender="engine",
+                      recipient=f"program:{prog}", program=prog,
+                      body=rules.text("suspended", commitment=c["label"], n=c["id"], why=why),
+                      authority="system", sender_actor="engine", sender_class="system",
+                      author_kind="system_notice", wake_landed=False)
 
     def _is_conductor(self, session: str, program: str) -> bool:
         if self.meta is None:
