@@ -60,6 +60,22 @@ def _caller() -> str | None:
 VERB = None   # test seam: (argv) → (exit code, stdout); production None runs the verb as its own child process
 
 
+def _mail_for(store, seats):
+    """The mailbox every board this CLI builds commits its wakes on (W2-B P8): the keeper's own lazy construction,
+    with the Desk and Seats mirrors read at run time (A1). It never flips ``msg_counters.cutover_state`` — every
+    migrated sender still fails closed (exit 75) until W2-C — and it lives HERE, not in ``engine.switchboard``: that
+    package may never import ``engine.msg`` (Guard 2), so it takes the mailbox this function injects."""
+    from engine import desk as engine_desk
+    from engine.msg import Mail
+    from engine.seats import batch as seats_batch
+    Mail.ensure(store)
+    mail = Mail(store, seats, door=seats.door,
+                desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                return_mirror=getattr(seats_batch, "on_mail_returned", None))
+    seats.mail = mail
+    return mail
+
+
 # @beacon[
 #   id=oc_switchboard@run_verb,
 #   slice_labels=opc-engine,
@@ -307,6 +323,11 @@ def main(argv: list[str] | None = None) -> int:
     manual = sub.add_parser("return-fork-manual", help="the adopted manual fork's internal engine boundary")
     manual.add_argument("--file", required=True, help="the manual door's request file")
     a = ap.parse_args(argv)
+
+    # W2-B P8: every board this CLI builds commits its wakes on the injected mailbox (Guard 2: the mailbox is
+    # built out here, never imported by engine.switchboard). The return lanes' child boards take it through MAIL_FOR.
+    from engine.switchboard import return_lanes
+    return_lanes.MAIL_FOR = _mail_for
 
     if a.verb == "return-fork-manual":
         return _return_fork_manual(a)

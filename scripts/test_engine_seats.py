@@ -262,6 +262,7 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     store = Store.open()
     backend = FakeBackend()
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
 
     archivist = s.roles.role("archivist")
     assert (archivist.how, archivist.title, archivist.grace) == ("held", "Archivist", 1800.0)
@@ -348,10 +349,29 @@ class FakeStarter:
         return self.sessions.pop(0)
 
 
+def live_mail(store, s):
+    """The mailbox a Seats under test sends through (W2-B): a live cutover row, and the Desk and Seats mirrors read
+    at run time exactly as the keeper reads them (A1). Without it every migrated sender fails closed (exit 75) or
+    raises ``Seats.mail is not wired``."""
+    from engine import desk as engine_desk
+    from engine.msg import Mail
+    from engine.seats import batch as seats_batch
+    Mail.ensure(store)
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    mail = Mail(store, s, door=s.door,
+                desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                return_mirror=getattr(seats_batch, "on_mail_returned", None))
+    s.mail = mail
+    return mail
+
+
 def wired(roles=None) -> tuple[Seats, FakeBackend]:
     store = Store.memory()
     backend = FakeBackend()
-    return Seats(store, roles or load(), door=Door(store, {"claude": backend, "opencode": backend})), backend
+    s = Seats(store, roles or load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
+    return s, backend
 
 
 def test_a_prepared_handover_picks_the_seat_writes_the_page_from_the_template_starts_it_and_tells_the_predecessor():

@@ -16,7 +16,7 @@ import pytest
 from engine.door import Door
 from engine.seats import Seats, batch, load, queue
 from engine.store import Store
-from test_engine_seats import FakeBackend, wired
+from test_engine_seats import FakeBackend, live_mail, wired
 
 T0 = 1_000_000.0
 INBOX_SESSION = "ses_inbox0000000001"
@@ -66,6 +66,7 @@ def seated(backend=None, *, at=T0):
     else:
         store = Store.memory()
         s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+        live_mail(store, s)
     s.hand_over("inbox", to=INBOX_SESSION, now=at)
     s.hand_over("primary", to=PRIMARY, title="Manager-Session-341", now=at)
     return s, backend
@@ -415,8 +416,8 @@ def test_an_item_the_inbox_never_disposed_of_is_carried_as_not_seen_by_the_inbox
 
 WORKER = "cc-0c0c0c0c-0000-4000-8000-00000000000c"
 LINE = "B0001.1 → [ap:PROG01]: Run the check and report."
-RECORD_FAILED = (f"✅ acknowledged\n❌ --record failed: the daemon answered an error  ({batch.DELIVERED}; reconcile "
-                 "the record, do not resend the steer)")
+RECORD_FAILED = ("✅ acknowledged\n❌ --record failed: the daemon answered an error  (the steer WAS delivered; "
+                 "reconcile the record, do not resend the steer)")
 
 
 class HookedRelay(Relay):

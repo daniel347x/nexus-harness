@@ -152,7 +152,19 @@ def seats():
     key = str(default_path())
     with _SEATS_LOCK:
         if key not in _SEATS:
-            _SEATS[key] = Seats.open()
+            s = Seats.open()
+            # W2-B P8: the shared Seats carries the live mailbox its migrated senders ask for (the batch duty this
+            # module ticks runs through batch.advance). Built lazily as the keeper builds it, with the Desk and Seats
+            # mirrors read at run time (A1), and never flipping the cutover row: every migrated sender still fails
+            # closed (exit 75) until W2-C.
+            from engine import desk as engine_desk
+            from engine.msg import Mail
+            from engine.seats import batch as seats_batch
+            Mail.ensure(s.store)
+            s.mail = Mail(s.store, s, door=s.door,
+                          desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                          return_mirror=getattr(seats_batch, "on_mail_returned", None))
+            _SEATS[key] = s
         return _SEATS[key]
 
 

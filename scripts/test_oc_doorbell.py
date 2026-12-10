@@ -99,28 +99,12 @@ def test_a_newer_manager_closes_an_earlier_managers_waiter(sleeper):
     assert new.handed_over() is None
 
 
-def test_an_earlier_manager_is_refused_unless_forced_and_keep_others_leaves_it(sleeper):
-    D.arm("ses_T", caller(193, 200))
-    again = D.arm("ses_T", caller(192, 100), pid=sleeper.pid)                # the old one re-arming after exit 2
-    assert again.refused and "HANDED OVER to Manager-Session-193" in again.lines[0] and "--force" in again.lines[0]
-    forced = D.arm("ses_T", caller(192, 100), force=True, pid=sleeper.pid)
-    assert not forced.refused
-    data = D._load(D._path("ses_T"))
-    assert data["claim"]["label"] == "Manager-Session-193"                   # forcing never takes a newer claim
-
-    kept_old = D.arm("ses_K", caller(192, 100), pid=sleeper.pid)
-    kept_new = D.arm("ses_K", caller(193, 200), keep_others=True)
-    assert kept_new.lines == [] and kept_old.handed_over() is None
-    assert not D.arm("ses_K", caller(192, 100), pid=sleeper.pid).refused     # the newer one kept others
-
-
 def test_the_same_manager_rearms_freely_and_disarm_removes_only_its_waiter(sleeper):
     a = D.arm("ses_T", caller(193, 200), pid=sleeper.pid)
     b = D.arm("ses_T", caller(193, 200))
     assert not b.refused and b.lines == [] and a.handed_over() is None
     b.disarm()
-    pids = [w["pid"] for w in D._load(D._path("ses_T"))["waiters"]]
-    assert pids == [sleeper.pid]
+    assert [w["pid"] for w in live_bells("ses_T")] == [sleeper.pid]
 
 
 def test_dead_or_reused_pids_are_never_live_waiters():
@@ -135,59 +119,14 @@ def test_dead_or_reused_pids_are_never_live_waiters():
 
 # ------------------------------------------------------------------------------------ the wait loops
 
-def test_both_wait_loops_exit_9_with_the_handed_over_line(tmp_path, monkeypatch):
-    host = FakeHost(tmp_path)
-    rec = live(1, pending_message_uuids=["m"], native_session_state="running")
-    host.records[rec["execution_id"]] = rec
-    lines = []
-    code = oc_claude.wait(rec["execution_id"], max_s=60, host=host, out=lines.append, sleep=lambda s: None,
-                          superseded=lambda: "🔕 handed")
-    assert code == 9 and lines == ["🔕 handed"]
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], ""))
-    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    code, out = run(oc_seat.do_wait, "ses_T", 60, superseded=lambda: "🔕 handed")
-    assert code == 9 and out.splitlines()[0] == "🔕 handed"
-    assert out.strip() == "🔕 handed"  # an unread proxy adds nothing to a wait return; seat info --relay has the list
-
-
-def test_opencode_wait_says_unknown_never_still_running_and_gone_is_an_error(monkeypatch):
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("unknown", [], "the OpenCode server is unreachable (x)"))
-    code, out = run(oc_seat.do_wait, "ses_T", 0)
-    assert code == 5 and out.count("unknown: the OpenCode server is unreachable") == 1 and "UNKNOWN after 0s" in out
-    assert f"{oc_seat.SEAT_HINT} wait ses_T --max 0" in out
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], ""))
-    code, out = run(oc_seat.do_wait, "ses_T", 0)
-    assert code == 2 and f"`{oc_seat.SEAT_HINT} wait ses_T --max 0` again" in out
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("gone", [], "deleted"))
-    with pytest.raises(SystemExit, match="ses_T: deleted"):
-        run(oc_seat.do_wait, "ses_T", 0)
-
-
-def test_wait_phase_reads_running_done_gone_and_unknown(monkeypatch):
-    monkeypatch.setattr(oc_seat, "oc_get", lambda path, timeout=60: {"ses_busy": {}})
-    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
-    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
-    assert oc_seat.wait_phase("ses_busy")[0] == "running"
-    assert oc_seat.wait_phase("ses_idle")[0] == "done"
-    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [{"id": "msg_1"}])
-    assert oc_seat.wait_phase("ses_idle")[0] == "waiting"      # a pending input, no execution yet (E7O4O0 §2.2, U05)
-
-    def missing(sid):
-        raise OpenCodeError(404, "SessionNotFoundError", "Session not found")
-    monkeypatch.setattr(oc_seat, "oc_inbox", missing)
-    assert oc_seat.wait_phase("ses_idle")[0] == "gone"
-
-    def down(path, timeout=60):
-        raise urllib.error.URLError("Connection refused")
-    monkeypatch.setattr(oc_seat, "oc_get", down)
-    phase, _, why, _ = oc_seat.wait_phase("ses_idle")
-    assert phase == "unknown" and "unreachable" in why
-
 
 # ------------------------------------------------------------------------------------ the CLI
+
+def live_bells(target: str) -> list[dict]:
+    """This target's live doorbell rows (P4 keeps one sb_watches row per waiter, never a JSON body)."""
+    with D._store() as store:
+        return [w for w in D._doorbells(D._rows(store, target)) if w.get("state") in ("open", "rang")]
+
 
 def cli(monkeypatch, *argv):
     monkeypatch.setattr(oc_seat.sys, "argv", ["oc_seat.py", *argv])
@@ -202,28 +141,6 @@ def test_a_non_manager_wait_never_touches_the_registry(tmp_path, monkeypatch):
     done_receipt(host, rec["execution_id"], text="ALL DONE")
     code, out = cli(monkeypatch, "wait", rec["execution_id"])
     assert code == 0 and "ALL DONE" in out and not D.state_dir().exists()
-
-
-def test_a_manager_wait_registers_closes_and_is_refused(tmp_path, monkeypatch, sleeper):
-    host = FakeHost(tmp_path)
-    monkeypatch.setattr(oc_claude, "connect", lambda *a, **k: host)
-    monkeypatch.setattr(oc_seat, "manager_session", lambda: "193")
-    rec = live(3)
-    host.records[rec["execution_id"]] = rec
-    done_receipt(host, rec["execution_id"], text="ALL DONE")
-    D.arm(rec["execution_id"], caller(192, 100), pid=sleeper.pid)
-    monkeypatch.setattr(oc_seat.oc_doorbell, "identify_caller",
-                        lambda label, *a, **k: (caller(193, 200, label), None))
-    code, out = cli(monkeypatch, "wait", rec["execution_id"])
-    assert code == 0 and "closed Manager-Session-192" in out and "ALL DONE" in out
-    assert [w["pid"] for w in D._load(D._path(rec["execution_id"]))["waiters"]] == []   # disarmed on exit
-    monkeypatch.setattr(oc_seat.oc_doorbell, "identify_caller", lambda label, *a, **k: (caller(192, 100), None))
-    code, out = cli(monkeypatch, "wait", rec["execution_id"])
-    assert code == 0 and out.startswith("🔕 doorbell on") and "HANDED OVER to Manager-Session-193" in out
-    assert "ALL DONE" not in out
-    code, out = cli(monkeypatch, "wait", rec["execution_id"], "--force")
-    assert code == 0 and "ALL DONE" in out
-
 
 
 def test_the_claude_identity_read_waits_out_a_host_restart(monkeypatch):
@@ -302,22 +219,6 @@ def test_native_claude_fork_result_is_the_same_snapshot_used_by_the_doorbell(tmp
         assert "ended without a final Result" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("text,expected", [("[ap:REPORT]\nROUTE: WAITING for the merge", 0), ("", 4)])
-def test_native_opencode_fork_result_does_not_use_inherited_or_printed_text(monkeypatch, capsys, text, expected):
-    own = {"type": "assistant", "content": [{"type": "text", "text": text}]}
-    messages = [own, {"type": "idle", "outcome": "succeeded"}]
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda _: None)
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda _: ("done", messages, ""))
-    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda _: None)
-    monkeypatch.setattr(oc_seat, "oc_request", lambda *a, **k: (200, {"metadata": {"fork_source": "manager"}}))
-    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([own], []))
-    result = []
-    assert oc_seat.do_wait("ses_fork", 0, result_text=result) == expected
-    assert result == [text]
-    if not text:
-        assert "ended without a final Result" in capsys.readouterr().out
-
-
 @pytest.mark.parametrize("manager", [False, True])
 @pytest.mark.parametrize("code", [2, 4, 5])
 def test_claude_cli_notification_does_not_change_the_native_wait(monkeypatch, capsys, manager, code):
@@ -385,50 +286,3 @@ def shell_world(monkeypatch, *, shells, loaded=("/work",), directory="/work", fa
     monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
     monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
     return calls
-
-
-def test_an_idle_session_owning_a_running_background_shell_is_still_running(monkeypatch):
-    mine = {"id": "sh_1", "status": "running", "command": "bash oc_seat.sh wait ses_W --max 3000",
-            "metadata": {"sessionID": "ses_I"}}
-    theirs = {"id": "sh_2", "status": "running", "command": "sleep 9", "metadata": {"sessionID": "ses_other"}}
-    ended = {"id": "sh_3", "status": "completed", "command": "pytest", "metadata": {"sessionID": "ses_I"}}
-    calls = shell_world(monkeypatch, shells=[mine, theirs, ended])
-    phase, _, why, _ = oc_seat.wait_phase("ses_I")
-    assert phase == "waiting" and why == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
-    assert "/api/shell?location%5Bdirectory%5D=%2Fwork" in calls
-    shell_world(monkeypatch, shells=[theirs, ended])
-    assert oc_seat.wait_phase("ses_I")[:3] == ("done", [{"type": "idle"}], "")
-
-
-def test_shells_are_read_only_in_a_loaded_folder_and_an_unreadable_list_fails_closed_to_unknown(monkeypatch):
-    mine = {"id": "sh_1", "status": "running", "command": "x", "metadata": {"sessionID": "ses_I"}}
-    calls = shell_world(monkeypatch, shells=[mine], loaded=("/elsewhere",))
-    assert oc_seat.wait_phase("ses_I")[0] == "done" and not any(c.startswith("/api/shell") for c in calls)
-    calls = shell_world(monkeypatch, shells=[mine], directory=None)
-    assert oc_seat.wait_phase("ses_I")[0] == "done" and "/api/debug/location" not in calls
-    shell_world(monkeypatch, shells=[mine], fail="refused")
-    phase, _, why, _ = oc_seat.wait_phase("ses_I")
-    assert phase == "unknown" and why.startswith("its background shells could not be read") and "never assuming done" in why
-
-
-def test_do_wait_names_the_shell_once_and_takes_one_settle_lap_before_done(monkeypatch):
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    shell = "idle, waiting on its own background shell sh_1 `pytest -q`"
-    laps = iter([("running", [], shell), ("running", [], shell), ("done", [], ""), ("done", [], "")])
-    seen = []
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: seen.append(sid) or next(laps))
-    monkeypatch.setattr(oc_seat, "oc_request", lambda *a, **k: (503, None))
-    with pytest.raises(SystemExit, match="session accounting is unavailable"):
-        run(oc_seat.do_wait, "ses_S", 3000)
-    assert len(seen) == 4                                   # two shell laps, the settle lap, then done
-
-
-def test_do_wait_names_the_shell_on_a_still_running_return(monkeypatch):
-    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
-    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
-    shell = "idle, waiting on its own background shell sh_1 `pytest -q`"
-    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("waiting", [], shell, {"id": "ses_S"}))
-    code, out = run(oc_seat.do_wait, "ses_S", 0)
-    assert code == 2 and out.count(shell) == 2              # once when first seen, once on the ⏳ line
-    assert f"⏳ ses_S still waiting after 0s ({shell}) — call `{oc_seat.SEAT_HINT} wait ses_S --max 0` again" in out

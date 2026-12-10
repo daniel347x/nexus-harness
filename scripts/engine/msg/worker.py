@@ -321,7 +321,8 @@ class MailWorker:
     def _dispose_unlive(self, row: Mapping[str, Any], resolved: Resolved, ts: float) -> None:
         """Maintain a non-LIVE row: typed waiting states, or a clean return to its sender for a landed/sealed socket."""
         status = resolved.status
-        if status in (ResolveStatus.UNKNOWN, ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE):
+        if status in (ResolveStatus.UNKNOWN, ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE,
+                      ResolveStatus.NO_ROW):
             target = "unknown_coverage" if status == ResolveStatus.UNKNOWN else "no_live_holder"
             if row["waiting_for"] != target:
                 with self.store.write("msg") as tx:
@@ -529,7 +530,8 @@ class MailWorker:
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
                            (cur_a["id"],))
                 wf = ("unknown_coverage" if resolved.status == ResolveStatus.UNKNOWN else
-                      "no_live_holder" if resolved.status in (ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE)
+                      "no_live_holder" if resolved.status in (ResolveStatus.UNHELD, ResolveStatus.NOT_LIVE,
+                                                              ResolveStatus.NO_ROW)
                       else None)
                 tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, version = version + 1 "
                            "WHERE id = ? AND state = 'delivering'", (wf, cur_m["id"]))

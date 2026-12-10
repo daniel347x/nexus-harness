@@ -8,7 +8,7 @@ import pytest
 
 from engine.seats import Refused, clock, duties, queue
 from fixtures.w1_fixtures import plant_heartbeat
-from test_engine_seats import A, B, C, FakeBackend, wired
+from test_engine_seats import A, B, C, FakeBackend, live_mail, wired
 
 T0 = 1_800_000_000.0
 M = 60.0
@@ -182,6 +182,7 @@ def test_third_role_is_one_declaration_its_duty_woken_on_the_holder_now_and_list
     store = Store.open()
     backend = FakeBackend()
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
     s.hand_over("archivist", to=A, page="[ap:ARCH01]", now=T0)
     plant_heartbeat(store, at=T0 + 29 * M)
     s.step(T0 + 29 * M)
@@ -233,6 +234,7 @@ def test_a_first_wake_interrupted_after_the_doors_outcome_wakes_the_successor_ne
     store = Store.memory()
     backend = LostReply()
     s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
     s.hand_over("allocator", to=A, now=T0 - 4000, tell=False)
     clock.record_done(s.store, "allocator", "wake", next_at=T0, now=T0 - 3000)
     duty = next(d for d in s.roles.role("allocator").duties if d.name == "wake")

@@ -73,6 +73,8 @@ LANE3_PROVIDER: str | None = "engine.switchboard.conductor_forks:ForkLane"
 # Test seams (production leaves every one None): the child builds its own board and readers; a test monkeypatches the
 # module attribute, never an environment variable or a production switch.
 BOARD = None            # store → the child's Switchboard (defaults: the live Seats and Meta on that store)
+MAIL_FOR = None         # (store, seats) → that board's Mail, injected by oc_switchboard: this package never imports
+                        # engine.msg (Guard 2), so a wake here is committed through the injected mailbox or not at all
 TURN_END = None         # session → a ``seat_turn.TurnEnd`` (defaults: ``seat_turn.turn_end``)
 NOTE_READER = None      # handle → the note text (defaults: the checks' reader)
 POLICY_READER = None    # program → the policy mapping (defaults: U1's own lookup, conductor_bookkeeping._context)
@@ -274,14 +276,19 @@ def _matched_episode(store: Store, cid) -> dict | None:
 
 def _child_board(store: Store):
     """The action child's own board (its Meta, its Seats, its Door): ``BOARD`` (tests) replaces it. ``Switchboard``
-    is imported here: the package's own module is still loading when this module is imported."""
+    is imported here: the package's own module is still loading when this module is imported. ``MAIL_FOR`` (injected
+    by ``oc_switchboard``; this package never imports ``engine.msg``, Guard 2) gives it the mailbox its wakes are
+    committed on, so a lane-2 wake is queued instead of dropped."""
     if BOARD is not None:
         return BOARD(store)
     from ..meta import Meta
     from ..seats import Seats
     seats = Seats(store)
     from . import Switchboard
-    return Switchboard(store, seats, Meta(store, seats))
+    board = Switchboard(store, seats, Meta(store, seats))
+    if MAIL_FOR is not None:
+        board.mail = MAIL_FOR(store, seats)      # the setter propagates the one address to the watches
+    return board
 
 
 def _turn_end(session: str):

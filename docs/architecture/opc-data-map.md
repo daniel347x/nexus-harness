@@ -15,8 +15,9 @@ Conductor-tenure projection and Manager App C6 observation delta (`Meta._session
 it actually runs, landed `Room` reads and remaining gaps included; it draws no unbuilt future proposals. The other
 inventory paths retain their recorded baseline; joined publication and resident activation are separate. Row counts,
 sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`,
-`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed alongside the existing
-senders; live senders remain untouched until W2-B/W2-C (invariant A3).
+`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed; W2-B then moved every
+live producer onto it — `msg_counters.cutover_state`, `seats_batch_replies`, `sb_unsettled_episodes` and the seven-pair
+`OUTBOX_WRITES` — fail-closed (`exit 75` pre-flip) until W2-C Step 5 flips the cutover to `(1,'live')` (invariant A3).
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -302,6 +303,48 @@ flowchart TB
     M_DB --> M_ROOM
 ```
 
+### W2-B live-producer cutover, 7-pair OUTBOX_WRITES & batch reply separation (fail-closed until W2-C)
+
+```mermaid
+flowchart TB
+    subgraph OUT["The closed outbox: one Store.write may cross these modules, and only these"]
+        OW["OUTBOX_WRITES (7 pairs)<br/>strand↔msg · desk↔msg · seats↔msg · sb↔msg · alloc↔msg<br/>literal string/tuple modules only; no other pair is declared"]
+    end
+    subgraph GATE["Fail-closed authority"]
+        MC["msg_counters.cutover_state<br/>(0,'pre_cutover') until W2-C Step 5 → (1,'live')<br/>Mail.require_live() exits 75 before any write"]
+    end
+    subgraph MSG["The mailbox (engine.msg)"]
+        MM["msg_messages: one durable message<br/>30d body clear / 90d tombstone prune"]
+        MR["msg_records: a question's qa/qa_pointer/asker_pointer"]
+        MA["msg_attempts: one worker attempt"]
+        MHO["msg_handover_obligations: finite wrap review"]
+        SB["seats_batch_replies(batch_id,item_id) + idx(message_id)<br/>reply_state='answered_enqueued'"]
+        SUE["sb_unsettled_episodes<br/>600 s · +1800 s Conductor · +3600 s/absent → Manager"]
+    end
+    subgraph RETIRED["Retired file stores and seams (W2-B; tables stay until W2-C)"]
+        R1["asks/*.json · doorbells/*.json · desk-wakes/*.sh · strands/ledger.json"]
+        R2["DeliverySeam + engine/desk/delivery.py · oc_desk.cmd_deliver"]
+        R3["claude_queue/agy_queue/dispatch_hook/resolve_conductor<br/>ask_dir/ledger_save/busy_refusal · _deferred_wakes · Digest writes"]
+        R4["_held_until/relay_retry_at/_relay_one/relay_send"]
+    end
+    subgraph A4["The exact A4 remainder (deleting either is W2-C)"]
+        A41["address.deliver — its two Door sends"]
+        A42["Seats.deliver — defined, zero callers"]
+        A43["actions.py:161 — the retained non-message wake"]
+    end
+    MC --> MM
+    OW --> MM
+    MM --> MA
+    MM --> SB
+    MM --> MR
+    SB -->|"batch.on_mail_returned via Mail.settle<br/>('msg','seats')"| MM
+    MM --> SUE
+    RETIRED -.->|"replaced by"| MM
+```
+
+Every migrated producer commits its own state and its message row in ONE transaction under the closed outbox; nothing
+writes a retired file path, and the exact A4 remainder stays defined for W2-C to delete.
+
 ## 4. Every store at a glance
 
 | Entity | Store and location | One row / file is | Truth or copy | Written by |
@@ -322,11 +365,11 @@ flowchart TB
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
-| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_deliveries`, `engine_once`, `sb_watches`, `sb_digest`, `sb_actions`, `sb_commitments` | one inbox item / batch / standing delivery / once-only send / watch / note / action / commitment | truth (7- to 30-day retention) | keeper, `oc_inbox_agent`, `oc_steer` |
+| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `seats_deliveries`, `engine_once`, `sb_watches`, `sb_digest`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / standing delivery / once-only send / watch / note / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `sb_digest` takes no new row since W2-B and drops in W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | truth (files) | `oc_inbox_agent.log_event`, `oc_ask`, `oc_doorbell.arm`, by hand |
 | Messages | process memory of `oc_steer.py --queue` | one held send (with per-lap logical target re-resolution) | nowhere on disk | `claude_queue`, `agy_queue` |
 | Messages | `~/.local/state/opencode-companion/strands/ledger.json`, `last.json`, `ledger.lock` | one lost OpenCode shell (`entries`) / one wake message saved before it is sent, reconciled by exact message id (`wakes`) / the latest sweep | truth (a specialized outbox) | `oc_strands.sweep` (`oc-strands.timer`); `held_notices` reads `opencode.db` `session_inbox` |
-| Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `strand_losses` (additive W2-A consumer; zero live senders migrated until W2-B) | one durable message / linked record / worker attempt / handover obligation / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
+| Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `msg_counters`, `strand_losses` (W2-A's consumer, now every live producer's one mailbox behind `msg_counters.cutover_state`; the closed 7-pair `OUTBOX_WRITES` is the only way a write crosses modules) | one durable message / linked record / worker attempt / handover obligation / cutover counter / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
 | Memory | `~/.cache/opencode-companion/memory/vectors/` | one level's packed vector matrix, chunk-id array and generation manifest | derived (rebuilt during a search when stale) | `memory/vectors.build_matrix` |
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
 | Source | `/var/lib/opencode-companion/runtime/` (commit trees, `blobs/`, `.published-source.json`) | one published commit of a repository | derived from published Git | `published_source.SourceStore.materialize`; read by launchers and resident services |
@@ -336,11 +379,11 @@ flowchart TB
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
-| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
+| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth (W2-B: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction, and delivery reads `message_key`/`delivery_valid`/`project_delivery_state`/`mirror_mail`; `desk_deliveries` stays until W2-C drops it) | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `ManagerLibrary/app-marks/*.json`, `round-reads/`, `item-favorites/` | one star, pin, note, name, view, tag or read mark | truth | Manager App (`SessionPins`, `ItemStars`, `RoundReads`, `SessionNames`) |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
-| Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` | one standing-role tenure / duty / coverage / waited-on mark | truth | `engine/seats/*`, `oc_managers.adopt_primary` |
+| Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one standing-role tenure / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (W2-B: every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` stays defined with zero callers for W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Program designs | `docket_*` tables | none: the Docket is designed only | — | — |
 
@@ -353,14 +396,19 @@ flowchart TB
   `oc_export.Exporter`, `engine.seats.queue.admit`, `oc_inbox_agent.log_event`, `oc_doorbell.arm`,
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).
-- **`opc-data-questions` (31 entry points):** `engine.room.Room`, `rules.acting_conductor`, `rules.conductor_now`,
+- **`opc-data-questions` (28 entry points):** `engine.room.Room`, `rules.acting_conductor`, `rules.conductor_now`,
   `rules.current_conductor`, `oc_common.current_conductor`, `engine.seats.address.resolve` and `deliver`,
-  `Switchboard._resolve`, `oc_steer.resolve_conductor`, `oc_ask.resolve`, `oc_seat.conductor_of` and
+  `Switchboard._resolve`, `oc_steer.run_manager`, `oc_ask.resolve`, `oc_seat.conductor_of` and
   `start_conductor_fork`, `oc_manager_fork.start_conductor`, `oc_engage.conductor_card`, `oc_view_now.window_inventory`
   and `program_sessions`, `oc_running.collect_running`, `oc_claude_view.conversation`, `oc_freeze.live_sessions`,
-  `oc_sessions.programs_from_meta`, `oc_standing.read_session`, `ClaudeList._fill`, `oc_steer.claude_queue`,
-  `agy_queue` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`.
-- **`opc-mail` (W2-A additive mailbox):** `Mail`, `Mail.send`/`step`/`withdraw`/`answer`/`resolve`/`resolve_handover`/`settle`,
+  `oc_sessions.programs_from_meta`, `oc_standing.read_session`, `ClaudeList._fill`, `oc_steer.run_note`,
+  `_enqueue_target` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`.
+- **`opc-mail` (W2-A additive mailbox, W2-B's live cutover):** `Mail`, `Mail.require_live`,
+  `Mail.send`/`step`/`withdraw`/`answer`/`resolve`/`resolve_handover`/`settle`,
   `MailWorker` (`take`/`deliver`/`look`), `Strand` (`record_losses_and_notify`), `oc_mail_worker.main`,
   `Door.send_prepared`, `OpenCodeAdapter.send_prepared`/`look`, `AgyAdapter.send_prepared`, `Keeper`, `Room`,
-  and `oc_room.main`.
+  `oc_room.main`, and the W2-B entry points: `engine.desk.mirror_mail`, `batch._settle`/`batch.on_mail_returned`,
+  `queue.RETAIN_UNTIL_CLEARED`, `oc_inbox_agent.{seats,dismiss,requeue}`, `oc_steer.{run,run_manager}`,
+  `oc_ask.ask`, `Switchboard._wake`, `Watches.step`, `ProgramCards.scheduled_wait`, `oc_strands.sweep`,
+  `Allocator.set_policy_and_notify`, `oc_optimizer.ring_conductor`, `oc_archive_schedule.deliver_notice` and
+  `ConductorNotices`.
