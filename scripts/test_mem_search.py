@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 import oc_mem
-from memory import chunking, edges, labels, search, store
+from engine.desk import Desk
+from engine.store import StoreError
+from memory import chunking, edges, formats, labels, search, store
 
 NOW = 1796209200000
 CFG = {"rrf_k": 60, "list_depth": 50, "top": 8, "time_floor": 0.35,
@@ -240,19 +242,22 @@ def test_exact_quotation_leads_repeated_partial_matches(db):
     assert answer.levels["1"][0]["score"] < answer.levels["1"][1]["score"]
 
 
-def test_program_bar_passes_yaml_text_and_preserves_default(tmp_path, monkeypatch):
-    import sys
+def test_program_bar_reads_desk_modes_and_ignores_stale_yaml(tmp_path):
+    store_path = tmp_path / "authority" / "desk-test.sqlite3"
+    with Desk.open(store_path) as desk:
+        desk.set_mode("[ap:TEST]", bar=[1, 3], grill_mode="auto")
+        desk.set_mode("default", bar=[2, 5], grill_mode="auto")
     nexus = tmp_path / "nexus"
     (nexus / "memory").mkdir(parents=True)
-    yaml_text = 'default: {bar: [1, 2]}\nprograms: {"[ap:TEST]": {bar: [1]}}\n'
-    (nexus / "memory/desk-modes.yaml").write_text(yaml_text)
-    def read_modes(value):
-        assert isinstance(value, str) and value == yaml_text
-        return {"default": {"bar": [1, 2]}, "programs": {"[ap:TEST]": {"bar": [1]}}}
-    monkeypatch.setitem(sys.modules, "memory.formats", SimpleNamespace(read_modes=read_modes))
-    assert search.program_bar({"nexus_data": str(nexus)}, "[ap:TEST]") == [1]
-    assert search.program_bar({"nexus_data": str(nexus)}, "[ap:OTHER]") == [1, 2]
-    assert search.program_bar({"nexus_data": str(tmp_path / "absent")}, "[ap:TEST]") == [1, 2]
+    (nexus / "memory/desk-modes.yaml").write_text(formats.write_modes({
+        "default": {"bar": [1, 2], "grill": "auto"},
+        "programs": {"[ap:TEST]": {"bar": [1], "grill": "auto"}},
+    }), encoding="utf-8")
+    cfg = {"nexus_data": str(nexus), "engine_store_path": str(store_path)}
+    assert search.program_bar(cfg, "[ap:TEST]") == [1, 3]
+    assert search.program_bar(cfg, "[ap:OTHER]") == [2, 5]
+    with pytest.raises(StoreError):
+        search.program_bar({**cfg, "engine_store_path": str(tmp_path / "absent")}, "[ap:TEST]")
 
 
 def test_selftest_bad_claim_uses_exit_code_not_error_wording(db, tmp_path, monkeypatch, capsys):

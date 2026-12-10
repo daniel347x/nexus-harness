@@ -224,11 +224,10 @@ def _preflight(store, state, checks, *, dry_run=False, manager_transitions=None)
 
 @contextmanager
 def _locks(repo, state):
-    """Canonical four-lock order; Repo lock methods return the owner rather than context managers."""
+    """Canonical four-lock order; run_lock is a context manager, lock returns its owner."""
     from memory.gitwriter import requests_lock
     with ExitStack() as stack:
-        repo.run_lock(wait=True)
-        stack.callback(repo.run_unlock)
+        stack.enter_context(repo.run_lock(wait=True))
         repo.lock(wait=True)
         stack.callback(repo.unlock)
         state.mkdir(parents=True, exist_ok=True)

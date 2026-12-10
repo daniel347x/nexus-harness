@@ -133,14 +133,12 @@ def date_bound(value, now_ms: int) -> int | None:
 
 
 def program_bar(cfg, program) -> list[int]:
-    """S is optional at load time. Missing desk-modes.yaml means the default bar."""
-    try:
-        from memory.formats import read_modes
-        modes = read_modes((Path(cfg["nexus_data"]) / "memory/desk-modes.yaml").read_text(encoding="utf-8"))
-        selected = (modes.get("programs") or {}).get(program, modes.get("default") or {})
-        return selected.get("bar", [1, 2])
-    except (ImportError, AttributeError, OSError, ValueError, TypeError):
-        return [1, 2]
+    """Decide bars are stored in the engine Desk store; a missing store raises instead of guessing."""
+    from engine.desk.store import Desk
+    with Desk.reader(cfg.get("engine_store_path") if isinstance(cfg, dict) else None) as desk:
+        modes = desk.get_modes()
+    selected = (modes.get("programs") or {}).get(program, modes.get("default") or {})
+    return list(selected.get("bar", [1, 2]))
 
 
 def query_levels(query: Query, cfg) -> tuple[list[int], list[int] | None]:
