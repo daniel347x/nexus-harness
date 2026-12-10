@@ -1183,12 +1183,15 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
         prog_data, pol_data = {}, {}
         try:
             from engine.room import Room
-            room = Room.open()
-            try:
-                prog_data = room.program(program).get("data") or {}
-                pol_data = room.policy(program).get("data") or {}
-            finally:
-                room.store.close()
+
+            def read_room():
+                room = Room.open()
+                try:
+                    return (room.program(program).get("data") or {},
+                            room.policy(program).get("data") or {})
+                finally:
+                    room.store.close()
+            prog_data, pol_data = await asyncio.to_thread(read_room)
         except Exception:  # noqa: BLE001 — a display read degrades with no kind, never a note heuristic
             prog_data, pol_data = {}, {}
         quick = (pol_data.get("kind") == "quick") or (prog_data.get("kind") == "quick")

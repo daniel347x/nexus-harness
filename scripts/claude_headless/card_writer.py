@@ -79,7 +79,7 @@ def _display_fields(record, *, is_neon=False):
 #   id=opc-session-lifecycle@card_writer._claude_context,
 #   slice_labels=opc-session-lifecycle,
 #   kind=ast,
-#   comment=Measure a Claude card's prompt-input occupancy from the last completed model call of the current generation with one formula, input plus both cache figures and never output, and read unknown when that call is absent.,
+#   comment=Measure a Claude card's prompt-input occupancy from the last completed model call of the current generation with one formula, input plus both cache figures and never output, read unknown when that call is absent, and take a window only for that call's own model, never another model's.,
 # ]
 def _claude_context(record):
     """One typed context record for a Claude session; unknown when this generation has no completed model call."""
@@ -91,9 +91,8 @@ def _claude_context(record):
     model = (call.get('model') if same_generation else None) or record.get('actual_model') \
         or record.get('requested_model') or record.get('model')
     model = model if isinstance(model, str) and model else None
-    window = windows.get(model) if model else None
-    if not (type(window) is int and window > 0):
-        window = next((value for value in windows.values() if type(value) is int and value > 0), None)
+    raw_window = windows.get(model) if model else None
+    window = raw_window if type(raw_window) is int and raw_window > 0 else None
     used = prompt_input_tokens(call.get('usage')) if same_generation else None
     if type(used) is int and used >= 0:
         message_id = call.get('message_id')

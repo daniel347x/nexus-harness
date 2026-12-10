@@ -112,11 +112,14 @@ async def _program(wf, root, running=None):
         print(f"Warning: registry history at {pointer} is unreadable; the compatibility reader returns live rows "
               f"only ({' '.join(str(error).split())[:160]}).", file=sys.stderr)
     from engine.room import Room
-    room = Room.open()
-    try:
-        pol_ans = room.policy(root)
-    finally:
-        room.store.close()
+
+    def read_policy():
+        room = Room.open()
+        try:
+            return room.policy(root)
+        finally:
+            room.store.close()
+    pol_ans = await asyncio.to_thread(read_policy)
     pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
     policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}
     is_quick = pdata.get("kind") == "quick"

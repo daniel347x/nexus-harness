@@ -87,13 +87,32 @@ async def _state_handle(wf, program: str, root_note: str) -> tuple[str | None, b
 #   id=oc-policy@cleanup_superseded_root_stub,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=The shared idempotent effect that removes only a superseded root policy fence through one exact node.edit, delegating eligibility and the byte-exact block to engine.meta.policy; a self-handle fixture root, a quick program or an already-clean root is a no-op.,
+#   comment=The shared idempotent effect that removes only a superseded root policy fence through one exact node.edit, but only after the distinct StageConfiguration has been read and resolved as that program's live policy (coverage ok, source stage_config, superseded root stub 1); a missing, unreadable or unparseable StageConfiguration, a self-handle fixture root, a quick program or an already-clean root is a zero-write no-op.,
 # ]
-async def cleanup_superseded_root_stub(wf, program: str, stage_config_handle: str) -> dict:
-    """Remove one obsolete root ``policy:`` fence; idempotent, and never touches interface/pause/prose."""
+async def cleanup_superseded_root_stub(wf, program: str, stage_config_handle: str,
+                                       *, stage_config_note: str | None = None) -> dict:
+    """Remove one obsolete root ``policy:`` fence once the distinct StageConfiguration parses as the authority."""
     program = rules.program_handle(program) or str(program)
+    config = _canonical(stage_config_handle)
+    if config is None or _core(config) == _core(program):
+        return {"program": program, "changed": False, "reason": "self_handle"}
     root_note = await _note(wf, program)
-    edit = authority.compute_superseded_root_stub_edit(root_note, program, stage_config_handle)
+    if stage_config_note is None:
+        try:
+            stage_config_note = await _note(wf, config)
+        except Exception as error:  # noqa: BLE001 — an unreadable authority removes nothing
+            return {"program": program, "changed": False,
+                    "reason": f"stage_config_unreadable: {type(error).__name__}"}
+    resolved = authority.resolve_policy_docs(
+        program_handle=program, root_note=root_note,
+        conductor_state_doc={"stage_configuration": config}, stage_config_handle=config,
+        stage_config_note=stage_config_note)
+    if not (resolved.get("policy_coverage") == "ok"
+            and resolved.get("policy_source") == "stage_config"
+            and resolved.get("superseded_root_policy") == 1):
+        return {"program": program, "changed": False,
+                "reason": resolved.get("policy_last_error") or resolved.get("policy_coverage")}
+    edit = authority.compute_superseded_root_stub_edit(root_note, program, config)
     if edit is None:
         return {"program": program, "changed": False}
     old, new = edit
@@ -170,7 +189,7 @@ async def adopt_stage_configuration(store, wf, program: str, stage_config_handle
 
     Meta(store).upsert_program_policy(program, resolved=resolved, superseded_root_policy=0,
                                       now=time.time())
-    cleanup = await cleanup_superseded_root_stub(wf, program, config)
+    cleanup = await cleanup_superseded_root_stub(wf, program, config, stage_config_note=config_note)
     return {"program": program, "stage_config_handle": config,
             "policy_source": resolved.get("policy_source"),
             "policy": resolved.get("policy"), "cleanup": cleanup}

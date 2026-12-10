@@ -2678,34 +2678,42 @@ def _state_edits(state, changes, removals=()):
     return edits, note
 
 
-def _program_is_quick(root) -> bool:
-    """Room's program kind decides quick or full; an unindexed fixture falls back to the authored record."""
-    try:
+def _program_is_quick(root, *, room=None) -> bool:
+    """Room's program kind decides quick or full; an unreadable or unknown Room fails closed, never the historical
+    authored record (which could misclassify a promoted full program). Tests inject ``runtime.room``."""
+    opened = None
+    if room is None:
         from engine.room import Room
-        room = Room.open()
         try:
-            answer = room.program(root.get("ap_id") or root.get("id"))
-        finally:
-            room.store.close()
-    except Exception:  # noqa: BLE001 — no engine row (offline harness) leaves the note to decide
-        return _record(root["note"], "quick_state") is not None
+            opened = Room.open()
+        except Exception as error:  # noqa: BLE001 — no authority is a refusal, never a note heuristic
+            raise BookkeepingError(f"Room could not be opened to read the program kind: {error}",
+                                   code="state_invalid") from error
+        room = opened
+    try:
+        answer = room.program(root.get("ap_id") or root.get("id"))
+    except Exception as error:  # noqa: BLE001
+        raise BookkeepingError(f"Room could not read the program kind: {error}", code="state_invalid") from error
+    finally:
+        if opened is not None:
+            opened.store.close()
     data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
-    kind = data.get("kind")
-    if kind in ("quick", "full"):
-        return kind == "quick"
-    return _record(root["note"], "quick_state") is not None
+    kind = data.get("kind") if isinstance(data, dict) else None
+    if kind not in ("quick", "full"):
+        raise BookkeepingError("Room has no authoritative program kind.", code="state_invalid")
+    return kind == "quick"
 
 
 # @beacon[
 #   id=conductor-bookkeeping@state_adapter,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Select canonical ConductorState or the quick root state through Room's authoritative program kind (falling back to the authored quick_state record only when Room has no row) and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
+#   comment=Select canonical ConductorState or the quick root state through Room's authoritative program kind (an unreadable or unknown Room fails closed; the offline harness injects its Room seam) and retain its exact authored note and owned YAML window; this is assignment bookkeeping rather than a native session inventory.,
 # ]
-def state_adapter(root, nodes):
+def state_adapter(root, nodes, *, room=None):
     """Select the existing state owner and retain its exact note/window for later edits."""
     from oc_registry import state_record
-    is_quick = _program_is_quick(root)
+    is_quick = _program_is_quick(root, room=room)
     if is_quick:
         key, node, kind = "quick_state", root, "quick"
         _record(root["note"], key, required=True)
@@ -2919,51 +2927,55 @@ async def _context(program, runtime):
     """Read current root/state and complete registry using their existing owners."""
     from oc_registry import read_registry
     wf = runtime.wf
-    root_name, root_note = await wf.read_note(program)
-    tree = await _await(runtime.inventory(program))
-    t = _Tree(tree)
-    root = {**t.root, "name": root_name, "note": root_note}
-    t.index.rows[root["id"]].update(root)
-    try:
-        interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
-    except Exception as error:
-        raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
-    state = state_adapter(root, t.nodes)
-    if state["kind"] == "full":
-        name, note = await wf.read_note(state["handle"])
-        target = t.index.rows[state["id"]]
-        target.update(name=name, note=note)
-        state = state_adapter(root, t.nodes)
-    # W1-F3 §6.1.4: Room is the one live policy authority. Only an unindexed harness (no engine row at all) falls
-    # back to the authored records, and there the StageConfiguration beats any leftover root stub.
-    policy = None
-    try:
+    room = getattr(runtime, "room", None)
+    opened = None
+    if room is None:
         from engine.room import Room
-
-        def read_room_policy():
-            room = Room.open()
-            try:
-                return room.policy(program)
-            finally:
-                room.store.close()
-        answer = await asyncio.to_thread(read_room_policy)
-    except Exception:  # noqa: BLE001 — no engine row (offline harness) leaves the authored records to decide
-        answer = {}
-    data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
-    if answer.get("ok") and isinstance(data.get("policy"), dict):
-        policy = data["policy"]
-    elif state["kind"] == "full":
-        handle = state["value"].get("stage_configuration")
-        if handle:
-            _, policy_note = await wf.read_note(handle)
-            policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
-        if not isinstance(policy, dict):
-            policy = _record(root_note, "policy")
-    else:
-        policy = _record(root_note, "policy")
-    _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
-    return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
-            "interface": interface, "registry": registry}
+        try:
+            opened = Room.open()
+        except Exception as error:  # noqa: BLE001 — Room is the one authority: no Room, no context
+            raise BookkeepingError(f"Room could not be opened for {program}: {error}", code="state_invalid") from error
+        room = opened
+    try:
+        root_name, root_note = await wf.read_note(program)
+        tree = await _await(runtime.inventory(program))
+        t = _Tree(tree)
+        root = {**t.root, "name": root_name, "note": root_note}
+        t.index.rows[root["id"]].update(root)
+        try:
+            interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
+        except Exception as error:
+            raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
+        state = state_adapter(root, t.nodes, room=room)
+        if state["kind"] == "full":
+            name, note = await wf.read_note(state["handle"])
+            target = t.index.rows[state["id"]]
+            target.update(name=name, note=note)
+            state = state_adapter(root, t.nodes, room=room)
+        # W1-F3 §6.1.4: Room is the one live policy authority. A failed or unknown Room read fails closed; there is
+        # no private StageConfiguration read and no authored root-stub fallback left in production.
+        answer = await asyncio.to_thread(room.policy, program)
+        data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
+        policy = data.get("policy") if isinstance(data, dict) else None
+        if not (isinstance(answer, dict) and answer.get("ok") and isinstance(policy, dict)):
+            error = answer.get("error") if isinstance(answer, dict) else None
+            if isinstance(error, dict):
+                reason = error.get("message")
+            elif isinstance(error, (tuple, list)) and len(error) > 1:
+                reason = error[1]
+            else:
+                reason = None
+            reason = (reason or (data.get("policy_last_error") if isinstance(data, dict) else None)
+                      or (data.get("policy_coverage") if isinstance(data, dict) else None)
+                      or "program policy is unavailable")
+            raise BookkeepingError(f"The program policy is not authoritative: {reason}", code="state_invalid")
+        return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
+                "policy_source": data.get("policy_source"),
+                "stage_config_handle": data.get("stage_config_handle"),
+                "interface": interface, "registry": registry}
+    finally:
+        if opened is not None:
+            opened.store.close()
 
 
 def _cast_rows(cast):
@@ -3487,7 +3499,9 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
                if k not in state["value"] or state["value"][k] != v}
     removals = set(state["value"]) - state_plan["after"].keys()
     state_plan["edits"], state_plan["note_after"] = _state_edits(state, changes, removals)
-    after_state = state_adapter({**context["root"], "note": state_plan["note_after"]}, context["tree"]["nodes"]) if state["kind"] == "quick" else {
+    after_state = state_adapter({**context["root"], "note": state_plan["note_after"]},
+                                context["tree"]["nodes"],
+                                room=getattr(runtime, "room", None)) if state["kind"] == "quick" else {
         "bytes": len(state_plan["note_after"].encode("utf-8"))}
     card = ({"progress": request["card"]["progress"]} if "progress" in request["card"] else {}) if (
         request["occasion"] == "handoff") else copy.deepcopy(request["card"])
@@ -5725,6 +5739,9 @@ async def _cleanup_superseded_root_stub(plan, runtime) -> None:
     config = ap_core(str(stage_config))
     if not config or config == ap_core(program):
         return
+    context = plan.get("context") or {}
+    if context.get("policy_source") != "stage_config" or ap_core(str(context.get("stage_config_handle") or "")) != config:
+        return
     import oc_policy
     try:
         await oc_policy.cleanup_superseded_root_stub(runtime.wf, program, str(stage_config))
@@ -5828,7 +5845,9 @@ async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
                     _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
                              code="records_invalid", step="card and parse")
                     _, note = await runtime.wf.read_note(plan["state"]["handle"])
-                    state = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+                    state = state_adapter({**plan["context"]["root"], "note": note},
+                                          plan["context"]["tree"]["nodes"],
+                                          room=getattr(runtime, "room", None)) if (
                         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
                     journal.data.update(state_handle=plan["state"]["handle"], state_bytes_after=state["bytes"],
                                         state_bytes_basis=plan["state"]["basis"], state_bytes_measured_at=_clock(runtime))
@@ -6110,7 +6129,9 @@ async def _handoff_baton(journal, *, runtime):
     desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
     await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
     _, note = await runtime.wf.read_note(plan["state"]["handle"])
-    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+    measured = state_adapter({**plan["context"]["root"], "note": note},
+                             plan["context"]["tree"]["nodes"],
+                             room=getattr(runtime, "room", None)) if (
         plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
     journal.data["sizes"] = copy.deepcopy(plan["sizes"])
     journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")

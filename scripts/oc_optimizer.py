@@ -996,14 +996,18 @@ def choose_seat(ladders: dict | None, bands: dict | None, closed, families: dict
 #   comment=One Workflowy pass over a program's own records for its name, plan state, Working notes and hot list, with authoritative kind, policy, stage handle, tests and maps from Room.policy(P); no root policy block, no seed StageConfiguration and no quick_policy fallback.,
 # ]
 async def _records(program: str) -> dict:
+    import asyncio
     import html
     from engine.room import Room
     from oc_common import WorkflowyHTTP, cached_children, extract_yaml_block
-    room = Room.open()
-    try:
-        pol_ans = room.policy(program)
-    finally:
-        room.store.close()
+
+    def read_policy():
+        room = Room.open()
+        try:
+            return room.policy(program)
+        finally:
+            room.store.close()
+    pol_ans = await asyncio.to_thread(read_policy)
     pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
     is_quick = pdata.get("kind") == "quick"
     policy = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else {}

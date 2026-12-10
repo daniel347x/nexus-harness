@@ -1885,12 +1885,15 @@ async def gather_program(program, *, wf=None, card=None, sessions=None, previous
     program_kind = policy_data = None
     try:
         from engine.room import Room
-        room = Room.open()
-        try:
-            program_kind = (room.program(program, index_only=True).get("data") or {}).get("kind")
-            policy_data = room.policy(program).get("data") or {}
-        finally:
-            room.store.close()
+
+        def read_room():
+            room = Room.open()
+            try:
+                kind = (room.program(program, index_only=True).get("data") or {}).get("kind")
+                return kind, room.policy(program).get("data") or {}
+            finally:
+                room.store.close()
+        program_kind, policy_data = await asyncio.to_thread(read_room)
     except Exception:  # noqa: BLE001 — an offline fixture keeps the note-only selection
         program_kind = policy_data = None
     result = select_sources(rows, interface, card=card, previous_cut=previous_cut, delta=delta, sessions=sessions,

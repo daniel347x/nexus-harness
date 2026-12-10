@@ -133,12 +133,14 @@ async def read_program(wf, handle: str) -> dict:
     prog_ans = pol_ans = {}
     try:
         from engine.room import Room
-        room = Room.open()
-        try:
-            prog_ans = room.program(ap or handle)
-            pol_ans = room.policy(ap or handle)
-        finally:
-            room.store.close()
+
+        def read_room():
+            room = Room.open()
+            try:
+                return room.program(ap or handle), room.policy(ap or handle)
+            finally:
+                room.store.close()
+        prog_ans, pol_ans = await asyncio.to_thread(read_room)
     except Exception:  # noqa: BLE001 — a look degrades to the parsed note, never a second policy reader
         prog_ans = pol_ans = {}
     pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}

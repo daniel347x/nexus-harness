@@ -754,11 +754,14 @@ async def _stage_source(packet, wf, index, notes):
     if prog_handle:
         try:
             from engine.room import Room
-            room = Room.open()
-            try:
-                pol_ans = room.policy(prog_handle)
-            finally:
-                room.store.close()
+
+            def read_policy():
+                room = Room.open()
+                try:
+                    return room.policy(prog_handle)
+                finally:
+                    room.store.close()
+            pol_ans = await asyncio.to_thread(read_policy)
             pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
         except Exception:  # noqa: BLE001 — an unreadable store never re-promotes the seed
             pdata = {}

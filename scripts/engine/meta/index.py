@@ -296,10 +296,15 @@ def programs(store) -> list[dict]:
 
 
 def unindexed_programs(store, limit: int = 50) -> list[str]:
-    """Programs the indexed sessions name that have no program row yet (the step's backlog of first reads)."""
+    """Programs the indexed sessions name whose discovery never completed (the step's backlog of first reads).
+
+    A launch-seeded policy row is not discovery: ``Meta.seed_program_policy`` writes only the cached policy
+    columns (``read_at IS NULL``, ``root_id IS NULL``), and its root, records and tenures still wait for the
+    first keeper read."""
     return [r["program"] for r in _read(store, "SELECT program, MAX(COALESCE(recency, created, 0)) AS last FROM "
                                                "meta_sessions WHERE program IS NOT NULL AND program NOT IN (SELECT "
-                                               "handle FROM meta_programs) GROUP BY program ORDER BY last DESC LIMIT ?",
+                                               "handle FROM meta_programs WHERE read_at IS NOT NULL) GROUP BY program "
+                                               "ORDER BY last DESC LIMIT ?",
                                         (limit,))]
 
 

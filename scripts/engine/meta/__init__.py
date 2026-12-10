@@ -1247,9 +1247,11 @@ class Meta:
 
     def _first_seen_programs(self, plan: "_Plan", now: float, report: dict, *, infer=None) -> "_Plan":
         """A program first seen (a tracked session names it) is read from its records, one a pass: this pass's
-        touched programs first, then the backlog of every program indexed sessions name with no row yet."""
+        touched programs first, then the backlog of every program indexed sessions name whose discovery never
+        completed. Only a row with ``read_at`` set is known: a policy seeded at launch
+        (``Meta.seed_program_policy``: ``read_at IS NULL``, ``root_id IS NULL``) still gets its first read."""
         out = _Plan()
-        known = {p["handle"] for p in index.programs(self.store)} | set(plan.programs)
+        known = {p["handle"] for p in index.programs(self.store) if p.get("read_at") is not None} | set(plan.programs)
         backlog = list(dict.fromkeys([*sorted(plan.touched), *index.unindexed_programs(self.store)]))
         todo = [h for h in backlog if h not in known and str(h).startswith("[ap:")][:FRESH_PER_PASS]
         for handle in todo:
