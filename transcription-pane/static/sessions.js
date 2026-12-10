@@ -122,7 +122,7 @@
       listVersion:null, sidebarNextPoll:0,
       cardsActive:false, cardsVersion:null, cardsById:new Map(), cardsAbort:null, cardsTimer:null, cardsIdsKey:'', cardsLoopGen:0,
       sessionCard:null, cardEventsDue:false, composerCardId:null, composerCardListener:null,
-      hostActivity:new Map(), hostActivityFailure:null,
+      hostActivity:new Map(), hostActivityFailure:null, claudeObservation:null, opencodeObservation:null,
       scrollIntent:0, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
@@ -319,6 +319,8 @@
     function isOpenCode(row) { return row?.backend==='opencode'; }
     function isAntigravity(row) { return !!row && (row.backend==='antigravity' || (typeof row.executionId==='string' && row.executionId.startsWith('agy-')) || (typeof row.key==='string' && row.key.startsWith('antigravity:'))); }
     function hostBackend(row) { return isAntigravity(row) ? 'antigravity' : 'claude'; }
+    function rowBackend(it) { return it?.backend === 'opencode' ? 'opencode' : hostBackend(it?.row); }
+    function backendName(backend) { return backend === 'antigravity' ? 'Neon' : backend === 'opencode' ? 'OpenCode' : 'Claude Code'; }
     // A 📦 History row (/api/history/*): an ended conversation as archived; no live evidence ever applies to it.
     function archived(row) { return row?.storeRef==='history'; }
     // A row or session that claims to be a genuine root Manager: the server's program rows mark one with
@@ -789,6 +791,11 @@
     }
     function hostActivityFailure(row) {
       const failed=state.hostActivityFailure;if(row?.source!=='host' || archived(row))return null;
+      // An explicit server observation outranks local age: a degraded feed's concrete reasons are the answer.
+      const obs=state.claudeObservation;
+      if(obs && typeof obs.status==='string' && (obs.status==='unknown' ||
+          (obs.status==='stale' && obs.coverage?.[hostBackend(row)]!=='ok')))
+        return (Array.isArray(obs.reasons)?obs.reasons.filter(Boolean):[]).join('; ') || 'Room observation degraded';
       const selected=state.session?.sessionRef===row.sessionRef?state.liveStateAt || 0:0;
       const parent=identityOf(state.childParent)===identityOf(row)?state.parentLiveAt || 0:0;
       const observed=state.hostActivity.get(row.executionId),same=observed?.row?.generation===row.generation?observed:null;
@@ -801,7 +808,7 @@
     //   id=opc-pane@activeNow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Claude busy primitive for sidebarActivity: only Room's server-projected turn_live/phase (running/starting/recovering) light it; a missing or canonical-unknown projection stays unknown and is never recomputed from raw primary_turn_open or pending_message_uuids. Streamed activity, process_kept and subagents never light it.,
+    //   comment=Claude busy primitive for sidebarActivity: only Room's server-projected turn_live/phase (running/starting/recovering) light it; a missing or canonical-unknown projection stays unknown and is never recomputed from raw primary_turn_open or pending_message_uuids. Streamed activity, process_kept and subagents never light it. A host feed whose server observation is unknown, or stale for this row's backend, arrives as hostActivityFailure and keeps the row not-busy.,
     // ]
     // One rule: Room's projected turn is the only turn authority. Raw host evidence is not a
     // fallback; without a projection the answer is unknown. Streamed activity is not a turn signal.
@@ -814,7 +821,7 @@
     }
     // Background tasks still open, from the same newest host evidence as the busy primitive.
     function backgroundCount(row) {
-      if(hostActivityFailure(row))return 0;
+      if(hostActivityFailure(row))return null;
       const tasks=liveOf(row).background_tasks;
       return tasks && typeof tasks==='object' && !Array.isArray(tasks) && !tasks.status ? Object.keys(tasks).length : 0;
     }
@@ -957,7 +964,7 @@
     //   id=opc-pane@sidebarActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One activity map drives badges, counts and Running now from canonical Room projections; stale OpenCode evidence stays disclosed and quiet. A known-idle projected OpenCode parent with active descendants is explicitly waiting by best effort, never quiet with an inferred flag; raw busy cannot revive unknown work.,
+    //   comment=One activity map drives badges, counts and Running now from canonical Room projections; stale OpenCode evidence stays disclosed and quiet. A known-idle projected OpenCode parent with active descendants is explicitly waiting by best effort, never quiet with an inferred flag; raw busy cannot revive unknown work. A host row under a degraded observation carries own:'unknown', unknown:true and the server's reason with any:false, never quiet and never busy.,
     // ]
     function sidebarActivity(tree,roots) {
       const map=new Map(),parents=new Set();
@@ -991,11 +998,17 @@
           : 'quiet');   // no projection: unknown, never the native busy fact
         const own=fact ? ocOwn :
           activeNow(it.row)?'busy':waitingNow(it.row)?'waiting':'quiet';
-        map.set(it.key,{...entry(own,sumKids(it.children),it.backend==='claude'?nativeAgents(it.row):0),inferred});
+        const kids=sumKids(it.children),agents=it.backend==='claude'?nativeAgents(it.row):0;
+        // A degraded host feed is its own state: not busy, not waiting, and never quietly healthy.
+        const failure=hostActivityFailure(it.row);
+        map.set(it.key,failure?{own:'unknown',kids,agents,any:false,unknown:true,error:failure}:{...entry(own,kids,agents),inferred});
       };
       for(const p of tree.programs){for(const it of p.top)visit(it);map.set(p.key,entry('quiet',sumKids(p.top)));}
       for(const it of tree.forest?.top || [])visit(it);
-      for(const row of roots)map.set('r:'+identityOf(row),entry(activeNow(row)?'busy':waitingNow(row)?'waiting':'quiet',undefined,nativeAgents(row)));
+      for(const row of roots){
+        const own=activeNow(row)?'busy':waitingNow(row)?'waiting':'quiet',agents=nativeAgents(row),failure=hostActivityFailure(row);
+        map.set('r:'+identityOf(row),failure?{own:'unknown',kids:{busy:0,waiting:0},agents,any:false,unknown:true,error:failure}:entry(own,undefined,agents));
+      }
       // The watched native list may be detached (its parent is not in this inventory).
       if(state.childParent && !parents.has(identityOf(state.childParent)))nativeAgents(state.childParent);
       return map;
@@ -2385,7 +2398,7 @@
     function setSidebarHover(on) { state.sidebarHover=!!on;if(!on)inventory(); }
     // ---- the editor's Running strip (running-strip.js): what Running now holds, minus Managers, read from this list
     // A session counts as active when its own turn is open or it waits, or native subagents of its own are running.
-    function ownActive(it) { const a=activityOf(it.key);return a.own!=='quiet' || a.agents>0; }
+    function ownActive(it) { const a=activityOf(it.key);return a.own==='busy' || a.own==='waiting' || a.agents>0; }
     // One hover line per active session: its role and name, what it is doing, and the waits the Programs row names.
     function stripSession(it) {
       const a=activityOf(it.key),doing=a.own==='busy'?'busy':a.own==='waiting'?(a.inferred?'waiting (best guess)':'waiting'):a.agents+' subagent'+(a.agents===1?'':'s')+' running';
@@ -2395,7 +2408,7 @@
     // A session's own hover lines, as its Programs row's line 2 and hover say them.
     function stripRowLines(it) {
       const row=it.row,claude=it.backend==='claude',facts=claude?factsParts(row.turnFacts):null;
-      return [(ROLE_BADGE[nodeRole(it)] || 'Session')+' · '+(claude?'Claude Code':'OpenCode')+(treeHandle(it)?' · '+treeHandle(it):'')+(typeof row.managerSession==='string'?' · for Manager-Session-'+row.managerSession:''),
+      return [(ROLE_BADGE[nodeRole(it)] || 'Session')+' · '+backendName(rowBackend(it))+(treeHandle(it)?' · '+treeHandle(it):'')+(typeof row.managerSession==='string'?' · for Manager-Session-'+row.managerSession:''),
         claude?sessionStatus(row,false):[shortModel(row.model),dollars(row.cost)].filter(Boolean).join(' · ') || null,
         facts?facts.models+(facts.levels.length?' · '+facts.levels.join(', '):''):null,
         ...(claude?claudeTurnTimes(row):ocTurnLine(row)).split('\n')].filter(Boolean);
@@ -2404,13 +2417,36 @@
     //   id=opc-pane@runningItems,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer.,
+    //   comment=The shared Running strip's plain-data projection of active full and quick programs then freestanding workers forks and forklifts; Managers stay out. Existing activity counts facts hover lines activity spans and ledger identities stay intact. Programs carry card progress and structured Reports items from the existing card requests. A strip read keeps the hidden Programs activity lane alive; no new read store or timer. The snapshot's source/error/observation carry the merged feed status: live while no feed is stale or unknown, stale while rows are held under a degraded feed, unavailable when nothing is cached and both feeds are unknown; absent observations stay live.,
     // ]
     function runningItems() {
       state.stripReadAt=Date.now();
       const tree=state.tree,now=Date.now()/1000;
       if(sidebarOnly)return {schemaVersion:1,source:'unavailable',items:[]};
       if(state.archive)return {schemaVersion:1,source:'history',items:[]};
+      // One feed-status merge: an explicit server observation from either reader outranks local age;
+      // an absent observation (an older server, or the legacy fixtures) never degrades anything.
+      const claudeObs=state.claudeObservation,ocObs=state.opencodeObservation;
+      const hostFail=!!(state.hostActivityFailure && state.hostActivityFailure.at>(state.inventoryAt || 0));
+      let combinedObs=null;
+      if(claudeObs || ocObs || hostFail) {
+        const coverage={...(claudeObs?.coverage || {}),...(ocObs?.coverage || {})};
+        const times=[claudeObs?.asOf,ocObs?.asOf].filter(v=>typeof v==='number' && Number.isFinite(v));
+        const reasons=[...new Set([...(Array.isArray(claudeObs?.reasons)?claudeObs.reasons:[]),
+          ...(Array.isArray(ocObs?.reasons)?ocObs.reasons:[]),
+          ...(hostFail && state.hostActivityFailure?.error?[state.hostActivityFailure.error]:[])])]
+          .filter(reason=>typeof reason==='string' && reason);
+        const status=claudeObs?.status==='unknown' || ocObs?.status==='unknown'?'unknown':
+          claudeObs?.status==='stale' || ocObs?.status==='stale' || hostFail?'stale':
+          typeof claudeObs?.status==='string' || typeof ocObs?.status==='string'?'current':null;
+        if(status)combinedObs={status,asOf:times.length?Math.max(...times):null,coverage,reasons};
+      }
+      const error=combinedObs?combinedObs.reasons.join('; ') || state.hostActivityFailure?.error || 'Room observation degraded':null;
+      const noCachedData=!state.inventoryAt && !state.inventory.length && !state.oc.rows.length;
+      const bothUnknown=state.claudeObservation?.status==='unknown' && state.opencodeObservation?.status==='unknown';
+      const unknownSettled=combinedObs?.status==='unknown' && !state.inventoryBusy && state.oc.status!=='loading';
+      if(noCachedData && (bothUnknown || unknownSettled))
+        return {schemaVersion:1,source:'unavailable',error:error || 'Room observation degraded',observation:combinedObs,items:[]};
       if(!tree)return {schemaVersion:1,source:'loading',items:[]};
       const counts=a=>({busy:Number(a.own==='busy')+a.kids.busy+a.agents,waiting:Number(a.own==='waiting')+a.kids.waiting});
       const programs=tree.programs.filter(p=>activityOf(p.key).any).sort((a,b)=>Number(a.kind==='quick')-Number(b.kind==='quick') || b.newest-a.newest).map(p=>{
@@ -2446,7 +2482,10 @@
           sessions:[{key,text:roleLabel(row)+': '+displayName(row)+' · '+doing,waits:a.own==='waiting'?waitsOf(row).filter(w=>w.recogniser).map(waitDescription):[]}],opens:'it'});
       }
       freestanding.sort((a,b)=>rank[a.kind]-rank[b.kind] || b.created-a.created);
-      return {schemaVersion:1,source:'live',items:[...programs,...freestanding.map(({created,...item})=>item)]};
+      const items=[...programs,...freestanding.map(({created,...item})=>item)];
+      if(combinedObs && (combinedObs.status==='stale' || combinedObs.status==='unknown'))
+        return {schemaVersion:1,source:'stale',error,observation:combinedObs,items};
+      return {schemaVersion:1,source:'live',...(combinedObs?{observation:combinedObs}:{}),items};
     }
     // @beacon[
     //   id=opc-pane@openRunning,
@@ -2816,18 +2855,25 @@
     //   id=opc-pane@lineageTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots, nested by three facts the server's adapters take from Meta (spec VXED27 §5 M13; without Meta, the stamp by Meta's rules): program, conductorN (a Conductor's slot) and parent (who started it: lead, native parent, else its Conductor); with no listed parent and no number a row sits at its program's level, said, never placed by a guess. A Conductor fork (lin.conductorFork) sits beneath its base by its parent or number, never in a slot and never naming the program. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
+    //   comment=Both backends' launch-edge trees: program Conductors → seats → helpers plus freestanding roots, nested by three facts the server's adapters take from Meta (spec VXED27 §5 M13; without Meta, the stamp by Meta's rules): program, conductorN (a Conductor's slot) and parent (who started it: lead, native parent, else its Conductor); with no listed parent and no number a row sits at its program's level, said, never placed by a guess. A Conductor fork (lin.conductorFork) sits beneath its base by its parent or number, never in a slot and never naming the program. A host row carrying a direct typed Room marker (lineage.isConductor or tenure.role='conductor') with no nested kind is read as a Conductor through a non-mutating per-item copy, its number from lineage.conductorN then tenure.number; a Conductor fork is never promoted. Program names use the newest Conductor's stored label directly, with the existing orphan label/core fallback and no title enrichment; actual OpenCode Managers keep their own home. Each node is marked launched when a listed Conductor's launchedBy names it (forestSection, shortTitle). Unlisted parents never hide a row; facts/activity keep their source basis. p.count counts listed sessions; p.trimmed is History's trimmed count for the core (loadTrimmed), 0 in 📦 History.,
     // ]
     function lineageTree(claudeRows,ocRows=[],listWindowDays=null) {
-      const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null;
+      const programs=new Map(),byId=new Map(),items=[],coreOf=value=>/^[A-Z0-9]{6}$/.test(value || '')?value:null,slotNumber=v=>Number.isSafeInteger(v) && v>=1 && v<=999?v:null;
       const program=core=>{if(!programs.has(core))programs.set(core,{core,key:'p:'+core,slots:new Map(),top:[],members:[]});return programs.get(core);};
       // The freestanding forest's pseudo-home: no program row of its own; its roots sit in their section.
       const forest={key:'forest',forest:true,groupKey:QUICK_SECTION.key,slots:new Map(),top:[],members:[]};
       // Claude: a program's lineage, or a freestanding one (labels quick, no program). OpenCode: the server
       // lists program sessions, freestanding quick ones and actual Manager roots; their no-program trees are freestanding.
       for(const row of claudeRows)if(row?.source==='host' && role(row)!=='subagent' && typeof row.executionId==='string' &&
-          (coreOf(row.lineage?.program) || (row.lineage && !row.lineage.program && row.lineage.quick===true)))
-        items.push({backend:'claude',row,lin:row.lineage,id:row.executionId});
+          (coreOf(row.lineage?.program) || (row.lineage && !row.lineage.program && row.lineage.quick===true))) {
+        let lin=row.lineage;
+        // A typed Room marker in its direct form is the same identity as the nested one: promote a copy, never the row's lineage, never a self-fork.
+        if(lin && lin.kind!=='conductor' && lin.conductorFork!==true && (lin.isConductor===true || row.tenure?.role==='conductor')) {
+          const n=[lin.conductorN,row.tenure?.number].map(slotNumber).find(v=>v!==null);
+          lin={...lin,kind:'conductor'};if(n!==undefined)lin.conductorN=n;else delete lin.conductorN;
+        }
+        items.push({backend:'claude',row,lin,id:row.executionId});
+      }
       for(const row of ocRows)if(typeof row?.id==='string' && (coreOf(row.program) || !row.program))items.push({backend:'opencode',row,lin:row,id:row.id});
       for(const it of items){if(byId.has(it.id))continue;byId.set(it.id,it);
         Object.assign(it,{key:'s:'+it.id,children:[],parent:null,note:null,created:typeof it.row.createdAt==='number'&&Number.isFinite(it.row.createdAt)?it.row.createdAt:0});
@@ -2926,7 +2972,7 @@
       name=name.replace(/^\s*·\s*/,'').trim();
       const models=it.backend==='claude'?factsParts(it.row.turnFacts)?.models:shortModel(it.row.model);
       return {id:it.id,key:it.key,role:ROLE_BADGE[nodeRole(it)] || 'Session',handle,name:name.slice(0,300),
-        status:[it.backend==='claude'?'Claude Code':'OpenCode',own==='busy'?'running now':own==='waiting'?'waiting':null,models].filter(Boolean).join(' · ')};
+        status:[backendName(rowBackend(it)),own==='busy'?'running now':own==='waiting'?'waiting':null,models].filter(Boolean).join(' · ')};
     }
     function positionProgram(home,it=null) {
       if(home.forest)return {key:null,forest:true,title:it?forestSection(it).label:'Quick workers and helpers'};
@@ -3825,7 +3871,7 @@
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
-    //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish; a complete answer records its view in state.oc.view. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity.,
+    //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish; a complete answer records its view in state.oc.view. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity. Its answer's observation is stored as state.opencodeObservation; a failed read stores an explicit unknown reason.,
     // ]
     async function ocList() {
       if(state.ocBusy || state.archive)return;state.ocBusy=true; // never while 📦 History is the list's source
@@ -3840,9 +3886,15 @@
         if(generation!==state.ocGeneration)return;
         if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
         if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);
+        if(data.observation && typeof data.observation==='object' && typeof data.observation.status==='string')
+          state.opencodeObservation=data.observation;
+        else state.opencodeObservation=null; // no observation = an older server: not degraded evidence, never a stale unknown kept alive
         state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false,
           observedAt:typeof data.observedAt==='number' && data.observedAt>0?data.observedAt*1000:null,view:selectedView};
-      } catch(e) {if(generation===state.ocGeneration)state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}
+      } catch(e) {if(generation===state.ocGeneration){
+        // A failed OpenCode read is an explicit unknown feed state, never a silent live one.
+        state.opencodeObservation={status:'unknown',reasons:[String(e?.message || e || 'OpenCode programs unavailable')]};
+        state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}}
       finally {if(generation===state.ocGeneration){state.ocBusy=false;state.ocNextPoll=Date.now()+OC_POLL_MS;}}
       if(generation===state.ocGeneration)inventory();
     }
@@ -4276,7 +4328,7 @@
       const ocFresh=!!oc && !oc.error && Date.now()-oc.observedAt<=OC_EVIDENCE_MS;
       const hostFresh=!!host && !state.hostActivityFailure && Date.now()-host<=OC_EVIDENCE_MS;
       const text=hostFresh && ocFresh?'Current activity checked'+(state.inventoryBusy?' · session list loading':''):
-        'Updating current activity… '+[!hostFresh?'Claude Code':null,!ocFresh?'OpenCode':null].filter(Boolean).join(' · ')+
+        'Updating current activity… '+[!hostFresh?'Claude Code / Neon':null,!ocFresh?'OpenCode':null].filter(Boolean).join(' · ')+
         (state.hostActivityFailure || oc?.error?' (unavailable; retrying)':'');
       node.textContent=text;node.title='Running marks require an activity observation less than 15 seconds old. Session history and telemetry load separately, only visible row details are read.';
       const signature=[hostFresh,ocFresh].join('|');
@@ -4801,7 +4853,8 @@
           return (task?.subagent_type || task?.task_type || 'unknown')+': '+(task?.description || 'description not recorded')+
             (task?.task_type==='local_bash'?' (command not recorded)':'');
         });
-        const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when one of its '+background+' background task'+(background===1?'':'s')+' completes.'+
+        const waiting=entry.own==='waiting'?'Waiting (waiting, not blocked): its turn is closed; it is woken when '+
+          (background===null?'its background tasks complete':'one of its '+background+' background task'+(background===1?'':'s')+' completes')+'.'+
           (waitLines.length?'\n'+waitLines.join('\n'):''):null;
         const line=nameLine(realRole(row),name,waiting,waitingText,under),halted=haltOf(row);
         // A Manager conversation's unread rounds right after its name (unreadOf; none on any other row, hidden at 0).
@@ -4815,7 +4868,7 @@
         if(row.sessionLabel && !node && typeof row.title==='string' && row.title && row.title!==row.uuid && row.title!==row.sessionLabel)open.append(element('span',row.title,'session-meta'));
         const meta=element('span',undefined,'session-meta');
         const liveMark=!crumb && (!node || node.home.forest && !node.parent)?alsoLive(starKey(row)):null;
-        if(node || crumb)meta.append(backendChip('claude'));
+        if(node || crumb)meta.append(backendChip(hostBackend(row)));
         meta.append(element('span',(node || crumb?' ':'')+sessionStatus(row,!!(node || crumb) && !freestanding),'meta-status'));
         // The models and thinking levels its own turns recorded, on the same line: "(Opus 5.5 · high)",
         // then its own first and latest turn: "(first … ET · last … ET)", each its own wrap unit.
@@ -5362,7 +5415,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,opc-programs,
     //   kind=ast,
-    //   comment=Read the page-local Claude view once, painting the first page at once and the whole list when the walk completes, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle.,
+    //   comment=Read the page-local Claude view once, painting the first page at once and the whole list when the walk completes, then follow since every three seconds. Deltas replace executionIds and remove departed rows; every answer renews all held activity observations from rowsAsOf. Full fallback walks never send since; an expired cursor restarts only at the next poll. Native history stays on demand and local cards/family/trimmed keep a separate ten-second cycle. Every accepted page stores the server's observation as state.claudeObservation; a failed read stores an explicit unknown reason.,
     // ]
     async function list(withHistory=false) {
       if(withHistory)return loadNativeHistory();
@@ -5388,6 +5441,9 @@
           try {data=await json(route+(state.viewSupported.claude?'&view='+selectedView:''),{signal:state.listAbort.signal});}
           catch(e) {if(e.code!==400 || !state.viewSupported.claude)throw e;state.viewSupported.claude=false;data=await json(route,{signal:state.listAbort.signal});}
           if(generation!==state.listGeneration)return; envelope(data);
+          if(data.observation && typeof data.observation==='object' && typeof data.observation.status==='string')
+            state.claudeObservation=data.observation;
+          else state.claudeObservation=null; // no observation = an older server: not degraded evidence, never a stale unknown kept alive
           last=data;delta=data.delta===true;
           // Foreign/expired versions and oversized deltas become full lists. Their next pages use only cursor.
           if(!delta){since=null;state.listVersion=null;}
@@ -5439,6 +5495,8 @@
         const note=listHostText(last?.host);
         message('sessions-status',note || `${status} · ${state.inventory.length} sessions · host inventory; stored native history loads on request (${delta?'following changes':pages+' server page'+(pages===1?'':'s')})\n`+diagnostics.map(x=>x.status||x.error).join('\n'),!!note);
       } catch(e) {if(generation===state.listGeneration){
+        // A failed read is an explicit unknown feed state, never a silent live one.
+        state.claudeObservation={status:'unknown',reasons:[String(e?.message || e || 'Claude inventory unavailable')]};
         if(pages===0){paintHostLoad(null);paintReaping(null);}
         if(first && rows.length){state.inventory=rows;state.listWindowDays=listWindowDays;inventory();}
         state.hostActivityFailure={at:Date.now(),error:'List read: '+String(e.message || e)};inventory();
