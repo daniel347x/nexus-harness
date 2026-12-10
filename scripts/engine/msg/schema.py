@@ -1,7 +1,8 @@
-"""The mailbox's tables (W2-A §6.3 item 2): four message tables and their partial indexes, one additive step.
+"""The mailbox's tables (W2-A §6.3 item 2): four message tables, their partial indexes and the custody-version column.
 
 Every hot predicate is a column or a partial index here; no SQL JSON extraction is used anywhere in the mailbox.
-``Mail.ensure(store)`` applies this step as module ``"msg"``; a store that already holds it is left as it is.
+``Mail.ensure(store)`` applies these additive steps as module ``"msg"``; a store that already holds them is left as
+it is, and a store that only holds step 1 gains step 2's nullable column without losing a row.
 """
 from __future__ import annotations
 
@@ -140,5 +141,11 @@ MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
 );""",
         """CREATE INDEX IF NOT EXISTS msg_handover_open_scope ON msg_handover_obligations(scope, message) WHERE state = 'open';""",
         """CREATE INDEX IF NOT EXISTS msg_handover_open_owner ON msg_handover_obligations(owner_scope, owner_session, message) WHERE state = 'open';""",
+    ),
+    (
+        # 5 · the exact msg_messages.version a worker took into custody, so the accepted write mark can refuse a row
+        # that was touched (answered, withdrawn, resolved) between custody and its native input. Nullable: an attempt
+        # recorded before this step carries NULL and is verified on its state and answer flag alone.
+        """ALTER TABLE msg_attempts ADD COLUMN message_version INTEGER;""",
     ),
 )

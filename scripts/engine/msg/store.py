@@ -136,6 +136,9 @@ class Mail:
         # finite handover scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
         self._handover_cursor: int = 0
         self._handover_high: int = 0
+        # finite due-pending scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
+        self._active_cursor: int = 0
+        self._active_high: int = 0
 
     @classmethod
     def ensure(cls, store: Store) -> int:
@@ -275,7 +278,7 @@ class Mail:
     #   id=msg@Mail.answer,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit one kind='answer' reply_to=M row and set answered_by/answered_at first-settlement-wins inside one BEGIN IMMEDIATE without overwriting an earlier answer.,
+    #   comment=Commit one kind='answer' reply_to=M row and set answered_by/answered_at first-settlement-wins inside one BEGIN IMMEDIATE without overwriting an earlier answer; answering a carried ask settles its whole repeats chain up to the root ask, so no original question stays open after its carry is answered.,
     # ]
     def answer(self, message_id: int, *, body: str, sender: str, authority: str, sender_actor: str,
                sender_class: str, author_kind: str, sender_session: str | None = None,
@@ -297,10 +300,19 @@ class Mail:
                 disposition=disposition, sender_session=sender_session, tx=cur_tx,
             )
             now = float(self.clock())
-            cur_tx.execute(
-                "UPDATE msg_messages SET answered_by = ?, answered_at = ?, version = version + 1 "
-                "WHERE id = ? AND answered_by IS NULL", (answer_row["id"], now, message_id),
-            )
+            settled = [int(message_id)]
+            visited = {int(message_id)}
+            ancestor = parent["repeats"]
+            while ancestor is not None and int(ancestor) not in visited:
+                visited.add(int(ancestor))
+                settled.append(int(ancestor))
+                origin = cur_tx.execute("SELECT repeats FROM msg_messages WHERE id = ?", (int(ancestor),)).fetchone()
+                ancestor = origin["repeats"] if origin is not None else None
+            for settled_id in settled:
+                cur_tx.execute(
+                    "UPDATE msg_messages SET answered_by = ?, answered_at = ?, version = version + 1 "
+                    "WHERE id = ? AND answered_by IS NULL", (answer_row["id"], now, settled_id),
+                )
             cur_tx.event("mail.answered", at=now, program=parent["program"], session=sender_session,
                          subject=f"M-{message_id}", module="msg", answer_id=answer_row["id"],
                          disposition=disposition)
@@ -480,7 +492,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows (when='now' ahead of 'idle') and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once, run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric wrap cursor so every due row is eventually reached and maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
@@ -515,12 +527,20 @@ class Mail:
                         dead_classified += 1
                         tx.execute("UPDATE msg_messages SET state='uncertain', version=version+1 "
                                    "WHERE id=? AND state='delivering'", (attempt["message"],))
-        # Phase 2 — select due pending rows and maintain waiting_for
-        for row in self.store.read(
-                'SELECT * FROM msg_messages WHERE state = ? AND "when" IN (?, ?) AND due_at <= ? '
-                'AND (not_before IS NULL OR not_before <= ?) '
-                'ORDER BY CASE "when" WHEN \'now\' THEN 0 ELSE 1 END, due_at, id LIMIT ?',
-                ("pending", "now", "idle", ts, ts, ACTIVE_PAGE)):
+        # Phase 2 — select due pending rows and maintain waiting_for. A numeric (cursor, H] wrap cursor, as in
+        # Phase 4, advances one bounded page per pass through EVERY due row: rows beyond the first page are never
+        # starved, and every runtime's due rows are eventually discovered.
+        if self._active_high == 0 or self._active_cursor >= self._active_high:
+            self._active_high = int(self.store.read("SELECT COALESCE(MAX(id), 0) FROM msg_messages")[0][0])
+            self._active_cursor = 0
+        active_page = self.store.read(
+            'SELECT * FROM msg_messages WHERE state = ? AND "when" IN (?, ?) AND due_at <= ? '
+            'AND (not_before IS NULL OR not_before <= ?) AND id > ? AND id <= ? '
+            'ORDER BY id LIMIT ?',
+            ("pending", "now", "idle", ts, ts, self._active_cursor, self._active_high, ACTIVE_PAGE),
+        ) if self._active_high > 0 else []
+        waiting_updates: dict[int, str | None] = {}
+        for row in active_page:
             if self.seats is None:
                 continue
             resolved = self._resolve_addr(row["recipient"], fallback_program=row["program"],
@@ -534,9 +554,7 @@ class Mail:
                 if runtime is not None:
                     deliverable_runtimes.add(runtime)
                 if row["waiting_for"] in ("no_live_holder", "unknown_coverage", "not_before"):
-                    with self.store.write("msg") as tx:
-                        tx.execute("UPDATE msg_messages SET waiting_for = NULL WHERE id = ? AND state = 'pending'",
-                                   (row["id"],))
+                    waiting_updates[int(row["id"])] = None
                 continue
             if status == address.ResolveStatus.SEALED or getattr(status, "value", "") == "landed":
                 with self.store.write("msg") as tx:
@@ -555,29 +573,43 @@ class Mail:
             if target is None:
                 continue
             if row["waiting_for"] != target:
-                with self.store.write("msg") as tx:
+                waiting_updates[int(row["id"])] = target
+        if waiting_updates:
+            # One commit for the page's waiting_for maintenance: a page of unheld rows must never cost one commit each.
+            with self.store.write("msg") as tx:
+                for message_id, target in waiting_updates.items():
                     tx.execute("UPDATE msg_messages SET waiting_for = ? WHERE id = ? AND state = 'pending'",
-                               (target, row["id"]))
-        # Phase 3 — 15-minute when='now' overdue surfacing (idempotent key, never a manager self-loop)
-        for row in self.store.read(
-                'SELECT * FROM msg_messages WHERE state = ? AND "when" = ? '
-                "AND sender IN ('manager', 'role:primary', 'role:inbox', 'dan') AND recipient != 'manager' "
-                "AND (not_before IS NULL OR not_before <= ?) "
-                "AND (? - CASE WHEN not_before IS NOT NULL AND not_before > created_at "
-                "THEN not_before ELSE created_at END) > ? ORDER BY id LIMIT ?",
-                ("pending", "now", ts, ts, OVERDUE_NOW_S, ACTIVE_PAGE)):
-            notice_key = f"pending-now-overdue:M-{row['id']}"
-            if self.store.read("SELECT 1 FROM msg_messages WHERE key = ?", (notice_key,)):
-                continue
-            try:
-                self.send(key=notice_key, kind="notice", when="now", sender="engine", recipient="manager",
-                          body=f"Message M-{row['id']} ({row['kind']} to {row['recipient']}) has been pending "
-                               f"past 900s.",
-                          authority="system", sender_actor="engine", sender_class="system",
-                          author_kind="system_notice", program=row["program"])
-            except sqlite3.IntegrityError:
-                continue
-            overdue_notices += 1
+                               (target, message_id))
+        if active_page and len(active_page) < ACTIVE_PAGE:
+            self._active_cursor = 0
+            self._active_high = 0
+        elif active_page:
+            self._active_cursor = int(active_page[-1]["id"])
+        # Phase 3 — 15-minute when='now' overdue surfacing (idempotent key, never a manager self-loop). Rows that
+        # already carry their notice are excluded in SQL, so the bounded page always advances past them, and the
+        # page's notices commit together in ONE transaction instead of one commit per notice.
+        overdue_rows = self.store.read(
+            'SELECT * FROM msg_messages m WHERE m.state = ? AND m."when" = ? '
+            "AND m.sender IN ('manager', 'role:primary', 'role:inbox', 'dan') AND m.recipient != 'manager' "
+            "AND (m.not_before IS NULL OR m.not_before <= ?) "
+            "AND (? - CASE WHEN m.not_before IS NOT NULL AND m.not_before > m.created_at "
+            "THEN m.not_before ELSE m.created_at END) > ? "
+            "AND NOT EXISTS (SELECT 1 FROM msg_messages n WHERE n.key = 'pending-now-overdue:M-' || m.id) "
+            "ORDER BY m.id LIMIT ?",
+            ("pending", "now", ts, ts, OVERDUE_NOW_S, ACTIVE_PAGE))
+        if overdue_rows:
+            with self.store.write("msg") as tx:
+                for row in overdue_rows:
+                    try:
+                        self.send(key=f"pending-now-overdue:M-{row['id']}", kind="notice", when="now",
+                                  sender="engine", recipient="manager",
+                                  body=f"Message M-{row['id']} ({row['kind']} to {row['recipient']}) has been "
+                                       f"pending past 900s.",
+                                  authority="system", sender_actor="engine", sender_class="system",
+                                  author_kind="system_notice", program=row["program"], tx=tx)
+                    except sqlite3.IntegrityError:
+                        continue
+                    overdue_notices += 1
         # Phase 4 — finite (cursor, H] wrap scan for handover reviews, carry and notice-only rearm
         if self._handover_high == 0 or self._handover_cursor >= self._handover_high:
             self._handover_high = int(self.store.read("SELECT COALESCE(MAX(id), 0) FROM msg_messages")[0][0])

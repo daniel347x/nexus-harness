@@ -4,14 +4,20 @@ What a caller learns:
 
 - ``MailWorker(store, runtime, …)`` drains one runtime's due looks and eligible message rows.
 - ``take`` commits custody for one pending message: ``pending -> delivering`` plus one ``msg_attempts`` row in
-  ``state='sending'`` with a minted native id, the composed body and its sha, and ``write_started_at=NULL``.
-- ``deliver`` runs any closed-holder resume strictly before the write mark, commits ``write_started_at`` in a fresh
-  ``BEGIN IMMEDIATE`` that re-verifies witness, message state/version, holder, tenure, socket pinning, ``not_before``
-  and the validity predicates, then calls the Door's prepared send outside every transaction.
+  ``state='sending'`` with a minted native id, the composed body and its sha, the exact message version it took
+  (``message_version``) and ``write_started_at=NULL``. Its due rows are keyset-paged in bounded batches, so rows
+  that are unheld, busy or bound for another runtime can never hide an independently deliverable row behind them.
+- ``deliver`` runs any closed-holder resume strictly before the write mark, then commits ``write_started_at`` in a
+  fresh ``BEGIN IMMEDIATE`` that re-resolves the holder INSIDE that transaction and re-verifies witness, message
+  state and custodied version, an ask's ``answered_by IS NULL``, tenure, socket pinning, ``not_before`` and the
+  validity predicates, and only then calls the Door's prepared send outside every transaction.
 - ``look`` reads the native record of the exact message id: a found admission settles the message; an absent one on
-  OpenCode may re-take the same id under a fresh write mark, while Claude and Neon never resend on absent evidence.
+  OpenCode may re-take the same id in ONE ``BEGIN IMMEDIATE`` that re-verifies the live holder, tenure, leg and
+  validity and stamps the fresh write mark in that same transaction, while Claude and Neon never resend on absent
+  evidence. A superseded retry, or a retake refused before its input, stays look-only ``uncertain``.
 - ``run_once`` runs one bounded pass: due looks first, then up to ``MAX_TAKES`` takes/deliveries sharing one
-  per-``(session, when)`` busy-skip set, so a busy ``when='idle'`` row never starves a due ``when='now'`` row.
+  per-``(session, when)`` busy-skip set and one examined-row set, so a busy ``when='idle'`` row never starves a due
+  ``when='now'`` row.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from .. import meta as engine_meta
 from ..door import RESUME_FAILED, SEND_BUSY, Door, Native
 from ..room import Room
 from ..seats import Seats
-from ..seats import address
+from ..seats import address, tenures
 from ..seats.address import Resolved, ResolveStatus
 from ..store import Store
 from .store import Mail, WorkerWitness
@@ -39,6 +45,9 @@ LOOK_BACKOFF_S = (60.0, 120.0, 240.0, 480.0, 900.0, 1800.0, 3600.0)
 UNCERTAIN_SURFACE_S = 86400.0
 MAX_TAKES = 100
 LOOK_PAGE = 100
+TAKE_PAGE = 100                     # rows per keyset query in MailWorker.take
+TAKE_PAGES = 20                     # the per-call safety cap: at most 2,000 due rows examined for one eligible take
+ACTIVE_RANK = {"now": 0, "idle": 1}
 
 
 def _runtime_of(session: str | None) -> str | None:
@@ -104,7 +113,7 @@ def _next_backoff_s(attempt: Mapping[str, Any], now: float) -> float:
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, the write mark in a fresh BEGIN IMMEDIATE that re-verifies every precondition, typed busy/refusal settlement with per-(session, when) busy-skip, and look-only uncertainty recovery that re-takes an OpenCode id only where the backend proves once-per-id.,
+#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, the write mark in a fresh BEGIN IMMEDIATE that re-resolves the holder and re-verifies every precondition including the custodied message version and an ask's unanswered state, typed busy/refusal settlement with per-(session, when) busy-skip, keyset-paged due rows so foreign, unheld or busy rows never hide a deliverable one, and look-only uncertainty recovery that re-takes an OpenCode id in one transaction with its fresh write mark already stamped.,
 # ]
 class MailWorker:
     """Drain one runtime's mailbox: eligible takes, accepted write marks, prepared sends and look-only recovery."""
@@ -126,6 +135,11 @@ class MailWorker:
         self.runtime = runtime
         self.clock = clock
         self.unit = unit or f"oc-mail-{runtime}.service"
+        if not getattr(store, "read_only", False):
+            # The accepted write mark resolves the holder INSIDE BEGIN IMMEDIATE; its standing-tenure lookup lazily
+            # applies the seats schema, so that one-time schema write must land before any mailbox transaction opens
+            # (a widening write inside one is refused).
+            tenures.ensure(store)
         if mail is not None:
             self.mail = mail
             self.door = door if door is not None else (getattr(mail, "door", None) or Door(store))
@@ -183,8 +197,13 @@ class MailWorker:
                     resolved.redirect or f"Redirected from {msg['recipient']} to {resolved.canonical}.")
         return resolved, bool(resolved.redirect), resolved.redirect
 
-    def _check_validity(self, msg: Mapping[str, Any], ts: float) -> tuple[str, str | None]:
-        """Re-check ``not_before``, the source validity predicates and a handover presentation's review state."""
+    def _check_validity(self, msg: Mapping[str, Any], ts: float,
+                        *, resolved: Resolved | None = None) -> tuple[str, str | None]:
+        """Re-check ``not_before``, the source validity predicates and a handover presentation's review state.
+
+        A ``handover:M-`` presentation carrying ``intended_session`` must name the CURRENT live holder: when a
+        ``resolved`` object is supplied, the stored obligation owner is not enough and a presentation addressed to a
+        session that no longer holds the address withdraws as ``review_owner_changed`` (its key stays rearmable)."""
         if msg["not_before"] is not None and float(msg["not_before"]) > ts:
             return "not_before", "not_before in future"
         about = msg["about"] or ""
@@ -208,6 +227,9 @@ class MailWorker:
             if (not ob or ob[0]["state"] != "open"
                     or (orig and orig[0]["consumed_state"] == "consumed")
                     or (msg["intended_session"] and ob[0]["owner_session"] != msg["intended_session"])):
+                return "invalid_withdraw", "review_owner_changed"
+            if msg["intended_session"] and resolved is not None and not (
+                    resolved.status == ResolveStatus.LIVE and resolved.session == msg["intended_session"]):
                 return "invalid_withdraw", "review_owner_changed"
         return "ok", None
 
@@ -241,79 +263,110 @@ class MailWorker:
     #   id=msg@MailWorker.take,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit custody for one pending row: resolve and pin first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before, compose the exact body, mint the native id and CAS pending->delivering plus one sending attempt with write_started_at NULL.,
+    #   comment=Commit custody for one eligible pending row: keyset-page the due rows in bounded batches so unheld, busy or other-runtime rows never hide a deliverable one, resolve and pin each first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before, compose the exact body, mint the native id and CAS pending->delivering plus one sending attempt with write_started_at NULL and the taken message version recorded.,
     # ]
-    def take(self, now: float | None = None, busy_skip: set[tuple[str, str]] | None = None) -> dict | None:
-        """Take one eligible pending row into custody, or None when nothing is eligible."""
+    def take(self, now: float | None = None, busy_skip: set[tuple[str, str]] | None = None,
+             *, seen: set[int] | None = None) -> dict | None:
+        """Take one eligible pending row into custody, or None when nothing is eligible.
+
+        Due rows are read in keyset pages ordered by ("when" rank, due_at, id) until one is taken, the due set is
+        exhausted, or ``TAKE_PAGES`` pages were examined; ``seen`` (one ``run_once`` pass's examined set) keeps a row
+        that was already skipped in this pass from being resolved again."""
         ts = float(self.clock()) if now is None else float(now)
         skip = busy_skip if busy_skip is not None else self._busy_skip
-        candidates = self.store.read(
-            'SELECT * FROM msg_messages WHERE state = \'pending\' AND "when" IN (\'now\', \'idle\') '
-            'AND due_at <= ? AND (not_before IS NULL OR not_before <= ?) '
-            'ORDER BY CASE "when" WHEN \'now\' THEN 0 ELSE 1 END, due_at ASC, id ASC LIMIT 100',
-            (ts, ts),
-        )
-        for candidate in candidates:
-            row = dict(candidate)
-            resolved, is_redirect, redirect_header = self._resolve_target(row)
-            if resolved.status != ResolveStatus.LIVE or not resolved.session:
-                self._dispose_unlive(row, resolved, ts)
-                continue
-            target_session = resolved.session
-            if _runtime_of(target_session) != self.runtime:
-                continue
-            if (target_session, row["when"]) in skip:
-                continue
-            v_state, v_why = self._check_validity(row, ts)
-            if v_state == "invalid_withdraw":
-                self._withdraw_row(row, v_why or "source validity predicate returned False", ts)
-                continue
-            if v_state == "not_before":
-                self._set_waiting(row["id"], "not_before")
-                continue
-            if v_state == "validity_error":
-                self._set_waiting(row["id"], "invalid")
-                continue
-            target_leg = resolved.leg_id
-            scope, tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
-            with self.store.write("msg") as tx:
-                cur = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
-                if cur is None or cur["state"] != "pending" or cur["version"] != row["version"]:
+        examined = seen if seen is not None else set()
+        after: tuple[int, float, int] | None = None
+        for _ in range(TAKE_PAGES):
+            page = self._take_page(ts, after, TAKE_PAGE)
+            if not page:
+                return None
+            for candidate in page:
+                row = dict(candidate)
+                after = (ACTIVE_RANK.get(str(row["when"]), 1), float(row["due_at"]), int(row["id"]))
+                if int(row["id"]) in examined:
                     continue
-                busy = tx.execute(
-                    "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
-                    (target_session,),
-                ).fetchone()
-                if busy:
+                examined.add(int(row["id"]))
+                resolved, is_redirect, redirect_header = self._resolve_target(row)
+                if resolved.status != ResolveStatus.LIVE or not resolved.session:
+                    self._dispose_unlive(row, resolved, ts)
                     continue
-                if cur["not_before"] is not None and float(cur["not_before"]) > ts:
-                    tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
-                               "WHERE id = ? AND state = 'pending'", (cur["id"],))
+                target_session = resolved.session
+                if _runtime_of(target_session) != self.runtime:
                     continue
-                composed_body, body_sha, carried_note_ids = self._compose_body(
-                    tx, dict(cur), resolved, redirect_header if is_redirect else None, ts)
-                native_id = self.door.mint_id(target_session)
-                next_n = int(tx.execute(
-                    "SELECT COALESCE(MAX(n), 0) + 1 FROM msg_attempts WHERE message = ?",
-                    (cur["id"],)).fetchone()[0])
-                changed = tx.execute(
-                    "UPDATE msg_messages SET state = 'delivering', waiting_for = NULL, version = version + 1 "
-                    "WHERE id = ? AND state = 'pending' AND version = ?",
-                    (cur["id"], cur["version"])).rowcount
-                if changed != 1:
+                if (target_session, row["when"]) in skip:
                     continue
-                cursor = tx.execute(
-                    "INSERT INTO msg_attempts(message, n, state, requested_by, worker_boot_id, worker_pid, "
-                    "worker_start_ticks, worker_unit, taken_at, session, target_leg, tenure, adapter, resumed, "
-                    "native_message_id, body_sha, composed_body, carried_note_ids, write_started_at, version) "
-                    "VALUES (?, ?, 'sending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, 1)",
-                    (cur["id"], next_n, self.runtime, self.witness.boot_id, self.witness.pid,
-                     self.witness.start_ticks, self.witness.unit, ts, target_session, target_leg, tenure,
-                     self.runtime, native_id, body_sha, composed_body, json.dumps(carried_note_ids)),
-                )
-                attempt_id = int(cursor.lastrowid)
-                return dict(tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone())
+                v_state, v_why = self._check_validity(row, ts, resolved=resolved)
+                if v_state == "invalid_withdraw":
+                    self._withdraw_row(row, v_why or "source validity predicate returned False", ts)
+                    continue
+                if v_state == "not_before":
+                    self._set_waiting(row["id"], "not_before")
+                    continue
+                if v_state == "validity_error":
+                    self._set_waiting(row["id"], "invalid")
+                    continue
+                target_leg = resolved.leg_id
+                scope, tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
+                with self.store.write("msg") as tx:
+                    cur = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
+                    if cur is None or cur["state"] != "pending" or cur["version"] != row["version"]:
+                        continue
+                    busy = tx.execute(
+                        "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
+                        (target_session,),
+                    ).fetchone()
+                    if busy:
+                        continue
+                    if cur["not_before"] is not None and float(cur["not_before"]) > ts:
+                        tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
+                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
+                        continue
+                    composed_body, body_sha, carried_note_ids = self._compose_body(
+                        tx, dict(cur), resolved, redirect_header if is_redirect else None, ts)
+                    native_id = self.door.mint_id(target_session)
+                    next_n = int(tx.execute(
+                        "SELECT COALESCE(MAX(n), 0) + 1 FROM msg_attempts WHERE message = ?",
+                        (cur["id"],)).fetchone()[0])
+                    changed = tx.execute(
+                        "UPDATE msg_messages SET state = 'delivering', waiting_for = NULL, version = version + 1 "
+                        "WHERE id = ? AND state = 'pending' AND version = ?",
+                        (cur["id"], cur["version"])).rowcount
+                    if changed != 1:
+                        continue
+                    cursor = tx.execute(
+                        "INSERT INTO msg_attempts(message, n, state, requested_by, worker_boot_id, worker_pid, "
+                        "worker_start_ticks, worker_unit, taken_at, session, target_leg, tenure, adapter, resumed, "
+                        "native_message_id, body_sha, composed_body, carried_note_ids, write_started_at, version, "
+                        "message_version) "
+                        "VALUES (?, ?, 'sending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, NULL, 1, ?)",
+                        (cur["id"], next_n, self.runtime, self.witness.boot_id, self.witness.pid,
+                         self.witness.start_ticks, self.witness.unit, ts, target_session, target_leg, tenure,
+                         self.runtime, native_id, body_sha, composed_body, json.dumps(carried_note_ids),
+                         int(cur["version"]) + 1),
+                    )
+                    attempt_id = int(cursor.lastrowid)
+                    return dict(tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone())
+            if len(page) < TAKE_PAGE:
+                return None
         return None
+
+    def _take_page(self, ts: float, after: tuple[int, float, int] | None,
+                   limit: int) -> list[Any]:
+        """One keyset page of due pending rows ordered by ("when" rank, due_at, id) strictly after ``after``."""
+        clause = ""
+        keyset: list[Any] = []
+        if after is not None:
+            rank, due_at, last_id = after
+            clause = ('AND (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END > ? '
+                      'OR (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END = ? AND due_at > ?) '
+                      'OR (CASE "when" WHEN \'now\' THEN 0 ELSE 1 END = ? AND due_at = ? AND id > ?)) ')
+            keyset = [rank, rank, due_at, rank, due_at, last_id]
+        return self.store.read(
+            'SELECT * FROM msg_messages WHERE state = \'pending\' AND "when" IN (\'now\', \'idle\') '
+            'AND due_at <= ? AND (not_before IS NULL OR not_before <= ?) ' + clause +
+            'ORDER BY CASE "when" WHEN \'now\' THEN 0 ELSE 1 END, due_at ASC, id ASC LIMIT ?',
+            (ts, ts, *keyset, limit),
+        )
 
     def _dispose_unlive(self, row: Mapping[str, Any], resolved: Resolved, ts: float) -> None:
         """Maintain a non-LIVE row: typed waiting states, or a clean return to its sender for a landed/sealed socket."""
@@ -399,7 +452,7 @@ class MailWorker:
     #   id=msg@MailWorker.deliver,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL, then a fresh BEGIN IMMEDIATE re-verifies witness, message delivering state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction; failure abandons the unsent attempt, admission records delivered, a typed refusal returns the row to pending with the busy-skip, and anything else becomes look-only uncertain.,
+    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL, then a fresh BEGIN IMMEDIATE re-resolves the holder INSIDE it and re-verifies witness, message delivering state, the custodied message version, an ask's unanswered state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction; failure abandons the unsent attempt, admission records delivered, a typed refusal returns the row to pending with the busy-skip (a same-id retake instead stays look-only uncertain), and anything else becomes look-only uncertain.,
     # ]
     def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
                 busy_skip: set[tuple[str, str]] | None = None) -> dict:
@@ -447,8 +500,7 @@ class MailWorker:
                             (msg["id"],))
                 return {"outcome": "refused", "code": RESUME_FAILED}
 
-        # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE.
-        resolved, is_redirect, redirect_header = self._resolve_target(msg)
+        # Step B — the accepted write mark, in one fresh BEGIN IMMEDIATE that re-resolves the holder inside it.
         with self.store.write("msg") as tx:
             cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
             cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
@@ -462,6 +514,23 @@ class MailWorker:
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
                            (cur_a["id"],))
                 return {"outcome": "abandoned", "reason": "message_state_changed"}
+            resolved, _, _ = self._resolve_target(cur_m)
+            expected_version = cur_a["message_version"] if "message_version" in cur_a else None
+            answered = str(cur_m["kind"]) == "ask" and cur_m["answered_by"] is not None
+            if answered or (expected_version is not None and int(cur_m["version"]) != int(expected_version)):
+                tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
+                           "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
+                           (cur_a["id"],))
+                if answered:
+                    tx.execute("UPDATE msg_messages SET state = 'withdrawn', why = 'answered_before_delivery', "
+                               "settled_at = ?, waiting_for = NULL, version = version + 1 "
+                               "WHERE id = ? AND state = 'delivering'", (ts, cur_m["id"]))
+                    tx.event("mail.withdrawn", at=ts, program=cur_m["program"], subject=f"M-{cur_m['id']}",
+                             module="msg", by="engine", why="answered_before_delivery", auto=True)
+                    return {"outcome": "abandoned", "reason": "answered_before_delivery"}
+                tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = NULL, "
+                           "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
+                return {"outcome": "abandoned", "reason": "message_version_changed"}
             if cur_m["not_before"] is not None and float(cur_m["not_before"]) > ts:
                 tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
@@ -494,7 +563,7 @@ class MailWorker:
                 tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, version = version + 1 "
                            "WHERE id = ? AND state = 'delivering'", (wf, cur_m["id"]))
                 return {"outcome": "abandoned", "reason": "pin_or_holder_changed"}
-            v_state, v_why = self._check_validity(cur_m, ts)
+            v_state, v_why = self._check_validity(cur_m, ts, resolved=resolved)
             if v_state == "invalid_withdraw":
                 tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
@@ -523,7 +592,17 @@ class MailWorker:
             if stamped.rowcount != 1:
                 return {"outcome": "stale"}
 
-        # Step C — the native call, strictly outside every transaction.
+        return self._send_and_settle(cur_a, cur_m, scope, cur_tenure, resumed=bool(resumed), skip=skip,
+                                     retry=False)
+
+    def _send_and_settle(self, cur_a: dict, cur_m: dict, scope: str | None, cur_tenure: int | None, *,
+                         resumed: bool, skip: set[tuple[str, str]], retry: bool) -> dict:
+        """The prepared send strictly outside every transaction and its outcome CAS on this custodian.
+
+        ``retry`` marks an OpenCode same-id re-take: a pre-input refusal or an unknown outcome there returns the
+        attempt and its message to look-only ``uncertain`` under the SAME native id, never to ``pending`` for a new
+        one."""
+        # The native call, strictly outside every transaction.
         body_to_send = cur_a["composed_body"] if cur_a["composed_body"] is not None else (cur_m["body"] or "")
         stamp = json.loads(cur_m["stamp"]) if cur_m["stamp"] else None
         mail_meta = {"mail_id": int(cur_m["id"]), "mail_kind": str(cur_m["kind"]),
@@ -535,7 +614,7 @@ class MailWorker:
         except Exception as exc:  # noqa: BLE001 — unknown outcome: never resent on absent evidence
             native = Native("uncertain", f"{type(exc).__name__}: {exc}")
 
-        # Step D — the outcome CAS on the same custodian.
+        # The outcome CAS on the same custodian.
         done_ts = float(self.clock())
         with self.store.write("msg") as tx:
             check = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone()
@@ -580,6 +659,15 @@ class MailWorker:
                 return {"outcome": "delivered", "attempt_id": cur_a["id"], "message_id": cur_m["id"]}
             if native.state == "refused":
                 code = native.code or "refused"
+                if retry:
+                    tx.execute("UPDATE msg_attempts SET state = 'uncertain', refusal = ?, "
+                               "unknown_since = COALESCE(unknown_since, ?), next_look_at = ?, "
+                               "evidence = COALESCE(?, evidence), version = version + 1 "
+                               "WHERE id = ? AND state = 'sending'",
+                               (code, done_ts, done_ts + LOOK_BACKOFF_S[0], ev_json, cur_a["id"]))
+                    tx.execute("UPDATE msg_messages SET state = 'uncertain', waiting_for = NULL, "
+                               "version = version + 1 WHERE id = ? AND state = 'delivering'", (cur_m["id"],))
+                    return {"outcome": "uncertain", "code": code}
                 wf = "busy" if code == SEND_BUSY else ("resume_failed" if code == RESUME_FAILED else None)
                 tx.execute("UPDATE msg_attempts SET state = 'refused', refusal = ?, "
                            "evidence = COALESCE(?, evidence), version = version + 1 "
@@ -612,7 +700,7 @@ class MailWorker:
     #   id=msg@MailWorker.look,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, the same live holder/tenure/leg and a valid message, committing a fresh write mark before resending; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end.,
+    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, re-verifying the live holder, tenure and leg INSIDE one BEGIN IMMEDIATE and stamping the fresh write mark in that same transaction; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end.,
     # ]
     def look(self, attempt_row: Mapping[str, Any], now: float | None = None) -> dict:
         """Reconcile one attempt's native record; never resend Claude/Neon on absent evidence."""
@@ -688,44 +776,9 @@ class MailWorker:
         if (native is None and attempt["state"] == "uncertain"
                 and self.door.once_per_id(attempt["session"]) is True
                 and int(msg["legacy"]) == 0 and msg["state"] == "uncertain"):
-            resolved, _, _ = self._resolve_target(msg)
-            gate_ok = (not ended and resolved.status == ResolveStatus.LIVE
-                       and resolved.session == attempt["session"]
-                       and resolved.holder_state != "ended")
-            if gate_ok and attempt["tenure"] is not None:
-                _, cur_tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
-                gate_ok = cur_tenure == attempt["tenure"]
-            if gate_ok and resolved.kind == "socket":
-                gate_ok = resolved.leg_id == attempt["target_leg"]
-            if gate_ok:
-                gate_ok = self._check_validity(msg, ts)[0] == "ok"
-            retaken: dict | None = None
-            if gate_ok:
-                with self.store.write("msg") as tx:
-                    cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
-                    cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
-                    if cur_a is not None and cur_m is not None:
-                        cur_a, cur_m = dict(cur_a), dict(cur_m)
-                    other = tx.execute(
-                        "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
-                        (attempt["session"],)).fetchone()
-                    if (cur_a is not None and cur_m is not None and not other
-                            and cur_a["state"] == "uncertain" and cur_m["state"] == "uncertain"
-                            and int(cur_m["legacy"]) == 0):
-                        changed = tx.execute(
-                            "UPDATE msg_attempts SET state = 'sending', worker_boot_id = ?, worker_pid = ?, "
-                            "worker_start_ticks = ?, worker_unit = ?, taken_at = ?, write_started_at = NULL, "
-                            "next_look_at = NULL, version = version + 1 "
-                            "WHERE id = ? AND state = 'uncertain' AND version = ?",
-                            (self.witness.boot_id, self.witness.pid, self.witness.start_ticks, self.witness.unit,
-                             ts, cur_a["id"], cur_a["version"])).rowcount
-                        if changed == 1:
-                            tx.execute("UPDATE msg_messages SET state = 'delivering', version = version + 1 "
-                                       "WHERE id = ? AND state = 'uncertain'", (cur_m["id"],))
-                            retaken = dict(tx.execute(
-                                "SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
-            if retaken is not None:
-                return self.deliver(retaken, now=ts)
+            outcome = self._retake_opencode(attempt, msg, ts, ended)
+            if outcome is not None:
+                return outcome
         unknown_since = float(attempt["unknown_since"] or attempt["taken_at"])
         next_look = None if ended else ts + _next_backoff_s(attempt, ts)
         with self.store.write("msg") as tx:
@@ -747,6 +800,56 @@ class MailWorker:
 
     # ------------------------------------------------------------------ one pass
 
+    def _retake_opencode(self, attempt: Mapping[str, Any], msg: Mapping[str, Any], ts: float,
+                         ended: bool) -> dict | None:
+        """Re-take one uncertain OpenCode attempt under the SAME native id in ONE ``BEGIN IMMEDIATE``.
+
+        The live holder, tenure, leg, message state and validity are re-verified inside the transaction and the fresh
+        write mark is stamped in that same transaction, so a superseded retry changes nothing (look-only
+        ``uncertain``) and a real ``SIGKILL`` right after the commit leaves ``write_started_at`` set — ``Mail.step``
+        then classifies ``uncertain``, never ``abandoned``/``pending``. The prepared send runs outside every
+        transaction, and a pre-input refusal returns the pair to ``uncertain`` rather than ``pending``."""
+        with self.store.write("msg") as tx:
+            cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
+            cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
+            if cur_a is None or cur_m is None:
+                return None
+            cur_a, cur_m = dict(cur_a), dict(cur_m)
+            if (cur_a["state"] != "uncertain" or cur_m["state"] != "uncertain"
+                    or int(cur_m["legacy"]) != 0):
+                return None
+            other = tx.execute(
+                "SELECT 1 FROM msg_attempts WHERE session = ? AND state = 'sending' LIMIT 1",
+                (cur_a["session"],)).fetchone()
+            if other:
+                return None
+            resolved, _, _ = self._resolve_target(cur_m)
+            if not (not ended and resolved.status == ResolveStatus.LIVE
+                    and resolved.session == cur_a["session"]
+                    and resolved.holder_state != "ended"):
+                return None
+            scope, cur_tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
+            if cur_a["tenure"] is not None and cur_tenure != cur_a["tenure"]:
+                return None
+            if resolved.kind == "socket" and resolved.leg_id != cur_a["target_leg"]:
+                return None
+            if self._check_validity(cur_m, ts, resolved=resolved)[0] != "ok":
+                return None
+            changed = tx.execute(
+                "UPDATE msg_attempts SET state = 'sending', worker_boot_id = ?, worker_pid = ?, "
+                "worker_start_ticks = ?, worker_unit = ?, taken_at = ?, write_started_at = ?, "
+                "next_look_at = NULL, version = version + 1 "
+                "WHERE id = ? AND state = 'uncertain' AND version = ?",
+                (self.witness.boot_id, self.witness.pid, self.witness.start_ticks, self.witness.unit,
+                 ts, ts, cur_a["id"], cur_a["version"])).rowcount
+            if changed != 1:
+                return None
+            tx.execute("UPDATE msg_messages SET state = 'delivering', version = version + 1 "
+                       "WHERE id = ? AND state = 'uncertain'", (cur_m["id"],))
+            retaken = dict(tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (cur_a["id"],)).fetchone())
+        return self._send_and_settle(retaken, cur_m, scope, cur_tenure, resumed=False, skip=self._busy_skip,
+                                     retry=True)
+
     def run_once(self, now: float | None = None) -> dict:
         """One bounded pass: due looks, then eligible takes/deliveries sharing one busy-skip set."""
         ts = float(self.clock()) if now is None else float(now)
@@ -759,8 +862,9 @@ class MailWorker:
             self.look(dict(row), now=ts)
             looked += 1
         taken = delivered = refused = uncertain = abandoned = 0
+        examined: set[int] = set()
         for _ in range(MAX_TAKES):
-            attempt = self.take(now=ts, busy_skip=busy_skip)
+            attempt = self.take(now=ts, busy_skip=busy_skip, seen=examined)
             if attempt is None:
                 break
             taken += 1
