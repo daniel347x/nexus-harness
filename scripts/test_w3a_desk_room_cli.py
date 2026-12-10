@@ -467,6 +467,9 @@ def test_cli_decide_applied_exit_5_prints_effective_rev(tmp_path, monkeypatch, c
                    5, as_json=False)
         assert "effective revision: 2" in text
         assert _snapshot(w.store, before) == before and _card_bytes(w) == cards_before
+        # A silent records source still uses indexed tenures; remove that fallback too.
+        with w.store.write("meta") as tx:
+            tx.execute("DELETE FROM meta_tenures WHERE program=?", (PROGRAM,))
         w.records.down = True
         unknown = cli(["decide", "applied", decision, "--rev", "2", "--session", w.sid], 5)
         assert unknown["error"]["code"] in ("unknown_authority", "unknown_coverage")
