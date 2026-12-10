@@ -5,6 +5,11 @@ Every hot predicate is a column or a partial index here; no SQL JSON extraction 
 """
 from __future__ import annotations
 
+# The mailbox authority's cutover metadata (W2-C): these keys may already exist before the flip, and Mail.ensure must
+# never overwrite them once W2-C has written them.
+CUTOVER_COUNTER_KEYS: frozenset[str] = frozenset({"cutover_state", "cutover_phase", "cutover_run_id",
+                                                  "cutover_flipped_at", "cutover_census_sha256"})
+
 MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
         # 1 · the message envelope, its state machine and every delivery outcome's columns
