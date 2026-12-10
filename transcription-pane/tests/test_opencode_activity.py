@@ -454,8 +454,15 @@ class ActivityReader(unittest.TestCase):
             reader = OpenCodePrograms(request=fake, clock=lambda: clock[0], spawn=lambda work: work(), universe_state=universe)
             old = NOW - 200 * 86400
             rows = [{'id': sid, 'kind': kind, 'program': 'FIXTUR', 'busy': False,
+                     'projected': True, 'phase': 'waiting' if sid == SID_A else 'done',
+                     'turn_live': sid == SID_A, 'process_kept': True,
                      'createdAt': old, 'updatedAt': old, 'idleAt': old} for sid, kind in
                     [(SID_A, 'worker'), (SID_B, 'conductor')]]
+            # Cached list rows carry Room truth; native shells are separate evidence, not its replacement.
+            reader.room = lambda ids: {row['id']: {
+                'phase': row['phase'], 'process_kept': row['process_kept'],
+                'assessment': {'work': {'turn_live': row['turn_live'], 'settled': False}}
+            } for row in rows}
             reader.cached = (NOW, {'status': 'complete', 'sessions': rows})
             reader.last_full_scan = NOW
             reader.activity()
@@ -466,6 +473,7 @@ class ActivityReader(unittest.TestCase):
             self.assertTrue(universe.snapshot()[1][0]['live'])
             clock[0] += 2
             fake.shells['/default'] = []
+            rows[0].update(phase='done', turn_live=False)
             reader.activity()
             reader.activity()
             self.assertEqual(reader.programs('week')['sessions'], [])
