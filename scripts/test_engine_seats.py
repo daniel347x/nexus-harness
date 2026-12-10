@@ -17,7 +17,7 @@ from engine.door import Door, Native
 from engine.seats import HandoverConflict, Seats, Unheld, load
 from engine.seats import queue as role_queue
 from engine.seats.roles import ROLES_PATH, DeclarationError, Duty, UnknownRole, parse
-from engine.store import FILE_NAME, Store
+from engine.store import FILE_NAME, OnceCancelled, Store
 from fixtures.w1_fixtures import plant_heartbeat
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -615,3 +615,44 @@ def test_a_stable_holder_retried_after_the_doors_outcome_is_never_sent_the_messa
         s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
     got = s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
     assert [m["session"] for m in backend.sent] == [A] and (got.session, got.receipt.session) == (A, A)
+
+
+# ------------------------------------------------------------------ D-1 §6.2: the caller's read-only guard
+
+def test_a_role_deliverys_guard_cancelled_first_intent_is_recorded_cancelled_and_sends_nothing():
+    from engine.seats import address
+    s, backend = wired()
+    s.hand_over("allocator", to=A, tell=False)
+    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
+        s.deliver("allocator", "Spend check.", label="Seat allocator", key="k", guard=lambda snap: False)
+    assert backend.sent == []
+    row = address.deliveries(s.store, "k")[-1]
+    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", A, 1)
+    assert "k: caller guard refused before intent" in (row["detail"] or "")
+
+
+def test_a_mid_flight_handover_whose_successor_send_the_guard_cancels_names_the_successor():
+    from engine.seats import address
+    s, backend = wired()
+    s.hand_over("allocator", to=A)
+    asked = []
+
+    def guard(snap):
+        asked.append(snap)
+        return len(asked) == 1          # tenure #1's intent is allowed; the successor's is cancelled
+
+    def handover_now(session, message):
+        if session == A:
+            s.hand_over("allocator", to=B, tell=False)
+
+    backend.on_send = handover_now
+    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
+        s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="race", guard=guard)
+    assert [m["session"] for m in backend.sent] == [A] and len(asked) == 2
+    row = address.deliveries(s.store, "race")[-1]
+    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", B, 2)
+    assert "race@2: caller guard refused before intent" in (row["detail"] or "")
+    assert s.door.receipt("race").state == "delivered"   # tenure #1's intent stays for Desk's query-only reconcile
+    assert s.door.receipt("race@2") is None              # the cancelled successor intent wrote no row
+    again = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="again")
+    assert (again.session, again.state) == (B, "delivered") and [m["session"] for m in backend.sent] == [A, B]

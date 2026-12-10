@@ -25,6 +25,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import copy
 import json
+import sys
 import time
 from typing import Iterator
 
@@ -164,11 +165,19 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
             and i["n"] not in out]
 
 
-def prune(doc: dict, old: float) -> int:
+# @beacon[
+#   id=engine-seats@queue_prune,
+#   slice_labels=opc-engine,opc-desk-delivery,
+#   kind=ast,
+#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, held for a fork's doorbell or answering a watch cause. Given a Store, a batch carrying a Desk record waits for the Desk: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
+# ]
+def prune(doc: dict, old: float, *, store: Store | None = None) -> int:
     """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps
     them): an item still owed something (``OPEN``), held for a fork's doorbell (``KEEP``), or answering an indexed
     watch cause stays, and so does a batch still out. A watch disposition is not the end of its cause: its row is
-    needed if its term ends. The keeper's housekeeping and ``inbox_agent tick`` both prune through here."""
+    needed if its term ends. With ``store``, a batch carrying a Desk record is retained while the Desk may still take
+    it over (``_retain_for_desk``); a caller without one prunes by age alone. The keeper's housekeeping and
+    ``inbox_agent tick`` both prune through here, each passing the store whose ``queue.edit`` holds the document."""
     gone = 0
     items = doc.get("items") or {}
     for key in [k for k, i in items.items() if i.get("state") not in OPEN + KEEP
@@ -177,7 +186,12 @@ def prune(doc: dict, old: float) -> int:
         items.pop(key)
         gone += 1
     batches = doc.get("batches") or {}
+    has_desk_runs = bool(store is not None and store.read(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_runs'"))
     for key in [k for k, b in batches.items() if b.get("state") not in OUT and float(b.get("created_at") or 0) < old]:
+        desk, created = batches[key].get("desk"), float(batches[key].get("created_at") or 0)
+        if has_desk_runs and isinstance(desk, dict) and _retain_for_desk(store, key, desk, created, old):
+            continue
         batches.pop(key)
         gone += 1
     findings = doc.get("findings") or {}
@@ -185,6 +199,28 @@ def prune(doc: dict, old: float) -> int:
         findings.pop(key)
         gone += 1
     return gone
+
+
+def _retain_for_desk(store: Store, key: str, desk: dict, created: float, old: float) -> bool:
+    """Whether one old batch is still the Desk's: an active ``offering``, or a ``claimed``/``accepted`` offer whose run
+    cannot prove it took over (no run id, or a starting/running run that never stamped ``offer_accepted_at_ms``). A
+    retained batch names its reason on stderr except the run-less one, which has nothing to name yet."""
+    state = desk.get("state")
+    if state == "offering":
+        why = f"its Desk offer is still in flight ({desk.get('token') or 'no token'})"
+    elif state in ("claimed", "accepted"):
+        run_id = desk.get("run")
+        if not run_id:
+            return True   # nothing proves the Desk took it over: the batch stays until it does
+        rows = store.read("SELECT state, offer_accepted_at_ms FROM desk_runs WHERE run_id = ?", (run_id,))
+        if not rows or rows[0]["offer_accepted_at_ms"] is not None or rows[0]["state"] not in ("starting", "running"):
+            return False
+        why = f"Desk run {run_id} has not accepted its offer yet (its run is {rows[0]['state']})"
+    else:
+        return False
+    print(f"queue.prune: batch {key} retained {max(0.0, old - created) / 3600:.1f} h past the prune age: {why}",
+          file=sys.stderr)
+    return True
 
 
 def due(doc: dict) -> float | None:

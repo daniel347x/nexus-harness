@@ -14,9 +14,11 @@ What a caller learns:
   it ships (append a step instead).
 - ``with store.write(module) as tx:`` one transaction (``BEGIN IMMEDIATE``, so writers across processes queue
   behind the busy timeout). ``tx.execute(sql, args)`` may write only tables named with the module's prefix:
-  ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard). Anything else is refused with ``WriteRefused`` and the
+   ``engine_``, ``seats_``, ``meta_``, ``sb_`` (the Switchboard), ``desk_``. Anything else is refused with ``WriteRefused`` and the
   transaction rolls back. A write of the same module nests into the open transaction; another module's is refused.
 - ``store.read(sql, args)``: rows; a read never writes.
+- ``with store.read_snapshot() as snap:`` one read-only WAL snapshot across statements; nested snapshots join it,
+  and one inside a write reads that transaction without ending it. Writes and once-only acts cannot enter a snapshot.
 - ``with store.once(key) as act:`` the once-only act: ``act.intend(intent)`` records the intent durably before the
   act, ``act.done(outcome, evidence)`` the outcome after it, ``act.release()`` frees a key on which nothing was done.
   A key already acted on is refused (``act.outcome`` says how it went). ``store.intents_pending()`` lists intents
@@ -50,10 +52,10 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 import weakref
 
-MODULES = ("engine", "seats", "meta", "sb")   # each writes only tables named "<module>_…" ("sb" is the Switchboard)
+MODULES = ("engine", "seats", "meta", "sb", "desk")   # each writes only tables named "<module>_…"
 STORE_DIR_ENV = "OC_ENGINE_DIR"
 FILE_NAME = "engine.sqlite3"
 BUSY_SECONDS = 30.0   # how long a writer waits for another process's transaction before giving up
@@ -126,6 +128,10 @@ class WriteRefused(StoreError):
 
 class OnceRefused(StoreError):
     """A second act on a once-only key: it was already acted on, or another process holds its intent."""
+
+
+class OnceCancelled(OnceRefused):
+    """A caller's read-only guard refused inside BEGIN IMMEDIATE before any engine_once row was written."""
 
 
 @dataclass(frozen=True)
@@ -270,7 +276,7 @@ def _dump(value: Any) -> str:
 #   id=engine@Store,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The engine's one SQLite store (spec D0GOY0 §3): open() on the WSL disk (never /mnt/) or memory(); close() (or dropping the store: its authorizer holds it weakly) closes the file at once; schema() applies each module's additive steps once with a version per name; write(module) is one BEGIN IMMEDIATE transaction whose SQL may touch only that module's prefixed tables (an SQLite authorizer refuses the rest); read() never writes; once(key) records intent before an act and outcome after it, intents_pending() lists the unreconciled; the journal engine_events (tx.event inside a module's own transaction, store.event, store.events; a closed list of kinds) is written by the store for the recording module; backup() is the online copy. Any thread may use it, whichever opened it: one connection (check_same_thread=False) under one re-entrant lock around each statement and its rows, each transaction, the authorizer's mode, the schema versions, once()'s reads and records (never the act), backup and close; a thread waits up to LOCK_SECONDS, then StoreError, never a hang.,
+#   comment=The engine's one SQLite store including module desk: additive schemas and prefix-authorized BEGIN IMMEDIATE writes; read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(). Nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -284,6 +290,7 @@ class Store:
         self._mode: Any = _TRUSTED
         self._denied: str | None = None
         self._tx: Tx | None = None
+        self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
@@ -318,8 +325,9 @@ class Store:
     @classmethod
     def reader(cls, path: str | os.PathLike | None = None) -> "Store":
         """A read-only view of a store file (``oc.sh meta``, ``meta compare``): SQLite's ``mode=ro``, every statement
-        under the read rule, no schema step and no transaction. A module's ``schema()`` on it is a no-op when the file
-        already holds that version, and refused otherwise; any write is refused. A missing file raises."""
+        under the read rule, no schema step. ``read_snapshot()`` opens a read-only BEGIN DEFERRED WAL snapshot too.
+        A module's ``schema()`` is a no-op when the file already holds that version, and refused otherwise;
+        any write is refused. A missing file raises."""
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
         if not resolved.exists():
@@ -331,6 +339,7 @@ class Store:
         store.db, store.path = db, resolved
         db.row_factory = sqlite3.Row
         store._mode, store._denied, store._tx = _READ_ONLY, None, None
+        store._read_tx = None
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
@@ -400,6 +409,8 @@ class Store:
         if getattr(self, "read_only", False):
             raise WriteRefused(f"a {module} write on a read-only store (Store.reader): nothing was written")
         with self._held():
+            if self._read_tx is not None:
+                raise StoreError(f"a {module} write inside an open read_snapshot()")
             if self._tx is not None:   # this thread's own open transaction: no other thread holds the lock now
                 if self._tx.module != module:
                     raise StoreError(f"a {module} write inside the open {self._tx.module} transaction: one module's "
@@ -426,6 +437,38 @@ class Store:
         with self._held():   # the rows are fetched under the lock too: fetching steps the statement on the connection
             return self._execute(_READ_ONLY, sql, args, "read() never writes").fetchall()
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator["ReadSnapshot"]:
+        """One read-only snapshot, joining an existing snapshot or write without ending its transaction."""
+        with self._held():
+            if self._read_tx is not None:
+                yield self._read_tx
+                return
+            if self._tx is not None:
+                snap = self._read_tx = ReadSnapshot(self)
+                try:
+                    yield snap
+                finally:
+                    snap._closed = True
+                    self._read_tx = None
+                return
+            self._run("BEGIN DEFERRED")
+            snap = self._read_tx = ReadSnapshot(self)
+            try:
+                yield snap
+            except BaseException:
+                snap._closed = True
+                self._read_tx = None
+                self._rollback()
+                raise
+            snap._closed = True
+            self._read_tx = None
+            try:
+                self._run("COMMIT")
+            except BaseException:
+                self._rollback()
+                raise
+
     # ------------------------------------------------------------------ once-only acts
 
     @contextmanager
@@ -437,6 +480,8 @@ class Store:
         if not isinstance(key, str) or not key.strip():
             raise StoreError("a once-only key is a non-empty string")
         with self._held():
+            if self._read_tx is not None:
+                raise StoreError("once() inside an open read_snapshot()")
             if self._tx is not None:
                 raise StoreError("once() inside an open write transaction: an intent commits on its own, before the act")
             act = Act(self, key, self._once_row(key))
@@ -488,6 +533,8 @@ class Store:
     def backup(self, dest: str | os.PathLike) -> Path:
         """SQLite's online copy into ``dest`` (written beside it, then renamed into place); never the live file."""
         with self._held():
+            if self._read_tx is not None:
+                raise StoreError("backup() inside an open read_snapshot()")
             if self._tx is not None:
                 raise StoreError("backup() inside an open write transaction")
             dest = Path(dest).expanduser()
@@ -582,6 +629,8 @@ class Store:
         """One short trusted transaction of the store's own (an intent, an outcome, a release), under the lock from
         ``BEGIN`` to ``COMMIT``."""
         with self._held():
+            if self._read_tx is not None:
+                raise StoreError("a once-only record inside an open read_snapshot()")
             if self._tx is not None:
                 raise StoreError("a once-only record inside an open write transaction")
             self._run("BEGIN IMMEDIATE")
@@ -591,6 +640,20 @@ class Store:
                 self._rollback()
                 raise
             self._run("COMMIT")
+
+
+class ReadSnapshot:
+    """The read-only statements of one open snapshot; it is unusable after its outermost context ends."""
+
+    def __init__(self, store: Store):
+        self.store = store
+        self._closed = False
+
+    def read(self, sql: str, args: Sequence = ()) -> list[sqlite3.Row]:
+        with self.store._held():
+            if self._closed or self.store._read_tx is None:
+                raise StoreError("this read snapshot has ended")
+            return self.store._execute(_READ_ONLY, sql, args, "read_snapshot() never writes").fetchall()
 
 
 class Tx:
@@ -649,8 +712,8 @@ class Act:
         self.outcome_at: float | None = row["outcome_at"] if row else None
         self.evidence: dict | None = json.loads(row["evidence"]) if row and row["evidence"] else None
 
-    def intend(self, intent: dict) -> dict:
-        """Record the intent, committed before this returns: from here a crash leaves it pending, never lost."""
+    def intend(self, intent: dict, *, guard: Callable[[ReadSnapshot], bool] | None = None) -> dict:
+        """Commit intent before effect; a falsy read-only guard inside BEGIN IMMEDIATE cancels with zero rows."""
         if self.outcome is not None:
             raise OnceRefused(f"{self.key} was already acted on ({self.outcome}); it is never acted on again")
         if self.intent is not None:
@@ -658,6 +721,15 @@ class Act:
         text, at = _dump(intent), time.time()
         try:
             with self.store._own():
+                if guard is not None:
+                    snap = self.store._read_tx = ReadSnapshot(self.store)
+                    try:
+                        allowed = bool(guard(snap))
+                    finally:
+                        snap._closed = True
+                        self.store._read_tx = None
+                    if not allowed:
+                        raise OnceCancelled(f"{self.key}: caller guard refused before intent")
                 self.store._run("INSERT INTO engine_once(key, intent, intent_at) VALUES (?,?,?)", (self.key, text, at))
         except sqlite3.IntegrityError:
             self._load(self.store._once_row(self.key))

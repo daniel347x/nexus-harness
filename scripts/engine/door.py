@@ -11,7 +11,10 @@ What a caller learns:
   ``who``, the send stamp's identity (default: the engine, a script). ``when="now"`` lands at the session's next tool
   step; ``when="idle"`` never enters a turn in progress (OpenCode holds it until the turn ends; a busy Claude session
   refuses it, nothing sent, and the caller sends the same key again later). Antigravity is always idle-only:
-  a typed busy refusal follows that same existing retry path, even for ``now``.
+  a typed busy refusal follows that same existing retry path, even for ``now``. ``guard`` is the caller's read-only
+  predicate (a ``ReadSnapshot`` → bool): consulted under the writer lock right before a first intent (falsy:
+  ``OnceCancelled``, no row written) and, on a retry whose message the session shows no trace of, right before the
+  resend (falsy: nothing sent, the receipt pending, the intent kept for query-only reconciliation).
 - ``door.receipt(key)`` → the key's ``Receipt`` (reconciled with the session's own record when the act had no final
   outcome), or ``None`` when nothing was ever intended under it.
 
@@ -41,10 +44,10 @@ import io
 import os
 from pathlib import Path
 import time
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 import uuid
 
-from .store import Store
+from .store import ReadSnapshot, Store
 
 STATES = ("delivered", "pending", "uncertain", "refused")
 WHEN = ("now", "idle")
@@ -134,10 +137,10 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
+#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. A caller's read-only guard decides under the writer lock whether the first intent may be written (a refusal raises OnceCancelled with zero rows) and, on a retry the session holds no trace of, whether it may resend (a refusal sends nothing, releases nothing and leaves the receipt pending for query-only reconciliation). Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence. Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
 # ]
 class Door:
-    """The keyed send and lifecycle transport owner; adapters translate evidence, never close policy."""
+    """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy. The keyed send and lifecycle transport owner; adapters translate evidence, never close policy."""
 
     def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None, *, attach=None):
         self.store = store
@@ -316,8 +319,11 @@ class Door:
         return _host_lifecycle("antigravity" if sid.startswith("agy-") else "release",
                                **({"operation": "release", **params} if sid.startswith("agy-") else params))
 
-    def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now") -> Receipt:
-        """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it."""
+    def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now",
+             guard: Callable[[ReadSnapshot], bool] | None = None) -> Receipt:
+        """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it.
+        ``guard`` is the caller's read-only predicate: a falsy answer cancels a first intent (``OnceCancelled``, no row
+        written) and refuses a resend whose message the session holds no trace of (nothing sent, intent kept)."""
         if when not in WHEN:
             raise ValueError(f"when is one of {WHEN}, not {when!r}")
         if not isinstance(text, str) or not text.strip():
@@ -337,13 +343,17 @@ class Door:
                 seen = _quietly(adapter.look, session, intent["message_id"])
                 if isinstance(seen, Native):
                     return self._settle(act, seen, retry=True)
+                if seen is None and guard is not None and not self._allowed(guard):
+                    return Receipt(key, "pending", session, intent["message_id"],
+                                   "caller guard refused resend on existing intent; intent kept for query-only "
+                                   "Door.receipt reconciliation")
             else:
                 base = message
                 if self.attach is not None:   # what the hook adds rides this message; a retry resends the intent's
                     message, taken = self.attach(session, message)
                 stamp = _stamp(message, who)
                 intent = act.intend({"session": session, "backend": adapter.backend, "message_id": adapter.mint(),
-                                     "message": message, "base": base, "stamp": stamp, "when": when})
+                                     "message": message, "base": base, "stamp": stamp, "when": when}, guard=guard)
             try:
                 native = adapter.send(session, intent["message"], message_id=intent["message_id"],
                                       stamp=intent.get("stamp"), when=when)
@@ -400,6 +410,11 @@ class Door:
         return receipt
 
     # ------------------------------------------------------------------ hidden
+
+    def _allowed(self, guard) -> bool:
+        """The caller's read-only guard, its reads taken in one snapshot of the store: a falsy answer cancels."""
+        with self.store.read_snapshot() as snap:
+            return bool(guard(snap))
 
     def _adapter(self, session: str) -> Adapter:
         """Select the existing runtime owner from an explicit execution id, including native agy ids."""
