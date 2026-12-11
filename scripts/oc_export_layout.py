@@ -26,6 +26,7 @@ import unicodedata
 from zoneinfo import ZoneInfo
 
 import nexus_vocab
+import record_kinds
 
 EASTERN = ZoneInfo("America/New_York")
 CAP_BYTES = 256 * 1024          # a book while the whole program renders under this; chapters above (one way)
@@ -37,8 +38,8 @@ PATH_LIMIT = 250                # a whole Windows path; a file's title is cut fu
 ARTIFACT_LIMIT = 5 * 1024 * 1024  # over this an artifact is not committed: a pointer, the file stays in the Library
 OPT_OUT_TAG = "git--none"       # on a program root: not exported
 DOCK_TAG = "git--nexus"         # on a Dock: exported, after its first `oc.sh export now`
-ROOT_TAG = "prog-root"
-CARD_TAG = "prog-card"
+ROOT_TAG: str = record_kinds.program_root_tag()
+CARD_TAG: str = record_kinds.tags_for("card")[0]
 FROZEN_TAG = "frozen"
 CARD_FOOTER = "Kept by oc.sh card · a hand edit shows the next time the card is opened."
 
