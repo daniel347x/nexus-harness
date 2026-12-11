@@ -1340,7 +1340,9 @@ class LaunchRows:
         path = self._path(name)
         if not ids or not path.is_file():
             return []
-        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000)
+        import pane_room
+        db = sqlite3.connect("file:" + quote(str(path)) + "?mode=ro", uri=True, timeout=self.BUSY_MS / 1000,
+                             factory=pane_room.SerializedConnection)
         try:
             db.execute(f"PRAGMA busy_timeout = {self.BUSY_MS}")
             rows = []
@@ -2789,10 +2791,12 @@ def send_prompt(d, request=opencode_json):
 def _default_reaping_queue():
     """Read-only watch queue half of P3 §4.8's reaping line: {items_open, oldest_item_s}, or None."""
     try:
+        import pane_room
         from engine.store import Store
         from engine.seats.watch import reaping as watch_reaping
-        with Store.reader() as eng:
-            return watch_reaping(eng, at=time.time())
+        with pane_room.SQLITE_READ_LOCK:
+            with Store.reader() as eng:
+                return watch_reaping(eng, at=time.time())
     except Exception:  # noqa: BLE001 — unreadable engine store degrades to unavailable, never fails a page
         return None
 
@@ -2811,15 +2815,16 @@ class _RoomHealthReading:
 
     @staticmethod
     def _read():
+        import pane_room
+        room = pane_room.open_room()
+        if room is None:
+            return {}
         try:
-            from engine.room import Room
-            room = Room.open()
-            try:
-                return room.health()
-            finally:
-                room.store.close()
+            return room.health()
         except Exception:  # noqa: BLE001 — unreadable evidence stays visibly unavailable
             return {}
+        finally:
+            pane_room.close_room(room)
 
     def _fill(self):
         try:

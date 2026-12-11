@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
@@ -14,6 +15,90 @@ from engine.room import Room
 from engine.store import StoreError, default_path
 
 ROOM_READ_ERRORS = (StoreError, sqlite3.Error, OSError)
+# One process-wide lock serializing Manager App SQLite reads against CPython's
+# _sqlite3.Cursor.fetchall() per-row GIL release/reacquire futex convoy (measured:
+# 8 concurrent multi-hundred-row readers = ~40 s wall / ~71 s CPU unlocked vs
+# ~0.29 s wall / ~0.30 s CPU serialized).
+SQLITE_READ_LOCK = threading.RLock()
+
+
+class _SerializedProxy:
+    """Delegate attribute access to ``target`` while serializing callable calls under ``SQLITE_READ_LOCK``.
+
+    Dynamic lookup preserves class-level monkeypatches (such as ``Room.session`` in tests) and passes
+    non-callable attributes (such as ``room.store``) through directly."""
+
+    __slots__ = ('_target',)
+
+    def __init__(self, target):
+        object.__setattr__(self, '_target', target)
+
+    def __getattr__(self, name: str):
+        target = object.__getattribute__(self, '_target')
+        attr = getattr(target, name)
+        if not callable(attr):
+            return attr
+
+        def _locked(*args, **kwargs):
+            with SQLITE_READ_LOCK:
+                return getattr(target, name)(*args, **kwargs)
+
+        return _locked
+
+    def __repr__(self) -> str:
+        return repr(object.__getattribute__(self, '_target'))
+
+
+def serialize_sqlite(target):
+    """Wrap a SQLite-backed reader object so its method calls serialize on ``SQLITE_READ_LOCK``."""
+    return target if isinstance(target, _SerializedProxy) else _SerializedProxy(target)
+
+
+class SerializedCursor(sqlite3.Cursor):
+    """sqlite3 Cursor whose execute/fetch operations serialize on ``SQLITE_READ_LOCK``."""
+
+    def execute(self, sql, parameters=()):
+        with SQLITE_READ_LOCK:
+            return super().execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters):
+        with SQLITE_READ_LOCK:
+            return super().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script):
+        with SQLITE_READ_LOCK:
+            return super().executescript(sql_script)
+
+    def fetchone(self):
+        with SQLITE_READ_LOCK:
+            return super().fetchone()
+
+    def fetchmany(self, size=None):
+        with SQLITE_READ_LOCK:
+            return super().fetchmany() if size is None else super().fetchmany(size)
+
+    def fetchall(self):
+        with SQLITE_READ_LOCK:
+            return super().fetchall()
+
+    def __next__(self):
+        with SQLITE_READ_LOCK:
+            return super().__next__()
+
+
+class SerializedConnection(sqlite3.Connection):
+    """sqlite3 Connection whose cursors serialize execute/fetch on ``SQLITE_READ_LOCK``."""
+
+    def cursor(self, factory=SerializedCursor):
+        return super().cursor(factory)
+
+    def execute(self, sql, parameters=()):
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters):
+        return self.cursor().executemany(sql, seq_of_parameters)
+
+
 # A drain asks for its inventory in large pages: Room.sessions projects every row of a page in one batched read, so
 # a few large pages cost far less than dozens of small ones (the same 2,000 pane_program_cards._DRAIN_PAGE walks with).
 # Measured on the live store (2026-12-10, 5,139 OpenCode sessions): page 200 · 865 ms and 63 MB peak, page 2,000 ·
@@ -36,12 +121,14 @@ def store_identity(path: str | os.PathLike | None = None) -> tuple[str, int, int
 #   id=opc-pane@open_room,
 #   slice_labels=opc-pane,opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=Read-only Room opener and paged drain helpers for Manager App readers; returns None on missing or unreadable engine store with zero direct SQLite connections.,
+#   comment=Read-only Room opener and paged drain helpers for Manager App readers; returns None on missing or unreadable engine store with zero direct SQLite connections and wraps returned Room objects so concurrent App threads serialize SQLite reads on SQLITE_READ_LOCK without triggering CPython's per-row fetchall GIL futex convoy.,
 # ]
 def open_room(db_path: str | os.PathLike | None = None) -> Room | None:
     """Open only an existing readable Room, without schema admission or writes."""
     try:
-        return Room.open() if db_path is None else Room.open(db_path)
+        with SQLITE_READ_LOCK:
+            room = Room.open() if db_path is None else Room.open(db_path)
+        return serialize_sqlite(room)
     except ROOM_READ_ERRORS:
         return None
 
@@ -49,8 +136,10 @@ def open_room(db_path: str | os.PathLike | None = None) -> Room | None:
 def close_room(room: Room | None) -> None:
     """Release a cached Room's reader, including after a failed read."""
     if room is not None:
+        target = getattr(room, '_target', room)
         try:
-            room.store.close()
+            with SQLITE_READ_LOCK:
+                target.store.close()
         except Exception:
             pass
 

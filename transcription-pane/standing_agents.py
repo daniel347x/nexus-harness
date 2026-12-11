@@ -60,8 +60,10 @@ def room_status(roles=None):
     The status word, holder identity, page, reason, holder existence/resumability and the wake/batch
     times all come from Room (W1-F1); no parallel ``standing health`` CLI result is read for status.
     Raises when Room cannot answer, so the route reports unavailable rather than inventing a role."""
-    from engine.room import Room
-    room = Room.open()
+    import pane_room
+    room = pane_room.open_room()
+    if room is None:
+        raise RuntimeError('Room store unavailable')
     try:
         health = (room.health() or {}).get('data') or {}
         declared = tuple(roles) if roles is not None else tuple(sorted(standing_roles()))
@@ -91,10 +93,7 @@ def room_status(roles=None):
                 'backend': holder.get('backend'), 'phase': holder.get('phase')}
         return out
     finally:
-        try:
-            room.store.close()
-        except Exception:  # noqa: BLE001 — a close that fails changes no answer
-            pass
+        pane_room.close_room(room)
 
 
 class StandingError(Exception):

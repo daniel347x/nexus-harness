@@ -244,7 +244,9 @@ class _Lib:
 
 def open_ledger(path):
     """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing."""
-    conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro', uri=True, timeout=20)
+    import pane_room
+    conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro', uri=True, timeout=20,
+                           factory=pane_room.SerializedConnection)
     conn.row_factory = sqlite3.Row
     conn.execute('BEGIN')
     return conn
@@ -2147,8 +2149,10 @@ class PaneTokens:
         cid = (str(resolved), st.st_dev, st.st_ino)
         if self._conn is None or self._conn_id != cid:
             self._close_conn()
+            import pane_room
             conn = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=20,
-                                   isolation_level=None, check_same_thread=False)
+                                   isolation_level=None, check_same_thread=False,
+                                   factory=pane_room.SerializedConnection)
             conn.row_factory = sqlite3.Row
             weakref.finalize(self, conn.close)
             self._conn, self._conn_id = conn, cid

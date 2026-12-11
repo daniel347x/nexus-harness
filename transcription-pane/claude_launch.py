@@ -351,12 +351,12 @@ def next_session_number(config_path=OC_CONFIG, *, stamped=()):
     `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility)."""
     numbers = []
     try:
-        from engine.room import Room
-        room = Room.open()
+        import pane_room
+        room = pane_room.open_room()
         try:
-            answer = room.holder("primary", index_only=True)
+            answer = room.holder("primary", index_only=True) if room is not None else None
         finally:
-            room.store.close()
+            pane_room.close_room(room)
         held = answer.get("data") if isinstance(answer, dict) else None
         if isinstance(answer, dict) and answer.get("ok") and isinstance(held, dict) and held.get("session"):
             match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
