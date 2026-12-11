@@ -1195,6 +1195,63 @@ class TestP2Migration:
                         imported_note_sha256=note_sha, imported_yaml_version=7, now=NOW)
                 _assert_code(err, "ambiguous_pre_cutover_phase2")
 
+    @pytest.mark.parametrize("case", [
+        "scry_archived", "dock_create_archived_code",
+        "dock_create_rate_limited", "dock_create_prose_spoof",
+    ])
+    def test_archived_root_skips_history_dock_while_other_create_failures_refuse(
+        self, tmp_path, monkeypatch, case
+    ):
+        env = _migration_env(tmp_path / case)
+        original_call = env.wf.call
+
+        async def patched_call(family, verb, params, **kwargs):
+            if case == "scry_archived" and (family, verb) == ("node", "scry"):
+                reply = json.loads(await original_call(family, verb, params, **kwargs))
+                reply["archive_warning"] = "⚠️⚠️⚠️ ARCHIVED NODE: NOT IN WORKFLOWY."
+                reply["archived"] = [{"handle": P, "archive_file": "manager-sessions-253-273.json"}]
+                return json.dumps(reply)
+            if (family, verb) == ("anchor", "dock.create"):
+                if case == "dock_create_archived_code":
+                    return json.dumps({
+                        "success": False,
+                        "operation": "anchor.dock.create",
+                        "error": {"code": "archived_node_read_only",
+                                  "message": f"anchor.dock.create: the parent {P} is an ARCHIVED node"},
+                    })
+                if case == "dock_create_rate_limited":
+                    return json.dumps({
+                        "success": False,
+                        "operation": "anchor.dock.create",
+                        "error": {"code": "rate_limited", "message": "429"},
+                    })
+                if case == "dock_create_prose_spoof":
+                    return json.dumps({
+                        "success": False,
+                        "operation": "anchor.dock.create",
+                        "error": {"code": "operation_failed",
+                                  "message": "did not resolve archived_node_read_only"},
+                    })
+            return await original_call(family, verb, params, **kwargs)
+
+        monkeypatch.setattr(env.wf, "call", patched_call)
+        before, changes = _snapshot(env.store), env.store.db.total_changes
+        if case in ("scry_archived", "dock_create_archived_code"):
+            report = _migrate(env)
+            assert report["ok"] and report["programs"] == 1
+            assert env.b.Bookkeeping.is_migrated(env.store)
+            state = _one(env.store, "prog_conductor_state")
+            assert state["program"] == P and state["version"] == 7
+            assert state["history_dock_ap"] is None
+            kinds = {r["item_kind"] for r in env.store.read("SELECT * FROM prog_conductor_items")}
+            assert kinds == {"in_flight", "wait", "scope_entry", "unreviewed_arrival"}
+            assert not [w for w in env.wf.writes if w[1] in ("dock.create", "pin")]
+        else:
+            with pytest.raises(RuntimeError, match="not acknowledged"):
+                _migrate(env)
+            assert _snapshot(env.store) == before and env.store.db.total_changes == changes
+            assert not env.b.Bookkeeping.is_migrated(env.store)
+
 
 def _bind(store, number, *, session=None, report=None):
     from engine.seats import Seats, tenures

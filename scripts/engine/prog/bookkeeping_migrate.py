@@ -14,8 +14,8 @@ What a caller learns:
   until one final transaction: busy Conductors refused (both ``own_turn`` and the fail-closed ``turn_live``
   fallback), one continuous exclusive lock span across ``_migrate.lock``, every core ``mutation.lock`` and every
   existing ``execution.lock``, a final live ``state_handle`` SHA-256 + version fence after the ``#pinned``
-  ``📁 Conductor history`` Docks are set up, then state, items, journals, ``> 90 d`` reclaims and ``migrated_at``
-  committed atomically.
+  ``📁 Conductor history`` Docks are set up for live roots (archived read-only roots keep ``history_dock_ap = None``
+  with zero Dock writes), then state, items, journals, ``> 90 d`` reclaims and ``migrated_at`` committed atomically.
 
 A dry run answers the same questions and takes the same locks, but creates no Dock, writes no row and leaves
 ``migrated_at`` unset.
@@ -74,6 +74,7 @@ _HISTORY_DESCRIPTION = (
     "Bounded Conductor logs, Reports, and run receipts (W4-D); always writable, "
     "frozen children archive individually."
 )
+_ARCHIVED_ERROR = "archived_node_read_only"
 
 _ROOM_LIMIT = 500
 _RECENT_SECONDS = 90 * 86400
@@ -645,8 +646,8 @@ def _room_programs(room: Any) -> list[str]:
     return sorted(handles)
 
 
-async def _root_children(wf: Any, program: str) -> tuple[str, list[dict[str, Any]]]:
-    """The program root's id and its exact direct children, read at depth 1."""
+async def _root_children(wf: Any, program: str) -> tuple[str, list[dict[str, Any]], bool]:
+    """The program root's id, its exact direct children at depth 1, and whether it is archived."""
     raw = await wf.call("node", "scry", {
         "root_handle": program,
         "depth": 1,
@@ -668,7 +669,8 @@ async def _root_children(wf: Any, program: str) -> tuple[str, list[dict[str, Any
     root = payload["root"]
     rows = [dict(row) for row in payload.get("children") or [] if isinstance(row, Mapping)]
     root_id = root.get("id") or root.get("uuid") or program
-    return str(root_id), rows
+    archived = bool(payload.get("archived") or payload.get("archive_warning"))
+    return str(root_id), rows, archived
 
 
 # ---------------------------------------------------------------------------------
@@ -807,7 +809,7 @@ async def _preflight_program(
     if re.search(r"^\s*quick_state\s*:", root_note or "", re.M):
         return None  # a quick program keeps its state on the root and is not cut over
 
-    root_id, rows = await _root_children(wf, program)
+    root_id, rows, archived = await _root_children(wf, program)
     from oc_registry import state_node
 
     node, _pointer, _source, error = state_node(
@@ -878,6 +880,7 @@ async def _preflight_program(
         "state": document,
         "root_id": root_id,
         "dock": dock,
+        "archived": archived,
         "items": _state_items(program, document, base_dir=base_dir, stamp=stamp),
     }
 
@@ -1071,21 +1074,35 @@ async def _resolve_ap(wf: Any, handle: str) -> str | None:
     return _ap(payload.get("ap_id")) or _ap(detail.get("ap_id"))
 
 
-async def _create_history_dock(wf: Any, program: str) -> str:
-    reply = await wf.call("anchor", "dock.create", {
-        "parent_handle": program,
-        "topic": f"{_HISTORY_TITLE} · {program}",
-        "description": _HISTORY_DESCRIPTION,
-        "local": True,
-        "ap_id": "auto",
-        "record_kind": "scope",
-    })
+def _is_archived_error(result: Any) -> bool:
+    """Whether a NEXUS tool reply or exception carries the typed ``archived_node_read_only`` code."""
+    from workflowy_invocation import tool_error_code
+
+    return tool_error_code(result) == _ARCHIVED_ERROR
+
+
+async def _create_history_dock(wf: Any, program: str) -> str | None:
+    try:
+        reply = await wf.call("anchor", "dock.create", {
+            "parent_handle": program,
+            "topic": f"{_HISTORY_TITLE} · {program}",
+            "description": _HISTORY_DESCRIPTION,
+            "local": True,
+            "ap_id": "auto",
+            "record_kind": "scope",
+        })
+    except Exception as error:
+        if _is_archived_error(error):
+            return None
+        raise
     payload = _json_payload(reply)
     if (
         not isinstance(payload, Mapping)
         or payload.get("success") is False
         or payload.get("error")
     ):
+        if _is_archived_error(payload if payload is not None else reply):
+            return None
         raise RuntimeError(
             f"the history Dock for {program} was not acknowledged: {str(reply)[:300]}"
         )
@@ -1109,15 +1126,22 @@ async def _create_history_dock(wf: Any, program: str) -> str:
 
 
 async def _pin_history_dock(wf: Any, handle: str) -> None:
-    reply = await wf.call("node", "pin", {
-        "handles": [handle],
-        "reason": HISTORY_DOCK_PIN_REASON,
-        "by": "oc.sh room bookkeeping migrate",
-    })
+    try:
+        reply = await wf.call("node", "pin", {
+            "handles": [handle],
+            "reason": HISTORY_DOCK_PIN_REASON,
+            "by": "oc.sh room bookkeeping migrate",
+        })
+    except Exception as error:
+        if _is_archived_error(error):
+            return
+        raise
     payload = _json_payload(reply)
     if isinstance(payload, Mapping) and (
         payload.get("success") is False or payload.get("error")
     ):
+        if _is_archived_error(payload):
+            return
         raise RuntimeError(f"the history Dock {handle} could not be pinned: {str(reply)[:300]}")
 
 
@@ -1332,11 +1356,14 @@ async def _migrate_locked(
         if not dry_run:
             for program in sorted(imports):
                 imported = imports[program]
+                if imported.get("archived"):
+                    continue
                 dock = imported["dock"]
                 if dock is None:
                     dock = await _create_history_dock(wf, program)
                     imported["dock"] = dock
-                await _pin_history_dock(wf, dock)
+                if dock is not None:
+                    await _pin_history_dock(wf, dock)
 
             for program in sorted(imports):
                 await _fence_program(wf, imports[program])
@@ -1377,7 +1404,7 @@ async def _migrate_locked(
 #   id=engine-prog@migrate_bookkeeping,
 #   slice_labels=opc-program-core,opc-engine,
 #   kind=ast,
-#   comment=One fail-closed cutover from Workflowy ConductorState YAML and journal files into prog.bookkeeping: busy-Conductor gate, continuous exclusive lock span, Cohort A/B/C classification, pinned history Docks, a final live state SHA-256 and version fence, then one atomic commit of state items journals reclaims and migrated_at.,
+#   comment=One fail-closed cutover from Workflowy ConductorState YAML and journal files into prog.bookkeeping: busy-Conductor gate, continuous exclusive lock span, Cohort A/B/C classification, pinned history Docks for live roots (archived read-only roots keep history_dock_ap NULL with zero Dock writes), a final live state SHA-256 and version fence, then one atomic commit of state items journals reclaims and migrated_at.,
 # ]
 async def migrate_bookkeeping(
     store: Any,
