@@ -355,12 +355,12 @@ def test_meta_index_only_does_zero_feed_io_and_default_cold_adopts_unindexed():
     # Unindexed misses return UNKNOWN with zero feed I/O.
     assert seats.resolve("program:[ap:UNSEEN]", meta=spy_meta, index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
     assert seats.resolve("socket:[ap:UNSEEN]", meta=spy_meta, index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
-    assert seats.resolve("session:cc-unseen00-0000-4000-8000-000000000001", meta=spy_meta,
+    assert seats.resolve("session:cc-0e0e0e0e-0000-4000-8000-000000000001", meta=spy_meta,
                          index_only=True).status == addr_mod.ResolveStatus.UNKNOWN
 
     # Default fresh=False, index_only=False still cold-reads an unindexed live native session (for actions._sessions_on).
     NEW_SOCK = "[ap:NEWSK1]"
-    NEW_SID = "cc-new00000-0000-4000-8000-000000000099"
+    NEW_SID = "cc-0f0f0f0f-0000-4000-8000-000000000099"
     feeds["claude"].put(claude_card(NEW_SID, program=PROG, socket=NEW_SOCK, created=300.0))
     cold_sv = meta.socket(NEW_SOCK)
     assert [s.id for s in cold_sv.sessions] == [NEW_SID]
@@ -801,3 +801,31 @@ with Store.open(db_path) as store:
         assert adapter2.sent == []
         still = actions._view(store.read("SELECT * FROM sb_actions WHERE rule='r-post'")[0])
         assert still["state"] == "intended"
+
+
+def test_h19_mark_session_subjects_round_trip_through_the_one_address_codec():
+    """WO-3/F2: every ``session:`` subject the admission path accepts has one wire spelling and one read range."""
+    from engine.mark.addresses import round_reads_range, to_canonical, to_wire, validate_subject
+
+    for sid in ("ses_abcd-efgh", "ses_" + "a" * 65):
+        subject = validate_subject("session:" + sid)
+        assert to_canonical(to_wire(subject)) == subject
+        assert round_reads_range(sid) == (f"turn:{sid}@", f"turn:{sid}A")
+    with pytest.raises(ValueError):
+        round_reads_range("264034ef-5869-4883-96a3-67129eb9dfbe")
+    with pytest.raises(ValueError):
+        round_reads_range("cc-not-a-uuid")
+
+
+def test_h19_fifth_codec_exports_a_json_grammar_descriptor():
+    """WO-7/F7: H20 reads all five codec descriptors; the address descriptor is JSON and names all eight kinds."""
+    from engine.seats import address as addr
+
+    descriptor = addr.grammar_descriptor()
+    assert json.loads(json.dumps(descriptor)) == descriptor
+    assert descriptor["schema_version"] == 1
+    assert descriptor["address_kinds"] == [kind.value for kind in addr.AddressKind]
+    assert len(descriptor["address_kinds"]) == 8
+    assert descriptor["resolve_reason_codes"] == list(addr.RESOLVE_REASON_CODES)
+    assert descriptor["handle_grammar"] == addr.anchor_ids.grammar_descriptor()
+    assert descriptor["session_grammar"] == addr.session_ids.grammar_descriptor()

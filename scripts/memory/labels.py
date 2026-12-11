@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import record_kinds
 from anchor_ids import leading_ap, own_ap
+from memory import ids  # the one Desk/Memory id codec
 
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -486,17 +487,17 @@ def _ap_title(hit: dict, meta: dict) -> str:
     return " ".join(part for part in (ap, title) if part)
 
 
-def _doc_id(hit: dict, pattern: str) -> str | None:
+def _doc_id(hit: dict, kind: str) -> str | None:
+    """The one complete Desk or claim id of ``kind`` this hit carries, in its canonical spelling."""
     meta = _meta(hit)
     for value in (meta.get("id"), hit.get("id"), hit.get("claim_id"),
                   hit.get("ruling_id")):
         if value:
-            found = re.search(pattern, str(value))
+            found = ids.find_ids(str(value), kind=kind)
             if found:
-                return found.group(0)
-    doc = _doc(hit) or ""
-    found = re.search(pattern, doc)
-    return found.group(0) if found else None
+                return found[0].canonical
+    found = ids.find_ids(_doc(hit) or "", kind=kind)
+    return found[0].canonical if found else None
 
 
 TITLE_CAP = 80
@@ -577,7 +578,7 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
         holds = meta.get("holds_until")
         if holds:
             parts.append(f"until {_until_day(holds)}")
-        claim_id = _doc_id(hit, r"CLM-\d{8}-\d{3}")
+        claim_id = _doc_id(hit, "CLM")
         if claim_id:
             parts.append(claim_id)
         entry = _quote_entry(hit, meta)
@@ -607,7 +608,7 @@ def _location(hit: dict, meta: dict, level: int) -> list[str]:
                 parts.append(f"bar {numbers} not met")
             else:
                 parts.append(f"bar {numbers}")
-        ruling_id = _doc_id(hit, r"DR-\d{8}-\d{3}")
+        ruling_id = _doc_id(hit, "DR")
         if ruling_id:
             parts.append(ruling_id)
         return parts

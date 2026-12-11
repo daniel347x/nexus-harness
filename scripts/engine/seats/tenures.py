@@ -23,6 +23,7 @@ import time
 
 from ..store import Store
 from .roles import Roles
+import session_ids
 
 SCHEMA_NAME = "seats.tenures"
 SCHEMA = (
@@ -85,14 +86,9 @@ class Hold:
 
 
 def backend_of(session: str) -> str:
-    """The runtime of an explicit holder id; classification alone grants no tenure or Manager authority."""
-    if isinstance(session, str) and session.startswith("cc-") and len(session) > 3:
-        return "claude"
-    if isinstance(session, str) and session.startswith("ses_") and len(session) > 4:
-        return "opencode"
-    if isinstance(session, str) and session.startswith("agy-") and len(session) > 4:
-        return "antigravity"
-    raise ValueError(f"{session!r} is not an exact session id (cc-…, ses_… or agy-…)")
+    """The runtime of an explicit holder id, decided solely by the shared session codec: a malformed ``cc-``/``agy-``
+    string or a bare UUID raises ``ValueError`` and is never handed over as a fabricated backend."""
+    return session_ids.parse_session_id(session, min_opencode_len=1).backend
 
 
 def ensure(store: Store) -> None:

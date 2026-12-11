@@ -12,7 +12,7 @@ from test_engine_seats import A, B, C, FakeBackend, live_mail, mails, told, wire
 
 T0 = 1_800_000_000.0
 M = 60.0
-P = "cc-pppppppp-0000-0000-0000-000000000009"   # the primary
+P = "cc-99000000-0000-4000-8000-000000000009"   # the primary
 
 
 def checkins(s):

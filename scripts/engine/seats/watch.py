@@ -70,12 +70,37 @@ class ActFailed(RuntimeError):
 
 
 def key_text(key: list) -> str:
-    """The index's JSON array. Census generations are opaque JSON scalars, not session generation numbers."""
+    """The index's JSON array. Census generations are opaque JSON scalars, not session generation numbers. The
+    third slot is a reason object, so ``sort_keys`` canonicalizes its key order without adding a slot (H19 P5)."""
     if not isinstance(key, list) or len(key) != 3:
         raise ValueError("an item key is [subject, generation, reason]")
     if isinstance(key[1], (dict, list)):
         raise ValueError("an item key's generation is a scalar or null")
-    return json.dumps(key, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return json.dumps(key, ensure_ascii=False, separators=(",", ":"), allow_nan=False, sort_keys=True)
+
+
+def _reason_parts(item_or_slot) -> tuple[str | None, str | None]:
+    """One reason's closed ``(code, subtype)``: an item's structured ``reason``, a key's slot-2 reason object, or a
+    plain code string (a census line, whose whole value is its code). A colon string is never split here."""
+    if isinstance(item_or_slot, str):
+        return (item_or_slot or None), None
+    if not isinstance(item_or_slot, dict):
+        return None, None
+    if "reason" in item_or_slot:
+        reason = item_or_slot.get("reason")
+        if isinstance(reason, dict):
+            return reason.get("code"), reason.get("subtype")
+        return (reason or None, None) if isinstance(reason, str) else (None, None)
+    return item_or_slot.get("code"), item_or_slot.get("subtype")
+
+
+def _reason_label(slot_or_reason) -> str:
+    """One reason's short display label: ``code (subtype)`` for a structured reason, else its plain text."""
+    if isinstance(slot_or_reason, dict):
+        subtype = slot_or_reason.get("subtype")
+        code = slot_or_reason.get("code")
+        return f"{code} ({subtype})" if subtype else str(code or "")
+    return "" if slot_or_reason is None else str(slot_or_reason)
 
 
 def _opencode(subject) -> bool:
@@ -97,12 +122,12 @@ def _facts(entry_or_item: dict, judged: dict | None = None) -> dict:
 #   id=engine-watch@default_for,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.5/§4.6, W1-F3 P4: DEFAULTS from the item, its session class and its program state, never fixed at intake. work_unknown is an observation fault and never a close: a Manager, a non-session subject, or an unknown class with no program goes to Dan, any other to its owner. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
+#   comment=P3 rev 2.5 §4.5/§4.6, W1-F3 P4: DEFAULTS from the item, its session class and its program state, never fixed at intake. H19 P5: the item's structured reason decides by code and subtype (stalled/advisory, work_unknown), never a colon string. work_unknown is an observation fault and never a close: a Manager, a non-session subject, or an unknown class with no program goes to Dan, any other to its owner. A stuck job of a done/sealed program or of none closes (forced where the operator gate refuses); any other stuck session, an OpenCode item and an unknown owner go to its owner; class_unknown is a to-do; an absent frontend's owner_uncertain, defunct_child and orphan_descendant have none; close_stuck/release_stuck are Dan's; census lines keep their first move.,
 # ]
 def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
     """P3 §4.6's default: a function of the item, its session's class and its program's Program Core state (§4.5,
-    L4), never a value fixed at intake. ``facts`` is Meta's latest judgment (``judge``), over the item's own detail."""
-    reason = item["reason"]
+    L4), never a value fixed at intake. ``facts`` is Meta's latest judgment (``judge``), over the item's own detail.
+    H19 P5: the item's structured reason decides through its code and subtype, never a colon string."""
     detail = _facts(item, facts)
     subject = item["key"][0]
     if source == "census":
@@ -111,7 +136,7 @@ def default_for(item: dict, *, source: str, facts: dict | None = None) -> dict:
         if str(subject).startswith("workflowy") or detail.get("after_arrival") is True:
             return {"how": "dan"}
         return {"how": "steer", "target": detail["owner"]} if detail.get("owner") else {"how": "dan"}
-    base, _, code = reason.partition(":")
+    base, code = _reason_parts(item)
     cls = detail.get("class")
     finished = not detail.get("program") or detail.get("program_status") in ("done", "sealed")
     if base in FORCED:
@@ -292,12 +317,14 @@ def indexed(store, *, source: str | None = None, subject=None) -> list[dict]:
 
 
 def reconcile(store, subject, items, *, source: str, at: float, reasons=None) -> None:
-    """One producer's current open causes for a subject, clearing only its own keys (and optional reason subset)."""
+    """One producer's current open causes for a subject, clearing only its own keys (and optional reason subset).
+    ``reasons`` holds closed reason codes (or reason objects); a row is matched by its code, never by a raw dict."""
     opened = [i for i in items if i.get("disposed") is None]
     wanted = {key_text(i["key"]) for i in opened}
+    codes = None if reasons is None else {r.get("code") if isinstance(r, dict) else r for r in reasons}
     with store.write("seats"):
         for old in indexed(store, source=source, subject=subject):
-            if reasons is not None and old["item"]["reason"] not in reasons:
+            if codes is not None and _reason_parts(old["item"])[0] not in codes:
                 continue
             if key_text(old["item"]["key"]) not in wanted:
                 clear_item(store, old["item"]["key"], at=at)
@@ -320,7 +347,7 @@ def reopen(store, cards: dict, *, at: float) -> list[int]:
             if entry["state"] != "settled" or not disposed:
                 continue
             how = disposed.get("how")
-            ended = (how in TERMED and entry["item"]["reason"].split(":", 1)[0] not in NO_TERM
+            ended = (how in TERMED and _reason_parts(entry["item"])[0] not in NO_TERM
                      and at >= float(disposed["at"]) + TERM)
             if how == "stay":
                 expiry = entry.get("until")
@@ -338,7 +365,7 @@ def reopen(store, cards: dict, *, at: float) -> list[int]:
 
 def stuck(store) -> set:
     """The sessions whose own stuck cause stands in the queue (§4.6: a Conductor itself stuck owns no one's item)."""
-    return {e["item"]["key"][0] for e in indexed(store) if e["item"]["reason"].split(":", 1)[0] in STUCK}
+    return {e["item"]["key"][0] for e in indexed(store) if _reason_parts(e["item"])[0] in STUCK}
 
 
 # @beacon[
@@ -374,7 +401,7 @@ def deadline(entry: dict) -> float | None:
     Otherwise FINAL_S after the latest of the raising, a stays release naming the item and the session's last native
     boundary; the raising alone before any judgment. Its inputs only move later, so a stored deadline is never later
     than the collector's."""
-    if entry["item"]["reason"].partition(":")[0] == "work_unknown":
+    if _reason_parts(entry["item"])[0] == "work_unknown":
         return None
     judged = entry.get("judged") or {}
     return float(judged["deadline"]) if judged.get("deadline") is not None else \
@@ -406,7 +433,7 @@ def judge(store, facts: dict, *, at: float) -> list[int]:
                    or (old.get("deadline") is not None and at >= float(old["deadline"]) > last))   # a passed deadline
             if not due:
                 continue
-            is_work_unknown = entry["item"]["reason"].partition(":")[0] == "work_unknown"
+            is_work_unknown = _reason_parts(entry["item"])[0] == "work_unknown"
             latest = max(float(entry["item"]["raised_at"]), float(found.get("stays_released_at") or 0),
                          float(found.get("boundary_at") or 0))
             judged = {**{k: found.get(k) for k in JUDGED}, "boundary_at": found.get("boundary_at"),
@@ -425,7 +452,8 @@ def _item_words(entry: dict) -> str:
     item = entry["item"]
     subject, generation, reason = item["key"]
     detail = json.dumps(item.get("detail") or {}, ensure_ascii=False, sort_keys=True)
-    return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, {reason}. "
+    return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, "
+            f"{_reason_label(reason)}. "
             f"Raised at {item['raised_at']}. Detail: {detail}. "
             "The watch seat asks Dan to decide this item.")
 
@@ -441,13 +469,14 @@ def _owner_words(entry: dict, route: dict, *, by: str) -> str:
     if entry.get("source") == "census":   # a census line names no session: its first move is its owning program's
         to = ("so its first move is yours" if route["to"] == "conductor" else
               f"and no Conductor of it took this, so it comes to {TO_WORDS[route['to']]}")
-        return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): census line {subject}, {reason}, "
+        return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): census line {subject}, "
+                f"{_reason_label(reason)}, "
                 f"generation {generation}. Raised at {_when(item['raised_at'])}. Detail: {detail}. It names "
                 f"{route['program']} as its owner, {to} (by {by}).")
-    if reason.partition(":")[0] == "work_unknown":   # W1-F3 P4: diagnosis, never a close or a 48 h abort
+    if _reason_parts(reason)[0] == "work_unknown":   # W1-F3 P4: diagnosis, never a close or a 48 h abort
         program = f", program {facts['program']}" if facts.get("program") else ""
         return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, "
-                f"{reason}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. "
+                f"{_reason_label(reason)}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. "
                 f"For {TO_WORDS[route['to']]}, its responsible owner, by {by}. "
                 f"This is an observation fault (not an automatic close or abort): inspect with "
                 f"`oc.sh room session {subject}` and `oc.sh native status`.")
@@ -467,7 +496,7 @@ def _owner_words(entry: dict, route: dict, *, by: str) -> str:
                f"next re-read then proves absence (else {act})")
     program = f", program {facts['program']}" if facts.get("program") else ""
     return (f"Watch item {entry['n']} (watch-item:{key_text(item['key'])}): {subject}, generation {generation}, "
-            f"{reason}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. For "
+            f"{_reason_label(reason)}, class {cls}{program}. Raised at {_when(item['raised_at'])}. Detail: {detail}. For "
             f"{TO_WORDS[route['to']]}, its responsible owner, by {by}. Its terminal act: {act}. {end}")
 
 
@@ -656,15 +685,15 @@ def escalate(seats, *, at: float, failed: list | None = None) -> list[int]:
 #   id=engine-watch@final_abort,
 #   slice_labels=opc-engine,opc-watch-items,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.6 Every item ends, E2.5, W1-F3 P4: an OpenCode item (never_started; work_unknown is never auto-aborted) whose cause still stands at its final deadline gets OpenCode's own abort from the keeper (oc_client.oc_interrupt; decider keeper, ref final:reason), once per deadline, under part 2 §4.1's exclusions exactly: never a manager-class session, never a held session, never one with a native boundary in the last 48 h (Meta's judged facts; none judged, none sent). It aborts a turn and never closes a session (NP6).,
+#   comment=P3 rev 2.5 §4.6 Every item ends, E2.5, W1-F3 P4: an OpenCode item (never_started; work_unknown is never auto-aborted) whose cause still stands at its final deadline gets OpenCode's own abort from the keeper (oc_client.oc_interrupt; decider keeper, ref final:<reason code>), once per deadline, under part 2 §4.1's exclusions exactly: never a manager-class session, never a held session, never one with a native boundary in the last 48 h (Meta's judged facts; none judged, none sent). It aborts a turn and never closes a session (NP6).,
 # ]
 def final_abort(seats, *, at: float, failed: list | None = None) -> list[int]:
     """The keeper's OpenCode abort at an item's deadline → the items it was sent for."""
     done = []
     for entry in indexed(seats.store):
-        subject, reason = entry["item"]["key"][0], entry["item"]["reason"]
+        subject, reason_code = entry["item"]["key"][0], _reason_parts(entry["item"])[0]
         judged = entry.get("judged") or {}
-        if not _opencode(subject) or reason not in OPENCODE_ITEMS or not judged:
+        if not _opencode(subject) or reason_code not in OPENCODE_ITEMS or not judged:
             continue
         final = deadline(entry)
         if final is None:   # W1-F3 P4: no automatic deadline, so no automatic abort
@@ -677,7 +706,7 @@ def final_abort(seats, *, at: float, failed: list | None = None) -> list[int]:
             status, answer = oc_client.oc_interrupt(subject)
             if not 200 <= int(status or 0) < 300:
                 raise ActFailed({"code": f"http_{status}", "reason": f"OpenCode answered {status}: {answer}"})
-            by = decider("keeper", f"final:{reason}")
+            by = decider("keeper", f"final:{reason_code}")
             with seats.store.write("seats"):
                 with queue.edit(seats.store, ROLE) as doc:
                     doc["items"][str(entry["n"])]["final_at"] = final

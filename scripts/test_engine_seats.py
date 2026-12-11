@@ -128,8 +128,8 @@ def test_only_hand_over_changes_the_holder_and_it_refuses_what_it_cannot_do():
         s.hand_over("inbox", to=B, expect=0)
     assert s.hand_over("inbox", to=B, expect=1).number == 2
     assert s.hand_over("allocator", to=C, expect=0).number == 1
-    with pytest.raises(ValueError, match="not an exact session id"):
-        s.hand_over("inbox", to="Inbox-037")
+    with pytest.raises(ValueError, match="session id"):
+        s.hand_over("inbox", to="Inbox-037")   # the one session codec's own refusal names the id
     with pytest.raises(ValueError, match="a handover ends the open tenure as one of"):
         s.hand_over("inbox", to=A, ending="stood_down")
     bare = Seats(s.store, parse({**tomllib.loads(ROLES_PATH.read_text(encoding="utf-8")),
@@ -161,6 +161,16 @@ def test_a_retired_holder_is_told_so_and_a_stranger_holds_nothing():
     assert s.holds("inbox", A).ok and s.holds("inbox", A).tenure.title == "Inbox-003"
 
 
+def test_backend_of_refuses_malformed_prefixed_ids_and_bare_uuids():
+    """WO-2/F3: the seats' backend classifier delegates strictly to the one session codec."""
+    from engine.seats.tenures import backend_of
+
+    for bad in ("cc-not-a-uuid", "agy-not-a-uuid", "264034ef-5869-4883-96a3-67129eb9dfbe"):
+        with pytest.raises(ValueError):
+            backend_of(bad)
+    assert backend_of("ses_a") == "opencode"
+
+
 def test_backend_of_reads_antigravity_but_new_standing_tenures_refuse_it():
     from engine.seats.tenures import backend_of
 
@@ -189,11 +199,11 @@ def test_one_open_tenure_per_role_under_concurrent_hand_over_from_separate_proce
         while not go.exists():
             time.sleep(0.002)
         for n in range(rounds):
-            numbers.append(seats.hand_over("inbox", to=f"{me}-{n}").number)
+            numbers.append(seats.hand_over("inbox", to=f"{me}{n:02d}").number)
         print(",".join(map(str, numbers)))
     """
     env = dict(os.environ, PYTHONPATH=str(SCRIPTS), PYTHONDONTWRITEBYTECODE="1")
-    sessions = ("cc-11111111-aaaa", "ses_racer2", "cc-33333333-cccc")
+    sessions = ("cc-11111111-1111-4111-8111-1111111111", "ses_racer2", "cc-33333333-3333-4333-8333-3333333333")
     procs = [subprocess.Popen([sys.executable, "-c", textwrap.dedent(racer), str(path), str(go), me, "12"], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for me in sessions]
     time.sleep(0.5)
