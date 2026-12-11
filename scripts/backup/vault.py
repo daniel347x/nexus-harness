@@ -77,10 +77,10 @@ TMP_RE = re.compile(r"\.tmp-(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|expor
 GIT_PACK_RE = re.compile(r"K-\d+\.tar\.gz")
 GIT_STAGE_RE = re.compile(r"K-\d+-[0-9a-f]{8}\.git-check")
 SNAPSHOT_FILE_RE = re.compile(
-    r"receipt\.json|[A-JLNS](-\d{1,2})?\.tar\.gz|[A-JLMNS]\.sqlite3\.gz"
+    r"receipt\.json|[A-JLNS](-\d{1,2})?\.tar\.gz|[A-JLMNPS]\.sqlite3\.gz"
     rf"|[A-JLNS]-manifest\.json\.gz|[A-JLNS]\.json\.gz|{GIT_PACK_RE.pattern}"
 )
-STAGE_FILE_RE = re.compile(r"[A-JLMNS]-\d+-[0-9a-f]{8}(?:-recover)?\.sqlite3(-journal|-wal|-shm)?")
+STAGE_FILE_RE = re.compile(r"[A-JLMNPS]-\d+-[0-9a-f]{8}(?:-recover)?\.sqlite3(-journal|-wal|-shm)?")
 LIBRARY_DAILY_RE = re.compile(r"(\d{8}T\d{4}Z)-library")
 LIBRARY_WEEKLY_RE = re.compile(r"(\d{8}T\d{4}Z)-weekly-(host|transcripts)")
 LIBRARY_MEMORY_RE = re.compile(r"(\d{8}T\d{4}Z)-daily-memory")
@@ -1793,7 +1793,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for Group N fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
+#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N) fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1803,11 +1803,16 @@ def restore_in_place(
     systemd_port: Any = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Put a SQLite database group (B, D, E, F, N) back at its live path; writes L1 restore marker for N (§5.8)."""
+    """Put an in-place-enabled SQLite database group back at its live path; writes L1 restore marker for N (§5.8)."""
     asset = cat.groups.get(group)
     if asset is None or asset.kind != "sqlite":
+        allowed = sorted(
+            g for g, a in cat.groups.items()
+            if a.kind == "sqlite" and (a.raw.get("restore") or {}).get("in_place_enabled")
+        )
         raise GuardError(
-            f"--in-place puts a database group back (B, D, E, F, N); restore {group} into a side folder with --to"
+            f"--in-place puts a database group back ( {', '.join(allowed) or 'none'} ); "
+            f"restore {group} into a side folder with --to"
         )
     rules = asset.restore or {}
     # Tower round-3 W2-A atomic activation gate (§5.8): refuse N --in-place until W2-A flips in_place_enabled=true.
