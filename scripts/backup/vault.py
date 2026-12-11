@@ -1793,7 +1793,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N) fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
+#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N or P) fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1803,7 +1803,7 @@ def restore_in_place(
     systemd_port: Any = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Put an in-place-enabled SQLite database group back at its live path; writes L1 restore marker for N (§5.8)."""
+    """Put an in-place-enabled SQLite database group back at its live path; writes L1 restore marker for N or P (§5.8)."""
     asset = cat.groups.get(group)
     if asset is None or asset.kind != "sqlite":
         allowed = sorted(

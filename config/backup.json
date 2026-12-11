@@ -852,6 +852,7 @@
           "oc-mem-ingest.service",
           "oc-mem-ingest.timer"
         ],
+        "restore_marker": ".local/state/opencode-companion/memory/claims-restore-marker.json",
         "locks": [
           ".local/state/opencode-companion/memory/claims/run.lock",
           ".local/state/opencode-companion/memory/ingest.lock"

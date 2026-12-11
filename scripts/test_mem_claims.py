@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -605,3 +607,183 @@ def test_ingest_tolerates_only_unbuilt_a2(monkeypatch):
         returncode=1, stdout="ingest L2: not built yet (piece A2)\ningest failed: broken reader", stderr=""))
     with pytest.raises(RuntimeError, match="broken reader"):
         claims._ingest("1,2")
+
+
+# WO-A1/WO-A2 remediation: cross-file supersession import and Group P restore identity.
+def legacy_claim(**fields):
+    """One committed legacy claim record; the strict importer owns every validation decision."""
+    return {
+        "id": "CLM-20261201-001", "heading": "An older rule in the later topic file",
+        "body": "The later topic file keeps this statement until a newer claim replaces it.",
+        "kind": "rule", "scope": "standing", "state": "active",
+        "said_at": "2026-12-01T12:00:00Z", "programs": ["[ap:31RYU5]"],
+        "quotes": [], "supersedes": [],
+        **fields,
+    }
+
+
+def legacy_topic(slug, *records):
+    title = slug.replace("-", " ").title()
+    return formats.render_topic_file({
+        "title": title, "header": f"> {title}, rendered from the claims store.",
+        "claims": list(records)})
+
+
+def commit_claims(env, files, message="Legacy claims fixture"):
+    with env.repo.bulk():
+        for path, text in files.items():
+            env.repo.write(path, text.encode("utf-8"))
+        env.repo.add(sorted(files))
+        env.repo.commit(message + "\n")
+
+
+def test_import_supersession_across_topic_files_commits_every_link(env):
+    """An alphabetically earlier topic file may supersede a later file's claim, atomically."""
+    older = legacy_claim(topic="zz-older")
+    newer = legacy_claim(id="CLM-20261202-001", topic="aa-newer",
+                         heading="The newer rule replaces the old one",
+                         supersedes=[older["id"]])
+    commit_claims(env, {
+        "memory/claims/aa-newer.md": legacy_topic("aa-newer", newer),
+        "memory/claims/zz-older.md": legacy_topic("zz-older", older),
+    })
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        imported = claims_store.import_from_git(env.repo, Path(env.cfg["state_dir"]))
+        assert imported["claims"] == 2 and imported["runs"] == 0
+        states = {row["claim_id"]: row["state"] for row in claims_store.db.execute(
+            "SELECT claim_id, state FROM mem_claims")}
+        assert states == {older["id"]: "active", newer["id"]: "active"}
+        links = [tuple(row) for row in claims_store.db.execute(
+            "SELECT claim_id, superseded_claim_id FROM mem_claim_supersedes")]
+        assert links == [(newer["id"], older["id"])]
+        assert claims_store.meta()["imported_from_git_sha"] == env.repo.head()
+
+
+def test_import_refuses_a_dangling_supersession_before_writing_any_row(env):
+    """A superseded id outside the staged corpus fails by file and line with zero rows committed."""
+    dangling = legacy_claim(topic="aa-newer", supersedes=["CLM-20261203-004"])
+    commit_claims(env, {"memory/claims/aa-newer.md": legacy_topic("aa-newer", dangling)})
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        with pytest.raises(ValueError) as caught:
+            claims_store.import_from_git(env.repo, Path(env.cfg["state_dir"]))
+        message = str(caught.value)
+        assert "memory/claims/aa-newer.md:" in message
+        assert "unknown superseded claim id: 'CLM-20261203-004'" in message
+        assert message.split("aa-newer.md:", 1)[1].split(":", 1)[0].isdigit()
+        for table in ("mem_claim_topics", "mem_claims", "mem_claim_quotes",
+                      "mem_claim_programs", "mem_claim_supersedes"):
+            assert claims_store.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        assert claims_store.meta()["imported_from_git_sha"] is None
+
+
+def _group_p_catalog(tmp_path):
+    """The real Group P declaration (restore marker included) over pytest's private home."""
+    from backup import catalog as backup_catalog
+
+    value = json.loads((Path(__file__).resolve().parent.parent / "config/backup.json")
+                       .read_text(encoding="utf-8"))
+    value.update(home=str(tmp_path / "home"), local_root=str(tmp_path / "vault"),
+                 state_dir=str(tmp_path / "backup-state"), library_root=None,
+                 decisions_dir=str(tmp_path / "decisions"), stage_reserve_bytes=0)
+    value["groups"] = {group: value["groups"][group] for group in ("P", "M")}
+    (tmp_path / "home").mkdir(exist_ok=True)
+    path = tmp_path / "backup-config.json"
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return backup_catalog.load_catalog(path, Path(value["decisions_dir"]))
+
+
+def _pack_group_p(catalog, claims_path, vault, zones, name):
+    """A real online snapshot, packed under a clean snapshot receipt as the backup engine leaves it."""
+    snapshot = vault.sqlite_snapshot(claims_path, "P", catalog, zones["stage"])
+    assert snapshot["quick_check"] == "ok"
+    staged = Path(snapshot["staged"])
+    folder = zones["snapshots"].container / name
+    folder.mkdir()
+    packed = folder / "P.sqlite3.gz"
+    with gzip.open(packed, "wb") as sink:
+        sink.write(staged.read_bytes())
+    checksum = hashlib.sha256(packed.read_bytes()).hexdigest()
+    entry = {"status": "ok", "held_in": name, "mode": "packed", "kind": "sqlite",
+             "bytes": staged.stat().st_size,
+             "packed": [{"file": packed.name, "sha256": checksum,
+                         "bytes": packed.stat().st_size}]}
+    (folder / "receipt.json").write_text(json.dumps({
+        "groups": {"P": entry}, "checksums": {packed.name: checksum},
+        "started_at": "2026-12-11T12:00:00Z"}), encoding="utf-8")
+    assert vault.guarded_delete(staged, zones["stage"], catalog) is True
+    return name
+
+
+def test_group_p_restore_rotates_identity_and_level_four_rebuilds(env, tmp_path, monkeypatch):
+    """Restored claims.sqlite3 gets a fresh store_id; even a seq that caught up again rebuilds L4."""
+    from backup import vault
+    from memory import l45_files
+
+    catalog = _group_p_catalog(tmp_path)
+    marker = catalog.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    declared = catalog.groups["P"].restore
+    assert declared["restore_marker"] == (
+        ".local/state/opencode-companion/memory/claims-restore-marker.json")
+    claims_path = catalog.home / ".local/state/opencode-companion/memory/claims.sqlite3"
+    cfg = {**env.cfg, "claims_db_path": str(claims_path)}
+    now_ms = int(NOW.timestamp() * 1000)
+
+    def draft(heading):
+        return {"topic_title": "Restore checks",
+                "topic_header": "The claims a restored copy must reconcile.",
+                "claim": {"topic": "restore-checks", "heading": heading, "kind": "rule",
+                          "scope": "standing", "said_at": "2026-12-02T12:00:00Z",
+                          "quotes": [], "programs": [], "supersedes": []}}
+
+    with ClaimsStore(claims_path) as claims_store:
+        seeded = claims_store.add_claims([draft("Claim C before the backup")],
+                                         day="20261202", now_ms=now_ms)
+        assert [item["state"] for item in seeded["accepted"]] == ["active"]
+        claim_c = seeded["accepted"][0]["id"]
+        identity_before = claims_store.meta()["store_id"]
+
+    vault.init_vaults(catalog)
+    zones = vault.zones(catalog)
+    name = _pack_group_p(catalog, claims_path, vault, zones, "20261211T1200Z-6h-claims")
+
+    with ClaimsStore(claims_path) as claims_store:
+        added = claims_store.add_claims([draft("Claim D after the backup")],
+                                        day="20261202", now_ms=now_ms + 1)
+        claim_d = added["accepted"][0]["id"]
+        assert claim_d != claim_c and claims_store.meta()["seq"] == 2
+        assert claims_store.meta()["store_id"] == identity_before
+
+    args = Namespace(store=env.db, full=False, now_ms=now_ms)
+    first = l45_files.ingest_claims(args, cfg)
+    assert first["mode"] == "rebuild" and first["documents"] == 2
+    watermark = store.get_watermark(env.db, "l4_claims")
+    assert watermark["store_id"] == identity_before and watermark["cursor_int"] == 2
+
+    monkeypatch.setattr(vault, "owner_running", lambda *args, **kwargs: [])
+    restored = vault.restore_in_place(catalog, "P", name, now=NOW)
+    assert restored["quick_check"] == restored["quick_check_in_place"] == "ok"
+    assert Path(restored["restore_marker"]) == marker
+    pending = json.loads(marker.read_text(encoding="utf-8"))
+    assert pending["group"] == "P" and pending["consumed_at"] is None
+
+    with ClaimsStore(claims_path) as claims_store:
+        identity_after = claims_store.meta()["store_id"]
+        assert identity_after != identity_before
+        assert claims_store.meta()["seq"] == 1  # the restored copy holds claim C alone
+        assert claims_store.get_claim(claim_d) is None
+        revoked = claims_store.revoke_claim(
+            claim_c, revoked_at="2026-12-02T13:00:00Z",
+            reason="Restored-copy reconciliation check.", now_ms=now_ms + 2)
+        assert revoked["state"] == "revoked"
+        assert claims_store.meta()["seq"] == 2  # caught back up with the old watermark
+    consumed = json.loads(marker.read_text(encoding="utf-8"))
+    assert consumed["consumed_at"] is not None
+
+    second = l45_files.ingest_claims(args, cfg)
+    assert second["mode"] == "rebuild"
+    docs = {row["key"]: row["adjudication_state"] for row in env.db.execute(
+        "SELECT key, adjudication_state FROM docs WHERE level=4")}
+    assert docs["claim:" + claim_c] == "revoked"
+    assert "claim:" + claim_d not in docs
+    watermark = store.get_watermark(env.db, "l4_claims")
+    assert watermark["store_id"] == identity_after and watermark["cursor_int"] == 2

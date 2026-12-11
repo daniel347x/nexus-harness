@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -35,6 +35,7 @@ from oc_export_git import Repo
 SCHEMA_VERSION = 1
 DB_MODE = 0o600
 BUSY_TIMEOUT_MS = 15000
+RESTORE_MARKER_NAME = "claims-restore-marker.json"
 
 _DDL = (
     """CREATE TABLE IF NOT EXISTS mem_claims_meta(
@@ -128,11 +129,16 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _utc_iso() -> str:
+    """One ISO-8601 UTC second, the stamp the restore marker records when consumed."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 # @beacon[
 #   id=opc-memory@ClaimsStore,
 #   slice_labels=opc-memory,opc-stores,
 #   kind=ast,
-#   comment=Sole durable SQLite authority (claims.sqlite3, 0600, WAL, synchronous=FULL, FK=ON) for L4 claims, quotes, program links, supersedes, CW runs, and one-way S10 render ledger, plus atomic legacy Git importer and incremental changed_since reader.,
+#   comment=Sole durable SQLite authority (claims.sqlite3, 0600, WAL, synchronous=FULL, FK=ON) for L4 claims, quotes, program links, supersedes, CW runs, and one-way S10 render ledger, plus an atomic two-pass legacy Git importer, a restore-marker store_id rotation taken inside the schema transaction, and the incremental changed_since reader.,
 # ]
 class ClaimsStore:
     """One ``claims.sqlite3``: schema, strict legacy importer, claim and run CRUD."""
@@ -159,6 +165,7 @@ class ClaimsStore:
         return cls(raw)
 
     def _init_schema(self) -> None:
+        restored = self._unconsumed_restore_marker()
         with self._write():
             for statement in _DDL:
                 self.db.execute(statement)
@@ -166,6 +173,46 @@ class ClaimsStore:
             self.db.execute(
                 "INSERT OR IGNORE INTO mem_claims_meta(id, schema_version, store_id, seq) "
                 "VALUES(1, ?, ?, 0)", (SCHEMA_VERSION, uuid.uuid4().hex))
+            if restored is not None:
+                # The marker names a database vault just linked in place: a fresh identity
+                # makes every reader reconcile in full instead of trusting a sequence the
+                # restored copy may already have reached.
+                self.db.execute(
+                    "UPDATE mem_claims_meta SET store_id=? WHERE id=1", (uuid.uuid4().hex,))
+        if restored is not None:
+            self._consume_restore_marker(restored)
+
+    def _restore_marker_path(self) -> Path:
+        """The restore marker vault writes beside the database before it links a copy in."""
+        return self.path.parent / RESTORE_MARKER_NAME
+
+    def _unconsumed_restore_marker(self) -> dict | None:
+        """The marker payload while its ``consumed_at`` is still null, else ``None``."""
+        path = self._restore_marker_path()
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}  # An unreadable marker still names one restore: rotate, then rewrite it.
+        if not isinstance(payload, dict):
+            return {}
+        return None if payload.get("consumed_at") is not None else payload
+
+    def _consume_restore_marker(self, payload: dict) -> None:
+        """Set ``consumed_at`` atomically (0600) so later opens never rotate this database again."""
+        path = self._restore_marker_path()
+        data = json.dumps({**payload, "consumed_at": _utc_iso()},
+                          indent=1, sort_keys=False) + "\n"
+        part = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
+        descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, DB_MODE)
+        try:
+            os.write(descriptor, data.encode("utf-8"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.chmod(part, DB_MODE)
+        os.replace(part, path)
 
     @contextlib.contextmanager
     def _write(self):
@@ -228,6 +275,7 @@ class ClaimsStore:
         if runs_root.is_dir():
             for run_path in sorted(runs_root.glob("CW-*/run.json")):
                 staged_runs.append(self._stage_legacy_run(run_path, book, now_ms))
+        self._validate_superseded_claims(staged_claims)
         if dry_run:
             return {"already_imported": False, "dry_run": True, "git_sha": head_sha,
                     "topics": len(topics), "claims": len(staged_claims), "runs": len(staged_runs)}
@@ -238,6 +286,8 @@ class ClaimsStore:
                     "INSERT OR IGNORE INTO mem_claim_topics(slug, title, updated_at_ms) "
                     "VALUES(?,?,?)", (slug, title, now_ms))
                 seen_topics.add(slug)
+            # First pass: every claim row (and its quotes and program links) before any
+            # supersession edge, so a claim may supersede one staged by a later topic file.
             for staged in staged_claims:
                 claim = staged["claim"]
                 seq = self._bump_seq()
@@ -258,6 +308,9 @@ class ClaimsStore:
                     self.db.execute(
                         "INSERT INTO mem_claim_programs(claim_id, program_ap) VALUES(?,?)",
                         (claim["id"], program))
+            # Second pass: supersession edges, now that every superseded claim exists.
+            for staged in staged_claims:
+                claim = staged["claim"]
                 for superseded in claim["supersedes"]:
                     self.db.execute(
                         "INSERT INTO mem_claim_supersedes(claim_id, superseded_claim_id) "
@@ -281,7 +334,7 @@ class ClaimsStore:
 
     def _stage_legacy_claim(self, rel: str, slug: str, claim: dict,
                             book: vocab.MemoryVocab, now_ms: int) -> dict:
-        """Validate one parsed legacy claim completely before any row is written."""
+        """Validate one parsed legacy claim completely before any row is written, keeping its source line."""
         line = claim.get("_line", 1)
 
         def fail(detail: str) -> None:
@@ -344,7 +397,7 @@ class ClaimsStore:
         topic = claim.get("topic")
         if isinstance(topic, str) and topic and topic != slug:
             fail(f"claim topic {topic!r} does not match its file {slug!r}")
-        return {"claim": {
+        return {"rel": rel, "line": line, "claim": {
             "id": cid, "topic": slug, "heading": heading.strip(), "body": body.strip(),
             "kind": kind, "scope": scope, "state": state, "said_at": said_at,
             "holds_until": claim.get("holds_until") or None,
@@ -353,6 +406,17 @@ class ClaimsStore:
             "unverified": int(bool(claim.get("unverified"))),
             "programs": programs, "quotes": quotes, "supersedes": supersedes,
         }}
+
+    @staticmethod
+    def _validate_superseded_claims(staged_claims: list[dict]) -> None:
+        """Every supersession must name a claim this import stages, checked before any write."""
+        staged_ids = {staged["claim"]["id"] for staged in staged_claims}
+        for staged in staged_claims:
+            for superseded in staged["claim"]["supersedes"]:
+                if superseded not in staged_ids:
+                    raise ValueError(
+                        f"{staged['rel']}:{staged['line']}: "
+                        f"unknown superseded claim id: {superseded!r}")
 
     @staticmethod
     def _validated(value, allowed: frozenset[str], field: str, fail) -> str:
