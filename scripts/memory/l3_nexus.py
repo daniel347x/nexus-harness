@@ -528,8 +528,8 @@ def ingest(args, cfg, *, wf=None, repo=None):
         for path in _unit_markdown_paths(db, unit_manifest, folder):
             expanded.setdefault(path, stamp)
     for unit_manifest in units_by_core.values():
-        for record in unit_manifest.get("records") or ():
-            records_by_path[record["path"]] = record
+        for record_entry in unit_manifest.get("records") or ():
+            records_by_path[record_entry["path"]] = record_entry
     paths = sorted({path for path in set(paths) | set(expanded) if _record_path(path)})
     files = reader.read(paths)
     modified = reader.modified([path for path, text in files.items() if text is not None])

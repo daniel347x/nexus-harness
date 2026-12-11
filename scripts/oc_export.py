@@ -825,9 +825,11 @@ class Exporter:
         """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage.
         A manifest equal to the committed one ignoring updated_at keeps its stamp, so an unchanged unit writes nothing."""
         unit, root = prepared.unit, prepared.root
-        if prepared.folder_at_prepare is None or folder != prepared.folder_at_prepare:
-            existing = None  # a brand-new unit, or a promotion whose new folder has no manifest yet
+        if prepared.folder_at_prepare is None:
+            existing = None  # a genuinely brand-new unit: nothing to carry over
         else:
+            # An existing — or just-promoted — unit: promote() has already committed the remapped manifest
+            # under the new folder, and it is the only source of the carried-over non-live records and docks.
             existing = self._load_unit_manifest(folder, advertised=True)
         ap = L.ap_of(root.name)
         core = ap or root.id.replace("-", "")[:8].lower()

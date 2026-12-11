@@ -334,6 +334,58 @@ def test_an_expanded_record_with_an_old_creation_date_keeps_a_nonzero_modified_t
     db.close()
 
 
+def test_a_standalone_manifested_html_report_indexes_with_zero_unit_records(tmp_path):
+    """WO-1(a): a report outside every unit needs no unit record, and the HTML branch builds its own item."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    path = "reports/2026/12/RPT001/index.html"
+    index = manifest.empty_index_manifest("2026-12-01T12:01:00Z")
+    commit(repo, {"manifest.json": json.dumps(index, indent=2, sort_keys=True),
+                  path: "<html><script>Do not index this script</script><style>Hidden CSS</style>"
+                        "<svg><text>Hidden vector text</text></svg><h1>A standalone report</h1>"
+                        "<p>Visible standalone report prose.</p></html>"})
+    reader = l3.GitRead(repo.path)
+    result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
+    assert result["files"] == 1 and result["documents"] == 1
+    assert tuple(db.execute("SELECT level,kind FROM docs WHERE path=?", (path,)).fetchone()) \
+        == (3, "html-report")
+    text = db.doc_text("nx:" + path)
+    assert "Visible standalone report prose." in text
+    assert "Do not index this script" not in text
+    assert "Hidden CSS" not in text and "Hidden vector text" not in text
+    assert store.get_meta(db, "l3_commit") == reader.sha
+    db.close()
+
+
+def test_a_unit_manifested_html_report_beside_a_unit_record_indexes(tmp_path):
+    """WO-1(b): a manifested unit's HTML report indexes beside its Markdown record, prose kept and markup dropped."""
+    db = store.open_index(tmp_path / "index.sqlite3")
+    repo = fixture_repo(tmp_path)
+    folder = "programs/2026/12/01--ROOTAP--fixture"
+    markdown = f"{folder}/20261201-0100--CHAP01--note.md"
+    html = f"{folder}/artifacts/RPT002/index.html"
+    unit = unit_manifest(folder, [record(markdown, node="00000003-0000-4000-8000-000000000000",
+                                         ap="[ap:CHAP01]")])
+    commit_manifests(repo, unit, {
+        f"{folder}/README.md": HEADER + "# [ap:ROOTAP] PROGRAM · Fixture\n\nIndex.\n",
+        markdown: HEADER + "# [ap:CHAP01] A chapter\n\nA dated chapter.\n",
+        html: "<html><script>Do not index this script</script><style>Hidden CSS</style>"
+              "<svg><text>Hidden vector text</text></svg><h1>A unit report</h1>"
+              "<div>Visible unit report words.</div></html>"})
+    reader = l3.GitRead(repo.path)
+    result = l3.ingest(args(db), config(repo), wf=FakeWF([]), repo=reader)
+    assert result["documents"] == 3      # the Markdown record, the unit's README index page and the HTML report
+    rows = {row["path"]: (row["level"], row["kind"])
+            for row in db.execute("SELECT path,level,kind FROM docs WHERE level=3")}
+    assert rows[html] == (3, "html-report") and rows[markdown] == (3, "spec")
+    text = db.doc_text("nx:" + html)
+    assert "Visible unit report words." in text
+    assert "Do not index this script" not in text
+    assert "Hidden CSS" not in text and "Hidden vector text" not in text
+    assert store.get_meta(db, "l3_commit") == reader.sha
+    db.close()
+
+
 # levels 4 and 5
 
 from engine.desk import Desk

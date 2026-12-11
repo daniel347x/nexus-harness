@@ -344,6 +344,51 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     assert "Moved-From: " + first.folder in repo.git("log", "-1", "--format=%B", move)
 
 
+def test_a_promotion_keeps_carried_over_records_and_docks_in_the_manifest(world):
+    """WO-2: promote() commits the remapped manifest, so publish_manifests must carry it forward — never forget
+    the non-live records and docks that are still tracked in Git after they left Workflowy."""
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    world["ex"].settings.cap = 10                        # chaptered: per-record files and a dock folder
+    src.add(uid(20), "📁 Working notes #wfy-ns--local", parent=uid(1), note="where the work lives")
+    src.add(uid(21), "[ap:HELPER] ⚡ HELPER · H1 · the composer", parent=uid(20), note="found", created=T0 + 300)
+    src.add(uid(31), "[ap:FROZ01] 📨 Steer · finished #frozen", parent=uid(1), created=T0 + 500)
+    first = export(world)
+    assert first.error is None and "/quick/" in first.folder
+    quick = json.loads((repo.path / first.folder / "manifest.json").read_text(encoding="utf-8"))
+    frozen = next(record for record in quick["records"] if record["ap_id"] == "[ap:FROZ01]")
+    helper = next(record for record in quick["records"] if record["ap_id"] == "[ap:HELPER]")
+    dock = next(entry for entry in quick["docks"] if entry["path"].endswith("/working-notes--00000014"))
+    for node_id in (uid(31), uid(20), uid(21)):          # gone from Workflowy: carried over in Git and the manifest
+        src.nodes.pop(node_id)
+    before = repo.head()
+    src.nodes[uid(1)]["note"] = POLICY_FULL
+    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local #prog-root"
+    out = export(world)
+    assert out.error is None and out.commits == 2 and "/quick/" not in out.folder
+    made = repo.git("log", "--format=%H", f"{before}..HEAD").split()
+    assert len(made) == 2
+    applied, promotion = made[0], made[1]
+
+    def remap(path: str) -> str:
+        return out.folder + path[len(first.folder):]
+
+    for sha in (promotion, applied):
+        unit = json.loads(repo.git("show", f"{sha}:{out.folder}/manifest.json"))
+        by_path = {record["path"]: record for record in unit["records"]}
+        for old in (frozen, helper):
+            path = remap(old["path"])
+            assert path in by_path and "/quick/" not in path
+            assert by_path[path]["export_state"] == old["export_state"]
+            assert by_path[path]["record_kind"] == old["record_kind"]
+            assert by_path[path]["node_uuid"] == old["node_uuid"]
+        assert [entry["path"] for entry in unit["docks"]] == [remap(dock["path"])]
+        assert unit["folder"] == out.folder and unit["program_profile"] == "full"
+    files = repo.ls_files(out.folder)
+    assert remap(frozen["path"]) in files and remap(helper["path"]) in files   # the files themselves stay
+    assert not repo.ls_files(first.folder)
+
+
 # ----------------------------------------------------------------------------- policy
 
 def test_git_none_skips_a_program(world):
