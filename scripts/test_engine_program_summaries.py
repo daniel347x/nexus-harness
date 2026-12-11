@@ -36,7 +36,7 @@ PROGRAM_KINDS = (
 SESSION_KINDS = (
     "seat.started", "seat.ended", "leg.changed", "conductor.seated", "conductor.gone",
     "session.closed", "session.captured", "session.forgotten", "session.context",
-    "tenure.changed", "program.changed",
+    "steer.arrived", "session.changed", "tenure.changed", "program.changed",
 )
 ENVELOPE = {"ok", "as_of", "coverage", "stale", "data", "items", "has_more", "next_cursor", "error"}
 

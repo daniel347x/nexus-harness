@@ -61,10 +61,14 @@ def _summary(handle, *, status="running", kind="full", transition=None, fingerpr
 
 
 def test_store_event_kinds_record_only_and_kind_id_index(tmp_path, monkeypatch):
-    """The two notifications have one writer each and the kind/id query is indexed."""
+    """Each notification has one writer and the kind/id query is indexed."""
     import oc_inbox_agent
 
     assert "program.changed" in store_module.META_KINDS, "W4-E must register program.changed"
+    assert "session.changed" in store_module.META_KINDS
+    assert "session.changed" in store_module.EVENT_KINDS
+    assert store_module.WRITERS["session.changed"] == ("meta",)
+    assert "session.changed" in oc_inbox_agent.RECORD_ONLY
     assert getattr(store_module, "SEATS_KINDS", None) == ("tenure.changed",)
     for kind, owner in (("program.changed", "meta"), ("tenure.changed", "seats")):
         assert kind in store_module.EVENT_KINDS
@@ -76,6 +80,9 @@ def test_store_event_kinds_record_only_and_kind_id_index(tmp_path, monkeypatch):
 
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     with Store.open() as store:
+        with pytest.raises(StoreError):
+            with store.write("seats") as tx:
+                tx.event("session.changed", at=NOW, session="ses_session_changed")
         for kind, owner in (("program.changed", "meta"), ("tenure.changed", "seats")):
             with store.write(owner) as tx:
                 tx.event(kind, at=NOW, program="[ap:P001]", proof="W4-E acceptance")
