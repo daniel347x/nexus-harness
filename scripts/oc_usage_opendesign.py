@@ -280,7 +280,7 @@ def render_opendesign(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-opendesign@opendesign_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the saved Vela prod control login in memory; discover the current workspace and fetch DeepSeek Flash funding windows plus separate subscription and recharge wallet balances. Reuse the shared last-good cache and backoff; returned windows alone are meters and rejected logins name the full Vela sign-in command. Never writes credentials or calls a model.,
 # ]

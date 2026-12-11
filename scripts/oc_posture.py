@@ -352,7 +352,7 @@ def meter_point_scale(unit, limit_value) -> float:
 
 # @beacon[
 #   id=oc-posture@read_logins,
-#   slice_labels=opc-allocator-agent,opc-neon-usage,
+#   slice_labels=opc-allocator-agent,opc-neon-usage,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read quota windows with source age and exclude sampled Neon rows from live and historical family arithmetic; the normalized Neon batch is its sole live account projection, never a second copy beside retained samples.,
 # ]
@@ -647,7 +647,7 @@ def neon_logins(reading, now, aim):
 
 # @beacon[
 #   id=oc-posture@family_table,
-#   slice_labels=opc-allocator-agent,opc-allocator,
+#   slice_labels=opc-allocator-agent,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=One family's rows of the posture: each fresh account window's line at the 95% aim, its 1 h and 6 h burn, their ratio to the line and the band every start reads (cold, on line, hot, wall). A stale meter adds no room; missing Neon burn stays unknown, not zero.,
 # ]

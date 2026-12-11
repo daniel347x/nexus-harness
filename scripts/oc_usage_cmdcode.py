@@ -190,7 +190,7 @@ def render_cmdcode(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-cmdcode@cmdcode_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Command Code's own billing meter with the active or credential_id-selected saved OpenCode key: the 5-hour and weekly credit windows with exact resets and the monthly window from this read's used plus remaining credits, never a constant or an old value; the period end is reread only once it has passed, a failed later read leaves the earlier windows fresh, and every read runs under the shared identity cache and backoff. Replaces the ledger estimate that read 2x high on the windows and 7x low on the month.,
 # ]

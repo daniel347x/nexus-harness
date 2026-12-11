@@ -169,7 +169,7 @@ def _self_resume(call):
 
 # @beacon[
 #   id=usage-db-phases@conductor_phases,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Places a Conductor's four forward-only phases from the first ACT, the Conductor Report or the self-resume/hand-over closing command, and the end of that turn; an absent ACT falls back to the first end-of-turn or leaves the session loading.,
 # ]
@@ -370,7 +370,7 @@ def _groups(rows, wanted):
 
 # @beacon[
 #   id=usage-db-phases@stamp_phases,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Stamps phase and activity from telemetry's classifier, including worktrees and implementers identified by launch row. Conductor phases use the first ACT; unreadable history is left alone.,
 # ]

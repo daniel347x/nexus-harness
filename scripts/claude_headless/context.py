@@ -85,7 +85,7 @@ def unavailable(record, state, reason, provenance=None, *, now=None):
 
 # @beacon[
 #   id=opc@previous_call_report,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Reports completed-call input and as-of age beside current UTC and New York clocks; distinguishes Conductor primary and worker targets from the live table while launch overrides remain authoritative.,
 # ]

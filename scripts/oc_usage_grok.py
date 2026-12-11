@@ -175,7 +175,7 @@ def _decorate(reading: dict, expires: float | None) -> dict:
 
 # @beacon[
 #   id=oc-usage-grok@grok_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the active or explicitly named xAI subscription OAuth in memory and reuse the shared identity-keyed quota cache and 429 backoff for one billing GET; expired or rejected tokens yield auth-needed or stale with the renewal note and the token expiry, which the readers hand to the meter wake (wake_due); this reader itself never refreshes, activates or calls a model.,
 # ]

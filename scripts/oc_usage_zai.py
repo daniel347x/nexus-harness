@@ -127,7 +127,7 @@ def render_zai(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-zai@zai_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read the Z.AI Coding Plan quota/limit monitor with an active or credential_id-selected OpenCode raw key (no Bearer) and English locale; emit locked 5h/weekly credit windows, exact percentages and honest reset absence with identity-matched stale/rate-limited state.,
 # ]

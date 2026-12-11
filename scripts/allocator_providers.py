@@ -237,7 +237,7 @@ def _validate(data, source: Path) -> None:
 
 # @beacon[
 #   id=allocator-providers@load_provider_data,
-#   slice_labels=opc-allocator,opc-runtime-code,
+#   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
 #   comment=Reads and shape-checks the one provider-policy data file (currently startup-pinned config/allocator-providers.json, cached per process via lru_cache) with maker families display names model variants twins Claude subscription tokens rules seat caps peak clocks defaults conversions and the unified provider refusal table.,
 # ]
@@ -270,6 +270,12 @@ def conversion(maker: str, name: str) -> dict | None:
 
 # ---------------------------------------------------------------------------- unified provider refusal table
 
+# @beacon[
+#   id=allocator-providers@route_providers,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
+#   kind=ast,
+#   comment=Reads refusals.route_providers from config/allocator-providers.json mapping proxy route names to stored provider ids.,
+# ]
 def route_providers() -> dict[str, str]:
     """Proxy route name → stored provider id."""
     return dict(load_provider_data()["refusals"]["route_providers"])
@@ -396,7 +402,7 @@ def _raw_body_code(text: str) -> str | None:
 
 # @beacon[
 #   id=allocator-providers@extract_provider_code,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single provider refusal code extractor shared by the payload proxy and usage ledger: reads parsed JSON error.code/error.type first, then provider bracket labels and truncated-peek regex fallbacks, falling back to table markers only where the provider supplies no code.,
 # ]
@@ -477,7 +483,7 @@ def extract_provider_code(
 
 # @beacon[
 #   id=allocator-providers@proxy_refusal_kind,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-proxy-plugins,
 #   kind=ast,
 #   comment=Single proxy refusal classifier backed by config/allocator-providers.json: decides retry-briefly versus pass-through using the provider's typed code first and table words only where a provider gives no decisive code; never decides success.,
 # ]
@@ -594,7 +600,7 @@ def body_retry_after_seconds(text: str, *, route: str | None = None, now: float 
 
 # @beacon[
 #   id=allocator-providers@classify_refusal,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Single refusal-log classifier backed by config/allocator-providers.json: provider code first, then table text where no decisive code exists, then proxy coarse kind, then HTTP status; unknown values stay other.,
 # ]
@@ -686,7 +692,7 @@ def refusal_rules_fingerprint() -> str:
 
 # @beacon[
 #   id=allocator-providers@is_refusal_error,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single refusal-event filter backed by config/allocator-providers.json: excludes aborts/transport/invalid-output, admits refusal HTTP statuses and known typed provider refusal codes (including statusless WebSocket codes such as xAI spending-limit), and checks table text markers only when a status exists.,
 # ]
@@ -717,7 +723,7 @@ def is_refusal_error(error_type, status, body, *, provider: str | None = None) -
 
 # @beacon[
 #   id=allocator-providers@error_code_of,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Reads a call's stored error_code from typed OpenCode error fields and the shared provider code extractor instead of regex-searching serialized error JSON.,
 # ]
@@ -810,7 +816,7 @@ def model_family_known(model: str | None) -> str | None:
 
 # @beacon[
 #   id=allocator-providers@model_family,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
 #   comment=Single model-family reader backed by config/allocator-providers.json: maps any model ref or id to its maker family (or None via model_family_known when not in the table).,
 # ]
@@ -949,7 +955,7 @@ def _window_slug(text: str) -> str:
 
 # @beacon[
 #   id=allocator-providers@normalize_window_identity,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,opc-allocator,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Single quota-window normaliser shared by oc_subscriptions, usage_db_quota, allocator_windows and oc_posture: derives canonical window id, kind, seconds, scope and model from structured fields (kind, seconds, scope, model, id) first, falling back to legacy labels only for old cached snapshots.,
 # ]
@@ -1139,7 +1145,7 @@ def window_conversion_spec(provider: str, raw: dict, data: dict | None = None) -
 
 # @beacon[
 #   id=allocator-providers@claude_subscription_tier,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Single Claude CLI subscriptionType and API-key-auth reader backed by config/allocator-providers.json: reads the CLI's own short plan token (max/ultra, stripping optional 'claude ' prefix or '_<tier>' suffix) and typed apiKey/apiKeySource/authMethod fields without substring matching.,
 # ]

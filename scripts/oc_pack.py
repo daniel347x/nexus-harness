@@ -24,6 +24,12 @@ REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
 
 
+# @beacon[
+#   id=oc-pack@proxy_cache_ttl,
+#   slice_labels=opc-basic,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Reads Anthropic cache_ttl ('5m'|'1h'|'off', honoring legacy cache_ttl_1h) directly from optional proxy/features.json for cache-write pricing.,
+# ]
 def proxy_cache_ttl() -> str:
     """The payload proxy's prompt-cache TTL for Anthropic ('5m' | '1h' | 'off'), read from proxy/features.json the way
     the proxy reads it (legacy `cache_ttl_1h` honoured); the proxy's default '5m' when the file is absent or unreadable.

@@ -331,7 +331,7 @@ def render(report):
 
 # @beacon[
 #   id=oc-view-usage@run_usage,
-#   slice_labels=opc-basic,opc-boom,opc-data-map,
+#   slice_labels=opc-basic,opc-boom,opc-data-map,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read one local ledger snapshot for a named time window, with Posture's points, recorded forklift links, program titles, birth-stamped non-program lanes (with standing_roles.toml and session_kinds.toml display/fallback names, never re-attributing past rows), freshness and totals. A program filter adds the role split. Text and JSON use the same report; no model, agent or rebuild.,
 # ]

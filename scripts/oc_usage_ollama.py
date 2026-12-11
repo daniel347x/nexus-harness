@@ -163,7 +163,7 @@ def render_ollama(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-ollama@ollama_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Ollama Cloud's documented /api/balance with an active or credential_id-selected OpenCode Bearer key; emit monthly dollars legacy percentages and separate purchased credits; report missing keys plainly while unreadable credentials remain unavailable and cached readings stay identity-matched.,
 # ]

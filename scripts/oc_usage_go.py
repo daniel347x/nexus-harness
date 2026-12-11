@@ -87,7 +87,7 @@ def render_go(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-go@go_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Go's actual account counters from inference/go/v1/usage with the active or explicitly referenced saved opencode-go Bearer key through the shared identity-bound cache and backoff; no model call credential write or estimated allowance.,
 # ]

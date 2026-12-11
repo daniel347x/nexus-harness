@@ -51,7 +51,7 @@ SINGLE_ACCOUNT = {"kimi-code-plan-global": "main", "zai-coding-plan": "main", "o
 
 # @beacon[
 #   id=usage-db-refusals@classify_refusal,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Delegates refusal classification to the unified provider table in config/allocator-providers.json (allocator_providers.classify_refusal): provider code first, table text when no decisive code exists, proxy coarse kind, then HTTP status; unknowns are other.,
 # ]
@@ -121,7 +121,7 @@ def _match_row(db, session_id, provider, at, source_pattern):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_proxy_log,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Streams the payload proxy's request log from byte cursors across its one rotated copy (a renamed file already read as current is not re-read; a greater record schema resets the cursor), stages every new refusal event from its observed_at_ms, and folds into an OpenCode error-part row when one saw the same event first.,
 # ]
@@ -214,7 +214,7 @@ def _consume_proxy_log(db, path, cursor, size, since, diagnostics, counter="line
 
 # @beacon[
 #   id=usage-db-refusals@ingest_error_parts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Scans OpenCode's stored error parts over the creation-time window with the shared overlap cursor (resetting coverage when refusal rules change), keeps only provider refusals (429/401/402/403 or a known typed refusal code or marker; transport, aborts and plain 5xx are not refusals), reads the provider's own code from the stored body, and folds idempotently into the proxy's row when it saw the same event first.,
 # ]
@@ -280,7 +280,7 @@ def ingest_error_parts(db, source_path, since, until):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_guard_journal,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=Streams oc_backend.quota_guard's refusal journal from a byte cursor, one claude_guard row per refused launch (exit 6 quota, exit 7 seat cap) with the captured account label and the guard's reason; the journal keeps no session because no seat was started.,
 # ]
@@ -344,7 +344,7 @@ def refresh_seat_failed(db):
 
 # @beacon[
 #   id=usage-db-refusals@ingest_refusals,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
 #   comment=The build's refusal pass: the proxy request log, the guard journal and OpenCode's error parts, one event row per refusal with cursors per source, then the seat-failed refresh; each source's status is reported on the receipt.,
 # ]

@@ -539,7 +539,7 @@ def _current_registry(path: str | None = None, ctx: Context | None = None) -> Re
 
 # @beacon[
 #   id=oc-subscriptions@load,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Load and loudly validate the private registry, then merge native enrolment and implicit discovered accounts without writing or migrating them.,
 # ]
@@ -565,7 +565,7 @@ def _resolve_account(registry: Registry, ref: str) -> Account:
 
 # @beacon[
 #   id=oc-subscriptions@accounts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Return registry accounts in fixed provider/file/enrolment order; a malformed file falls back to the compatibility set instead of stopping readings.,
 # ]
@@ -658,7 +658,7 @@ def _status_from_registry(registry: Registry, ref: str | None, ctx: Context) -> 
 
 # @beacon[
 #   id=oc-subscriptions@status,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=List cheap account status and capabilities with tri-state active bindings; performs no provider quota read.,
 # ]
@@ -717,7 +717,7 @@ def unreferenced_credentials() -> list[dict]:
 
 # @beacon[
 #   id=oc-subscriptions@billing_account,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Map a saved credential to its registered billing account using ChatGPT enrolment or exact and follow-active OpenCode references before legacy provider-wide ledgers; real Go references therefore keep their account label without an active-selector guess or credential-value read.,
 # ]
@@ -869,7 +869,7 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 
 # @beacon[
 #   id=oc-subscriptions@static_capabilities,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Declare account coverage and selection semantics; Neon observations retain manual native selection while its separate pooled host reader alone covers unattributed calls.,
 # ]
@@ -936,7 +936,7 @@ def _wake_renew(provider: str) -> str:
 
 # @beacon[
 #   id=oc-subscriptions@conform,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
 #   comment=Conform one provider reading to the normalized envelope, filling missing fields and dropping non-allowlisted provider data without inventing zero quota.,
 # ]
@@ -1324,7 +1324,7 @@ def _new_normalize(account: Account, raw: dict, ctx: Context) -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@ADAPTERS,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
 #   comment=Built-in account adapters in display order; Neon joins persisted native_verified identities to the local meter and derives active state from antigravity.login_account() without credential extraction or automated switching.,
 # ]
@@ -1438,7 +1438,7 @@ def _read_selected(registry: Registry, provider: str | None = None, *, providers
 
 # @beacon[
 #   id=oc-subscriptions@read_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read one normalized account through its adapter; Neon shares the durable hourly refresh before discovery and failures remain secret-free evidence.,
 # ]
@@ -1456,7 +1456,7 @@ def read_usage(ref: str, *, force: bool = False, renew: str = "auto") -> dict:
 
 # @beacon[
 #   id=oc-subscriptions@read_all,
-#   slice_labels=opc-basic,opc-neon-usage,
+#   slice_labels=opc-basic,opc-neon-usage,opc-provider-billing,
 #   kind=ast,
 #   comment=Read selected normalized accounts in fixed order; Neon callers share one persistent hourly quota allowance before account discovery.,
 # ]
@@ -1501,7 +1501,7 @@ def _snapshot_from_readings(registry: Registry, readings: list[dict], generated_
 
 # @beacon[
 #   id=oc-subscriptions@snapshot,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Build the normalized account snapshot; Neon uses its sole hourly owner and operator-declared selection stays distinct from native identity verification.,
 # ]
@@ -1704,7 +1704,7 @@ SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_ch
 
 # @beacon[
 #   id=oc-subscriptions@switch_account,
-#   slice_labels=opc-basic,opc-claude-seats,
+#   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
 #   comment=Use existing Claude and GPT selection engines or Neon's native sign-in instructions; explicit mode record writes a dated operator declaration and changes no authentication.,
 # ]
@@ -2173,7 +2173,7 @@ def _check_command(as_json: bool) -> int:
 
 # @beacon[
 #   id=oc-subscriptions@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read normalized subscriptions, enroll Neon public metadata in the existing registry, and route explicit selection to native engines or Neon's manual sign-in instructions.,
 # ]

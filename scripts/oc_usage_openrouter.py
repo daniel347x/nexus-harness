@@ -222,7 +222,7 @@ def render_openrouter(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-openrouter@openrouter_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read OpenRouter /key and /credits with an active or credential_id-selected OpenCode Bearer key; emit lifetime prepaid arithmetic, allowlisted per-key usage and optional key-limit balances, preserve key facts on credits 403/failure, and apply warn_below_usd (default 50) without exposing secrets.,
 # ]

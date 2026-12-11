@@ -102,7 +102,7 @@ def claude_login(sid, records_lookup) -> str | None:
 
 # @beacon[
 #   id=oc-running-accounts@session_pool,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-provider-billing,
 #   kind=ast,
 #   comment=One session's pool and follows_active from evidence only across all three backends: Claude logins from the host record, Antigravity/Neon from configured neon plan_labels (else None, follows_active=False), ChatGPT from the live active account, and OpenCode plan families from model provider plus registry label.,
 # ]
@@ -153,7 +153,7 @@ def resolve_pool_context(get=None) -> dict:
 
 # @beacon[
 #   id=oc-running-accounts@usage_facts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read-only usage-ledger lookup for running sessions: classified seat_role plus first_call, last_call and the newest recorded context_tokens per session; no rows for the running sessions is normal (the build runs every 15 minutes) and informational, while an unreadable database is degraded — both stay honest notes, never manufactured fields.,
 # ]
@@ -227,7 +227,7 @@ def error_envelope(message: str, now_ms=None) -> dict:
 
 # @beacon[
 #   id=oc-running-accounts@build_running_json,
-#   slice_labels=opc-basic,opc-addressing,
+#   slice_labels=opc-basic,opc-addressing,opc-provider-billing,
 #   kind=ast,
 #   comment=Projects 3-backend collect_running into the view --running --json envelope with pool, usage-ledger fields, and accounts block; derives backend across Claude, Antigravity/Neon, and OpenCode via engine.meta.rules.backend_of.,
 # ]

@@ -165,7 +165,7 @@ def parse_ledger(db: sqlite3.Connection, settings: dict, now: float) -> dict:
 
 # @beacon[
 #   id=oc-usage-ledger@ledger_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,opc-usage-store,
 #   kind=ast,
 #   comment=Read one ledger account read-only with the last database build as its data clock and stale after 45 minutes; failures retain configured provider and unknown window identities so sampled posture never treats a failed read as zero use.,
 # ]

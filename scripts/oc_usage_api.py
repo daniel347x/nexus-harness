@@ -70,7 +70,7 @@ def _account(label: str = "main", identity: str | None = None, active: bool | No
 
 # @beacon[
 #   id=oc-usage-api@active_api_key,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read OpenCode's credential list into memory and return only the active or explicitly named integration key plus contract account metadata; missing, ambiguous or unreadable credentials become fixed auth/unknown readings, and the full secret response is never printed, logged or cached.,
 # ]
@@ -366,7 +366,7 @@ def _read_locked(spec: dict[str, Any], account: dict, api_key: str, identity: st
 
 # @beacon[
 #   id=oc-usage-api@read_provider,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Dispatch explicit provider readers and credential_id-selected keys through the identity cache/backoff; preserve provider plan on cache hits, map rejected credentials to auth_needed and admission failures with last-good to stale, and retain true observation age and secret-free normalized readings. An ordinary (unforced) read hands its reading to the provider's declared meter wake (oc_usage_wake.after_read) only when wake=True; forced --refresh-only or wake=False reads never wake.,
 # ]

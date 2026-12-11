@@ -199,7 +199,7 @@ def render_kimi(reading: dict) -> list[str]:
 
 # @beacon[
 #   id=oc-usage-kimi@kimi_usage,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
 #   comment=Read Kimi Code /coding/v1/usages through an active or credential_id-selected OpenCode key with an honest harness User-Agent; emit locked ratio windows and the separate Extra Usage wallet, retaining identity-matched stale/rate-limited state without exposing keys.,
 # ]

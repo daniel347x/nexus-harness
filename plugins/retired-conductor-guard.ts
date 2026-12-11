@@ -104,7 +104,7 @@ export function holdRefusal(answer: any, program: string): string | null {
 
 // @beacon[
 //   id=retired-conductor-guard@setupRetiredConductorGuard,
-//   slice_labels=opc-runtime-code,opc-addressing,
+//   slice_labels=opc-runtime-code,opc-addressing,opc-proxy-plugins,
 //   kind=ast,
 //   comment=On every mutating Workflowy call from a Conductor birth, one index-only Room.holds through the oc.sh launcher decides: allow only when both the envelope and data.ok are true, otherwise deny through the permission hook with the Room's canonical refusal or the fail-closed cannot-verify text; read-only verbs, read-only families and every other role spawn nothing.,
 // ]
