@@ -67,6 +67,18 @@ H19 (H-IDs, [ap:WQO4VR] §6/§7, C23) adds five more, each planted and shown to 
 Manager-Session or Desk/Memory id regex in an H19-migrated file, a live ``normalize_legacy_*`` call, a
 ``prefix_claude_host_uuid`` use outside ``claude_headless/``, a colon-packed item reason or colon-string equality,
 and the English ``"different programs"`` socket-conflict match.
+
+H04 (UnitBrief [ap:JAXQOI] rev 2, §1 item 4) adds the C23 guards for its one row-code registry, each planted and shown
+to bite:
+
+16. no private row-code table comes back to its former consumer: ``ROW_SEAT_ROLES`` and ``EXTRA_SEAT_ROLES`` in
+    ``usage_db_sources.py``, ``ROW_KINDS`` and ``SEAT_KINDS`` in ``usage_db_lines.py``, ``_STAMP_ROW_ROLES`` or
+    ``SUPPORTED`` in ``oc_telemetry.py``, ``SEAT_KINDS`` in ``oc_allocator.py``, and ``ROLE_GROUPS`` or
+    ``ROLE_BLOCKS`` in ``engine/meta/rules.py``;
+17. ``oc_stamp.py`` imports neither ``session_kinds``, ``engine`` nor ``tomllib``, deferred imports included;
+18. ``config/role_codes.toml`` neither exists nor is named by any production file: one registry, no projection twin;
+19. ``config/session_kinds.toml`` and ``config/standing_roles.toml`` name only live ``oc_stamp.ROWS`` codes and
+    declare none of the registry's own tables (A5 separation).
 """
 from __future__ import annotations
 
@@ -4273,3 +4285,201 @@ def test_h19_c23_no_english_conflict_substring_in_address(tmp_path):
         "def f(p):\n    if \"different programs\" in str(p):\n        return 'conflict'\n")
     assert len(h19_english_conflict_match_findings(tmp_path / "engine")) == 1
     assert h19_english_conflict_match_findings(ENGINE) == []        # the repository as it is
+
+
+# ------------------------------------------------------------------ H04: one row-code registry (UnitBrief [ap:JAXQOI])
+
+# The five consumers' private tables are deleted; each name may never come back to its former home (guard 16).
+H04_RETIRED_ROLE_TABLES: dict[str, tuple[str, ...]] = {
+    "scripts/usage_db_sources.py": ("ROW_SEAT_ROLES", "EXTRA_SEAT_ROLES"),
+    "scripts/usage_db_lines.py": ("ROW_KINDS", "SEAT_KINDS"),
+    "scripts/oc_telemetry.py": ("_STAMP_ROW_ROLES", "SUPPORTED"),
+    "scripts/oc_allocator.py": ("SEAT_KINDS",),
+    "scripts/engine/meta/rules.py": ("ROLE_GROUPS", "ROLE_BLOCKS"),
+}
+# The one registry file and the projection twin it retires, spelled apart so this guard never finds itself (guard 18).
+H04_TWIN = "role_codes" + ".toml"
+H04_TEXT_ROOTS = ("scripts", "proxy", "plugins", "transcription-pane", "config")
+H04_TEXT_SUFFIXES = frozenset({".py", ".ts", ".js", ".mjs", ".sh", ".toml"})
+# The registry's own top-level tables: a row-code declaration is one of these appearing in a vault TOML (guard 19).
+H04_REGISTRY_TABLES = ("schema_version", "families", "rows", "t3_row_order", "role_words", "audit_roles",
+                       "seat_role_aliases")
+
+
+def h04_retired_role_tables(root: Path) -> list[str]:
+    """Every definition, name, attribute, import or string of a retired H04 role-code table, in its former consumer."""
+    found = []
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        path = root / rel
+        if not path.exists():
+            found.append(f"{rel} is missing")
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2b_docstrings(tree)
+        for node in ast.walk(tree):
+            said = None
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+                said = f"defines {node.name}"
+            elif isinstance(node, ast.Name) and node.id in names:
+                said = f"names {node.id}"
+            elif isinstance(node, ast.Attribute) and node.attr in names:
+                said = f"reads .{node.attr}"
+            elif isinstance(node, ast.alias) and node.name in names:
+                said = f"imports {node.name}"
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+                  and id(node) not in prose):
+                said = f"spells {node.value!r}"
+            if said:
+                found.append(f"{rel}:{node.lineno} {said}")
+    return found
+
+
+def h04_stamp_imports(scripts: Path) -> list[str]:
+    """``oc_stamp.py`` importing ``session_kinds``, ``engine`` or ``tomllib``, deferred imports included."""
+    path = scripts / "oc_stamp.py"
+    if not path.exists():
+        return ["oc_stamp.py is missing"]
+    found = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [node.module or ""]
+        else:
+            continue
+        for name in names:
+            if name.split(".", 1)[0] in ("session_kinds", "engine", "tomllib"):
+                found.append(f"oc_stamp.py:{node.lineno} imports {name}")
+    return sorted(found)
+
+
+def h04_role_codes_twin(repo: Path) -> list[str]:
+    """``config/role_codes.toml`` existing, or named by a production file: one registry, no projection twin."""
+    found = []
+    if (repo / "config" / H04_TWIN).exists():
+        found.append(f"config/{H04_TWIN} exists")
+    for top in H04_TEXT_ROOTS:
+        for path in sorted((repo / top).rglob("*")):
+            if not path.is_file() or path.suffix not in H04_TEXT_SUFFIXES:
+                continue
+            rel = path.relative_to(repo).as_posix()
+            if (_is_test(rel) or "fixtures" in path.parts
+                    or path == repo / "scripts" / "test_engine_guards.py"):
+                continue
+            if H04_TWIN in path.read_text(encoding="utf-8", errors="replace"):
+                found.append(f"{rel} names {H04_TWIN}")
+    return sorted(found)
+
+
+def h04_toml_alignment(repo: Path) -> list[str]:
+    """The vault TOMLs name only live ``oc_stamp.ROWS`` codes and declare none of the registry's own tables."""
+    import oc_stamp
+    import tomllib
+
+    found = []
+    kinds = tomllib.loads((repo / "config" / "session_kinds.toml").read_text(encoding="utf-8"))
+    roles = tomllib.loads((repo / "config" / "standing_roles.toml").read_text(encoding="utf-8"))
+    if set(kinds) != {"list_version", "kinds"}:
+        found.append(f"session_kinds.toml top-level tables are {sorted(kinds)}")
+    if set(roles) != {"role", "address"}:
+        found.append(f"standing_roles.toml top-level tables are {sorted(roles)}")
+    for name, data in (("session_kinds.toml", kinds), ("standing_roles.toml", roles)):
+        for table in H04_REGISTRY_TABLES:
+            if table in data:
+                found.append(f"{name} declares the registry table {table!r}")
+        for section in ("kinds", "role"):
+            for entry, body in data.get(section, {}).items():
+                if isinstance(body, dict):
+                    for table in H04_REGISTRY_TABLES:
+                        if table in body:
+                            found.append(f"{name} [{section}.{entry}] declares {table!r}")
+    for name, body in kinds.get("kinds", {}).items():
+        row = body.get("default_row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"session_kinds.toml [kinds.{name}] default_row {row!r} is not in oc_stamp.ROWS")
+    for name, body in roles.get("role", {}).items():
+        row = body.get("row") if isinstance(body, dict) else None
+        if row is not None and row not in oc_stamp.ROWS:
+            found.append(f"standing_roles.toml [role.{name}] row {row!r} is not in oc_stamp.ROWS")
+    return found
+
+
+def test_h04_private_role_code_tables_stay_gone(tmp_path):
+    """(a)–(e): every retired table bites in its former consumer, and none is in the repository as it is."""
+    originals = {}
+    for rel in H04_RETIRED_ROLE_TABLES:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        originals[rel] = (SCRIPTS.parent / rel).read_text(encoding="utf-8")
+        path.write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(tmp_path) == []          # the real consumers are clean
+    for rel, names in sorted(H04_RETIRED_ROLE_TABLES.items()):
+        for name in names:
+            value = '{"IMPLEMENTER", "STEP UP IMPLEMENTER"}' if name == "SUPPORTED" else "{'planted': 'value'}"
+            planted = f"{originals[rel]}\n{name} = {value}\n"
+            (tmp_path / rel).write_text(planted, encoding="utf-8")
+            assert h04_retired_role_tables(tmp_path) == [f"{rel}:{len(planted.splitlines())} names {name}"], name
+            (tmp_path / rel).write_text(originals[rel], encoding="utf-8")
+    assert h04_retired_role_tables(SCRIPTS.parent) == []    # the repository as it is
+
+
+def test_h04_oc_stamp_never_imports_its_consumers(tmp_path):
+    """(f): the producer imports no consumer, no engine and no TOML reader, a deferred import included."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    original = (SCRIPTS / "oc_stamp.py").read_text(encoding="utf-8")
+    path = scripts / "oc_stamp.py"
+    path.write_text(original, encoding="utf-8")
+    assert h04_stamp_imports(scripts) == []
+    cases = (
+        ("import session_kinds\n", "imports session_kinds"),
+        ("from engine.meta import rules\n", "imports engine.meta"),
+        ("import tomllib\n", "imports tomllib"),
+        ("def read(path):\n    import engine.store\n    return path\n", "imports engine.store"),
+        ("from session_kinds import catalog\n", "imports session_kinds"),
+    )
+    for text, said in cases:
+        path.write_text(f"{original}\n{text}", encoding="utf-8")
+        found = h04_stamp_imports(scripts)
+        assert len(found) == 1 and found[0].endswith(said), (said, found)
+    assert h04_stamp_imports(SCRIPTS) == []                 # the repository as it is
+
+
+def test_h04_one_registry_file_and_no_role_codes_twin(tmp_path):
+    """(g): no role_codes.toml on disk, and no production file naming the retired twin."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "config").mkdir()
+    assert h04_role_codes_twin(tmp_path) == []
+    (tmp_path / "scripts" / "oc_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]
+    (tmp_path / "scripts" / "test_planted.py").write_text(f"SOURCE = {H04_TWIN!r}\n", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"scripts/oc_planted.py names {H04_TWIN}"]   # a test is not production
+    (tmp_path / "scripts" / "oc_planted.py").unlink()
+    (tmp_path / "config" / H04_TWIN).write_text("", encoding="utf-8")
+    assert h04_role_codes_twin(tmp_path) == [f"config/{H04_TWIN} exists"]
+    assert h04_role_codes_twin(REPO) == []                  # the repository as it is
+
+
+def test_h04_session_kinds_and_standing_roles_name_only_live_registry_codes(tmp_path):
+    """(h): the two vault TOMLs reference live ``oc_stamp.ROWS`` codes and declare none of the registry's tables."""
+    config = tmp_path / "config"
+    config.mkdir()
+    kinds = (REPO / "config" / "session_kinds.toml").read_text(encoding="utf-8")
+    roles = (REPO / "config" / "standing_roles.toml").read_text(encoding="utf-8")
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(roles, encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == []
+    (config / "session_kinds.toml").write_text(
+        kinds.replace('default_row = "CONDUCTOR"', 'default_row = "CONDUCTOR.missing"', 1), encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "session_kinds.toml [kinds.conductor] default_row 'CONDUCTOR.missing' is not in oc_stamp.ROWS"]
+    (config / "session_kinds.toml").write_text(
+        kinds + '\n[rows]\nIMPL.primary = "builds something new"\n', encoding="utf-8")
+    found = h04_toml_alignment(tmp_path)
+    assert "session_kinds.toml declares the registry table 'rows'" in found, found
+    (config / "session_kinds.toml").write_text(kinds, encoding="utf-8")
+    (config / "standing_roles.toml").write_text(
+        roles + '\n[role.planted]\nrow = "IMPL.missing"\n', encoding="utf-8")
+    assert h04_toml_alignment(tmp_path) == [
+        "standing_roles.toml [role.planted] row 'IMPL.missing' is not in oc_stamp.ROWS"]
+    assert h04_toml_alignment(REPO) == []                   # the repository as it is

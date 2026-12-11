@@ -316,4 +316,4 @@ def test_wall_clock_optimizer_reaches_the_ledger_and_its_row():
     assert slot == "WALLCLOCK OPTIMIZER"
     assert {oc_stamp.role_row(w) for w in ("wall-clock optimizer", slot, "WALLCLOCK_OPTIMIZER")} == {"ANALYST.wallclock"}
     assert role({"title": "Retitled pass", "metadata": {"quick": True}}, row="ANALYST.wallclock")[0] == "wall-clock optimizer"
-    assert usage_db_lines.SEAT_KINDS["wall-clock optimizer"] == "sidecar"
+    assert oc_stamp.work_kind(None, "wall-clock optimizer") == ("sidecar", "seat role")
