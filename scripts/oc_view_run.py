@@ -76,6 +76,388 @@ def _boot_id():
     return boot_id()
 
 
+# ----------------------------------------------------------------------------- SQLite authority helpers
+# The Boom state is authoritative: writes go through Boom CAS commands, reads through read-only Store
+# snapshots (the Room facade where it answers the question) and the immutable disk blobs it points at.
+
+@contextlib.contextmanager
+def _room():
+    """One read-only Room (Store.reader) for a Boom query; always closed."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        yield room
+    finally:
+        room.store.close()
+
+
+@contextlib.contextmanager
+def _boom(clock=None):
+    """One writable Store and its Boom CAS writer."""
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    with Store.open() as store:
+        yield Boom(store, clock=clock or time.time)
+
+
+def _store_rows(sql, args=()):
+    """Read-only SELECT rows from the engine store; a missing store is an empty answer, never a write."""
+    import sqlite3
+    from engine.store import Store, StoreError
+    try:
+        with Store.reader() as store:
+            return [dict(row) for row in store.read(sql, args)]
+    except (StoreError, sqlite3.OperationalError):
+        return []
+
+
+RUN_COLUMNS = {
+    "state": "state", "route": "route", "kind": "kind",
+    "gatherer_state": "gatherer_state", "gathererState": "gatherer_state",
+    "gatherer_session": "gatherer_session", "sessionId": "gatherer_session",
+    "gatherer_socket": "gatherer_socket", "gathererSocket": "gatherer_socket",
+    "gatherer_completed_at": "gatherer_completed_at", "gathererCompletedAt": "gatherer_completed_at",
+    "manifest_path": "manifest_path", "manifestPath": "manifest_path",
+    "manifest_sha256": "manifest_sha256", "manifestSha256": "manifest_sha256",
+    "manifest_bytes": "manifest_bytes", "manifestBytes": "manifest_bytes",
+    "writer_kind": "writer_kind", "writerKind": "writer_kind",
+    "writer_model": "writer_model", "writerModel": "writer_model",
+    "writer_effort": "writer_effort", "writerEffort": "writer_effort",
+    "writer_seconds": "writer_seconds", "writerSeconds": "writer_seconds",
+    "writer_state": "writer_state", "writerState": "writer_state",
+    "writer_completed_at": "writer_completed_at", "writerCompletedAt": "writer_completed_at",
+    "generation_path": "generation_path", "generationPath": "generation_path",
+    "generation_sha256": "generation_sha256", "generationSha256": "generation_sha256",
+    "coverage_status": "coverage_status", "coverageStatus": "coverage_status",
+    "is_partial": "is_partial", "isPartial": "is_partial",
+}
+
+
+def _stage(cache, run, *, clock=None, **changes):
+    """Commit one run update through Boom.record_stage; non-column fields go to detail_json."""
+    columns, detail = {}, {}
+    for name, value in changes.items():
+        column = RUN_COLUMNS.get(name)
+        if column:
+            columns[column] = value
+        else:
+            detail[name] = value
+    if not columns and not detail:
+        return run
+    with _boom(clock=clock) as boom:
+        boom.record_stage(run["runId"], **columns, detail_patch=detail or None,
+                          now=(clock() if callable(clock) else clock))
+    run.update(changes)
+    return run
+
+
+def _save_run(cache, run, **changes):
+    """Compatibility shim for the old receipt merge: every field now commits through Boom.record_stage."""
+    return _stage(cache, run, **changes)
+
+
+def _progress(cache, run, **changes):
+    """A gatherer progress report: its phase, session, socket and the finished manifest's own SHA-256."""
+    state = changes.pop("phase", None)
+    path = changes.pop("manifestPath", None) or changes.pop("manifest_path", None)
+    stage = {}
+    if path:
+        target = Path(str(path))
+        try:
+            data = target.read_bytes()
+        except OSError:
+            data = None
+        if data is not None:
+            stage.update(manifest_path=str(target), manifest_sha256=hashlib.sha256(data).hexdigest(),
+                         manifest_bytes=len(data), gatherer_state="completed",
+                         gatherer_completed_at=time.time())
+    if changes.get("sessionId"):
+        stage["gatherer_session"] = changes.pop("sessionId")
+    if changes.get("gathererSocket"):
+        stage["gatherer_socket"] = changes.pop("gathererSocket")
+    if state:
+        stage["state"] = state
+    _save_run(cache, run, **stage, **changes)
+
+
+def _run_view(row):
+    """One prog_boom_runs row (or Room projection) as the legacy run dictionary this module reads."""
+    detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+    if not detail and row.get("detail_json"):
+        try:
+            detail = json.loads(row["detail_json"])
+        except (TypeError, ValueError):
+            detail = {}
+    if not isinstance(detail, dict):
+        detail = {}
+    configuration = {"model": row.get("config_model"), "effort": row.get("config_effort"),
+                     "policy": row.get("config_policy")}
+    if (row.get("mode") == "tools" and row.get("config_model") == "tools"
+            and row.get("config_effort") == "tools"):
+        configuration = {"mode": "tools", "policy": row.get("config_policy")}
+    view = dict(detail)
+    view.update({
+        "runId": row.get("run_id") or row.get("runId"),
+        "run_id": row.get("run_id") or row.get("runId"),
+        "key": row.get("account_key"),
+        "program": row.get("program_uuid"),
+        "programHandle": row.get("program"),
+        "target": detail.get("target") or row.get("program"),
+        "state": row.get("state"),
+        "kind": row.get("kind"),
+        "mode": detail.get("mode") or row.get("mode"),
+        "hint": detail.get("hint", row.get("hint")),
+        "route": row.get("route"),
+        "refresh": bool(row.get("refresh")),
+        "regather": bool(detail.get("regather")),
+        "reason": detail.get("reason"),
+        "configuration": configuration,
+        "is_standing": bool(row.get("is_standing")),
+        "record_id": row.get("record_id"),
+        "noGeneration": bool(row.get("no_generation")),
+        "quotaRefused": bool(row.get("quota_refused")),
+        "fullOwed": bool(row.get("full_owed") or detail.get("fullOwed")),
+        "ownerPid": row.get("owner_pid"), "ownerStart": row.get("owner_start"),
+        "ownerBootId": row.get("owner_boot_id"),
+        "callerSession": row.get("caller_session"), "callerRuntime": row.get("caller_runtime"),
+        "startedAt": row.get("started_at"), "finishedAt": row.get("finished_at"),
+        "nextAutomaticAt": row.get("retry_eligible_at") if row.get("retry_eligible_at") is not None
+        else detail.get("nextAutomaticAt"),
+        "error": row.get("error_detail"), "errorCode": row.get("error_code"),
+        "failedStage": row.get("failed_stage"),
+        "publicationState": row.get("publication_state"),
+        "gathererState": row.get("gatherer_state"), "writerState": row.get("writer_state"),
+        "sessionId": row.get("gatherer_session"), "manifestPath": row.get("manifest_path"),
+        "gathererSocket": row.get("gatherer_socket"),
+        "generation_path": row.get("generation_path"), "generation_sha256": row.get("generation_sha256"),
+        "keepUnder": detail.get("keepUnder") or detail.get("keep_under") or [],
+        "localPublished": bool(detail.get("localPublished")) or row.get("publication_state") == "published",
+        "markers": detail.get("markers") or [], "usage": detail.get("usage") or {},
+        "retry_eligibility": row.get("retry_eligibility"),
+        "scratch": detail.get("scratch") or detail.get("scratch_dir"),
+    })
+    return view
+
+
+def _run_row(run_id):
+    rows = _store_rows("SELECT * FROM prog_boom_runs WHERE run_id=?", (run_id,))
+    return rows[0] if rows else None
+
+
+def _run_get(cache, run_id):
+    row = _run_row(run_id)
+    return _run_view(row) if row else None
+
+
+def _latest_run(cache, key=None):
+    """The newest real run for the account; seeded fixture receipts (detail fixture) are never a live update."""
+    if key is None:
+        rows = _store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=? "
+                           "ORDER BY started_at DESC, run_id DESC LIMIT 20", (cache.program_uuid,))
+    else:
+        rows = _store_rows("SELECT * FROM prog_boom_runs WHERE program_uuid=? AND account_key=? "
+                           "ORDER BY started_at DESC, run_id DESC LIMIT 20", (cache.program_uuid, key))
+    for row in rows:
+        view = _run_view(row)
+        if not view.get("fixture"):
+            return view
+    return None
+
+
+def _account_entry(cache, row):
+    """One prog_boom_accounts row as the internal account entry the cadence and thread code reads."""
+    from oc_view_cache import is_partial
+    try:
+        detail = json.loads(row.get("detail_json") or "{}")
+    except (TypeError, ValueError):
+        detail = {}
+    if not isinstance(detail, dict):
+        detail = {}
+    entry = {
+        "program": row.get("program") or cache.program_uuid,
+        "hint": row.get("hint"),
+        "mode": detail.get("mode") or ("tools" if row.get("is_standing") == 0 and row.get("hint") else "summary"),
+        "configuration": {"model": row.get("published_model"), "effort": row.get("published_effort"),
+                          "policy": row.get("published_policy")},
+        "deltaCount": int(row.get("delta_count") or 0),
+        "lastFullAt": row.get("last_full_at"),
+        "purposeFingerprint": row.get("purpose_fingerprint"),
+        "record": row.get("record_id"),
+        "recordId": row.get("record_id"),
+        "is_standing": int(row.get("is_standing") or 0),
+        "retry_eligible_at": row.get("retry_eligible_at"),
+        "lastUseAt": row.get("last_used_at"),
+        "attempt": {"state": row.get("last_attempt_state"), "at": row.get("last_attempt_at"),
+                    "nextAutomaticAt": row.get("retry_eligible_at"),
+                    "error": row.get("last_attempt_error"),
+                    "quotaRefused": row.get("last_attempt_state") == "quota_refused",
+                    "failedStage": row.get("last_attempt_failed_stage"),
+                    "errorCode": row.get("last_attempt_error_code")},
+    }
+    if row.get("coverage_detail_json"):
+        try:
+            entry["coverage"] = json.loads(row["coverage_detail_json"])
+        except (TypeError, ValueError):
+            pass
+    for name in ("build", "thread", "asker", "cardPurpose", "investigator", "compactText", "purposeSources",
+                 "reportVersions", "watermark", "manifest", "dependencies", "estimatedTokens", "localPublished",
+                 "previousAt", "standalone", "promptAuthor", "delta", "markers", "readRetries"):
+        if name in detail:
+            entry[name] = detail[name]
+    if detail.get("checked_at") is not None:
+        entry["checked"] = {"at": detail.get("checked_at"), "runId": detail.get("checked_run_id")}
+    if row.get("body_path") and row.get("body_sha256"):
+        try:
+            text = cache.read_body_blob(row["body_path"], row["body_sha256"])
+        except (OSError, ValueError):
+            text = ""
+        meta = detail.get("account_meta") if isinstance(detail.get("account_meta"), dict) else {}
+        account = {key: value for key, value in meta.items() if key not in ("text", "status")}
+        account.update({"status": "ready", "text": text, "at": meta.get("at", row.get("published_at"))})
+        account.update({name: value for name, value in (
+            ("model", row.get("published_model")), ("effort", row.get("published_effort")),
+            ("seconds", row.get("published_seconds"))) if value is not None})
+        entry["account"] = account
+        if row.get("cut_path") and row.get("cut_sha256"):
+            try:
+                entry["cut"] = cache.read_cut_blob(row["cut_path"], row["cut_sha256"])
+            except (OSError, ValueError):
+                pass
+    return entry
+
+
+def _entries(cache):
+    """Every account of the program as internal entries, from read-only SQLite + immutable blobs."""
+    rows = _store_rows("SELECT * FROM prog_boom_accounts WHERE program_uuid=?", (cache.program_uuid,))
+    return {row["account_key"]: _account_entry(cache, row) for row in rows}
+
+
+def _entry(cache, key):
+    row = _store_rows("SELECT * FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
+                      (cache.program_uuid, key))
+    return _account_entry(cache, row[0]) if row else None
+
+
+def _display(cache, key, entries=None):
+    """The requested usable account, else the newest standing/usable fallback, mirroring the retired JSON read."""
+    from oc_view_cache import _fallback, _usable
+    entries = _entries(cache) if entries is None else entries
+    requested = entries.get(key)
+    if _usable(requested):
+        return key, requested
+    fallback = _fallback(entries)
+    return (fallback, entries[fallback]) if fallback is not None else (None, None)
+
+
+def _program_meta(cache, handle=None):
+    """The canonical program record (program string and aliases) through the read-only Room facade."""
+    try:
+        with _room() as room:
+            answer = room.resolve_boom_program(handle or cache.program_uuid)
+    except Exception:  # noqa: BLE001 - identity is optional for display; a missing store is no answer
+        return {}
+    return (answer.get("data") or {}) if answer.get("ok") else {}
+
+
+_BOOM_REGISTERED_SOURCES = frozenset({"aliases", "programs"})
+
+
+def _ensure_program(cache, program):
+    """Resolve the program or register it once (Boom.register_program); returns its display program string.
+
+    Only a `prog_boom_programs`/alias resolution counts as registered: a program that exists only in the Meta
+    index (its resolved `source` names the Meta program table) is registered here with zero Workflowy I/O, so its
+    first request claims normally."""
+    from engine.prog.boom import AliasConflictError, BoomNotMigrated
+    meta = _program_meta(cache)
+    if meta.get("program") and meta.get("source") in _BOOM_REGISTERED_SOURCES:
+        return meta["program"]
+    prog_str = str(meta.get("program") or program)
+    aliases = [str(cache.program_uuid), str(program), prog_str,
+               *[str(a) for a in (meta.get("aliases") or []) if a]]
+    try:
+        with _boom() as boom:
+            boom.register_program(cache.program_uuid, prog_str, aliases=aliases)
+    except BoomNotMigrated:
+        raise
+    except AliasConflictError:
+        # Another program already owns this display handle: this program keeps the UUID as its own string.
+        with _boom() as boom:
+            boom.register_program(cache.program_uuid, str(cache.program_uuid), aliases=[str(cache.program_uuid)])
+        return str(cache.program_uuid)
+    except Exception as error:  # noqa: BLE001 - a concurrent registration of the same identity re-reads the record
+        meta = _program_meta(cache)
+        if meta.get("program") and meta.get("source") in _BOOM_REGISTERED_SOURCES:
+            return meta["program"]
+        raise error
+    return prog_str
+
+
+def _tenures(cache, handle):
+    """Conductor tenures for recent_messages from Program Core (never a stored JSON registry copy)."""
+    try:
+        with _room() as room:
+            answer = room.tenures(f"program:{handle}")
+            items = answer.get("items") or []
+            if items or not answer.get("error"):
+                return items
+            detail = room.program(handle).get("data") or {}
+            return detail.get("tenures") or detail.get("registry") or []
+    except Exception:  # noqa: BLE001 - an unreadable registry is no messages, never a failed display
+        return []
+
+
+def _failure_stage(run):
+    """(failed_stage, error_code) for one uncaught owner error, by the stage the receipt had reached."""
+    state = run.get("state")
+    if state in ("gathering", "gathered"):
+        return "gatherer", "gatherer_error"
+    if state in ("rendering", "summarizing", "generating"):
+        return "writer", "writer_error"
+    if state == "publishing":
+        return "publication", "publication_error"
+    return "owner", "owner_error"
+
+
+def _draft(run):
+    """The run's committed generation draft, verified by its stored SHA-256, or None.
+
+    Both the path and its SHA-256 are required: an uncommitted scratch draft is never a generation."""
+    path = run.get("generation_path")
+    expected_sha = run.get("generation_sha256")
+    if not path or not expected_sha:
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest() != str(expected_sha):
+        return None
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _write_draft(scratch, account, bundle, packet, base):
+    """Atomically write and fsync the scratch draft (never an operational receipt; SQLite holds path + SHA-256)."""
+    path = Path(scratch) / "draft.json"
+    data = (json.dumps({"account": account, "bundle": bundle, "packet": packet, "base": base},
+                       ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        with temp.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return str(path), hashlib.sha256(data).hexdigest()
+
+
 def owner_alive(run):
     from proc_witness import witness_matches
     return witness_matches({"pid": run.get("ownerPid"), "start_ticks": run.get("ownerStart"),
@@ -84,21 +466,18 @@ def owner_alive(run):
 
 def owner_gone(run, *, root=None) -> bool:
     """True only for a receipt that is not terminal and has no running owner: its witness (ownerPid, ownerStart) names
-    no live, non-zombie process, read again under the program lock that request() holds while it records a respawned
-    owner. Nothing finishes such a receipt until a look (request) resumes its owner, so a waiter reports it instead of
-    re-arming forever. Unreadable is never proof: False."""
-    from oc_view_cache import Cache, _process_matches
+    no live, non-zombie process, read again from SQLite. Nothing finishes such a receipt until a look (request)
+    resumes its owner, so a waiter reports it instead of re-arming forever. Unreadable is never proof: False."""
+    from proc_witness import witness_matches
     if not run or run.get("state") in TERMINAL or not run.get("program") or not run.get("runId") or \
-            _process_matches(run.get("ownerPid"), run.get("ownerStart"), run.get("ownerBootId")):
+            witness_matches({"pid": run.get("ownerPid"), "start_ticks": run.get("ownerStart"),
+                             "boot_id": run.get("ownerBootId")}) is True:
         return False
-    try:
-        cache = Cache(run["program"], root=root)
-        with cache.lock():
-            latest = cache.load_run(run["runId"])
-    except OSError:
-        return False
+    latest = _run_get(None, run["runId"])
     return bool(latest) and latest.get("state") not in TERMINAL and \
-        not _process_matches(latest.get("ownerPid"), latest.get("ownerStart"), latest.get("ownerBootId"))
+        witness_matches({"pid": latest.get("ownerPid"), "start_ticks": latest.get("ownerStart"),
+                         "boot_id": latest.get("ownerBootId")}) is not True
+
 
 
 def _normal(handle):
@@ -113,41 +492,76 @@ async def _resolve(handle):
 
 
 def canonical_program(handle, *, root=None, resolve=None):
-    """Join aliases by canonical identity. Known accounts require no daemon probe.
+    """Join aliases by canonical identity from SQLite; only a total local miss probes Workflowy once.
 
-    A first unknown alias needs one identity-only resolve, not an inventory/body
-    read. Full UUIDs and unique directory prefixes are already local identities.
+    `Room.resolve_boom_program` answers every registered alias, program string, UUID and unique hex prefix with zero
+    Workflowy I/O and zero program JSON. A first unknown alias is committed by `Boom.register_program` with the
+    resolved UUID and AP-ID as aliases, so the next look is local. The pre-migration gate raises BoomNotMigrated.
     """
-    from oc_view_cache import Cache, ROOT
-    root = Path(root or ROOT)
-    norm = _normal(handle)
-    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", norm):
-        return norm
-    candidates = []
-    for folder in root.iterdir() if root.exists() else []:
-        if not folder.is_dir() or folder.name.startswith("."):
-            continue
-        meta = load_json(folder / "program.json", {})
-        if norm in {_normal(x) for x in meta.get("aliases") or []} or norm == _normal(meta.get("handle") or ""):
-            return folder.name
-        if re.fullmatch(r"[0-9a-f]{8,32}", norm) and folder.name.startswith(norm):
-            candidates.append(folder.name)
-    if len(candidates) == 1:
-        return candidates[0]
+    from engine.prog.boom import AliasConflictError, BoomNotMigrated
+    try:
+        with _room() as room:
+            answer = room.resolve_boom_program(handle)
+    except BoomNotMigrated:
+        raise
+    except Exception:  # noqa: BLE001 - a missing store is a local miss, then one Workflowy identity read
+        answer = {"ok": False, "error": {"code": "not_found", "message": "no local program identity"}}
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    if answer.get("ok") and data.get("program_uuid"):
+        puuid = str(data["program_uuid"]).lower()
+        if data.get("source") in _BOOM_REGISTERED_SOURCES:
+            return puuid
+        prog_str = str(data.get("program") or handle)
+        aliases = [str(handle), puuid, prog_str, *[str(a) for a in (data.get("aliases") or []) if a]]
+        try:
+            with _boom() as boom:
+                boom.register_program(puuid, prog_str, aliases=aliases)
+        except BoomNotMigrated:
+            raise
+        except AliasConflictError:
+            with _boom() as boom:
+                boom.register_program(puuid, puuid, aliases=[puuid])
+        except Exception:  # noqa: BLE001 - concurrent registration of same UUID re-reads
+            meta = _program_meta_from_handle(puuid)
+            if meta.get("program_uuid") and meta.get("source") in _BOOM_REGISTERED_SOURCES:
+                return str(meta["program_uuid"]).lower()
+            raise
+        return puuid
+    error = answer.get("error") or {}
+    if error.get("code") == "boom_migration_pending":
+        raise BoomNotMigrated(error.get("message") or "Boom SQLite migration pending")
+    if error.get("code") not in (None, "not_found", "invalid_argument", "unknown_coverage"):
+        raise RuntimeError(error.get("message") or "The program's canonical identity could not be read.")
     reply = (resolve or (lambda h: asyncio.run(_resolve(h))))(handle)
     identifier = reply.get("resolved_uuid") or reply.get("uuid")
     if not identifier and len(reply.get("candidates") or []) == 1:
         identifier = reply["candidates"][0].get("uuid")
     if not identifier:
         raise RuntimeError("The program's canonical identity could not be read; its core/card remains available.")
-    cache = Cache(identifier, root=root)
-    with cache.lock():
-        meta = cache.load_program() or {}
-        meta["aliases"] = list(dict.fromkeys([*(meta.get("aliases") or []), str(handle), str(identifier),
-                                            *([reply["ap_id"]] if reply.get("ap_id") else [])]))
-        meta["handle"] = reply.get("ap_id") or meta.get("handle") or str(handle)
-        cache.save_program(meta)
+    identifier = str(identifier).lower()
+    ap_id = reply.get("ap_id")
+    try:
+        with _boom() as boom:
+            boom.register_program(identifier, str(ap_id or handle),
+                                  aliases=[str(handle), identifier, *([str(ap_id)] if ap_id else [])])
+    except BoomNotMigrated:
+        raise
+    except Exception:  # noqa: BLE001 - a concurrent registration of the same identity is already the answer
+        meta = _program_meta_from_handle(handle)
+        if meta.get("program_uuid"):
+            return str(meta["program_uuid"]).lower()
+        raise
     return identifier
+
+
+def _program_meta_from_handle(handle):
+    try:
+        with _room() as room:
+            answer = room.resolve_boom_program(handle)
+    except Exception:  # noqa: BLE001
+        return {}
+    return (answer.get("data") or {}) if answer.get("ok") else {}
+
 
 
 def _purpose(card):
@@ -169,13 +583,6 @@ def _row(data):
     entry = SimpleNamespace(**{k: data.get(k) or ({} if k == "numbers" else [])
                                for k in ("conductors", "members", "leads", "numbers")})
     return SimpleNamespace(**{k: data.get(k) for k in ("handle", "title", "card", "lead", "number")}, entry=entry)
-
-
-def _active(cache, key, configuration, *, no_chinese=False):
-    # A no-Chinese request never joins a build started without the rule: that build may run a Chinese gatherer.
-    return sorted((r for r in cache.runs() if r.get("key") == key and r.get("configuration") == configuration
-                   and r.get("state") not in TERMINAL and (r.get("noChinese") or not no_chinese)),
-                  key=lambda r: r.get("startedAt") or 0, reverse=True)
 
 
 def spawn_owner(cache, run, *, popen=None):
@@ -231,9 +638,9 @@ def asker_of(cache, run, *, identify=None) -> dict:
     kind = "fork" if who.get("fork") else ASKER_KINDS.get(who.get("kind"), who.get("kind"))
     kind = "prompt_author" if run.get("promptAuthor") else kind or ("session" if session else "unknown")
     program = who.get("program") or None
-    meta = cache.load_program() or {}
-    names = {_normal(name) for name in [run.get("target"), run.get("program"), meta.get("handle"),
-                                         *(meta.get("aliases") or [])] if name}
+    meta = _program_meta(cache)
+    names = {_normal(name) for name in [run.get("target"), run.get("programHandle"), run.get("program"),
+                                         meta.get("program"), *(meta.get("aliases") or [])] if name}
     return {"kind": kind, "session": session, "runtime": runtime, "program": program,
             "own": bool(program) and _normal(program) in names}
 
@@ -249,10 +656,8 @@ def _asker_now(cache):
 
 
 def _record_id(run) -> str:
-    """The slim record a run's publication writes: its run id, or ‹run›-N for its Nth publication cycle (a --refresh
-    that arrived mid-build publishes again under the same run), so no answer replaces another's record."""
-    cycle = len(run.get("priorCycles") or []) + 1
-    return run["runId"] if cycle == 1 else f"{run['runId']}-{cycle}"
+    """The permanent slim record a run's publication writes: its own run id (each cycle is its own run)."""
+    return run["runId"]
 
 
 def _join(run, *, prompt_author=False, standalone=False):
@@ -274,144 +679,186 @@ def _join(run, *, prompt_author=False, standalone=False):
     return changed
 
 
-def _failed_entry(cache, run, error, *, quota=False, now=None):
-    now = time.time() if now is None else now
-    entry = cache.load_entry(run["key"]) or {"program": run["program"], "hint": run.get("hint"), "mode": run["mode"]}
-    # Successful provenance and counters are deliberately untouched.
-    entry["attempt"] = {"runId": run["runId"], "state": "failed", "at": now, "nextAutomaticAt": now + 3600,
-                        "error": str(error), "quotaRefused": quota}
-    cache.save_entry(run["key"], entry)
-    return entry["attempt"]
+def _record_cached_operation(cache, *, operation_id, latest, base, key, program, mode,
+                             configuration, no_chinese, hint, answer_agent, research_agent, now):
+    """Durably bind operation_id to an existing cached run in prog_boom_operations before returning."""
+    if not operation_id:
+        return
+    candidates = []
+    if latest and latest.get("runId") and latest.get("state") == "ready":
+        candidates.append(latest["runId"])
+    for k in dict.fromkeys(x for x in (key, (base or {}).get("key") if isinstance(base, dict) else None) if x):
+        rows = _store_rows(
+            "SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid=? AND account_key=?",
+            (cache.program_uuid, k))
+        if rows and rows[0].get("published_run_id"):
+            candidates.append(rows[0]["published_run_id"])
+    if isinstance(base, dict) and base.get("recordId"):
+        candidates.append(base["recordId"])
+    if latest and latest.get("runId"):
+        candidates.append(latest["runId"])
+    target_run_id = next((rid for rid in dict.fromkeys(candidates) if _run_row(rid) is not None), None)
+    if not target_run_id:
+        return
+    with _boom(clock=lambda: now) as boom:
+        boom.record_operation(
+            operation_id, target_run_id, program_uuid=cache.program_uuid, program=program,
+            account_key=key, mode=mode, config_model=configuration["model"],
+            config_effort=configuration["effort"], config_policy=configuration["policy"],
+            no_chinese=bool(no_chinese), hint=hint, answer_agent=answer_agent,
+            research_agent=research_agent, now=now)
+
+
+def _has_recoverable_publish(cache, key, configuration, *, no_chinese=False, refresh=False):
+    """Return the kind of an unpublished completed generation eligible for recover_publish, or None."""
+    sql = (
+        "SELECT kind FROM prog_boom_runs WHERE program_uuid=? AND account_key=? "
+        "AND writer_state='completed' AND publication_state='pending' "
+        "AND generation_sha256 IS NOT NULL AND state IN ('failed','generated','publishing') "
+    )
+    args = [cache.program_uuid, key]
+    if not refresh:
+        sql += "AND config_model=? AND config_effort=? AND config_policy=? AND (no_chinese = 1 OR ? = 0) "
+        args.extend([configuration["model"], configuration["effort"], configuration["policy"],
+                     1 if no_chinese else 0])
+    sql += "ORDER BY started_at DESC, run_id DESC LIMIT 1"
+    rows = _store_rows(sql, tuple(args))
+    return rows[0]["kind"] if rows else None
 
 
 # @beacon[
 #   id=oc-view-run@request,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Claims or joins one local detached run per requested account and writer configuration; the gatherer (the research agent) is stored on the run and does not split that configuration; a no-Chinese request is stored on the run and never joins a build started without the rule; explicit full refresh upgrades unstarted work or leaves a full rebuild owed without cancelling useful work. A question is always a tool run (one asked without tool mode is refused, never a sealed build). A tool run (configuration {mode: tools, policy}) also carries its size's numbers, the answering agent, the helper agent, the check model and the combiner model outside the configuration, so none splits a key; a question asked again goes by question_action on its base (question_base, carried as the run's base): within its hour the stored answer and no run, later an update run (kind delta) whose owner checks the records without a model call, a near-repeat an update on the selector's base, --refresh a full build; a failed key still waits its hour. The caller (its runtime by nearest ancestor and that runtime's session id from its own environment) is the receipt's callerSession, a --prompt-author question also carries promptAuthor, and a caller joining an active question run is recorded on it (joined, humanJoined), so neither its wait nor its provenance is lost; --keep-under targets ride on the receipt (keepUnder), a joiner's appended, for the owner's answer nodes.,
+#   comment=Claims or joins one run in Boom's SQLite authority: durable operation_id dedup (a cached hit binds its operation_id to the existing run through record_operation), the one compatible active run joined (refresh upgrades it to a full rebuild), a cooldown only an explicit refresh bypasses, an unpublished completed generation detected before the no-op return and resumed by claim_run as recover_publish, and a new launching run whose account exists in the same transaction. The gatherer, the no-Chinese rule, the tool size and the earlier-answer base ride on the run's non-controlling detail; a question asked again goes by question_action on its base, and --keep-under/joiner provenance merge on join. The owner witness attaches typed through Boom.attach_owner (replace_dead only on a recover_publish claim). No JSON receipt is written.,
 # ]
 def request(cache, *, key, configuration, row, hint=None, mode="summary", refresh=False, probe=None,
             json_mode=False, now=None, start=None, check_unknown=False, research_agent=None, thread=None,
             standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None, check_model=None,
-            combiner_model=None, prompt_author=False, keep_under=None, base=None):
-    """Only claims and small receipts here; expensive observation and admission belong to the owner.
-    `thread` is a follow-up's selection (follow_up), carried on the receipt for the owner to attach;
+            combiner_model=None, prompt_author=False, keep_under=None, base=None, operation_id=None):
+    """Claim, join, recover or cool down one SQLite run; no expensive observation happens here.
+
+    `thread` is a follow-up's selection (follow_up), carried on the run for the owner to attach;
     `standalone` (a legacy --standalone receipt's, on --wait-on) is carried for the stored entry and --wait-on;
     `no_chinese` (the no-Chinese rule) is carried for the owner's gatherer and --wait-on;
     `prompt_author` (--prompt-author) is carried as "promptAuthor" for the stored entry, the briefs and --wait-on;
-    `keep_under` (--keep-under) goes on the receipt's keepUnder, a joiner's appended (_keep_under), for the owner
-    to write the answer node under at publication.
-    The caller, from its own environment (_caller_now), is the receipt's callerRuntime and callerSession; a caller
+    `keep_under` (--keep-under) goes on the run's keepUnder, a joiner's appended (_keep_under), for the owner to
+    write the answer node under at publication; `operation_id` is Boom's durable dedup identity for one request.
+    The caller, from its own environment (_caller_now), is the run's callerRuntime and callerSession; a caller
     joining an active run is recorded on it (_join), so its provenance and its wait are never lost.
 
     Tool mode (`tools`: the size's tool_numbers; mode "tools"): the run also carries "tools", "answerAgent",
-    "helperAgent", "checkModel" and "combinerModel" (each as requested, None for its default), none of them in
-    `configuration`. `base` (question_base: the earlier answer this question builds on) decides by question_action
-    ([ap:NO3P6I] §1.8): the same words within their hour start no run; older, or a near-repeat, start an update run
-    (kind "delta", the base on the receipt as "base") whose owner checks the records and then reuses the stored answer,
-    builds the delta or a full build; no base, or `refresh`, a full build (a swept answer to these words, or the stored
-    one on --refresh, rides on the receipt to be attached as related). A failed key still waits its hour.
-    A question is always a tool run: one without tool mode is a ValueError, never a sealed build."""
-    from oc_view_cache import _usable, choose_action, effective_hint, question_action
+    "helperAgent", "checkModel" and "combinerModel", none of them in `configuration`. `base` (question_base: the
+    earlier answer this question builds on) decides by question_action ([ap:NO3P6I] §1.8): the same words within
+    their hour start no run; older, or a near-repeat, start an update run (kind "delta") whose owner checks the
+    records and then reuses the stored answer, builds the delta or a full build; no base, or `refresh`, a full build.
+    A failed key still waits its hour. A question is always a tool run: one without tool mode is a ValueError."""
+    from oc_view_cache import POLICY, SCRATCH, choose_action, effective_hint, question_action, tool_numbers
     now = time.time() if now is None else now
+    configuration = configuration or {}
     if effective_hint(hint) is not None and not (tools or mode == "tools"):
         raise ValueError("a question is answered in tool mode: request it with tools (observe does)")
-    with cache.lock():
-        active = _active(cache, key, configuration, no_chinese=no_chinese)
-        if active:
-            run = active[0]
-            joined = hint is not None and _join(run, prompt_author=prompt_author, standalone=standalone)
-            if (hint is not None and _keep_under(run, keep_under)) or joined:
-                cache.save_run(run["runId"], run)
-            if refresh:
-                if run.get("kind") != "full" or not run.get("regather"):
-                    if run.get("state") == "launching":
-                        run.update(kind="full", regather=True, refresh=True)
-                    else:
-                        run["fullOwed"] = True
-                cache.save_run(run["runId"], run)
-            if not owner_alive(run):
-                # The lifetime flock in owner() is the final admission proof;
-                # resuming this same receipt reconciles publication, never a new answer.
-                try:
-                    pid, witness = (start or spawn_owner)(cache, run)
-                    run.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
-                    cache.save_run(run["runId"], run)
-                except OSError as error:
-                    run["warning"] = f"Owner restart unconfirmed: {error}"
-            return run
-        entry = cache.load_entry(key)
-        # A storage failure can leave a failed receipt without its entry update.
-        latest = max((r for r in cache.runs() if r.get("key") == key),
-                     key=lambda r: r.get("startedAt") or 0, default=None)
-        retained = Path((latest or {}).get("scratch") or cache.directory / ".absent") / "generation.json"
-        if latest and latest.get("state") == "failed" and not latest.get("localPublished") and retained.is_file():
-            # Reconcile an already generated answer locally. This is not
-            # another generation attempt and does not spend quota in the
-            # failed-attempt hour.
-            latest.update(state="publishing", error=None, fullOwed=bool(refresh))
-            cache.save_run(latest["runId"], latest)
-            pid, witness = (start or spawn_owner)(cache, latest)
-            latest.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
-            cache.save_run(latest["runId"], latest)
-            return latest
-        tool = bool(tools) or mode == "tools"
-        if latest and latest.get("state") == "failed" and latest.get("nextAutomaticAt", 0) > now:
-            entry = {**(entry or {}), "attempt": {"state": "failed", "at": latest.get("finishedAt"),
-                                                 "nextAutomaticAt": latest["nextAutomaticAt"], "error": latest.get("error")}}
-        decided = question_action(base, refresh=refresh, now=now) if tool and hint is not None else None
-        waiting = (entry or {}).get("attempt", {}).get("state") == "failed" and \
-            ((entry or {}).get("attempt") or {}).get("nextAutomaticAt", 0) > now
-        if decided and decided["kind"] is None:
-            return latest  # the stored answer, within its hour ([ap:NO3P6I] §1.8)
-        if decided and decided["kind"] == "delta" and not waiting:
-            # An update on the base: the owner checks the program's records against its cut without a model call.
-            action = {"kind": "delta", "regather": False, "reason": decided["reason"]}
-        else:
-            action = choose_action(entry, configuration, probe=probe, refresh=refresh, now=now)
-            if decided and action.get("kind") and not refresh:
-                action["reason"] = decided["reason"]
-        attempt = (entry or {}).get("attempt") or {}
-        retrying = bool(attempt.get("nextAutomaticAt", 0) and attempt["nextAutomaticAt"] > now)
-        if not action.get("kind") and check_unknown and not retrying and (probe or {}).get("changed") is None:
-            # Unknown metadata must not hold a useful account hostage. This is
-            # a source check, not permission for an hourly account rewrite.
-            action = {"kind": "probe", "regather": False, "reason": "Known account shown immediately; checking program metadata in the background."}
-        if not action.get("kind"):
-            return latest
-        identifier = latest["runId"] if action["kind"] == "probe" and latest and latest.get("noGeneration") else uuid.uuid4().hex
-        run = {"schema_version": 1, "runId": identifier, "program": cache.directory.name,
-               "target": row["handle"], "title": row.get("title"), "key": key, "hint": hint, "mode": mode,
-               "configuration": configuration, "kind": action["kind"], "regather": action.get("regather", False),
-               "reason": action.get("reason"), "refresh": bool(refresh), "state": "launching", "row": row,
-               "startedAt": now, "finishedAt": None, "result": None, "markers": [], "sessionId": None,
-               "usage": {}, "error": None, "nextAutomaticAt": None, "json": json_mode,
-               "researchAgent": research_agent,
-               "previousAt": ((entry or {}).get("account") or {}).get("at"),
-               **({"thread": thread} if thread else {}), **({"standalone": True} if standalone else {}),
-               **({"noChinese": True} if no_chinese else {}),
-               **({"promptAuthor": True} if prompt_author and hint is not None else {}),
-               # The earlier answer this question builds on (question_base): a delta's base, else attached as related.
-               **({"base": dict(base)} if tool and isinstance(base, dict) and (base.get("usable") or base.get("recordId"))
-                  else {})}
-        if hint is not None:
-            _keep_under(run, keep_under)
-        if tool:
-            from oc_view_cache import tool_numbers
-            run.update(mode="tools", tools=tools if isinstance(tools, dict) else tool_numbers(None), answerAgent=answer_agent,
-                       helperAgent=helper_agent, checkModel=check_model, combinerModel=combiner_model)
-        run["callerRuntime"], run["callerSession"] = _caller_now()
-        cache.save_run(identifier, run)
+    tool = bool(tools) or mode == "tools"
+    if tool:
+        tools = tools if isinstance(tools, dict) else tool_numbers(None)
+        mode = "tools"
+        configuration = {"model": str(configuration.get("model") or "tools"),
+                         "effort": str(configuration.get("effort") or "tools"),
+                         "policy": str(configuration.get("policy") or POLICY)}
+    program = _ensure_program(cache, row["handle"])
+    entry = _entry(cache, key) or {}
+    latest = _latest_run(cache, key)
+    decided = question_action(base, refresh=refresh, now=now) if tool and hint is not None else None
+    attempt = entry.get("attempt") or {}
+    waiting = attempt.get("state") in ("failed", "quota_refused") and (attempt.get("nextAutomaticAt") or 0) > now
+    if decided and decided["kind"] is None:
+        _record_cached_operation(
+            cache, operation_id=operation_id, latest=latest, base=base, key=key, program=program,
+            mode=mode, configuration=configuration, no_chinese=no_chinese, hint=hint,
+            answer_agent=answer_agent, research_agent=research_agent, now=now)
+        return latest
+    if decided and decided["kind"] == "delta" and not waiting:
+        action = {"kind": "delta", "regather": False, "reason": decided["reason"]}
+    else:
+        action = choose_action(entry, configuration, probe=probe, refresh=refresh, now=now)
+        if decided and action.get("kind") and not refresh:
+            action["reason"] = decided["reason"]
+    retrying = bool(attempt.get("nextAutomaticAt", 0) and attempt["nextAutomaticAt"] > now)
+    if not action.get("kind") and check_unknown and not retrying and (probe or {}).get("changed") is None:
+        action = {"kind": "probe", "regather": False,
+                  "reason": "Known account shown immediately; checking program metadata in the background."}
+    if not action.get("kind"):
+        recover_kind = _has_recoverable_publish(
+            cache, key, configuration, no_chinese=bool(no_chinese), refresh=bool(refresh))
+        if recover_kind:
+            action = {"kind": recover_kind, "regather": False,
+                      "reason": "Recovering retained unpublished generation."}
+    if not action.get("kind"):
+        _record_cached_operation(
+            cache, operation_id=operation_id, latest=latest, base=base, key=key, program=program,
+            mode=mode, configuration=configuration, no_chinese=no_chinese, hint=hint,
+            answer_agent=answer_agent, research_agent=research_agent, now=now)
+        return latest
+    identifier = uuid.uuid4().hex
+    scratch = Path(getattr(cache, "scratch", SCRATCH)) / identifier
+    detail = {"target": row["handle"], "title": row.get("title"), "row": row, "json": json_mode,
+              "researchAgent": research_agent, "hint": hint, "mode": mode, "kind": action["kind"],
+              "regather": action.get("regather", False), "reason": action.get("reason"),
+              "refresh": bool(refresh), "scratch": str(scratch), "scratch_dir": str(scratch),
+              "previousAt": (entry.get("account") or {}).get("at")}
+    if thread:
+        detail["thread"] = thread
+    if standalone:
+        detail["standalone"] = True
+    if no_chinese:
+        detail["noChinese"] = True
+    if prompt_author and hint is not None:
+        detail["promptAuthor"] = True
+    if tool:
+        detail.update({"tools": tools, "answerAgent": answer_agent, "helperAgent": helper_agent,
+                       "checkModel": check_model, "combinerModel": combiner_model})
+    if tool and isinstance(base, dict) and (base.get("usable") or base.get("recordId")):
+        detail["base"] = dict(base)
+    if hint is not None:
+        _keep_under(detail, keep_under)
+    caller_runtime, caller_session = _caller_now()
+    with _boom(clock=lambda: now) as boom:
+        claimed = boom.claim_run(
+            program_uuid=cache.program_uuid, program=program, account_key=key, is_standing=not tool,
+            mode=mode, kind=action["kind"], config_model=configuration["model"],
+            config_effort=configuration["effort"], config_policy=configuration["policy"],
+            no_chinese=bool(no_chinese), refresh=bool(refresh), hint=hint,
+            answer_agent=answer_agent, research_agent=research_agent, operation_id=operation_id,
+            caller_session=caller_session, caller_runtime=caller_runtime, detail=detail,
+            run_id=identifier, now=now)
+        if claimed.get("action") == "cooldown":
+            return None
+        run = _run_view(claimed.get("run")) if claimed.get("run") else {}
+        if claimed.get("action") == "joined":
+            if hint is not None:
+                _join(run, prompt_author=prompt_author, standalone=standalone)
+                _keep_under(run, keep_under)
+                merge = {name: run.get(name) for name in ("joined", "humanJoined", "keepUnder")
+                         if run.get(name) not in (None, [], False)}
+                if merge:
+                    boom.claim_run(program_uuid=cache.program_uuid, program=program, account_key=key,
+                                   is_standing=not tool, mode=mode, kind=action["kind"],
+                                   config_model=configuration["model"],
+                                   config_effort=configuration["effort"],
+                                   config_policy=configuration["policy"], no_chinese=bool(no_chinese),
+                                   refresh=bool(refresh), hint=hint, answer_agent=answer_agent,
+                                   research_agent=research_agent, detail=merge, now=now)
+            return _run_get(cache, run.get("runId")) or run
+        is_recovery = claimed.get("action") == "recover_publish"
         try:
             pid, witness = (start or spawn_owner)(cache, run)
-            run = cache.load_run(identifier) or run
-            run.update(ownerPid=pid, ownerStart=witness, ownerBootId=_boot_id())
-            cache.save_run(identifier, run)
+            if pid is not None and witness is not None:
+                boom.attach_owner(run["runId"], int(pid), str(witness), _boot_id(),
+                                  replace_dead=is_recovery, now=now)
         except OSError as error:
-            run.update(state="failed", finishedAt=now, error=f"Background owner did not start: {error}", nextAutomaticAt=now + 3600)
-            _failed_entry(cache, run, run["error"], now=now)
-            cache.save_run(identifier, run)
-        return run
+            boom.record_failure(run["runId"], failed_stage="launch", error_code="owner_spawn_failed",
+                                error_detail=str(error), set_cooldown=True, now=now)
+    return _run_get(cache, run.get("runId")) or run
 
 
 def update_wire(run, *, json_mode=False):
@@ -428,7 +875,10 @@ def update_wire(run, *, json_mode=False):
             "startedAt": wire_time(run.get("startedAt"), seconds=True),
             "finishedAt": wire_time(run.get("finishedAt"), seconds=True),
             "nextAutomaticAt": wire_time(run.get("nextAutomaticAt"), seconds=True),
-            "doorbell": doorbell, "usage": run.get("usage") or {}, "error": run.get("error")}
+            "doorbell": doorbell, "usage": run.get("usage") or {}, "error": run.get("error"),
+            "failedStage": run.get("failedStage"), "errorCode": run.get("errorCode"),
+            "gathererState": run.get("gathererState"), "writerState": run.get("writerState"),
+            "publicationState": run.get("publicationState")}
     if run.get("readRetries"):  # lost Workflowy replies the owner re-sent (_watch_replies); absent otherwise
         wire["readRetries"] = [{**retry, "sentAt": wire_time(retry.get("sentAt"), seconds=True),
                                 "lostAt": wire_time(retry.get("lostAt"), seconds=True)}
@@ -474,7 +924,7 @@ def follow_up(cache, hint, *, title=None, now=None, combiner=None, combiner_mode
     hint = effective_hint(hint)
     if hint is None:
         return None
-    candidates = earlier_questions(cache.entries(), hint)
+    candidates = earlier_questions(_entries(cache), hint)
     if not candidates:
         return None
     words, seen = account_key(cache.directory.name, hint) + "|tools", [row["key"] for row in candidates]
@@ -564,7 +1014,7 @@ def offer_thread(cache, run):
         return None
     folder = Path(run["scratch"]) / "earlier"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    entries, offered, rows = cache.entries(), [], []
+    entries, offered, rows = _entries(cache), [], []
     for row in candidates:
         entry = entries.get(row["key"])
         if not _usable(entry):
@@ -643,7 +1093,7 @@ def question_base(cache, key, hint, thread, *, entries=None) -> dict | None:
     hint = effective_hint(hint)
     if hint is None:
         return None
-    entries = cache.entries() if entries is None else entries
+    entries = _entries(cache) if entries is None else entries
     thread = thread if isinstance(thread, dict) and not thread.get("error") else {}
 
     def row(found_key, entry, same):
@@ -690,12 +1140,13 @@ def _same_words(entries, hint):
 #   id=oc-view-run@observe,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Serve the requested account or its labelled stand-in and native messages before quota. Preserve standing cadence and tool-question threads deltas asker and publication provenance. Carry explicit agent requests and the no-Chinese rule unchanged to the owner, which resolves ladders once before spending; a default never becomes a false explicit override here.,
+#   comment=Serve the requested account or its labelled stand-in and native messages before quota, reading every account from the SQLite projection and Conductor tenures from Room.tenures/Program Core. Preserve standing cadence and tool-question threads deltas asker and publication provenance, add the exact retryEligibility projection, and carry explicit agent requests and the no-Chinese rule unchanged to the owner; an unconditional read-path touch/sweep is gone (only a debounced non-standing Boom.touch).,
 # ]
 def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=False, json_mode=False,
             cache=None, now=None, probe=None, start=None, live_reader=None, marker=None, research_agent=None,
             combiner=None, standalone=False, no_chinese=False, tools=None, answer_agent=None, helper_agent=None,
-            check_model=None, combiner_model=None, collected=None, prompt_author=False, keep_under=None, keeper=None):
+            check_model=None, combiner_model=None, collected=None, prompt_author=False, keep_under=None, keeper=None,
+            operation_id=None):
     """Foreground account observation. No gathering, research agent or account writer is called here; a
     question may make one small follow-up selector call (follow_up) when earlier questions changed.
     `mode` is the request, "summary" or "tools" (anything else reads as "summary"); it is recorded, never keyed.
@@ -722,7 +1173,7 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
     it carries UNCHANGED_LINE. While a new answer builds, a near-repeat's base answer is shown, labelled, else the
     ordinary answer to the same words, else the standing account, else nothing but the building line, never an
     unrelated question's answer. `model` and `effort` (the sealed writer's) play no part in a tool run."""
-    from oc_view_cache import Cache, POLICY, account_key, cache_sweep, effective_hint, newest_standing, tool_numbers
+    from oc_view_cache import Cache, POLICY, account_key, effective_hint, newest_standing, tool_numbers
     from oc_view_research import company_facing
     from oc_view_story import recent_messages
     from oc_view_summary import summary_result
@@ -759,34 +1210,34 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
         key = account_key(cache.directory.name, None)
         configuration = {"model": model, "effort": effort, "policy": POLICY}
     stored = base if base and base["sameWords"] and base["usable"] else None  # the stored answer to these words
-    requested = cache.load_entry(key)
-    displayed_key, displayed = cache.display(key)
+    entries = _entries(cache)
+    requested = entries.get(key)
+    displayed_key, displayed = _display(cache, key, entries)
     if stored and stored["key"] != key:
         # The same words' stored answer under another thread's key whose attachments are all still attached.
-        displayed_key, displayed = stored["key"], cache.load_entry(stored["key"])
+        displayed_key, displayed = stored["key"], entries.get(stored["key"])
     elif tool and displayed_key != key:
         # While the tool answer builds: a near-repeat's base answer, else the ordinary answer to these same words, else
         # the standing account, else no stand-in at all (only the building line): never an unrelated question's answer.
-        entries = cache.entries()
         stand_in = newest_standing(entries)
         near = (base["key"], entries.get(base["key"])) if base and not base["sameWords"] and base["usable"] else None
         displayed_key, displayed = near if near and near[1] else _same_words(entries, hint) or (
             (stand_in, entries[stand_in]) if stand_in else (None, None))
-    meta = cache.load_program() or {}
-    live = (live_reader or recent_messages)(row, registry=meta.get("registry"), now=now,
+    live = (live_reader or recent_messages)(row, registry=_tenures(cache, row.handle), now=now,
                                            since_account=((displayed or {}).get("account") or {}).get("at"))
     purpose_changed = bool(requested and requested.get("cardPurpose") is not None and
                            requested["cardPurpose"] != _purpose(getattr(row, "card", None)))
     probe = {**(probe or {}), "changed": (probe or {}).get("changed"),
              "purposeChanged": purpose_changed or (probe or {}).get("purposeChanged", False)}
     receipt = (collected or {}).get(cache.directory.name) if not tool else None
-    run = cache.load_run(receipt) if receipt else None
+    run = _run_get(cache, receipt) if receipt else None
     if not run or run.get("key") != key:
         run = request(cache, key=key, configuration=configuration, row=_row_data(row, window), hint=hint, mode=mode,
                       refresh=refresh, probe=probe, json_mode=json_mode, now=now, start=start,
                       check_unknown=probe.get("changed") is None, research_agent=research_agent,
                       thread=carried, standalone=standalone, no_chinese=no_chinese, **authored,
                       **({"keep_under": keep_under} if keep_under and hint is not None else {}),
+                      operation_id=operation_id,
                       **({"tools": tools, "answer_agent": answer_agent, "helper_agent": helper_agent,
                           "check_model": check_model, "combiner_model": combiner_model, "base": base} if tool else {}))
     # Start ordinary work first. Optional text notification is never its dependency.
@@ -891,6 +1342,13 @@ def observe(row, window, *, model, effort, hint=None, mode="summary", refresh=Fa
                          "gatheringAt": packet.get("gatheredAt"), "gatheringAction": (run or {}).get("gatheringAction")})
     cache.touch(displayed_key, now=now, claim=own and hint is not None and not standalone,
                 human=own and hint is not None and not standalone and not prompt_author)
+    retry_at = (displayed or {}).get("retry_eligible_at")
+    result["retryEligibility"] = {
+        "automatic_eligible": retry_at is None or now >= retry_at,
+        "retry_eligible_at": retry_at,
+        "failed_cooldown_active": retry_at is not None and now < retry_at,
+        "explicit_refresh_allowed": True,
+    }
     return result
 
 
@@ -1027,7 +1485,7 @@ def attach_marker(cache, run, *, capture=None):
     """Best-effort ordinary text stub, never an account copy or a prerequisite for local success."""
     # One notification claim prevents simultaneous text callers creating duplicates.
     with cache.lock("marker-" + run["runId"]):
-        run = cache.load_run(run["runId"]) or run
+        run = _run_get(cache, run["runId"]) or run
         if run.get("markers"):
             return run
         async def attach():
@@ -1038,16 +1496,16 @@ def attach_marker(cache, run, *, capture=None):
         try:
             handle = (capture or (lambda: asyncio.run(attach())))()
             with cache.lock():
-                run = cache.load_run(run["runId"]) or run
+                run = _run_get(cache, run["runId"]) or run
                 run["markers"] = [handle]
-                cache.save_run(run["runId"], run)
+                _stage(cache, run, markers=[handle])
             if run.get("state") in TERMINAL:
                 asyncio.run(complete_markers(cache, run))
         except Exception as error:
             with cache.lock():
-                run = cache.load_run(run["runId"]) or run
+                run = _run_get(cache, run["runId"]) or run
                 run["warning"] = f"Text wait marker unavailable ({error}); rerun view to poll the local update."
-                cache.save_run(run["runId"], run)
+                _stage(cache, run, warning=run["warning"])
         return run
 
 
@@ -1070,9 +1528,10 @@ async def complete_markers(cache, run, *, wf=None):
             warnings.append(f"Wait marker {marker} completion unconfirmed ({error}); local account readiness is unchanged.")
     if warnings:
         with cache.lock():
-            latest = cache.load_run(run["runId"]) or run
+            latest = _run_get(cache, run["runId"]) or run
             latest["warning"] = " ".join(warnings)
-            cache.save_run(run["runId"], latest)
+            _stage(cache, latest, warning=latest["warning"])
+            run["warning"] = latest["warning"]
 
 
 def _publish_question(cache, run, entry):
@@ -1125,7 +1584,7 @@ async def keep_answer(cache, record_id, parents, *, wf, folder=None) -> list[dic
             return [{"parent": parent, "ap": None, "ok": False,
                      "line": f"⚠️ No stored answer for run {record_id}: no answer node under {parent}."}
                     for parent in parents]
-        program = (cache.load_program() or {}).get("handle") or record.get("program")
+        program = (_program_meta(cache) or {}).get("handle") or record.get("program")
         for parent in dict.fromkeys(parents):
             known = next((row for row in record["nodes"] if isinstance(row, dict)
                           and _normal(row.get("parent") or "") == _normal(parent) and row.get("ap")), None)
@@ -1182,7 +1641,7 @@ async def _answer_nodes(cache, run, wf, *, only_new=False, record=None):
     ready) writes only targets a late joiner added. `record` is the slim record to keep when it is not this run's own
     (a check that found nothing changed keeps the stored answer's). Rows go on the receipt (answerNodes); a failure is
     a warning."""
-    latest = cache.load_run(run["runId"]) or run
+    latest = _run_get(cache, run["runId"]) or run
     parents = list(latest.get("keepUnder") or []) or ([latest["answerSocket"]] if latest.get("answerSocket") else [])
     record_id = record or _record_id(latest)
     if only_new:
@@ -1224,17 +1683,7 @@ def writer_slot(root, *, sleep=time.sleep):
             os.close(held)
 
 
-def _save_run(cache, run, **changes):
-    """Merge short receipt updates so a concurrent refresh/marker attachment is not lost."""
-    with cache.lock():
-        latest = cache.load_run(run["runId"]) or run
-        latest.update(changes)
-        cache.save_run(run["runId"], latest)
-    run.clear()
-    run.update(latest)
-
-
-READ_RETRIES_KEPT = 50  # the newest lost replies kept on a receipt; each normally follows an hour of silence
+READ_RETRIES_KEPT = 50  # the newest lost replies kept on a run; each normally follows an hour of silence
 
 
 def _watch_replies(wf, cache, run):
@@ -1334,11 +1783,28 @@ def _entry_after(run, previous, account, bundle, base=None):
     return entry
 
 
+def _entry_detail(entry):
+    """The non-column part of one account entry, stored verbatim in prog_boom_accounts.detail_json."""
+    account = dict(entry.get("account") or {})
+    account.pop("text", None)
+    patch = {"account_meta": account}
+    for name in ("build", "thread", "asker", "standalone", "promptAuthor", "cardPurpose", "investigator",
+                 "compactText", "purposeSources", "reportVersions", "watermark", "manifest", "dependencies",
+                 "estimatedTokens", "delta", "previousAt", "mode", "hint"):
+        if name in entry:
+            patch[name] = entry[name]
+    checked = entry.get("checked")
+    if isinstance(checked, dict):
+        patch["checked_at"] = checked.get("at")
+        patch["checked_run_id"] = checked.get("runId")
+    return patch
+
+
 # @beacon[
 #   id=oc-view-run@owner,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=The recoverable detached owner supplies the sealed standing writer and its bound quota check only for actual new work. A question keeps the host-routed answerer. The fresh-socket client, failed-attempt hour, local publication and wait markers are unchanged; every lost Workflowy reply its client re-sends is recorded on the receipt (readRetries, _watch_replies) for oc.sh view.,
+#   comment=The recoverable detached owner loads its run from SQLite (Room projection), supplies the sealed standing writer and its bound quota check only for actual new work, keeps the host-routed answerer for a question, admits one incarnation through the run lock, attaches its typed owner witness through Boom.attach_owner(replace_dead=True) (never detail_json), and records every uncaught failure through Boom.record_failure with its typed stage; the fresh-socket client, wait markers and lost-reply log remain, and no disk sweep runs here.,
 # ]
 async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=None, quota=None, clock=time.time,
                 answerer=None, sources=None):
@@ -1353,43 +1819,48 @@ async def owner(cache, run_id, *, wf=None, gather=None, researcher=None, writer=
     keep-alive closure during research/writer waits without resending effects.
     A stopped gatherer or model return is not publication readiness.
     """
-    from oc_view_cache import SCRATCH, choose_action, cache_sweep
+    from oc_view_cache import SCRATCH
     from oc_view_story import gather_program, current_material
     from oc_view_summary import build_prompt, quota_check
-    run = cache.load_run(run_id)
+    run = _run_get(cache, run_id)
     if not run or run.get("state") in TERMINAL:
         return run
     try:
         with cache.lock("run-" + run_id, blocking=False):
-            with cache.lock("key-" + run["key"]):
-                _save_run(cache, run, ownerPid=os.getpid(), ownerStart=process_start(os.getpid()),
-                          ownerBootId=_boot_id())
-                scratch = Path(run.get("scratch") or Path(getattr(cache, "scratch", SCRATCH)) / run_id)
-                scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
-                _save_run(cache, run, scratch=str(scratch))
-                write_json(scratch / "run.json", {k: run.get(k) for k in ("runId", "program", "ownerPid", "ownerStart", "state")})
-                if wf is None:
-                    from oc_seal import SealClient
-                    async with SealClient() as client:
-                        return await _execute(cache, run, _watch_replies(client, cache, run), gather or gather_program,
-                                              researcher, writer, quota or quota_check, current_material, build_prompt,
-                                              clock, answerer=answerer, sources=sources, bind_quota=quota is None)
-                return await _execute(cache, run, _watch_replies(wf, cache, run), gather or gather_program, researcher, writer,
-                                      quota or quota_check, current_material, build_prompt, clock,
-                                      answerer=answerer, sources=sources, bind_quota=quota is None)
+            pid_now = os.getpid()
+            start_now = process_start(pid_now)
+            boot_now = _boot_id()
+            if start_now is not None and boot_now is not None:
+                with _boom(clock=clock) as boom:
+                    attached = boom.attach_owner(
+                        run_id, pid_now, start_now, boot_now, replace_dead=True, now=clock())
+                if attached.get("applied"):
+                    run["ownerPid"], run["ownerStart"], run["ownerBootId"] = pid_now, start_now, boot_now
+            scratch = Path(run.get("scratch") or Path(getattr(cache, "scratch", SCRATCH)) / run_id)
+            scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _stage(cache, run, clock=clock, scratch=str(scratch))
+            if wf is None:
+                from oc_seal import SealClient
+                async with SealClient() as client:
+                    return await _execute(cache, run, _watch_replies(client, cache, run), gather or gather_program,
+                                          researcher, writer, quota or quota_check, current_material, build_prompt,
+                                          clock, answerer=answerer, sources=sources, bind_quota=quota is None)
+            return await _execute(cache, run, _watch_replies(wf, cache, run), gather or gather_program, researcher, writer,
+                                  quota or quota_check, current_material, build_prompt, clock,
+                                  answerer=answerer, sources=sources, bind_quota=quota is None)
     except BlockingIOError:
-        return cache.load_run(run_id)  # Another incarnation already owns this same receipt.
+        return _run_get(cache, run_id)  # Another incarnation already owns this same run.
     except Exception as error:
-        _save_run(cache, run, state="failed", finishedAt=clock(), error=str(error), nextAutomaticAt=clock() + 3600)
+        stage, code = _failure_stage(run)
         try:
-            with cache.lock():
-                _failed_entry(cache, run, str(error), now=clock())
-        except OSError as storage:
-            _save_run(cache, run, warning=f"Account failure receipt could not be saved: {storage}")
+            with _boom(clock=clock) as boom:
+                boom.record_failure(run_id, failed_stage=stage, error_code=code, error_detail=str(error),
+                                    set_cooldown=True, quota_refused=bool(run.get("quotaRefused")), now=clock())
+        except Exception as storage:  # noqa: BLE001 - the original failure still returns to the caller
+            run["warning"] = f"Account failure receipt could not be saved: {storage}"
         await complete_markers(cache, run, wf=wf)
-        return run
-    finally:
-        cache_sweep(root=cache.directory.parent, scratch=getattr(cache, "scratch", None), now=clock())
+        return _run_get(cache, run_id) or run
+
 
 
 async def _purpose_probe(wf, run, previous, metadata):
@@ -1479,8 +1950,13 @@ def _research_cut(bundle, selected, previous, *, changes=None):
 
 
 def _no_generation(cache, run, scratch, reason, clock, **extra):
-    _save_run(cache, run, state="ready", finishedAt=clock(), noGeneration=True, reason=reason, **extra)
-    shutil.rmtree(scratch)
+    """Terminal clean no-generation outcome through Boom.finish_no_generation (ready + not_needed)."""
+    checked_at = extra.pop("checkedAt", None)
+    with _boom(clock=clock) as boom:
+        boom.finish_no_generation(run["runId"], reason=reason, checked_at=checked_at,
+                                  detail_patch=extra or None, now=clock())
+    run.update(state="ready", noGeneration=True, publicationState="not_needed", finishedAt=clock(), reason=reason, **extra)
+    shutil.rmtree(scratch, ignore_errors=True)
     return run
 
 
@@ -1838,7 +2314,7 @@ async def _generation_marker(cache, run, wf):
     if not run.get("json") and not run.get("markers"):
         try:
             with cache.lock("marker-" + run["runId"]):
-                latest = cache.load_run(run["runId"]) or run
+                latest = _run_get(cache, run["runId"]) or run
                 if not latest.get("markers"):
                     handle = await _capture(wf, run)
                     _save_run(cache, run, markers=[handle])
@@ -1872,7 +2348,7 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
         packet, base, prompt = frozen["packet"], frozen["base"], prompt_path.read_text(encoding="utf-8")
         _save_run(cache, run, resumeAnswer=True)
     else:
-        base = cache.load_entry(info.get("key")) if info.get("key") else None
+        base = _entry(cache, info.get("key")) if info.get("key") else None
         why = question_full_reason(base, refresh=run.get("refresh"), numbers=numbers)
         if why:
             _save_run(cache, run, kind="full", reason=why, fullBecause=why)
@@ -1884,12 +2360,10 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
         _save_run(cache, run, observedCut=packet.get("cut"), deltaChanged=changes.get("changed"))
         if info.get("sameWords") and changes.get("changed") is False:
             # Row 3: nothing in the program's records changed since the stored answer: no model call. The stored
-            # answer is marked checked (question_base reads it) and kept under the asker's --keep-under targets.
+            # answer is marked checked by finish_no_generation's account stamp (question_base reads it) and kept
+            # under the asker's --keep-under targets.
             now = clock()
-            with cache.lock():
-                stored = cache.load_entry(info["key"])
-                if _usable(stored):
-                    cache.save_entry(info["key"], {**stored, "checked": {"at": now, "runId": run["runId"]}})
+            stored = _entry(cache, info["key"])
             if run.get("keepUnder"):
                 record = record_id(info["key"], stored or base)
                 if cache.load_question(record) is None:
@@ -1915,7 +2389,7 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
         record = cache.load_question(record_id(info["key"], base)) or {}
         thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
         related = [key for key in thread.get("selected") or [] if key != info["key"]]
-        entries = cache.entries()
+        entries = _entries(cache)
         delta = {"baseKey": info["key"], "baseRun": record_id(info["key"], base), "sameWords": bool(info.get("sameWords")),
                  "baseQuestion": effective_hint(base.get("hint")), "baseAt": base["account"].get("at"),
                  "gatheredAt": record.get("askedAt") or base["account"].get("at"), "changed": changes.get("changed"),
@@ -1965,19 +2439,17 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
     await _generation_marker(cache, run, wf)
     refusal = await _check_answerer_quota(cache, run, quota)
     if refusal:
-        with cache.lock():
-            _failed_entry(cache, run, refusal, quota=True, now=clock())
-        _save_run(cache, run, state="failed", finishedAt=clock(), error=refusal, quotaRefused=True,
-                  nextAutomaticAt=clock() + 3600)
+        with _boom(clock=clock) as boom:
+            boom.record_failure(run["runId"], failed_stage="writer", error_code="quota_refused",
+                                error_detail=refusal, set_cooldown=True, quota_refused=True, now=clock())
         await complete_markers(cache, run, wf=wf)
-        shutil.rmtree(scratch)
+        shutil.rmtree(scratch, ignore_errors=True)
         return None
     if not run.get("gathererParent"):
         _save_run(cache, run, gathererParent=await result_parent(wf, run))
 
     async def progress(**changes):
-        state = changes.pop("phase", None)
-        _save_run(cache, run, **({"state": state} if state else {}), **changes)
+        _progress(cache, run, **changes)
     _save_run(cache, run, state="summarizing")
     if answerer is None:
         from oc_view_answer import answer as answerer
@@ -1986,8 +2458,6 @@ async def _delta_generation(cache, run, wf, *, gather, answerer, quota, current,
         raise RuntimeError(account.get("error") or "The answering agent returned no useful text.")
     account["runId"] = run["runId"]
     bundle = {key: value for key, value in packet.items() if key != "changes"}
-    # This recovery file prevents asking again after publication/storage loss.
-    write_json(scratch / "generation.json", {"account": account, "bundle": bundle, "packet": packet, "base": base})
     return account, bundle, packet, base
 
 
@@ -2063,7 +2533,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         # line each, the combiner's picks whole (both agents read them; the route budget counts them).
         thread = offer_thread(cache, run)
         keys, records = _with_base(cache, run, (thread or {}).get("selected") or [])
-        picks = thread_block(cache.entries(), keys, records)["text"] if keys else ""
+        picks = thread_block(_entries(cache), keys, records)["text"] if keys else ""
         path = scratch / "earlier-questions.md"
         if picks:
             path.write_text(picks, encoding="utf-8", newline="\n")
@@ -2083,12 +2553,11 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     await _generation_marker(cache, run, wf)
     refusal = await _check_answerer_quota(cache, run, quota)
     if refusal:
-        with cache.lock():
-            _failed_entry(cache, run, refusal, quota=True, now=clock())
-        _save_run(cache, run, state="failed", finishedAt=clock(), error=refusal, quotaRefused=True,
-                  nextAutomaticAt=clock() + 3600)
+        with _boom(clock=clock) as boom:
+            boom.record_failure(run["runId"], failed_stage="writer", error_code="quota_refused",
+                                error_detail=refusal, set_cooldown=True, quota_refused=True, now=clock())
         await complete_markers(cache, run, wf=wf)
-        shutil.rmtree(scratch)
+        shutil.rmtree(scratch, ignore_errors=True)
         return None
     if not run.get("gathererParent"):
         _save_run(cache, run, gathererParent=await result_parent(wf, run))
@@ -2097,8 +2566,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
         write_json(scratch / "research-input.json", {"packet": packet, "previous": previous, "base": None})
 
     async def progress(**changes):
-        state = changes.pop("phase", None)
-        _save_run(cache, run, **({"state": state} if state else {}), **changes)
+        _progress(cache, run, **changes)
     rendered = await (researcher or gather_research)(run, packet, base=None, wf=wf, progress=progress)
     sid = rendered.get("sessionId") or run.get("sessionId")
     handed = opus_tokens(len(rendered.get("text") or "") + len(rendered.get("outsideText") or ""))
@@ -2138,7 +2606,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     thread = run.get("thread") if isinstance(run.get("thread"), dict) else {}
     record = None
     if thread.get("offered") or material["chosen"]:
-        entries = cache.entries()
+        entries = _entries(cache)
         dropped = [{"key": key, "hint": (entries.get(key) or {}).get("hint"),
                     "at": ((entries.get(key) or {}).get("account") or {}).get("at"),
                     "reason": "Dropped (oldest first) to fit the answering agent's ceiling"}
@@ -2176,8 +2644,6 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
     if account.get("status") != "ready" or not str(account.get("text") or "").strip():
         raise RuntimeError(account.get("error") or "The answering agent returned no useful text.")
     account["runId"] = run["runId"]
-    # This recovery file prevents asking again after publication/storage loss.
-    write_json(scratch / "generation.json", {"account": account, "bundle": bundle, "packet": packet, "base": None})
     return account, bundle, packet
 
 
@@ -2185,7 +2651,7 @@ async def _tool_generation(cache, run, wf, *, gather, researcher, answerer, sour
 #   id=oc-view-run@execute,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Preserve cache cadence and publication while binding a new standing call to its selected Claude or OpenCode route before quota; adopt existing seat rows and never replay a lost sealed call. Tool answer delta paths and local publication remain unchanged.,
+#   comment=The build and publication tail over Boom's stage authority: gatherer success commits its manifest SHA-256, writer failure commits a typed failed_stage/error_code while leaving published_* and gatherer_state intact, only the committed generation (path plus verified SHA-256) is ever published and a claimed committed generation whose draft is missing or altered commits generation_blob_missing, the immutable body/cut/question blobs are fsynced before publish, a stale run becomes superseded with no RuntimeError, an unchanged probe/delta finishes no_generation, and a full-owed refresh becomes its own run. Seat rows are adopted and a lost sealed call is never replayed.,
 # ]
 async def _execute(cache, run, wf, gather, researcher, writer, quota, current_reader, prompt_builder, clock, *,
                    answerer=None, sources=None, bind_quota=False):
@@ -2194,22 +2660,48 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
     selection over it (a delta on its previous account when one is due), never a writer prompt over the ceiling.
     A question is a tool run (run["tools"]), generated by _tool_generation (`answerer`, `sources`) and published
     by the same tail. Only fresh standing work captures a local writer route, shared by its early quota read
-    and its actual sealed call after any gatherer; a question never reaches the standing writer."""
-    from oc_view_cache import CEILING_TOKENS, account_key, choose_action, effective_hint, opus_tokens, plan_build, _usable
+    and its actual sealed call after any gatherer; a question never reaches the standing writer. The generated
+    draft is fsynced before its path and SHA-256 commit; the body, cut and permanent question record are written
+    and fsynced before Boom.publish_account, so a stale run is superseded cleanly and never raises."""
+    from oc_view_cache import (CEILING_TOKENS, account_key, choose_action, effective_hint, is_partial, opus_tokens,
+                               plan_build, question_record, _usable)
     scratch = Path(run["scratch"])
     tool = isinstance(run.get("tools"), dict)
-    if run.get("state") == "summarizing" and not load_json(scratch / "generation.json") and not tool:
+    draft = _draft(run)
+    has_committed_generation = (
+        run.get("writerState") == "completed"
+        or run.get("writer_state") == "completed"
+        or bool(run.get("generation_sha256"))
+        or bool(run.get("generation_path"))
+    )
+    if has_committed_generation and (
+        not draft
+        or not isinstance(draft.get("account"), dict)
+        or not isinstance(draft["account"].get("text"), str)
+    ):
+        with _boom(clock=clock) as boom:
+            boom.record_failure(
+                run["runId"],
+                failed_stage="publication",
+                error_code="generation_blob_missing",
+                error_detail="Retained generation draft missing or SHA-256 mismatch.",
+                set_cooldown=True,
+                now=clock(),
+            )
+        await complete_markers(cache, run, wf=wf)
+        return _run_get(cache, run["runId"]) or run
+    if run.get("state") == "summarizing" and not draft and not tool:
         # The one-shot writer owns its process/pipes. After owner loss its
         # unobserved result is not permission to launch a duplicate model call.
         # (A tool run's answering seat is on its receipt: answer collects it, never starting a second one.)
         raise RuntimeError("The owner stopped during the sealed call and no result was retained. The original call was not replayed; its outcome is unobservable.")
     standing_key = account_key(run["program"], None)
     while True:
-        previous = cache.load_entry(run["key"]) or {}
+        previous = _entry(cache, run["key"]) or {}
         # The standing account's base is its own previous account; a question's delta names its own (an earlier
         # answer, _tool_generation's fourth value), and its full build has none.
         base = previous if run["key"] == standing_key else {}
-        recovered = load_json(scratch / "generation.json")
+        recovered = draft
         if recovered and recovered.get("account", {}).get("text"):
             account, bundle = recovered["account"], recovered["bundle"]
             packet, base = recovered.get("packet") or bundle, recovered.get("base") or base
@@ -2220,7 +2712,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             if generated is None:
                 # Refused before anything ran (the Max quota), recorded like the sealed writer's refusal; or an update
                 # that found nothing changed since its stored answer (no model call; the run is ready).
-                return run
+                return _run_get(cache, run["runId"]) or run
             account, bundle, packet, *built_on = generated
             base = built_on[0] if built_on else base  # a question's delta names the earlier answer it built on
         elif effective_hint(run.get("hint")) is not None:
@@ -2256,7 +2748,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                         held = None
                         if next_at:
                             base_id = (previous.get("build") or {}).get("runId")
-                            base_run = cache.load_run(base_id) if base_id else None
+                            base_run = _run_get(cache, base_id) if base_id else None
                             built_from = (base_run or {}).get("startedAt") or (previous.get("account") or {}).get("at")
                             held = _held_changes(metadata, previous.get("cut"), built_from)
                         return _no_generation(cache, run, scratch, action.get("reason"), clock,
@@ -2302,13 +2794,12 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
             refusal, quota_line = await asyncio.to_thread(quota, **({"route": route} if bind_quota and route else {}))
             _save_run(cache, run, quota=quota_line)
             if refusal:
-                with cache.lock():
-                    _failed_entry(cache, run, refusal, quota=True, now=clock())
-                _save_run(cache, run, state="failed", finishedAt=clock(), error=refusal, quotaRefused=True,
-                          nextAutomaticAt=clock() + 3600)
+                with _boom(clock=clock) as boom:
+                    boom.record_failure(run["runId"], failed_stage="writer", error_code="quota_refused",
+                                        error_detail=refusal, set_cooldown=True, quota_refused=True, now=clock())
                 await complete_markers(cache, run, wf=wf)
-                shutil.rmtree(scratch)
-                return run
+                shutil.rmtree(scratch, ignore_errors=True)
+                return _run_get(cache, run["runId"]) or run
             delta = run["kind"] == "delta"
             bundle, trim = packet, None
             if run["route"] == "direct":
@@ -2325,8 +2816,7 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                     write_json(scratch / "research-input.json", {"packet": packet, "previous": previous,
                                                                  "base": base if delta else None})
                 async def progress(**changes):
-                    state = changes.pop("phase", None)
-                    _save_run(cache, run, **({"state": state} if state else {}), **changes)
+                    _progress(cache, run, **changes)
                 selected = await researcher(run, packet, base=base if delta else None, wf=wf, progress=progress)
                 orientation = packet.get("orientation") or ""
                 if orientation and orientation in selected.get("text", ""):
@@ -2379,83 +2869,119 @@ async def _execute(cache, run, wf, gather, researcher, writer, quota, current_re
                     return writer(*args) if writer is not None else summarize_one(*args, route=route)
             account = await asyncio.to_thread(call)
             if account.get("status") != "ready" or not str(account.get("text") or "").strip():
-                raise RuntimeError(account.get("error") or "The account writer returned no useful text.")
+                error_code = account.get("error_code") or "writer_failed"
+                error_detail = account.get("error") or "The account writer returned no useful text."
+                with _boom(clock=clock) as boom:
+                    boom.record_failure(run["runId"], failed_stage="writer", error_code=error_code,
+                                        error_detail=error_detail, set_cooldown=True,
+                                        quota_refused=bool(account.get("quota_refused")), now=clock())
+                await complete_markers(cache, run, wf=wf)
+                shutil.rmtree(scratch, ignore_errors=True)
+                return _run_get(cache, run["runId"]) or run
             account["runId"] = run["runId"]
-            # This recovery file prevents regenerating after publication/storage loss.
-            write_json(scratch / "generation.json", {"account": account, "bundle": bundle,
-                                                     "packet": None if bundle is packet else
-                                                     {key: value for key, value in packet.items() if key != "changes"},
-                                                     "base": base if delta else None})
-        _save_run(cache, run, state="publishing", usage={**(run.get("usage") or {}), ("answerer" if tool else "sealed"): {
-                  "usage": account.get("usage") or {}, "model": account.get("model"), "effort": account.get("effort"),
-                  "account": account.get("account"), "seconds": account.get("seconds")}})
+        # The generated answer is safe on disk and recorded in SQLite before anything else can fail.
         question = effective_hint(run.get("hint")) is not None
         if question and not isinstance(run.get("asker"), dict):
-            # Who asked, resolved once from the receipt's caller (as result_parent resolves it), for the history.
+            # Who asked, resolved once from the run's caller (as result_parent resolves it), for the history.
             _save_run(cache, run, asker=await asyncio.to_thread(asker_of, cache, run))
-        with cache.lock():
-            current_entry = cache.load_entry(run["key"]) or {}
-            old_at = (current_entry.get("account") or {}).get("at") or 0
-            if old_at > (account.get("at") or 0) and (current_entry.get("account") or {}).get("runId") != run["runId"]:
-                raise RuntimeError("A newer account generation already exists; this late result was retained, not overwritten.")
-            # The shared gathering is always the deterministic packet, whichever route wrote the account.
-            stored = {key: value for key, value in packet.items() if key not in ("changes", "sections")}
-            cache.store_gathering({**stored, "text": stored.get("text") or "", "gatheredAt": clock(),
-                                   "hint": None, "mode": "deterministic", "policy": stored.get("policy") or run["configuration"]["policy"],
-                                   "accountPolicy": run["configuration"]["policy"]})
-            entry = _entry_after(run, previous, account, bundle, base=base)
-            cache.save_entry(run["key"], entry)
-            if question:
-                try:
-                    _publish_question(cache, run, entry)
-                except OSError as error:  # the entry holds the answer; the sweep writes its record before it can go
-                    _save_run(cache, run, warning=f"The question's history record was not written ({error}); the "
-                              "next sweep writes it from the stored entry.")
-            meta = cache.load_program() or {}
-            meta.update(handle=run["target"], registry=bundle.get("registry"), lastUse=clock(),
-                        aliases=list(dict.fromkeys([*(meta.get("aliases") or []), run["target"], run["program"]])))
-            cache.save_program(meta)
-        _save_run(cache, run, localPublished=True)
+        draft_path, draft_sha = _write_draft(scratch, account, bundle, packet,
+                                             base if (tool or run["kind"] == "delta") else None)
+        _stage(cache, run, clock=clock, state="generated", writer_state="completed",
+               writer_kind=("tool_answerer" if tool else "sealed_opencode"), writer_model=account.get("model"),
+               writer_effort=account.get("effort"), writer_seconds=account.get("seconds"),
+               writer_completed_at=clock(), generation_path=draft_path, generation_sha256=draft_sha,
+               usage={**(run.get("usage") or {}), ("answerer" if tool else "sealed"): {
+                   "usage": account.get("usage") or {}, "model": account.get("model"),
+                   "effort": account.get("effort"), "account": account.get("account"),
+                   "seconds": account.get("seconds")}})
+        _stage(cache, run, clock=clock, state="publishing")
+        entry = _entry_after(run, previous, account, bundle, base=base)
+        record_id = None
+        if question and not run.get("is_standing"):
+            record = question_record(record=entry.get("record") or run["runId"], program=run["program"],
+                                     key=run["key"], question=effective_hint(run.get("hint")),
+                                     answer=account["text"], asked_at=run.get("startedAt"),
+                                     answered_at=account.get("at"), asker=run.get("asker"),
+                                     partial=is_partial(account))
+            cache.save_question(record)
+            record_id = record["runId"]
+        body_path, body_sha256 = cache.write_body_blob(run["runId"], account["text"])
+        cut = entry.get("cut")
+        cut_path = cut_sha256 = None
+        if isinstance(cut, dict):
+            cut_path, cut_sha256 = cache.write_cut_blob(run["runId"], cut)
+        # The shared gathering is always the deterministic packet, whichever route wrote the account.
+        stored = {key: value for key, value in packet.items() if key not in ("changes", "sections")}
+        cache.store_gathering({**stored, "text": stored.get("text") or "", "gatheredAt": clock(),
+                               "hint": None, "mode": "deterministic",
+                               "policy": stored.get("policy") or run["configuration"]["policy"],
+                               "accountPolicy": run["configuration"]["policy"]})
+        coverage = bundle.get("coverage") if isinstance(bundle.get("coverage"), dict) else {}
+        with _boom(clock=clock) as boom:
+            published = boom.publish_account(
+                run["runId"], body_path=body_path, body_sha256=body_sha256,
+                cut_path=cut_path, cut_sha256=cut_sha256,
+                last_full_at=entry.get("lastFullAt"), delta_count=int(entry.get("deltaCount") or 0),
+                published_model=account.get("model"), published_effort=account.get("effort"),
+                published_policy=run["configuration"].get("policy"),
+                published_seconds=account.get("seconds"),
+                purpose_fingerprint=entry.get("purposeFingerprint"),
+                coverage_status=(coverage.get("status") if coverage.get("status") in ("complete", "partial")
+                                 else "unknown"),
+                is_partial=is_partial(account), coverage_detail=coverage or None,
+                record_id=record_id, account_detail_patch=_entry_detail(entry), now=clock())
+        if published.get("publication_state") == "superseded":
+            # A newer run already published: this late answer is retained on its own run, never an error.
+            shutil.rmtree(scratch, ignore_errors=True)
+            return _run_get(cache, run["runId"]) or run
+        run.update(state="ready", localPublished=True, finishedAt=clock(), error=None, nextAutomaticAt=None)
         if question:
             # The answer nodes, after local publication: a node never holds up or fails the stored answer.
-            await _answer_nodes(cache, run, wf)
-        latest = cache.load_run(run["runId"]) or run
+            try:
+                await _answer_nodes(cache, run, wf)
+            except Exception as error:  # noqa: BLE001
+                run["warning"] = f"The answer node was not written ({error}); the answer itself is stored."
+        latest = _run_get(cache, run["runId"]) or run
         if latest.get("fullOwed"):
-            (scratch / "generation.json").unlink(missing_ok=True)
-            (scratch / "research-input.json").unlink(missing_ok=True)
-            _save_run(cache, run, kind="full", regather=True, refresh=True, fullOwed=False, previousAt=account["at"],
-                      state="gathering", resumeGatherer=False, sessionId=None, gathererSocket=None,
-                      manifestPath=None, gathererInputs=None, route=None, plan=None, baseKey=None, ceiling=None,
-                      threadRecord=None, threadFile=None, seats={}, seatChoices={}, seatPosture=None,
-                      priorCycles=[*(run.get("priorCycles") or []),
-                                   {"usage": run.get("usage"), "seats": run.get("seats"), "finishedAt": clock()}],
-                      # A tool run's next cycle starts its own answering seat: the old one is never collected again
-                      # (answerAgent, the request's choice once resolved, stays).
-                      **({"job": None, "handoffTokens": None, "packetPath": None, "answerSocket": None,
-                          "answerSessionId": None, "answerNote": None, "answerCompletionSocket": None,
-                          "trimSocket": None, "delta": None} if tool else {}))
-            (scratch / "delta-input.json").unlink(missing_ok=True)
-            (scratch / "prompt.txt").unlink(missing_ok=True)
-            continue
-        _save_run(cache, run, state="ready", finishedAt=clock(), error=None, nextAutomaticAt=None)
+            # An explicit refresh joined this run mid-build: a fresh run carries the owed full rebuild.
+            try:
+                request(cache, key=run["key"], configuration=run["configuration"],
+                        row=run.get("row") or {"handle": run.get("target")}, hint=run.get("hint"),
+                        mode=run.get("mode", "summary"), refresh=True, json_mode=bool(run.get("json")),
+                        now=clock(), start=None)
+            except Exception as error:  # noqa: BLE001 - the published answer stays; the owed rebuild is reported
+                run["warning"] = f"The owed full rebuild did not start ({error})."
+            return latest
         if question:
             # A caller that joined after the nodes were written and before `ready` added its target too late for them.
             await _answer_nodes(cache, run, wf, only_new=True)
         await complete_markers(cache, run, wf=wf)
-        shutil.rmtree(scratch)
-        return run
+        latest = _run_get(cache, run["runId"]) or run
+        if run.get("warning"):  # post-publish marker/node warnings live on this in-memory outcome
+            latest["warning"] = run["warning"]
+        shutil.rmtree(scratch, ignore_errors=True)
+        return latest
 
 
 def find_run(run_id, *, root=None, program=None):
-    """Read-only receipt lookup for the existing typed socket wait."""
-    from oc_view_cache import ROOT
-    root = Path(root or ROOT)
-    paths = [root / program / "runs" / run_id / "run.json"] if program else root.glob(f"*/runs/{run_id}/run.json")
-    for path in paths:
-        value = load_json(path)
-        if value and value.get("runId") == run_id:
-            return value
-    return None
+    """Read-only run lookup for the existing typed socket wait, strictly through Room.boom_run; an unmigrated store
+    raises BoomNotMigrated instead of answering "not found"."""
+    from engine.prog.boom import BoomNotMigrated
+    try:
+        with _room() as room:
+            answer = room.boom_run(run_id)
+    except BoomNotMigrated:
+        raise
+    except Exception:  # noqa: BLE001 - no run, or an unreadable store: not found for this caller
+        return None
+    if not answer.get("ok"):
+        if (answer.get("error") or {}).get("code") == "boom_migration_pending":
+            raise BoomNotMigrated("Boom SQLite migration pending (prog_boom_meta['migrated_v2_at'] unset)")
+        return None
+    data = answer.get("data") or {}
+    if program and data.get("program_uuid") != program:
+        return None
+    return _run_view(data)
 
 
 ANSWER_GUARD_LINES, ANSWER_HEAD_LINES, ANSWER_TAIL_LINES = 400, 250, 100
@@ -2465,7 +2991,7 @@ ANSWER_GUARD_LINES, ANSWER_HEAD_LINES, ANSWER_TAIL_LINES = 400, 250, 100
 #   id=oc-view-run@show_asked,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view "[ap:PROG]" --asked [--since T] [--limit N | --all] [--json]: stored questions about one program from slim records (Cache.questions), newest first, one cropped row each (asked_row: run id · answered · asker · first 100 chars · size · node), 10 by default with oc_common.cap_line (+N more older · --all); --json returns the records without their answers untouched. Free: no build, no model, no Workflowy write.,
+#   comment=oc.sh view "[ap:PROG]" --asked [--since T] [--limit N | --all] [--json]: stored questions about one program from slim records (Cache.questions), newest first, one cropped row each (asked_row: run id · answered · asker · first 100 chars · size · node), 10 by default with oc_common.cap_line (+N more older · --all); --json returns the records without their answers untouched; a pre-cutover Boom store raises BoomNotMigrated instead of printing an empty history. Free: no build, no model, no Workflowy write.,
 # ]
 def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) -> int:
     """`--asked` → exit code: 0, or 1 when the program cannot be identified (one line). `since` is epoch seconds;
@@ -2473,9 +2999,12 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
     import sys
     from oc_common import cap_line
     from oc_view_cache import ASKED_LIMIT, Cache, ROOT, asked_row
+    from engine.prog.boom import BoomNotMigrated
     root = Path(root or ROOT)
     try:
         program = canonical_program(handle, root=root)
+    except BoomNotMigrated:
+        raise
     except Exception as error:  # noqa: BLE001 - a look never fails loudly
         print(f"No question history for {handle}: {error}", file=sys.stderr if json_mode else sys.stdout)
         return 1
@@ -2502,17 +3031,28 @@ def show_asked(handle, *, since=None, limit=None, json_mode=False, root=None) ->
 #   id=oc-view-run@show_answer,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=oc.sh view --answer RUN [--keep-under S …] [--json]: one stored question and its answer exactly as its slim record holds them (find_question, any program): a header line, a Question block and an Answer block, an answer over 400 lines shown as its head and tail with where the whole text is; never builds, never summarizes; with --keep-under writes or verifies its answer node under each S (keep_lines); an unknown run is exit 1 and one line.,
+#   comment=oc.sh view --answer RUN [--keep-under S …] [--json]: one stored question and its answer exactly as its slim record holds them (find_question, any program): a header line, a Question block and an Answer block, an answer over 400 lines shown as its head and tail with where the whole text is; never builds, never summarizes; with --keep-under writes or verifies its answer node under each S (keep_lines); the migrated Boom gate is verified at entry (Boom.require_migrated through Store.reader, ignored only when no store exists) and an unmigrated store raises BoomNotMigrated; an unknown run is exit 1 and one line.,
 # ]
 def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=None, keeper=None) -> int:
     """`--answer RUN` → exit code: 0, or 1 when no slim record has that run id (one line, naming a build of that id
     that is still running)."""
     import sys
     from oc_view_cache import Cache, ROOT, answer_header, answer_size, find_question
+    from engine.prog.boom import Boom, BoomNotMigrated
+    from engine.store import Store, StoreError
+    try:
+        with Store.reader() as store:
+            Boom.require_migrated(store)
+    except BoomNotMigrated:
+        raise
+    except StoreError:
+        pass
     root = Path(root or ROOT)
     if program:
         try:
             program = canonical_program(program, root=root)
+        except BoomNotMigrated:
+            raise
         except Exception:  # noqa: BLE001 - search every program instead
             program = None
     folder, record = find_question(run_id, root=root, program=program)
@@ -2528,7 +3068,7 @@ def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=
     if json_mode:
         print(json.dumps({**record, **({"kept": kept} if keep_under else {})}, ensure_ascii=False))
         return 0
-    handle = (cache.load_program() or {}).get("handle") or record.get("program")
+    handle = (_program_meta(cache) or {}).get("handle") or record.get("program")
     nodes = [row["ap"] for row in record.get("nodes") or [] if isinstance(row, dict) and row.get("ap")]
     print(answer_header(record, handle) + f" · {answer_size(record.get('size') or len(record['answer']))} characters"
           + (" · partial" if record.get("partial") else "") + (" · node " + ", ".join(nodes) if nodes else ""))
@@ -2550,7 +3090,7 @@ def show_answer(run_id, *, program=None, keep_under=None, json_mode=False, root=
 #   id=oc-view-run@wait_runs,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=The --wait / --wait-on poll: reads the local run receipts every two seconds until each build is ready or failed or the wait ends; returns the unfinished (program, run) pairs; no Workflowy marker or socket is involved.,
+#   comment=The --wait / --wait-on poll: reads each run through the read-only Room.boom_run projection every two seconds until it is ready or failed or the wait ends; returns the unfinished (program, run) pairs; find_run's BoomNotMigrated propagates instead of a silent ready, no Workflowy marker or socket is involved and no run JSON is read.,
 # ]
 def wait_runs(pending, seconds, *, root=None, sleep=time.sleep, clock=time.monotonic):
     """Wait on local build receipts; returns the (program, runId) pairs still running at the deadline."""
@@ -2586,7 +3126,7 @@ def _with_base(cache, run, keys) -> tuple[list, dict]:
     keys = list(keys or [])
     if run.get("kind") == "delta" or not base.get("sameWords") or not base.get("key") or base["key"] in keys:
         return keys, {}
-    entries, records = cache.entries(), {}
+    entries, records = _entries(cache), {}
     if not _usable(entries.get(base["key"])):
         record = cache.load_question(base.get("recordId")) if base.get("recordId") else None
         if not record or not str(record.get("answer") or "").strip():
@@ -2627,7 +3167,7 @@ def tool_material(cache, run, packet, rendered, *, chosen=None) -> dict:
     records = {row["key"]: cache.load_question(row["recordId"]) for row in (run.get("thread") or {}).get("offered") or []
                if isinstance(row, dict) and row.get("older") and row.get("key") in chosen and row.get("recordId")}
     records.update(_with_base(cache, run, [])[1])
-    thread = thread_block(cache.entries(), chosen, records) if chosen else {"text": ""}
+    thread = thread_block(_entries(cache), chosen, records) if chosen else {"text": ""}
     if (run.get("investigator") or {}).get("researchIncomplete"):
         note = (f"**{RESEARCH_INCOMPLETE}** — The gatherer stopped before finishing. "
                 "Use the evidence it saved, and check any gaps that matter to the answer.")
@@ -2660,7 +3200,7 @@ async def _answer_overhead(run, prompt, wf):
 # ]
 async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[str]]:
     """(exit code, lines) for `oc.sh view_run --measure RUN` (contract [ap:547BDB] §2). It reads what the owner leaves
-    for a tool run: ‹cache›/‹program›/runs/RUN/run.json (scratch, tools, route, thread, hint, row, manifestPath),
+    for a tool run: the SQLite run (scratch, tools, route, thread, hint, row, manifestPath),
     ‹scratch›/research-input.json {"packet": …} and the manifest (manifestPath, else ‹scratch›/research-manifest.txt)."""
     from oc_view_cache import CHARS_PER_TOKEN, Cache, ROOT, opus_tokens
     from oc_view_answer import run_asker
@@ -2719,9 +3259,69 @@ async def measure(run_id, *, root=None, wf=None, now=None) -> tuple[int, list[st
     return 0, lines
 
 
+def publish_only(run_id, *, root=None, scratch=None) -> int:
+    """`view_run --publish-only --run ID`: publish one retained generation, never calling a writer or gatherer."""
+    import sys
+    from oc_view_cache import Cache, ROOT, SCRATCH, effective_hint, is_partial, question_record
+    row = _run_row(run_id)
+    if not row:
+        print(f"No boom run {run_id}: nothing to publish.", file=sys.stderr)
+        return 1
+    run = _run_view(row)
+    pid_now = os.getpid()
+    start_now = process_start(pid_now)
+    boot_now = _boot_id()
+    if start_now is not None and boot_now is not None:
+        with _boom() as boom:
+            boom.attach_owner(run_id, pid_now, start_now, boot_now, replace_dead=True)
+    cache = Cache(run.get("program"), root=Path(root or ROOT), scratch=Path(scratch or SCRATCH))
+    draft = _draft(run)
+    account = draft.get("account") if isinstance(draft, dict) else None
+    if not isinstance(account, dict) or not isinstance(account.get("text"), str):
+        with _boom() as boom:
+            boom.record_failure(run_id, failed_stage="publication", error_code="generation_blob_missing",
+                                error_detail="Retained generation draft missing or SHA-256 mismatch.",
+                                set_cooldown=True)
+        return 1
+    bundle = draft.get("bundle") if isinstance(draft.get("bundle"), dict) else {}
+    entry = _entry_after(run, _entry(cache, run["key"]) or {}, account, bundle, base=draft.get("base") or run.get("base"))
+    question = effective_hint(run.get("hint")) is not None and not run.get("is_standing")
+    record_id = None
+    if question:
+        record = question_record(record=entry.get("record") or run["runId"], program=run["program"], key=run["key"],
+                                 question=effective_hint(run.get("hint")), answer=account["text"],
+                                 asked_at=run.get("startedAt"), answered_at=account.get("at"),
+                                 asker=run.get("asker"), partial=is_partial(account))
+        cache.save_question(record)
+        record_id = record["runId"]
+    body_path, body_sha256 = cache.write_body_blob(run_id, account["text"])
+    cut = entry.get("cut")
+    cut_path = cut_sha256 = None
+    if isinstance(cut, dict):
+        cut_path, cut_sha256 = cache.write_cut_blob(run_id, cut)
+    coverage = bundle.get("coverage") if isinstance(bundle.get("coverage"), dict) else {}
+    try:
+        with _boom() as boom:
+            boom.publish_account(
+                run_id, body_path=body_path, body_sha256=body_sha256, cut_path=cut_path, cut_sha256=cut_sha256,
+                last_full_at=entry.get("lastFullAt"), delta_count=int(entry.get("deltaCount") or 0),
+                published_model=account.get("model"), published_effort=account.get("effort"),
+                published_policy=run["configuration"].get("policy"), published_seconds=account.get("seconds"),
+                purpose_fingerprint=entry.get("purposeFingerprint"),
+                coverage_status=(coverage.get("status") if coverage.get("status") in ("complete", "partial")
+                                 else "unknown"),
+                is_partial=is_partial(account), coverage_detail=coverage or None, record_id=record_id,
+                account_detail_patch=_entry_detail(entry))
+    except Exception as error:  # noqa: BLE001 - one line, non-zero, no second generation
+        print(f"Publication of {run_id} failed: {error}", file=sys.stderr)
+        return 1
+    shutil.rmtree(Path(run.get("scratch") or (Path(scratch or SCRATCH) / run_id)), ignore_errors=True)
+    return 0
+
+
 def main(argv=None):
     """Internal launcher route, not another public boom/research command; `--measure RUN` is the tool-mode
-    gatherer's own check of its hand-off (measure)."""
+    gatherer's own check of its hand-off (measure); `--publish-only --run RUN` publishes a retained generation."""
     import sys
     from oc_view_cache import Cache, ROOT, SCRATCH
     parser = argparse.ArgumentParser(description="Internal detached boom owner; --measure RUN measures a tool-mode "
@@ -2730,9 +3330,15 @@ def main(argv=None):
     parser.add_argument("--run")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--scratch", type=Path, default=SCRATCH)
+    parser.add_argument("--publish-only", action="store_true",
+                        help="publish RUN's retained generation without calling a writer or gatherer")
     parser.add_argument("--measure", metavar="RUN", help="render RUN's gatherer manifest as the owner will and print "
                         "its size against the ceiling C (exit 0 fits, 1 over, 2 missing or unparseable)")
     args = parser.parse_args(argv)
+    if args.publish_only:
+        if not args.run:
+            parser.error("--publish-only requires --run")
+        return publish_only(args.run, root=args.root, scratch=args.scratch)
     if args.measure:
         async def measured():
             try:

@@ -15,6 +15,7 @@ import oc_doorbell as D
 import oc_seat
 import oc_socket_wait as W
 from test_oc_claude import FakeHost, done_receipt, live
+from test_engine_boom import P, boot, claim, lab, live_witness, update  # noqa: F401 — `lab` is a pytest fixture
 
 READ_SOCKET, SOCKET_CREATED = W.read_socket, W.socket_created   # the real readers, over a fake Workflowy client
 SOCK = "[ap:SOCK]"
@@ -160,20 +161,42 @@ def test_a_pending_receipt_whose_owner_is_gone_ends_the_wait_instead_of_re_armin
     assert boom_watch(boom_note("tools"), lambda: pending)[0] == 2   # a live owner (or an injected reader) still waits
 
 
-def test_owner_gone_is_proved_under_the_program_lock_and_never_by_an_unreadable_receipt(tmp_path):
+def test_boom_wait_respects_null_witness_launch_grace_and_exits_4_after_grace(lab):
+    """A claimed run with no attached owner stays pending inside OWNER_START_GRACE_S; a dead owner never is."""
+    boom = boot(lab)
+    identifier = "1" * 32
+    claim(lab, identifier)                                   # owner_pid NULL, state == 'launching'
+    marker = "```yaml\nboom_view_run:\n  schema_version: 1\n  run_id: " + identifier + (
+        "\n  mode: summary\n  target: " + json.dumps(P) + "\n```\n")
+
+    def waited(offset):
+        clk, lines = Clock(0), []
+        code = W.boom_wait(SOCK, 0, read=lambda: marker, out=lines.append, clock=clk, sleep=clk.sleep,
+                           wall=lambda: lab.clock() + offset)
+        return code, "\n".join(lines)
+
+    code, output = waited(10.0)                             # still inside the 30 s start grace
+    assert code == 2 and "Still pending" in output
+    code, output = waited(31.0)                             # past the grace: nothing will finish it
+    assert code == 4 and "owner process is gone" in output
+    boom.attach_owner(identifier, *live_witness())          # a dead attached owner is never excused by the grace
+    update(lab, "prog_boom_runs", "run_id=?", (identifier,), owner_boot_id="a different boot")
+    code, output = waited(5.0)
+    assert code == 4 and "owner process is gone" in output
+
+
+def test_owner_gone_is_proved_by_the_witness_and_never_by_an_unreadable_receipt(monkeypatch):
     import os
     import oc_view_run as R
-    from oc_view_cache import Cache
-    cache = Cache("prog", root=tmp_path)
     alive = {"ownerPid": os.getpid(), "ownerStart": R.process_start(os.getpid())}
     receipt = {"runId": "b" * 32, "program": "prog", "state": "summarizing", "ownerPid": 2 ** 22 + 7, "ownerStart": "1"}
-    cache.save_run(receipt["runId"], receipt)
-    assert R.owner_gone(cache.load_run(receipt["runId"]), root=tmp_path) is True
-    assert R.owner_gone({**receipt, **alive}, root=tmp_path) is False             # a running owner
-    cache.save_run(receipt["runId"], {**receipt, **alive})                          # respawned under the lock meanwhile
-    assert R.owner_gone(receipt, root=tmp_path) is False
-    assert R.owner_gone({**receipt, "state": "failed"}, root=tmp_path) is False     # terminal
-    assert R.owner_gone({**receipt, "program": None}, root=tmp_path) is False       # unreadable is never proof
+    monkeypatch.setattr(R, "_run_get", lambda cache, run_id: receipt)
+    assert R.owner_gone(receipt, root=None) is True                                # its witness is dead
+    monkeypatch.setattr(R, "_run_get", lambda cache, run_id: {**receipt, **alive})
+    assert R.owner_gone({**receipt, **alive}, root=None) is False                  # a running owner
+    assert R.owner_gone(receipt, root=None) is False                               # respawned owner in the latest receipt
+    assert R.owner_gone({**receipt, "state": "failed"}, root=None) is False        # terminal
+    assert R.owner_gone({**receipt, "program": None}, root=None) is False          # unreadable is never proof
 
 
 def test_typed_boom_failed_unknown_and_ordinary_socket_fallthrough():

@@ -40,10 +40,10 @@ def parser():
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
                  "programs", "holds", "health", "allocator", "policy", "close", "closes", "hold", "release-hold",
-                 "marks", "notes", "views", "mark", "note", "view"):
+                 "marks", "notes", "views", "mark", "note", "view", "boom", "boom-run"):
         p = verbs.add_parser(name, parents=[common])
         if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds",
-                    "close", "hold", "release-hold"):
+                    "close", "hold", "release-hold", "boom", "boom-run"):
             p.add_argument("target")
         if name == "policy":
             p.add_argument("target", nargs="?")
@@ -242,6 +242,7 @@ def parser():
     over.add_argument("--agent")
     over.add_argument("--ending", default="handover")
 
+
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -318,6 +319,10 @@ def parser():
     mode = prog.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", action="store_true")
+    if name == "boom":
+        p.add_argument("--runs", action="store_true")
+        p.add_argument("--include-questions", action="store_true", dest="include_questions")
+        p.add_argument("--body", action="store_true")
 
     return root
 
@@ -530,6 +535,13 @@ def dispatch(room, args):
         return _reopen_program(room, a)
     if verb == "prog":
         return _prog_command(room, a, page)
+
+
+    if verb == "boom":
+        return room.boom(a["target"], include_runs=a["runs"], include_questions=a["include_questions"],
+                         body=a["body"])
+    if verb == "boom-run":
+        return room.boom_run(a["target"])
 
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
@@ -878,12 +890,17 @@ def _allocator_import(room, args):
 def exit_code(answer, verb=None):
     """One exit code: 2 invalid argument, 4 a missing tenure/program row, 5 conflict/unread/unauthorized, else 0/1."""
 
+
     code = (answer.get("error") or {}).get("code")
     if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending"):
         return 75
     if code == "invalid_argument":
         return 2
-    if code == "not_found" and verb in ("tenure", "seal", "reopen", "prog"):
+    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending", "boom_migration_pending"):
+        return 75
+    if code == "invalid_argument":
+        return 2
+    if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run")):
         return 4
     if code == "conflict" and verb in ("seal", "reopen", "prog"):
         return 5
@@ -911,7 +928,39 @@ def present(answer, verb):
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
     holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
-    if verb == "programs" and answer.get("items") is not None:
+    if verb == "boom" and data:
+        lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
+                     f" · via {data.get('source') or '?'} · as of {at}")
+        account = data.get("account") or {}
+        run = data.get("latest_run") or {}
+        lines.append(f"standing · {account.get('last_attempt_state') or 'none'}"
+                     f" · published {account.get('published_run_id') or 'none'}"
+                     f" · run {run.get('run_id') or 'none'} · {run.get('state') or 'none'}")
+        eligibility = data.get("retry_eligibility") or {}
+        if eligibility.get("failed_cooldown_active") and eligibility.get("retry_eligible_at") is not None:
+            retry = f"cooldown until {_at(eligibility['retry_eligible_at'])}"
+        else:
+            retry = "automatic eligible"
+        lines.append(f"retry · {retry} · explicit refresh allowed")
+        if "runs" in data:
+            lines.append(f"runs · {len(data.get('runs') or [])} listed")
+        if "questions" in data:
+            lines.append(f"questions · {len(data.get('questions') or [])} remembered")
+        if data.get("body") is not None:
+            lines.append(f"body · {len(data['body'])} chars")
+    elif verb == "boom-run" and data:
+        owner = "live" if data.get("owner_alive") else "not live"
+        lines.append(f"{data.get('run_id') or '?'} · {data.get('program') or '?'}"
+                     f" · {data.get('state') or 'unknown'} · publication {data.get('publication_state') or '?'}"
+                     f" · owner {owner} · waiters {data.get('live_waiter_count')} · as of {at}")
+        lines.append(f"gatherer {data.get('gatherer_state') or 'none'} · writer {data.get('writer_state') or 'none'}"
+                     f" · {data.get('config_model') or '?'}/{data.get('config_effort') or '?'}")
+        if data.get("failed_stage") or data.get("error_code"):
+            detail = f" · {data['error_detail']}" if data.get("error_detail") else ""
+            lines.append(f"failure · {data.get('failed_stage') or '?'} · {data.get('error_code') or '?'}{detail}")
+        if data.get("operation_id"):
+            lines.append(f"operation {data['operation_id']}")
+    elif verb == "programs" and answer.get("items") is not None:
         for row in answer["items"]:
             head = row.get("holder") or {}
             who = (f"Conductor -{head['number']:03d}" if head.get("number") is not None else
@@ -1152,7 +1201,8 @@ def _failure(code, message, *, data=None, coverage=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), the Boom verbs (boom, boom-run) read Room.boom/boom_run on the strict reader with boom_migration_pending at exit 75 and their own not_found at exit 4, and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""

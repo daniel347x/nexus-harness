@@ -46,6 +46,20 @@ the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair; W3-
 ``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``. W3-A P1 ([ap:QRST2K] §8 P1)
 extends that to the docket: ``engine/dk/`` uses no SQL ``json_extract``, its ``Docket.step`` never resumes a
 program's cards, Seats imports no ``engine.dk``, and the ``[ap:T10QLX]`` §6.8–§6.10 constructs stay out of it.
+
+W3-A P1 ([ap:QRST2K] §8 P1)
+extends that to the docket: ``engine/dk/`` uses no SQL ``json_extract``, its ``Docket.step`` never resumes a
+program's cards, Seats imports no ``engine.dk``, and the ``[ap:T10QLX]`` §6.8–§6.10 constructs stay out of it.
+
+the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair), Seats imports neither ``engine.msg``
+nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+
+W4-C ([ap:0OECIY] §8 P6) adds its negative postconditions as five scanners, each discovered and planted by
+``test_w4c_boom_guards_negative.py``: retired Boom JSON authority (``entry.json``/``run.json``/``program.json``/
+``generation.json``) is gone from production code but the migrator; ``scripts/engine/prog/`` uses no SQL
+``json_extract``; ``oc_view_cache.cache_sweep`` is retired; ``BoomBridge`` keeps no RAM ``kept``/``operations``
+state; and ``oc_socket_wait`` writes no ``run.json`` and takes no ``cache.lock``.
+
 """
 from __future__ import annotations
 
@@ -2603,3 +2617,163 @@ def test_w4b_seats_and_switchboard_never_import_prog(w4b_tree, package, source):
     if package == "seats":
         # The banned-tuple addition covers Seats only; the Switchboard has its own scanner above.
         assert seats_imports_meta_or_switchboard(w4b_tree / "scripts" / "engine")
+
+
+
+
+# ------------------------------------------------------------------ W4-C ([ap:0OECIY] §8 P6): retired Boom authority cannot return
+
+# The migrator and its CLI are the one place the retired JSON names survive: they read the legacy files in place.
+W4C_MIGRATOR = ("scripts/engine/prog/boom_migrate.py", "scripts/oc_boom.py")
+# Named unrelated stores that legitimately own a "run.json" of their own (never Boom run authority).
+W4C_UNRELATED_RUN_JSON = frozenset({
+    "scripts/oc_engine.py",             # the engine daily pass store: daily/DP-*/run.json
+    "scripts/oc_optimizer.py",          # the optimizer once-over store: FO-*/run.json
+    "scripts/engine/desk/migrate.py",   # the Desk run importer: desk/runs/DK-*/run.json
+    "scripts/memory/claims.py",         # the memory claims store: claims/runs/CW-*/run.json
+})
+
+
+def w4c_production_python(repo: Path):
+    """W4-C's production scope: the Python under ``scripts/`` and ``transcription-pane/``, tests and fixtures aside."""
+    for top in ("scripts", "transcription-pane"):
+        base = repo / top
+        if not base.exists():
+            continue
+        for path in python_files(base):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or "fixtures" in path.parts:
+                continue
+            yield path, rel
+
+
+def w4c_boom_retired_files(repo: Path) -> list[str]:
+    """W4-C §8 P6: no production module reads or writes the retired Boom JSON authority ``entry.json``,
+    ``run.json``, ``program.json`` or ``generation.json``. Only the migrator (``scripts/engine/prog/
+    boom_migrate.py``) and its CLI may name them in place; a ``run.json`` may also belong to one of the named
+    unrelated stores below, and a ``generation.json`` to the memory vectors index. Every other hit is a finding."""
+    tokens = ("entry.json", "program.json", "run.json", "generation.json")
+    prefixes = ("scripts/desk/", "scripts/backup/", "scripts/claims/", "scripts/daily/", "scripts/forklift/")
+    words = ("desk/runs/", "DK-", "backup/", "claims/runs/", "daily/", "DP-", "FO-", "find-")
+    found = []
+    for path, rel in w4c_production_python(repo):
+        if rel in W4C_MIGRATOR:
+            continue
+
+        def unrelated(token: str, scope: str, literal: bool) -> bool:
+            if token == "run.json":
+                return (rel.startswith(prefixes) or rel in W4C_UNRELATED_RUN_JSON
+                        or any(word in scope for word in words))
+            if token == "generation.json":
+                return rel == "scripts/memory/vectors.py" or (literal and scope.endswith(".generation.json"))
+            return False
+
+        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        hits: dict[tuple[int, str], None] = {}
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for token in tokens:
+                        if token in node.value and not unrelated(token, node.value, True):
+                            hits[(node.lineno, token)] = None
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for token in tokens:
+                if token in line and not unrelated(token, line, False):
+                    hits[(number, token)] = None
+        for number, token in sorted(hits):
+            found.append(f"{rel}:{number} retired Boom JSON reference {token!r}")
+    return sorted(found)
+
+
+def w4c_prog_no_json_extract(repo: Path) -> list[str]:
+    """W4-C §8 P6: ``scripts/engine/prog/`` keeps its hot predicates in columns, never in SQL ``json_extract``."""
+    found = []
+    folder = repo / "scripts" / "engine" / "prog"
+    if not folder.exists():
+        return found
+    for path in python_files(folder):
+        if path.name.startswith("test_"):
+            continue
+        rel = path.relative_to(repo).as_posix()
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if "json_extract" in line.lower():
+                found.append(f"{rel}:{number} forbidden SQL json_extract in engine/prog")
+    return sorted(found)
+
+
+def w4c_no_boom_cache_sweep(repo: Path) -> list[str]:
+    """W4-C §8 P6: ``oc_view_cache.cache_sweep`` is retired — no definition, no import, no call outside the
+    unrelated ``oc_telemetry.py`` sweep."""
+    found = []
+    for path, rel in w4c_production_python(repo):
+        if rel == "scripts/oc_telemetry.py":
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        imports_module = any(isinstance(node, ast.Import)
+                             and any(alias.name == "oc_view_cache" for alias in node.names)
+                             for node in ast.walk(tree))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "oc_view_cache":
+                if any(alias.name == "cache_sweep" for alias in node.names):
+                    found.append(f"{rel}:{node.lineno} retired oc_view_cache.cache_sweep")
+            if rel == "scripts/oc_view_cache.py" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == "cache_sweep":
+                    found.append(f"{rel}:{node.lineno} retired oc_view_cache.cache_sweep")
+            if (isinstance(node, ast.Attribute) and node.attr == "cache_sweep"
+                    and isinstance(node.value, ast.Name) and node.value.id == "oc_view_cache"):
+                found.append(f"{rel}:{node.lineno} retired oc_view_cache.cache_sweep")
+            if ((imports_module or rel == "scripts/oc_view_cache.py") and isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name) and node.func.id == "cache_sweep"):
+                found.append(f"{rel}:{node.lineno} retired oc_view_cache.cache_sweep")
+    return sorted(set(found))
+
+
+def w4c_boom_bridge_no_ram_state(repo: Path) -> list[str]:
+    """W4-C §8 P6: ``BoomBridge`` keeps no volatile RAM state — ``self.kept``, ``self.operations`` and the
+    ``REUSE_SECONDS`` reuse window are deleted; SQLite is the one authority."""
+    found = []
+    path = repo / "transcription-pane" / "boom_bridge.py"
+    if not path.exists():
+        return found
+    rel = path.relative_to(repo).as_posix()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self"
+                and node.attr in ("kept", "operations")):
+            found.append(f"{rel}:{node.lineno} retired BoomBridge RAM state self.{node.attr}")
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(target, ast.Name) and target.id == "REUSE_SECONDS" for target in targets):
+                found.append(f"{rel}:{node.lineno} retired BoomBridge RAM state REUSE_SECONDS")
+    return sorted(set(found))
+
+
+def w4c_socket_wait_no_run_json_or_lock(repo: Path) -> list[str]:
+    """W4-C §8 P6: ``oc_socket_wait`` performs no retired ``run.json`` write and takes no ``cache.lock``; its live
+    witness is ``prog_boom_waiters`` through ``Boom.register_waiter`` and ``Room.boom_run``."""
+    found = []
+    path = repo / "scripts" / "oc_socket_wait.py"
+    if not path.exists():
+        return found
+    rel = path.relative_to(repo).as_posix()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "cache"
+                and node.attr in ("save_run", "lock")):
+            found.append(f"{rel}:{node.lineno} retired oc_socket_wait cache mutation cache.{node.attr}")
+    return sorted(set(found))
+
+
+def test_w4c_boom_static_guards_pass_on_repo():
+    """W4-C §8 P6: every negative postcondition is silent on the repository as it is, and the module stays ``prog``."""
+    assert OWNERS["prog"] == "prog"
+    for scanner in (w4c_boom_retired_files, w4c_prog_no_json_extract, w4c_no_boom_cache_sweep,
+                    w4c_boom_bridge_no_ram_state, w4c_socket_wait_no_run_json_or_lock):
+        assert scanner(REPO) == [], scanner.__name__

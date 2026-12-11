@@ -1,9 +1,9 @@
 """Boom accounts, one reusable gathering, the shared automatic-update policy, and the tool mode's numbers.
 
 All clocks in this module are epoch seconds. Writer/run state transitions belong
-to oc_view_run, not to this store. Cache.touch records a real cache request and
-offers the throttled, global seven-day sweep; observation of new messages does
-not touch a cache. Ordinary successful operations print nothing.
+to oc_view_run and the Boom SQLite authority, not to this store. Cache.touch records a
+debounced non-standing last use through Boom.touch; observation of new messages does
+not touch a cache and a read path never sweeps disk.
 
 The boom's history (contract [ap:NO3P6I] §1.4): every answered question also has one slim record,
 ``questions/‹run id›.json`` (question, answer, who asked, its answer nodes), written at publication and
@@ -11,7 +11,7 @@ never swept or replaced; the heavy entry beside it (cut, manifest, fingerprints)
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
@@ -21,7 +21,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import time
 
 import mark_files
@@ -33,7 +32,6 @@ SCRATCH = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-compa
 HOUR = 3600
 DAY = 24 * HOUR
 IDLE_SECONDS = 7 * DAY
-SWEEP_SECONDS = 6 * HOUR
 TERMINAL = {"ready", "failed", "cancelled"}
 # Real Opus tokens run about 1.7x characters/4 on program evidence (the boom's own
 # receipts): characters / 2.2 is the estimate. At or under the budget the writer
@@ -425,9 +423,9 @@ def since_epoch(text, now=None) -> float:
 
 # @beacon[
 #   id=oc-view-cache@Cache,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One local per-program store for exact-focus accounts self-contained gathering common run receipts and the boom's history (one slim record per answered question, questions/‹run›.json, never swept); read errors miss verified atomic write failures propagate and flock coordinates publication with global last-use cleanup.,
+#   comment=One local per-program store for the Boom's immutable content: gathering.md/gathering.json, thread decisions, permanent questions/‹record›.json and run-keyed blobs/‹run›.md + .cut.json written atomically with fsync and SHA-256; the operational account/run state lives in prog_boom_* and is reached through Boom/Room, and touch delegates only a debounced non-standing last use. Read errors miss; write failures propagate.,
 # ]
 class Cache:
     """Persistent accounts and common-run files shared across checkouts.
@@ -445,69 +443,61 @@ class Cache:
         self.scratch = Path(SCRATCH if scratch is None else scratch)
         self.directory = self.root / program_uuid
 
-    def account_path(self, key):
-        return self.directory / "accounts" / key / "entry.json"
-
     def lock(self, name="program", blocking=True):
         return _flock(self.directory / ".locks" / (name + ".lock"), blocking)
 
     def _storage(self, blocking=True):
         return _flock(self.directory / ".cache.lock", blocking)
 
-    def _entry(self, key):
-        entry = _json(self.account_path(key))
-        if (entry is not None and entry.get("program", self.program_uuid) == self.program_uuid
-                and all(entry.get(field) is None or isinstance(entry[field], dict)
-                        for field in ("account", "attempt", "configuration"))
-                and (entry.get("hint") is None or isinstance(entry["hint"], str))):
-            return entry
-        return None
-
-    def _entries(self):
-        return {path.parent.name: entry for path in sorted((self.directory / "accounts").glob("*/entry.json"))
-                if (entry := self._entry(path.parent.name)) is not None}
-
-    def load_entry(self, key):
+    @staticmethod
+    def _write_bytes(path, data):
+        """Publish bytes atomically: unique temporary file, flush, fsync, then os.replace."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{os.urandom(8).hex()}")
         try:
-            with self._storage():
-                return self._entry(key)
-        except OSError:
-            return None
+            with temp.open("wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+        except BaseException:
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            raise
 
-    def entries(self):
-        try:
-            with self._storage():
-                return self._entries()
-        except OSError:
-            return {}
+    def write_body_blob(self, run_id, text):
+        """One immutable run-keyed Markdown body: (path, sha256), fsynced before any SQLite commit."""
+        data = str(text).encode("utf-8")
+        path = self.directory / "blobs" / f"{run_id}.md"
+        self._write_bytes(path, data)
+        return str(path), hashlib.sha256(data).hexdigest()
 
-    def display(self, key):
-        """Return the actual usable account and its key, never a relabelled focus."""
-        try:
-            with self._storage():
-                requested = self._entry(key)
-                if _usable(requested):
-                    return key, requested
-                entries = self._entries()
-                fallback = _fallback(entries)
-                return (fallback, entries[fallback]) if fallback is not None else (None, None)
-        except OSError:
-            return None, None
+    def read_body_blob(self, body_path, expected_sha256):
+        """Read one published body, verifying its stored SHA-256; a mismatch raises, never a silent fallback."""
+        data = Path(body_path).read_bytes()
+        if hashlib.sha256(data).hexdigest() != str(expected_sha256):
+            raise ValueError("body_sha256_mismatch")
+        return data.decode("utf-8")
 
-    def load_program(self):
-        try:
-            with self._storage():
-                return _json(self.directory / "program.json") or {}
-        except OSError:
-            return {}
+    def write_cut_blob(self, run_id, cut):
+        """One immutable run-keyed cut: (path, sha256), written and fsynced the same way as the body."""
+        data = (json.dumps(cut, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+        path = self.directory / "blobs" / f"{run_id}.cut.json"
+        self._write_bytes(path, data)
+        return str(path), hashlib.sha256(data).hexdigest()
 
-    def save_program(self, value):
-        with self._storage():
-            _publish_json(self.directory / "program.json", {**value, "program": self.program_uuid})
-
-    def save_entry(self, key, value):
-        with self._storage():
-            _publish_json(self.account_path(key), {**value, "program": self.program_uuid})
+    def read_cut_blob(self, cut_path, expected_sha256):
+        """Read one stored cut, verifying its SHA-256; a mismatch or unreadable JSON raises ValueError."""
+        data = Path(cut_path).read_bytes()
+        if hashlib.sha256(data).hexdigest() != str(expected_sha256):
+            raise ValueError("cut_sha256_mismatch")
+        value = json.loads(data.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError("cut_not_a_dict")
+        return value
 
     def load_gathering(self):
         """Read only a coherent, self-contained packet; missing/damaged bytes miss."""
@@ -557,49 +547,21 @@ class Cache:
             _publish_json(self.directory / "threads.json", threads)
 
     def touch(self, key=None, now=None, claim=False, human=False):
-        """Record program/packet/display use, then offer one global idle sweep. `claim` (the same words
-        asked without --standalone) makes a standalone question's account an ordinary one in Dan's thread;
-        `human` (the same words asked by Dan, neither --prompt-author nor --standalone) makes a prompt author's
-        answer his: an answer Dan holds is never the author's alone."""
-        now = time.time() if now is None else now
-        with self._storage():
-            program = _json(self.directory / "program.json") or {}
-            _publish_json(self.directory / "program.json", {**program, "program": self.program_uuid, "lastUseAt": now})
-            packet = _json(self.directory / "gathering.json")
-            if packet is not None:
-                _publish_json(self.directory / "gathering.json", {**packet, "lastUseAt": now})
-            entry = self._entry(key) if key is not None else None
-            if entry is not None:
-                entry = {**entry, "lastUseAt": now}
-                if claim:
-                    entry.pop("standalone", None)
-                if human:
-                    entry.pop("promptAuthor", None)
-                _publish_json(self.account_path(key), entry)
-        cache_sweep(self.root, self.scratch, now=now)
+        """Record one debounced non-standing use through Boom.touch (last_used_at only, never published_at).
 
-    def run_path(self, run_id):
-        return self.directory / "runs" / run_id
-
-    def load_run(self, run_id):
+        `claim` and `human` remain accepted for caller compatibility; their old JSON marker mutation has no
+        SQLite equivalent in this piece, so publication-time `_entry_after` markers are the authority."""
+        if key is None:
+            return False
         try:
-            with self._storage():
-                return _json(self.run_path(run_id) / "run.json")
-        except OSError:
-            return None
-
-    def save_run(self, run_id, value):
-        with self._storage():
-            _publish_json(self.run_path(run_id) / "run.json",
-                          {**value, "runId": run_id, "program": self.program_uuid})
-
-    def runs(self):
-        try:
-            with self._storage():
-                return [value for path in sorted((self.directory / "runs").glob("*/run.json"))
-                        if (value := _json(path)) is not None]
-        except OSError:
-            return []
+            from engine.prog.boom import Boom
+            from engine.store import Store, default_path
+            if not default_path().exists():
+                return False
+            with Store.open() as store:
+                return Boom(store).touch(self.program_uuid, key, at=time.time() if now is None else now)
+        except Exception:  # noqa: BLE001 - a read path's touch never fails the read
+            return False
 
     def question_path(self, record):
         """questions/‹record›.json; a record id that is not a run id (a path, say) raises ValueError."""
@@ -617,23 +579,26 @@ class Cache:
             return None
 
     def save_question(self, record):
-        """Publish one slim record (its own file: a later answer under the same key never replaces it)."""
+        """Publish one slim record atomically and durably (its own file: a later answer under the same key never
+        replaces it); the bytes are fsynced before the SQLite publication records it."""
+        path = self.question_path(record["runId"])
+        data = (json.dumps({**record, "program": self.program_uuid}, ensure_ascii=False, separators=(",", ":"),
+                           allow_nan=False) + "\n").encode("utf-8")
         with self._storage():
-            _publish_json(self.question_path(record["runId"]), {**record, "program": self.program_uuid})
+            self._write_bytes(path, data)
 
     # @beacon[
     #   id=oc-view-cache@Cache.questions,
     #   slice_labels=opc-boom,
     #   kind=ast,
-    #   comment=The boom's history read ([ap:NO3P6I] §1.4): every slim record of the program (questions/‹run›.json, never swept), newest answered first, since an epoch time and up to a limit; the first read backfills the records of question entries stored before the history (backfill_questions). Used by --asked, the gatherer's older-question lines and oc.sh engage.,
+    #   comment=The boom's history read ([ap:NO3P6I] §1.4): every permanent slim record of the program (questions/‹run›.json, written fsynced at publication and never swept), newest answered first, since an epoch time and up to a limit; the one-time backfill belongs to the W4-C migration now, so a read never touches account state. Used by --asked, the gatherer's older-question lines and oc.sh engage.,
     # ]
     def questions(self, since=None, limit=None):
         """The program's slim records, newest answered first: only those answered at or after `since` (epoch
-        seconds), at most `limit` (None or 0: all). The first read backfills (backfill_questions). Free: no model,
-        no build, no Workflowy; unreadable records are skipped."""
+        seconds), at most `limit` (None or 0: all). Free: no model, no build, no Workflowy; unreadable records are
+        skipped. The permanent files are the only authority; no account/run read or migration runs here."""
         if not self.directory.is_dir():
             return []
-        self.backfill_questions()
         try:
             with self._storage():
                 rows = [record for path in (self.directory / QUESTIONS).glob("*.json")
@@ -646,57 +611,18 @@ class Cache:
         return rows[:limit] if limit else rows
 
     def backfill_questions(self):
-        """B1's one-time backfill, on the program's first history read (and on every sweep, cache_sweep): a slim
-        record for each stored question entry with a usable answer that has none, then the mark. Idempotent; a
-        record is never replaced. Returns how many it wrote."""
-        mark = self.directory / QUESTIONS / BACKFILL_MARK
-        if mark.is_file():
-            return 0
-        try:
-            with self._storage():
-                written, unsaved = self._keep_questions(self._entries())
-                if not unsaved:
-                    mark.parent.mkdir(parents=True, exist_ok=True)
-                    mark.write_text(f"{QUESTION_VERSION}\n", encoding="utf-8")
-                return written
-        except OSError:
-            return 0
+        """The retired pre-W4-C backfill: the migration owns permanent-record creation, so a read is a clean no-op."""
+        return 0
 
     def ensure_question(self, key):
-        """The slim record of one stored question entry, written now if it has none (the backfill for one key)."""
-        try:
-            with self._storage():
-                entry = self._entry(key)
-                if entry is not None:
-                    self._keep_questions({key: entry})
-        except OSError:
-            pass
-        return self.load_question(record_id(key, self.load_entry(key)))
-
-    def _keep_questions(self, entries):
-        """Under the storage lock: write the missing slim record of every usable question entry (legacy_record) →
-        (records written, keys whose record could not be written: the sweep keeps those entries)."""
-        written, unsaved = 0, set()
-        for key, entry in entries.items():
-            if not _usable(entry) or effective_hint(entry.get("hint")) is None:
-                continue
-            record = record_id(key, entry)
-            path = self.directory / QUESTIONS / f"{record}.json"
-            try:
-                if path.exists():
-                    continue
-                receipt = _json(self.run_path(record) / "run.json")
-                _publish_json(path, legacy_record(self.program_uuid, key, entry,
-                                                  receipt if (receipt or {}).get("runId") == record else None))
-                written += 1
-            except OSError:
-                unsaved.add(key)
-        return written, unsaved
+        """Compatibility no-op: publication and the W4-C migration write permanent records; a missing one stays a
+        miss rather than being invented from account state."""
+        return None
 
 
 def find_question(record, *, root=None, program=None):
-    """(program UUID, slim record) for one run id: from `program`'s history when given, else any program's; a
-    program not yet backfilled is backfilled before it is read. (None, None) when no record has that id."""
+    """(program UUID, slim record) for one run id: from `program`'s history when given, else any program's.
+    (None, None) when no record has that id; the permanent files are read as they are."""
     root = Path(ROOT if root is None else root)
     if not RECORD_ID.fullmatch(str(record or "")):
         return None, None
@@ -706,8 +632,6 @@ def find_question(record, *, root=None, program=None):
     for folder in folders:
         cache = Cache(folder.name, root)
         found = cache.load_question(record)
-        if found is None and folder.is_dir() and cache.backfill_questions():
-            found = cache.load_question(record)
         if found is not None:
             return folder.name, found
     return None, None
@@ -717,7 +641,7 @@ def find_question(record, *, root=None, program=None):
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
+#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt cooldown first (an explicit nextAutomaticAt is the sole authority when the attempt carries the key — None means an immediate retry, a number waits until it; only a keyless attempt falls back to failed_at + one hour), then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -744,9 +668,15 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     attempt = entry.get("attempt") or {}
     failed_at = _number(attempt.get("at"))
     failed = attempt.get("state") in {"failed", "refused", "quota-refused", "quota_refused"} or attempt.get("quotaRefused") is True
-    if failed and failed_at is not None and now < failed_at + HOUR:
-        return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
-                      next_at=failed_at + HOUR)
+    if failed:
+        if "nextAutomaticAt" in attempt:
+            next_at = _number(attempt.get("nextAutomaticAt"))
+            if next_at is not None and now < next_at:
+                return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
+                              next_at=next_at)
+        elif failed_at is not None and now < failed_at + HOUR:
+            return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
+                          next_at=failed_at + HOUR)
 
     previous = entry.get("configuration") or {}
     policy_changed = (probe.get("policyChanged") is True
@@ -910,193 +840,3 @@ def plan_build(action, *, estimated, base, configuration, changes_estimated=None
     if changes_estimated > BUDGET_TOKENS:
         return plan("full", "gathered", why + " The changes since the base are themselves over the budget; this is a full rebuild.")
     return plan("delta", "gathered", why + " A delta: the base account plus what the gatherer selects from the changes since it.")
-
-
-def _mtime(path):
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0
-
-
-def _last_use(value, path):
-    known = _number((value or {}).get("lastUseAt"))
-    return known if known is not None else _mtime(path)
-
-
-def _process_matches(pid, start, boot_id=None):
-    """Positive Linux process identity through the shared witness; a recycled pid, a zombie or a start tick from
-    another boot never matches. ``boot_id`` is the recorded boot of new receipts; a legacy record without it still
-    proves the start tick on this boot."""
-    from proc_witness import witness_matches
-    return witness_matches({"pid": pid, "start_ticks": start, "boot_id": boot_id}) is True
-
-
-def _active_receipt(receipt):
-    receipt = receipt or {}
-    if receipt.get("state") not in TERMINAL and _process_matches(
-            receipt.get("ownerPid"), receipt.get("ownerStart"), receipt.get("ownerBootId")):
-        return True
-    return any(isinstance(waiter, dict) and _process_matches(waiter.get("pid"), waiter.get("start"),
-                                                            waiter.get("boot_id"))
-               for waiter in receipt.get("waiters", []) or [])
-
-
-def _remove(path, counts, kind):
-    try:
-        if path.is_dir() and not path.is_symlink():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-        counts[kind] += 1
-    except FileNotFoundError:
-        pass
-    except OSError:
-        counts["errors"] += 1
-
-
-# @beacon[
-#   id=oc-view-cache@cache_sweep,
-#   slice_labels=opc-basic,opc-stores,
-#   kind=ast,
-#   comment=Silent six-hour flock-and-stamp sweep covers every owned program cache and run scratch after seven idle days (accounts by their own last use, so the follow-up selector sees only questions used within a week); never removes the history (questions/): it first writes the slim record of every stored question that lacks one, and keeps an entry whose record could not be written; checks stable run locks one at a time and preserves actual fallback active owner or waiter files and their gathering.,
-# ]
-def cache_sweep(root=None, scratch=None, now=None, force=False):
-    """Collect only regenerable files in these two owned roots, never History/APs or the boom's history.
-
-    Program request clocks govern packets, follow-up decisions and terminal/abandoned
-    runs. Other account entries use their own request clocks. A held lifetime run lock or
-    an exact live owner/waiter witness protects active files and the packet.
-    Stable lock inodes are retained and inspected one at a time so cleanup
-    neither splits an owner's flock nor holds all historical descriptors.
-    The slim records (questions/) are never removed: before any entry can go, every stored
-    question gets its record (Cache._keep_questions, the backfill), and an entry whose
-    record could not be written stays, so an answer once given is never lost.
-    """
-    root, scratch = Path(ROOT if root is None else root), Path(SCRATCH if scratch is None else scratch)
-    now = time.time() if now is None else now
-    counts = {"gatherings": 0, "accounts": 0, "threads": 0, "runs": 0, "scratch": 0, "questions": 0, "errors": 0}
-    try:
-        with _flock(root / ".sweep.lock", blocking=False) as fd:
-            with os.fdopen(os.dup(fd), "r+b") as stamp:
-                fields = stamp.read().decode("ascii", errors="replace").split()
-                try:
-                    recent = len(fields) == 2 and fields[0] == POLICY and 0 <= now - float(fields[1]) < SWEEP_SECONDS
-                except ValueError:
-                    recent = False
-                if recent and not force:
-                    return counts
-                stamp.seek(0)
-                stamp.write(f"{POLICY} {now}".encode("ascii"))
-                stamp.truncate()
-                stamp.flush()
-
-            # Include scratch-only receipts when finding active readers. A
-            # packet cannot expire just because its active run lost a local
-            # receipt but retained the owner/waiter facts in owned scratch.
-            scratch_rows = {path.name: _json(path / "run.json") for path in scratch.glob("*")
-                            if path.is_dir() and not path.is_symlink()}
-            handled_scratch = set()
-            program_use = {}
-            for directory in sorted(root.iterdir()):
-                if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
-                    continue
-                cache = Cache(directory.name, root, scratch)
-                try:
-                    with cache.lock(blocking=False), cache._storage(blocking=False):
-                        entries = cache._entries()
-                        # The history first: every stored question keeps its slim record before anything can go.
-                        written, unsaved = cache._keep_questions(entries)
-                        counts["questions"] += written
-                        program = _json(directory / "program.json")
-                        packet = _json(directory / "gathering.json")
-                        uses = [_last_use(program, directory / "program.json")]
-                        if packet is not None:
-                            uses.append(_last_use(packet, directory / "gathering.json"))
-                        uses.extend(_last_use(entry, cache.account_path(key)) for key, entry in entries.items())
-                        last_use = max(uses)
-                        program_use[directory.name] = last_use
-                        idle = now - last_use >= IDLE_SECONDS
-                        fallback = _fallback(entries)
-                        run_ids = {path.name for path in (directory / "runs").glob("*") if path.is_dir()}
-                        run_ids.update(path.stem.removeprefix("run-") for path in (directory / ".locks").glob("run-*.lock"))
-                        run_ids.update(run_id for run_id, row in scratch_rows.items()
-                                       if row and row.get("program") == directory.name)
-                        rows, active = {}, set()
-                        for run_id in run_ids:
-                            receipt = _json(cache.run_path(run_id) / "run.json")
-                            scratch_receipt = scratch_rows.get(run_id)
-                            rows[run_id] = receipt or scratch_receipt
-                            try:
-                                # Inspect one stable lock inode at a time. Old
-                                # run locks outlive their files, so retaining
-                                # every idle descriptor here would grow with
-                                # all previous generations of the program.
-                                with cache.lock("run-" + run_id, blocking=False):
-                                    pass
-                            except BlockingIOError:
-                                active.add(run_id)
-                            if _active_receipt(receipt) or _active_receipt(scratch_receipt):
-                                active.add(run_id)
-
-                        if idle and not active:
-                            before = counts["gatherings"]
-                            for name in ("gathering.json", "gathering.md"):
-                                _remove(directory / name, counts, "gatherings")
-                            # Count packets, including a damaged single-file
-                            # packet, rather than its component files.
-                            counts["gatherings"] = before + int(counts["gatherings"] > before)
-                            if (directory / "threads.json").exists():
-                                _remove(directory / "threads.json", counts, "threads")
-                        if not active:
-                            for path in (directory / "accounts").glob("*"):
-                                entry = entries.get(path.name)
-                                entry_path = path / "entry.json"
-                                use_path = entry_path if entry_path.exists() else path
-                                if path.name != fallback and path.name not in unsaved and \
-                                        now - _last_use(entry, use_path) >= IDLE_SECONDS:
-                                    _remove(path, counts, "accounts")
-                        for run_id, receipt in rows.items():
-                            handled_scratch.add(run_id)
-                            run_use = _number((receipt or {}).get("lastUseAt"))
-                            if run_id in active or not idle or (run_use is not None and now - run_use < IDLE_SECONDS):
-                                continue
-                            try:
-                                with cache.lock("run-" + run_id, blocking=False):
-                                    if _active_receipt(_json(scratch / run_id / "run.json")):
-                                        continue
-                                    _remove(cache.run_path(run_id), counts, "runs")
-                                    _remove(scratch / run_id, counts, "scratch")
-                            except BlockingIOError:
-                                continue
-                except BlockingIOError:
-                    # A cache access/claim owns the program now; retain its
-                    # scratch as well instead of reconsidering it as orphaned.
-                    handled_scratch.update(run_id for run_id, row in scratch_rows.items()
-                                           if row and row.get("program") == directory.name)
-                    handled_scratch.update(path.name for path in (directory / "runs").glob("*"))
-                except OSError:
-                    counts["errors"] += 1
-
-            for run_id, receipt in scratch_rows.items():
-                if run_id in handled_scratch:
-                    continue
-                path = scratch / run_id
-                use = _last_use(receipt, path)
-                if receipt and receipt.get("program") in program_use:
-                    use = max(use, program_use[receipt["program"]])
-                if now - use < IDLE_SECONDS or _active_receipt(receipt):
-                    continue
-                try:
-                    with ExitStack() as locks:
-                        # An orphan may still have a run-local reader lock.
-                        if (path / "run.lock").exists():
-                            locks.enter_context(_flock(path / "run.lock", blocking=False))
-                        _remove(path, counts, "scratch")
-                except BlockingIOError:
-                    continue
-    except BlockingIOError:
-        pass  # another checkout already owns this one global sweep
-    except OSError:
-        counts["errors"] += 1
-    return counts

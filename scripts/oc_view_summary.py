@@ -651,9 +651,9 @@ def question_head(level, asker, *, dans="Dan's question") -> str:
 
 # @beacon[
 #   id=oc-view-summary@summarize_one,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=One sealed generation of the standing account with the run owner's exact in-memory writer route from early quota admission. The owner controls cache reuse and writer slots; the call keeps its prompt and effort scaled timeout and returns useful text and safe provenance.,
+#   comment=One sealed generation of the standing account with the run owner's exact in-memory writer route from early quota admission. The owner controls cache reuse and writer slots; the call keeps its prompt and effort scaled timeout and returns useful text and safe provenance. A failure carries the writer's own typed detail_code (or a safe writer_status/writer_unexpected_error fallback) with zero prose parsing.,
 # ]
 def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
     """The standing account's one sealed call on the owner-admitted route, with no prompt-hash reuse."""
@@ -662,21 +662,28 @@ def summarize_one(prompt: str, model: str, effort: str, *, route=None) -> dict:
         answer = native.write(SYSTEM, prompt, model, effort, limit=call_limit(prompt, effort),
                               **({"route": route} if route is not None else {}))
     except Exception as error:
-        message = str(error) if isinstance(error, getattr(native, "WriterError", ())) else "The summary writer failed"
-        return summary_result("unavailable", model=model, effort=effort, error=message)
+        if isinstance(error, getattr(native, "WriterError", ())):
+            code = getattr(error, "detail_code", None) or f"writer_{getattr(error, 'status', 'failed')}"
+            return summary_result("unavailable", model=model, effort=effort, error=str(error), error_code=code)
+        return summary_result("unavailable", model=model, effort=effort, error="The summary writer failed",
+                              error_code="writer_unexpected_error")
     text = str(answer.get("text") or "").strip()
     if not text:
-        return summary_result("unavailable", model=model, effort=effort, error="The summary writer returned no text")
+        return summary_result("unavailable", model=model, effort=effort,
+                              error="The summary writer returned no text", error_code="writer_empty_text")
     return {"status": "ready", "error": None, "text": text, "seconds": answer.get("seconds"),
             "usage": answer.get("usage") or {}, "model": answer.get("model") or model,
             "effort": answer.get("effort") or effort, "account": answer.get("account"),
             "route": answer.get("route"), "cached": False, "at": time.time()}
 
 
-def summary_result(status, *, model=None, effort=None, error=None) -> dict:
-    """Keep Boom v1's four summary states and unknown/nonready fields."""
-    return {"status": status, "text": None, "at": None, "cached": False, "model": model, "effort": effort,
-            "seconds": None, "usage": {}, "error": error}
+def summary_result(status, *, model=None, effort=None, error=None, error_code=None) -> dict:
+    """Keep Boom v1's four summary states and unknown/nonready fields; a failure carries its typed error code."""
+    result = {"status": status, "text": None, "at": None, "cached": False, "model": model, "effort": effort,
+              "seconds": None, "usage": {}, "error": error}
+    if error_code is not None:
+        result["error_code"] = error_code
+    return result
 
 
 def summary_wire(result: dict | None) -> dict:
@@ -709,6 +716,25 @@ def summary_wire(result: dict | None) -> dict:
         out["live"] = live
     if "update" in result:
         out["update"] = update_wire(result["update"], json_mode=bool(result.get("_json")))
+        source = result.get("update")
+        if isinstance(source, dict) and isinstance(out.get("update"), dict):
+            for wire_key, names in (
+                    ("failedStage", ("failedStage", "failed_stage")),
+                    ("errorCode", ("errorCode", "error_code")),
+                    ("gathererState", ("gathererState", "gatherer_state")),
+                    ("writerState", ("writerState", "writer_state")),
+                    ("publicationState", ("publicationState", "publication_state"))):
+                for name in names:
+                    if name in source:
+                        out["update"][wire_key] = source[name]
+                        break
+    for key in ("retryEligibility", "retry_eligibility"):
+        if result.get(key) is not None:
+            out["retryEligibility"] = result[key]
+            break
+    error_code = result.get("error_code") or result.get("errorCode")
+    if error_code is not None:
+        out["errorCode"] = error_code
     if isinstance(result.get("investigator"), dict):
         out["investigator"] = result["investigator"]
     if isinstance(result.get("answerer"), dict):
@@ -876,12 +902,12 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Return requested or labelled fallback accounts and native messages before admission or gathering; eligible replacements share the detached owner. Pass raw gatherer and answerer requests so only the owner reads posture and resolves ladders. Preserve question size helper rule models collected receipts prompt-author and keep-under; a waiting caller attaches no marker AP.,
+#   comment=Return requested or labelled fallback accounts and native messages before admission or gathering; eligible replacements share the detached owner. Pass raw gatherer and answerer requests so only the owner reads posture and resolves ladders. Preserve question size helper rule models collected receipts prompt-author and keep-under; a waiting caller attaches no marker AP. A durable operation_id reaches observe only when that seam accepts it, and a pre-cutover BoomNotMigrated refusal is re-raised rather than reported as an unavailable account.,
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, no_chinese=False, tools=None,
                    answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None,
-                   prompt_author=False, keep_under=None) -> dict:
+                   prompt_author=False, keep_under=None, operation_id=None) -> dict:
     """No full source reads, prepared files, gatherer or account writer runs on this foreground path (a question's
     small follow-up selector call is the one exception: oc_view_run.follow_up).
     `collected` carries standing receipts that the caller has already waited on. `prompt_author` (--prompt-author)
@@ -893,10 +919,17 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
     raw gatherer and answering-agent requests pass to the owner, which resolves both ladders once before spending.
     The helper agent (helper_agent_choice) keeps its no-Chinese rule here.
     `check_model` and `combiner_model` (MODEL:EFFORT, validated by the caller) ride on the run as
-    given. With no question every call is the standing account's on the sealed writer, unchanged."""
+    given. With no question every call is the standing account's on the sealed writer, unchanged.
+    `operation_id` is the CLI's durable --operation-id: it reaches `observe` only when that seam accepts it
+    (P4b adds it), so pre-cutover callers keep working unchanged."""
     from oc_view_cache import effective_hint
     from oc_view_run import observe
     from oc_view_research import helper_agent_choice, no_chinese_requested
+    from engine.prog.boom import BoomNotMigrated
+    import inspect
+    operation = {}
+    if operation_id is not None and "operation_id" in inspect.signature(observe).parameters:
+        operation["operation_id"] = operation_id
     model, effort = model_choice(model)
     no_chinese = no_chinese_requested(no_chinese)
     extra = {}
@@ -916,7 +949,10 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
                                       no_chinese=no_chinese, **extra,
                                       **({"collected": collected} if collected else {}),
                                       **({"prompt_author": True} if prompt_author and extra else {}),
-                                      **({"keep_under": list(keep_under)} if keep_under and extra else {}))
+                                      **({"keep_under": list(keep_under)} if keep_under and extra else {}),
+                                      **operation)
+        except BoomNotMigrated:
+            raise
         except Exception as error:
             out[row.handle] = summary_result("unavailable", model=model, effort=effort,
                                              error=f"Account cache unavailable: {brief(error, 220)}")

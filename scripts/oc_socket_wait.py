@@ -27,7 +27,9 @@ The task itself is judged from the socket's ## Result, never from exit 0.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
+import sqlite3
 import time
 from typing import Callable
 
@@ -109,39 +111,42 @@ def boom_marker(note: str):
         if (isinstance(marker, dict) and type(marker.get("schema_version")) is int and marker["schema_version"] == 1
                 and re.fullmatch(r"[a-f0-9]{32}", str(marker.get("run_id") or ""))
                 and marker.get("mode") in ("summary", "tools") and isinstance(marker.get("target"), str)):
-            found = marker
+            found = {**marker, "run_id": str(marker["run_id"])}
     return found
 
 
 def _boom_waiter(marker, add):
-    """A positive reader incarnation lets the global idle sweep spare files this wait still needs."""
-    import os
-    from oc_view_run import find_run, process_start
-    from oc_view_cache import Cache
-    run = find_run(marker["run_id"])
-    if not run:
+    """Record or clear this wait's live process witness in the SQLite waiter table that blocks retention."""
+    from engine.prog.boom import Boom
+    from engine.store import Store
+    from proc_witness import proc_witness
+    witness = proc_witness(os.getpid())
+    if not witness or not witness.get("boot_id"):
         return
-    cache = Cache(run["program"])
-    witness = {"pid": os.getpid(), "start": process_start(os.getpid())}
-    with cache.lock():
-        run = cache.load_run(marker["run_id"]) or run
-        waiters = [w for w in run.get("waiters") or [] if w != witness and process_start(w.get("pid")) == str(w.get("start"))]
-        run["waiters"] = waiters + ([witness] if add else [])
-        cache.save_run(marker["run_id"], run)
+    with Store.open() as store:
+        boom = Boom(store)
+        run_id = str(marker["run_id"])
+        if add:
+            boom.register_waiter(run_id, int(witness["pid"]), str(witness["start_ticks"]),
+                                 str(witness["boot_id"]))
+        else:
+            boom.unregister_waiter(run_id, int(witness["pid"]), str(witness["start_ticks"]),
+                                   str(witness["boot_id"]))
 
 
 # @beacon[
 #   id=oc-socket-wait@boom_wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Observe a typed boom run before native allocation by reading its local receipt every 5 s and the socket if that receipt is absent; publication proves readiness while failed pending and unknown remain distinct from native session idleness. A pending receipt whose owner process is gone (oc_view_run.owner_gone) ends the wait with exit 4 and the look that resumes it, never a re-arm forever.,
+#   comment=Observe a typed boom run before native allocation through the read-only Room.boom_run projection and register this wait's live process witness in prog_boom_waiters every 5 s; publication proves readiness while failed pending and unknown remain distinct from native session idleness. A pending receipt whose owner is gone ends the wait with exit 4 and the look that resumes it, never a re-arm forever, but a NULL-witness launching run stays pending inside OWNER_START_GRACE_S (30 s of started_at) and an attached owner that is dead is never excused; a handed-over wait returns 9 before registering.,
 # ]
 def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="oc_seat.sh", out=print,
-              sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None, gone=None):
+              sleep=time.sleep, clock=time.monotonic, wall=time.time, poll=LAP_S, register=None, gone=None):
     """Return None for an ordinary socket; never interpret native seat idleness as boom completion.
-    `gone(run)` says a pending receipt has no running owner (default oc_view_run.owner_gone on the local store; an
-    injected `receipt` reader with no `gone` is never judged ownerless)."""
-    from oc_view_run import find_run, owner_gone
+    `gone(run)` says a pending receipt has no running owner (default: the run's live owner witness from
+    Room.boom_run, respecting OWNER_START_GRACE_S for a newly claimed NULL-witness launching run;
+    an injected `receipt` reader with no `gone` is never judged ownerless)."""
+    from engine.prog.boom import BoomNotMigrated, OWNER_START_GRACE_S
     read = read or (lambda: read_socket(socket))
     try:
         marker = boom_marker(read())
@@ -149,12 +154,42 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
         return None  # Preserve ordinary socket resolution/error behavior.
     if not marker:
         return None
-    gone = gone or (owner_gone if receipt is None else (lambda run: False))
-    receipt = receipt or (lambda: find_run(marker["run_id"]))
+    injected = receipt is not None
+
+    def _default_gone(run):
+        if run.get("owner_alive") is not False:
+            return False
+        if run.get("state") == "launching" and run.get("owner_pid") is None:
+            started = run.get("started_at")
+            if started is None:
+                started = run.get("startedAt")
+            if isinstance(started, (int, float)) and float(wall()) - float(started) < OWNER_START_GRACE_S:
+                return False
+        return True
+
+    gone = gone or ((lambda run: False) if injected else _default_gone)
+    if receipt is None:
+        def receipt():
+            from engine.room import Room
+            from engine.store import Store
+            with Store.reader() as store:
+                answer = Room.over(store, clock=wall).boom_run(marker["run_id"])
+            error = answer.get("error") or {}
+            if not answer.get("ok"):
+                if error.get("code") == "boom_migration_pending":
+                    raise BoomNotMigrated(str(error.get("message") or "Boom migration pending"))
+                return None
+            data = answer.get("data")
+            return data if isinstance(data, dict) else None
     register = register or _boom_waiter
+    if superseded:
+        handed = superseded()
+        if handed:
+            out(handed)
+            return 9
     try:
         register(marker, True)
-    except (OSError, ValueError):
+    except (OSError, ValueError, sqlite3.IntegrityError):
         pass
     start, said = clock(), None
     try:
@@ -166,18 +201,27 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
                     return 9
             try:
                 run, error = receipt(), None
+            except BoomNotMigrated:
+                raise
             except Exception as e:
                 run, error = None, str(e)
-            if run and (run.get("mode") != marker["mode"] or run.get("target") != marker["target"]):
-                run, error = None, "The local receipt does not match the typed socket."
             if run:
-                if run.get("state") == "failed":
-                    out(f"⚠️ {canonical(socket)} boom update failed: {run.get('error') or 'needs attention'}")
+                target = (run.get("target") or (run.get("detail") or {}).get("target")
+                          or run.get("program"))
+                if run.get("mode") != marker["mode"] or (
+                        target is not None and marker.get("target") is not None and target != marker["target"]):
+                    run, error = None, "The local receipt does not match the typed socket."
+            if run:
+                state = run.get("state") or "launching"
+                if state in ("failed", "cancelled"):
+                    detail = run.get("error_detail") or run.get("error")
+                    out(f"⚠️ {canonical(socket)} boom update failed: {detail or 'needs attention'}")
                     return 4
-                if run.get("state") == "ready" and (run.get("localPublished") or run.get("noGeneration")):
+                if state == "ready" and (
+                        run.get("publication_state") in ("published", "not_needed", "superseded")
+                        or run.get("localPublished") or run.get("noGeneration") or run.get("no_generation")):
                     out(f"✅ {canonical(socket)} boom account ready; rerun view without --refresh to retrieve it.")
                     return 0
-                state = run.get("state") or "launching"
                 if gone(run):
                     out(f"⚠️ {canonical(socket)} boom update {marker['run_id']} stopped at {state}: its owner process "
                         "is gone, so nothing will finish it. Look again (the same `oc.sh view`, without --refresh) to "
@@ -205,7 +249,7 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
     finally:
         try:
             register(marker, False)
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.IntegrityError):
             pass
 
 

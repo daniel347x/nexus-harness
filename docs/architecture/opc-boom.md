@@ -3,70 +3,63 @@
 **Beacon tag:** `opc-boom` (standing-account cache, cadence, detached run owner, writer, and `--wait` paths), with the Manager App bridge and UI under `opc-pane` (`BoomBridge`, `boomModel`, `boomMount`) and socket waiting under `opc-host-callers` (`oc_socket_wait.boom_wait`).
 **Related views:** [opc-addressing.md](opc-addressing.md) (CLI `oc.sh view` / NOW / Room-backed three-backend session inventory), [opc-stores.md](opc-stores.md) (all growing stores and retention owners), [opc-host-callers.md](opc-host-callers.md) (host and local polling callers), and [opc-view.md](opc-view.md) (NEXUS View render controller, separate from Boom).
 
-**Scope:** current standing-account and build-run state authority: where Boom accounts, active/terminal run receipts, program aliases, waiter witnesses, publication-recovery checks, failed-attempt retry cooldowns, and Manager App reuse/operation maps live today, and how CLI, waiter, detached-owner, and App paths read and mutate them. This page does not cover the full NOW list or session inventory ([opc-addressing.md](opc-addressing.md)), deterministic packet assembly and TOC folding (`oc_view_story.py`), gatherer/answerer prompt composition (`oc_view_research.py`, `oc_view_answer.py`, `oc_view_sources.py`), program search (`oc_view_find.py`), or `note_writer._write_opencode`'s cold-404 model readiness replay.
+**Scope:** current standing-account and build-run state authority: where Boom accounts, active/terminal run receipts, program aliases, operations, waiter witnesses, publication recovery, failed-attempt retry cooldowns, reclaimed content, and Manager App operation tracking live today, and how CLI, waiter, detached-owner, and App paths read and mutate them. This page does not cover the full NOW list or session inventory ([opc-addressing.md](opc-addressing.md)), deterministic packet assembly and TOC folding (`oc_view_story.py`), gatherer/answerer prompt composition (`oc_view_research.py`, `oc_view_answer.py`, `oc_view_sources.py`), program search (`oc_view_find.py`), or `note_writer._write_opencode`'s cold-404 model readiness replay.
 
-**Drawn from:** committed `origin/main` at `e18afc14` (matching `origin/erd/batch3-curation` at `82099d1e` on every Boom standing-account and run-authority path). This is the system as it actually runs today, warts included; no unbuilt proposal appears here.
+**Drawn from:** the landed W4-C cutover ([ap:0OECIY] rev 2): `scripts/engine/prog/boom.py`, `scripts/engine/prog/boom_migrate.py`, `scripts/oc_boom.py`, `Room.boom*`, `BoomBridge`, and the one-time retirement of the per-program JSON state. This is the system as it runs once the unit is live; no unbuilt proposal appears here.
 
 ## Standing-account and run authority
 
 ```mermaid
 flowchart TB
-    subgraph CLIENTS["CLI, Waiters, and Manager App Boom Readers"]
-        UI["transcription-pane/static/boom.js (Desktop & /m)\ncreateModel (boomModel) · summaryBlock · paintDetailHead\nPOST /api/boom (list, program, questions, answer, cast, rebuild, ask, operation)\nsummaryBlock shows summary.text + summary.update.state/error only\n(no gatherer/writer/publication stage split, error code, or retry eligibility)"]
-        BRIDGE["transcription-pane/boom_bridge.py (BoomBridge via server.py Handler._boom_route)\nVolatile RAM under self.lock: self.jobs, self.kept (600 s REUSE_SECONDS program cache),\nself.operations (operationId -> _Job; lost on App restart -> HTTP 404)\nSpawns bash scripts/oc.sh view --json children (run_child, PaneActivity '/api/boom')\nfor reads, rebuild/ask, and operation polling (--wait-on ‹runId› --wait 0)"]
-        CLI["scripts/oc_view.py:main -> oc_view_now.py:run_now -> oc_view_summary.py:summarize_rows\noc_view_run.py:observe -> request (foreground); wait_runs polls run.json every 2 s (--wait/--wait-on)\n--refresh bypasses the failed-attempt hour; observe calls Cache.touch on display"]
-        WAIT["scripts/oc_socket_wait.py:boom_wait + _boom_waiter\nReads Workflowy boom_view_run marker AP (attach_marker); polls oc_view_run.find_run every 5 s\nMutates run.json['waiters'] ({pid, start}) under cache.lock(); owner_gone -> exit 4"]
+    subgraph CLIENTS["CLI, Waiters, and Manager App Boom Clients (Zero Private State Readers)"]
+        UI["transcription-pane/static/boom.js (Desktop & /m)<br/>createModel (boomModel) · summaryBlock · paintDetailHead<br/>Renders typed failed_stage + error_code &amp; retry_eligibility<br/>(Fetch-latest vs immediately eligible Run-new-standing-account; 404 → lost)"]
+        BRIDGE["transcription-pane/boom_bridge.py + server.py Handler._boom_route<br/>Pre-migration gate: HTTP 503 + Retry-After: 5 (boom_migration_pending)<br/>program · operation · questions · answer → read-only Room (ZERO subprocess)<br/>rebuild · ask → --operation-id dedup (400 conflict) under PaneActivity('/api/boom')<br/>mode='answer' is_standing=0 ≥1h stale → off-thread Boom.touch<br/>BoomBridge.kept &amp; BoomBridge.operations DELETED"]
+        CLI["scripts/oc_view.py (--operation-id) · oc_view_now.py · oc_view_summary.py<br/>oc_view_cache.py (pure policy + blobs; cache_sweep DELETED)<br/>oc_room.py (room boom · room boom-run; exit 75 pre-migration)<br/>oc_boom.py (oc.sh boom migrate --drain 180 · oc.sh boom reclaim)"]
+        WAIT["scripts/oc_socket_wait.py:boom_wait<br/>Reads Room.boom_run every 5 s (ready &amp; publication_state in published|not_needed|superseded → 0)<br/>Registers/unregisters proc_witness via Boom.register_waiter / unregister_waiter<br/>ZERO run.json I/O"]
         UI -->|"POST /api/boom"| BRIDGE
     end
 
-    subgraph STATE["Private Per-Program JSON State & Flocks (scripts/oc_view_cache.py:Cache)"]
-        POLICY["scripts/oc_view_cache.py:choose_action · plan_build · full_owed · question_action\nFailed-attempt hour: attempt.at + 3600 s & run.nextAutomaticAt > now block auto-retry (--refresh bypasses)\nSuccessful-generation hour (account.at + 3600 s); 3 deltas or 24 h -> full; >300K -> gatherer\nCache.touch -> cache_sweep (6 h .sweep.lock, 7 d IDLE_SECONDS; keeps fallback + questions/*.json)"]
-        ENTRY_JSON[("view-summaries/v2/‹uuid›/accounts/‹key›/entry.json\nInline account.text, configuration, cut, coverage, build, lastFullAt, deltaCount, cardPurpose, lastUseAt\nattempt {runId, state, at, nextAutomaticAt, error, quotaRefused}\n(_failed_entry writes attempt while leaving prior account untouched)")]
-        RUN_JSON[("view-summaries/v2/‹uuid›/runs/‹run_id›/run.json\nStates: launching -> gathering -> rendering -> summarizing -> publishing -> ready | failed\nownerPid, ownerStart (/proc/pid/stat, no boot_id), waiters [{pid, start}], scratch,\nlocalPublished, noGeneration, fullOwed, error, nextAutomaticAt, quotaRefused, markers")]
-        PROG_JSON[("view-summaries/v2/‹uuid›/program.json + .locks/{program,run-*,key-*}.lock + .cache.lock\nhandle, aliases, registry, lastUse/lastUseAt (canonical_program alias scan)\nNo background dead-owner reaper; runs prune only when whole program is 7 d idle")]
-        POLICY -. "reads attempt/account/cut; cache_sweep trims idle entries" .-> ENTRY_JSON
-        POLICY -. "cache_sweep inspects active ownerPid/waiters & run-*.lock" .-> RUN_JSON
+    subgraph ENGINE["Engine Room SQLite (engine.sqlite3 · scripts/engine/prog/ · OWNERS['prog']='prog')"]
+        ROOM["Read-Only Room Facade (Store.reader · mode=ro · ZERO writes)<br/>Room.resolve_boom_program (aliases → programs → meta_programs)<br/>Room.boom (retry_eligibility, optional body/runs/questions)<br/>Room.boom_run(run_or_op_id) (owner_alive via proc_witness, live_waiter_count)<br/>Room.boom_runs (keyset paginated limit=20)"]
+        BOOM["Boom Sole Writer (scripts/engine/prog/boom.py · Store.write('prog') BEGIN IMMEDIATE + CAS)<br/>register_program (atomic handle-rename cascade · AliasConflictError)<br/>claim_run (request_sha256 · OperationConflictError · one_active join · SQLite pub-recovery)<br/>attach_owner (CAS) · record_stage &amp; record_failure (terminal-monotonic + (started_at,run_id) fence)<br/>finish_no_generation (no_generation=1, not_needed) · publish_account (superseded fence)<br/>touch (1h debounced is_standing=0) · register_waiter / unregister_waiter"]
+        DB[("prog_boom_meta (migrated_v2_at)<br/>prog_boom_programs (program_uuid PK, program UNIQUE) · prog_boom_aliases<br/>prog_boom_accounts (standing partial unique, published_* vs last_attempt_*)<br/>prog_boom_runs (one_active partial unique, gatherer/writer/publication stages)<br/>prog_boom_operations (operation_id PK) · prog_boom_waiters · prog_boom_reclaim")]
+        KEEP["Keeper (scripts/engine/keeper.py · ZERO disk I/O · &lt;5 ms)<br/>run_pass → Boom.step (≤8 runs, OWNER_START_GRACE_S=30 s CAS, ≤1 --publish-only child)<br/>housekeeping → _RetentionSlot('prog:boom_runs' 30d) + _PieceSlot('prog:boom_blobs' 7d)<br/>(enqueues prog_boom_reclaim; spawns ≤1 detached oc.sh boom reclaim)"]
+        MIG["boom_migrate.py (oc.sh boom migrate --drain 180)<br/>Drains old run-*.lock → reads legacy JSON in place → fsyncs blobs/questions<br/>→ ONE Store.write('prog') tx + migrated_v2_at → archives *.pre-w4c-migrated"]
+        ROOM --> DB
+        BOOM --> DB
+        KEEP -->|"SQLite + proc_witness ONLY"| DB
+        MIG -->|"single-tx cutover"| DB
     end
 
-    subgraph OWNER["Detached Run Owner (scripts/oc_view_run.py:request · owner · _execute)"]
-        CLAIM["oc_view_run.py:request + owner (holds .locks/run-‹id›.lock & key-‹key›.lock)\nJoins _active(cache, key, config, no_chinese); if not owner_alive(run), respawns spawn_owner\ngeneration.json existence check (request:340-341): failed & not localPublished & retained.is_file()\n-> state='publishing', respawn owner (skips writer & failed-attempt hour)\nDead owner stalls with zero progress until a subsequent look calls request()"]
-        GATH["oc_view_story.py:gather_program -> optional oc_view_research.py:gather_research (>300K)\nUpdates run.json state='gathering' -> 'rendering' (_save_run)\nWrites research-input.json & research-manifest.txt (no typed gatherer_state/manifest_sha256)"]
-        WRIT["oc_view_summary.py:summarize_one (standing, under writer_slot .writer-0..5.lock)\nor oc_view_answer.py:answer (tool questions); note_writer.py:write\nsummarize_one:664-666 keeps str(error) only (drops WriterError.code/status)\nWrites scratch/generation.json; owner death in state='summarizing' without it raises RuntimeError (no replay)"]
-        PUB["oc_view_run.py:_execute publication tail (under cache.lock())\nWrites gathering.md/json, _entry_after -> save_entry, _publish_question -> questions/‹record›.json,\nsave_program, then localPublished=True -> state='ready' + rmtree(scratch)\nLate-run wart (_execute:2389-2390): old_at > account.at raises RuntimeError -> _failed_entry overwrites attempt"]
-        CLAIM --> GATH --> WRIT --> PUB
+    subgraph OWNER["Detached Off-Keeper Workers (scripts/oc_view_run.py · scripts/oc_boom.py)"]
+        RUN["oc.sh view_run (--program --run | --publish-only --run)<br/>recent_messages reads Room.program(P) tenures (program.json['registry'] DELETED)<br/>note_writer.WriterError.detail_code (e18afc14 cold-404 flow UNCHANGED)<br/>summarize_one → failed_stage='writer', typed error_code (zero prose parsing)<br/>Writes+fsyncs blobs/‹run_id›.md &amp; questions/‹record_id›.json BEFORE Boom.publish_account"]
+        RECLAIM["oc.sh boom reclaim --limit 32 --budget-s 10<br/>Path-confined off-keeper disk reclamation: fsyncs questions/‹record_id›.json FIRST,<br/>unlinks idle blobs/cuts/scratch, deletes idle is_standing=0 account + reclaim rows"]
     end
 
-    subgraph BLOBS["Local Content Blobs & Run Scratch on Disk"]
-        B_DISK[("view-summaries/v2/‹uuid›/ (beside entry.json / run.json / program.json)\ngathering.md + gathering.json (textSha256) · threads.json (7 d idle)\nquestions/‹record›.json (permanent question history, never swept)\nAccount body & cut live inline in entry.json (no separate blobs/‹run_id›.md or cut_path)")]
-        B_SCR[("oc-scratch/opencode-companion/boom-research/‹run_id›/\nrun.json (shadow witness for cache_sweep) · research-input.json · research-manifest.txt · prompt.txt\ngeneration.json (local publication-recovery authority checked by path existence, no SHA-256)")]
+    subgraph BLOBS["Immutable Content Blobs &amp; Scratch on Disk (Referenced by SQLite Path + SHA-256)"]
+        B_DISK[("view-summaries/v2/‹program_uuid›/<br/>blobs/‹run_id›.md (immutable body_path) · cut_path diff blob<br/>gathering.md + gathering.json (disposable) · threads.json (disposable memo)<br/>questions/‹record_id›.json (permanent history, never swept)<br/>entry.json · run.json · program.json RETIRED")]
+        B_SCR[("boom-research/‹run_id›/<br/>generation_path (verified by SQLite generation_sha256, NEVER path existence)<br/>research-manifest.txt · prompt.txt · earlier/*.md")]
     end
 
-    BRIDGE -->|"bash scripts/oc.sh view --json"| CLI
-    CLI -->|"Cache.load_entry / display / touch"| ENTRY_JSON
-    CLI -->|"choose_action / plan_build / question_action"| POLICY
-    CLI -->|"canonical_program / save_program"| PROG_JSON
-    CLI -->|"find_run / wait_runs (2 s poll)"| RUN_JSON
-    WAIT -->|"find_run (5 s poll) + _boom_waiter"| RUN_JSON
-    CLI -->|"claim / join / respawn (cache.lock)"| CLAIM
-    CLAIM -->|"read/write run.json & nextAutomaticAt"| RUN_JSON
-    CLAIM -->|"read entry.json; _failed_entry (+3600 s)"| ENTRY_JSON
-    CLAIM -. "retained.is_file() recovery check (request:340-341)" .-> B_SCR
-    GATH -->|"state='gathering'/'rendering'"| RUN_JSON
-    GATH -->|"research-input.json, manifest"| B_SCR
-    WRIT -->|"state='summarizing'; error -> _failed_entry"| RUN_JSON
-    WRIT -->|"prompt.txt & generation.json"| B_SCR
-    PUB -->|"1. store_gathering & questions/*.json"| B_DISK
-    PUB -->|"2. save_entry (inline text + cut)"| ENTRY_JSON
-    PUB -->|"3. save_program (aliases, registry)"| PROG_JSON
-    PUB -->|"4. localPublished=True -> ready"| RUN_JSON
-    PUB -. "rmtree(scratch) on ready" .-> B_SCR
+    BRIDGE & CLI & WAIT -->|"read-only SQLite"| ROOM
+    BRIDGE & CLI & WAIT -->|"atomic CAS commands"| BOOM
+    BRIDGE & CLI -->|"spawn detached owner"| RUN
+    KEEP -. "≤1 non-blocking Popen (--publish-only)" .-> RUN
+    KEEP -. "≤1 non-blocking Popen (boom reclaim)" .-> RECLAIM
+    RUN -->|"write+fsync before commit"| B_DISK & B_SCR
+    RUN -->|"Boom.attach_owner / record_stage / publish_account / record_failure"| BOOM
+    RECLAIM -->|"fsync questions FIRST, then unlink/rmtree"| B_DISK & B_SCR
+    RECLAIM -->|"delete idle account + reclaim rows"| BOOM
+    ROOM -. "body=True & include_questions=True read"| B_DISK
 ```
 
-## Current authority and observed warts
+## Authority, readers and retention
 
-- **No single typed store:** operational state lives in per-program JSON files under `~/.local/state/opencode-companion/view-summaries/v2/‹uuid›/` (`accounts/‹key›/entry.json`, `runs/‹run_id›/run.json`, `program.json`) coordinated by local `fcntl.flock` files (`.locks/`, `.cache.lock`, `.sweep.lock`, `.writer-0..5.lock`), with account bodies (`account.text`) and source cuts (`cut`) stored inline inside `entry.json`.
-- **Volatile App state and subprocess polling:** `BoomBridge` (`transcription-pane/boom_bridge.py`) keeps `self.kept` (600 s program reuse) and `self.operations` (`operationId -> _Job`) in server RAM only and spawns `bash scripts/oc.sh view --json` children for reads and `--wait-on` polling; restarting the App drops `self.operations` and returns HTTP 404 to in-flight operation polls.
-- **File-existence publication recovery:** `oc_view_run.request:340-341` detects an already-generated but unpublished answer by checking `Path(scratch / "generation.json").is_file()` (no SHA-256 verification and no separate `writer_state` vs `publication_state` fields); `_execute:2191` refuses to replay a sealed standing call lost mid-`summarizing` without `generation.json`, raising `RuntimeError` into the failed-attempt hour.
-- **Failed-attempt hour and late-run overwrite:** `_failed_entry` and `owner`'s exception handler stamp `attempt.state = "failed"` and `nextAutomaticAt = now + 3600`, blocking automatic retries in `choose_action` and `request` for one hour unless bypassed by explicit `--refresh`. Because `_execute:2389-2390` rejects a late publication (`old_at > account.at`) by raising `RuntimeError`, `owner`'s `except` block calls `_failed_entry` and can overwrite a newer published entry's `attempt` and install a false 1-hour cooldown.
-- **No background dead-owner progress:** `owner_alive` (`oc_view_run.py:73-75`) checks `/proc/‹pid›/stat` start time without `boot_id`; if a detached owner dies, its non-terminal `run.json` remains stalled until a subsequent foreground `request()` respawns it (or `oc_socket_wait.boom_wait` notices `owner_gone` and exits `4`).
-- **Coarse failure projection:** `oc_view_summary.summarize_one:664-666` retains only `str(error)` from `note_writer.WriterError`, dropping `WriterError.code` and `WriterError.status`, and `static/boom.js:summaryBlock` renders only `summary.update.state` and `summary.update.error` without stage separation or explicit retry eligibility.
+- **One typed authority:** every Boom account, alias, run, operation and waiter fact lives in `engine.sqlite3` under `SCHEMA_NAME = "prog.boom"` (`scripts/engine/prog/boom.py`, `OWNERS["prog"] = "prog"`). `Boom` is the sole writer through `Store.write("prog")` (BEGIN IMMEDIATE, CAS on `version`, partial unique indexes `prog_boom_accounts_standing` and `prog_boom_runs_one_active`); `prog_boom_meta['migrated_v2_at']` gates every read and write.
+- **Read-only facade:** `Room.resolve_boom_program`, `Room.boom`, `Room.boom_run` and `Room.boom_runs` read through `Store.reader()` only: alias/UUID/8-hex/handle resolution, typed retry eligibility, `owner_alive`/`live_waiter_count` from `proc_witness`, verified `blobs/<run_id>.md` bodies, keyset-paginated recent runs, and the program's permanent `questions/<record_id>.json` history (including records whose `prog_boom_accounts` row reclaim already deleted). Before migration every read answers `boom_migration_pending`; `oc.sh room boom`/`boom-run` exits `75`.
+- **Zero-I/O Keeper:** `Keeper.run_pass` calls `Boom.step` (dead-owner recovery, `OWNER_START_GRACE_S = 30 s` attach CAS, at most one detached `--publish-only` child, `MAX_PUBLISH_RETRIES = 2`) and its housekeeping slots `prog:boom_runs` (30 days, FK/waiter-safe) and `prog:boom_blobs` (7 days, idle `is_standing=0` only). No hashing, `fsync`, `unlink` or `rmtree` runs inside the keeper; reclamation is queued and drained by the detached `oc.sh boom reclaim` child.
+- **One-time cutover:** `oc.sh boom migrate --drain 180 [--dry-run]` drains pre-cutover CLI owners, reads the legacy `entry.json`/`run.json`/`program.json` (and pending `generation.json`) in place, fsyncs immutable `blobs/<run_id>.md`, `cut_path` and `questions/<record_id>.json`, commits every row plus `migrated_v2_at` in ONE transaction, and only then renames the legacy files to `*.pre-w4c-migrated`; a held lock or pre-commit crash aborts with zero writes and an idempotent rerun.
+- **Content blobs, not authority:** account bodies (`blobs/<run_id>.md`), diff cuts (`cut_path`), `gathering.md`/`gathering.json` and `threads.json` are rebuildable content/memo files referenced by SQLite path and SHA-256; `questions/<record_id>.json` is permanent history and is never swept. `oc_view_cache` keeps the pure cadence policy and the blob helpers (`write_body_blob`, `read_body_blob`, `write_cut_blob`, `read_cut_blob`); `cache_sweep`, and operational reads/writes of `entry.json`, `run.json` and `program.json`, are deleted.
+- **Detached owner:** `oc.sh view_run` claims through `Boom.claim_run` (canonical `request_sha256`, operation conflict, active-run join, publication recovery), reports typed stages (`gatherer_state`, `writer_state`, `publication_state`, `failed_stage`, `error_code`), writes and fsyncs the immutable blobs before `Boom.publish_account`, tolerates a newer run's publication as `superseded`, and recovers an unpublished generation through `--publish-only` with SHA-256 verification — never from a file's mere existence. `note_writer.WriterError.detail_code` and `oc_view_summary`'s `error_code` carry the typed failure; no prose is parsed.
+- **CLI and waiter:** `oc.sh view` accepts `--operation-id` and exits `75` before migration; `oc_socket_wait.boom_wait` reads `Room.boom_run` every 5 s, registers its live witness through `Boom.register_waiter`, and exits `0` on a published, not-needed or superseded ready run and `4` on failure or a dead owner. No `run.json` and no `cache.lock`.
+- **Manager App:** `BoomBridge` answers all `/api/boom` modes in-process from read-only `Room` and verified disk blobs (zero `oc.sh view` subprocesses), returns HTTP `503` + `Retry-After: 5` with `code: boom_migration_pending` before migration, dedups `rebuild`/`ask` by `operation_id` through `prog_boom_operations` (HTTP `400` on a changed request), and keeps only in-flight HTTP child bookkeeping in RAM — `BoomBridge.kept`, `BoomBridge.operations` and `REUSE_SECONDS` are deleted. `boom.js` renders stage-specific failure copy and explicit retry eligibility, keeping `404 → lost`.

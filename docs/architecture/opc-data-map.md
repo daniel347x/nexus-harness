@@ -22,7 +22,9 @@ program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_me
 for the card's local sections, the seal ledger and the Seal Queue, while `program-cards/CORE.json` is only a rebuildable
 Workflowy card cache and `program-seals.jsonl` and `seal-queue.json` are retired; the atomic seal's Docket leg joins
 W3-A's real `engine.dk`.
-
+The W4-C Boom cutover ([ap:0OECIY]) makes `prog_boom_*` the one standing-account, run, operation and waiter authority
+(`scripts/engine/prog/boom.py`), read through read-only `Room.boom*` and `BoomBridge` and written only by `Boom`,
+and retires the per-program `entry.json`, `run.json` and `program.json`.
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -88,6 +90,15 @@ flowchart LR
         RCPT[("host.sqlite3 receipts / agy_records kind=receipt ·<br/>opencode.db session_message")]
     end
 
+    subgraph BOOM["Boom standing accounts and build runs (W4-C)"]
+        WAITB["oc_socket_wait.boom_wait<br/>Room.boom_run + prog_boom_waiters every 5 s"]
+        BRIDGEB["BoomBridge + server.py Handler._boom_route<br/>read-only Room; 503 + Retry-After pre-migration; operation_id dedup"]
+        BOOMW["Boom (scripts/engine/prog/boom.py)<br/>sole writer · claim/publish/failure fences · zero-I/O Keeper step"]
+        ROOMB["Room.boom / boom_run / boom_runs<br/>(Store.reader · retry eligibility · owner_alive)"]
+        BOOMDB[("engine.sqlite3 prog_boom_meta · prog_boom_programs/aliases<br/>prog_boom_accounts · prog_boom_runs · prog_boom_operations<br/>prog_boom_waiters · prog_boom_reclaim")]
+        BOOMBLOB[("view-summaries/v2/‹uuid›/blobs/‹run_id›.md (immutable)<br/>questions/‹record_id›.json (permanent) · cut_path · scratch")]
+    end
+
     subgraph DSK["Desk rulings and cards"]
         RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items · desk_deliveries ·<br/>desk_modes · desk_seq_log · desk_counters")]
         RUNS[("memory/desk/runs/DK-*/ scratch (never scanned)<br/>· requests/active/ for non-Desk kinds")]
@@ -138,10 +149,18 @@ flowchart LR
     KEEP --> DOOR
     KEEP --> SB
     KEEP --> TEN
+    KEEP -->|"Boom.step + prog:boom_runs / prog:boom_blobs slots"| BOOMDB
+    BOOMW --> BOOMDB
+    ROOMB -->|"SELECT only"| BOOMDB
+    BOOMW -. "verified body blobs" .-> BOOMBLOB
+    BRIDGEB --> ROOMB
+    WAITB --> ROOMB
+    BRIDGEB -->|"CAS rebuild / ask"| BOOMW
     CLI --> ROOT
     CLI --> HELD
     CLI --> FILES
     CLI --> SOCK
+    CLI -->|"room boom · view_run"| ROOMB
     WFD --> ROOT
     WFD --> SOCK
     WFD --> JOUR
@@ -154,6 +173,9 @@ flowchart LR
     CLI -->|"oc.sh seal / room seal / card wait"| PROGREC
     PROGREC --> PROGDB
     KEEP -.->|"Watches.step / MailWorker.deliver (read-only SELECT)"| PROGDB
+
+    APP -->|"POST /api/boom"| BRIDGEB
+
     EXP --> ND
     BAK --> BDEC
     HELD --> RCPT
@@ -472,6 +494,10 @@ flowchart LR
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | rebuildable Workflowy card cache only (zero local sections) | `ProgramCards.write` / `sync` |
+
+| Booms | `engine.sqlite3` `prog_boom_programs`, `prog_boom_aliases`, `prog_boom_accounts` | one Boom program identity / alias / standing or question account | truth | `Boom.register_program` / `Boom.publish_account` (sole writer; read via read-only `Room.boom`) |
+| Booms | `engine.sqlite3` `prog_boom_runs`, `prog_boom_operations`, `prog_boom_waiters`, `prog_boom_reclaim`, `prog_boom_meta` | one build run / operation / live waiter witness / queued reclaim path / the `migrated_v2_at` gate | truth (30-day run retention; a live waiter or `published_run_id` blocks pruning) | `Boom.*` (sole writer); `Boom.register_waiter`/`unregister_waiter`; `Keeper` → `Boom.reclaim_step` → `oc.sh boom reclaim` |
+| Booms | `view-summaries/v2/<uuid>/blobs/<run_id>.md`, `cut_path`, `gathering.md`/`gathering.json`, `threads.json`, `questions/<record_id>.json` | one immutable answer body / diff cut / rebuildable content or memo / permanent question record | content referenced by SQLite path + SHA-256; `questions/*.json` permanent history | `oc_view_run` (write+fsync before publish), `oc_view_cache` blob helpers; reclamation never removes question files |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
 | Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `seats_deliveries`, `engine_once`, `sb_watches`, `sb_digest`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / standing delivery / once-only send / watch / note / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `sb_digest` takes no new row since W2-B and drops in W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
@@ -527,3 +553,6 @@ flowchart LR
   (`decisions`/`decision`/`cards`/`decide`), `Desk.create_run`/`commit_ruling`/`record_fate`, `oc_inbox_agent.admit`/
   `hold`, `engine.seats.batch._as_offered`, `Keeper.run_pass`, `oc_engage.owed_question`/`build_card`, and
   `MailWorker` instruction validity.
+- **`opc-boom` (W4-C):** `Boom`, `Room.resolve_boom_program`/`boom`/`boom_run`/`boom_runs`, `BoomBridge`,
+  `oc_view_run.main` (`--publish-only`), `oc_boom.main`, and `oc_socket_wait.boom_wait` — the typed Boom authority
+  and its read-only readers named above.
