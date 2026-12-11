@@ -7,8 +7,10 @@ one spelling. This module has no engine, Workflowy or filesystem dependency.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import re
 import unicodedata
+from typing import Any
 
 
 _AP = re.compile(r"\[ap:([a-z0-9]{3,})\]", re.I | re.ASCII)
@@ -86,3 +88,99 @@ def lookup_ap(ap, nodes) -> dict:
             if uuid is not None:
                 found[str(uuid)] = {"uuid": str(uuid), "name": node.get("name") or node.get("nm") or ""}
     return {"ap": ap, "match_count": len(found), "candidates": [found[key] for key in sorted(found)]}
+
+
+HANDLE_KINDS: tuple[str, ...] = ("ap", "uuid", "uuid8")
+
+
+@dataclass(frozen=True)
+class Handle:
+    """One parsed handle: its kind and the one spelling each kind stores."""
+
+    kind: str
+    canonical: str
+    core_or_hex: str
+
+
+_AP_EXACT = re.compile(r"\[ap:([A-Za-z0-9]{3,})\]", re.I | re.ASCII)
+_AP_PREFIXED = re.compile(r"ap:([A-Za-z0-9]{3,})", re.I | re.ASCII)
+_UUID_EXACT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I | re.ASCII)
+_UUID8_EXACT = re.compile(r"[0-9a-f]{8}", re.I | re.ASCII)
+_BARE_CORE = re.compile(r"[A-Za-z0-9]{3,}", re.ASCII)
+
+
+# @beacon[
+#   id=anchor-ids@parse_handle,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=Strict one-handle parser: an explicit [ap:CORE] or ap:CORE is an AP even when the core looks like eight hex characters, a canonical 36-char UUID and a bare 8-hex UUID prefix keep their own kinds, and every other shape is refused so an 8-hex UUID prefix is never misread as an AP.,
+# ]
+def parse_handle(value: Any) -> Handle:
+    """Parse one whole handle: ``[ap:CORE]``/``ap:CORE``, a 36-char UUID, or a bare 8-hex prefix.
+
+    The explicit AP form wins over every other shape, so ``[ap:3f3754e2]`` is an AP and not a
+    UUID8. UUID forms are lowercased; anything else raises ``ValueError``.
+    """
+    text = "" if value is None else str(value)
+    match = _AP_EXACT.fullmatch(text) or _AP_PREFIXED.fullmatch(text)
+    if match:
+        core = match.group(1).upper()
+        return Handle("ap", f"[ap:{core}]", core)
+    if _UUID_EXACT.fullmatch(text):
+        lowered = text.lower()
+        return Handle("uuid", lowered, lowered)
+    if _UUID8_EXACT.fullmatch(text):
+        lowered = text.lower()
+        return Handle("uuid8", lowered, lowered)
+    raise ValueError(f"not a handle: {value!r}")
+
+
+def try_parse_handle(value: Any) -> Handle | None:
+    """The non-raising boundary: a parsed Handle, or None when the value is not one."""
+    try:
+        return parse_handle(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def ap_core(value: Any, *, allow_bare: bool = False) -> str | None:
+    """Extract the uppercase AP core from the first ``[ap:CORE]``/``ap:CORE`` in a value.
+
+    A bare whole-string core is accepted only with ``allow_bare=True``, and never when it is
+    UUID- or UUID8-shaped. UUIDs and malformed values return None.
+    """
+    text = "" if value is None else str(value)
+    match = _AP_EXACT.search(text) or _AP_PREFIXED.search(text)
+    if match:
+        return match.group(1).upper()
+    if not allow_bare:
+        return None
+    candidate = text.strip()
+    if _UUID_EXACT.fullmatch(candidate) or _UUID8_EXACT.fullmatch(candidate):
+        return None
+    bare = _BARE_CORE.fullmatch(candidate)
+    return bare.group(0).upper() if bare else None
+
+
+def find_ap_citations(text: str) -> tuple[str, ...]:
+    """Every ``[ap:CORE]`` citation in textual order, deduplicated, in the storage spelling."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _AP_EXACT.finditer("" if text is None else str(text)):
+        canonical = f"[ap:{match.group(1).upper()}]"
+        if canonical not in seen:
+            seen.add(canonical)
+            found.append(canonical)
+    return tuple(found)
+
+
+def grammar_descriptor() -> dict[str, Any]:
+    """The machine-readable handle grammar, JSON-serializable for the App's metadata route."""
+    return {
+        "schema_version": 1,
+        "handle_kinds": ["ap", "uuid", "uuid8"],
+        "ap_pattern": r"\[ap:([A-Za-z0-9]{3,})\]",
+        "ap_min_core_len": 3,
+        "uuid_pattern": r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "uuid8_pattern": r"[0-9a-f]{8}",
+    }

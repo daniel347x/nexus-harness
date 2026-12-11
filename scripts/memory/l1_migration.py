@@ -68,8 +68,10 @@ def remove_doc(db, key, *, report_revoked=False):
             if report_revoked:
                 counts["revoked"].append({"source": edge["src"], "destination": edge["dst"],
                     "relation": edge["rel"], "why": "The note no longer has confirmed level 1 words."})
-    db.execute("UPDATE chunks SET canonical_ref=NULL WHERE canonical_ref=? OR substr(canonical_ref,1,?)=?",
-               (key, len(key) + 1, key + "¶"))
+    row = db.execute("SELECT doc_id FROM docs WHERE key=?", (key,)).fetchone()
+    if row:
+        db.execute("""UPDATE chunks SET canonical_doc_id=NULL, canonical_chunk_index=NULL
+                      WHERE canonical_doc_id=?""", (row["doc_id"],))
     store.delete_doc(db, key)
     return counts
 
@@ -105,6 +107,7 @@ def replace_doc(db, doc, *, retain_unclear=True):
         if matching:
             match = next((c for c in matching if c["seq"] == chunk["seq"]), matching[0])
             exact_map[ref] = f"{key}¶{match['seq']}"
+    old_doc_id = old[0]["doc_id"]
     db.execute("SAVEPOINT l1_reference_migration")
     try:
         changed = db.upsert_doc(doc, doc["chunks"], doc["edges"])
@@ -152,8 +155,10 @@ def replace_doc(db, doc, *, retain_unclear=True):
             counts["remapped"] += target != edge["dst"]
             edge["dst"] = target
             store.add_edges(db, [edge])
-        db.execute("UPDATE chunks SET canonical_ref=NULL WHERE substr(canonical_ref,1,?)=?",
-                   (len(key) + 1, key + "¶"))
+        rebuilt = db.execute("SELECT doc_id FROM docs WHERE key=?", (key,)).fetchone()
+        db.execute("""UPDATE chunks SET canonical_doc_id=NULL, canonical_chunk_index=NULL
+                      WHERE canonical_doc_id IN (?,?)""",
+                   (old_doc_id, rebuilt["doc_id"] if rebuilt else old_doc_id))
         db.execute("RELEASE l1_reference_migration")
         return changed, counts
     except UnclearReference as error:

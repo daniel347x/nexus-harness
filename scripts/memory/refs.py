@@ -8,7 +8,9 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-REF_PREFIXES = ("h:", "app-note:", "reply:", "wf:", "nx:", "claim:", "ruling:")
+from memory.vocab import load_vocab
+
+REF_PREFIXES: tuple[str, ...] = load_vocab().prefix_order
 
 
 def split_chunk(ref: str) -> tuple[str, int | None]:

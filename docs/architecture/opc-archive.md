@@ -79,6 +79,12 @@ the act that finishes it (an acceptance, a recorded steer or Q&A through
 `oc_freeze.mark_quietly`, a closed Conductor-sessions part), `oc.sh freeze`, or Dan
 typing the tag.
 
+The cut, the daily run's inventory and the freeze sweep ask one module what a Dock is:
+`scripts/nexus_vocab.py` reads the configured `config/nexus_vocab.toml` snapshot and
+classifies a trailing tag as Dock identity only when it is a bare base or an active
+`--local`/`--fav` variant — `--deprecated` and unknown postfixes are not Dock identity —
+with zero per-node NEXUS RPCs.
+
 ## The archive step: export, witness, verify, delete
 
 ```mermaid

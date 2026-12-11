@@ -76,6 +76,10 @@ only, no lock on Linux, raising/clearing `nexus:view` if blocked), writes
 `view_*` fields), releases `run.lock`, and if housekeeping is due spawns `git gc --auto` detached at idle I/O and CPU
 priority.
 
+The layout it writes is `scripts/oc_export_layout.py`: it asks `scripts/nexus_vocab.py` (`config/nexus_vocab.toml`)
+what is a Dock and `scripts/record_kinds.py` (`config/record_kinds.toml`) for `ROOT_TAG`/`CARD_TAG`, so the folder
+rule and the two record marker tags have one source each.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -166,4 +170,5 @@ Code: `scripts/oc_export.py` (`Source`, `render_scratch_dir`, `cmd_run`, `cmd_no
 `Repo.bulk`, `Repo.has_live_waiters`, `Repo.ensure_ref_lock_timeouts`, `Repo.find_request_commit`,
 `Repo.housekeeping_detached`), `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`,
 `reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`), `scripts/oc_html.py`
-(`land_report`), `scripts/phone_links_server.py` (`serve`), units `scripts/systemd/oc-export.{timer,service}`.
+(`land_report`), `scripts/phone_links_server.py` (`serve`), `scripts/oc_export_layout.py` (`is_dock`,
+`is_unit_root`, `holds_unit`, `place`, `ROOT_TAG`, `CARD_TAG`), units `scripts/systemd/oc-export.{timer,service}`.
