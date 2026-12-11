@@ -556,7 +556,7 @@ def test_table_failure_also_removes_its_copy(census, tmp_path):
     cache = tmp_path / "cache"
     with pytest.raises((OSError, ValueError, sqlite3.DatabaseError)):
         census.tables({**row(id="store:usage"), "backup_group": "E"},
-                      backup_config={"local_root": str(root.parent.parent), "groups": {"E": {}}}, cache=cache)
+                      backup_config={"local_root": str(root.parent.parent), "groups": {"E": {"kind": "sqlite"}}}, cache=cache)
     assert not list(cache.iterdir())
 
 
