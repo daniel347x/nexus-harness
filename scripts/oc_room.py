@@ -166,7 +166,10 @@ def parser():
     return root
 
 
-_MAIL_VERBS = ("mail", "send", "withdraw", "answer", "resolve")
+_MAIL_VERBS = ("mail", "send", "withdraw", "answer")
+# Rendering only: a ``resolve`` may answer a mailbox message, so its data renders as mail; an ordinary address
+# resolution carries no mail fields and renders as an address regardless.
+_MAIL_RENDER_VERBS = (*_MAIL_VERBS, "resolve")
 
 
 def _read_text_arg(path_str):
@@ -263,8 +266,12 @@ def dispatch(room, args):
         return room.health()
     if verb == "resolve":
         if a.get("as_state") is not None:
+            if fresh:
+                raise ValueError("--fresh is not supported for the resolve mailbox verb")
             return _mail_resolve(room, a)
         if a.get("why_file") is not None or a.get("by") is not None:
+            if fresh:
+                raise ValueError("--fresh is not supported for the resolve mailbox verb")
             raise ValueError("resolving a message needs --as admitted|not_admitted|withdrawn|send")
         return room.resolve(a["target"], fallback_program=a["fallback_program"], **modes)
     if verb == "program":
@@ -638,7 +645,7 @@ def present(answer, verb):
         lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
         if holder.get("unknown_reason"):
             lines.append(f"unknown_reason={holder['unknown_reason']}")
-    elif data and verb in _MAIL_VERBS and _is_mail_data(data):
+    elif data and verb in _MAIL_RENDER_VERBS and _is_mail_data(data):
         if data.get("mail_id"):
             lines.append(_mail_line(data))
             if data.get("body") is not None:
@@ -695,7 +702,7 @@ def present(answer, verb):
                          f" · {row['state']} · outstanding {row['release_outstanding']}"
                          f" · {row.get('last_error') or 'no error'} · as of {at}")
             continue
-        if verb in _MAIL_VERBS:
+        if verb in _MAIL_RENDER_VERBS:
             lines.append(_mail_line(row))
             continue
         if verb == "turns":

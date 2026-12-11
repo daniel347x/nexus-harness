@@ -1,7 +1,8 @@
-"""The mailbox's tables (W2-A §6.3 item 2, W2-B §4.1): five tables and their partial indexes, two additive steps.
+"""The mailbox's tables (W2-A §6.3 item 2, W2-B §4.1): five tables and their partial indexes, three additive steps.
 
 Every hot predicate is a column or a partial index here; no SQL JSON extraction is used anywhere in the mailbox.
-``Mail.ensure(store)`` applies this step as module ``"msg"``; a store that already holds it is left as it is.
+``Mail.ensure(store)`` applies these additive steps as module ``"msg"``; a store that already holds them is left as
+it is, and a store that holds only earlier steps gains the later ones without losing a row.
 """
 from __future__ import annotations
 
@@ -142,7 +143,13 @@ MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
         """CREATE INDEX IF NOT EXISTS msg_handover_open_owner ON msg_handover_obligations(owner_scope, owner_session, message) WHERE state = 'open';""",
     ),
     (
-        # 5 · the Mail authority's cutover counter (W2-B §4.1): seeded pre-cutover; only W2-C flips it live
+        # 5 · the exact msg_messages.version a worker took into custody, so the accepted write mark can refuse a row
+        # that was touched (answered, withdrawn, resolved) between custody and its native input. Nullable: an attempt
+        # recorded before this step carries NULL and is verified on its state and answer flag alone.
+        """ALTER TABLE msg_attempts ADD COLUMN message_version INTEGER;""",
+    ),
+    (
+        # 6 · the Mail authority's cutover counter (W2-B §4.1): seeded pre-cutover; only W2-C flips it live
         """CREATE TABLE IF NOT EXISTS msg_counters(
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL,
