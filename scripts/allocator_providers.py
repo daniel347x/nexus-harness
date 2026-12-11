@@ -561,7 +561,7 @@ def proxy_refusal_kind(route_name: str, status: int | None, text: str) -> str:
 
 # @beacon[
 #   id=allocator-providers@body_retry_after_seconds,
-#   slice_labels=opc-basic,opc-allocator,
+#   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Reads provider body retry-wait hints from config/allocator-providers.json only after HTTP Retry-After headers are absent.,
 # ]

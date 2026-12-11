@@ -1236,7 +1236,7 @@ def _annual_witnesses(label: str, lane: dict) -> list[dict]:
 #   id=oc-backend@quota_rows,
 #   slice_labels=opc-claude-seats,opc-allocator,
 #   kind=ast,
-#   comment=The one quota row source (contract rev 1 §4, [ap:BQKQDF] items 15 and 39): record-shaped rows on which quota_snapshot, _annual_guard_snapshot and annual_meter_binding answer exactly as on every record. A host that announces questions answers the quota question (each login's newest frames, and the annual lanes' frames, bindings and readiness as witness rows), sized by logins and epochs, never sessions; an older host keeps today's default-window read. An unreadable host is a SeatError.,
+#   comment=The one quota row source: record-shaped rows on which quota_snapshot, _annual_guard_snapshot and annual_meter_binding answer exactly as on every record. A host that announces questions answers the quota question (each login's newest frames, and the annual lanes' frames, bindings and readiness as witness rows), sized by logins and epochs, never sessions; an older host keeps today's default-window read. An unreadable host is a SeatError.,
 # ]
 def quota_rows(host: Any, *, account: dict | None = None, credential_binding: dict | None = None,
                wait: bool | None = False) -> list[dict]:

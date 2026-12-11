@@ -283,7 +283,7 @@ def card_done(program):
 
 # @beacon[
 #   id=oc-allocator-queue@lifecycle,
-#   slice_labels=opc-allocator-agent,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
 #   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. Automatic output is factual; prose repair hints teach a quoted heredoc.,
 # ]
