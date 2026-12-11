@@ -10,7 +10,10 @@ write. After it, `program`, `operation`, `questions` and `answer` are served str
 and the durable `prog_boom_operations` mapping, so an operation id survives a Manager App restart. `rebuild` and `ask`
 deduplicate and conflict-check that operation id against SQLite, then run one `oc.sh view` child (fixed argv in this
 checkout, `--operation-id` included) under PaneActivity('/api/boom'); the child's JSON comes back unchanged with
-servedAt and cacheHit beside it, and an unusable answer is a plain 502. `list` keeps its `oc.sh view --json` child, now
+servedAt and cacheHit beside it, and an unusable answer is a plain 502. Polling a just-dispatched operation id is never
+a 404: while its child is still starting or running SQLite has no row yet and the in-flight job answers `running`, and a
+child that dies before admitting its row leaves one bounded, short-lived pre-claim fault that answers `done` with a
+plain 502. `list` keeps its `oc.sh view --json` child, now
 gated; the read-only `cast` mode answers one program's permitted question-boom cast, computed fresh per request from
 the CLI's own registry and Dan's standing model rulings — never a browser-supplied model: every registered quick agent
 that is neither GPT-6.2 ([ap:TP7NN2], through gpt62_launch_guard.gpt61_twin) nor retired (its own description markers),
@@ -44,6 +47,8 @@ OC_SH = REPO / 'scripts' / 'oc.sh'
 SCHEMA = 1
 WINDOW = '48h'               # the CLI's own default list window: no --since is passed for it
 TOUCH_SECONDS = 3600.0       # Boom.touch's own debounce: an explicit answer open bumps a non-standing row once an hour
+PRECLAIM_FAULT_TTL = 300.0   # bounded retention for a child that fails before admitting prog_boom_operations
+PRECLAIM_FAULT_LIMIT = 64    # cap on retained pre-claim child errors
 BODY_LIMIT = 8 * 1024 * 1024  # the existing pane wire convention; a dictated question is text, not a short selector
 ACTIVITY = '/api/boom'       # PaneActivity's key while a child runs: start.sh restart waits for it
 SPAN = re.compile(r'[0-9]{1,6}(?:\.[0-9]{1,3})?[mhd]?')
@@ -263,7 +268,7 @@ class _Job:
 #   id=opc-pane@BoomBridge,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=POST /api/boom's owner: a fail-closed migrated_v2_at gate returns HTTP 503 with Retry-After 5 for every mode before the cutover; after it, program, operation, questions and answer read strictly in-process from read-only Room plus SHA-256-verified disk blobs (the standing body and the permanent questions), rebuild and ask deduplicate by the durable SQLite operation id and run one fixed-argv oc.sh view child per new request under PaneActivity, and mode='answer' dispatches the 1-hour debounced non-standing Boom.touch off the request thread. List and the read-only cast keep their existing contracts, and no RAM payload or operation map survives a restart.,
+#   comment=POST /api/boom's owner: a fail-closed migrated_v2_at gate returns HTTP 503 with Retry-After 5 for every mode before the cutover; after it, program, operation, questions and answer read strictly in-process from read-only Room plus SHA-256-verified disk blobs (the standing body and the permanent questions), rebuild and ask deduplicate by the durable SQLite operation id and run one fixed-argv oc.sh view child per new request under PaneActivity, and mode='operation' checks SQLite first, then an active in-flight child of that id (state running) and a bounded short-lived pre-claim child error (state done, result.code 502) before any 404; mode='answer' dispatches the 1-hour debounced non-standing Boom.touch off the request thread. List and the read-only cast keep their existing contracts, no RAM payload or operation map survives a restart, and BoomBridge keeps zero self.kept, self.operations and REUSE_SECONDS state.,
 # ]
 class BoomBridge:
     def __init__(self, *, runner=None, clock=time.time, activity=None, start=None, oc_sh=OC_SH, cwd=REPO):
@@ -273,6 +278,8 @@ class BoomBridge:
         self.oc_sh, self.cwd = Path(oc_sh), Path(cwd)
         self.lock = threading.Lock()
         self.jobs = {}       # key → the _Job in flight for it
+        self._preclaim_faults = {}   # (handle, operation) → (recorded_at, (code, payload)) for pre-claim failures only
+        self._completed_seq = 0      # incremented under self.lock whenever a rebuild/ask job leaves self.jobs
 
     def argv(self, args):
         return ['bash', str(self.oc_sh), *args]
@@ -446,19 +453,27 @@ class BoomBridge:
                 self.start(lambda: _touch_bg(db_path, program_uuid, account_key, now, self.clock))
         return {'schemaVersion': SCHEMA, 'mode': 'answer', 'status': 'ok', 'record': record}
 
-    def _operation(self, handle, operation):
-        """One durable request by operation id, straight from SQLite; 404 only for an unknown or foreign id."""
+    def _prune_preclaim_faults(self, now):
+        """Drop expired or excess pre-claim child errors; caller holds self.lock."""
+        expired = [k for k, (at, _reply) in self._preclaim_faults.items() if now - at > PRECLAIM_FAULT_TTL]
+        for k in expired:
+            del self._preclaim_faults[k]
+        if len(self._preclaim_faults) > PRECLAIM_FAULT_LIMIT:
+            oldest = sorted(self._preclaim_faults.items(), key=lambda item: item[1][0])
+            for k, _ in oldest[:len(self._preclaim_faults) - PRECLAIM_FAULT_LIMIT]:
+                del self._preclaim_faults[k]
+
+    def _read_operation_row(self, operation):
+        """One read-only Room.boom_run lookup for operation_id."""
         room = pane_room.open_room()
         if room is None:
             raise BoomMigrationPending('Engine Room store unavailable or unmigrated.')
         try:
-            res = room.boom_run(operation)
+            return room.boom_run(operation)
         finally:
             pane_room.close_room(room)
-        if not res.get('ok') or not res.get('data'):
-            self._pending(res)
-            raise BoomError(404, 'No Boom operation matches this operationId; fetch the latest account or question list.')
-        run = res['data']
+
+    def _operation_payload(self, handle, operation, run):
         if run.get('program') != handle:
             raise BoomError(404, 'No Boom operation matches this operationId; fetch the latest account or question list.')
         state = 'done' if run.get('state') in ('ready', 'failed', 'cancelled') else 'running'
@@ -472,6 +487,37 @@ class BoomBridge:
                     'The boom was cancelled.' if run.get('state') == 'cancelled' else 'The boom failed.')
                 payload['result'] = {'code': 502, 'data': self._failure(run.get('mode') or 'program', reason)}
         return 200, self._served(payload, False)
+
+    def _operation(self, handle, operation):
+        """One durable request by id: SQLite first, then an in-flight child or a bounded pre-claim fault; 404 last."""
+        with self.lock:
+            seq_before = self._completed_seq
+        res = self._read_operation_row(operation)
+        if res.get('ok') and res.get('data'):
+            return self._operation_payload(handle, operation, res['data'])
+        self._pending(res)
+        with self.lock:
+            self._prune_preclaim_faults(float(self.clock()))
+            in_flight = (self.jobs.get(('rebuild', handle, operation))
+                         or self.jobs.get(('ask', handle, operation)))
+            if in_flight is not None:
+                payload = {'schemaVersion': SCHEMA, 'status': 'ok', 'mode': 'operation', 'handle': handle,
+                           'operationId': operation, 'runId': None, 'run_id': None, 'state': 'running'}
+                return 200, self._served(payload, False)
+            fault = self._preclaim_faults.get((handle, operation))
+            if fault is not None:
+                _, (fault_code, fault_data) = fault
+                payload = {'schemaVersion': SCHEMA, 'status': 'ok', 'mode': 'operation', 'handle': handle,
+                           'operationId': operation, 'runId': None, 'run_id': None, 'state': 'done',
+                           'result': {'code': fault_code, 'data': fault_data}}
+                return 200, self._served(payload, False)
+            seq_after = self._completed_seq
+        if seq_after != seq_before:
+            res = self._read_operation_row(operation)
+            if res.get('ok') and res.get('data'):
+                return self._operation_payload(handle, operation, res['data'])
+            self._pending(res)
+        raise BoomError(404, 'No Boom operation matches this operationId; fetch the latest account or question list.')
 
     # ------------------------------------------------------------------ deliberate builds
 
@@ -502,11 +548,29 @@ class BoomBridge:
             return 202, self._served({'schemaVersion': SCHEMA, 'status': 'ok', 'mode': mode, 'handle': handle,
                                       'operationId': operation, 'runId': run.get('run_id'), 'state': 'running'}, False)
         self._pending(res)
+        request_meta = {'mode': mode, 'handle': handle, 'question': body.get('question'),
+                        'answerAgent': body.get('answerAgent') or None,
+                        'researchAgent': body.get('researchAgent') or None}
         with self.lock:
+            for existing_key, existing_job in self.jobs.items():
+                if existing_key[0] in ('rebuild', 'ask') and existing_key[2] == operation:
+                    prior = existing_job.request or {}
+                    conflict = (existing_key[0] != mode or existing_key[1] != handle)
+                    if not conflict and mode == 'ask':
+                        from oc_view_cache import normalize_hint
+                        if normalize_hint(prior.get('question')) != normalize_hint(body.get('question')):
+                            conflict = True
+                        elif (prior.get('answerAgent') != request_meta['answerAgent']
+                              or prior.get('researchAgent') != request_meta['researchAgent']):
+                            conflict = True
+                    if conflict:
+                        raise BoomError(400, 'this operation id already belongs to another request')
             job, new = self.jobs.get(key), False
             if job is None:
                 job, new = _Job(), True
+                job.request = request_meta
                 self.jobs[key] = job
+                self._preclaim_faults.pop((handle, operation), None)
         if new:
             self.start(lambda: self._run(key, self.argv(args), mode, job, body.get('question')))
         return 202, self._served({'schemaVersion': SCHEMA, 'status': 'ok', 'mode': mode, 'handle': handle,
@@ -581,10 +645,17 @@ class BoomBridge:
             what = 'Boom could not build the agent list' if mode == 'cast' else 'Boom could not run oc.sh view'
             reply = (502, self._failure(mode, f'{what}: {error}'))
         finally:
+            final_reply = reply or (502, self._failure(mode, 'Boom stopped before oc.sh view answered'))
             with self.lock:
+                if mode in ('ask', 'rebuild') and final_reply[0] != 200:
+                    now = float(self.clock())
+                    self._preclaim_faults[(key[1], key[2])] = (now, final_reply)
+                    self._prune_preclaim_faults(now)
                 if self.jobs.get(key) is job:
                     del self.jobs[key]
-            job.reply = reply or (502, self._failure(mode, 'Boom stopped before oc.sh view answered'))
+                    if mode in ('ask', 'rebuild'):
+                        self._completed_seq += 1
+            job.reply = final_reply
             job.done.set()
 
     def _judge(self, mode, code, out, err):

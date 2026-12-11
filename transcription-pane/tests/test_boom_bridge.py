@@ -358,6 +358,119 @@ def test_operation_reads_the_durable_receipt_and_unknown_ids_are_404(engine):
     assert foreign.value.code == 404
 
 
+def test_operation_poll_immediately_after_202_returns_running_not_404(engine):
+    """The 202 → 404 race itself: between the dispatch's 202 and the child's claim_run, SQLite has no row, so the
+    in-flight job must answer running (never 404), and the durable row wins as soon as the child commits it."""
+    engine.boom.register_program(U, P)
+    work, calls = [], []
+
+    def child(argv, cwd, text=None):
+        operation = argv[argv.index('--operation-id') + 1]
+        calls.append((argv, text))
+        if text is None:
+            run_id = 'a' * 32
+            engine.boom.claim_run(program_uuid=U, program=P, account_key=key(), is_standing=True, mode='summary',
+                                  kind='full', config_model=MODEL, config_effort=EFFORT,
+                                  config_policy=oc_view_cache.POLICY, operation_id=operation,
+                                  refresh='--refresh' in argv, run_id=run_id, now=engine.clock())
+        else:
+            run_id = 'b' * 32
+            engine.boom.claim_run(program_uuid=U, program=P, account_key=key(text, tools=True), is_standing=False,
+                                  mode='tools', kind='full', config_model=MODEL, config_effort=EFFORT,
+                                  config_policy=oc_view_cache.POLICY, hint=text, detail={'hint': text},
+                                  operation_id=operation, run_id=run_id, now=engine.clock())
+        return 0, json.dumps(program_update('launching', run=run_id)), ''
+
+    for mode in ('rebuild', 'ask'):
+        operation = f'operation-in-flight-{mode}'
+        ran = len(calls)
+        b = boom_bridge.BoomBridge(runner=child, clock=engine.clock, start=work.append)
+        item = body(mode, operationId=operation)
+        if mode == 'ask':
+            item['question'] = 'What changed while it was starting?'
+        assert b.answer(item)[0] == 202 and len(work) == 1 and len(calls) == ran
+        code, payload = b.answer(body('operation', operationId=operation))
+        assert code == 200, (mode, payload)  # 404 here is the bug: boom.js marks the operation permanently lost
+        assert payload['state'] == 'running' and payload['operationId'] == operation and payload['handle'] == P
+        assert payload['runId'] is None  # no durable row yet: the answer names the in-flight job, nothing invented
+        with pytest.raises(boom_bridge.BoomError) as conflict:
+            if mode == 'ask':
+                b.answer(body('ask', operationId=operation, question='Different words on the same id.'))
+            else:
+                b.answer(body('rebuild', handle='[ap:BBB222]', operationId=operation))
+        assert conflict.value.code == 400 and len(work) == 1  # refused without a second child
+        work.pop()()
+        expected_run = 'a' * 32 if mode == 'rebuild' else 'b' * 32
+        code, payload = b.answer(body('operation', operationId=operation))
+        assert code == 200 and payload['state'] == 'running' and payload['runId'] == expected_run
+        restarted = boom_bridge.BoomBridge(
+            runner=lambda *a, **k: pytest.fail('A restarted App polled through a child.'), clock=engine.clock)
+        again = restarted.answer(body('operation', operationId=operation))
+        assert again[0] == 200 and again[1]['runId'] == expected_run  # SQLite alone answers a fresh bridge
+    assert len(calls) == 2
+
+
+def test_preclaim_child_failure_returns_done_502_not_404_and_foreign_or_expired_stays_404(engine):
+    """A child that dies before admitting prog_boom_operations leaves ONE bounded, short-lived 502 fault: the poll
+    reads done/502 (not 404 → lost), a foreign handle stays 404, and the fault expires on its own TTL."""
+    engine.boom.register_program(U, P)
+    work = []
+
+    def crash(argv, cwd, text=None):
+        return 1, '', 'boom crashed before claim'
+
+    b = boom_bridge.BoomBridge(runner=crash, clock=engine.clock, start=work.append)
+    assert b.answer(body('rebuild', operationId='operation-crashed-1'))[0] == 202 and len(work) == 1
+    code, payload = b.answer(body('operation', operationId='operation-crashed-1'))
+    assert code == 200 and payload['state'] == 'running'  # still in flight, never 404
+    work.pop()()
+    assert engine.store.read(
+        "SELECT * FROM prog_boom_operations WHERE operation_id=?", ('operation-crashed-1',)) == []
+    code, payload = b.answer(body('operation', operationId='operation-crashed-1'))
+    assert code == 200 and payload['state'] == 'done', payload
+    assert payload['result']['code'] == 502
+    assert 'boom crashed before claim' in payload['result']['data']['error']
+    with pytest.raises(boom_bridge.BoomError) as foreign:
+        b.answer(body('operation', handle='[ap:BBB222]', operationId='operation-crashed-1'))
+    assert foreign.value.code == 404
+    engine.clock.t += boom_bridge.PRECLAIM_FAULT_TTL + 1
+    with pytest.raises(boom_bridge.BoomError) as expired:
+        b.answer(body('operation', operationId='operation-crashed-1'))
+    assert expired.value.code == 404
+    assert not hasattr(b, 'kept') and not hasattr(b, 'operations') and not hasattr(boom_bridge, 'REUSE_SECONDS')
+
+
+def test_the_completed_sequence_rechecks_once_when_the_child_lands_mid_lookup(engine):
+    """The narrower race inside the fix: the first SQLite lookup misses because the child commits and leaves
+    self.jobs while the poll is between its two reads. The completed sequence then buys ONE re-check, so the poll
+    answers the durable row instead of 404."""
+    engine.boom.register_program(U, P)
+    work = []
+
+    def child(argv, cwd, text=None):
+        operation = argv[argv.index('--operation-id') + 1]
+        engine.boom.claim_run(program_uuid=U, program=P, account_key=key(), is_standing=True, mode='summary',
+                              kind='full', config_model=MODEL, config_effort=EFFORT,
+                              config_policy=oc_view_cache.POLICY, operation_id=operation,
+                              refresh='--refresh' in argv, run_id='d' * 32, now=engine.clock())
+        return 0, json.dumps(program_update('launching', run='d' * 32)), ''
+
+    b = boom_bridge.BoomBridge(runner=child, clock=engine.clock, start=work.append)
+    assert b.answer(body('rebuild', operationId='operation-race-1'))[0] == 202
+    real, lookups = b._read_operation_row, []
+
+    def racy(operation):
+        lookups.append(operation)
+        if len(lookups) == 1:
+            work.pop()()  # the child commits SQLite and leaves self.jobs inside this first lookup
+            return {'ok': False, 'data': None, 'error': {'code': 'not_found', 'message': 'no boom run'}}
+        return real(operation)
+
+    b._read_operation_row = racy
+    code, payload = b.answer(body('operation', operationId='operation-race-1'))
+    assert code == 200 and payload['runId'] == 'd' * 32 and len(lookups) == 2
+
+
 # ---------------------------------------------------------------------------------------------- deliberate builds
 
 def test_rebuild_runs_one_child_and_a_restarted_bridge_reads_the_operation(engine):
