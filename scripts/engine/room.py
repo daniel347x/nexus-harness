@@ -22,7 +22,7 @@ from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
-from .seats.tenures import Hold, Tenure
+from .seats.tenures import Hold, _tenure
 from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
 from .store import ProgNotMigrated, Store, StoreError
 
@@ -339,18 +339,26 @@ class Room:
 
     def _standing(self, *, role=None, session=None):
         """The explicitly permitted standing-tenure read, including stores with no standing schema."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        cols = {r["name"] for r in self.store.read("PRAGMA table_info(seats_tenures)")}
+        if not cols:
             return []
         where, args = [], []
+        if "scope" in cols:
+            where.append("scope=''")
         if role is not None:
             where.append("role=?")
             args.append(role)
         if session is not None:
             where.append("session=?")
             args.append(session)
+        order = "number DESC, sub_ordinal DESC" if "sub_ordinal" in cols else "number DESC"
         return [dict(r) for r in self.store.read(
             "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
-             + " ORDER BY number DESC", args)]
+            + f" ORDER BY {order}", args)]
+
+    def _standing_open(self, row) -> bool:
+        """Openness is the explicit state (W4-A §6.1), with the older timestamp rule only for a store without it."""
+        return row["state"] == "open" if "state" in row else row.get("ended_at") is None
 
     def _table_rows(self, table, where="", args=()):
         """Read an explicitly owned standing or engine table only if its schema is already present."""
@@ -365,10 +373,10 @@ class Room:
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if r["ended_at"] is None), None)
+        current = next((r for r in self._standing(role=role) if self._standing_open(r)), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if r["ended_at"] is None), None)
+            current = next((r for r in self._standing(role=fallback) if self._standing_open(r)), None)
         return current
 
     def _role_name(self, scope, role="conductor"):
@@ -405,7 +413,7 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if r["ended_at"] is None), None)
+        held = next((r for r in self._standing(session=sid) if self._standing_open(r)), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
@@ -928,7 +936,7 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths.,
+    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths. Standing rows are decoded through seats.tenures._tenure into the five-field Hold, and standing openness is the W4-A state column.,
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
@@ -956,7 +964,7 @@ class Room:
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
                     mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
-                hold = Hold(name, sid, Tenure(**mine) if mine else None, Tenure(**current) if current else None)
+                hold = Hold("", name, sid, _tenure(mine) if mine else None, _tenure(current) if current else None)
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
                             holder_number=current["number"] if current else None,
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else

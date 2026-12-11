@@ -20,6 +20,7 @@ sections inside ``program-cards/*.json``.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import base64
 import hashlib
 import json
 import math
@@ -125,6 +126,19 @@ def _seal_row(core: str, history: list[dict[str, Any]]) -> dict[str, Any]:
 # ------------------------------------------------------------------ planning
 
 
+def _extract_local(card: Mapping[str, Any]) -> dict[str, Any]:
+    """A card's local sections as ``ProgRecords.card_locals`` reads them back: an absent or ``None`` resumed_how is
+    not a value, while every other present section (valid or not) reaches ``_validate_local`` unchanged."""
+    local: dict[str, Any] = {}
+    for key in LOCAL_KEYS:
+        if key not in card:
+            continue
+        if key == "resumed_how" and card[key] is None:
+            continue
+        local[key] = card[key]
+    return local
+
+
 def _plan_cards(folder: Path) -> dict[str, dict[str, Any]]:
     plan: dict[str, dict[str, Any]] = {}
     if not folder.is_dir():
@@ -142,11 +156,11 @@ def _plan_cards(folder: Path) -> dict[str, dict[str, Any]]:
         core = path.stem
         if not _CORE.fullmatch(core):
             raise ProgInvalidRecord(f"{path.name} names no [A-Z0-9]{6} core")
-        local = {key: card[key] for key in LOCAL_KEYS if key in card}
+        local = _extract_local(card)
         _validate_local(core, local)
         cache = {key: value for key, value in card.items() if key not in LOCAL_KEYS}
         plan[core] = {"path": str(path), "archive": str(path) + ARCHIVE_SUFFIX, "core": core,
-                      "local": local, "payload": raw,
+                      "local": local, "payload_b64": base64.b64encode(raw).decode("ascii"),
                       "stripped": json.dumps(cache, ensure_ascii=False, indent=1) + "\n"}
     return plan
 
@@ -213,11 +227,28 @@ def plan_migration(store, settings, *, now: float | None = None) -> dict:
             "queue": _plan_queue(Path(settings.app_marks_dir) / "seal-queue.json")}
 
 
+def summarize_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Concise, 100% JSON-serializable dry-run summary (zero raw bytes) for ``oc.sh room prog migrate --dry-run``."""
+    return {
+        "ok": True,
+        "dry_run": True,
+        "now": plan.get("now"),
+        "cards": len(plan["cards"]),
+        "card_cores": sorted(plan["cards"]),
+        "seals": len(plan["seals"]["cores"]),
+        "seals_exists": bool(plan["seals"].get("exists")),
+        "queue": len(plan["queue"]["entries"]),
+        "queue_exists": bool(plan["queue"].get("exists")),
+        "corrupt": 0,
+    }
+
+
 # ------------------------------------------------------------------ applying
 
 
 def _milestone_id(item: Mapping[str, Any]) -> str:
-    evidence = [item.get("name"), item.get("on"), item.get("record"), item.get("at"), item.get("revision")]
+    stamp = _epoch(item.get("at"), "milestone at")
+    evidence = [item.get("name"), item.get("on"), item.get("record"), stamp, item.get("revision")]
     return hashlib.sha256(json.dumps(evidence, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
 
 
@@ -229,15 +260,69 @@ def _insert(tx, program: str, kind: str, record_id: str, *, subkind, opened_at, 
 
 
 def _retire(plan: Mapping[str, Any]) -> None:
-    """Strictly after the SQLite commit: archive every source and strip the card caches."""
+    """Strictly after the SQLite commit: archive every source (never overwriting an existing archive) and strip
+    the card caches."""
     for item in plan["cards"].values():
         path, archive = Path(item["path"]), Path(item["archive"])
-        _atomic_write(archive, item["payload"])
+        if not archive.exists():
+            raw = base64.b64decode(item["payload_b64"]) if "payload_b64" in item else item["payload"]
+            _atomic_write(archive, raw)
         _atomic_write(path, item["stripped"].encode("utf-8"))
     for key in ("seals", "queue"):
         source = plan[key]
         if source.get("exists"):
-            os.replace(source["path"], source["archive"])
+            src, dst = Path(source["path"]), Path(source["archive"])
+            if src.exists():
+                if not dst.exists():
+                    os.replace(src, dst)
+                else:
+                    src.unlink()
+
+
+def _retire_pending(settings) -> dict[str, int]:
+    """Idempotently finish retiring any legacy sources still sitting on disk after a committed import.
+
+    Performs ZERO SQLite writes and NEVER overwrites an existing ``*.pre-w4b-migrated`` archive.
+    """
+    retired = {"cards": 0, "seals": 0, "queue": 0}
+    cards_folder = Path(settings.mark_path("cards"))
+    if cards_folder.is_dir():
+        for path in sorted(cards_folder.iterdir()):
+            if not path.is_file() or _CARD.fullmatch(path.name) is None:
+                continue
+            raw = path.read_bytes()
+            try:
+                card = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as error:
+                raise ProgInvalidRecord(f"{path.name} is not readable JSON: {error}") from None
+            if not isinstance(card, dict):
+                raise ProgInvalidRecord(f"{path.name} is not a card record")
+            if not any(key in card for key in LOCAL_KEYS):
+                continue
+            archive = Path(str(path) + ARCHIVE_SUFFIX)
+            if not archive.exists():
+                _atomic_write(archive, raw)
+            cache = {key: value for key, value in card.items() if key not in LOCAL_KEYS}
+            stripped = json.dumps(cache, ensure_ascii=False, indent=1) + "\n"
+            _atomic_write(path, stripped.encode("utf-8"))
+            retired["cards"] += 1
+    seals_path = Path(settings.mark_path("seals"))
+    if seals_path.is_file():
+        archive = Path(str(seals_path) + ARCHIVE_SUFFIX)
+        if not archive.exists():
+            os.replace(seals_path, archive)
+        else:
+            seals_path.unlink()
+        retired["seals"] += 1
+    queue_path = Path(settings.app_marks_dir) / "seal-queue.json"
+    if queue_path.is_file():
+        archive = Path(str(queue_path) + ARCHIVE_SUFFIX)
+        if not archive.exists():
+            os.replace(queue_path, archive)
+        else:
+            queue_path.unlink()
+        retired["queue"] += 1
+    return retired
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
@@ -253,11 +338,18 @@ def _atomic_write(path: Path, payload: bytes) -> None:
                 pass
 
 
+# @beacon[
+#   id=prog@apply_migration,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=One-time atomic cutover importer from legacy program cards, seal ledger and seal queue into prog_records/prog_meta: preserves pre-U04 absent resumed_how, float-normalizes milestone ids, writes JSON-safe byte-exact plans, finishes interrupted post-commit retirement idempotently with zero SQLite writes and no archive overwrite, and fails non-vacuously in verify_parity.,
+# ]
 def apply_migration(store, settings, *, plan: dict | None = None, now: float | None = None) -> dict:
     """Import every legacy store in ONE ``Store.write("prog")`` transaction, then retire the originals."""
     owner = ProgRecords(store)
     if owner.is_migrated():
-        return {"ok": True, "already_migrated": True, "cards": 0, "seals": 0, "queue": 0}
+        retired = _retire_pending(settings)
+        return {"ok": True, "already_migrated": True, "cards": 0, "seals": 0, "queue": 0, "retired": retired}
     plan = plan_migration(store, settings, now=now) if plan is None else plan
     ProgRecords.ensure(store)
     stamp = float(plan.get("now") if plan.get("now") is not None else (time.time() if now is None else now))
@@ -266,8 +358,10 @@ def apply_migration(store, settings, *, plan: dict | None = None, now: float | N
             program = f"[ap:{core}]"
             local = item["local"]
             if local.get("resumed_at") is not None:
-                how = local.get("resumed_how") or "accepted"
-                body = {"resumed_at": local["resumed_at"], "resumed_how": how}
+                how = local.get("resumed_how")
+                body: dict[str, Any] = {"resumed_at": local["resumed_at"]}
+                if how is not None:
+                    body["resumed_how"] = how
                 _insert(tx, program, "resume", "current", subkind=how, opened_at=float(local["resumed_at"]),
                         ended_at=None, ending=how, due_at=None, body=body, stamp=stamp)
             if "stop" in local:
@@ -318,14 +412,18 @@ def _plan_from_archives(settings) -> dict[str, Any]:
     cards_folder = Path(settings.mark_path("cards"))
     cards: dict[str, dict[str, Any]] = {}
     if cards_folder.is_dir():
+        # Scan the archives themselves: a deleted rebuildable card cache must not blind archive discovery.
         for path in sorted(cards_folder.iterdir()):
-            archive = Path(str(path) + ARCHIVE_SUFFIX)
-            if archive.is_file() and _CARD.fullmatch(path.name):
-                card = json.loads(archive.read_text(encoding="utf-8"))
-                cards[path.stem] = {"core": path.stem, "path": str(path),
-                                    "local": {key: card[key] for key in LOCAL_KEYS if key in card}}
+            if not path.name.endswith(ARCHIVE_SUFFIX):
+                continue
+            card_name = path.name[:-len(ARCHIVE_SUFFIX)]
+            if _CARD.fullmatch(card_name) is None:
+                continue
+            core = card_name[:-5]
+            card = json.loads(path.read_text(encoding="utf-8"))
+            cards[core] = {"core": core, "path": str(cards_folder / card_name), "local": _extract_local(card)}
     seals_path = Path(str(settings.mark_path("seals")) + ARCHIVE_SUFFIX)
-    seals: dict[str, Any] = {"cores": {}}
+    seals: dict[str, Any] = {"cores": {}, "exists": seals_path.is_file()}
     if seals_path.is_file():
         histories: dict[str, list[dict[str, Any]]] = {}
         for line in seals_path.read_text(encoding="utf-8").splitlines():
@@ -342,11 +440,58 @@ def _plan_from_archives(settings) -> dict[str, Any]:
     return {"cards": cards, "seals": seals, "queue": queue}
 
 
+def _unretired_sources(settings) -> list[str]:
+    """Legacy sources a committed import has not retired yet: cards still holding local sections, seals, queue."""
+    pending: list[str] = []
+    cards_folder = Path(settings.mark_path("cards"))
+    if cards_folder.is_dir():
+        for path in sorted(cards_folder.iterdir()):
+            if not path.is_file() or _CARD.fullmatch(path.name) is None:
+                continue
+            try:
+                card = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                pending.append(f"card source {path.name} is not readable JSON: {error}")
+                continue
+            if not isinstance(card, dict):
+                pending.append(f"card source {path.name} is not a card record")
+                continue
+            if any(key in card for key in LOCAL_KEYS):
+                pending.append(f"card source {path.name} still holds local sections")
+    seals_path = Path(settings.mark_path("seals"))
+    if seals_path.is_file():
+        pending.append(f"seal ledger {seals_path.name} still exists")
+    queue_path = Path(settings.app_marks_dir) / "seal-queue.json"
+    if queue_path.is_file():
+        pending.append(f"seal queue {queue_path.name} still exists")
+    return pending
+
+
 def verify_parity(store, settings, *, plan: dict | None = None) -> dict:
     """Compare the store against the plan (or its archives): the importer's own receipt."""
-    plan = _plan_from_archives(settings) if plan is None else plan
+    from_archives = plan is None
+    plan = _plan_from_archives(settings) if from_archives else plan
     errors: list[str] = []
     mismatches: list[dict[str, Any]] = []
+    if from_archives:
+        errors.extend(_unretired_sources(settings))
+        try:
+            ProgRecords.require_migrated(store)
+        except ProgError:
+            pass
+        else:
+            card_rows = int(store.read(
+                "SELECT COUNT(*) FROM prog_records WHERE kind IN ('wait', 'milestone', 'stop', 'resume')"
+            )[0][0])
+            if card_rows > 0 and len(plan["cards"]) == 0:
+                errors.append(f"card archives missing for {card_rows} migrated card-local row(s) in prog_records")
+            seal_rows = int(store.read("SELECT COUNT(*) FROM prog_records WHERE kind = 'seal'")[0][0])
+            if seal_rows > 0 and len(plan["seals"]["cores"]) == 0:
+                errors.append(f"seal archive missing for {seal_rows} migrated seal row(s) in prog_records")
+            queue_rows = int(store.read("SELECT COUNT(*) FROM prog_records WHERE kind = 'seal_request'")[0][0])
+            if queue_rows > 0 and not plan["queue"].get("exists"):
+                errors.append(f"seal-queue archive missing for {queue_rows} migrated seal_request row(s) "
+                              "in prog_records")
     for core, item in plan["cards"].items():
         expected = item["local"]
         try:

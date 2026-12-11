@@ -143,7 +143,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: a startup recovery deferred by pre-cutover ProgNotMigrated retries on the first post-migration run_one() tick before selecting queued work, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, *, store=None, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -155,6 +155,7 @@ class SealQueue:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = None
+        self._recovered = False
 
     # ------------------------------------------------------------------ the records
 
@@ -295,7 +296,9 @@ class SealQueue:
                     e.update(state='queued', not_before=self.clock() + RETRY_AFTER,
                              message="Interrupted by a pane restart. Couldn't confirm; will look first and retry.")
             return True
-        return self._change(change)
+        result = self._change(change)
+        self._recovered = True
+        return result
 
     def argv(self, entry):
         if entry['action'] in SINGLE:   # the pause record's one writer (U03 §5.3); Dan's press, its door
@@ -329,6 +332,8 @@ class SealQueue:
 
     def run_one(self):
         """Run the next due entry, if any → its finished copy, or None."""
+        if not self._recovered:
+            self.recover()
         entry = self._next()
         if entry is None:
             return None

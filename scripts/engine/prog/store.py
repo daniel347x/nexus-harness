@@ -1016,7 +1016,7 @@ class ProgRecords:
     #   id=prog@ProgRecords.queue_mutate,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=Run the Seal Queue's read-modify-write in ONE prog transaction: load prog_meta('seal_queue_meta') and every seal_request row, hand the caller one editable document, prune finished entries past KEEP_FINISHED, then reconcile by compare-and-set (inserts plain, changes and removals version-guarded) and emit prog.seal_request_changed per affected program plus once for a global pause/counter change.,
+    #   comment=Run the Seal Queue's read-modify-write in ONE prog transaction: load prog_meta('seal_queue_meta') and every seal_request row, hand the caller one editable document, rebind and validate data['entries'] after the callback so a replacement list (SealQueue.dismiss) deletes removed rows under CAS and emits prog.seal_request_changed, prune finished entries past KEEP_FINISHED, then reconcile by compare-and-set (inserts plain, changes and removals version-guarded) and emit prog.seal_request_changed per affected program plus once for a global pause/counter change.,
     # ]
     def queue_mutate(self, fn: Callable[[dict[str, Any]], Any]) -> Any:
         self.require_migrated()
@@ -1037,6 +1037,10 @@ class ProgRecords:
             data = {"schemaVersion": 1, "entries": entries, "paused": deepcopy(paused),
                     "deadlines": deadlines, "docks": docks}
             result = fn(data)
+            updated_entries = data.get("entries")
+            if not isinstance(updated_entries, list) or not all(isinstance(entry, dict) for entry in updated_entries):
+                raise ProgInvalidRecord(f"seal-queue entries must be a list of dicts, not {updated_entries!r}")
+            entries = updated_entries
             finished = [entry for entry in entries if entry.get("state") not in ("queued", "running")]
             if len(finished) > KEEP_FINISHED:
                 ordered = sorted(finished, key=lambda entry: (float(entry.get("ended_at") or 0),

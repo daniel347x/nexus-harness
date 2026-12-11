@@ -395,7 +395,7 @@ def _prog_command(room, args, page):
         import engine.prog as prog
         prog.ensure(room.store)
         return room._answer(data=migrate.apply_migration(room.store, settings))
-    return room._answer(data=migrate.plan_migration(room.store, settings))
+    return room._answer(data=migrate.summarize_plan(migrate.plan_migration(room.store, settings)))
 
 
 def _command_verb(args):
@@ -737,7 +737,7 @@ def _failure(code, message, coverage=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate) and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, not_found exits 4 for the program verbs only, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary) and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, not_found exits 4 for the program verbs only, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""

@@ -348,6 +348,60 @@ class Queue(unittest.TestCase):
         assert [e['core'] for e in self.drain()] == ['LOCK01']
         assert next(e for e in self.q.status()['entries'] if e['core'] == 'LOCK01')['message'] == done['message']
 
+    def test_wo2_dismiss_deletes_finished_entries_from_sqlite(self):
+        submitted = self.q.submit([{'core': 'FIN001'}, {'core': 'RUN001'}, {'core': 'QUE001'}], via='app:phone')
+        fin, run, que = [entry['id'] for entry in submitted]
+        assert self.q.cancel({fin}) == [fin]
+        running = self.q._next()
+        assert running['id'] == run
+        assert self.q.dismiss({fin, run, que}) is True
+        entries = self.q.status()['entries']
+        assert [entry['id'] for entry in entries] == [run, que]
+        assert not self.store.read("SELECT id FROM prog_records WHERE kind = 'seal_request' AND program = ?",
+                                   ('[ap:FIN001]',))
+        assert self.store.read("SELECT COUNT(*) FROM prog_records WHERE kind = 'seal_request'")[0][0] == 2
+        events = self.store.read("SELECT program FROM engine_events WHERE kind = 'prog.seal_request_changed' "
+                                 "AND program = ?", ('[ap:FIN001]',))
+        assert events, 'dismiss did not announce the deleted finished row'
+
+    def test_wo6_start_before_migration_recovers_imported_running_entry(self):
+        store = Store.memory()
+        ensure_prog(store)
+        root = Path(tempfile.mkdtemp(dir='/tmp/opencode'))
+        config = root / 'history.json'
+        config.write_text(json.dumps({'library_dir': str(root / 'library'), 'lock_dir': str(root / 'locks'),
+                                      'archive_path': str(root / 'archive.sqlite3'),
+                                      'export_dir': str(root / 'exports')}), encoding='utf-8')
+        with mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)}):
+            settings = load()
+        queue_path = Path(settings.app_marks_dir) / 'seal-queue.json'
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        queue_path.write_text(json.dumps({'schemaVersion': 1, 'entries': [{
+            'id': 'run000000001', 'core': 'RUN001', 'action': 'seal', 'via': 'app:phone', 'outcome': 'auto',
+            'clear_star': False, 'batch': None, 'state': 'running', 'queued_at': self.now[0] - 10,
+            'not_before': 0, 'attempts': 1, 'started_at': self.now[0] - 5, 'ended_at': None,
+            'reply': None, 'message': 'Interrupted by a pane restart.'}], 'paused': None, 'deadlines': 0,
+            'docks': 0}), encoding='utf-8')
+        from engine.prog import migrate
+        child = FakeChild()
+        q = SealQueue(store=store, runner=child, clock=lambda: self.now[0], gap=0)
+        try:
+            q.start()
+            assert q._recovered is False
+            migrate.apply_migration(store, settings)
+            assert q.run_one() is None
+            entries = q.status()['entries']
+            assert len(entries) == 1 and entries[0]['core'] == 'RUN001'
+            assert entries[0]['state'] == 'queued'
+            assert entries[0]['not_before'] == self.now[0] + RETRY_AFTER
+            assert child.calls == []
+            assert q._recovered is True
+        finally:
+            q.stop()
+            if q._thread is not None:
+                q._thread.join(5)
+            store.close()
+
 
 class Scan(unittest.TestCase):
     def test_scan_keeps_the_last_answer_and_checks_seal_notes_hourly(self):
