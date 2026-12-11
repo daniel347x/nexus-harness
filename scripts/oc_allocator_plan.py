@@ -33,6 +33,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from engine.alloc.models import (
+    Cap, ConstraintRef, ConstraintRefKind, Lookback, VariableRef, VariableRefKind,
+    cap_limit_amount, parse_cap,
+)
+
 
 INF = float("inf")
 FEASIBILITY_TOL = 1e-7
@@ -45,6 +50,12 @@ WHOLE_LINE_MIP_GAP = .01
 # for about 600K plan-plus-look columns. The ten-minute line is about 750K
 # flow columns, not a restriction on programs, seats, roles or windows.
 EXACT_SECONDS_PER_FLOW_COLUMN = .0008
+# The window rows that can explain this look's line or wait, as closed kinds — never a debug label.
+_DATED_WINDOW_BINDING_KINDS = frozenset((
+    ConstraintRefKind.BUCKET_MEAN, ConstraintRefKind.PACED_MEAN, ConstraintRefKind.DATED_MEAN_LIMIT,
+    ConstraintRefKind.ROLLING_MEAN, ConstraintRefKind.FIRST_USE_MEAN, ConstraintRefKind.ROLLING_P90,
+    ConstraintRefKind.FIRST_USE_P90,
+))
 
 
 class PlanAnswer(dict):
@@ -90,7 +101,52 @@ def _row_scale(terms):
 
 
 def _json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    """Canonical JSON text for signatures, output and the problem's deterministic key order.
+
+    A typed ``Cap``/``Lookback`` renders as its plain mapping form (``parse_cap`` accepts that
+    form back), and a typed tuple dictionary key is tagged so the round-trip restores it.
+    """
+    return json.dumps(_jsonable(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False)
+
+
+_TUPLE_KEY = "\u0000tuple\u0000"
+
+
+def _json_key(key):
+    if isinstance(key, str):
+        return key
+    if isinstance(key, tuple):
+        return _TUPLE_KEY + json.dumps(list(key), ensure_ascii=False, separators=(",", ":"))
+    return str(key)
+
+
+def _jsonable(value):
+    if isinstance(value, dict):
+        return {_json_key(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, Cap):
+        return {"kind": value.kind, "value": value.value, "unit": value.unit}
+    if isinstance(value, Lookback):
+        return {"duration_seconds": value.duration_seconds}
+    return value
+
+
+def _restore_keys(value):
+    if isinstance(value, dict):
+        restored = {}
+        for key, item in value.items():
+            if isinstance(key, str) and key.startswith(_TUPLE_KEY):
+                key = tuple(json.loads(key[len(_TUPLE_KEY):]))
+            restored[key] = _restore_keys(item)
+        return restored
+    return [_restore_keys(item) for item in value] if isinstance(value, list) else value
+
+
+def _loads(text):
+    """Parse canonical text, restoring a tagged tuple key to its typed ``(seat, ladder)`` form."""
+    return _restore_keys(json.loads(text))
 
 
 def _clean(value):
@@ -234,6 +290,19 @@ def _blocks(program):
     return result
 
 
+def _seat_account(key):
+    """One published seat-hours key: a typed ``(seat, account)`` pair, or the legacy ``seat|account`` text."""
+    if isinstance(key, tuple):
+        return str(key[0]), str(key[1]) if len(key) > 1 else ""
+    seat, _, account = str(key).rpartition("|")
+    return seat, account
+
+
+def _typed_prices(prices, seat, ladder):
+    """One seat's priced windows: the typed ``(seat, ladder)`` key first, then the pre-P5 text key."""
+    return prices.get((seat, ladder)) or prices.get(f"{seat}|{ladder}") or {}
+
+
 def _routes(problem, program, block):
     """Expand route accounts while keeping prices native to each real window."""
     from oc_allocator import RULES
@@ -243,7 +312,7 @@ def _routes(problem, program, block):
         family = _family(seat["seat"])
         if program.get("company_facing") and family in RULES["no_chinese"]:
             continue
-        cells = program.get("prices", {}).get(f"{seat['seat']}|{block['ladder']}", {})
+        cells = _typed_prices(program.get("prices", {}), seat["seat"], block["ladder"])
         routes = []
         for route in seat.get("routes") or [{"agent": seat.get("agent"), "pool": None}]:
             windows = [w for w in problem["windows"] if
@@ -444,6 +513,30 @@ class _Risk:
     bucket: tuple | None = None
 
 
+@dataclass(frozen=True)
+class _PlanVarRef(VariableRef):
+    """One closed variable reference plus the program index the plan binds it under."""
+
+    program_index: int | None = None
+
+
+@dataclass(frozen=True)
+class _PlanConstraintRef(ConstraintRef):
+    """One closed constraint reference plus its program and binding-period coordinates.
+
+    ``period_end`` is the instant the row judges (the window checkpoint for dated rows, the
+    look's opening for an acted hard wall), so the binding-window scan never reads a label.
+    """
+
+    program_index: int | None = None
+    period_end: float | None = None
+
+
+def _wref(kind, window, at, *, program_index=None):
+    """One window-scoped constraint reference bound to the checkpoint it judges."""
+    return _PlanConstraintRef(kind, window=window["id"], program_index=program_index, period_end=at)
+
+
 @dataclass
 class _Model:
     problem: dict
@@ -454,8 +547,11 @@ class _Model:
     upper: list = field(default_factory=list)
     integer: list = field(default_factory=list)
     names: list = field(default_factory=list)
+    var_refs: list = field(default_factory=list)
     rows: list = field(default_factory=list)
+    row_refs: list = field(default_factory=list)
     risks: list = field(default_factory=list)
+    risk_refs: list = field(default_factory=list)
     flows: list = field(default_factory=list)
     flow_groups: dict = field(default_factory=dict)
     selections: dict = field(default_factory=dict)
@@ -486,22 +582,29 @@ class _Model:
     capped_cells: dict = field(default_factory=dict)
     cap_penalties: dict = field(default_factory=dict)
 
-    def var(self, upper, name, integral=False):
+    def var(self, upper, name, integral=False, *, ref=None):
         col = len(self.lower)
         self.lower.append(0.0)
         self.upper.append(float(upper))
         self.integer.append(bool(integral and not self.relaxed))
         self.names.append(name)
+        self.var_refs.append(ref if isinstance(ref, VariableRef) else
+                             _PlanVarRef(VariableRefKind.WORK, name=str(name)))
         return col
 
-    def row(self, lower, upper, terms, name, bucket=None, *, resource=False):
+    def row(self, lower, upper, terms, name, bucket=None, *, resource=False, ref=None):
         terms = {col: value for col, value in terms.items() if abs(value) > 1e-14}
         self.rows.append(_Row(lower, upper, terms, name, bucket, resource))
+        self.row_refs.append(ref if isinstance(ref, ConstraintRef) else
+                             _PlanConstraintRef(ConstraintRefKind.WORK_CAPACITY, name=str(name)))
 
-    def risk(self, mean, atoms, upper, name, bucket=None):
-        self.row(-INF, upper, mean, name + " mean relaxation", bucket, resource=True)
+    def risk(self, mean, atoms, upper, name, bucket=None, *, ref=None):
+        constraint = ref if isinstance(ref, ConstraintRef) else _PlanConstraintRef(
+            ConstraintRefKind.HARD_P90, name=str(name))
+        self.row(-INF, upper, mean, name + " mean relaxation", bucket, resource=True, ref=constraint)
         if atoms:
             self.risks.append(_Risk(mean, atoms, upper, name, bucket))
+            self.risk_refs.append(constraint)
 
 
 def _risk_value(risk, values, *, gradient=False):
@@ -930,7 +1033,7 @@ def _quality_budget(problem, state_cap, seconds, *, prune_seats=True, deadline=I
 #   id=oc-allocator-plan@arcflow,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds product networks shared by implementer class with a deterministic first-order tail beyond the quality-state cap; tier splits and the complete lesser-role union remain intact.,
+#   comment=Builds product networks shared by implementer class with a deterministic first-order tail beyond the quality-state cap; tier splits and the complete lesser-role union remain intact, and every column and row carries its closed variable or constraint reference.,
 # ]
 def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, capacity, backlog,
              weight, discount, all_work, by_audit, by_primary, by_support, groups, *, prune, deadline):
@@ -992,15 +1095,18 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
                 return
             balance = {col: -coef for col, coef in inflow.items()}
             for seat in seats:
-                col = model.var(upper, f"seat flow|{tag}|{name}|{seat['seat']}|{len(extra)}")
+                col = model.var(upper, f"seat flow|{tag}|{name}|{seat['seat']}|{len(extra)}",
+                                ref=_PlanVarRef(VariableRefKind.ROUTE_FLOW, role=name, program_index=i))
                 extra.append(col)
                 balance[col] = 1.0
                 demand(name, seat, {col: 1.0})
-            model.row(0, 0, balance, f"seat split|{tag}|{name}|{len(extra)}")
+            model.row(0, 0, balance, f"seat split|{tag}|{name}|{len(extra)}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ROUTE_BALANCE, name=name, program_index=i))
 
         source = {}
         for member, _ in members:
-            col = model.var(upper, f"work|{i}|{t}|{level}|{member['seat']}")
+            col = model.var(upper, f"work|{i}|{t}|{level}|{member['seat']}",
+                            ref=_PlanVarRef(VariableRefKind.WORK, role=primary_block, program_index=i))
             all_work[col] = 1
             by_audit.setdefault(level, {})[col] = 1
             by_primary.setdefault(member["seat"], {})[col] = 1
@@ -1048,13 +1154,15 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
                     _check_time(deadline, "building quality-product arcs", model)
                     balance = {col: -coef for col, coef in terms.items()}
                     for ti, (factor, is_lesser) in enumerate(tiers):
-                        col = model.var(upper, f"arc|{tag}|{name}|{si}|{ti}")
+                        col = model.var(upper, f"arc|{tag}|{name}|{si}|{ti}",
+                                        ref=_PlanVarRef(VariableRefKind.WORK, role=name, program_index=i))
                         extra.append(col)
                         balance[col] = 1.0
                         inflow[factor, is_lesser][col] = 1.0
                         product = tuple(sorted((*factors, factor))) if factor != 1 else factors
                         following.setdefault((product, had_lesser or is_lesser), {})[col] = 1.0
-                    model.row(0, 0, balance, f"state balance|{tag}|{name}|{si}")
+                    model.row(0, 0, balance, f"state balance|{tag}|{name}|{si}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.ROUTE_BALANCE, name=name, program_index=i))
                 for tier, seats in tiers.items():
                     split(name, seats, inflow[tier])
             states = following
@@ -1080,7 +1188,8 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
                 for had_lesser, terms in union.items():
                     balance = {col: -coef for col, coef in terms.items()}
                     for ti, (factor, is_lesser) in enumerate(tiers):
-                        col = model.var(upper, f"first order|{tag}|{name}|{int(had_lesser)}|{ti}")
+                        col = model.var(upper, f"first order|{tag}|{name}|{int(had_lesser)}|{ti}",
+                                        ref=_PlanVarRef(VariableRefKind.WORK, role=name, program_index=i))
                         extra.append(col)
                         balance[col] = 1.0
                         inflow[factor, is_lesser][col] = 1.0
@@ -1090,7 +1199,8 @@ def _arcflow(model, program, blocks, choices, option, start, end, t, i, limit, c
                             model.primary[i][col] = -loss
                             cell[col] = -loss
                             penalties[col] = loss
-                    model.row(0, 0, balance, f"first-order balance|{tag}|{name}|{int(had_lesser)}")
+                    model.row(0, 0, balance, f"first-order balance|{tag}|{name}|{int(had_lesser)}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.ROUTE_BALANCE, name=name, program_index=i))
                 for tier, seats in tiers.items():
                     split(name, seats, inflow[tier])
                 union = following
@@ -1190,7 +1300,8 @@ def _reserve_preview(model, i, program, standing):
     """Keep real standing costs; ChatGPT follows the selector, not its old login."""
     if program.get("state") != "running":
         return
-    fixed = model.var(1, f"standing preview|{i}")
+    fixed = model.var(1, f"standing preview|{i}",
+                      ref=_PlanVarRef(VariableRefKind.WORK, program_index=i))
     model.lower[fixed] = 1
     for window in model.problem["windows"]:
         if getattr(model, "fleet", None) and model.fleet.enabled and window["pool"] == "chatgpt":
@@ -1224,7 +1335,7 @@ def _reserve_preview(model, i, program, standing):
 #   id=oc-allocator-plan@build_model,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Builds the existing priced product networks and seat-change costs; audit inertia and dormant publication belong to the tie pass and extraction without changing protected objectives.,
+#   comment=Builds the existing priced product networks and seat-change costs; audit inertia and dormant publication belong to the tie pass and extraction without changing protected objectives, and every variable row and risk carries a closed reference beside its write-only human label.,
 # ]
 def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats=True, deadline=INF,
                   _whole_teams=False, quality_state_cap=48):
@@ -1241,7 +1352,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
     model.chatgpt_selectors, model.fleet_preview = chatgpt, False
     if model.fleet.enabled:
         for account in model.fleet.accounts:
-            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True,
+                                         ref=_PlanVarRef(VariableRefKind.CHATGPT_SELECTOR, name=account))
             target = problem.get("chatgpt_fleet", {}).get("account")
             if target and account != target:
                 model.upper[chatgpt[account]] = 0
@@ -1254,7 +1366,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         options = _options(program)
         model.primary[i], model.work[i] = {}, {}
         if program.get("preview_only"):
-            model.lines[i] = model.var(0, f"preview has no proposed lines|{i}")
+            model.lines[i] = model.var(0, f"preview has no proposed lines|{i}",
+                                       ref=_PlanVarRef(VariableRefKind.LINES, program_index=i))
             _reserve_preview(model, i, program, standing)
             continue
         backlog = program.get("backlog_line_hours")
@@ -1267,14 +1380,19 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
         if pinned:
             current = program["pinned_allocation"]
             limit0 = current.get("lines", 0)
-        active = model.var(1 if limit0 else 0, f"active|{i}", True)
-        lines = model.lines[i] = model.var(limit0, f"lines|{i}", True)
-        model.row(-INF, 0, {lines: 1, active: -limit0}, f"lines require activity|{i}")
-        model.row(-INF, 0, {active: 1, lines: -1}, f"activity requires a line|{i}")
+        active = model.var(1 if limit0 else 0, f"active|{i}", True,
+                           ref=_PlanVarRef(VariableRefKind.ACTIVE, program_index=i))
+        lines = model.lines[i] = model.var(limit0, f"lines|{i}", True,
+                                           ref=_PlanVarRef(VariableRefKind.LINES, program_index=i))
+        model.row(-INF, 0, {lines: 1, active: -limit0}, f"lines require activity|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.LINE_INCREASE, program_index=i))
+        model.row(-INF, 0, {active: 1, lines: -1}, f"activity requires a line|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.LINE_DECREASE, program_index=i))
         held_lines = program.get("hold_lines")
         if held_lines is not None or pinned:
             fixed = current.get("lines", 0) if pinned else min(limit0, held_lines)
-            model.row(0, 0, {lines: 1, active: -fixed}, f"Dan fixes active lines|{i}")
+            model.row(0, 0, {lines: 1, active: -fixed}, f"Dan fixes active lines|{i}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.LINE_INCREASE, program_index=i))
         # The rule remains the floor for standing work. G1's Extras may give
         # back a withheld line, or offer one more, without fixing the old cut.
         if program.get("state") == "running" and limit0:
@@ -1286,18 +1404,22 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                         for seat in choices[name] for route in seat["routes"])
                 for name, block in blocks.items())
             minimum = 0 if exhausted or capped_assignments(program, current, problem["windows"]) else min(rule_limit, limit0)
-            model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}")
+            model.row(minimum, limit0, {lines: 1}, f"rule lines with Extras|{i}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.RULE_LINES_FLOOR, program_index=i))
         audit_terms = {}
         for option in options:
             level = option["audit_level"]
-            col = model.var(1, f"audit|{i}|{level}", True)
+            col = model.var(1, f"audit|{i}|{level}", True,
+                            ref=_PlanVarRef(VariableRefKind.SEAT_CHOICE, role=level, program_index=i))
             model.audits[i, level] = col
             audit_terms[col] = 1
         if relaxed or len(periods) > 1:
-            model.row(1 if options else 0, 1 if options else 0, audit_terms, f"one forecast audit|{i}")
+            model.row(1 if options else 0, 1 if options else 0, audit_terms, f"one forecast audit|{i}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, program_index=i))
         else:
             audit_terms[active] = -1
-            model.row(0, 0, audit_terms, f"one active audit|{i}")
+            model.row(0, 0, audit_terms, f"one active audit|{i}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, program_index=i))
         primary_selections = {}
         for name, block in blocks.items():
             selected = {}
@@ -1308,7 +1430,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                                           primary=block["ladder"] == "implementers"):
                         continue
                     upper = limit0 if block["ladder"] == "implementers" else 1
-                    col = model.var(upper, f"seat|{i}|{name}|{seat['seat']}|{route['account']}", True)
+                    col = model.var(upper, f"seat|{i}|{name}|{seat['seat']}|{route['account']}", True,
+                                    ref=_PlanVarRef(VariableRefKind.SEAT_CHOICE, role=name, program_index=i))
                     model.selections[i, name, seat["seat"], route["account"]] = (col, seat, route)
                     selected[col] = 1
                     model.order[col] = -(seat["order"] + 1)
@@ -1317,16 +1440,23 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                     if route["pool"] == "chatgpt":
                         account = route["account"]
                         if account not in chatgpt:
-                            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+                            chatgpt[account] = model.var(
+                                1, f"ChatGPT selector|{account}", True,
+                                ref=_PlanVarRef(VariableRefKind.CHATGPT_SELECTOR, name=account))
                         model.row(-INF, 0, {col: 1, chatgpt[account]: -max(1, upper)},
-                                  f"global ChatGPT selector|{i}|{name}|{account}")
+                                  f"global ChatGPT selector|{i}|{name}|{account}",
+                                  ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_ROOM,
+                                                         name=name, program_index=i))
                     if program.get("state") == "queued" and not program.get("preview_only"):
                         slot = starts.setdefault(route["account"], {})
                         # The same program can use several ladders on one pool.
                         if i not in slot:
-                            slot[i] = model.var(1, f"start|{i}|{route['account']}", True)
+                            slot[i] = model.var(1, f"start|{i}|{route['account']}", True,
+                                                ref=_PlanVarRef(VariableRefKind.START_SLOT, program_index=i))
                         model.row(-INF, 0, {col: 1, slot[i]: -max(1, upper)},
-                                  f"one start on account|{i}|{name}|{route['account']}")
+                                  f"one start on account|{i}|{name}|{route['account']}",
+                                  ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK,
+                                                         name=name, program_index=i))
                     if pinned:
                         chosen = ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
                                   (current.get("seats") or {}).get(block["ladder"]))
@@ -1338,7 +1468,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                             model.upper[col] = 0
             target = lines if block["ladder"] == "implementers" else active
             selected[target] = -1
-            model.row(0, 0, selected, f"one seat per active block|{i}|{name}")
+            model.row(0, 0, selected, f"one seat per active block|{i}|{name}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, name=name, program_index=i))
         for (pi, name, seat_key, account), (col, seat, route) in model.selections.items():
             if pi != i or blocks[name]["ladder"] not in program.get("rules", problem.get("rules", {})).get("deciding_ladders", []):
                 continue
@@ -1346,14 +1477,18 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                       if mi == i and blocks[b]["ladder"] == "implementers" and maker["family"] == seat["family"]}
             if makers:
                 makers[col] = limit0
-                model.row(-INF, limit0, makers, f"deciding off all maker families|{i}|{name}|{seat_key}|{account}")
+                model.row(-INF, limit0, makers, f"deciding off all maker families|{i}|{name}|{seat_key}|{account}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.DECIDING_OFF_MAKERS, name=name, program_index=i))
         # Kappa counts seat and line changes, not a same-seat login switch.
         change = {}
         old_lines = current.get("lines") or 0
-        d = model.var(max(limit0, old_lines), f"line changes|{i}")
+        d = model.var(max(limit0, old_lines), f"line changes|{i}",
+                      ref=_PlanVarRef(VariableRefKind.LINE_CHANGE, program_index=i))
         model.deviations[d] = ({lines: 1}, old_lines)
-        model.row(-INF, old_lines, {lines: 1, d: -1}, f"line increase|{i}")
-        model.row(-INF, -old_lines, {lines: -1, d: -1}, f"line decrease|{i}")
+        model.row(-INF, old_lines, {lines: 1, d: -1}, f"line increase|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.LINE_INCREASE, program_index=i))
+        model.row(-INF, -old_lines, {lines: -1, d: -1}, f"line decrease|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.LINE_DECREASE, program_index=i))
         change[d] = 1
         for name, block in blocks.items():
             old = ((current.get("role_seats") or {}).get(name.removeprefix("role:")) if block["override"] else
@@ -1372,23 +1507,32 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                 if block["ladder"] == "implementers" and actual:
                     # A new line on the same model is a line change, not also
                     # a seat replacement. Presence is distinct from line count.
-                    presence = model.var(1, f"primary seat presence|{i}|{name}|{key}", True)
+                    presence = model.var(1, f"primary seat presence|{i}|{name}|{key}", True,
+                                         ref=_PlanVarRef(VariableRefKind.PRIMARY_PRESENCE,
+                                                         role=name, program_index=i))
                     gate = dict(actual)
                     gate[presence] = -max(1, limit0)
-                    model.row(-INF, 0, gate, f"primary presence upper|{i}|{key}")
+                    model.row(-INF, 0, gate, f"primary presence upper|{i}|{key}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK,
+                                                     name=name, program_index=i))
                     gate = {col: -value for col, value in actual.items()}
                     gate[presence] = 1
-                    model.row(-INF, 0, gate, f"primary presence lower|{i}|{key}")
+                    model.row(-INF, 0, gate, f"primary presence lower|{i}|{key}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK,
+                                                     name=name, program_index=i))
                     actual = {presence: 1}
                 maximum = max(1, limit0, prior)
-                d = model.var(maximum, f"seat changes|{i}|{name}|{key}")
+                d = model.var(maximum, f"seat changes|{i}|{name}|{key}",
+                              ref=_PlanVarRef(VariableRefKind.SEAT_CHANGE, role=name, program_index=i))
                 model.deviations[d] = (dict(actual), prior)
                 terms = dict(actual)
                 terms[d] = -1
-                model.row(-INF, prior, terms, f"seat increase|{i}|{name}|{key}")
+                model.row(-INF, prior, terms, f"seat increase|{i}|{name}|{key}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.SEAT_INCREASE, name=name, program_index=i))
                 opposite = {col: -coef for col, coef in actual.items()}
                 opposite[d] = -1
-                model.row(-INF, -prior, opposite, f"seat decrease|{i}|{name}|{key}")
+                model.row(-INF, -prior, opposite, f"seat decrease|{i}|{name}|{key}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.SEAT_DECREASE, name=name, program_index=i))
                 change[d] = 1
         if program.get("state") == "running" or pinned:
             _add(model.primary[i], change, -problem.get("kappa_line_hours", cfg["kappa_line_hours"]))
@@ -1422,7 +1566,8 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                     if accepted <= 0:
                         continue
                     upper = min(capacity, backlog / accepted) if _number(backlog) else capacity
-                    x = model.var(upper, f"work|{i}|{t}|{level}|{ci}")
+                    x = model.var(upper, f"work|{i}|{t}|{level}|{ci}",
+                                  ref=_PlanVarRef(VariableRefKind.WORK, role=primary_block, program_index=i))
                     all_work[x] = 1
                     by_audit.setdefault(level, {})[x] = 1
                     by_primary.setdefault(assignment[primary_block]["seat"], {})[x] = 1
@@ -1453,34 +1598,43 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                             group = groups.setdefault(key, {"seat": seat, "block": name, "ratio": ratio,
                                                             "demand": {}, "accepted": accepted})
                             group["demand"][x] = 1
-            model.row(-INF, capacity, all_work, f"work capacity|{i}|{t}")
+            model.row(-INF, capacity, all_work, f"work capacity|{i}|{t}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.WORK_CAPACITY, program_index=i, period_end=end))
             if not t:
                 gate = dict(all_work)
                 gate[lines] = -duration
-                model.row(-INF, 0, gate, f"whole lines bound work|{i}")
+                model.row(-INF, 0, gate, f"whole lines bound work|{i}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.WORK_CAPACITY, program_index=i, period_end=end))
                 for key, terms in by_primary.items():
                     terms = dict(terms)
                     for (pi, b, sk, ac), (col, _, _) in model.selections.items():
                         if pi == i and blocks[b]["ladder"] == "implementers" and sk == key:
                             terms[col] = -duration
-                    model.row(-INF, 0, terms, f"whole implementer seat counts|{i}|{key}")
+                    model.row(-INF, 0, terms, f"whole implementer seat counts|{i}|{key}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.WORK_CAPACITY,
+                                                     name=key, program_index=i, period_end=end))
                 for (name, key), terms in by_support.items():
                     terms = dict(terms)
                     for (pi, b, sk, ac), (col, _, _) in model.selections.items():
                         if pi == i and b == name and sk == key:
                             terms[col] = -capacity
-                    model.row(-INF, 0, terms, f"single support seat bounds all casts|{i}|{name}|{key}")
+                    model.row(-INF, 0, terms, f"single support seat bounds all casts|{i}|{name}|{key}",
+                              ref=_PlanConstraintRef(ConstraintRefKind.WORK_CAPACITY,
+                                                     name=name, program_index=i, period_end=end))
             for level, terms in by_audit.items():
                 terms = dict(terms)
                 terms[model.audits[i, level]] = -capacity
-                model.row(-INF, 0, terms, f"one audit choice|{i}|{t}|{level}")
+                model.row(-INF, 0, terms, f"one audit choice|{i}|{t}|{level}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK,
+                                                 name=level, program_index=i, period_end=end))
             route_gates = {}
             for gi, group in enumerate(groups.values()):
                 name, seat = group["block"], group["seat"]
                 routes = seat["routes"]
                 balance = dict(group["demand"])
                 for j, route in enumerate(routes):
-                    f = model.var(capacity, f"route|{i}|{t}|{gi}|{route['account']}")
+                    f = model.var(capacity, f"route|{i}|{t}|{gi}|{route['account']}",
+                                  ref=_PlanVarRef(VariableRefKind.ROUTE_FLOW, role=name, program_index=i))
                     model.route_group[f] = (i, t)
                     model.group_routes.setdefault((i, t), []).append(f)
                     balance[f] = -1
@@ -1496,11 +1650,15 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                     expiry_weight = _expiry_weight(problem, route, start, end)
                     if expiry_weight:
                         model.expiry[f] = group["accepted"] * expiry_weight
-                model.row(0, 0, balance, f"route balance|{i}|{t}|{gi}")
+                model.row(0, 0, balance, f"route balance|{i}|{t}|{gi}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.ROUTE_BALANCE,
+                                                 name=name, program_index=i, period_end=end))
             for (col, name), terms in route_gates.items():
                 terms = dict(terms)
                 terms[col] = -(duration if blocks[name]["ladder"] == "implementers" else capacity)
-                model.row(-INF, 0, terms, f"selected route bounds all casts|{i}|{name}|{col}")
+                model.row(-INF, 0, terms, f"selected route bounds all casts|{i}|{name}|{col}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.ROUTE_BALANCE,
+                                                 name=name, program_index=i, period_end=end))
             if not t:
                 for (pi, name, key, account), (col, seat, route) in model.selections.items():
                     if pi != i or blocks[name]["ladder"] == "implementers":
@@ -1509,16 +1667,20 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
                     if ratio:
                         _charge(model, i, t, name, seat, route, {col: duration * ratio * blocks[name]["fraction"]})
         if _number(backlog):
-            model.row(-INF, backlog, model.work[i], f"finite backlog|{i}")
+            model.row(-INF, backlog, model.work[i], f"finite backlog|{i}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.FINITE_BACKLOG, program_index=i))
     for account in sorted(model.standing_logins):
         if account not in chatgpt:
-            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True)
+            chatgpt[account] = model.var(1, f"ChatGPT selector|{account}", True,
+                                         ref=_PlanVarRef(VariableRefKind.CHATGPT_SELECTOR, name=account))
         model.lower[chatgpt[account]] = 1
     if chatgpt:
         model.row(1 if model.fleet_preview else -INF, 1, {col: 1 for col in chatgpt.values()},
-                  "one global ChatGPT account in period zero")
+                  "one global ChatGPT account in period zero",
+                  ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_BALANCE))
     for account, programs in starts.items():
-        model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}")
+        model.row(-INF, 1, {col: 1 for col in programs.values()}, f"one queued start per account|{account}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK))
     for pool, cap in problem.get("seat_caps", {}).items():
         terms = dict(model.standing_slots.get(pool, {}))
         # Standing handoff seats are not transferable in period zero. Each
@@ -1546,30 +1708,38 @@ def _build_model(problem, *, relaxed, periods=None, first_room=None, prune_seats
             if len(occupied_levels) == len(options):
                 group[col] = 1
                 continue
-            occupied = model.var(1, f"occupied support|{i}|{name}|{key}|{account}", True)
-            model.row(-INF, 0, {occupied: 1, col: -1}, f"occupied support needs its seat|{i}|{name}|{key}")
+            occupied = model.var(1, f"occupied support|{i}|{name}|{key}|{account}", True,
+                                 ref=_PlanVarRef(VariableRefKind.OCCUPIED_SUPPORT, role=name, program_index=i))
+            model.row(-INF, 0, {occupied: 1, col: -1}, f"occupied support needs its seat|{i}|{name}|{key}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, name=name, program_index=i))
             model.row(-INF, 0, {occupied: 1, **{audit: -1 for audit in occupied_levels}},
-                      f"occupied support needs an active audit|{i}|{name}|{key}")
+                      f"occupied support needs an active audit|{i}|{name}|{key}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, name=name, program_index=i))
             gate = {occupied: -1, col: 1, **{audit: 1 for audit in occupied_levels}}
-            model.row(-INF, 1, gate, f"active support occupies a slot|{i}|{name}|{key}")
+            model.row(-INF, 1, gate, f"active support occupies a slot|{i}|{name}|{key}",
+                      ref=_PlanConstraintRef(ConstraintRefKind.ONE_SEAT_PER_BLOCK, name=name, program_index=i))
             group[occupied] = 1
         for (i, name), group in additions.items():
             standing = problem["programs"][i].get("seat_cap_standing", {}).get(name, {}).get(pool, 0)
             if not standing:
                 _add(terms, group)
             else:
-                extra = model.var(INF, f"new capped seats|{pool}|{i}|{name}")
+                extra = model.var(INF, f"new capped seats|{pool}|{i}|{name}",
+                                  ref=_PlanVarRef(VariableRefKind.NEW_CAPPED_SEATS, role=name, program_index=i))
                 model.row(-INF, standing, {**group, extra: -1},
-                          f"standing capped seats stay booked|{pool}|{i}|{name}")
+                          f"standing capped seats stay booked|{pool}|{i}|{name}",
+                          ref=_PlanConstraintRef(ConstraintRefKind.REMAINING_SEAT_CAP, name=name, program_index=i))
                 terms[extra] = 1
-        model.row(-INF, max(0, cap - booked), terms, f"remaining seat cap|{pool}|0")
+        model.row(-INF, max(0, cap - booked), terms, f"remaining seat cap|{pool}|0",
+                  ref=_PlanConstraintRef(ConstraintRefKind.REMAINING_SEAT_CAP, name=pool))
         for t, period in enumerate(periods[1:], 1):
             duration = (period["end"] - period["start"]) / 3600
             terms = {}
             for (i, pt, name, key, account), hours in model.hours.items():
                 if pt == t and any(w["account"] == account and w["pool"] == pool for w in problem["windows"]):
                     _add(terms, hours, 1 / duration)
-            model.row(-INF, max(0, cap), terms, f"remaining seat cap|{pool}|{t}", resource=True)
+            model.row(-INF, max(0, cap), terms, f"remaining seat cap|{pool}|{t}", resource=True,
+                      ref=_PlanConstraintRef(ConstraintRefKind.REMAINING_SEAT_CAP, name=pool, period_end=period["end"]))
     _window_limits(model, first_room)
     _check_time(deadline, "finishing the model", model)
     return model
@@ -1614,7 +1784,7 @@ def _overlap_fractions(periods, start, end):
 #   id=oc-allocator-plan@window_limits,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Keeps every native window and bucket hard; records the account-local plan targets and their zero-room clamps so only that handoff can round when a whole seat needs it.,
+#   comment=Keeps every native window and bucket hard; records the account-local plan targets and their zero-room clamps so only that handoff can round when a whole seat needs it, with each window row bound by its closed kind and checkpoint and Dan's program cap measured through the typed Cap codec.,
 # ]
 def _window_limits(model, first_room):
     """Keep §6.11 hard and identify only the plan-to-look targets that may round."""
@@ -1650,10 +1820,12 @@ def _window_limits(model, first_room):
                 if mean:
                     remaining = limit - _rolling_existing(window, now, at) - float(window.get("in_flight_p90") or 0)
                     if at <= now + NEAR_TERM_SECONDS:
-                        model.risk(mean, atoms, max(0.0, remaining), f"rolling p90|{window['id']}|{at}")
+                        model.risk(mean, atoms, max(0.0, remaining), f"rolling p90|{window['id']}|{at}",
+                                   ref=_wref(ConstraintRefKind.ROLLING_P90, window, at))
                     else:
                         model.row(-INF, max(0.0, remaining), mean,
-                                  f"rolling mean|{window['id']}|{at}", resource=True)
+                                  f"rolling mean|{window['id']}|{at}", resource=True,
+                                  ref=_wref(ConstraintRefKind.ROLLING_MEAN, window, at))
             if not window.get("calls") and window["used"]:
                 model.notes.add(f"{window['id']}: aggregate rolling occupancy ages evenly over its width (estimate)")
         elif rolling:
@@ -1685,9 +1857,11 @@ def _window_limits(model, first_room):
                     allowance = max(0.0, limit - (window["used"] + float(window.get("in_flight_p90") or 0)
                                                   if initial else 0))
                     if at <= now + NEAR_TERM_SECONDS:
-                        model.risk(mean, atoms, allowance, f"first-use p90|{window['id']}|{at}")
+                        model.risk(mean, atoms, allowance, f"first-use p90|{window['id']}|{at}",
+                                   ref=_wref(ConstraintRefKind.FIRST_USE_P90, window, at))
                     else:
-                        model.row(-INF, allowance, mean, f"first-use mean|{window['id']}|{at}", resource=True)
+                        model.row(-INF, allowance, mean, f"first-use mean|{window['id']}|{at}", resource=True,
+                                  ref=_wref(ConstraintRefKind.FIRST_USE_MEAN, window, at))
         else:
             edges = [now, *_reset_cuts(problem, window, now, periods[-1]["end"]), periods[-1]["end"]]
             for begin, finish in zip(edges, edges[1:]):
@@ -1699,7 +1873,8 @@ def _window_limits(model, first_room):
                     if not mean:
                         continue
                     if room is not None and not model.fleet.applies(window):
-                        model.row(-INF, room, mean, f"paced mean|{window['id']}|{at}", resource=True)
+                        model.row(-INF, room, mean, f"paced mean|{window['id']}|{at}", resource=True,
+                                  ref=_wref(ConstraintRefKind.PACED_MEAN, window, at))
                         if _bucket(window):
                             for i, program in enumerate(problem["programs"]):
                                 if program.get("preview_only"):
@@ -1712,7 +1887,8 @@ def _window_limits(model, first_room):
                                 credit = credit_hours * program["share"] * pace
                                 allowed = max(0.0, program["share"] * room + credit)
                                 model.row(-INF, allowed, own, f"bucket mean|{i}|{window['id']}|{at}",
-                                          bucket=(i, window["id"]), resource=True)
+                                          bucket=(i, window["id"]), resource=True,
+                                          ref=_wref(ConstraintRefKind.BUCKET_MEAN, window, at, program_index=i))
                     _, reset, _ = _segment(window, begin, now)
                     reserve = float(window.get("reserve_per_day") or 0) * max(0, (reset or at) - segment) / 86400
                     base = window["used"] if initial else 0
@@ -1729,18 +1905,22 @@ def _window_limits(model, first_room):
                     if model.fleet.applies(window):
                         physical = max(0.0, cfg["aim"] * limit - base - reserve - flying)
                         if at <= periods[0]["end"]:
-                            model.risk(mean, atoms, physical, f"ChatGPT physical p90|{window['id']}|{begin}|0")
+                            model.risk(mean, atoms, physical, f"ChatGPT physical p90|{window['id']}|{begin}|0",
+                                       ref=_wref(ConstraintRefKind.CHATGPT_PHYSICAL_P90, window, begin))
                         else:
                             model.row(-INF, physical, mean, f"ChatGPT physical mean|{window['id']}|{at}",
-                                      resource=True)
+                                      resource=True,
+                                      ref=_wref(ConstraintRefKind.CHATGPT_PHYSICAL_MEAN, window, at))
                     # The acted endpoint is never coalesced. An actual reset
                     # still separates commitments if it falls inside a profile.
                     if at <= periods[0]["end"]:
                         model.risk(mean, atoms, max(0.0, cfg["hard_cap"] * limit - base - reserve - flying - external),
-                                   f"hard p90|{window['id']}|{begin}|0")
+                                   f"hard p90|{window['id']}|{begin}|0",
+                                   ref=_wref(ConstraintRefKind.HARD_P90, window, begin))
                     elif room is None:
                         model.row(-INF, max(0.0, cfg["hard_cap"] * limit - base - reserve), mean,
-                                  f"dated mean limit|{window['id']}|{at}", resource=True)
+                                  f"dated mean limit|{window['id']}|{at}", resource=True,
+                                  ref=_wref(ConstraintRefKind.DATED_MEAN_LIMIT, window, at))
         for i, program in enumerate(problem["programs"]):
             if program.get("preview_only"):
                 continue
@@ -1750,7 +1930,8 @@ def _window_limits(model, first_room):
                     allowance = first_room.get((i, window["id"]), 0.0)
                     slack = VALUE_TOL * max(1.0, window["limit"]) if allowance > 0 else 0.0
                     model.row(-INF, allowance + slack,
-                              mean, f"plan gives one-look room|{i}|{window['id']}", resource=True)
+                              mean, f"plan gives one-look room|{i}|{window['id']}", resource=True,
+                              ref=_wref(ConstraintRefKind.ONE_LOOK_ROOM, window, None, program_index=i))
                     model.room_targets[len(model.rows) - 1] = (i, window["id"], allowance, window["limit"])
                     if allowance == 0:
                         for col, coef in mean.items():
@@ -1759,11 +1940,12 @@ def _window_limits(model, first_room):
                                 model.upper[col] = 0.0
             cap = (program.get("cap") or {}).get(window["pool"])
             if cap is not None:
-                value = float(str(cap).rstrip("%")) * (limit / 100 if str(cap).endswith("%") else 1)
+                value = cap_limit_amount(parse_cap(cap), limit)
                 value -= program.get("cap_debits", {}).get(window["id"], 0)
                 own, _ = _sum_spend(model, window, {t: 1 for t in range(len(periods))}, i)
                 if own:
-                    model.row(-INF, max(0.0, value), own, f"Dan's program cap|{i}|{window['id']}", resource=True)
+                    model.row(-INF, max(0.0, value), own, f"Dan's program cap|{i}|{window['id']}", resource=True,
+                              ref=_wref(ConstraintRefKind.PROGRAM_CAP, window, None, program_index=i))
     if model.fleet.enabled:
         _fleet_limits(model)
 
@@ -1798,11 +1980,14 @@ def _fleet_limits(model):
                 balance = {col: -coef for col, coef in demand.items()}
                 for c in components:
                     if (c["kind"], c["unit"]) == (kind, unit) and c["start"] <= begin and at <= c["reset"]:
-                        col = model.var(INF, f"ChatGPT funding|{i}|{c['id']}|{begin}|{at}")
+                        col = model.var(INF, f"ChatGPT funding|{i}|{c['id']}|{begin}|{at}",
+                                        ref=_PlanVarRef(VariableRefKind.CHATGPT_FUNDING, program_index=i))
                         funding[i, c["id"], begin, at] = col
                         balance[col] = 1
                 model.row(0, 0, balance, f"ChatGPT fleet balance|{i}|{kind}|{unit}|{begin}|{at}",
-                          resource=True)
+                          resource=True,
+                          ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_BALANCE,
+                                                 program_index=i, period_end=at))
         for c in components:
             if not c["start"] < at <= c["reset"]:
                 continue
@@ -1810,7 +1995,8 @@ def _fleet_limits(model):
                      if cid == c["id"] and finish <= at}
             if terms:
                 model.row(-INF, fleet.room_at(c, at), terms, f"ChatGPT fleet pace|{c['id']}|{at}",
-                          resource=True)
+                          resource=True,
+                          ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_ROOM, period_end=at))
         for i, program in enumerate(model.problem["programs"]):
             if program.get("preview_only"):
                 continue
@@ -1831,10 +2017,14 @@ def _fleet_limits(model):
                     if own:
                         model.row(-INF, max(0, amount), own,
                                   f"ChatGPT fleet component bucket|{i}|{c['id']}|{at}",
-                                  bucket=bucket, resource=True)
+                                  bucket=bucket, resource=True,
+                                  ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_BUCKET,
+                                                         program_index=i, period_end=at))
                 if total:
                     model.row(-INF, max(0, allowed), total, f"ChatGPT fleet bucket|{i}|{kind}|{unit}|{at}",
-                              bucket=bucket, resource=True)
+                              bucket=bucket, resource=True,
+                              ref=_PlanConstraintRef(ConstraintRefKind.CHATGPT_FLEET_BUCKET,
+                                                     program_index=i, period_end=at))
 
 
 def _feasible(model, values, *, violations=None):
@@ -2020,12 +2210,12 @@ class _Run:
             if values is None:
                 break
             violated = []
-            for risk in self.model.risks:
+            for index, risk in enumerate(self.model.risks):
                 if not math.isfinite(risk.upper):
                     continue
                 value, gradient = _risk_value(risk, values, gradient=True)
                 if value > risk.upper + _risk_tolerance(risk, values, gradient):
-                    violated.append((risk, value, gradient))
+                    violated.append((index, risk, value, gradient))
             if not violated:
                 check = {}
                 polished = _polish(self.model, values, diagnostics=check)
@@ -2037,9 +2227,10 @@ class _Run:
                 if optimal and not proved:
                     termination = "Independent feasibility check failed"
                 break
-            for risk, value, gradient in violated:
+            for index, risk, value, gradient in violated:
                 self.model.row(-INF, risk.upper - value + _dot(gradient, values), gradient,
-                               f"p90 supporting cut|{risk.name}|{self.cuts}", risk.bucket)
+                               f"p90 supporting cut|{risk.name}|{self.cuts}", risk.bucket,
+                               ref=self.model.risk_refs[index])
                 self.cuts += 1
             if not optimal or time.perf_counter() >= self.deadline:
                 if time.perf_counter() >= self.deadline:
@@ -2075,7 +2266,8 @@ class _Run:
                 "polished_objective": _dot(objective, polished) if polished is not None else None}
         self.seconds[name] = time.perf_counter() - started
         if self.values is not None and protect and objective:
-            self.model.row(value - margin, INF, dict(objective), f"criterion floor|{name}")
+            self.model.row(value - margin, INF, dict(objective), f"criterion floor|{name}",
+                           ref=_PlanConstraintRef(ConstraintRefKind.ONE_LOOK_ROOM, name=name))
         return self.required_accepted
 
 
@@ -2100,7 +2292,8 @@ def _canonicalize(run):
                        for (pi, name, seat, account), (col, _, _) in model.selections.items()
                        if pi == i and previous[col] > 0]
         row_index = len(model.rows)
-        model.row(0, 0, {line: 1}, f"canonical wait|{program['key']}")
+        model.row(0, 0, {line: 1}, f"canonical wait|{program['key']}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.CANONICAL_WAIT, program_index=i))
         run.phase(f"canonical wait · {program['key']}", {}, protect=False)
         success = run.phases[-1]["proved"] and run.values is not None and run.values[line] == 0
         record = {"program": program["key"], "period": 0, "seats": assignments,
@@ -2132,15 +2325,15 @@ def _canonicalize(run):
 #   id=oc-allocator-plan@tie_preferences,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Orders resolvable incumbent tier expiry speed ladder and name preferences on the existing feasible face; no protected floor or priced work is relaxed.,
+#   comment=Orders resolvable incumbent tier expiry speed ladder and name preferences on the existing feasible face; no protected floor or priced work is relaxed, and the incumbent rule reads the closed SEAT_CHANGE reference instead of a column label.,
 # ]
 def _tie_preferences(model):
     """Return lexicographic preferences, not tiny folded objective coefficients."""
     incumbent, tier, expiry, order, names = {}, {}, {}, {}, {}
     for col, (_, prior) in model.deviations.items():
-        if model.names[col].startswith("seat changes|"):
-            i = int(model.names[col].split("|")[1])
-            p = model.problem["programs"][i]
+        ref = model.var_refs[col]
+        if ref.kind is VariableRefKind.SEAT_CHANGE and ref.program_index is not None:
+            p = model.problem["programs"][ref.program_index]
             if p.get("state") == "running" or p.get("pinned_allocation"):
                 incumbent[col] = -1
     choices = sorted({seat["seat"] for _, seat, _ in model.selections.values()})
@@ -2187,7 +2380,8 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
         if model.problem["programs"][i].get("preview_only"):
             continue
         value = _dot(terms, run.values)
-        model.row(value - 1e-6 * max(1.0, abs(value)), INF, terms, f"bucket result floor|{i}")
+        model.row(value - 1e-6 * max(1.0, abs(value)), INF, terms, f"bucket result floor|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.ONE_LOOK_ROOM, program_index=i))
     if model.extras:
         run.backend.release_buckets()
         if extras_order == "queue":
@@ -2201,7 +2395,8 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
             return run
     else:
         value = _dot(primary, run.values)
-        model.row(value - 1e-6 * max(1.0, abs(value)), INF, primary, "protected primary value")
+        model.row(value - 1e-6 * max(1.0, abs(value)), INF, primary, "protected primary value",
+                  ref=_PlanConstraintRef(ConstraintRefKind.ONE_LOOK_ROOM))
         run.phases.append({**bucket_phase, "name": "primary value",
                            "termination": ("Reused proved bucket optimum" if bucket_phase["proved"] else
                                             "Reused feasible bucket incumbent")})
@@ -2233,7 +2428,8 @@ def _ordered_solve(model, deadline, *, extras_order=DEFAULT_EXTRAS_ORDER):
     run.deadline = min(overall_deadline, time.perf_counter() + TIE_SECONDS)
     # A tie chooses seats and audits, never an otherwise weightless line count.
     for i, col in model.lines.items():
-        model.row(run.values[col], run.values[col], {col: 1}, f"tie keeps lines|{i}")
+        model.row(run.values[col], run.values[col], {col: 1}, f"tie keeps lines|{i}",
+                  ref=_PlanConstraintRef(ConstraintRefKind.LINE_INCREASE, program_index=i))
     old_gap = WHOLE_LINE_MIP_GAP if model.whole_line_step else 1e-7
     run.backend.h.setOptionValue("mip_rel_gap", 0.0)
     for name, objective in _tie_preferences(model):
@@ -2309,7 +2505,8 @@ def _elastic_room_targets(model):
         model.upper[col] = upper
     for index, (i, wid, allowance, limit) in model.room_targets.items():
         row = model.rows[index]
-        slack = model.var(INF, f"plan room rounding|{i}|{wid}")
+        slack = model.var(INF, f"plan room rounding|{i}|{wid}",
+                          ref=_PlanVarRef(VariableRefKind.ROOM_ROUNDING_SLACK, program_index=i, window=wid))
         row.terms[slack] = -1
         model.room_rounding[slack] = -1 / (limit if limit > 0 else 1)
         model.room_slacks[i, wid] = {
@@ -2326,10 +2523,12 @@ def _funding_obstruction(model, i):
             groups.setdefault((pi, block), []).append(col)
     forced = {}
     for pi in model.lines:
-        active = next((col for col, name in enumerate(model.names) if name == f"active|{pi}"), None)
+        active = next((col for col, ref in enumerate(model.var_refs)
+                       if ref.kind is VariableRefKind.ACTIVE and ref.program_index == pi), None)
         if active is None or model.lower[active] < 1:
             continue
-        floor = next((row.lower for row in model.rows if row.name == f"rule lines with Extras|{pi}"), 0)
+        floor = next((row.lower for row, ref in zip(model.rows, model.row_refs)
+                      if ref.kind is ConstraintRefKind.RULE_LINES_FLOOR and ref.program_index == pi), 0)
         for block in model.blocks[pi]:
             forced[pi, block] = floor if model.blocks[pi][block]["ladder"] == "implementers" else 1
     direct = []
@@ -2338,26 +2537,27 @@ def _funding_obstruction(model, i):
                    in model.selections.items() if pi == i and block == name and model.upper[col] >= 1]
         failures = []
         for col, account in choices:
-            excluded = []
-            for row in model.rows:
+            best_order, best_index, excluded = None, None, []
+            for index, (row, ref) in enumerate(zip(model.rows, model.row_refs)):
                 cost = row.terms.get(col, 0)
                 if (cost <= 0 or not math.isfinite(row.upper) or
-                        not (row.resource or row.name.startswith("remaining seat cap|")) or
+                        not (row.resource or ref.kind is ConstraintRefKind.REMAINING_SEAT_CAP) or
                         any(value < 0 for value in row.terms.values())):
                     continue
                 other = math.fsum(
                     count * min((row.terms.get(term, 0) for term in groups.get(key, [])), default=0)
                     for key, count in forced.items() if key != (i, name))
                 if cost + other > row.upper + FEASIBILITY_TOL * _row_scale(row.terms):
-                    wid = next((wid for wid in windows if f"|{wid}|" in row.name or
-                                row.name.endswith(f"|{wid}")), None)
+                    wid = ref.window if ref.window in windows else None
+                    kind = "bucket" if row.bucket else "window" if wid else "seat cap"
                     excluded.append({
-                        "kind": "bucket" if row.bucket else "window" if wid else "seat cap",
-                        "window": wid, "account": account, "row": row.name,
+                        "kind": kind, "window": wid, "account": account, "row": row.name,
                         "cost": cost, "other_forced_cost": other, "allowance": row.upper})
-            if excluded:
-                failures.append(min(excluded, key=lambda item: (
-                    item["kind"] != "bucket", item["window"] is None, item["row"])))
+                    order = (kind != "bucket", wid is None, index)
+                    if best_order is None or order < best_order:
+                        best_order, best_index = order, len(excluded) - 1
+            if best_index is not None:
+                failures.append(excluded[best_index])
         if choices and len(failures) == len(choices):
             return {"block": name, "limits": failures, "joint": False}
         direct.extend(failures)
@@ -2369,7 +2569,7 @@ def _funding_obstruction(model, i):
 #   id=oc-allocator-plan@yield_forced_activity,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Checks forced activity in rank order against the same physical rows and buckets without plan targets; only unfundable forced lines yield and every probe shares the look deadline.,
+#   comment=Checks forced activity in rank order against the same physical rows and buckets without plan targets; only unfundable forced lines yield and every probe shares the look deadline, with floors and activations read from closed references instead of labels.,
 # ]
 def _yield_forced_activity(model, deadline):
     """Retain a positive floor whenever admitted activity fits, never choose a voluntary wait.
@@ -2380,8 +2580,8 @@ def _yield_forced_activity(model, deadline):
     the plan-to-look targets are absent. A one-line probe also fixes activity
     to one, so a fractional activation cannot conceal an unfunded Conductor.
     """
-    floors = {int(row.name.rsplit("|", 1)[1]): index for index, row in enumerate(model.rows)
-              if row.name.startswith("rule lines with Extras|") and row.lower > 0}
+    floors = {ref.program_index: index for index, (row, ref) in enumerate(zip(model.rows, model.row_refs))
+              if ref.kind is ConstraintRefKind.RULE_LINES_FLOOR and ref.program_index is not None and row.lower > 0}
     if not floors:
         return {}
     probe = copy.deepcopy(model)
@@ -2397,7 +2597,8 @@ def _yield_forced_activity(model, deadline):
     for i, index in floors.items():
         _check_time(deadline, "checking fundable forced activity", model)
         original = model.rows[index].lower
-        active = probe.names.index(f"active|{i}")
+        active = next(col for col, ref in enumerate(probe.var_refs)
+                      if ref.kind is VariableRefKind.ACTIVE and ref.program_index == i)
         probe.lower[active] = 1
         proofs = []
         for minimum in dict.fromkeys((original, 1.0)):
@@ -2664,7 +2865,7 @@ def _publish_dormant_choices(row, program, model, i, period0):
 #   id=oc-allocator-plan@allocation,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Publishes native work and rounding with incumbent dormant choices; unfundable forced floors retain their ranked waits and no solved work limit or login is changed.,
+#   comment=Publishes native work and rounding with incumbent dormant choices; unfundable forced floors retain their ranked waits and no solved work limit or login is changed, and a binding window is read from closed constraint references not debug labels.,
 # ]
 def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", extras_order=DEFAULT_EXTRAS_ORDER):
     """Publish priced work and canonical dormant choices without re-solving a limit."""
@@ -2728,27 +2929,25 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
                 for t in range(1, len(plan.periods)))
             if not own or not (used_now or used_later):
                 continue
-            for constraint in plan.rows:
-                name = constraint.name.removesuffix(" mean relaxation")
-                if (not constraint.resource or constraint.upper >= INF or f"|{wid}|" not in constraint.name or
+            for constraint, ref in zip(plan.rows, plan.row_refs):
+                if (not constraint.resource or constraint.upper >= INF or ref.window != wid or
                         constraint.bucket is not None and constraint.bucket != (i, wid) or
                         not set(own).intersection(constraint.terms)):
                     continue
                 # Future-only limits do not explain this look's line or wait.
-                if name.startswith(("bucket mean|", "paced mean|", "dated mean limit|",
-                                    "rolling mean|", "first-use mean|", "rolling p90|", "first-use p90|")):
-                    if float(name.rsplit("|", 1)[1]) > plan.periods[0]["end"]:
+                if ref.kind in _DATED_WINDOW_BINDING_KINDS:
+                    if ref.period_end is not None and ref.period_end > plan.periods[0]["end"]:
                         continue
-                elif not name.startswith("hard p90|"):
+                elif ref.kind is not ConstraintRefKind.HARD_P90:
                     continue
                 activity = _dot(constraint.terms, plan_run.values)
                 if abs(constraint.upper - activity) <= VALUE_TOL * max(1.0, abs(constraint.upper)):
                     bindings.add(wid)
-            for risk in plan.risks:
-                if f"|{wid}|" not in risk.name or not set(own).intersection(risk.mean):
+            for risk, ref in zip(plan.risks, plan.risk_refs):
+                if ref.window != wid or not set(own).intersection(risk.mean):
                     continue
-                if risk.name.startswith(("rolling p90|", "first-use p90|")) and (
-                        float(risk.name.rsplit("|", 1)[1]) > plan.periods[0]["end"]):
+                if (ref.kind in (ConstraintRefKind.ROLLING_P90, ConstraintRefKind.FIRST_USE_P90) and
+                        ref.period_end is not None and ref.period_end > plan.periods[0]["end"]):
                     continue
                 if abs(risk.upper - _risk_value(risk, plan_run.values)[0]) <= (
                         VALUE_TOL * max(1.0, abs(risk.upper))):
@@ -2915,7 +3114,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
         period["value"] for forecast in forecasts.values() for period in forecast)
     answer = PlanAnswer({
         "schema": "seat-allocation/2", "look": now, "mode": "dry_run", "decider": "solver",
-        "inputs_sha256": digest(problem), "headline": summary_headline(rows, needs),
+        "inputs_sha256": digest(_jsonable(problem)), "headline": summary_headline(rows, needs),
         "next_change": {"at": event[0], "what": event[1], "why": event[2]} if event else None,
         "pools": pools, "programs": rows, "waiting": waiting, "due_next": [], "needs_you": needs,
         "options": [], "actions": [],
@@ -2979,7 +3178,7 @@ def _allocation(problem, plan, plan_run, look, look_run, *, method="two-stage", 
 #   id=oc-allocator-plan@solve,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Preserves feasible native answers; both stages yield only unfundable forced activity while the whole-line look may round plan targets within the same deadline and unchanged windows and buckets.,
+#   comment=Preserves feasible native answers; both stages yield only unfundable forced activity while the whole-line look may round plan targets within the same deadline and unchanged windows and buckets, with typed Cap Lookback and closed solver references carried throughout.,
 # ]
 def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=None, prune_seats=True,
           quality_state_cap: int = 48) -> dict:
@@ -3025,9 +3224,9 @@ def solve(problem: dict, *, time_limit: float = 10.0, method=None, extras_order=
         if extras_order not in ("queue", "value"):
             return _status("infeasible", f"Unknown extras order: {extras_order}")
         from oc_allocator_loop import digest
-        input_hash = digest(problem)
+        input_hash = digest(_jsonable(problem))
         deadline = started + time_limit
-        problem = json.loads(_json(problem))  # canonical dictionary/column order, preserving ladder lists
+        problem = _loads(_json(problem))  # canonical dictionary/column order, preserving ladder lists
         problem["programs"].sort(key=lambda p: (p.get("queue_place", 0), p["key"]))
         if not problem.get("periods"):
             return _status("infeasible", "The recorded problem has no periods")
@@ -3194,12 +3393,12 @@ def _room_left(problem, allocation):
                 for name, hours_by_seat in period["seat_hours"].items():
                     ladder = blocks[name]["ladder"]
                     for seat_account, hours in hours_by_seat.items():
-                        key, account = seat_account.rsplit("|", 1)
+                        key, account = _seat_account(seat_account)
                         if account != window["account"] or hours <= 0:
                             continue
                         if not window_scope_matches(window, key):
                             continue
-                        cell = program.get("prices", {}).get(f"{key}|{ladder}", {}).get(window["id"])
+                        cell = _typed_prices(program.get("prices", {}), key, ladder).get(window["id"])
                         if cell is None or not _number(cell.get("mean")):
                             unknown = True
                         else:

@@ -22,11 +22,22 @@ from pathlib import Path
 
 from allocator_providers import load_provider_data
 from allocator_windows import build_windows, number
+from engine.alloc.models import STANDARD_LOOKBACKS, format_lookback
 
 DEFAULT_OUT = Path.home() / ".local/state/opencode-companion/allocator"
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
 AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents/agent"
-LOOKBACKS = {"h1": 3600, "h6": 21600, "h24": 86400}
+LOOKBACKS = tuple(STANDARD_LOOKBACKS)
+
+
+def _lookback_label(lookback):
+    """The cockpit's historical ``h1``/``h6``/``h24`` column names for one typed lookback.
+
+    The label is derived from ``duration_seconds`` alone so the burn table keeps the names
+    existing cockpit readers and fixtures already use; no text is ever parsed back.
+    """
+    hours, remainder = divmod(lookback.duration_seconds, 3600)
+    return f"h{hours}" if hours and not remainder else format_lookback(lookback)
 
 
 def _program_key(value):
@@ -80,7 +91,7 @@ def _cost(row):
 #   id=allocator-status@read_ledger_burn,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Reads account-bound program burn by role model and level over one six and twenty-four hours plus today's cash and outside-program Claude routing; opens the usage ledger read-only and never builds or migrates it.,
+#   comment=Reads account-bound program burn by role model and level over typed one six and twenty-four hour Lookbacks plus today's cash and outside-program Claude routing; opens the usage ledger read-only and never builds or migrates it.,
 # ]
 def read_ledger_burn(path, accounts, programs, *, now, agents_dir=AGENTS_DIR):
     """One provisional query, with historical account attribution, not live routing.
@@ -123,15 +134,17 @@ def read_ledger_burn(path, accounts, programs, *, now, agents_dir=AGENTS_DIR):
                 key = (program, pool, role, model, level, unit)
                 burn = grouped.setdefault(key, {"pool": pool, "role": role, "model": model, "level": level,
                     "seat": f"{model}@{level}", "unit": unit, "basis": basis,
-                    "amounts": {k: 0.0 for k in LOOKBACKS}, "calls": {k: 0 for k in LOOKBACKS},
-                    "unpriced_calls": {k: 0 for k in LOOKBACKS}})
-                for lookback, seconds in LOOKBACKS.items():
-                    if row["timestamp"] >= now - seconds:
-                        burn["calls"][lookback] += 1
+                    "amounts": {_lookback_label(k): 0.0 for k in LOOKBACKS},
+                    "calls": {_lookback_label(k): 0 for k in LOOKBACKS},
+                    "unpriced_calls": {_lookback_label(k): 0 for k in LOOKBACKS}})
+                for lookback in LOOKBACKS:
+                    label = _lookback_label(lookback)
+                    if row["timestamp"] >= now - lookback.duration_seconds:
+                        burn["calls"][label] += 1
                         if amount is None:
-                            burn["unpriced_calls"][lookback] += 1
+                            burn["unpriced_calls"][label] += 1
                         else:
-                            burn["amounts"][lookback] += amount
+                            burn["amounts"][label] += amount
                 rows.setdefault(program, {"words": row.get("program_name") or program, "burn": []})
             for label, spend in db.execute(
                     "SELECT c.billing_account,SUM(c.api_proxy_usd) FROM calls c "
@@ -148,8 +161,9 @@ def read_ledger_burn(path, accounts, programs, *, now, agents_dir=AGENTS_DIR):
         cash, weights = {}, {}
     for key, burn in sorted(grouped.items()):
         for lookback in LOOKBACKS:
-            burn["amounts"][lookback] = (None if burn["unpriced_calls"][lookback] else
-                                         round(burn["amounts"][lookback], 6))
+            label = _lookback_label(lookback)
+            burn["amounts"][label] = (None if burn["unpriced_calls"][label] else
+                                      round(burn["amounts"][label], 6))
         rows[key[0]]["burn"].append(burn)
     return rows, cash, weights, notes
 
@@ -300,7 +314,7 @@ def _window_text(window):
 #   id=allocator-status@render_status,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Renders all windows and binding markers in Dan's words plus each running program's one six and twenty-four hour burn; exposes missing readings wallets off and expiring room without inventing ladder permissions.,
+#   comment=Renders all windows and binding markers in Dan's words plus each running program's typed one six and twenty-four hour burn; exposes missing readings wallets off and expiring room without inventing ladder permissions.,
 # ]
 def render_status(report):
     lines = [f"ALLOCATOR · {_when(report['as_of'])} · {len(report['programs'])} running programs · read-only",
@@ -334,7 +348,7 @@ def render_status(report):
         if not program["burn_available"]:
             lines.append("  Burn unknown: no ledger rows for these running programs yet.")
         for burn in program["burn"]:
-            values = " / ".join(_fmt(burn["amounts"][k]) for k in LOOKBACKS)
+            values = " / ".join(_fmt(burn["amounts"][_lookback_label(k)]) for k in LOOKBACKS)
             unit = "USD API proxy, not subscription points" if burn["unit"] == "api_proxy_usd" else burn["unit"]
             lines.append(f"  {burn['pool']} · {burn['role']} · {burn['seat']} · {values} {unit} · {burn['basis']}")
     if not report["programs"]:
