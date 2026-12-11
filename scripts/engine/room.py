@@ -1188,7 +1188,7 @@ class Room:
     #   id=engine-room@Room.health,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read keeper standing duty watch backlog and durable close and release health without ensure or native calls. Preserve exact list-shaped stuck receipts and the single terminating slot count; absent active witnesses or keeper state stay unknown and known faults are never green.,
+    #   comment=Read keeper standing duty watch backlog and durable close and release health without ensure or native calls. Preserve exact list-shaped stuck receipts and the single terminating slot count; absent active witnesses or keeper state stay unknown and known faults are never green. Also project the read-only 13-key host view from memoized closes.health with read-time wall-clock staleness, keeper age and restore-marker gating: zero host RPCs and zero SQL writes, and a stale observation never reads observer or lifecycle activity as live.,
     # ]
     @_query
     def health(self) -> dict:
@@ -1209,8 +1209,12 @@ class Room:
                     or durability["status"] in ("degraded", "unhealthy"))
         unknown = (not keeper["present"] or keeper["stale"] or any(r["state"] == "unknown" for r in roles.values())
                    or (durability["status"] == "unknown" and bool(durability["unhealthy"])))
+        host = close_state.host_health_view(
+            self.store, now=now, keeper_stale=keeper["stale"],
+            store_restore_marker=self.store.restore_marker_state())
         data = {"status": "degraded" if degraded else "unknown" if unknown else "ok",
-                "keeper": keeper, "roles": roles, "watch_backlog": self.meta.reaping(now=now), "closes": closes}
+                "keeper": keeper, "roles": roles, "watch_backlog": self.meta.reaping(now=now),
+                "closes": closes, "host": host}
         return self._answer(data=data)
 
     # @beacon[

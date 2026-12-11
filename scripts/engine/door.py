@@ -178,7 +178,9 @@ class Door:
     def begin_seed_readback(self, sid, **params):
         return self._submit(self.seed_readback, sid, **params)
 
-    def begin_health(self):
+    def begin_health(self, *, lifecycle_memory: bool = False):
+        if lifecycle_memory:
+            return self._submit(self.lifecycle_health, lifecycle_memory=True)
         return self._submit(self.lifecycle_health)
 
     def begin_retirement_witness(self, sid):
@@ -199,9 +201,11 @@ class Door:
                 "shell_ids": [s["id"] for s in shells]}
         except Exception as error:
             return {"ok": False, "only_self_shell": False, "error": str(error)}
-    def lifecycle_health(self, *, timeout=10.0):
+    def lifecycle_health(self, *, timeout=10.0, lifecycle_memory: bool = False):
         if os.environ.get(SENDS_ENV) == "off":
             return {"error": "actuators_off"}
+        if lifecycle_memory:
+            return _host_lifecycle("health", timeout=timeout, lifecycle_memory=True)
         return _host_lifecycle("health", timeout=timeout)
 
     # @beacon[
