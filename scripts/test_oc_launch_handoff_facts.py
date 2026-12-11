@@ -1,8 +1,9 @@
-"""U1 P4's optional startup-facts appendix, offline: one typed JSON file from the hand-over becomes one factual
-`Handoff facts` block after the fixed ignition in the same first message, and no file leaves the ignition's bytes
+"""U1 P4's optional startup-facts appendix, offline: one typed JSON file from the hand-over becomes one pointer-only
+`Handoff facts` header after the fixed ignition in the same first message, and no file leaves the ignition's bytes
 unchanged. A fake Workflowy holds the program root, so the dry run exercises oc_launch's real ignition path and
 nothing reaches a live service."""
 import asyncio
+import copy
 import io
 import json
 import sys
@@ -31,20 +32,13 @@ OLD_ROW = (
     "      report: null\n"
     "      briefs: []\n")
 
+# The slim pointer payload the header carries: no next step, scopes, unresolved rows, carried hashes or arrivals.
 FACTS = {
     "schema_version": 1,
     "program": "[ap:FEJ9TL]",
     "state": {"handle": "[ap:STATE01]", "version": 12, "updated": "2026-12-01T05:55:00Z"},
     "predecessor": {"number": 3, "session_id": "cc-8673cd5c"},
     "successor_number": 4,
-    "unresolved": [{"socket": "[ap:UNRES1]", "session_id": "ses_unres1", "status": "running",
-                    "report": "[ap:REPORT1]"}],
-    "next_step": "Read [ap:PAGE] §For the next seat; the test author corrects the named tests.",
-    "active_scopes": ["[ap:SCOPE1]", "Scope B"],
-    "return_observations": {"path": "/home/daniel347x/.local/state/opencode-companion/conductor-bookkeeping/PROG/"
-                                    "returns.jsonl",
-                            "carried_ids": ["ret-1", "ret-2"]},
-    "unreviewed_arrivals": ["rules:new"],
 }
 
 EXPECTED_BLOCK = (
@@ -54,14 +48,21 @@ EXPECTED_BLOCK = (
     "state: [ap:STATE01] · version 12 · updated 2026-12-01T05:55:00Z\n"
     "predecessor: -003 · cc-8673cd5c\n"
     "successor: -004\n"
-    "next step: \"Read [ap:PAGE] §For the next seat; the test author corrects the named tests.\"\n"
-    "active scopes: [ap:SCOPE1] · Scope B\n"
-    "unresolved rows:\n"
-    "  - [ap:UNRES1] · ses_unres1 · running · report=\"[ap:REPORT1]\"\n"
-    "return observations: /home/daniel347x/.local/state/opencode-companion/conductor-bookkeeping/PROG/"
-    "returns.jsonl · carried: ret-1, ret-2\n"
-    "unreviewed arrivals:\n"
-    "  - \"rules:new\"")
+    'baton: oc.sh room program "[ap:FEJ9TL]" --baton')
+
+# A pre-P5 schema_version 1 payload: it must still parse, and none of its verbose fields may render.
+LEGACY = {
+    **FACTS,
+    "next_step": "Read [ap:PAGE] §For the next seat; the test author corrects the named tests.",
+    "active_scopes": ["[ap:SCOPE1]", "Scope B"],
+    "unresolved": [{"socket": "[ap:UNRES1]", "session_id": "ses_unres1", "status": "running",
+                    "report": "[ap:REPORT1]"}],
+    "return_observations": {"path": "/home/daniel347x/.local/state/opencode-companion/conductor-bookkeeping/PROG/"
+                                    "returns.jsonl",
+                            "carried_ids": ["ret-1", "ret-2"]},
+    "unreviewed_arrivals": ["rules:new"],
+}
+LEGACY_LABELS = ("next step:", "active scopes:", "unresolved rows:", "carried:", "unreviewed arrivals:")
 
 
 def root_note(rows: str = OLD_ROW) -> str:
@@ -144,18 +145,20 @@ def write_facts(tmp_path, payload: dict) -> str:
 
 
 def test_existing_state_shapes_are_observations_not_a_new_launch_gate(tmp_path):
-    import copy
-    value = copy.deepcopy(FACTS)
+    value = copy.deepcopy(LEGACY)
     value["state"]["handle"] = "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976"
     value["unresolved"] = [{"socket": "[ap:UNRES1]", "session_id": None, "status": "starting"}]
     value["active_scopes"] = [{"primary": "[ap:SCOPE1]", "supports": ["[ap:SCOPE2]"], "label": "Current unit"}]
     text = facts.attach_handoff_facts("The existing ignition.", write_facts(tmp_path, value))
-    assert "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976" in text
-    assert "not recorded · starting" in text and '"label": "Current unit"' in text
+    header = text.split("\n\n", 1)[1]
+    assert "25a49a99-1dbc-4f66-9cd3-d8a9f60ec976" in header          # an existing UUID state handle is the pointer
+    assert "not recorded · starting" not in header and '"label": "Current unit"' not in header
+    assert 'baton: oc.sh room program "[ap:FEJ9TL]" --baton' in header
+    assert len(header.encode("utf-8")) <= facts.HANDOFF_FACTS_MAX_BYTES
 
 
 def test_startup_facts_appendix_is_optional_and_factual(tmp_path, launched):
-    """Omitted, the ignition's bytes are untouched; supplied, one factual block follows it in the same message."""
+    """Omitted, the ignition's bytes are untouched; supplied, one pointer header follows it in the same message."""
     plain = ignition()
     assert facts.attach_handoff_facts(plain, None) == plain
     assert "Handoff facts" not in facts.attach_handoff_facts(plain, None)
@@ -165,20 +168,21 @@ def test_startup_facts_appendix_is_optional_and_factual(tmp_path, launched):
     assert attached.split("\n\n", 1) == [plain, EXPECTED_BLOCK]        # one message, not a second prompt
     assert attached.count("You are the CONDUCTOR") == 1                # the universal sentence is not replaced
     assert attached.count(QUALIFICATION) == 1
-    assert json.dumps(FACTS["next_step"], ensure_ascii=False) in attached   # quoted state text, not a new ask
     assert "· version 12 · updated 2026-12-01T05:55:00Z" in attached    # a recorded version, not a live claim
+    assert all(label not in attached for label in LEGACY_LABELS)
 
 
-def test_handoff_facts_optional_sections_keep_factual_places():
+def test_handoff_facts_legacy_payloads_parse_but_render_pointers_only():
     minimal = {"schema_version": 1, "program": PROG, "state": {"handle": "[ap:STATE01]", "version": 1},
-               "predecessor": {"number": 1, "session_id": "cc-old"}, "successor_number": 2,
-               "next_step": "Read [ap:NEXT1]; collect the return."}
+               "predecessor": {"number": 1, "session_id": "cc-old"}, "successor_number": 2}
     block = facts.render_handoff_facts(facts.parse_handoff_facts(json.dumps(minimal)))
     assert "state: [ap:STATE01] · version 1 · updated not recorded" in block
-    assert "active scopes: none" in block
-    assert "unresolved rows: none" in block
-    assert "return observations: none" in block
-    assert "unreviewed arrivals: none" in block
+    assert f'baton: oc.sh room program "{PROG}" --baton' in block
+
+    legacy = facts.render_handoff_facts(facts.parse_handoff_facts(json.dumps({**LEGACY, "successor_number": 2})))
+    assert 'baton: oc.sh room program "[ap:FEJ9TL]" --baton' in legacy
+    assert all(label not in legacy for label in LEGACY_LABELS)
+    assert len(legacy.encode("utf-8")) <= facts.HANDOFF_FACTS_MAX_BYTES
 
 
 @pytest.mark.parametrize("broken", [

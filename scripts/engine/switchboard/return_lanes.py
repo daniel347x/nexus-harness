@@ -55,7 +55,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ..meta.rules import ConductorStatus, acting_conductor, conductor_now
-from ..store import Store
+from ..store import ProgNotMigrated, Store
 from . import actions, checks, commitments, digest, return_actions, watches
 from conductor_return_rules import ReturnRuleError, extract_outcome, match_rule, parse_then, compile_then_start
 
@@ -78,7 +78,7 @@ MAIL_FOR = None         # (store, seats) → that board's Mail, injected by oc_s
                         # engine.msg (Guard 2), so a wake here is committed through the injected mailbox or not at all
 TURN_END = None         # session → a ``seat_turn.TurnEnd`` (defaults: ``seat_turn.turn_end``)
 NOTE_READER = None      # handle → the note text (defaults: the checks' reader)
-POLICY_READER = None    # program → the policy mapping (defaults: U1's own lookup, conductor_bookkeeping._context)
+POLICY_READER = None    # program → the policy mapping (defaults: U1's own lookup, conductor_bookkeeping._light_context)
 PROVIDER_LOADER = None  # switchboard → the lane-3 provider or None (defaults: ``lane3_provider``)
 OBSERVATION_FILE = None  # program → the program's returns.jsonl path (defaults: U1's OperationJournal convention
                          # under HOME, §6.12); tests monkeypatch the module attribute, never HOME, never an env var
@@ -526,8 +526,8 @@ def _series_owner_alive(state) -> bool:
 
 
 def _policy_map(program: str):
-    """The program's policy mapping, read fresh here in the action child through U1's own lookup
-    (``conductor_bookkeeping._context``: the quick policy, else the root note's ``policy:``, else the page
+    """The program's policy mapping, read fresh here in the action child through U1's own O(1) lookup
+    (``conductor_bookkeeping._light_context``: the quick policy, else the root note's ``policy:``, else the page
     ConductorState's ``stage_configuration`` names) — never the root note alone, never a copy stored at arming.
     → (policy or None, why)."""
     if POLICY_READER is not None:
@@ -538,12 +538,12 @@ def _policy_map(program: str):
     import asyncio
 
     def read():
-        from conductor_bookkeeping import BookkeepingRuntime, _context
+        from conductor_bookkeeping import BookkeepingRuntime, _light_context
         from oc_seal import SealClient as Workflowy
 
         async def go():
             async with Workflowy() as wf:
-                return (await _context(program, BookkeepingRuntime(wf))).get("policy")
+                return (await _light_context(program, BookkeepingRuntime(wf))).get("policy")
         return asyncio.run(go())
     try:
         return read(), ""
@@ -3419,17 +3419,24 @@ def _page_unplanned(store: Store, row: dict, act, program: str, page, why: str, 
 def _invoke_operation(store: Store, page: str, labels: dict) -> dict:
     """The real U1 executor over its own runtime: the Workflowy client and the runtime are the imports inside this
     call, so a test replaces them without touching U1; the operation resumes from its own journal — completed
-    effects never run again."""
+    effects never run again. Before cutover the store refuses with ``bookkeeping_migration_pending`` before any
+    Workflowy client opens; the typed refusal propagates to this row's existing pending route, never a YAML retry."""
     import asyncio
-    from conductor_bookkeeping import BookkeepingRuntime, execute_step
+    from conductor_bookkeeping import BookkeepingRuntime, _require_execution_store, execute_step
     from oc_seal import SealClient as Workflowy
 
     async def go():
+        runtime = BookkeepingRuntime(None)
+        runtime.store = store
+        _require_execution_store(runtime)   # exit-75 gate: zero Workflowy calls before cutover
         async with Workflowy() as wf:
-            runtime = BookkeepingRuntime(wf)
+            runtime.wf = wf
             runtime.commitment_labels = labels
             return await execute_step(page, runtime=runtime)
-    return asyncio.run(go())
+    try:
+        return asyncio.run(go())
+    except ProgNotMigrated:                 # the typed gate itself: fail closed, never a YAML fallback
+        raise
 
 
 def _started_rows(store: Store, tag: str) -> list[dict]:

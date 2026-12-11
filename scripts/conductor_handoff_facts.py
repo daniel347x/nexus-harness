@@ -1,12 +1,13 @@
 """The optional typed startup-facts appendix for a hand-over launch (U1 P4, [ap:GPD1Z1] §6.10).
 
 The hand-over command gives this module one small JSON file of the facts only the finishing Conductor knows;
-`attach_handoff_facts` appends one canonically formatted `Handoff facts` block to that same first message, after
+`attach_handoff_facts` appends one canonical, pointer-only `Handoff facts` header to that same first message, after
 the fixed ignition sentence and before the engine's digest block. With no file the ignition's bytes come back
-unchanged, so a launch that asks for no facts behaves exactly as before. The block carries factual pointers and
-the state's own quoted next-step text: it is not a new instruction, not a reading set and not a substitute for
-INIT or quick admission. The state it names is read live; these values are a record of the hand-over, never a
-claim that the saved version is current.
+unchanged, so a launch that asks for no facts behaves exactly as before. The header is a `<= 512` UTF-8 byte
+pointer to the live state (`oc.sh room program "<P>" --baton`), carrying no next step, scope, unresolved, carried
+or arrival blocks: it is not a new instruction, not a reading set and not a substitute for INIT or quick
+admission. The state it names is read live; these values are a record of the hand-over, never a claim that the
+saved version is current.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 HEADING = "Handoff facts"
 QUALIFICATION = "Read state live; this is not a reading set."
+HANDOFF_FACTS_MAX_BYTES = 512
 
 _AP_HANDLE = re.compile(r"^(?:\[ap:[0-9A-Za-z]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}))$")
 _WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
@@ -61,7 +63,7 @@ class HandoffFacts:
     state: StateFacts
     predecessor: PredecessorFacts
     successor_number: int
-    next_step: str
+    next_step: str | None = None
     unresolved: tuple[UnresolvedRow, ...] = ()
     active_scopes: tuple[object, ...] = ()
     return_observations: ReturnObservations | None = None
@@ -72,7 +74,7 @@ class HandoffFacts:
 #   id=conductor-handoff-facts@parse,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Parse the optional typed JSON appendix without changing launch admission; preserve recorded UUID or AP state handles scope descriptors and nullable unresolved ids rather than inventing live facts.,
+#   comment=Parse the optional typed JSON appendix without changing launch admission; both the slim pointer payload and legacy schema_version 1 dicts parse, next_step is optional, and recorded UUID or AP state handles, scope descriptors and nullable unresolved ids are preserved rather than invented.,
 # ]
 def parse_handoff_facts(text: str) -> HandoffFacts:
     """The typed facts in `text`; anything else raises HandoffFactsError naming the malformed field."""
@@ -85,8 +87,9 @@ def parse_handoff_facts(text: str) -> HandoffFacts:
 
 def _facts(raw: object) -> HandoffFacts:
     data = _mapping(raw, "the hand-over facts")
-    _keys(data, {"schema_version", "program", "state", "predecessor", "successor_number", "next_step"},
-          {"unresolved", "active_scopes", "return_observations", "unreviewed_arrivals"}, "the hand-over facts")
+    _keys(data, {"schema_version", "program", "state", "predecessor", "successor_number"},
+          {"next_step", "unresolved", "active_scopes", "return_observations", "unreviewed_arrivals"},
+          "the hand-over facts")
     if _integer(data["schema_version"], "schema_version", minimum=1) != SCHEMA_VERSION:
         raise HandoffFactsError(f"schema_version must be {SCHEMA_VERSION} (got {data['schema_version']!r})")
     state = _mapping(data["state"], "state")
@@ -105,7 +108,7 @@ def _facts(raw: object) -> HandoffFacts:
         predecessor=PredecessorFacts(number=_integer(predecessor["number"], "predecessor.number", minimum=1),
                                      session_id=_text(predecessor["session_id"], "predecessor.session_id")),
         successor_number=_integer(data["successor_number"], "successor_number", minimum=1),
-        next_step=_text(data["next_step"], "next_step"),
+        next_step=None if data.get("next_step") is None else _text(data["next_step"], "next_step"),
         unresolved=tuple(_unresolved_row(row, f"unresolved[{index}]")
                          for index, row in enumerate(_list(data.get("unresolved", []), "unresolved"))),
         active_scopes=tuple(_scope(scope, f"active_scopes[{index}]")
@@ -201,40 +204,52 @@ def _absolute(path: str) -> bool:
 #   id=conductor-handoff-facts@render,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one canonical Handoff facts block carries recorded state and successor pointers quoted next step scope descriptors nullable unresolved facts return-observation path and unreviewed arrivals with the live-state qualification; nothing here is a new instruction or reading set.,
+#   comment=The pointer-only Handoff facts header (heading, live-state qualification, program, state version, predecessor, successor and the oc.sh room program --baton line) under a hard 512 UTF-8 byte ceiling; it carries no next step, scope, unresolved, carried or unreviewed block, and nothing here is a new instruction or reading set.,
 # ]
 def render_handoff_facts(facts: HandoffFacts) -> str:
-    """The block exactly as one message carries it: heading, the required qualification, then the facts in order."""
+    """The header exactly as one message carries it: heading, the required qualification, then the pointers only."""
     state = facts.state
-    lines = [HEADING,
-             QUALIFICATION,
-             f"program: {facts.program}",
-             f"state: {state.handle} · version {state.version} · "
-             + (f"updated {state.updated}" if state.updated else "updated not recorded"),
-             f"predecessor: -{facts.predecessor.number:03d} · {facts.predecessor.session_id}",
-             f"successor: -{facts.successor_number:03d}",
-             f"next step: {json.dumps(facts.next_step, ensure_ascii=False)}",
-              "active scopes: " + (" · ".join(scope if isinstance(scope, str) else json.dumps(
-                  scope, ensure_ascii=False, sort_keys=True) for scope in facts.active_scopes) if facts.active_scopes else "none"),
-             _rows("unresolved rows", [_row_line(row) for row in facts.unresolved]),
-             "return observations: " + ("none" if facts.return_observations is None else
-                                        f"{facts.return_observations.path} · carried: "
-                                        + (", ".join(facts.return_observations.carried_ids) or "none")),
-             _rows("unreviewed arrivals", [json.dumps(item, ensure_ascii=False)
-                                           for item in facts.unreviewed_arrivals])]
-    return "\n".join(lines)
+    updated = f"updated {state.updated}" if state.updated else "updated not recorded"
+    session = facts.predecessor.session_id
+
+    def compose(updated_token: str, session_token: str, program: str = facts.program) -> str:
+        return "\n".join((
+            HEADING,
+            QUALIFICATION,
+            f"program: {program}",
+            f"state: {state.handle} · version {state.version} · {updated_token}",
+            f"predecessor: -{facts.predecessor.number:03d} · {session_token}",
+            f"successor: -{facts.successor_number:03d}",
+            f'baton: oc.sh room program "{program}" --baton',
+        ))
+
+    block = compose(updated, session)
+    if len(block.encode("utf-8")) <= HANDOFF_FACTS_MAX_BYTES:
+        return block
+    # Deterministic crop: the fixed lines are bounded by the handle grammar, so `updated` first and then
+    # `session_id` absorb the excess on UTF-8 boundaries.
+    spare = max(0, HANDOFF_FACTS_MAX_BYTES - len(compose("", "", program="").encode("utf-8")))
+    updated = _clip(updated, spare // 2)
+    session = _clip(session, max(0, spare - len(updated.encode("utf-8"))))
+    block = compose(updated, session)
+    if len(block.encode("utf-8")) <= HANDOFF_FACTS_MAX_BYTES:
+        return block
+    # Last resort, unreachable under the `_ap` grammar: a pathologically long program handle is cropped in both
+    # places it appears, and a final clip guarantees the hard ceiling on any input.
+    budget = max(0, (HANDOFF_FACTS_MAX_BYTES - len(compose("", "", program="").encode("utf-8"))) // 2)
+    block = compose(_clip(updated, 0), _clip(session, 0), program=_clip(facts.program, budget))
+    if len(block.encode("utf-8")) <= HANDOFF_FACTS_MAX_BYTES:
+        return block
+    return _clip(block, HANDOFF_FACTS_MAX_BYTES)
 
 
-def _row_line(row: UnresolvedRow) -> str:
-    extras = "".join(f" · {key}={json.dumps(value, ensure_ascii=False, sort_keys=True)}"
-                     for key, value in row.other)
-    return f"{row.socket or 'not recorded'} · {row.session_id or 'not recorded'} · {row.status or 'not recorded'}{extras}"
-
-
-def _rows(label: str, rows: list[str]) -> str:
-    if not rows:
-        return f"{label}: none"
-    return f"{label}:\n" + "\n".join(f"  - {row}" for row in rows)
+def _clip(text: str, budget: int) -> str:
+    """The longest UTF-8 prefix of ``text`` within ``budget`` bytes, marked with an ellipsis when cut."""
+    if len(text.encode("utf-8")) <= budget:
+        return text
+    marker = "…"
+    room = max(0, budget - len(marker.encode("utf-8")))
+    return text.encode("utf-8")[:room].decode("utf-8", "ignore") + marker
 
 
 # @beacon[

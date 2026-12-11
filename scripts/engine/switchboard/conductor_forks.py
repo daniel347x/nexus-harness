@@ -55,7 +55,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ..store import Store
+from ..store import ProgNotMigrated, Store
 from . import actions, digest, return_actions, return_lanes, watches
 
 KIND = "fork_return"
@@ -72,7 +72,7 @@ ADOPTION = None       # (program, policy) → adoption record or None (default: 
 BASE_CONTEXT = None   # session → window fraction or observation (default: checks.context_of)
 OUTPUT_SIZE = None    # handle → {bytes, metric: subtree_utf8_bytes, basis} (default: Workflowy's size-only tree metric)
 BASE_FACTS = None     # session → {generation, message, model, variant, variants}
-STATE_READER = None   # program → {handle, note}: the current baton (default: U1's own _context)
+STATE_READER = None   # program → {handle, note}: the current baton (default: U1's own _light_context)
 LAUNCH = None         # action id → P2's door result (default: oc_seat.start_return_conductor_fork)
 LAUNCH_MANUAL = None  # (action id, captured manual proof, delivery) → the manual launch (default: the door's own
                       # call launches attempt 1 and records it, _manual_door_launch)
@@ -1072,11 +1072,15 @@ class ForkLane:
         ev = row["evidence"]
         page = ev.get("page")
         runs = int(ev.get("executions") or 0) + 1
-        _merge(self.store, row["id"], executions=runs)
         try:
             receipt = self._run_operation(page)
+        except ProgNotMigrated:                     # the typed gate itself: fail closed, no write, no retry
+            raise
         except Exception as error:  # noqa: BLE001 — that operation is resumed, never replaced
             receipt = {"outcome": "unknown", "error": f"{type(error).__name__}: {error}"[:300]}
+        if isinstance(receipt, dict) and receipt.get("code") == "bookkeeping_migration_pending":
+            raise ProgNotMigrated(str(receipt.get("error") or "bookkeeping_migration_pending"))
+        _merge(self.store, row["id"], executions=runs)
         reference = lanes._receipt_line(receipt)
         starts = (receipt or {}).get("starts") or {} if isinstance(receipt, dict) else {}
         lanes._finish_page_jobs(self.store, {**row, "rule": f"fork:{row['id']}"}, act,
@@ -1327,10 +1331,12 @@ class ForkLane:
             return STATE_READER(program)
 
         async def go():
-            from conductor_bookkeeping import BookkeepingRuntime, _context
+            from conductor_bookkeeping import BookkeepingRuntime, _light_context
             from oc_seal import SealClient as Workflowy
             async with Workflowy() as wf:
-                found = await _context(program, BookkeepingRuntime(wf))
+                runtime = BookkeepingRuntime(wf)
+                runtime.engine_authority = True   # the O(1) SQLite read, never the retired inventory seam
+                found = await _light_context(program, runtime)
             state = found.get("state") or {}
             return {"handle": state.get("handle"), "note": state.get("note") or found["root"].get("note")}
         return asyncio.run(go())
