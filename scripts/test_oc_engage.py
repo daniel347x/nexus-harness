@@ -415,6 +415,7 @@ def test_read_program_reads_the_root_the_seal_and_the_card_cache_only(monkeypatc
     async def room_seal(*args):
         return "open", "Room reads the program unsealed"
     monkeypatch.setattr("oc_seal_status.sealed_now", room_seal)
+    monkeypatch.setattr(e, "_room_tenures", lambda program: [{"number": 1, "session": COND}])
     got = asyncio.run(e.read_program(Wf(), PROG))
     assert got["error"] is None and got["ap"] == PROG and got["kind"] == "quick" and got["job"] == "[ap:JOB001]"
     assert got["title"] == "Engage it" and got["seal"]["state"] == "open" and got["rows"][0]["number"] == 1

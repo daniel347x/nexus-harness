@@ -2380,9 +2380,15 @@ class Meta:
                        rules.conductor_number({**facts, "id": row["id"]}, bound or (), row.get("conductor")))
         manager_session = None
         if primary_tenure is not None:
-            number = int(primary_tenure.get("number") or 0)
-            sub = str(primary_tenure.get("sub_ordinal") or "")
-            manager_session = f"{number}-{sub}" if sub else str(number)
+            match = _re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(primary_tenure.get("title") or ""), _re.I)
+            sub = (match.group(2).lower() if (match and match.group(2))
+                   else str(primary_tenure.get("sub_ordinal") or "").strip().lower())
+            if match:
+                ordinal = int(match.group(1))
+                manager_session = f"{ordinal}-{sub}" if sub else str(ordinal)
+            elif primary_tenure.get("number") is not None:
+                number = int(primary_tenure.get("number") or 0)
+                manager_session = f"{number}-{sub}" if sub else str(number)
         else:
             card = _card(row) or {}
             labels = card.get("labels") if isinstance(card.get("labels"), dict) else {}

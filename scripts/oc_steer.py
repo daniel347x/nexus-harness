@@ -293,26 +293,9 @@ def _record_by_default(args: argparse.Namespace, message: str, manager: dict | N
 
 
 def _primary_manager_stamp() -> str | None:
-    """The primary Manager's Room stamp: 'NNN' or 'NNN-x', or None when the authority cannot answer."""
-    from engine.room import Room
-    try:
-        room = Room.open()
-    except Exception:  # noqa: BLE001 - no store is "no stamp", never a crash
-        return None
-    try:
-        ans = room.holder("primary", index_only=True)
-        data = ans.get("data") if ans.get("ok") else None
-        if not isinstance(data, dict) or not data.get("session"):
-            return None
-        num = data.get("number")
-        sub = str(data.get("sub_ordinal") or "").strip()
-        if num is not None:
-            return f"{int(num)}-{sub}" if sub else str(int(num))
-        return None
-    except Exception:  # noqa: BLE001 - the same degradation
-        return None
-    finally:
-        room.store.close()
+    """The primary Manager's Room stamp ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
+    from oc_common import primary_manager_session
+    return primary_manager_session()
 
 
 def manager_session_number(args: argparse.Namespace) -> str:
@@ -694,32 +677,16 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
 
 
 def _all_room_tenures(scope: str) -> list[dict]:
-    """Every seats_tenures row for one program, drained through every cursor page and shaped for the registry
-    readers ('execution' included, so rules.row_session_id and r['session'] both answer)."""
+    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
     try:
-        room = Room.open()
-    except Exception:  # noqa: BLE001 - an absent store has no tenures, never a crash
-        return []
-    try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(scope, cursor=cursor, index_only=True)
-            if not answer.get("ok"):
-                break
-            rows.extend(answer.get("items") or [])
-            if not answer.get("has_more"):
-                break
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                break
-            seen.add(cursor)
-        return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
-                for row in rows]
-    except Exception:  # noqa: BLE001 - the same degradation
-        return []
+        rows = all_tenures(room, scope, index_only=True)
     finally:
         room.store.close()
+    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+            for row in rows]
 
 
 # @beacon[
@@ -756,9 +723,9 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
         try:
             async with Workflowy() as wf:
                 root_name, root_note = await wf.read_note(program)
-                s = {**s, '_program_conductor': any(t.get("session") == s['id'] for t in _all_room_tenures(program))}
         except Exception as e:  # noqa: BLE001
             print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
+        s = {**s, '_program_conductor': any(t.get("session") == s['id'] for t in _all_room_tenures(program))}
         return s, root_name, program_short_name(root_name, program), None
     view, meta_status = await _meta_program_now(program)
     if meta_status.startswith("unavailable"):

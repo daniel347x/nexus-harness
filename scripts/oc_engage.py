@@ -124,22 +124,12 @@ def _tenure_row(item: dict) -> dict:
 
 
 def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
     room = Room.open()
     try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
-            if answer.get("error") and not answer.get("ok"):
-                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
-            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
-            if not answer.get("has_more"):
-                return rows
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("tenure pagination made no progress")
-            seen.add(cursor)
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
     finally:
         room.store.close()
 
@@ -165,11 +155,12 @@ async def read_program(wf, handle: str) -> dict:
     except Exception as error:  # noqa: BLE001
         seal = ("unknown", crop(error, 160))
     policy = ((extract_yaml_block(html.unescape(root["note"]), "policy") or {}).get("policy")) or {}
-    rows, rows_error = parsed["rows"], None
-    try:   # every tenure of the program, from Room: the root's own mirror is bounded to two rows
+    rows, rows_error = [], None
+    try:   # every tenure of the program, from Room: never fall back to the root's mirror YAML
         rows = _room_tenures(ap or handle)
-    except Exception as error:  # noqa: BLE001 — the mirror rows stand, and the card says so
-        rows_error = f"its tenure rows could not be read ({crop(error, 120)}); the root's mirror rows only"
+    except Exception as error:  # noqa: BLE001 — fail closed: empty untrusted rows + explicit error
+        rows = []
+        rows_error = f"its tenure rows could not be read ({crop(error, 120)}); tenure authority unreadable"
     return {"handle": handle, "error": None, "ap": ap or handle, "uuid": root.get("id"),
             "title": program_title(name) or crop(name, 160), "kind": parsed["kind"],
             "archived": bool(root.get("archived")), "rows": rows, "rows_error": rows_error,

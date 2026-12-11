@@ -83,6 +83,7 @@ def run_sweep(monkeypatch, days, *, apply=False, daemon=None, live=LIVE):
     monkeypatch.setattr(F, "read_rows", read_rows)
     monkeypatch.setattr(F, "program_facts", program_facts)
     monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): live)
+    monkeypatch.setattr(S, "_all_room_tenures", lambda scope: [])   # no engine store in these rule/gate fixtures
     return asyncio.run(S.sweep(daemon or Daemon(), "[ap:PROGRM]", apply=apply, now=NOW))
 
 
@@ -145,6 +146,7 @@ def test_standing_release_unblocks_only_work_day_gate_for_confirmed_pre_release_
     monkeypatch.setattr(F, "read_rows", read_rows)
     monkeypatch.setattr(F, "program_facts", program_facts)
     monkeypatch.setattr(F, "live_sessions", lambda program, registry=(): LIVE)
+    monkeypatch.setattr(S, "_all_room_tenures", lambda scope: [])   # no engine store in these rule/gate fixtures
     data = asyncio.run(S.sweep(Daemon(), "[ap:PROGRM]", apply=False, now=NOW))
     got = verdicts(data)
     assert got["[ap:PINNED]"] == ("S4", "pin")

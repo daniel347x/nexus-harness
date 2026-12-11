@@ -237,12 +237,13 @@ def ap_core(handle: str) -> str | None:
 #   id=oc-common@all_tenures,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Drain every seats_tenures page Room.tenures answers for one scope, following the opaque cursor to has_more=False; a failed or non-progressing page raises instead of returning a short history.,
+#   comment=Drain every seats_tenures page Room.tenures answers for one scope, following the opaque cursor to has_more=False; a failed page (unknown_coverage even with ok=True), a repeated cursor or a non-progressing page raises instead of returning a short history.,
 # ]
 def all_tenures(room, scope: str, *, index_only: bool = True) -> list[dict]:
-    """Every tenure row of one scope, newest number first; never a silent short page."""
+    """Every tenure row of one scope, newest number first; never a silent short page or unknown coverage."""
     rows: list[dict] = []
     cursor = None
+    seen: set[str] = set()
     while True:
         answer = room.tenures(scope, limit=100, cursor=cursor, index_only=index_only)
         if not isinstance(answer, dict) or not answer.get("ok") or answer.get("error"):
@@ -252,18 +253,19 @@ def all_tenures(room, scope: str, *, index_only: bool = True) -> list[dict]:
         if not answer.get("has_more"):
             return rows
         cursor = answer.get("next_cursor")
-        if not cursor:
+        if not cursor or cursor in seen:
             raise RuntimeError(f"tenures paging for {scope} made no progress")
+        seen.add(cursor)
 
 
 # @beacon[
 #   id=oc-common@primary_manager_session,
 #   slice_labels=opc-basic,opc-manager-seat,
 #   kind=ast,
-#   comment=The primary Manager's session stamp from the seats_tenures authority alone (Room.holder('primary')): number plus any sub-session letter, else its titled reading; None when unheld or unreadable, and never a read or write of the retired .oc_config.json manager_session pointer.,
+#   comment=The primary Manager's session stamp from the seats_tenures authority alone (Room.holder('primary')): Manager-Session-NNN[-x] extracted from the tenure's title first, falling back to (number, sub_ordinal) only when the title lacks one; None when unheld or unreadable, and never a read or write of the retired .oc_config.json manager_session pointer.,
 # ]
 def primary_manager_session(*, room=None) -> str | None:
-    """The primary Manager's Manager-Session stamp from Room, or None; never touches .oc_config.json."""
+    """The primary Manager's Manager-Session stamp from Room (title first), or None; never touches .oc_config.json."""
     from engine.room import Room
     from engine.store import StoreError
     own = room is None
@@ -283,15 +285,19 @@ def primary_manager_session(*, room=None) -> str | None:
     data = answer.get("data") if isinstance(answer, dict) else None
     if not (isinstance(answer, dict) and answer.get("ok") and isinstance(data, dict) and data.get("session")):
         return None
+    match = re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(data.get("title") or ""), re.I)
+    sub_col = str(data.get("sub_ordinal") or "").strip().lower()
+    if match:
+        ordinal = int(match.group(1))
+        sub = (match.group(2) or "").lower() or sub_col
+        return f"{ordinal}-{sub}" if sub else str(ordinal)
     number = data.get("number")
-    sub = str(data.get("sub_ordinal") or "").strip()
     if number is not None:
         try:
-            return f"{int(number)}-{sub}" if sub else str(int(number))
+            return f"{int(number)}-{sub_col}" if sub_col else str(int(number))
         except (TypeError, ValueError):
             pass
-    match = re.search(r"Manager-Session-([0-9]+(?:-[a-z])?)", str(data.get("title") or ""))
-    return match.group(1) if match else None
+    return None
 
 
 # ----------------------------------------------------------------------------- registry binding (decision D4)
