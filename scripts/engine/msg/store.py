@@ -57,7 +57,7 @@ from ..store import (
     Tx,
     WriteRefused,
 )
-from .schema import MSG_SCHEMA
+from .schema import MESSAGE_VERSION_ALTER_SQL, MSG_SCHEMA
 from .vocab import (
     RECORD_ROLES,
     InvalidEnvelope,
@@ -175,7 +175,7 @@ def _should_return_unlive(resolved: address.Resolved) -> bool:
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
+#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, Mail.ensure's three additive steps plus its guarded PRAGMA table_info heal of msg_attempts.message_version (so a 27e744d4 store gains the column and a 1e3890ce store gains msg_counters, with no duplicate column and no overwritten cutover counter, and a read-only store writes nothing), and the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
@@ -201,8 +201,21 @@ class Mail:
 
     @classmethod
     def ensure(cls, store: Store) -> int:
-        """Apply the mailbox schema (module ``"msg"``) and return its version."""
-        return store.schema("msg", MSG_SCHEMA)
+        """Apply the mailbox schema (module ``"msg"``) and heal ``msg_attempts.message_version`` on either v2 lineage.
+
+        A ``27e744d4`` store recorded the ``msg_counters`` step in step 2's slot, so its version says 3 while the
+        ``message_version`` column is missing: the guarded ``PRAGMA table_info`` check adds exactly that column, inside
+        one ``"msg"`` transaction, and never runs on a store that already carries it (a ``1e3890ce`` store, a fresh
+        store, or a healed one). A read-only ``Store.reader()`` writes nothing."""
+        version = store.schema("msg", MSG_SCHEMA)
+        if not getattr(store, "read_only", False):
+            cols = {str(r["name"]) for r in store.read("PRAGMA table_info(msg_attempts)")}
+            if "message_version" not in cols:
+                with store.write("msg") as tx:
+                    cols_tx = {str(r["name"]) for r in tx.execute("PRAGMA table_info(msg_attempts)").fetchall()}
+                    if "message_version" not in cols_tx:
+                        tx.execute(MESSAGE_VERSION_ALTER_SQL)
+        return version
 
     # ------------------------------------------------------------------ the cutover gate
 
