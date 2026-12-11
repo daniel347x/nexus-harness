@@ -8,7 +8,7 @@ unspecified ``...`` arguments, without dropping any supplied CAS witness.
 from __future__ import annotations
 
 import ast
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, fields, is_dataclass
 import hashlib
 import importlib
@@ -234,6 +234,25 @@ def insert(store, table, **row):
                    tuple(row.values()))
 
 
+@contextmanager
+def rolled_back_fixture_write(store):
+    """Run one isolated fixture attempt and let Store roll back its transaction."""
+    class FixtureRollback(Exception):
+        pass
+    try:
+        with store.write("alloc") as tx:
+            yield tx
+            raise FixtureRollback
+    except FixtureRollback:
+        pass
+
+
+def foreign_key_check(store):
+    """Inspect the fixture file without widening Store.read's PRAGMA allowlist."""
+    with closing(sqlite3.connect(f"{store.path.as_uri()}?mode=ro", uri=True)) as conn:
+        return conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def queue(store, program=P, **extra):
     row = dict(queue_key=program, program=program, updated_at=NOW, updated_by="fixture", source="dan")
     row.update(extra)
@@ -268,8 +287,9 @@ def live_mail(store):
     from engine.msg import Mail
     Mail.ensure(store)
     with store.write("msg") as tx:
-        tx.execute("INSERT INTO msg_counters(key,value,text_value) VALUES ('cutover_state',1,'live') "
-                   "ON CONFLICT(key) DO UPDATE SET value=1,text_value='live'")
+        tx.execute("INSERT INTO msg_counters(key,value,text_value,updated_at) VALUES ('cutover_state',1,'live',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=1,text_value='live',updated_at=excluded.updated_at",
+                   (NOW,))
     return Mail(store, clock=lambda: NOW, spawn=lambda *a, **k: None)
 
 
@@ -414,7 +434,7 @@ def test_all_seventeen_tables_additive_migration_and_old_decoder(tmp_path, old):
         writer.ensure_schema()
         assert fingerprint(store) == before
         assert store.read("PRAGMA foreign_keys")[0][0] == 1
-        assert not store.read("PRAGMA foreign_key_check")
+        assert not foreign_key_check(store)
 
 
 def test_every_table_is_owned_by_alloc_and_event_vocabulary_is_complete(tmp_path):
@@ -488,18 +508,13 @@ def test_upstream_enums_accept_all_and_only_named_values(tmp_path, table, base, 
             if table == "alloc_actuations" and field == "submission_state" and value in (
                     "submitted", "sent", "uncertain"):
                 row["kind"] = "start"
-            with store.write("alloc") as tx:
-                tx.execute("SAVEPOINT fixture")
-                try:
-                    sql = f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})"
-                    if value in bad:
-                        with pytest.raises(sqlite3.IntegrityError):
-                            tx.execute(sql, tuple(row.values()))
-                    else:
+            with rolled_back_fixture_write(store) as tx:
+                sql = f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})"
+                if value in bad:
+                    with pytest.raises(sqlite3.IntegrityError):
                         tx.execute(sql, tuple(row.values()))
-                finally:
-                    tx.execute("ROLLBACK TO fixture")
-                    tx.execute("RELEASE fixture")
+                else:
+                    tx.execute(sql, tuple(row.values()))
 
 
 @pytest.mark.parametrize("pace,valid", [(0, False), (-.1, False), (1.01, False), (.01, True), (1, True)])
@@ -786,7 +801,7 @@ def test_prune_preserves_heads_pins_and_effective_rows_and_nulls_predecessors(tm
         assert {r["run_id"] for r in rows(store, "alloc_price_runs")} == {"latest"}
         assert {r["artifact_id"]: r["reclaim_eligible"] for r in rows(store, "alloc_artifacts")} == {
             "obsolete": 1, "latest": 0}
-        assert not store.read("PRAGMA foreign_key_check")
+        assert not foreign_key_check(store)
 
 
 def test_prune_step_is_bounded_and_price_cells_cascade(tmp_path):
