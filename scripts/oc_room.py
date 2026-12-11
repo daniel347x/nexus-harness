@@ -171,6 +171,10 @@ def parser():
             p.add_argument("--description")
             p.add_argument("--remove-recent", action="store_true")
             p.add_argument("--expect-version", type=int)
+        if name == "boom":
+            p.add_argument("--runs", action="store_true")
+            p.add_argument("--include-questions", action="store_true", dest="include_questions")
+            p.add_argument("--body", action="store_true")
     for name in ("decisions", "cards"):
         p = verbs.add_parser(name, parents=[common])
         if name == "decisions":
@@ -363,10 +367,6 @@ def parser():
     cutover_import.add_argument("--guard-receipt-file")
     cutover_import.add_argument("--out")
     verbs.add_parser("mail-cutover-status", parents=[common])
-    if name == "boom":
-        p.add_argument("--runs", action="store_true")
-        p.add_argument("--include-questions", action="store_true", dest="include_questions")
-        p.add_argument("--body", action="store_true")
     return root
 
 
@@ -1362,7 +1362,8 @@ def exit_code(answer, verb=None):
         return 4
     if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run")):
         return 4
-    if code == "conflict" and verb in ("tenure", "seal", "reopen", "prog", "bookkeeping"):
+    if code == "conflict" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run",
+                                                         "bookkeeping")):
         return 5
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1

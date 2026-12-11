@@ -1123,6 +1123,27 @@ class ReadSnapshot:
                 raise StoreError("this read snapshot has ended")
             return self.store._execute(_READ_ONLY, sql, args, "read_snapshot() never writes").fetchall()
 
+    def tables(self) -> dict[str, str]:
+        """Every table's name → CREATE statement, from the open snapshot's one per-snapshot census."""
+        with self.store._held():
+            if self._closed or self.store._read_tx is None:
+                raise StoreError("this read snapshot has ended")
+            return self.store.tables()
+
+    def table_exists(self, name: str) -> bool:
+        """Whether the store carries ``name``, from the open snapshot's one per-snapshot census."""
+        with self.store._held():
+            if self._closed or self.store._read_tx is None:
+                raise StoreError("this read snapshot has ended")
+            return self.store.table_exists(name)
+
+    def table_sql(self, name: str) -> str | None:
+        """``name``'s CREATE statement, or ``None``, from the open snapshot's one per-snapshot census."""
+        with self.store._held():
+            if self._closed or self.store._read_tx is None:
+                raise StoreError("this read snapshot has ended")
+            return self.store.table_sql(name)
+
 
 class Tx:
     """One open transaction, scoped to one module or a declared set of them: ``execute``/``executemany`` write only

@@ -367,6 +367,30 @@ def test_a_reader_opened_on_one_thread_reads_on_every_other_and_refuses_every_wr
         assert [r["v"] for r in live.read("SELECT v FROM sb_t")] == ["kept"]   # nothing was written
 
 
+def test_a_read_snapshot_serves_the_table_census_and_is_refused_after_its_exit():
+    """WO-1: engine.meta.index asks whatever storage it is handed for its tables, so a ReadSnapshot answers
+    tables()/table_exists()/table_sql() from the open snapshot's ONE census (no per-call sqlite_master query), and
+    every one of them is refused once the snapshot's context has ended."""
+    store = Store.memory()
+    store.schema("seats.t", ["CREATE TABLE seats_t(v TEXT)"])
+    with store.read_snapshot() as snapshot:
+        tables = snapshot.tables()
+        assert "seats_t" in tables and "engine_once" in tables
+        trace = []
+        store.db.set_trace_callback(trace.append)
+        try:
+            assert snapshot.table_exists("seats_t") is True
+            assert snapshot.table_exists("no_such_table") is False
+            assert snapshot.table_sql("seats_t") == tables["seats_t"] and "CREATE TABLE seats_t" in tables["seats_t"]
+            assert snapshot.table_sql("no_such_table") is None
+        finally:
+            store.db.set_trace_callback(None)
+        assert not any("sqlite_master" in sql for sql in trace)   # the snapshot's census answers every call
+    for call in (snapshot.tables, lambda: snapshot.table_exists("seats_t"), lambda: snapshot.table_sql("seats_t")):
+        with pytest.raises(StoreError, match="this read snapshot has ended"):
+            call()
+
+
 def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
     """One connection, one transaction at a time: a write begun on another thread while this one is open waits for its
     end (as another process's write does), never nests into it (rolled back with it, though its own block ended
