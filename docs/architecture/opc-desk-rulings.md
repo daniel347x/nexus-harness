@@ -51,7 +51,7 @@ flowchart TB
         FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) +<br/>answered/overruled/wiped supersede unsent deliveries &amp; empty card_notice + desk_seq_log"]
         EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
         MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
-        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-deliver-&lt;key&gt; · oc-desk-explain · abandoned-run check"]
+        SWEEP["oc-desk-sweep.timer (1 min, watched by oc-engine-check JOBS)<br/>fast indexed scan only -> offer-acceptance transfer + spawns detached units:<br/>oc-desk-explain · abandoned-run check"]
     end
 
     subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
@@ -97,7 +97,7 @@ flowchart TB
     FATE --> COLD
     EXP --> HOT
     MODE --> HOT
-    SWEEP -->|"reconcile / spawn detached"| SEAM
+    SWEEP -->|"spawn detached explain"| EXP
     SWEEP -.->|"partial index read + offer transfer"| HOT
     SWEEP -.->|"read-only seats_batches check"| SEATS
 
