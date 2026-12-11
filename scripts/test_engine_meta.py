@@ -1202,9 +1202,9 @@ def test_the_inbox_log_has_one_line_for_each_new_kind():
     # the hold step's acts and orphan (P3 [ap:Y1I5DT] E1.5: hold.admitted, released, refused, orphaned)
     records = {"pause.changed", "session.closed", "session.captured", "session.forgotten",
                "hold.admitted", "hold.released", "hold.refused", "hold.orphaned",
-               # W4-E's one change signals (program.changed, tenure.changed) are RECORD_ONLY: meta changes and the
-               # App followers read them, the Manager's inbox log shows none.
-               "program.changed", "tenure.changed"}
+               # W4-E's change signals (program.changed, tenure.changed, session.changed) are RECORD_ONLY: meta changes
+               # and the App followers read them, the Manager's inbox log shows none.
+               "program.changed", "tenure.changed", "session.changed"}
     assert set(oc_inbox_agent.RECORD_ONLY) == records
     assert all(lines.values()) and set(lines) == set(rules_kinds()) - {"steer.arrived", "socket.landed", "seat.halted",
                                                                        "seat.gone", "seat.failed", "seat.rested",

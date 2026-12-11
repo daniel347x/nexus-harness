@@ -49,6 +49,8 @@ SESSION_EVENT_KINDS: tuple[str, ...] = (
     "session.captured",
     "session.forgotten",
     "session.context",
+    "steer.arrived",
+    "session.changed",
     "tenure.changed",
     "program.changed",
 )
@@ -647,7 +649,7 @@ class Room:
     #   id=engine-room@Room.programs,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events and due boundaries) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
+    #   comment=W4-E read-only O(page) program listing under ONE Store.read_snapshot: a semantic coverage_fingerprint and the event floor decide between (1) the unmaterialized/reset read-only batched Meta.programs fallback, also taken when the summary cursor is ahead of the engine_events head (including a truncated-empty journal), (2) a coverage-mismatch re-projection that never serves stale positive turn_live/holder/lifecycle and folds missing summary rows into its <=64-handle fresh set, and (3) the materialized keyset page with a <=64-handle zero-lag overlay (dirty prog and tenure events, due boundaries and missing summary rows recovered inside the ONE dirty UNION query) or a >64 batched fallthrough; running-first handle order, status/kind/sealed filters and opaque cursors are unchanged, and ProgNotMigrated answers prog_migration_pending.,
     # ]
     @_query
     def programs(self, *, running: bool = False, status: str | None = None, kind: str | None = None,
@@ -689,11 +691,13 @@ class Room:
                                                            index_present=index_present)
                 cur = index.program_summary_cursor(self.store)
                 bounds = self.store.read("SELECT MIN(id) AS floor, MAX(id) AS head FROM engine_events")[0]
-                floor_id = bounds["floor"]
+                floor_id, head_id = bounds["floor"], bounds["head"]
+                cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
                 unmaterialized = (
                     not index_present or cur is None
                     or cur.get("schema_version") != index.PROGRAM_SUMMARIES_SCHEMA_VERSION
-                    or (floor_id is not None and int(cur.get("event_id", 0)) < int(floor_id) - 1))
+                    or (floor_id is not None and cur_event_id < int(floor_id) - 1)
+                    or cur_event_id > int(head_id or 0))
                 if unmaterialized:
                     views = self.meta.programs(handles=wanted, include_work_facts=False, coverage=coverage,
                                                now=now, seals=seals)
@@ -707,7 +711,9 @@ class Room:
                     if wanted is not None:
                         fresh = list(wanted)
                     elif len(mismatched) <= 64:
-                        fresh = list(mismatched)
+                        combined = list(dict.fromkeys([*mismatched, *index.missing_summary_handles(self.store)]))
+                        if len(combined) <= 64:
+                            fresh = combined
                     if fresh is not None:
                         views = self.meta.programs(handles=fresh, include_work_facts=False, coverage=coverage,
                                                    now=now, seals=seals)

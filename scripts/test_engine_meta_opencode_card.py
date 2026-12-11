@@ -88,7 +88,9 @@ def test_cf06_an_idle_session_listed_again_has_its_inbox_read_and_a_parked_input
     assert meta.step(T0 + 10)["errors"] == []
     assert f["opencode"].card_reads == [SID, SID]                       # the first pass's and this update's
     assert meta.session(SID).state.value == "waiting"
-    assert len(meta.changes().events) == events                         # no turn ended: nothing announced
+    seen = [e.kind for e in meta.changes().events][events:]             # W4-E: a parked idle → waiting move is news
+    assert seen.count("session.changed") == 1, seen                     # to the followers: one record-only event,
+    assert "seat.ended" not in seen, seen                               # never a turn end
 
 
 def test_each_session_write_takes_a_version_and_a_rebuilt_index_a_new_identity():

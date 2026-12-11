@@ -262,6 +262,15 @@ def _pause_answer(pause):
             and (bool(pause.get('in_force')) or 'unknown' in pause))
 
 
+def _raise_if_migration_pending(answer) -> None:
+    """Propagate Room's encoded W4-B pre-cutover gate instead of collapsing it into an empty cache."""
+    if not isinstance(answer, dict) or answer.get('ok'):
+        return
+    error = answer.get('error')
+    if isinstance(error, dict) and error.get('code') == 'prog_migration_pending':
+        raise ProgNotMigrated(error.get('message') or 'program records migration pending')
+
+
 def _room_pauses(owner, cards, pins, evidence, core, default_scan):
     """Read pauses from one read-only Room: one program handle, or one full listing filtered to the cards universe."""
     room = None
@@ -272,6 +281,7 @@ def _room_pauses(owner, cards, pins, evidence, core, default_scan):
         if core:
             handle = f'[ap:{core}]'
             answer = room.programs(handles=[handle], include_sealed=True, limit=20)
+            _raise_if_migration_pending(answer)
             if not isinstance(answer, dict) or not answer.get('ok'):
                 return {}
             item = next((row for row in answer.get('items') or ()
@@ -284,6 +294,8 @@ def _room_pauses(owner, cards, pins, evidence, core, default_scan):
         scan = getattr(owner, 'seal_scan', None) or default_scan
         return {identity: _plain(value['pause']) for identity, value in raw.items()
                 if _pause_answer(value.get('pause')) and _core_in_universe(identity, cards, pins, evidence, scan)}
+    except ProgNotMigrated:
+        raise
     except pane_room.ROOM_READ_ERRORS:
         return {}
     finally:
@@ -294,7 +306,7 @@ def _room_pauses(owner, cards, pins, evidence, core, default_scan):
 #   id=opc-pane@pane_program_cards.pauses,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Program Core's pauses in force for one program or the cards universe: strictly the published SnapshotBuilder Room program snapshot when a builder is wired, else one read-only Room.programs page (or handle) over the cards universe — never a private pause cache or a direct index reach; a custom injected reader still answers sorted(cores).,
+#   comment=Program Core's pauses in force for one program or the cards universe: strictly the published SnapshotBuilder Room program snapshot when a builder is wired, else one read-only Room.programs page (or handle) over the cards universe — never a private pause cache or a direct index reach; a custom injected reader still answers sorted(cores), and Room's prog_migration_pending envelope raises ProgNotMigrated instead of answering an empty pause set.,
 # ]
 def pauses(owner, cards, pins, evidence, core=None, *, default_reader=None, default_scan=None):
     """Program Core's pauses in force (U03 [ap:2UPBBM] §5.4) for one program, or every program the cards answer and
@@ -408,6 +420,7 @@ def _drain_room_programs(room) -> dict[str, dict] | None:
     out, cursor = {}, None
     while True:
         page = room.programs(limit=100, cursor=cursor, include_sealed=True)
+        _raise_if_migration_pending(page)
         if not pane_room.drain_ok(page):
             return None
         for item in page.get('items') or []:
@@ -433,6 +446,8 @@ def room_programs():
         return {}
     try:
         raw = _drain_room_programs(room)
+    except ProgNotMigrated:  # the W4-B pre-cutover gate is an answer, never an empty cache
+        raise
     except pane_room.ROOM_READ_ERRORS:  # a page that fails mid-walk is unknown, never a partial answer
         return {}
     finally:
@@ -580,7 +595,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs calls and a changed program refreshes only its own handles. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation.,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs calls and a changed program refreshes only its own handles. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -736,6 +751,7 @@ class SnapshotBuilder:
             updated = dict(self._programs_cache)
             for chunk in _chunked(sorted(changed_handles), 200):
                 answer = self._room.programs(handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
+                _raise_if_migration_pending(answer)
                 if not isinstance(answer, dict) or not answer.get('ok'):
                     return self._fail_room()
                 found = {item.get('program'): item for item in answer.get('items') or ()

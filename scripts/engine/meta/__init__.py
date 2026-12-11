@@ -637,7 +637,7 @@ class Meta:
     #   id=engine-meta@Meta._materialize_program_summaries,
     #   slice_labels=opc-program-core,opc-engine,
     #   kind=ast,
-    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses one seals probe and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, folds only dirty/due/coverage-mismatched handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
+    #   comment=W4-E incremental materialization inside Meta.step's ONE Part B meta transaction: reuses one seals probe and one semantic coverage_fingerprint, deletes orphan summaries with deleted program.changed events, rebuilds from scratch when the cursor is ahead of the engine_events head (a truncated, even empty, journal) and folds only dirty/due/coverage-mismatched/missing-summary handles from cross-module prog and tenure events plus this pass's changed sets, upserts a summary only when its sha256, fingerprint or next_transition_at moves (integers come from counts; wire lists stay lists), emits program.changed strictly on a changed sha256, and advances the cursor to the post-write event head.,
     # ]
     def _materialize_program_summaries(self, tx, now: float, *, changed_programs: set[str],
                                        changed_session_programs: set[str], changed_leg_programs: set[str],
@@ -650,8 +650,10 @@ class Meta:
         seals = self._seals()
         records_state = "silent" if seals is _SEALS_FAILED else "ok"
         fp = semantic_coverage_fingerprint(current_coverage, records_state=records_state, index_present=True)
+        cur_event_id = int(cur.get("event_id", 0)) if cur is not None else 0
         full_rebuild = (cur is None or cur.get("schema_version") != index.PROGRAM_SUMMARIES_SCHEMA_VERSION
-                        or (floor_id is not None and int(cur.get("event_id", 0)) < int(floor_id) - 1))
+                        or (floor_id is not None and cur_event_id < int(floor_id) - 1)
+                        or cur_event_id > int(head_id or 0))
         stale = index.stale_summary_handles(tx.store)
         if stale:
             index.delete_program_summaries(tx, stale)
@@ -671,6 +673,7 @@ class Meta:
             dirty |= set(index.summary_coverage_mismatches(tx.store, fp))
             dirty |= (set(changed_programs) | set(changed_session_programs) | set(changed_leg_programs)
                       | set(changed_tenure_programs))
+            dirty |= set(index.missing_summary_handles(tx.store))
             dirty &= existing
         written = 0
         if dirty:
@@ -956,7 +959,7 @@ class Meta:
     #   id=engine-meta@_plan,
     #   slice_labels=opc-engine,opc-host-callers,
     #   kind=ast,
-    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership.,
+    #   comment=Plan changed ownership, lifecycle and accepted assignment facts with their clocks and a deduplicated newest-32 history. Native registration alone assigns no work; preserve prior accepted evidence across feed refreshes and retain existing card, watch and event ownership. Emit the record-only session.changed when an already-indexed tracked session's displayed phase or busy bit moves with no other event planned for it in this pass (no seat.started, steer.arrived, seat.ended or session.closed).,
     # ]
     def _plan(self, changed: dict[str, dict], now: float, report: dict, silent: dict, looked: dict) -> "_Plan":
         """Owners, places and events for every changed session (the detail reads happen here, only on a change).
@@ -1005,6 +1008,7 @@ class Meta:
             if program and not row.get("backfill"):            # history read late (a backfill) touches no program
                 plan.touched.add(program)
             who = {"program": program, "session": sid, "subject": _core(row.get("socket"))}
+            prior_event_count = len(plan.events)
             if old is not None and not _closed(old) and _closed(row):    # §3.3: a process was closed, with its proof
                 plan.events.append(("session.closed", now, {**who, "backend": row["backend"], **_close_fact(row)}))
             previous = looked.get(backend)
@@ -1101,6 +1105,13 @@ class Meta:
                         self._forgotten_outside_history(sid, row, who, plan, now, report)
                 else:   # UNKNOWN (or still settling) decides nothing, and is never lost: read again next pass
                     row["phase"], row["phase_at"] = UNREAD, now
+            if (old is not None and row["tracked"] and not row.get("backfill") and backend not in silent
+                    and len(plan.events) == prior_event_count):
+                old_eff = session_card.effective_phase(_card(old), watched_count=_watched(old))
+                new_eff = session_card.effective_phase(_card(row), watched_count=_watched(row))
+                if ((old_eff != "unknown" and new_eff != "unknown" and old_eff != new_eff)
+                        or bool(old.get("busy")) != bool(row.get("busy"))):
+                    plan.events.append(("session.changed", now, {**who, "backend": row["backend"]}))
         return plan
 
     # @beacon[

@@ -551,11 +551,34 @@ def stale_summary_handles(tx_or_store) -> list[str]:
         "WHERE p.handle IS NULL ORDER BY s.handle ASC")]
 
 
+def missing_summary_handles(tx_or_store, *, handles: Sequence[str] | None = None) -> list[str]:
+    """Sorted ``meta_programs`` handles that have no ``meta_program_summaries`` row yet (lost/deleted summaries)."""
+    store = getattr(tx_or_store, "store", tx_or_store)
+    if not _has_program_summaries(store) or not store.table_exists("meta_programs"):
+        return []
+    unique = None if handles is None else list(dict.fromkeys(handles))
+    if unique == []:
+        return []
+    if unique is None:
+        return [row["handle"] for row in store.read(
+            "SELECT p.handle FROM meta_programs p LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+            "WHERE s.handle IS NULL ORDER BY p.handle ASC")]
+    found: set[str] = set()
+    for start in range(0, len(unique), 500):
+        chunk = unique[start:start + 500]
+        found.update(row["handle"] for row in store.read(
+            "SELECT p.handle FROM meta_programs p LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+            f"WHERE s.handle IS NULL AND p.handle IN ({','.join('?' * len(chunk))})",
+            tuple(chunk)))
+    return sorted(found)
+
+
 def dirty_program_summary_handles(store, *, since_event_id: int, kinds: Sequence[str], now: float,
                                   handles: Sequence[str] | None = None) -> list[str]:
     """Programs needing a summary pass: unfurled ``kinds`` events after ``since_event_id`` plus due transitions."""
     if not _has_program_summaries(store):
         return []
+    has_programs = store.table_exists("meta_programs")
     kinds = list(kinds)
     unique = None if handles is None else list(dict.fromkeys(handles))
     if unique == []:
@@ -577,13 +600,22 @@ def dirty_program_summary_handles(store, *, since_event_id: int, kinds: Sequence
         legs.append(due)
         args.append(float(now))
         args.extend(scope or ())
+        if has_programs:
+            # A program whose summary row was deleted is missing, not clean: recover it in this same query.
+            missing = ("SELECT p.handle AS handle FROM meta_programs p "
+                       "LEFT JOIN meta_program_summaries s ON s.handle = p.handle "
+                       "WHERE s.handle IS NULL")
+            if scope is not None:
+                missing += f" AND p.handle IN ({','.join('?' * len(scope))})"
+            legs.append(missing)
+            args.extend(scope or ())
         return [row["handle"] for row in store.read(" UNION ".join(legs) + " ORDER BY handle ASC", tuple(args))]
 
     if unique is None:
         return one_scope(None)
     found: set[str] = set()
-    for start in range(0, len(unique), 500):
-        found.update(one_scope(unique[start:start + 500]))
+    for start in range(0, len(unique), 150):
+        found.update(one_scope(unique[start:start + 150]))
     return sorted(found)
 
 
