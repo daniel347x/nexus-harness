@@ -3,8 +3,10 @@
 **Beacon tags:** `opc-export` (this page), with `opc-memory` for the memory's writer that shares the lock
 ([diagram](opc-memory.md)), the Desk's paths that queue through it ([diagram](opc-desk.md)) and `opc-html-report` for
 the report landing.
-**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed; live relocation runs via `oc.sh export relocate --apply`). This
-is the architecture as it is, faults included; it draws no planned fix.
+**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed; live relocation runs via `oc.sh export relocate --apply`),
+with H05+H16's one record-kind map and Dock vocabulary and W6-Archive-Export's `nexus-export-unit/1` /
+`nexus-export-index/1` manifests (`scripts/oc_export_manifest.py`). This is the architecture as it is, faults
+included; it draws no planned fix.
 **Scope:** every Git committer of the nexus-data repository (`~/nexus-data` on WSL ext4 once relocated via S10.5, with
 `/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data` as its read-only fast-forwarded E: view and group K / Library
 backup source), the two locks (`run.lock` and `writer.lock`) and waiting mark they share, what runs outside vs. inside
@@ -49,11 +51,11 @@ flowchart LR
     W{"writer.lock: apply only"}
     PREP -->|"only when no waiting mark stands"| W
     MARK -->|"blocking flock: at most one apply ahead"| W
-    W --> APPLY["reconcile with HEAD, exact paths, commit by the one trailer rule, cursor;<br/>gitwriter.drain of pending requests"]
+    W --> APPLY["reconcile with HEAD, exact paths, write beside and rename each unit's and the root manifest.json in the same commit;<br/>the one trailer rule, cursor; gitwriter.drain of pending requests"]
     APPLY --> HOT[("~/nexus-data on ext4: the one writable copy<br/>(E: until live relocate --apply)")]
     GC["git gc: idle priority, no writer, no run.lock"] -.-> HOT
     AUTH["artifact authors: files written with no lock, as today"] -.-> HOT
-    READS["Desk reads: one named ruling; windows by day folder;<br/>open-cards.json; one cat-file --batch"] --> HOT
+    READS["Desk reads: one named ruling; windows by day folder;<br/>open-cards.json; one cat-file --batch;<br/>a program's card_path from the root manifest.json"] --> HOT
     HOT -->|"publish_view pull --ff-only after each export run: about a minute behind"| EV[("E: nexus-data: Dan's read-only view,<br/>group K, the Library capsule")]
     DESK -.->|"level-5 ingest in a detached child"| IDX[("memory index")]
 ```
@@ -80,6 +82,17 @@ The layout it writes is `scripts/oc_export_layout.py`: it asks `scripts/nexus_vo
 what is a Dock and `scripts/record_kinds.py` (`config/record_kinds.toml`) for `ROOT_TAG`/`CARD_TAG`, so the folder
 rule and the two record marker tags have one source each.
 
+Machine-read identity and structure live in manifests written by `scripts/oc_export_manifest.py`: a
+`nexus-export-unit/1` `<unit>/manifest.json` per program or Dock (identity, profile, layout, folder, card/book/index
+paths, records with `record_kind` and `export_state`, docks, artifacts) and a `nexus-export-index/1` root
+`manifest.json` (units and artifacts), both validated through `record_kinds.is_known_record_kind`,
+`nexus_vocab` and `anchor_ids`, and both committed in the same `writer.lock` commit as the change that made them.
+`oc.sh export manifest-backfill [--dry-run]` builds them once for a pre-manifest history, idempotently, reading
+committed HEAD only; it is the sole permitted live `oc_export_layout.parse_header` caller (the one-time backfill).
+The live path decoders are retired with it: `is_quick_folder`, `git grep "node: "`, `parts[3] == "quick"`,
+`git ls-files ... CARD.md` and the L3 `--AP--` folder regex are gone, while every human-browsable folder and
+Markdown path stays exactly as it was.
+
 ```mermaid
 sequenceDiagram
     autonumber
@@ -101,6 +114,7 @@ sequenceDiagram
         X->>X: the unit's files as bytes, removals, a promotion's move and the message, in its render scratch
         X->>W: bulk(), take the writer, giving way to a waiting mark first
         X->>E: apply: reconcile with HEAD, write beside then rename, add and remove exact paths
+        X->>E: write the unit's manifest.json and the root manifest.json beside, rename both in the same commit
         X->>E: commit, a promotion's rename first, each Journal-Through by the one trailer rule
         X->>E: save_state, then gitwriter.drain of pending requests
         X->>W: release before the next unit
@@ -154,7 +168,10 @@ sequenceDiagram
 Readers take no lock: `memory.l3_nexus.GitRead` and `memory.l45_files` pin one commit and read blobs; `oc_desk` reads
 one ruling by `ruling_id`, open cards via `memory/rulings/open-cards.json`, windows by day folder, or a run's own
 rulings, each in one `git cat-file --batch` (falling back to the `desk-rulings.sqlite3` blob cache where applicable);
-the phone-links server and the group K backup read files.
+the phone-links server and the group K backup read files. `oc_desk.proxy_context` resolves a program's `CARD.md`
+through the root `manifest.json` (`units[core].card_path`, zero `git ls-files`), and `memory.l3_nexus` reads the root
+and `<unit>/manifest.json` at the pinned commit, failing closed with `ManifestMissingError` when the root is absent,
+never indexing `manifest.json` blobs, and no longer decoding `--AP--` folder names (`program_of` retired).
 
 ## Where it is fragile today
 
@@ -164,11 +181,15 @@ the phone-links server and the group K backup read files.
   (`view_*: null`) until that one quiet-moment move completes.
 
 Code: `scripts/oc_export.py` (`Source`, `render_scratch_dir`, `cmd_run`, `cmd_now`, `checkpoint`, `Exporter.tick`, `Exporter.sweep`,
-`Exporter.prepare_unit`, `Exporter.apply_unit`, `Exporter.export_unit`, `Exporter.commit_artifact`,
-`Exporter.drain_pending`, `write_status`, `publish_view`, `cmd_relocate`), `scripts/oc_export_relocate.py`
+`Exporter.prepare_unit`, `Exporter.apply_unit`, `Exporter.export_unit`, `Exporter.promote`,
+`Exporter.journaled_removals`, `Exporter.write_starred`, `Exporter.commit_artifact`, `Exporter.drain_pending`,
+`artifact_dir`, `write_status`, `publish_view`, `cmd_relocate`), `scripts/oc_export_manifest.py`
+(`load_index_manifest`, `load_unit_manifest`, `backfill_from_git`, `validate_unit_manifest`,
+`validate_index_manifest`, `ManifestMissingError`), `scripts/oc_export_relocate.py`
 (`relocate`, `publish_view`, `cmd_relocate`), `scripts/oc_export_git.py` (`Repo`, `Repo.run_lock`, `Repo.foreground`,
 `Repo.bulk`, `Repo.has_live_waiters`, `Repo.ensure_ref_lock_timeouts`, `Repo.find_request_commit`,
 `Repo.housekeeping_detached`), `scripts/memory/gitwriter.py` (`MemoryWriter`, `drain`, `claim_delivery`,
 `reconcile_delivery`, `resolve_delivery`, `advance_active`, `migrate_unsynced_runs_once`), `scripts/oc_html.py`
 (`land_report`), `scripts/phone_links_server.py` (`serve`), `scripts/oc_export_layout.py` (`is_dock`,
-`is_unit_root`, `holds_unit`, `place`, `ROOT_TAG`, `CARD_TAG`), units `scripts/systemd/oc-export.{timer,service}`.
+`is_unit_root`, `holds_unit`, `place`, `ROOT_TAG`, `CARD_TAG`, one-time `parse_header`), units
+`scripts/systemd/oc-export.{timer,service}`.

@@ -48,7 +48,7 @@ flowchart LR
         NAT[("native truth: ~/.claude/projects/*.jsonl ·<br/>opencode.db session_v2 / session_message / session_part ·<br/>~/.gemini/antigravity-cli brain/ + conversations/*.db")]
         HOSTDB[("host.sqlite3: sessions, cards, receipts, events ·<br/>agy_records, agy_cards, agy_versions, agy_event_order<br/>(truth for Claude/Neon host state)")]
         ROWS[("rows.sqlite3 (Claude display rows; derived)")]
-        HISTDB[("history/archive.sqlite3: sessions, bodies, facts, units<br/>(truth after a trim)")]
+        HISTDB[("history/archive.sqlite3 (v3/v4): sessions (lowercase role, H19 ids/ordinals,<br/>is_subagent/agent_id), bodies, session_turns (author_kind, segments_json), facts, units<br/>(truth after a trim)")]
         USE[("usage.sqlite: sessions, calls, turns, tool_calls<br/>(turns/tool_calls: Claude + OpenCode only)")]
         META[("engine.sqlite3 meta_sessions<br/>assignment_at + accepted qualifying_assignments<br/>(rebuildable index, all three runtimes)")]
         CLOSE[("engine.sqlite3 meta_session_closes<br/>(truth for per-generation close and release)")]
@@ -62,7 +62,7 @@ flowchart LR
         MPROG[("engine.sqlite3 meta_programs, meta_tenures, meta_legs<br/>(rebuildable projection)")]
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(card copy + local-only stop, typed_wait, milestone)")]
         SEALS[("Library program-seals.jsonl + seal-queue.json")]
-        ND[("nexus-data Git programs/ (readable copy)")]
+        ND[("nexus-data Git programs/ & docks/ (readable copy)<br/>+ root & unit manifest.json (nexus-export-index/1, nexus-export-unit/1)")]
         ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
         ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
         OPT[("optimizer/programs/CORE.json: wallclock-state/2<br/>cadence only; per-program flock and pass-session CAS")]
@@ -244,7 +244,7 @@ flowchart TD
     subgraph COPIES["Copies made later"]
         MS["engine.sqlite3 meta_sessions / meta_tenures / meta_programs<br/>(Meta.step; meta_tenures.since and until are empty)"]
         US["usage.sqlite sessions.program_root, socket"]
-        HS["history archive.sqlite3 sessions.program_core, units"]
+        HS["history archive.sqlite3 v3/v4:<br/>sessions (lowercase role, H19 native_uuid & manager_ordinal/sub_ordinal,<br/>is_subagent/agent_id), session_turns, units"]
     end
     REG --> MS
     OCMD --> MS
@@ -360,7 +360,7 @@ atomically.
 | Session closes | `engine.sqlite3` `meta_session_closes` (`meta.closes`) | one generation's admission, teardown, absence and release receipt; old generations remain visible | truth | `Close.admit` / `Close.step`; host `close_task` and natural exit write the `card/1` release evidence; read by `Room` through Meta only. By-hand `oc.sh seat close` / `oc_agy.close` ask the host directly and write no row |
 | Turns | `claude-headless/rows.sqlite3` `rows`, `row_keys`, … | one Claude display row | derived (rebuilt) | host projector |
 | Turns | `usage.sqlite` `turns`, `tool_calls`, `calls` | one input turn / tool call / model call | derived; truth for calls once natives are trimmed | `oc_usage_db.build` |
-| Turns | `history/archive.sqlite3` `sessions`, `bodies`, `facts`, `units` | one archived conversation | truth after a trim | `oc_history.write_session` |
+| Turns | `history/archive.sqlite3` `sessions`, `bodies`, `session_turns`, `facts`, `units` | one archived conversation, and one persisted turn authorship (`author_kind`, offset-addressed `segments_json` with no prose duplicated) | truth after a trim (v3/v4: closed lowercase `role`, H19 `native_uuid` + manager ordinals, subagent flags; `oc.sh history migrate` metadata-only v2→v3 and `oc.sh history backfill-turns`; an unmigrated v2 fails closed with `ArchiveMigrationRequired`) | `oc_history.write_session` |
 | Programs | Workflowy program root (`program_interface`, `sessions_archive` parts, ConductorState, card, seal note) | one program's authored record | truth | `oc_launch`, `oc_registry`, Conductors, `oc_seal` |
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_tenures`, `meta_legs`, `meta_sessions`, `meta_cursors` | one program / registry row / socket leg / session | rebuildable projection (`meta_tenures` 6-column registry projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step`, `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
@@ -381,6 +381,7 @@ atomically.
 | Accounts | `~/.config/opencode-companion/{claude-accounts,chatgpt-accounts,subscriptions}.json`, `state/claude-account.json` | account identities, credential references, the selected Claude account | truth | account commands |
 | Manager | `<repo>/scripts/.oc_config.json` | the acting Manager session pointer | truth, kept in step with the newest Manager-Session Dock | `oc_common.save_config`, `verify_manager_session` |
 | Programs | `nexus-data/.git/nexus-export/{state.json,render/}` and `.git/nexus-export-locks/{run,writer}.lock` | the exporter's journal cursor and watched units / shared writer lock / render staging | truth (local, not in Git history) | `oc_export.Exporter`, `oc_export_git.Repo`, `oc_export_relocate` |
+| Programs | `nexus-data/manifest.json` (`nexus-export-index/1`) and `‹unit›/manifest.json` (`nexus-export-unit/1`) | one deterministic validated export unit / record / dock / artifact manifest (record kinds via H05 `record_kinds.is_known_record_kind`, Dock vocabulary via H16 `nexus_vocab`, AP identity via H19 `anchor_ids`) | truth for machine-read export identity and structure; committed atomically by `oc_export` + `oc_export_manifest` (`oc.sh export manifest-backfill` for a pre-manifest history); read O(1) by `oc_export`, `oc_desk.proxy_context` and `memory.l3_nexus` (fail-closed `ManifestMissingError`) | `oc_export`, `oc_export_manifest` |
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
