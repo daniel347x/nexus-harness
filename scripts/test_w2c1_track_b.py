@@ -57,8 +57,9 @@ def handed_over(store) -> tuple[Door, Seats, Mail]:
 class ReceiptAdapter:
     """The one doubled boundary: an exact-id native receipt provider that answers with a real consumption receipt."""
 
-    def __init__(self, backend: str = "claude"):
+    def __init__(self, backend: str = "claude", receipt: str = RECEIPT):
         self.backend = backend
+        self.receipt = receipt
         self.once_per_id = False
         self.calls: list[dict] = []
 
@@ -68,7 +69,7 @@ class ReceiptAdapter:
     def send_prepared(self, session, body, *, message_id, when, stamp=None, mail_meta=None, resume=False):
         self.calls.append(dict(session=session, body=body, message_id=message_id, when=when))
         return Native("delivered", "An exact offline receipt", body, consumed_state="consumed",
-                      evidence={"receipt": RECEIPT})
+                      evidence={"receipt": self.receipt})
 
     def look(self, session, message_id):
         return None
@@ -290,3 +291,85 @@ def test_wo6_hydrate_projects_pre_cutover_imported_ruling_after_drop_table(tmp_p
         sent = plain_desk.history()[0]["sent"]
         assert sent == {"at": iso(T0), "to": None, "label": None, "via": "desk-voice", "state": "pending"}
         assert plain_desk.ruling_by_id(ruling_id)["sent"] == sent
+
+
+# ------------------------------------------------------------------ Join · cross-track WO-6, end to end
+
+def test_wo6_join_end_to_end_cohort1_and_post_flip_desk_history_slim(tmp_path, monkeypatch, capsys):
+    """Join E2E: one real Cohort-1 import and one post-flip MailWorker delivery feed one Desk history.
+
+    Track A's importer and Track B's ``Desk._hydrate`` only prove themselves together. The pre-cutover row is the
+    exact seam shape: ``settled_at_ms`` absent, ``updated_at_ms`` present, a voice label and a receipt that survive
+    only in the ruling's preserved ``extra_json['sent']`` once the retired table is dropped. The post-flip ruling is
+    issued by the real Desk and delivered by a real MailWorker over the one doubled native adapter.
+    """
+    monkeypatch.setenv("OC_ENGINE_SENDS", "off")
+    from test_w2c_census_witness import cutover_api, cutover_world, data, flip_kwargs
+    from test_w2c_store_retirement import SESSIONS as CUTOVER_SESSIONS
+    from test_w2c_store_retirement import seed_delivery, tables as cutover_tables
+
+    join_label, join_receipt = "Desk-311", "pre-cutover receipt"
+    post_label, post_receipt = "Desk-312", "post-flip receipt"
+
+    with cutover_world(tmp_path, monkeypatch, name="join-wo6") as world:
+        source = seed_delivery(world.store, "join-wo6", state="delivered")
+        with world.store.write("desk") as tx:
+            tx.execute("UPDATE desk_deliveries SET settled_at_ms = NULL, voice_label = ?, receipt_text = ?"
+                       " WHERE delivery_key = ?", (join_label, join_receipt, source.key))
+        updated_ms = world.store.read("SELECT updated_at_ms FROM desk_deliveries WHERE delivery_key = ?",
+                                      (source.key,))[0]["updated_at_ms"]
+        assert updated_ms is not None and source.ruling is not None
+
+        api = cutover_api()
+        result = data(api.import_and_flip(world.store, dry_run=False, **flip_kwargs(api, world)))
+        assert result["phase"] == "live" and result["already_live"] is False
+        assert "desk_deliveries" not in cutover_tables(world.store), "the flip drops the retired delivery table"
+
+        # The post-flip world: a real Door over the one doubled adapter, a live primary tenure, one Desk facade.
+        adapter = ReceiptAdapter(receipt=post_receipt)
+        door = Door(world.store, {"claude": adapter})
+        seats = Seats(world.store, load(), door=door)
+        seats.hand_over("primary", to=SESSION, title="Manager-Session-903", tell=False, now=T0 - 100)
+        mail = Mail(world.store, seats, door=door, clock=lambda: T0, spawn=lambda *args, **kwargs: None)
+        mail.desk_mirror = engine_desk.mirror_mail
+        desk = Desk(world.store, mail=mail)
+
+        imported = desk.history(ruling_id=source.ruling)[0]
+        assert imported["sent"]["to"] == f"session:{CUTOVER_SESSIONS['opencode']}"
+        assert imported["sent"]["label"] == join_label, "the voice label the retired row carried survives the drop"
+        assert imported["sent"]["at"] == iso(updated_ms / 1000.0), "sent.at falls back to updated_at_ms"
+        assert imported["sent"]["at"] != iso(source.created), "the fallen-back stamp is never written_at_ms"
+        assert imported["sent"]["receipt"] == join_receipt, "the receipt survives with no attempt row to read"
+
+        create_run(desk)
+        ruling, message, created = desk.commit_ruling(
+            RUN, REF, ruling_payload(),
+            delivery={"target_address": "role:primary", "voice_label": post_label,
+                      "message_text": "The Desk's post-flip ruling reaches the primary."},
+            now_ms=int(T0 * 1000),
+        )
+        assert created and message is not None and message["recipient"] == "role:primary"
+        worker = MailWorker(world.store, "claude", door=door, mail=mail, clock=lambda: T0 + 500)
+        worker.run_once(now=T0 + 500)
+        assert adapter.calls and adapter.calls[0]["session"] == SESSION
+
+        posted = desk.history(ruling_id=ruling["id"])[0]
+        assert posted["sent"]["to"] == "role:primary"
+        assert posted["sent"]["label"] == post_label
+        assert posted["sent"]["at"] == iso(T0 + 500)
+        assert posted["sent"]["receipt"] == post_receipt
+
+        import oc_desk
+        args = oc_desk.build_parser().parse_args(["history", "--since", "0", "--json"])
+        assert oc_desk.cmd_history(args, {"nexus_data": str(tmp_path / "no-nexus")}, desk=desk) == 0
+        payload = json.loads(capsys.readouterr().out)
+        by_id = {row["id"]: row["sent"] for row in payload["rulings"]}
+        assert by_id[source.ruling] == imported["sent"]
+        assert by_id[ruling["id"]] == posted["sent"]
+
+        monkeypatch.syspath_prepend(str(PANES))
+        import desk_history
+        for record, receipt, label in ((imported, join_receipt, join_label), (posted, post_receipt, post_label)):
+            slim = desk_history.slim(record)
+            assert "receipt" not in slim["sent"] and slim["sent"]["label"] == label
+            assert slim["sent"]["receiptChars"] == len(receipt)
