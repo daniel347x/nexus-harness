@@ -213,6 +213,16 @@ flowchart LR
 parent's program or stamped lane for helpers/subagents) with display names from `config/session_kinds.toml` and
 `config/standing_roles.toml` while pre-cutover rows stay unchanged.
 
+The row codes themselves have one owner: `config/stamp_rows.json`, declared as JSON (`schema_version` 1) and loaded
+only by `scripts/oc_stamp.py` through the standard library's `json`, with a stat-keyed cache and live reload;
+`oc_stamp.ROWS` is a read-only mapping over it. Every role-code projection reads that registry rather than a table of
+its own: `usage_db_sources.role` (the ledger seat role), `usage_db_lines.kind_of` (the work kind),
+`oc_telemetry._row_to_role`, `oc_allocator`'s solver seat kinds, and `rules.role_group`/`role_block` for posture's
+display groups and the allocator's seven blocks. The separation is strict (A5): `config/session_kinds.toml` keeps
+session kinds (`lifetime_class`, `accounting_owner`, `default_row`), `config/standing_roles.toml` keeps standing roles
+(`row`, duties), neither declares row codes, both validate their row references against `oc_stamp.ROWS`, and
+`oc_stamp` imports none of them — nor `engine`, nor `tomllib`.
+
 `Room` (`scripts/engine/room.py`, read-only verbs over `Store.reader()` plus explicit close/hold commands), `Meta`
 (`Meta._session_view` → `Room._session_data`, projecting `tenure`, `conductor_n`, `is_conductor`, and
 `kind='conductor'` from 6-column `meta_tenures` in registry order across Claude, OpenCode, and Neon while excluding
