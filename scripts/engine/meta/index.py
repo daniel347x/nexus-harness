@@ -492,6 +492,12 @@ def _tenure_row(row) -> dict:
     return item
 
 
+# @beacon[
+#   id=engine-meta-index@tenures_for,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=The one read seam into the tenure authority (W4-A): one program's Conductor rows straight from seats_tenures, open rows first then number and sub-ordinal, shaped for the program and session views. Meta keeps no tenure table of its own; an absent seats_tenures returns no rows rather than an invented one.,
+# ]
 def tenures_for(store, program: str) -> list[dict]:
     """One program's Conductor tenures from the seats_tenures authority (W4-A), in number order, read-only."""
     if not _has_table(store, "seats_tenures"):
