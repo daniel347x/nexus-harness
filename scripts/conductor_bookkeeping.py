@@ -4115,15 +4115,16 @@ def _pack_stamp(value):
 
 
 def _pack_seals(settings):
-    """Probe readability with the ledger's validator; its read() owns membership."""
+    """Read the seal ledger from the engine store: a store still pending its cutover fails closed, and any later
+    store or read error is reported to the caller instead of reading as 'no seals'."""
+    import sqlite3
+    from engine.store import ProgNotMigrated, StoreError
     import oc_seal_ledger
     try:
-        with Path(settings.mark_path("seals")).open(encoding="utf-8") as stream:
-            for line in stream:
-                if line.strip() and not oc_seal_ledger._entry(json.loads(line)):
-                    raise ValueError("The seal ledger contains an unreadable record.")
         return oc_seal_ledger.read(), None
-    except (OSError, ValueError, UnicodeError) as error:
+    except ProgNotMigrated:
+        raise
+    except (StoreError, sqlite3.Error, OSError, ValueError, UnicodeError) as error:
         return None, str(error)
 
 

@@ -388,6 +388,74 @@ class Mail:
             return dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
 
     # @beacon[
+    #   id=msg@Mail.return_for_seal,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Return every pending message addressed to a sealing program (its program queue and its redirectable sockets) inside the caller's four-module seal transaction: withdraw pending wakes through Mail.withdraw, flip the rest to returned/program_sealed with unmarked sending attempts abandoned, call return_mirror, report delivering/uncertain untouched, and send ONE keyed notice per distinct real sender (dan reaching manager; engine and the program itself skipped) so nothing stays pending for the sealed program.,
+    # ]
+    def return_for_seal(self, program: str, *, by: str, now: float | None = None, tx: Tx | None = None) -> dict:
+        """Return the sealing program's pending mail, withdraw its internal wakes, and tell every real sender.
+
+        Runs inside the caller's seal transaction when ``tx`` is given; ``delivering``/``uncertain`` rows are
+        reported, never blocked and never mutated (they settle naturally)."""
+        if not isinstance(program, str) or not _AP_RE.fullmatch(program.strip()):
+            raise InvalidRecipient(f"a program handle is a bracketed [ap:CORE] core, not {program!r}")
+        handle = f"[ap:{program.strip()[4:-1].upper()}]"
+        ts = float(self.clock()) if now is None else float(now)
+        with self._tx_ctx(tx) as cur_tx:
+            pending = cur_tx.execute(
+                "SELECT * FROM msg_messages WHERE state = 'pending' AND "
+                "(recipient = ? OR (program = ? AND recipient LIKE 'socket:%' AND no_redirect = 0)) "
+                "ORDER BY id ASC", (f"program:{handle}", handle)).fetchall()
+            in_flight = [int(row["id"]) for row in cur_tx.execute(
+                "SELECT id FROM msg_messages WHERE state IN ('delivering', 'uncertain') AND "
+                "(recipient = ? OR (program = ? AND recipient LIKE 'socket:%' AND no_redirect = 0)) "
+                "ORDER BY id ASC", (f"program:{handle}", handle)).fetchall()]
+            returned: list[int] = []
+            withdrawn: list[int] = []
+            notices: list[int] = []
+            by_sender: dict[str, list[int]] = {}
+            for row in pending:
+                message_id = int(row["id"])
+                if row["kind"] == "wake":
+                    self.withdraw(message_id, by=by, why="program_sealed", auto=True, tx=cur_tx)
+                    withdrawn.append(message_id)
+                    continue
+                changed = cur_tx.execute(
+                    "UPDATE msg_messages SET state = 'returned', why = 'program_sealed', settled_at = ?, "
+                    "waiting_for = NULL, version = version + 1 WHERE id = ? AND state = 'pending'",
+                    (ts, message_id))
+                if changed.rowcount != 1:
+                    continue
+                cur_tx.execute(
+                    "UPDATE msg_attempts SET state = 'abandoned', next_look_at = NULL, version = version + 1 "
+                    "WHERE message = ? AND state = 'sending' AND write_started_at IS NULL", (message_id,))
+                cur_tx.execute(
+                    "UPDATE msg_attempts SET next_look_at = NULL, version = version + 1 "
+                    "WHERE message = ? AND next_look_at IS NOT NULL", (message_id,))
+                cur_tx.event("mail.returned", at=ts, program=handle, subject=f"M-{message_id}", module="msg",
+                             why="program_sealed", by=by)
+                updated = dict(cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone())
+                if self.return_mirror is not None:
+                    self.return_mirror(cur_tx, updated, None)
+                returned.append(message_id)
+                by_sender.setdefault(str(row["sender"]), []).append(message_id)
+            for sender, mids in by_sender.items():
+                if sender in ("engine", f"program:{handle}"):
+                    continue
+                notice = self.send(
+                    key=f"seal-return:{handle}:{int(ts * 1000)}:{sender}", kind="notice", when="now",
+                    sender="engine", recipient=("manager" if sender == "dan" else sender), program=None,
+                    body=(f"Program {handle} was sealed ({by}); returned pending message(s): "
+                          f"{', '.join(f'M-{mid}' for mid in mids)}."),
+                    authority="system", sender_actor="engine", sender_class="system",
+                    author_kind="system_notice", about=f"seal:{handle}", policy_kinds=("notice",),
+                    wake_landed=False, tx=cur_tx)
+                notices.append(int(notice["id"]))
+            return {"returned_ids": returned, "withdrawn_wake_ids": withdrawn, "notice_ids": notices,
+                    "in_flight_ids": in_flight}
+
+    # @beacon[
     #   id=msg@Mail.answer,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,

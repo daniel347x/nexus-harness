@@ -531,20 +531,37 @@ def selected_logins(conn, end: float, replay: bool) -> dict[str, dict]:
 
 
 def read_seals(now: float) -> set[str]:
-    import oc_history_settings
-    latest = {}
-    try:
-        lines = Path(oc_history_settings.load().mark_path("seals")).read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return set()
-    for line in lines:
-        try:
-            row = json.loads(line)
-            if row.get("core") and float(row.get("at", row.get("sealed_at")) or 0) / 1000.0 <= now:
-                latest[f"[ap:{row['core']}]"] = row
-        except (ValueError, TypeError):
+    """The sealed programs at ``now``, from the engine store's seal records.
+
+    Each record keeps its append-only ``history``, so a replay (``oc.sh posture --at``) reads the last transition at or
+    before ``now``: a reopen there means the program was not sealed then. A record without history falls back to its
+    own ``at``/``sealed_at``. An unmigrated or unreadable store raises (``ProgNotMigrated``, ``StoreError``,
+    ``OSError``) and is never an empty set."""
+    import oc_seal_ledger
+    sealed = set()
+    for core, entry in oc_seal_ledger.latest().items():
+        history = entry.get("history")
+        if isinstance(history, list) and history:
+            moment = None
+            for item in history:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    at = float(item.get("at", item.get("sealed_at")) or 0) / 1000.0
+                except (TypeError, ValueError):
+                    continue
+                if at <= float(now):
+                    moment = item
+            if moment is not None and moment.get("state") != "reopened":
+                sealed.add(f"[ap:{core}]")
             continue
-    return {handle for handle, row in latest.items() if row.get("state") != "reopened"}
+        try:
+            at = float(entry.get("at", entry.get("sealed_at")) or 0) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        if at <= float(now) and entry.get("state") != "reopened":
+            sealed.add(f"[ap:{core}]")
+    return sealed
 
 
 # @beacon[

@@ -6,7 +6,7 @@ Notes are HTML-unescaped before parsing (some cached roots store `&quot;`). Neve
 
 - `scan()` reads unsealed programs and gives each one status word: Finished · Halted · Stopped midway · Running ·
   No result recorded · Status unknown · Root unreadable, or `sealed in Workflowy · index line missing` (a root
-  pointer with no index line: the press only adds the line). Live evidence and cards come from the caller.
+  pointer with no seal record: the press only adds the record). Live evidence and cards come from the caller.
 - `seal_notes()` reads sealed programs' seal notes (hourly in the app): a missing note on a live root is *seal
   record missing* (Ask a Manager); on an archived root, *seal record lost* (Seal again); an archived note means an
   Unseal will refuse.
@@ -261,7 +261,7 @@ def _title(name: str, core: str) -> str:
 #   id=opc-history@oc_seal_status.scan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Rejudge unsealed rows against cards and canonical Room execution and pause data, reusing only revision-matched Workflowy root reads. Missing roots are read with archive disclosure; a missing seal-index line says Finish, an effective pause says Paused and an unknown pause says Status unknown. Shared by the App and CLI; no status judgment is cached.,
+#   comment=Rejudge unsealed rows against cards and canonical Room execution and pause data, reusing only revision-matched Workflowy root reads. Missing roots are read with archive disclosure; a missing seal record says Finish, an effective pause says Paused and an unknown pause says Status unknown. Shared by the App and CLI; no status judgment is cached.,
 # ]
 async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time, roots=None,
                versions=None, programs=None) -> list[dict]:
@@ -317,7 +317,7 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
 #   id=opc-history@oc_seal_status.seal_notes,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The hourly seal-note check over sealed programs: read each index line's seal note (else the root pointer's) and its root; ok, missing (live root: Ask a Manager) or lost (archived root: Seal again), and whether the note is archived so an Unseal will refuse.,
+#   comment=The hourly seal-note check over sealed programs: read each seal record's seal note (else the root pointer's) and its root; ok, missing (live root: Ask a Manager) or lost (archived root: Seal again), and whether the note is archived so an Unseal will refuse.,
 # ]
 async def seal_notes(entries: dict, wf, *, clock=time.time) -> list[dict]:
     """entries: oc_seal_ledger.read(). One row per core: {core, seal, state: ok|missing|lost|unknown, note_archived}."""

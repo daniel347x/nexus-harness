@@ -1,14 +1,16 @@
-"""The Manager App's seal queue: one persisted queue in the Library, one worker thread, one child at a time.
+"""The Manager App's seal queue: one persisted queue in the engine's program records, one worker thread, one child at a time.
 
     server.main()  →  SealQueue().start()      (never at import: the pane's tests import server.py)
 
 Every press is an entry, a single Seal and every row of a Seal all alike. The worker runs the locked seal contract
 (`scripts/oc_seal.py`, `oc.sh seal ‹core› --via app:… --json …`) as a child in its own process group, reads its JSON
 reply and exit code, and waits two seconds before the next. The child is also tied to the pane thread that started
-it: a pane killed while a child runs leaves no orphan retrying a daemon that never answers. The queue file
-(`app-marks/seal-queue.json`, written atomically under a bounded WSL lock) survives a pane restart: an entry that was
-running when the pane stopped is looked at again ten minutes later (the script looks before it writes, so a retry
-never doubles a seal).
+it: a pane killed while a child runs leaves no orphan retrying a daemon that never answers. The queue survives a pane
+restart: every entry lives in `prog_records(kind='seal_request')` and the global pause/deadline/dock counters in
+`prog_meta('seal_queue_meta')`, written through `ProgRecords.queue_mutate` in one SQLite transaction (no file and no
+lock), so an entry that was running when the pane stopped is looked at again ten minutes later (the script looks
+before it writes, so a retry never doubles a seal). Every read and write fails closed with `ProgNotMigrated` until
+`prog_meta['records_migrated_at']` is set.
 
 A ⏸ Pause or ▶ Unpause press (U03 [ap:2UPBBM] §6.9) is an entry too, one program at a time and never a batch (there
 is no bulk Pause): the worker runs the pause record's one writer, `oc.sh pause ‹core› --by Dan --via app:… --json`
@@ -28,7 +30,6 @@ Classes, as the queue sees them (the script's refusal classes):
 from __future__ import annotations
 
 from copy import deepcopy
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -40,8 +41,12 @@ import threading
 import time
 import uuid
 
-import mark_files
-import oc_history_settings
+_SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts'
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+from engine.prog import ProgRecords  # noqa: E402  (the one program-records writer/reader)
+from engine.store import Store  # noqa: E402  (the engine's one SQLite store; never a bare sqlite3 connection)
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
@@ -51,6 +56,7 @@ REAP_GRACE = 15.0             # seconds a killed child group gets to be reaped b
 RETRY_AFTER = 600.0           # an uncertain entry runs again no sooner than this
 LOCKED_AFTER = 60.0           # "Still sealing elsewhere": back of the queue, this much later
 KEEP_FINISHED = 400           # finished entries kept for their rows and toasts
+_QUEUE_ORDER = 1e-6           # a one-microsecond step keeps queued_at strictly monotonic (press order) in SQLite
 VIAS = ('app:phone', 'app:desktop')
 OUTCOMES = ('auto', 'completed', 'stopped')
 ACTIONS = ('seal', 'release', 'release_revoke', 'pause', 'unpause')
@@ -58,7 +64,7 @@ SINGLE = ('pause', 'unpause')  # Dan's ⏸ / ▶ on one program's ⋯: one item,
 
 
 class QueueError(Exception):
-    """A refused queue change (bad request, or the queue file's lock not free in time)."""
+    """A refused queue change (bad request)."""
 
 
 _PYTHON = sys.executable or 'python3'
@@ -137,60 +143,42 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: a startup recovery deferred by pre-cutover ProgNotMigrated retries on the first post-migration run_one() tick before selecting queued work, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
-    def __init__(self, path=None, lock=None, *, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
+    def __init__(self, *, store=None, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
                  lock_seconds=5.0):
-        settings = oc_history_settings.load() if path is None or lock is None else None
-        self.path = Path(path or os.path.join(settings.app_marks_dir, 'seal-queue.json'))
-        self.lock_path = Path(lock or os.path.join(settings.lock_dir, 'seal-queue.json.lock'))
+        self._store = store
         self.runner = runner or _child
         self.clock, self.gap, self.deadline, self.lock_seconds = clock, gap, deadline, lock_seconds
         self._mutex = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread = None
+        self._recovered = False
 
-    # ------------------------------------------------------------------ the file
-
-    def _empty(self):
-        return {'schemaVersion': 1, 'entries': [], 'paused': None, 'deadlines': 0, 'docks': 0}
-
-    def _load(self):
-        state, data, _error = mark_files.read_document(self.path)
-        if state != 'ok' or not isinstance(data, dict) or not isinstance(data.get('entries'), list):
-            return self._empty()
-        return {**self._empty(), **data}
-
-    def _save(self, data):
-        finished = [e for e in data['entries'] if e['state'] not in ('queued', 'running')]
-        if len(finished) > KEEP_FINISHED:
-            drop = {e['id'] for e in sorted(finished, key=lambda e: e.get('ended_at') or 0)[:-KEEP_FINISHED]}
-            data['entries'] = [e for e in data['entries'] if e['id'] not in drop]
-        mark_files.publish(self.path, (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
+    # ------------------------------------------------------------------ the records
 
     def _change(self, change):
-        """Load, change and save under the in-process mutex and the bounded WSL file lock."""
+        """Run one queue read-modify-write inside one prog transaction, under the in-process mutex.
+
+        The injected store serves the pane and its tests; a production pane opens the engine store for the write and
+        closes it again. ``ProgRecords.queue_mutate`` owns the atomic document, pruning past ``KEEP_FINISHED`` and the
+        ``prog.seal_request_changed`` events; an unmigrated store refuses before the transaction with zero writes.
+        """
         with self._mutex:
-            self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-            try:
-                deadline = time.monotonic() + self.lock_seconds
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise QueueError('the seal queue is busy; try again')
-                        time.sleep(0.05)
-                data = self._load()
-                result = change(data)
-                self._save(data)
-                return result
-            finally:
-                os.close(fd)
+            if self._store is not None:
+                return ProgRecords(self._store, clock=self.clock).queue_mutate(change)
+            with Store.open() as store:
+                return ProgRecords(store, clock=self.clock).queue_mutate(change)
+
+    @staticmethod
+    def _append(entries, new, now):
+        """Append new entries after every existing one (SQLite orders by queued_at, id; keep press order monotonic)."""
+        latest = max(max((float(entry.get('queued_at') or 0.0) for entry in entries), default=0.0), float(now))
+        for offset, entry in enumerate(new, start=1):
+            entry['queued_at'] = latest + offset * _QUEUE_ORDER
+            entries.append(entry)
 
     # ------------------------------------------------------------------ requests
 
@@ -217,7 +205,7 @@ class SealQueue:
                                    batch=batch_id))
 
         def change(data):
-            data['entries'].extend(new)
+            self._append(data['entries'], new, self.clock())
             return deepcopy(new)
         result = self._change(change)
         self._wake.set()
@@ -231,6 +219,7 @@ class SealQueue:
 
         def change(data):
             out = []
+            added = []
             for core in cores:
                 queued = [e for e in data['entries'] if e['core'] == core and e['action'] == 'seal'
                           and e['state'] == 'queued']
@@ -242,9 +231,10 @@ class SealQueue:
                 entry = self._entry(core, 'reopen', via)
                 if any(e['core'] == core and e['state'] == 'running' for e in data['entries']):
                     entry['message'] = 'Already sealing. Will unseal right after.'
-                data['entries'].append(entry)
-                out.append(deepcopy(entry))
-            return out
+                added.append(entry)
+                out.append(entry)
+            self._append(data['entries'], added, self.clock())
+            return deepcopy(out)
         result = self._change(change)
         self._wake.set()
         return result
@@ -277,9 +267,17 @@ class SealQueue:
         return result
 
     def status(self):
-        """The ten-second answer's block: paused, and every entry (queued, running and recent finished)."""
+        """The ten-second answer's block: paused, and every entry (queued, running and recent finished).
+
+        Strictly read-only: the injected store, or a ``Store.reader()``, with ``ProgRecords.seal_queue_status``; an
+        unmigrated store raises ``ProgNotMigrated`` so the route answers 503 instead of "queue idle".
+        """
         with self._mutex:
-            data = self._load()
+            if self._store is not None:
+                data = ProgRecords.seal_queue_status(self._store)
+            else:
+                with Store.reader() as reader:
+                    data = ProgRecords.seal_queue_status(reader)
         return {'paused': data['paused'], 'entries': data['entries'], 'as_of': self.clock()}
 
     def _entry(self, core, action, via, *, outcome=None, clear_star=False, batch=None):
@@ -298,7 +296,9 @@ class SealQueue:
                     e.update(state='queued', not_before=self.clock() + RETRY_AFTER,
                              message="Interrupted by a pane restart. Couldn't confirm; will look first and retry.")
             return True
-        return self._change(change)
+        result = self._change(change)
+        self._recovered = True
+        return result
 
     def argv(self, entry):
         if entry['action'] in SINGLE:   # the pause record's one writer (U03 §5.3); Dan's press, its door
@@ -332,6 +332,8 @@ class SealQueue:
 
     def run_one(self):
         """Run the next due entry, if any → its finished copy, or None."""
+        if not self._recovered:
+            self.recover()
         entry = self._next()
         if entry is None:
             return None
@@ -379,9 +381,12 @@ class SealQueue:
             e.update(state='queued', not_before=now + RETRY_AFTER,
                      message="Couldn't confirm the write. Will look first and retry.")
         elif cls == 'locked' and e['attempts'] < 4:
+            latest = max([float(other.get('queued_at') or 0.0) for other in data['entries'] if other is not e]
+                         + [now])
             data['entries'].remove(e)
             data['entries'].append(e)
-            e.update(state='queued', not_before=now + LOCKED_AFTER, message='Still sealing elsewhere. Will try again.')
+            e.update(state='queued', not_before=now + LOCKED_AFTER, message='Still sealing elsewhere. Will try again.',
+                     queued_at=latest + _QUEUE_ORDER)
         else:
             e['state'] = 'refused'
             if cls == 'dock':
@@ -396,8 +401,8 @@ class SealQueue:
         """Recover, then the one worker thread (daemon)."""
         try:
             self.recover()
-        except Exception:  # noqa: BLE001 — an unreadable queue file starts empty at the next change
-            pass
+        except Exception:  # noqa: BLE001 — a store that is unmigrated or unreadable still starts the worker,
+            pass           # which fails closed on every tick; HTTP status/queue answers fail closed too
         self._thread = threading.Thread(target=self._loop, name='seal-queue', daemon=True)
         self._thread.start()
         return self

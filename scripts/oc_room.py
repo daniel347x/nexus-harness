@@ -18,10 +18,11 @@ from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendi
 from engine.alloc import ConflictError
 from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
+from engine.prog import ProgConflict, ProgNotFound, ProgRecords
 from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.seats.tenures import TenureConflict, TenureNotFound
-from engine.store import Store, StoreError
+from engine.store import ProgNotMigrated, Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -294,6 +295,30 @@ def parser():
     batch_p.add_argument("action", choices=("settle",))
     batch_p.add_argument("--role", default="inbox")
     batch_p.add_argument("--batch-id", dest="batch_id", default=None)
+
+    seal = verbs.add_parser("seal", parents=[common])
+    seal.add_argument("target")
+    seal.add_argument("--outcome", choices=("completed", "stopped"), default="completed")
+    seal.add_argument("--seal-ap", dest="seal_ap")
+    seal.add_argument("--by", default="oc_room")
+    seal.add_argument("--via")
+    seal.add_argument("--preview", action="store_true")
+    reopen = verbs.add_parser("reopen", parents=[common])
+    reopen.add_argument("target")
+    reopen.add_argument("--by", default="oc_room")
+    reopen.add_argument("--via")
+    reopen.add_argument("--strict", action="store_true")
+    prog = verbs.add_parser("prog", parents=[common])
+    prog.add_argument("sub", choices=("records", "seals", "seal-queue", "migrate"))
+    prog.add_argument("target", nargs="?")
+    prog.add_argument("--kind")
+    prog.add_argument("--open", action="store_true")
+    prog.add_argument("--include-reopened", action="store_true", dest="include_reopened")
+    prog.add_argument("--active", action="store_true")
+    mode = prog.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+
     return root
 
 
@@ -497,8 +522,102 @@ def dispatch(room, args):
         return room.cards(program=a.get("program"), **page)
     if verb == "decide":
         return _decide(room, a)
+    if verb == "seal":
+        if a.get("preview"):
+            return room.seal_preview(a["target"])
+        return _seal_program(room, a)
+    if verb == "reopen":
+        return _reopen_program(room, a)
+    if verb == "prog":
+        return _prog_command(room, a, page)
+
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
+
+
+def _program_handle(value):
+    """A program handle from ``[ap:CORE]`` or a bare core; ProgInvalidRecord owns the final validation."""
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("expected a program handle like [ap:ABC123]")
+    return text if text.startswith("[ap:") else f"[ap:{text}]"
+
+
+def _prog_records(store, clock):
+    """The one ProgRecords a command seals through: schemas ensured, the live Mail, the W3-A Docket and roles.
+
+    ``engine.dk`` is W3-A's package: its absence is a loud refusal (the caller reports it), never a seal that
+    silently leaves an open Docket decision behind.
+    """
+    import engine.prog as prog
+    from engine.dk import Docket
+    from engine.seats import load as load_roles, tenures
+    mail = Mail(store)
+    prog.ensure(store)
+    Mail.ensure(store)
+    tenures.ensure(store)
+    Docket.ensure(store)
+    return ProgRecords(store, mail=mail, docket=Docket(store, mail=mail), roles=load_roles(), clock=clock)
+
+
+def _seal_program(room, args):
+    """Seal one program through the atomic four-module transaction, after the cutover gate and the hold guard."""
+    p = _program_handle(args["target"])
+    ProgRecords.require_migrated(room.store)   # exit 75 before any write or the W3-A import below
+    sid = calling_session()
+    if sid:
+        held = room.holds(f"program:{p}", session=sid, role="conductor")
+        if (held.get("data") or {}).get("ok") is False:
+            raise ValueError(f"{p}: this session holds no active Conductor tenure; only the acting Conductor "
+                             "seals a program through the CLI")
+    summary = _prog_records(room.store, room.clock).seal(
+        p, outcome=args.get("outcome") or "completed", seal_ap=args.get("seal_ap"),
+        by=args.get("by") or "oc_room", via=args.get("via"))
+    return room._answer(data=summary.to_dict())
+
+
+def _reopen_program(room, args):
+    """Unseal one program in one prog transaction; a raise is reported for the CLI's exit code."""
+    p = _program_handle(args["target"])
+    result = ProgRecords(room.store, clock=room.clock).reopen(
+        p, by=args.get("by") or "oc_room", via=args.get("via"), strict=bool(args.get("strict")))
+    return room._answer(data=result)
+
+
+def _prog_command(room, args, page):
+    """``room prog records|seals|seal-queue|migrate``: the read-only queries and the one-time cutover importer."""
+    sub = args.get("sub")
+    if sub == "records":
+        if not args.get("target"):
+            raise ValueError("room prog records needs a program handle")
+        return room.prog_records(args["target"], kind=args.get("kind"), open_only=bool(args.get("open")),
+                                 limit=page["limit"], cursor=page["cursor"])
+    if sub == "seals":
+        return room.seals(include_reopened=bool(args.get("include_reopened")), limit=page["limit"],
+                          cursor=page["cursor"])
+    if sub == "seal-queue":
+        return room.seal_queue(active_only=bool(args.get("active")), limit=page["limit"], cursor=page["cursor"])
+    import oc_history_settings
+    from engine.prog import migrate
+    settings = oc_history_settings.load()
+    if args.get("apply"):
+        import engine.prog as prog
+        prog.ensure(room.store)
+        return room._answer(data=migrate.apply_migration(room.store, settings))
+    return room._answer(data=migrate.summarize_plan(migrate.plan_migration(room.store, settings)))
+
+
+def _command_verb(args):
+    """Only an explicit command selects a writable store; every question stays on Room's reader."""
+    if args.verb in ("close", "hold", "release-hold", "reopen", "decide", "hand-over"):
+        return True
+    if args.verb == "seal":
+        return not getattr(args, "preview", False)
+    if args.verb == "prog":
+        return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
+    action = getattr(args, "action_or_scope", None)
+    return args.verb == "tenure" and (action in ("bind", "end", "set-report")
+                                      or (action == "backfill" and bool(getattr(args, "apply", False))))
 
 
 def _mail_send(room, args):
@@ -756,382 +875,18 @@ def _allocator_import(room, args):
                         error=("invalid_argument", "; ".join(report["errors"])) if report["errors"] else None)
 
 
-# @beacon[
-#   id=oc-room@cmd_policy,
-#   slice_labels=opc-room-api,opc-program-core,
-#   kind=ast,
-#   comment=The explicit policy-adoption command: hold-fence the caller, validate the live StageConfiguration with zero writes on doubt, update ConductorState through oc_policy, cache the resolved policy through Meta, then remove only the superseded root stub; reads return the same Room.policy envelope.,
-# ]
-def _policy_set(room, args):
-    """`oc.sh room policy set PROGRAM --stage-config [ap:SC]`: one hold-fenced, validated adoption."""
-    import asyncio
-    from conductor_fence import require_conductor_hold
-    from engine.meta import calling_session
-    from engine.store import Store
-    from oc_common import WorkflowyHTTP
-    from oc_policy import adopt_stage_configuration
-
-    program, stage_config = args.get("program"), args.get("stage_config")
-    if not program or not stage_config:
-        raise ValueError("policy set requires PROGRAM and --stage-config [ap:SC]")
-    require_conductor_hold(program)
-
-    async def adopt():
-        async with WorkflowyHTTP() as wf:
-            with (Store.open(room.store.path) if room.store.path is not None
-                  else nullcontext(room.store)) as store:
-                return await adopt_stage_configuration(store, wf, program, stage_config,
-                                                       caller=calling_session())
-
-    asyncio.run(adopt())
-    return room.policy(program)
-def _notes_page(room, args, page):
-    """The notes list; --body attaches each listed note's captured body through the single-note read."""
-    answer = room.notes(subject=args.get("subject"), subject_kind=args.get("kind"),
-                        state=args["state"], include_parts=args["parts"], **page)
-    if args["body"] and answer.get("ok"):
-        for item in answer.get("items") or ():
-            single = room.note(item["subject_kind"], item["subject_id"], include_parts=False,
-                               include_captured=True)
-            if single.get("ok") and single.get("data") is not None:
-                item["captured"] = single["data"].get("captured")
-    return answer
-
-
-def _subject_id(subject, kind):
-    """One note subject with its canonical prefix stripped, so the store keeps the bare id."""
-    prefix = {"turn": "turn:", "session": "session:", "view_saved": "view:",
-              "view_recent": "view:", "program": "program:"}.get(kind)
-    if prefix is None:
-        raise ValueError(f"not a note subject kind: {kind!r}")
-    return subject[len(prefix):] if subject.startswith(prefix) else subject
-
-
-def _read_parts(path):
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(data, list) or not data:
-        raise ValueError("--parts-file is a JSON array of note parts")
-    return data
-
-
-def _mark_data(row):
-    if row is None:
-        return None
-    return {"id": row.id, "subject": row.subject, "kind": row.kind, "value": row.value,
-            "meta": row.meta, "set_at": row.set_at, "cleared_at": row.cleared_at,
-            "version": row.version}
-
-
-def _note_data(row):
-    if row is None:
-        return None
-    return {"id": row.id, "subject": row.subject, "subject_kind": row.subject_kind,
-            "subject_id": row.subject_id, "text": row.text, "captured_sha256": row.captured_sha256,
-            "created_at": row.created_at, "updated_at": row.updated_at, "noted_at": row.noted_at,
-            "state": row.state, "version": row.version,
-            "parts": [{"seq": part.seq, "kind": part.kind,
-                       "authorship_source": part.authorship_source, "text": part.text,
-                       "source_refs": part.source_refs} for part in row.parts]}
-
-
-def _view_data(row):
-    if row is None:
-        return None
-    return {"view_id": row.view_id, "root_kind": row.root_kind, "root_ref": row.root_ref,
-            "render_spec": row.render_spec, "root_title": row.root_title,
-            "root_description": row.root_description, "saved": row.saved, "saved_at": row.saved_at,
-            "saved_device": row.saved_device, "last_opened_at": row.last_opened_at,
-            "last_device": row.last_device, "created_at": row.created_at,
-            "updated_at": row.updated_at, "cleared_at": row.cleared_at, "version": row.version}
-
-
-def _mark_cli(room, args):
-    """mark set|clear|import-legacy|parity: read-only parity, explicit writable writes."""
-    from engine.mark import MarkStore
-    action = args["action"]
-    if action == "parity":
-        from engine.mark import migrate
-        report = migrate.verify_parity(room.store, library_dir=args.get("library_dir"))
-        if report.ok:
-            return room._answer(data={"ok": True, "mismatches": [], "counts": report.counts},
-                                coverage={"store": "ok"})
-        return room._answer(data={"ok": False, "mismatches": list(report.mismatches),
-                                  "counts": report.counts}, coverage={"store": "ok"},
-                            error=("mark_parity_error",
-                                   f"parity mismatch: {'; '.join(report.mismatches[:5])}"))
-    if action == "import-legacy":
-        from engine.mark import migrate
-        dry_run = args["dry_run"]
-        with (nullcontext(room.store) if dry_run else Store.open(room.store.path)) as store:
-            summary = migrate.import_legacy(store, library_dir=args.get("library_dir"),
-                                            lock_dir=args.get("lock_dir"), dry_run=dry_run)
-            data = dict(asdict(summary))
-            if args["archive_legacy"] and not dry_run:
-                data["archive"] = migrate.archive_legacy(store, library_dir=args.get("library_dir"))
-        return room._answer(data=data, coverage={"store": "ok"})
-    subject, kind = args.get("subject"), args.get("kind")
-    if not subject:
-        raise ValueError(f"mark {action} needs a subject")
-    if not kind:
-        raise ValueError(f"mark {action} needs --kind")
-    with Store.open(room.store.path) as store:
-        marks = MarkStore(store)
-        if action == "set":
-            row = marks.set_mark(subject, kind, value=args["value"],
-                                 expected_version=args.get("expect_version"))
-        else:
-            row = marks.clear_mark(subject, kind, value=args["value"],
-                                   expected_version=args.get("expect_version"))
-    return room._answer(data=_mark_data(row), coverage={"store": "ok"})
-
-
-def _note_cli(room, args):
-    """note put|delete: an explicit writable note write with the prefix stripped from the subject."""
-    from engine.mark import MarkStore
-    action, kind = args["action"], args["kind"]
-    subject_id = _subject_id(args["subject"], kind)
-    if action == "put":
-        if args.get("parts_file"):
-            parts = _read_parts(args["parts_file"])
-            text = "".join(part.get("text") or "" for part in parts if isinstance(part, dict))
-        else:
-            source = args.get("file")
-            if not source:
-                raise ValueError("note put needs --file or --parts-file")
-            text, parts = Path(source).read_text(encoding="utf-8"), None
-        with Store.open(room.store.path) as store:
-            note, outcome = MarkStore(store).put_note(kind, subject_id, text=text, parts=parts,
-                                                      expected_version=args.get("expect_version"))
-        return room._answer(data={**_note_data(note), "outcome": outcome.outcome},
-                            coverage={"store": "ok"})
-    with Store.open(room.store.path) as store:
-        note = MarkStore(store).delete_note(kind, subject_id,
-                                            expected_version=args.get("expect_version"))
-    if note is None:
-        raise MarkNotFoundError(f"no note for {kind}:{subject_id}")
-    return room._answer(data=_note_data(note), coverage={"store": "ok"})
-
-
-def _view_cli(room, args):
-    """view save|forget: an explicit writable view write."""
-    from engine.mark import MarkStore
-    action = args["action"]
-    view_id = args.get("view_id_flag") or args.get("view_id")
-    if action == "save":
-        spec = None
-        if args.get("spec_file"):
-            spec = json.loads(Path(args["spec_file"]).read_text(encoding="utf-8"))
-            if not isinstance(spec, dict):
-                raise ValueError("--spec-file is a JSON object")
-        if view_id is None and not (args.get("root_kind") and args.get("root_ref")):
-            raise ValueError("view save needs --view-id or --root-kind and --root-ref")
-        if view_id is None and spec is None:
-            raise ValueError("saving a new view needs --spec-file")
-        with Store.open(room.store.path) as store:
-            row = MarkStore(store).save_view(view_id=view_id, root_kind=args.get("root_kind"),
-                                             root_ref=args.get("root_ref"), render_spec=spec,
-                                             root_title=args.get("title"),
-                                             root_description=args.get("description"),
-                                             expected_version=args.get("expect_version"))
-        return room._answer(data=_view_data(row), coverage={"store": "ok"})
-    if not view_id:
-        raise ValueError("view forget needs a view id")
-    with Store.open(room.store.path) as store:
-        row = MarkStore(store).forget_view(view_id, remove_recent=args["remove_recent"],
-                                           expected_version=args.get("expect_version"))
-    if row is None:
-        raise MarkNotFoundError(f"no view {view_id}")
-    return room._answer(data=_view_data(row), coverage={"store": "ok"})
-def _has_table(store, name: str) -> bool:
-    """Whether an established table exists, without any admission step."""
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
-
-
-def _plain(value):
-    """A dataclass or to_dict() result as JSON-ready data."""
-    from dataclasses import asdict, is_dataclass
-    if is_dataclass(value) and not isinstance(value, type):
-        return asdict(value)
-    if hasattr(value, "to_dict"):
-        return value.to_dict()
-    return value
-
-
-def _handover_snapshot(store, scope: str, program: str) -> str | None:
-    """The open obligations one program handover inherits, or None when nothing is open; the one shared read-only
-    snapshot every binding path uses (WO-6)."""
-    from engine.msg.handover import handover_snapshot
-    return handover_snapshot(store, scope, program)
-
-
-def _tenure(room, args):
-    """`room tenure`: explicit bind/end/set-report/backfill commands, or one exact-tenure read."""
-    action = args["action_or_scope"]
-    if action == "bind":
-        return _tenure_bind(room, args)
-    if action == "end":
-        return _tenure_end(room, args)
-    if action == "set-report":
-        return _tenure_set_report(room, args)
-    if action == "backfill":
-        return _tenure_backfill(room, args)
-    if args.get("arg2") is None:
-        raise ValueError("tenure needs a subverb (bind|end|set-report|backfill) or SCOPE NUMBER")
-    return room.tenure(action, int(args["arg2"]), sub_ordinal=args.get("sub_ordinal") or "",
-                       role=args.get("role"), index_only=bool(args.get("index_only")))
-
-
-def _tenure_bind(room, args):
-    """Bind one tenure, committing any program handover notice in the same transaction and closing the predecessor."""
-    from engine.seats import tenures as tenure_crud
-    scope, to = args.get("arg2"), args.get("arg3")
-    if not scope or not to:
-        raise ValueError("tenure bind needs SCOPE SESSION")
-    canon = tenure_crud._canon_scope(scope)
-    program = canon.startswith("program:")
-    role = "conductor" if program else (args.get("role") or None)
-    if role is None:
-        raise ValueError("tenure bind needs --role for a standing scope")
-    notice = _handover_snapshot(room.store, canon, canon[len("program:"):]) if program else None
-    previous = tenure_crud.holder(room.store, room.seats.roles, role, scope=canon)
-    inputs = {"scope": canon, "role": role, "to": to, "briefs": tuple(args.get("brief") or ()),
-              "now": room.clock()}
-    for name in ("number", "sub_ordinal", "title", "page", "dock_ap", "record_dock_uuid", "agent", "expect",
-                 "expect_session", "ending", "report_ap", "authority", "entry_action", "human_present",
-                 "model", "variant"):
-        value = args.get(name)
-        if value is not None and not (name == "sub_ordinal" and value == ""):
-            inputs[name] = value
-    if program:
-        mail = Mail(room.store, room.seats, meta=room.meta, clock=room.clock)
-        inputs["mail_send"] = mail.send
-        inputs["handover_notice"] = notice
-    bound = tenure_crud.bind(room.store, room.seats.roles, **inputs)
-    if previous is not None and previous.session != bound.session:
-        try:
-            room.door.retire_session(previous.session)
-        except Exception:  # noqa: BLE001 — an offline door never undoes the committed bind
-            pass
-        room.close(previous.session, mode="handover", why=f"handed off to -{bound.number:03d}")
-    return room._answer(data=bound.to_dict())
-
-
-def _tenure_end(room, args):
-    """End one open tenure under its compare-and-set, then best-effort rewrite the program root's one-way mirror."""
-    from engine.seats import tenures as tenure_crud
-    scope = args.get("arg2")
-    if not scope:
-        raise ValueError("tenure end needs SCOPE")
-    canon = tenure_crud._canon_scope(scope)
-    role = args.get("role") or ("conductor" if canon.startswith("program:") else None)
-    if role is None:
-        raise ValueError("tenure end needs --role for a standing scope")
-    ended = tenure_crud.end(room.store, room.seats.roles, scope=canon, role=role,
-                            expect=args.get("expect"), expect_session=args.get("expect_session"),
-                            ending=args.get("ending") or "ended", now=room.clock())
-    if canon.startswith("program:"):
-        program_handle = canon[len("program:"):]
-        try:
-            import oc_common
-            from engine.seats import mirror as _seats_mirror
-            rows = tenure_crud.history(room.store, canon, role="conductor")
-
-            async def _sync():
-                async with oc_common.WorkflowyHTTP() as wf:
-                    return await _seats_mirror._sync_root_mirror_async(
-                        wf, program_handle, rows, store=room.store, scope=canon, now=room.clock()
-                    )
-
-            _seats_mirror._run(_sync())
-        except Exception:  # noqa: BLE001 — a committed SQLite end never rolls back; the Keeper repairs the mirror
-            pass
-    return room._answer(data=ended.to_dict())
-
-
-def _tenure_set_report(room, args):
-    """Attach, replace or clear one tenure's Report Anchor Point under version compare-and-set."""
-    from engine.seats import tenures as tenure_crud
-    scope = args.get("arg2")
-    if not scope:
-        raise ValueError("tenure set-report needs SCOPE")
-    if args.get("number") is None or args.get("report") is None:
-        raise ValueError("tenure set-report needs --number N and --report AP")
-    canon = tenure_crud._canon_scope(scope)
-    role = args.get("role") or ("conductor" if canon.startswith("program:") else None)
-    if role is None:
-        raise ValueError("tenure set-report needs --role for a standing scope")
-    changed = tenure_crud.set_report(room.store, canon, role, int(args["number"]), args["report"],
-                                     sub_ordinal=args.get("sub_ordinal") or "",
-                                     expected_version=args.get("expected_version"),
-                                     overwrite=bool(args.get("overwrite")))
-    return room._answer(data=changed.to_dict())
-
-
-def _call_backfill(function, room, wf, **inputs):
-    """Call one P2 backfill operation by the parameter names it declares, binding only real dependencies."""
-    import inspect
-    offered = {"store": room.store, "roles": room.seats.roles, "seats": room.seats, "meta": room.meta,
-               "wf": wf, "workflowy": wf, "client": wf, "now": room.clock(), **inputs}
-    positional, keywords = [], {}
-    for name, parameter in inspect.signature(function).parameters.items():
-        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
-            continue
-        if name not in offered:
-            if parameter.default is parameter.empty:
-                raise ValueError(f"tenure backfill: {function.__name__} needs {name!r}")
-            continue
-        if parameter.kind is parameter.POSITIONAL_ONLY:
-            positional.append(offered[name])
-        else:
-            keywords[name] = offered[name]
-    return function(*positional, **keywords)
-
-
-def _tenure_backfill(room, args):
-    """Plan (or apply) P2's one-time root + archive backfill; the module is imported only when this verb runs."""
-    try:
-        from engine.seats import tenures_backfill
-    except ImportError as error:
-        raise ValueError(f"tenure backfill needs engine.seats.tenures_backfill (W4-A P2): {error}") from None
-    import asyncio
-    import inspect
-    import oc_common
-
-    async def go():
-        async with oc_common.WorkflowyHTTP() as wf:
-            plan = _call_backfill(tenures_backfill.plan_backfill, room, wf)
-            if inspect.isawaitable(plan):
-                plan = await plan
-            if not args.get("apply"):
-                return plan
-            result = _call_backfill(tenures_backfill.apply_backfill, room, wf, plan=plan)
-            return await result if inspect.isawaitable(result) else result
-
-    return room._answer(data=_plain(asyncio.run(go())))
-
-
-def _hand_over(room, args):
-    """Hand a standing role to its next holder."""
-    from engine.seats import tenures as tenure_crud
-    handed = tenure_crud.hand_over(room.store, room.seats.roles, args["role"], to=args["to"],
-                                   page=args.get("page"), title=args.get("title"), agent=args.get("agent"),
-                                   expect=args.get("expect"), ending=args.get("ending") or "handover",
-                                   now=room.clock())
-    return room._answer(data=handed.to_dict())
-
-
 def exit_code(answer, verb=None):
-    """One exit code: 2 invalid argument, 4 a missing tenure query, 5 conflict/unread/unauthorized, else 0/1."""
+    """One exit code: 2 invalid argument, 4 a missing tenure/program row, 5 conflict/unread/unauthorized, else 0/1."""
 
     code = (answer.get("error") or {}).get("code")
-    if code == "mail_not_live":
+    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending"):
         return 75
     if code == "invalid_argument":
         return 2
-    if code == "mark_migration_pending":
-        return 75
-    if code == "not_found" and verb == "tenure":
+    if code == "not_found" and verb in ("tenure", "seal", "reopen", "prog"):
         return 4
+    if code == "conflict" and verb in ("seal", "reopen", "prog"):
+        return 5
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
     if code in ("unknown_coverage", "unauthorized", "stale_holder", "superseded_rev",
@@ -1386,9 +1141,9 @@ def present(answer, verb):
     return "\n".join(lines)
 
 
-def _failure(code, message, *, data=None):
+def _failure(code, message, *, data=None, coverage=None):
     return {"ok": code == "unknown_coverage", "as_of": time.time(),
-            "coverage": {"store": "silent" if code == "unknown_coverage" else "unknown"},
+            "coverage": coverage or {"store": "silent" if code == "unknown_coverage" else "unknown"},
             "stale": [message] if code == "unknown_coverage" else [], "data": data, "items": None,
             "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
 
@@ -1397,7 +1152,7 @@ def _failure(code, message, *, data=None):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), the tenure verbs (bind|end|set-report|backfill and one exact tenure read), hand-over, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), the program-record verbs (seal with --preview, reopen, prog records|seals|seal-queue|migrate with a JSON-safe dry-run plan summary), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads; tenure bind commits its handover notice in the bind transaction and admits the predecessor's handover close), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed tenure and mailbox errors keep exit codes (2 invalid_argument, 4 missing tenure, 5 conflict/unauthorized) ahead of the generic store clause, prog_migration_pending exits 75, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -1406,12 +1161,14 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        action = getattr(args, "action_or_scope", None)
-        mutating = verb in ("close", "hold", "release-hold", "decide", "hand-over") or (
-            verb == "tenure" and (action in ("bind", "end", "set-report")
-                                  or (action == "backfill" and bool(getattr(args, "apply", False)))))
-        room = Room.open_commands() if mutating else Room.open()
+        room = Room.open_commands() if _command_verb(args) else Room.open()
         answer = dispatch(room, args)
+    except ProgNotMigrated as error:
+        answer = _failure("prog_migration_pending", str(error), coverage={"prog": "migration_pending"})
+    except ProgNotFound as error:
+        answer = _failure("not_found", str(error))
+    except ProgConflict as error:
+        answer = _failure("conflict", str(error))
     except MarkMigrationPendingError as error:
         answer = _failure("mark_migration_pending", str(error))
     except MarkConflictError as error:

@@ -65,12 +65,13 @@ SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
-          "mark": "mark", "msg": "msg", "strand": "strand", "dk": "dk"}  # engine/<package>/ → the module its code writes as
+          "mark": "mark", "msg": "msg", "strand": "strand", "dk": "dk", "prog": "prog"}  # engine/<package>/ → the module its code writes as
 # The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the
 # mailbox's four sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror
-# pair ("msg", "desk"), and by W3-A P1 with the docket's three: the docket with the mailbox, and the docket
-# and the Desk both ways; W4-A P8 adds the tenure authority's own handover notice pair (seats_tenures bind + its notice
-# in one transaction). No other pair is declared; a unit adds its own pair only by landing it here.
+# pair ("msg", "desk"), by W3-A P1 with the docket's three (the docket with the mailbox, and the docket
+# and the Desk both ways), by W4-A P8 with the tenure authority's own handover notice pair, and by W4-B P1
+# with the program records' three (its wait+wake transaction and its atomic four-module seal). No other pair
+# is declared; a unit adds its own pair only by landing it here.
 OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("strand", "msg"),
     ("dk", "msg"),
@@ -82,6 +83,24 @@ OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
     ("msg", "seats"),
     ("sb", "msg"),
     ("alloc", "msg"),
+    ("prog", "msg"),
+    ("prog", "seats"),
+    ("prog", "dk"),
+})
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
+    ("strand", "msg"),
+    ("dk", "msg"),
+    ("dk", "desk"),
+    ("desk", "dk"),
+    ("desk", "msg"),
+    ("msg", "desk"),
+    ("seats", "msg"),
+    ("msg", "seats"),
+    ("sb", "msg"),
+    ("alloc", "msg"),
+    ("prog", "msg"),
+    ("prog", "seats"),
+    ("prog", "dk"),
 })
 
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
@@ -276,10 +295,11 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 names = [base] + [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            banned = (("engine.switchboard", "engine.desk", "engine.msg", "engine.strand", "engine.dk")
+            banned = (("engine.switchboard", "engine.desk", "engine.msg", "engine.strand", "engine.dk",
+                       "engine.prog")
                       if rel in SEATS_META_SEAMS
                       else ("engine.meta", "engine.switchboard", "engine.desk", "engine.msg", "engine.strand",
-                            "engine.dk"))
+                            "engine.dk", "engine.prog"))
             if any(n == m or n.startswith(m + ".") for n in names for m in banned):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
     return found
@@ -1249,11 +1269,14 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1 with W2-B P1, W3-A P1 and W4-A P8: each package owns its code, and the outbox is exactly the ten declared pairs."""
-    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
+    """§6.1 with W2-B P1, W3-A P1, W4-A P8 and W4-B P1: each package owns its code, and the outbox is exactly the
+    thirteen declared pairs."""
+    assert (OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand" and OWNERS["dk"] == "dk"
+            and OWNERS["prog"] == "prog")
     assert OUTBOX_WRITES == frozenset({
         ("strand", "msg"), ("dk", "msg"), ("dk", "desk"), ("desk", "dk"), ("desk", "msg"),
         ("msg", "desk"), ("seats", "msg"), ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+        ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
     })
 
 
@@ -2018,6 +2041,44 @@ def dk_json_extract(engine: Path) -> list[str]:
     return sorted(found)
 
 
+# ------------------------------------------------------------------ W4-B ([ap:JWQ2W5] §1, §7 Tier 4): program records'
+# retired stores, local-section JSON writes, card flocks and engine.prog imports. Each scanner is a pure path-taking
+# function whose diagnostics the immutable P5 acceptance adapter can collect (supplied parameters repo/root/scripts/
+# engine/path/file_path/text), and each is shown to bite on a planted violation and to pass on the repository as it is.
+
+W4B_RETIRED_STORES_EXCLUDED = frozenset({"scripts/engine/prog/migrate.py", "scripts/oc_history_settings.py"})
+W4B_LOCAL_KEYS = frozenset({"stop", "waits", "milestones", "resumed_at", "resumed_how"})
+W4B_JSON_WRITERS = frozenset({"dumps", "write_text", "publish"})
+
+
+def _strings_without_docstrings(tree: ast.Module):
+    """Every string constant but the leading docstring of a module, class or function (prose is not a reference)."""
+    docstrings = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", None)
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                docstrings.add(id(body[0].value))
+    return [node for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings]
+
+
+def prog_json_extract(engine: Path) -> list[str]:
+    """W4-B P1 keeps every queried record field in a typed column: ``engine/prog/`` uses no SQL ``json_extract``."""
+    found = []
+    folder = engine / "prog"
+    if not folder.is_dir():
+
+        return found
+    for path in python_files(folder):
+        rel = path.relative_to(engine).as_posix()
+        for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if "json_extract" in line.lower():
+                found.append(f"{rel}:{lineno} uses json_extract")
+    return sorted(found)
+
+
 def dk_t10qlx_boundary_violations(engine: Path) -> list[str]:
     """``scripts/engine/dk/`` keeps the ``[ap:T10QLX]`` §6.8–§6.10 constructs out: those waits are that program's own."""
     found = []
@@ -2287,3 +2348,258 @@ def test_w4a_outbox_pair_admitted_and_planted_foreign_write_bites(planted):
         encoding="utf-8")
     found = foreign_writes(engine)
     assert any("planted.py" in item for item in found), found
+
+
+def retired_program_stores(repo: Path) -> list[str]:
+    """No production file reads or writes the retired ``program-seals.jsonl`` / ``seal-queue.json``.
+
+    Only the one-time migrator and the settings constant map may name them; every other production Python file under
+    ``scripts/`` and ``transcription-pane/`` is scanned, tests and fixtures aside. Docstrings are documentation, and a
+    string constant containing whitespace is a prose sentence (an audit report), never an operational path; a
+    path-shaped constant bites, and so does ``settings.mark_path('seals')``."""
+    found = []
+    for top in ("scripts", "transcription-pane"):
+        tree_root = repo / top
+        if not tree_root.is_dir():
+            continue
+        for path in python_files(tree_root):
+            relative = path.relative_to(repo)
+            rel = relative.as_posix()
+            if rel in W4B_RETIRED_STORES_EXCLUDED:
+                continue
+            if path.name.startswith("test_") or path.name.endswith("_test.py"):
+                continue
+            if "tests" in relative.parts or "fixtures" in relative.parts:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            for node in _strings_without_docstrings(tree):
+                if "program-seals.jsonl" not in node.value and "seal-queue.json" not in node.value:
+                    continue
+                if any(character.isspace() for character in node.value):
+                    continue   # a prose sentence: documentation, not an operational reference
+                found.append(f"{rel}:{node.lineno} references retired program store in a string literal")
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "mark_path"):
+                    continue
+                argument = node.args[0] if node.args else next(
+                    (keyword.value for keyword in node.keywords if keyword.arg == "name"), None)
+                if isinstance(argument, ast.Constant) and argument.value == "seals":
+                    found.append(f"{rel}:{node.lineno} references retired program store through mark_path('seals')")
+    return sorted(found)
+
+
+def card_json_local_section_writes(scripts: Path) -> list[str]:
+    """``program_cards.py`` writes no local-only section into a program-card JSON file.
+
+    The local sections live in ``prog_records``; a function that serializes JSON (or is ``_project``/``_save``/
+    ``save``) may not build a dict key, call ``_typed_carried`` or assign a card field before that serialization.
+    Every function of ``program_cards.py`` serializes JSON, so every card write is covered."""
+    path = scripts / "program_cards.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        writes_json = node.name in ("_project", "_save", "save") or any(
+            isinstance(child, ast.Attribute) and child.attr in W4B_JSON_WRITERS for child in ast.walk(node))
+        if not writes_json:
+            continue
+        for child in ast.walk(node):
+            if isinstance(child, ast.Dict):
+                for key in child.keys:
+                    if isinstance(key, ast.Constant) and key.value in W4B_LOCAL_KEYS:
+                        found.append(f"{path.name}:{child.lineno} {node.name} builds a JSON dict key {key.value!r}")
+            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name) \
+                    and child.func.id == "_typed_carried":
+                found.append(f"{path.name}:{child.lineno} {node.name} carries local sections with _typed_carried")
+            elif isinstance(child, ast.Assign):
+                for target in child.targets:
+                    if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) \
+                            and target.slice.value in W4B_LOCAL_KEYS:
+                        found.append(f"{path.name}:{child.lineno} {node.name} assigns {target.slice.value!r} "
+                                     "before a JSON write")
+    return sorted(set(found))
+
+
+def wait_participant_card_flocks(engine: Path) -> list[str]:
+    """The two scheduled-wait participants take no ``ProgramCards`` flock: SQLite serializes them now."""
+    found = []
+    for relative in ("switchboard/watches.py", "msg/worker.py"):
+        path = engine / relative
+        if not path.exists():
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+            if isinstance(node, ast.Attribute) and node.attr in ("_locked", "_async_locked"):
+                found.append(f"{relative}:{node.lineno} acquires ProgramCards.{node.attr} flock")
+    return sorted(found)
+
+
+def seats_or_switchboard_imports_prog(engine: Path) -> list[str]:
+    """Seats and the Switchboard never import ``engine.prog``, absolutely or relatively (Guard #2 over the package)."""
+    found = []
+    for package in ("seats", "switchboard"):
+        folder = engine / package
+        if not folder.is_dir():
+            continue
+        for path in python_files(folder):
+            rel = path.relative_to(engine).as_posix()
+            here = ["engine", *path.relative_to(engine).parts[:-1]]
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8", errors="replace"))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    base = ".".join((here[:len(here) - node.level + 1] if node.level else [])
+                                    + ([node.module] if node.module else []))
+                    names = [base] + [f"{base}.{alias.name}" for alias in node.names]
+                else:
+                    continue
+                if any(name == "engine.prog" or name.startswith("engine.prog.") for name in names):
+                    found.append(f"{rel}:{node.lineno} imports engine.prog")
+    return sorted(found)
+
+
+@pytest.fixture
+def w4b_tree(tmp_path) -> Path:
+    """A throwaway repository shaped like the scan targets: clean engine packages and one empty transcription-pane."""
+    root = tmp_path / "repository"
+    for relative in ("scripts/engine/prog", "scripts/engine/seats", "scripts/engine/switchboard",
+                     "scripts/engine/msg", "scripts/engine/meta", "transcription-pane"):
+        (root / relative).mkdir(parents=True)
+    for relative in ("scripts/engine/door.py", "scripts/engine/room.py", "scripts/engine/meta/rules.py",
+                     "scripts/program_cards.py", "scripts/engine/switchboard/watches.py",
+                     "scripts/engine/msg/worker.py"):
+        (root / relative).write_text("# A clean static fixture.\n", encoding="utf-8")
+    return root
+
+
+def test_w4b_scanners_find_nothing_in_the_repository():
+    """W4-B P5.1: the five records guards pass on the repository as it is, with P1's registration in place."""
+    assert OWNERS["prog"] == "prog"
+    assert {("prog", "msg"), ("prog", "seats"), ("prog", "dk")} <= OUTBOX_WRITES
+    assert prog_json_extract(ENGINE) == []
+    assert retired_program_stores(REPO) == []
+    assert card_json_local_section_writes(SCRIPTS) == []
+    assert wait_participant_card_flocks(ENGINE) == []
+    assert seats_or_switchboard_imports_prog(ENGINE) == []
+
+
+@pytest.mark.parametrize("source", [
+    'SQL = "SELECT * FROM prog_records WHERE json_extract(body, \'$.x\') = 1"\n',
+    'SQL = "CREATE INDEX bad ON prog_records(json_extract(body, \'$.x\'))"\n',
+])
+def test_w4b_prog_json_extract_guard_bites(w4b_tree, source):
+    path = w4b_tree / "scripts" / "engine" / "prog" / "store.py"
+    path.write_text(source, encoding="utf-8")
+    assert prog_json_extract(w4b_tree / "scripts" / "engine") == ["prog/store.py:1 uses json_extract"]
+
+
+@pytest.mark.parametrize("relative, source", [
+    ("scripts/oc_posture.py",
+     "from pathlib import Path\ndef read_seals(now):\n    return Path('program-seals.jsonl').read_text()\n"),
+    ("scripts/oc_posture.py",
+     "def read_seals(now):\n    return open(settings.mark_path('seals')).read()\n"),
+    ("scripts/oc_marks.py",
+     "def _ledger_step(settings, state_root, row):\n"
+     "    return open(settings.mark_path('seals'), 'w').write('{}')\n"),
+    ("scripts/oc_marks.py",
+     "from pathlib import Path\ndef cutover():\n    return Path('program-seals.jsonl').read_bytes()\n"),
+    ("scripts/future/oc_unlisted_consumer.py",
+     "from pathlib import Path\ndef read():\n    return Path('program-seals.jsonl').read_text()\n"),
+    ("scripts/future/oc_unlisted_consumer.py",
+     "def read(settings):\n    return open(settings.mark_path('seals')).read()\n"),
+    ("scripts/future/oc_unlisted_consumer.py",
+     "from pathlib import Path\ndef write():\n    return Path('seal-queue.json').write_text('{}')\n"),
+    ("transcription-pane/future/consumer.py",
+     "from pathlib import Path\ndef read():\n    return Path('seal-queue.json').read_text()\n"),
+    ("transcription-pane/future/consumer.py",
+     "def read(settings):\n    return open(settings.mark_path('seals')).read()\n"),
+])
+def test_w4b_retired_program_store_guard_bites_every_production_file(w4b_tree, relative, source):
+    path = w4b_tree / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# A clean static fixture.\n", encoding="utf-8")
+    assert retired_program_stores(w4b_tree) == []
+    path.write_text(source, encoding="utf-8")
+    assert retired_program_stores(w4b_tree)
+
+
+def test_w4b_retired_program_store_guard_keeps_only_the_contract_exclusions(w4b_tree):
+    """The migrator and the settings constant map are the only names; prose is documentation, a path is a reference."""
+    (w4b_tree / "scripts/engine/prog/migrate.py").write_text(
+        "from pathlib import Path\ndef read():\n"
+        "    return Path('program-seals.jsonl').read_text(), Path('seal-queue.json').read_text()\n",
+        encoding="utf-8")
+    (w4b_tree / "scripts/oc_history_settings.py").write_text(
+        "MARK_FILES = {'seals': 'program-seals.jsonl'}\n", encoding="utf-8")
+    (w4b_tree / "scripts/test_legacy_fixture.py").write_text(
+        "def fixture(settings):\n    return open(settings.mark_path('seals')).read()\n", encoding="utf-8")
+    (w4b_tree / "scripts/fixtures").mkdir()
+    (w4b_tree / "scripts/fixtures/legacy.py").write_text("PATH = 'seal-queue.json'\n", encoding="utf-8")
+    assert retired_program_stores(w4b_tree) == []
+    report = w4b_tree / "scripts/preload_rewrite"
+    report.mkdir()
+    (report / "s1_reports.py").write_text(
+        "L = ['- Seal text: the seal index `app-marks/program-seals.jsonl` is retired.']\n", encoding="utf-8")
+    assert retired_program_stores(w4b_tree) == []      # a prose sentence is documentation
+    (w4b_tree / "scripts/unlisted_settings_reader.py").write_text(
+        "def load(settings):\n    return open(settings.mark_path('seals')).read()\n", encoding="utf-8")
+    assert retired_program_stores(w4b_tree) == [
+        "scripts/unlisted_settings_reader.py:2 references retired program store through mark_path('seals')"]
+    (w4b_tree / "scripts/unlisted_settings_reader.py").write_text(
+        "PATH = 'app-marks/program-seals.jsonl'\n", encoding="utf-8")
+    assert retired_program_stores(w4b_tree)
+
+
+@pytest.mark.parametrize("field", ["stop", "waits", "milestones", "resumed_at", "resumed_how"])
+def test_w4b_card_json_local_section_write_guard_bites(w4b_tree, field):
+    source = (
+        "import json\nfrom pathlib import Path\n"
+        "def save(card, folder):\n"
+        f"    local = {{'{field}': card.get('{field}')}}\n"
+        "    (Path(folder) / 'program-cards' / 'ABC123.json').write_text(json.dumps(local))\n")
+    path = w4b_tree / "scripts/program_cards.py"
+    path.write_text("# A clean static fixture.\n", encoding="utf-8")
+    assert card_json_local_section_writes(w4b_tree / "scripts") == []
+    path.write_text(source, encoding="utf-8")
+    assert card_json_local_section_writes(w4b_tree / "scripts")
+
+
+def test_w4b_card_json_local_section_guard_allows_stripping_and_reads_the_cache(w4b_tree):
+    """A projection that strips the local keys, and a load that reads them, are not writes of them."""
+    (w4b_tree / "scripts/program_cards.py").write_text(
+        "import json\nfrom pathlib import Path\n"
+        "def _save(card, folder):\n"
+        "    out = {key: value for key, value in card.items() if key not in _LOCAL_KEYS}\n"
+        "    for key in _LOCAL_KEYS:\n        out.pop(key, None)\n"
+        "    (Path(folder) / 'program-cards' / 'ABC123.json').write_text(json.dumps(out))\n"
+        "def load(card):\n    return card.get('resumed_at'), card.get('stop')\n", encoding="utf-8")
+    assert card_json_local_section_writes(w4b_tree / "scripts") == []
+
+
+@pytest.mark.parametrize("relative", ["scripts/engine/switchboard/watches.py", "scripts/engine/msg/worker.py"])
+def test_w4b_wait_participant_card_flock_guard_bites(w4b_tree, relative):
+    path = w4b_tree / relative
+    path.write_text("# A clean static fixture.\n", encoding="utf-8")
+    assert wait_participant_card_flocks(w4b_tree / "scripts" / "engine") == []
+    path.write_text("from program_cards import ProgramCards\n"
+                    "def reconcile(program):\n    with ProgramCards()._locked(program):\n        pass\n",
+                    encoding="utf-8")
+    assert wait_participant_card_flocks(w4b_tree / "scripts" / "engine")
+
+
+@pytest.mark.parametrize("package", ["seats", "switchboard"])
+@pytest.mark.parametrize("source", ["import engine.prog\n", "from engine.prog import ProgRecords\n",
+                                    "from ..prog import ProgRecords\n", "from engine import prog\n"])
+def test_w4b_seats_and_switchboard_never_import_prog(w4b_tree, package, source):
+    path = w4b_tree / "scripts" / "engine" / package / "planted.py"
+    path.write_text("# A clean static fixture.\n", encoding="utf-8")
+    assert seats_or_switchboard_imports_prog(w4b_tree / "scripts" / "engine") == []
+    assert seats_imports_meta_or_switchboard(w4b_tree / "scripts" / "engine") == []
+    path.write_text(source, encoding="utf-8")
+    assert seats_or_switchboard_imports_prog(w4b_tree / "scripts" / "engine")
+    if package == "seats":
+        # The banned-tuple addition covers Seats only; the Switchboard has its own scanner above.
+        assert seats_imports_meta_or_switchboard(w4b_tree / "scripts" / "engine")

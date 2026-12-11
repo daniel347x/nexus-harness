@@ -28,12 +28,16 @@ def stores(tmp_path, monkeypatch):
     home, library = tmp_path / "home", tmp_path / "library"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     config = tmp_path / "history.json"
     config.write_text(json.dumps({"library_dir": str(library), "lock_dir": str(tmp_path / "locks")}))
     monkeypatch.setenv("OC_SESSION_HISTORY_CONFIG", str(config))
-    ledger = Path(oc_history_settings.load().mark_path("seals"))
-    ledger.parent.mkdir(parents=True)
-    ledger.write_text("")
+    from engine.store import Store
+    import engine.prog as prog
+    with Store.open() as engine:
+        prog.ensure(engine)
+        prog.ProgRecords(engine).mark_migrated()
+    ledger = tmp_path / "engine" / "engine.sqlite3"   # where the seal records live now; never a Library file
     root = home / ".local/state/opencode-companion/conductor-bookkeeping"
     root.mkdir(parents=True)
     return root, library, ledger
@@ -67,11 +71,9 @@ def seed(root, key, *, core="PROG01", outcome="completed", age=1, whole=True):
     return directory
 
 
-def seal(ledger, core="PROG01", *, age=1):
-    entry = {"core": core, "sealed_at": int((NOW - timedelta(days=age)).timestamp() * 1000),
-             "seal": "[ap:SEAL01]", "by": "oc_seal", "at": int(NOW.timestamp() * 1000)}
-    with ledger.open("a") as stream:
-        stream.write(json.dumps(entry) + "\n")
+def seal(core="PROG01", *, age=1):
+    """Write one seal record through the ledger the pack reads (the engine store)."""
+    oc_seal_ledger.append(core, int((NOW - timedelta(days=age)).timestamp() * 1000), "[ap:SEAL01]", "oc_seal")
 
 
 def pack(root, library, **kwargs):
@@ -136,8 +138,8 @@ def test_locked_operation_is_not_cut_or_packed_and_next_run_takes_it(stores):
 
 @pytest.mark.parametrize("age, packed", [(1, 0), (14, 1), (15, 1)])
 def test_unfinished_sealed_operation_is_abandoned_cut_and_aged_from_seal(stores, age, packed):
-    root, library, ledger = stores
-    seal(ledger, age=age)
+    root, library, _ledger = stores
+    seal(age=age)
     operation = seed(root, "unfinished", outcome="unknown")
     result = pack(root, library)
     assert result["ok"] and result["cut"] == result["abandoned"] == 1
@@ -156,7 +158,7 @@ def test_unfinished_sealed_operation_is_abandoned_cut_and_aged_from_seal(stores,
 
 
 @pytest.mark.parametrize("failure", ["owner raises", "unreadable file", "malformed file"])
-def test_unreadable_seal_state_keeps_unfinished_input_and_is_counted(stores, monkeypatch, failure):
+def test_unreadable_seal_state_keeps_unfinished_input_and_is_counted(stores, monkeypatch, tmp_path, failure):
     root, library, ledger = stores
     operation = seed(root, "unfinished", outcome="failed")
     finished = seed(root, "finished")
@@ -166,10 +168,9 @@ def test_unreadable_seal_state_keeps_unfinished_input_and_is_counted(stores, mon
             raise OSError("The seal ledger is unavailable.")
         monkeypatch.setattr(oc_seal_ledger, "read", unavailable)
     elif failure == "unreadable file":
-        ledger.unlink()
-        ledger.mkdir()
+        monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "missing-engine"))
     else:
-        ledger.write_text("{ not a readable seal record }\n")
+        ledger.write_bytes(b"not a sqlite database\n")
     result = pack(root, library)
     assert result["held_unreadable_seal"] == 1 and not result["ok"] and result["error"]
     assert result["cut"] == 1 and result["packed"] == result["abandoned"] == 0
@@ -179,8 +180,8 @@ def test_unreadable_seal_state_keeps_unfinished_input_and_is_counted(stores, mon
 
 
 def test_prune_pack_keeps_projection_until_last_operation_and_uses_same_month_file(stores):
-    root, library, ledger = stores
-    seal(ledger)
+    root, library, _ledger = stores
+    seal()
     first = seed(root, "first", age=1)
     locked = seed(root, "locked", age=1)
     projection = first.parent / "returns.jsonl"
@@ -344,3 +345,28 @@ def test_history_prune_calls_the_pack_only_for_a_fully_trimmed_program(stores, m
         assert calls[0]["library_directory"] == settings.library_dir
     finally:
         con.close()
+
+
+def test_pack_seals_reads_the_engine_store_with_no_ledger_file(stores):
+    """W4-B: the pack reads prog_records through the ledger API, never program-seals.jsonl."""
+    root, library, _ledger = stores
+    seal()
+    packed, error = B._pack_seals(oc_history_settings.load())
+    assert error is None and "PROG01" in packed
+    assert not Path(oc_history_settings.load().mark_path("seals")).exists()
+
+
+def test_pack_seals_fails_closed_before_the_cutover_gate_and_reports_later_errors(stores, monkeypatch, tmp_path):
+    from engine.store import ProgNotMigrated, Store
+    import engine.prog as prog
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "pending-engine"))
+    with Store.open() as engine:
+        prog.ensure(engine)
+    with pytest.raises(ProgNotMigrated):
+        B._pack_seals(oc_history_settings.load())
+
+    def broken():
+        raise OSError("An injected post-cutover ledger read failure")
+    monkeypatch.setattr(oc_seal_ledger, "read", broken)
+    assert B._pack_seals(oc_history_settings.load()) == (
+        None, "An injected post-cutover ledger read failure")

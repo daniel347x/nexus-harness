@@ -17,6 +17,19 @@ def done_rule_off(monkeypatch):
     monkeypatch.setattr(program_cards, 'DONE_NEEDS_REPORT', False)
 
 
+@pytest.fixture(autouse=True)
+def migrated_prog_records(_private_engine_store):
+    """Every card read or write here needs W4-B's cutover gate: this test's own engine store, schema applied, marked
+    migrated. conftest's _private_engine_store already points OC_ENGINE_DIR at the test's folder and clears the live
+    store; depending on it makes that certain before this fixture opens anything."""
+    from engine.prog import ProgRecords, ensure
+    from engine.store import Store
+    with Store.open() as store:
+        ensure(store)
+        ProgRecords(store).mark_migrated(at=1_796_000_000.0)
+    yield
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     wf, cards = Workflowy(), store(tmp_path)

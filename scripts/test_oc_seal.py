@@ -20,6 +20,7 @@ import oc_seal_ledger
 import oc_seal_status
 import oc_history_settings
 import oc_registry
+from engine.store import Store
 
 CORE, DOCK, BOARD = 'PRG001', 'DOCK00', '[ap:BOARD1]'
 ARCH = 'archived_node_read_only'
@@ -214,6 +215,24 @@ def env(monkeypatch, tmp_path):
     (tmp_path / 'keystones').mkdir()
     monkeypatch.setitem(oc_history_settings.DEFAULTS, 'seals_dock', DOCK)
     monkeypatch.setitem(oc_history_settings.DEFAULTS, 'seal_board', BOARD)
+    # The seal records live in the engine store: keep every opening off the live one and past the cutover gate.
+    monkeypatch.setenv('OC_ENGINE_DIR', str(tmp_path / 'engine'))
+    import engine.prog as prog
+    with Store.open() as store:
+        prog.ensure(store)
+        prog.ProgRecords(store).mark_migrated()
+
+    # W3-A's engine.dk is not joined on this base. The Docket half of the atomic seal is exercised by the immutable
+    # acceptance test at the W4-B join; these tests prove the Workflowy write order, the record and the reply.
+    def open_without_docket(store):
+        from engine.msg import Mail
+        from engine.seats import load as load_roles, tenures
+        mail = Mail(store)
+        prog.ensure(store)
+        Mail.ensure(store)
+        tenures.ensure(store)
+        return prog.ProgRecords(store, mail=mail, docket=None, roles=load_roles())
+    monkeypatch.setattr(oc_seal, '_open_prog_records', open_without_docket)
     wf = FakeDaemon()
     wf.add(DOCK, '🔒 Seals of archived programs')
     wf.add(f'[ap:{CORE}]', '⚡ QUICK PROGRAM · Test program', root_note())
@@ -358,19 +377,19 @@ def test_child_killed_at_every_step_then_one_press_finishes_with_one_seal(env, c
     env.wf.fail['edit'] = [('lost', None)]
     assert env.run() == 1
     assert reply(capsys)['refusal']['class'] == 'uncertain'
-    # 3. pointer written; the index append dies
+    # 3. pointer written; the seal record write dies
     calls = []
 
-    def dead_append(*a, **k):
-        calls.append(a)
+    def dead_open(store):
+        calls.append(store)
         raise OSError('killed')
-    real_append = oc_seal.oc_seal_ledger.append
-    monkeypatch.setattr(oc_seal.oc_seal_ledger, 'append', dead_append)
+    real_open = oc_seal._open_prog_records
+    monkeypatch.setattr(oc_seal, '_open_prog_records', dead_open)
     assert env.run() == 3
     r = reply(capsys)
     assert r['writes'] == ['pointer'] and r['refusal']['class'] == 'transient' and calls
     # Never monkeypatch.undo(): it would also undo conftest's Library isolation.
-    monkeypatch.setattr(oc_seal.oc_seal_ledger, 'append', real_append)
+    monkeypatch.setattr(oc_seal, '_open_prog_records', real_open)
     # 4. the press after that adds only the line
     assert env.run() == 0
     r = reply(capsys)
@@ -739,8 +758,14 @@ def test_dry_run_writes_nothing_on_existing_records(env, capsys):
     from oc_pins import SessionPins
 
     def snapshot():
-        return (list(env.wf.writes), mark_snapshot(),
-                SessionPins().all(), list(env.state['archives']), {h: n['note'] for h, n in env.wf.nodes.items()})
+        with Store.reader() as reader:
+            tables = [row[0] for row in reader.read(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+            records = {name: sorted((tuple(row) for row in reader.read(f'SELECT * FROM "{name}"')), key=repr)
+                       for name in tables}
+        return (list(env.wf.writes), records, SessionPins().all(), list(env.state['archives']),
+                {h: n['note'] for h, n in env.wf.nodes.items()})
+
     assert env.run() == 0
     seal = reply(capsys)['seal']
     SessionPins().set(f'program:{CORE}')

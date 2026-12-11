@@ -963,7 +963,8 @@ def raw_mirror_rows(note: str | None) -> list[dict]:
 #   id=engine-meta@WorkflowyRecords,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Adapt roots, the raw root mirror, registries, direct children and socket notes through lightweight Workflowy clients, with local card and seal files supplying cached records; one seals() batch read serves a listing while seal() reads a single core through the same cache. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged. Each read runs in an event loop of its own, on a dedicated daemon thread when the caller already runs one (the loop-safe bridge), so a synchronous helper called from an async loop still reads and no loop is ever nested.,
+#   comment=Adapt roots, the raw root mirror, registries, direct children and socket notes through lightweight Workflowy clients, with the local card cache and the engine store's seal records supplying cached records; one seals() batch read serves a listing while seal() reads a single core through the same cache. A socket returns no node only for typed not_found; other structured errors remain unread, never socket_unresolved evidence. The adapter reads authored records, not a node-kind getter; existing root coverage and deadline semantics stay unchanged. Each read runs in an event loop of its own, on a dedicated daemon thread when the caller already runs one (the loop-safe bridge), so a synchronous helper called from an async loop still reads and no loop is ever nested.,
+
 # ]
 class WorkflowyRecords:
     """A program's records through the Workflowy client (reads only: ``node.read``, the raw root mirror, a
@@ -979,18 +980,19 @@ class WorkflowyRecords:
             self._cards = ProgramCards()
         return self._cards.load(handle)
 
-    def seal(self, handle: str) -> dict | None:
-        """The program's latest line in the Library's seal index (``oc_seal_ledger.get``: one core from the mtime-cached
-        file, a copy of that entry alone, never all of them; a reopen line kept and no Workflowy read); None when it has
-        none."""
+    def seal(self, handle: str, *, store=None) -> dict | None:
+        """The program's seal record in the engine store (``oc_seal_ledger.get``: one O(1) primary-key query, never
+        all of them; a reopen kept and no Workflowy read); None when it has none, and ProgNotMigrated before the
+        cutover gate is set."""
         import oc_seal_ledger
-        return oc_seal_ledger.get(_core(handle))
+        return oc_seal_ledger.get(_core(handle), store=store)
 
-    def seals(self) -> dict[str, dict]:
-        """Every program's latest seal-index line, keyed by core, in one read: the batch ``Meta.programs`` and
-        ``Meta.overview`` load once and hand to each program view (``seal(handle)`` is the single-program form)."""
+    def seals(self, *, store=None) -> dict[str, dict]:
+        """Every program's seal record, keyed by core, in ONE query: the batch a listing loads once and hands to
+        each program view (``seal(handle)`` is the single-program form)."""
         import oc_seal_ledger
-        return oc_seal_ledger.latest()
+        return oc_seal_ledger.latest(store=store)
+
 
     def _run(self, work):
         """One read in an event loop of its own: ``asyncio.run`` here when no loop is running, else the same

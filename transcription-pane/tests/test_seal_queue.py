@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import oc_seal_ledger
 import seal_queue
+from engine.prog import ProgRecords, ensure as ensure_prog
+from engine.store import Store
 from oc_history_settings import load
 from oc_pins import SessionPins
 from program_cards import ProgramCards
@@ -97,13 +99,24 @@ class Queue(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(dir='/tmp/opencode'))
         self.now = [1000.0]
         self.child = FakeChild()
+        self.store = self.make_store()
         self.q = self.make()
         library = load().library_dir   # never the real Manager Library
-        assert 'ManagerLibrary' not in library and 'ManagerLibrary' not in str(self.q.path)
+        assert 'ManagerLibrary' not in library and 'ManagerLibrary' not in str(self.store.path)
+
+    @staticmethod
+    def make_store():
+        store = Store.open()
+        ensure_prog(store)
+        ProgRecords(store).mark_migrated()
+        return store
 
     def make(self):
-        return SealQueue(self.root / 'seal-queue.json', self.root / 'seal-queue.lock', runner=self.child,
-                         clock=lambda: self.now[0], gap=0)
+        return SealQueue(store=self.store, runner=self.child, clock=lambda: self.now[0], gap=0)
+
+    def tearDown(self):
+        self.q.stop()
+        self.store.close()
 
     def drain(self, limit=50):
         done = []
@@ -335,6 +348,60 @@ class Queue(unittest.TestCase):
         assert [e['core'] for e in self.drain()] == ['LOCK01']
         assert next(e for e in self.q.status()['entries'] if e['core'] == 'LOCK01')['message'] == done['message']
 
+    def test_wo2_dismiss_deletes_finished_entries_from_sqlite(self):
+        submitted = self.q.submit([{'core': 'FIN001'}, {'core': 'RUN001'}, {'core': 'QUE001'}], via='app:phone')
+        fin, run, que = [entry['id'] for entry in submitted]
+        assert self.q.cancel({fin}) == [fin]
+        running = self.q._next()
+        assert running['id'] == run
+        assert self.q.dismiss({fin, run, que}) is True
+        entries = self.q.status()['entries']
+        assert [entry['id'] for entry in entries] == [run, que]
+        assert not self.store.read("SELECT id FROM prog_records WHERE kind = 'seal_request' AND program = ?",
+                                   ('[ap:FIN001]',))
+        assert self.store.read("SELECT COUNT(*) FROM prog_records WHERE kind = 'seal_request'")[0][0] == 2
+        events = self.store.read("SELECT program FROM engine_events WHERE kind = 'prog.seal_request_changed' "
+                                 "AND program = ?", ('[ap:FIN001]',))
+        assert events, 'dismiss did not announce the deleted finished row'
+
+    def test_wo6_start_before_migration_recovers_imported_running_entry(self):
+        store = Store.memory()
+        ensure_prog(store)
+        root = Path(tempfile.mkdtemp(dir='/tmp/opencode'))
+        config = root / 'history.json'
+        config.write_text(json.dumps({'library_dir': str(root / 'library'), 'lock_dir': str(root / 'locks'),
+                                      'archive_path': str(root / 'archive.sqlite3'),
+                                      'export_dir': str(root / 'exports')}), encoding='utf-8')
+        with mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)}):
+            settings = load()
+        queue_path = Path(settings.app_marks_dir) / 'seal-queue.json'
+        queue_path.parent.mkdir(parents=True, exist_ok=True)
+        queue_path.write_text(json.dumps({'schemaVersion': 1, 'entries': [{
+            'id': 'run000000001', 'core': 'RUN001', 'action': 'seal', 'via': 'app:phone', 'outcome': 'auto',
+            'clear_star': False, 'batch': None, 'state': 'running', 'queued_at': self.now[0] - 10,
+            'not_before': 0, 'attempts': 1, 'started_at': self.now[0] - 5, 'ended_at': None,
+            'reply': None, 'message': 'Interrupted by a pane restart.'}], 'paused': None, 'deadlines': 0,
+            'docks': 0}), encoding='utf-8')
+        from engine.prog import migrate
+        child = FakeChild()
+        q = SealQueue(store=store, runner=child, clock=lambda: self.now[0], gap=0)
+        try:
+            q.start()
+            assert q._recovered is False
+            migrate.apply_migration(store, settings)
+            assert q.run_one() is None
+            entries = q.status()['entries']
+            assert len(entries) == 1 and entries[0]['core'] == 'RUN001'
+            assert entries[0]['state'] == 'queued'
+            assert entries[0]['not_before'] == self.now[0] + RETRY_AFTER
+            assert child.calls == []
+            assert q._recovered is True
+        finally:
+            q.stop()
+            if q._thread is not None:
+                q._thread.join(5)
+            store.close()
+
 
 class Scan(unittest.TestCase):
     def test_scan_keeps_the_last_answer_and_checks_seal_notes_hourly(self):
@@ -377,8 +444,8 @@ class Scan(unittest.TestCase):
         scan = SealScan(runner=runner, clock=lambda: now[0])
         stop = FakeStop([False, True])
         scan._stop = stop
-        with mock.patch.object(seal_queue.oc_history_settings, 'load',
-                               side_effect=AssertionError('the shared idle setting was read')):
+        with mock.patch('oc_history_settings.load',
+                        side_effect=AssertionError('the shared idle setting was read')):
             scan._loop()
         assert seal_queue.SCAN_EVERY == 1800.0
         assert stop.waits == [60.0, seal_queue.SCAN_EVERY] and len(calls) == 1
@@ -586,8 +653,11 @@ class Route(unittest.TestCase):
         self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.ledger = {}
         self.child = FakeChild()
-        self.queue = SealQueue(Path(self.temp.name) / 'q.json', Path(self.temp.name) / 'q.lock', runner=self.child,
-                               gap=0)
+        self.store = Store.open()
+        ensure_prog(self.store)
+        ProgRecords(self.store).mark_migrated()
+        self.queue = SealQueue(store=self.store, runner=self.child, gap=0)
+        self.room = {}
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.httpd.program_cards = self.cards
@@ -596,7 +666,7 @@ class Route(unittest.TestCase):
         self.httpd.seal_scan = SealScan(runner=lambda argv, deadline: (0, json.dumps(
             {'as_of': 77, 'programs': [{'core': 'ARCH01', 'archived': True}]}), ''))
         self.httpd.program_card_snapshot = server.pane_program_cards.SnapshotBuilder(
-            self.cards, self.pins, self.httpd.session_universe, interval=3600,
+            self.cards, self.pins, self.httpd.session_universe, interval=3600, programs=lambda: self.room,
             pauses=lambda cores: server.pane_program_cards.pauses(
                 self.httpd, self.cards, self.pins, self.httpd.session_universe),
             seals=lambda: server.pane_program_cards.seal_block(self.httpd)).start()
@@ -608,6 +678,7 @@ class Route(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         self.httpd.program_card_snapshot.close()
+        self.store.close()
         self.temp.cleanup()
 
     def request(self, route, method='GET', data=None, headers=None):
@@ -651,6 +722,16 @@ class Route(unittest.TestCase):
         oc_seal_ledger.append('STOP01', 5, '[ap:SEAL01]', 'oc_seal', via='app:phone', outcome='stopped')
         oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal')
         oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal', state='reopened')
+        # P4's O(1) seal witness reads prog_records, the records surface P3 will write; mirror the same transitions so
+        # the SQLite witness moves on P1+P4 alone. The presentation rows below still come from the base JSONL ledger.
+        records = ProgRecords(self.store)
+        records.record_seal_entry('[ap:STOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL01]', by='oc_seal',
+                                  via='app:phone', outcome='stopped')
+        records.record_seal_entry('[ap:REOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL02]', by='oc_seal')
+        records.record_seal_entry('[ap:REOP01]', sealed_at_ms=5, seal_ap='[ap:SEAL02]', by='oc_seal',
+                                  state='reopened')
+        # Program Core's lifecycle is the one source of a card row's sealed state (W1-F2); name it here.
+        self.room['STOP01'] = {'lifecycle': {'sealed': 'stopped'}}
         self.ledger.update(oc_seal_ledger.read())
         self.pins.set('program:STOP01')
         status, cards = self.request('/api/program-cards')

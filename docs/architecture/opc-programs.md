@@ -37,7 +37,7 @@ flowchart LR
         Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together;<br/>the Room walk repeats only when Room.listing_revision (or a mark) moved"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
-        PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
+        PS["Handler._program_seal_route<br/>SealQueue over prog_records/prog_meta + SealScan state;<br/>HTTP 503 prog_migration_pending until cutover"]
         HR["Handler._history_route → HistoryArchive<br/>(local SQLite, no host)"]
     end
     Poll --> List --> CR
@@ -87,6 +87,8 @@ keys across Claude, Neon and OpenCode. `/api/claude/glance` (`ClaudeGlance`) and
 `/api/claude/turns` keep their local JSONL/ledger fast paths and fall back to read-only
 `Room.turns` via `pane_room.py` on local miss.
 Program cards implementation: `1d4dbaf5` (P3 W2.4; [ap:CNEDRD]).
+
+Since W4-B the card's local sections (`stop`, `waits`, `milestones`, `resumed_at`/`resumed_how`) live in `engine.sqlite3` `prog_records` behind `ProgramCards`/`ProgRecords`, and `program-cards/CORE.json` is a rebuildable Workflowy card cache only. The builder's `_cards_mark`, `_seals_ledger_stamp` and `_queue_mark` are O(1) SQLite witnesses (`ProgRecords.change_witness` over `PRAGMA data_version`), so a SQLite-only `resume`/`stop`/`typed_wait`/`milestone`, a seal-ledger append or a SealQueue submission invalidates `_cards_cache`/`_seal_cache` immediately without touching `CORE.json`; each witness propagates `ProgNotMigrated` rather than answering an empty mark, and `/api/program-cards` (including `/progress` and `?core=`) answers HTTP `503` `prog_migration_pending` with `Retry-After: 5` until the one-time `oc.sh room prog migrate --apply` sets `prog_meta['records_migrated_at']`. `change_witness` is interim for W4-B and retires onto `Room.changes(kinds=…)` in W4-E.
 
 Item favourites keep `{schemaVersion,kind,revision,unchanged:true}` on a matching
 revision. A first or changed read walks `after` and `nextAfter` pages of at most 200
@@ -256,6 +258,16 @@ drain, running cores and universe evidence under one lock (marking retained cach
 W2.7's delta from base `6a9e1839` is recorded in [ap:7CJ1T2], including the landed commit and fixture evidence.
 The pane keeps only MARK and the final status rows; the seal child owns the root-read file under
 `$XDG_STATE_HOME/opencode-companion/pane/` (`~/.local/state` when unset).
+
+Since W4-B the seal queue itself is in the engine's store: `SealQueue` entries are
+`prog_records(kind='seal_request')`, and `paused`/`deadlines`/`docks` are
+`prog_meta('seal_queue_meta')`, read and written through `ProgRecords` and projected read-only by
+`Room.seal_queue`; the retired `seal-queue.json`, its `.lock`, `program-seals.jsonl` and the
+SealQueue `fcntl.flock` are gone. `Handler._program_seal_route` answers HTTP `503`
+`prog_migration_pending` with `Retry-After: 5` on both GET and POST until cutover, instead of an
+empty queue or an "unsealed" answer, and `SealQueue.recover()` reschedules an interrupted running
+entry after a restart. `SealScan`'s inputs are unchanged: `oc_seal_ledger` reads the seal ledger
+from `prog_records(kind='seal')` behind its preserved public API.
 
 ## Where cost grows with programs and sessions
 

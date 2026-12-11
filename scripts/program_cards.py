@@ -1,12 +1,15 @@
 """The shared v1 program-card contract (CLI and pane; no runtime/liveness reads).
 
-Workflowy owns the text. ProgramCards.write is the text-writing door's plumbing;
-sync heals the local projection, and resume changes only its local resume stamp
-(resumed_at, and how it came: resumed_how). stop, typed_wait, scheduled_wait and milestone write the
-record's local-only typed sections (U04: the Stop, typed waits, milestone evidence),
-which every write, sync and resume carries and the note grammar never renders.
-The card rule (group) groups a program by its card, its lifecycle and its pause,
-each Program Core's reading; pauses() is the callers' one read of the pause.
+Workflowy owns the text and ``program-cards/CORE.json`` is only its rebuildable
+cache. ProgramCards.write is the text-writing door's plumbing and sync heals that
+cache. The local record lives in the engine's ``prog_records`` (W4-B, one
+recoverable SQLite store): resume's stamp (resumed_at, and how it came:
+resumed_how), the Stop, the typed waits (a Docket decision or one scheduled event)
+and the typed milestones, read and written through ProgRecords and merged into
+load/all so deleting the JSON cache loses none of them. An unmigrated store fails
+closed (ProgNotMigrated) instead of answering from JSON. The card rule (group)
+groups a program by its card, its lifecycle and its pause, each Program Core's
+reading; pauses() is the callers' one read of the pause.
 All times in JSON are epoch seconds; note stamps are Eastern, to the minute.
 See docs/program-cards.md for the locked wire contract and consumer recipe.
 """
@@ -804,18 +807,33 @@ def _retain_precision(parts, previous, modified=None, *, children=()):
     return parts
 
 
-# The card record's local-only typed sections (U04, [ap:06TT8A] §6.5): the resume stamp's kind, the Stop, the typed waits
-# and the typed milestones. ProgramCards is their one writer (resume, stop, typed_wait, milestone); every write, sync and
-# resume carries them from the previous record exactly as written, and nothing derives, drops or renders them, so the
-# note grammar never sees them. Program Core reads them (engine.meta.rules.program_records); a legacy wait key is read
-# only through rules.wait_anchor, never split here.
-TYPED_SECTIONS = ('resumed_how', 'stop', 'waits', 'milestones')
+# The card record's local-only sections (U04, [ap:06TT8A] §6.5; W4-B): the resume stamp and its kind, the Stop, the
+# typed waits (a Docket decision, or one scheduled event) and the typed milestones. They live in the engine's
+# prog_records (ProgRecords is their one writer); program-cards/CORE.json is the rebuildable Workflowy cache and never
+# carries them, and nothing derives, drops or renders them, so the note grammar never sees them. Program Core reads
+# them (engine.meta.rules.program_records); a legacy wait key is read only through rules.wait_anchor, never split here.
+_LOCAL_KEYS = ('stop', 'waits', 'milestones', 'resumed_at', 'resumed_how')
+
+_STORE_LOCK = threading.Lock()
+_STORE_HELD: dict = {}          # this process's one writable engine Store (per resolved path); a CLI is short-lived
 
 
-def _typed_carried(previous):
-    """The typed sections a new projection carries from the previous local record, exactly as written; absent stays
-    absent, so a record that never had one keeps its schema."""
-    return {key: deepcopy(previous[key]) for key in TYPED_SECTIONS if key in (previous or {})}
+def _engine_store():
+    """The engine's one writable Store for this process, opened on first use and kept.
+
+    A short-lived CLI and a long-lived pane each hold one connection per path; a path change closes the previous one,
+    so a long run holds at most one (never the descriptor growth a per-call Store.open() would leave behind)."""
+    from engine.store import Store, default_path
+    path = Path(default_path()).expanduser().resolve()
+    with _STORE_LOCK:
+        held = _STORE_HELD.get('store')
+        if held is not None and _STORE_HELD.get('path') == str(path):
+            return held
+        if held is not None:
+            held.close()
+        store = Store.open(path)
+        _STORE_HELD.update(path=str(path), store=store)
+        return store
 
 
 def _epoch(value, what, *, optional=False):
@@ -839,44 +857,22 @@ def _ending(value, what):
     return {'at': _epoch(value.get('at'), f"{what}'s at", optional=True), 'why': value['why'], 'ref': ref}
 
 
-def _typed_items(card, key):
-    """The record's typed waits or milestones as only ProgramCards writes them (absent: none); ValueError when the
-    section is not a list of records, so a damaged section is named, never silently replaced."""
-    items = card.get(key)
-    if items is None:
-        return []
-    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-        raise ValueError(f"{card.get('root')}: its card record's typed {key} are not a list of records; nothing written")
-    return items
-
-
-def _episode(card):
-    """The record's Stop section (None when absent) as only ProgramCards.stop writes it; ValueError when damaged."""
-    stop = card.get('stop')
-    if stop is None:
-        return None
-    last = stop.get('last_at') if isinstance(stop, dict) else None
-    if (not isinstance(stop, dict) or type(stop.get('anchor')) is not int or type(stop.get('stops')) is not int
-            or isinstance(last, bool) or not isinstance(last, (int, float)) or not isinstance(stop.get('identity'), list)
-            or not isinstance(stop.get('ended'), (dict, type(None)))):
-        raise ValueError(f"{card.get('root')}: its card record's stop is not a Stop; nothing written")
-    return stop
-
-
 # @beacon[
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=One per-program Library projection with WSL locks and the shared caller-bound Conductor fence before local or Workflowy writes, including a new root's card. Preserve strict previous-card reads and verified atomic publication, cache-only healing, exact resume stamps and local typed stop wait and milestone sections. Cheap display reads never persist a view; no polling or private liveness verdict.,
+#   comment=One per-program projection over the rebuildable Workflowy cache (program-cards/CORE.json) and the engine's prog_records: every local-only section (stop · waits · milestones · resumed_at/resumed_how) is read and written there through ProgRecords and merged on load/all, so deleting the cache loses none of them, and an unmigrated store fails closed ProgNotMigrated. write/sync hold the WSL lock only around Workflowy read/edit/sync and the stripped cache publish; the local writers take no program flock. A bound Conductor's Room hold is checked before local or Workflowy writes, including a new root's card; preserve strict previous-card reads, verified atomic publication and cache-only healing. Cheap display reads never persist a view; no polling or private liveness verdict.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
 
     Local methods use CORE/[ap:CORE]; write/sync also accept a root UUID. The
     folder and lock_dir default together through the one settings loader to the
-    Library cards folder and its WSL lock folder. Mutations read strictly and
-    publish atomically with read-back; failed preservation is an I/O failure,
-    not an absent card. E: mode bits are never asserted.
+    Library cards folder and its WSL lock folder. program-cards/CORE.json is the
+    rebuildable Workflowy cache only: the local-only sections live in the engine's
+    prog_records (W4-B), and load/all merge them back. write/sync read strictly and
+    publish atomically with read-back; failed preservation is an I/O failure, not an
+    absent card. E: mode bits are never asserted.
     """
 
     def __init__(self, folder=None, lock_dir=None, *, clock=time.time, warn=_warn):
@@ -929,7 +925,45 @@ class ProgramCards:
             os.close(fd)
 
     def load(self, root, *, strict=False):
-        """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly."""
+        """Return display_card, or strict raw parts for preservation; I/O failures propagate strictly.
+
+        The rebuildable Workflowy cache is merged with prog_records' local-only sections, so the answer is the whole
+        card record: deleting program-cards/CORE.json loses none of them. An unmigrated store fails closed
+        (ProgNotMigrated) — never an empty section and never a JSON fallback.
+        """
+        core = core_of(root)
+        local = self._local_sections(core)
+        raw = self._read_raw(core, strict=strict)
+        if raw is None:
+            return None
+        merged = {**raw, **local}
+        return deepcopy(merged) if strict else display_card(merged)
+
+    @staticmethod
+    def _store():
+        """The engine store's read and write entry points, imported here so a card read keeps import time light."""
+        from engine.prog import ProgRecords
+        from engine.store import Store
+        return Store, ProgRecords
+
+    def _local_sections(self, core):
+        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover)."""
+        Store, ProgRecords = self._store()
+        with Store.reader() as reader:
+            return ProgRecords.card_locals(reader, f'[ap:{core_of(core)}]')
+
+    def _written_locals(self, core):
+        """The same sections read from the one writable store this process holds (a write has just committed)."""
+        _Store, ProgRecords = self._store()
+        return ProgRecords.card_locals(_engine_store(), f'[ap:{core_of(core)}]')
+
+    def _read_raw(self, root, *, strict=False):
+        """The rebuildable Workflowy cache alone: the raw local record with every local-only section stripped.
+
+        A legacy file that still carries one of them is read without it, never as a fallback. I/O failures propagate
+        exactly as load's did: unreadable raises under a strict read and preserves the exact bytes; unparseable is
+        copied aside.
+        """
         path = self._path(root)
         with self._cache_lock:
             try:
@@ -952,29 +986,61 @@ class ProgramCards:
                     return None
                 self._cache[path] = stamp, card
             card = self._cache[path][1]
-            return deepcopy(card) if strict else display_card(card)
+        return {key: deepcopy(value) for key, value in card.items() if key not in _LOCAL_KEYS}
 
     def all(self, cores=None):
-        """Local only; callers normally select their program stars first."""
+        """Local only; callers normally select their program stars first.
+
+        One read of prog_records for every asked program, then each rebuildable cache file; a program with no cache
+        file stays absent exactly as before, and an unmigrated store fails closed before any file is read.
+        """
         if cores is None:
             cores = [p.stem for p in self.folder.glob('*.json') if re.fullmatch(r'[A-Z0-9]{6}\.json', p.name)]
-        return {core_of(core): card for core in cores if (card := self.load(core)) is not None}
+        Store, ProgRecords = self._store()
+        handles = [f'[ap:{core_of(core)}]' for core in cores]
+        with Store.reader() as reader:
+            batch = ProgRecords.card_locals_many(reader, handles)
+        found = {}
+        for core, handle in zip(cores, handles):
+            raw = self._read_raw(core)
+            if raw is not None:
+                found[core_of(core)] = display_card({**raw, **batch.get(handle, {})})
+        return found
 
     def _save(self, card):
-        """Publish raw parts; return the same display view as load without saving derived Progress."""
-        path = self._path(card['core'])
-        mark_files.publish(path, (json.dumps(card, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
+        """Publish the rebuildable cache without any local-only section; return the same display view as load."""
+        payload = {key: value for key, value in card.items() if key not in _LOCAL_KEYS}
+        path = self._path(payload['core'])
+        mark_files.publish(path, (json.dumps(payload, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
         with self._cache_lock:
             self._cache.pop(path, None)
-        return display_card(card)
+        return display_card({**payload, **self._written_locals(payload['core'])})
+
+    @contextmanager
+    def _local_write(self):
+        """One ProgRecords write on this process's engine store; the local writers' public contract holds on refusal:
+        ProgNotMigrated propagates unchanged, every other ProgError is the ValueError the old writers raised."""
+        from engine.store import ProgError, ProgNotMigrated
+        _Store, ProgRecords = self._store()
+        engine = _engine_store()
+        try:
+            yield ProgRecords(engine, clock=self.clock), engine
+        except ProgNotMigrated:
+            raise
+        except ProgError as error:
+            raise ValueError(str(error)) from None
+
+    def _record_view(self, core, raw):
+        """The card record after a local write: the rebuildable cache merged with the fresh prog_records sections."""
+        return display_card({**raw, **self._written_locals(core)})
 
     def _project(self, root, card, parts, previous, source, kind=None, *, room=None):
         core = _identity(root)
         observed_kind, state = _state(root, room=room)
+
         return {'schemaVersion': SCHEMA_VERSION, 'core': core, 'root': f'[ap:{core}]',
                 'card': card['id'], 'title': program_title(root['name']), 'kind': kind or observed_kind,
                 **_public_parts(parts), 'state_seen': state,
-                'resumed_at': (previous or {}).get('resumed_at'), **_typed_carried(previous),
                 'workflowy_modified': card.get('modifiedAt', card.get('modified')),
                 'written_at': self.clock(), 'source': source}
 
@@ -982,7 +1048,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before lock or card writes; then preserve raw clocks resume provenance typed sections and report metadata under the existing program flock. Births retain ap_id auto and record_kind card while progress-only healing and quick-done queue removal stay unchanged.,
+    #   comment=Verify a bound Conductor's Room hold before lock or card writes; then preserve raw part clocks and report metadata under the existing program flock and publish the rebuildable cache with no local-only section (prog_records owns stop, waits, milestones and the resume stamp). Births retain ap_id auto and record_kind card while progress-only healing and quick-done queue removal stay unchanged.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, progress=None, result=None, owed=None, state=None,
                     why='revised', kind=None, report_add=None, report=None, no_report=None, seal_request=None):
@@ -1126,7 +1192,7 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before local healing; then retain resume typed sections and part precision under the program flock. Never replace newer card data with older data or persist derived Progress.,
+    #   comment=Verify a bound Conductor's Room hold before local healing; then retain part precision under the program flock, publishing the rebuildable cache with no local-only section (prog_records owns them and load merges them back). Never replace newer card data with older data or persist derived Progress.,
     # ]
     async def sync(self, wf, root, *, source='sync'):
         """No Workflowy writes. source='fresh' for a single-card popup read.
@@ -1159,34 +1225,31 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.resume,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before stamping accepted resume or delivery under the existing flock. Preserve newer resume provenance stop waits and milestones; never write Workflowy or stars.,
+    #   comment=Verify a bound Conductor's Room hold, then stamp accepted resume or delivery in prog_records through ProgRecords.record_resume with ProgramCards' exact monotonic rule (an older stamp never relabels a newer one, a delivery at the same instant never undoes an accepted resume); no program flock, no JSON write, no Workflowy call, and the other local sections are untouched.,
     # ]
     def resume(self, root, *, at=None, halted_only=False):
-        """Local-only; strict read under the WSL lock, absent card a no-op, then verified save. It stamps exactly when it
-        did before U04, and says how the stamp came (resumed_how, §6.5): delivery for halted_only (a delivered steer),
-        accepted otherwise. The kind describes the stamp resumed_at holds: an older stamp never relabels a newer one,
-        and a delivery at the same instant never undoes an accepted resume. Stop, waits and milestones are untouched."""
+        """Local-only: the record after the stamp (the shared display view), or None when the program has no card
+        record. It stamps exactly when it did before U04 and says how the stamp came (resumed_how, §6.5): delivery
+        for halted_only (a delivered steer), accepted otherwise. The kind describes the stamp resumed_at holds: an
+        older stamp never relabels a newer one, and a delivery at the same instant never undoes an accepted resume.
+        Stop, waits and milestones are untouched. The write is one prog_records transaction, never a card flock."""
         core = core_of(root)
         self._require_hold(core)
-        with self._locked(core):
-            card = self.load(core, strict=True)
-            if card is None:
-                return None
-            if halted_only and _current(card) != 'halted':
-                return None
-            at = self.clock() if at is None else at
-            how, prior = ('delivery' if halted_only else 'accepted'), card.get('resumed_at')
-            if not prior or at > prior or (at == prior and how == 'accepted'):
-                card['resumed_how'] = how
-            card['resumed_at'] = max(prior or at, at)
-            card['written_at'] = self.clock()
-            return self._save(card)
+        raw = self._read_raw(core, strict=True)
+        if raw is None:
+            return None
+        if halted_only and _current({**raw, **self._local_sections(core)}) != 'halted':
+            return None
+        at = self.clock() if at is None else at
+        with self._local_write() as (records, _store):
+            records.record_resume(f'[ap:{core}]', at=at, how='delivery' if halted_only else 'accepted')
+        return self._record_view(core, raw)
 
     # @beacon[
     #   id=program-cards@ProgramCards.stop,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before recording a turn-end stop under the existing flock. Preserve episode anchors typed wait identity and idempotent stop counting; the engine watch remains the caller and Workflowy is untouched.,
+    #   comment=Verify a bound Conductor's Room hold, then record a turn-end stop episode in prog_records through ProgRecords.record_stop, which keeps the exact episode anchor, mixed-anchor refusal, idempotent counting and the matching open waits' anchor update in the same prog transaction. No program flock and no JSON write; the engine watch stays the caller and Workflowy is untouched.,
     # ]
     def stop(self, root, *, at, identity, since, by, close=None):
         """Local-only (§6.5): the record after the stop (the shared display view), or None when the program has no card
@@ -1195,7 +1258,8 @@ class ProgramCards:
         began, None when unknown; ``close``: the open episode's derived ending (finish_records'), which closes it first
         so that this stop opens a new episode. ``by`` names the caller; a Stop records no writer (§6.1). ValueError, with
         nothing written: an empty identity, an id that is not a non-empty string, a malformed legacy key, mixed anchors,
-        a time that is not epoch seconds, or a close that is not a positive ending."""
+        a time that is not epoch seconds, or a close that is not a positive ending. One prog_records transaction, never
+        a card flock."""
         from engine.meta import rules
         core = core_of(root)
         self._require_hold(core)
@@ -1210,33 +1274,23 @@ class ProgramCards:
             raise ValueError(f"every id in a stop's identity is a non-empty string: {list(identity)!r}")
         anchors = {wid: rules.wait_anchor(wid) for wid in identity}   # a legacy key's anchor; None for a decision id
         ended = None if close is None else _ending(close, "a stop's close")
-        with self._locked(core):
-            card = self.load(core, strict=True)
-            if card is None:
-                return None
-            episode, waits = _episode(card), _typed_items(card, 'waits')
-            if episode is not None and episode.get('ended') is None and ended is not None:
-                episode = {**episode, 'ended': ended}             # the open episode is closed first
-            if episode is None or episode.get('ended') is not None:
-                episode = {'since': since, 'stops': 1, 'last_at': at, 'anchor': int(at), 'identity': sorted(anchors),
-                           'ended': None}
-            elif at <= episode['last_at']:
-                return display_card(card)                          # a turn end decided twice is counted once
-            else:
-                episode = {**episode, 'stops': episode['stops'] + 1, 'last_at': at, 'identity': sorted(anchors)}
-            anchor = episode['anchor']
-            mixed = sorted(wid for wid, taken in anchors.items() if taken is not None and taken != anchor)
-            if mixed:
-                raise ValueError(f"mixed anchors: {', '.join(mixed)} not keyed at this episode's anchor {anchor} "
-                                 '(re-key through rules.reanchor first); nothing written')
-            for item in waits:
-                if item.get('id') in anchors:
-                    item['anchor'] = anchor                        # metadata only: id, decision and from unchanged
-            card['stop'] = episode
-            if waits:
-                card['waits'] = waits
-            card['written_at'] = self.clock()
-            return self._save(card)
+        raw = self._read_raw(core, strict=True)
+        if raw is None:
+            return None
+        with self._local_write() as (records, _store):
+            records.record_stop(f'[ap:{core}]', at=at, identity=sorted(anchors), since=since, by=by, close=ended)
+        return self._record_view(core, raw)
+
+    # @beacon[
+    #   id=program-cards@ProgramCards.scheduled_wait,
+    #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
+    #   kind=ast,
+    #   comment=Schedule or clear the program's one-shot scheduled wait by delegating strictly to typed_wait(wait_kind='scheduled_event'): --until sets it and --clear ends it, so the wait row and its prog-wait wake commit in ONE atomic ("prog","msg") transaction inside ProgRecords, with no program flock and no JSON write.,
+    # ]
+    def scheduled_wait(self, root, *, until=None, why=None, clear=False, by=None):
+        """Local-only: set (``until``, epoch seconds) or clear this program's scheduled-event wait. → the card record
+        after the change. A thin delegation so every caller passes through typed_wait's one atomic path."""
+        return self.typed_wait(root, wait_kind='scheduled_event', until=until, reason=why, clear=clear, by=by)
 
     # @beacon[
     #   id=program-cards@ProgramCards.scheduled_wait,
@@ -1305,17 +1359,26 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.typed_wait,
     #   slice_labels=opc-basic,opc-pane,opc-desk-delivery,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before upserting a typed decision wait under the program flock. Preserve exact decision ids immutable conversion provenance and episode anchors; exact restatements write nothing and Workflowy is untouched.,
+    #   comment=Verify a bound Conductor's Room hold, then write one typed wait in prog_records: a Docket decision through ProgRecords.upsert_decision_wait (immutable conversion provenance, exact restatements write nothing, an ended wait is never reopened) or, with wait_kind='scheduled_event'/--until/--clear, the scheduled wait and its prog-wait wake in ONE ("prog","msg") transaction. No program flock, no JSON write, Workflowy untouched.,
     # ]
-    def typed_wait(self, root, *, decision, ref, since, by, from_key=None, ended=None):
-        """Local-only (§6.5): the record after the upsert (the shared display view). ``ref``: the decision's page;
-        ``since``: the Docket's own time for it; ``from_key``: the legacy key it converts (§6.10); ``ended``: its
-        positive ending record. ``by`` names the caller; a Wait records no writer (§6.1). ValueError, with nothing
-        written: no card record; an empty decision, or a legacy wait key as one; a from_key that is not a legacy key; an
-        ending outside the five reasons; reopening an ended wait; changing from once set."""
-        from engine.meta import rules
+    def typed_wait(self, root, *, decision=None, ref=None, since=None, by=None, from_key=None, ended=None,
+                   wait_kind='decision', until=None, reason=None, why=None, clear=False, wait_id=None):
+        """Local-only (§6.5): the record after the upsert (the shared display view). A decision wait is the default:
+        ``ref`` is its page, ``since`` the Docket's own time, ``from_key`` the legacy key it converts (§6.10) and
+        ``ended`` its positive ending record; ``by`` names the caller (a Wait records no writer, §6.1). ValueError, with
+        nothing written: no card record; an empty decision, or a legacy wait key as one; a from_key that is not a legacy
+        key; an ending outside the five reasons; reopening an ended wait; changing from once set.
+
+        ``wait_kind='scheduled_event'`` (or a supplied ``until``/``clear``) is the one-shot scheduled wait instead:
+        ``until`` (epoch seconds) sets it with ``reason`` and an optional ``wait_id``, ``clear`` ends every open one.
+        The wait row and its ``prog-wait:{program}:{wait_id}`` wake commit in ONE atomic ("prog", "msg")
+        transaction; a pre-cutover mailbox fails closed (MailNotLive) and an unmigrated store (ProgNotMigrated)."""
         core = core_of(root)
         self._require_hold(core)
+        if wait_kind == 'scheduled_event' or clear or until is not None:
+            return self._scheduled_wait(core, root=root, until=until, reason=reason if reason is not None else why,
+                                        clear=clear, by=by or 'oc_card', ref=ref, wait_id=wait_id)
+        from engine.meta import rules
         if not isinstance(decision, str) or not decision.strip() or decision.startswith('w:'):
             raise ValueError(f"a typed wait's decision is a decision id the Docket issued, never empty or a legacy "
                              f"wait key: {decision!r}")
@@ -1330,37 +1393,42 @@ class ProgramCards:
             if taken is None:
                 raise ValueError(f'from_key is the legacy wait key a decision converts, not {from_key!r}')
         ending = None if ended is None else _ending(ended, "a typed wait's ending")
-        with self._locked(core):
-            card = self.load(core, strict=True)
-            if card is None:
-                raise ValueError(f'{root}: no card record, so no typed wait is written')
-            waits = _typed_items(card, 'waits')
-            item = next((wait for wait in waits if wait.get('id') == decision), None)
-            if item is None:
-                episode = _episode(card)
-                anchor = (taken if from_key is not None else
-                          episode['anchor'] if episode is not None and episode.get('ended') is None else 'next')
-                waits.append({'id': decision, 'decision': decision, 'source': 'typed', 'ref': ref, 'words': None,
-                              'since': since, 'anchor': anchor, 'ended': ending, 'from': from_key})
+        raw = self._read_raw(core, strict=True)
+        if raw is None:
+            raise ValueError(f'{root}: no card record, so no typed wait is written')
+        with self._local_write() as (records, _store):
+            records.upsert_decision_wait(f'[ap:{core}]', decision=decision, ref=ref, since=since, by=by,
+                                         from_key=from_key, ended=ending)
+        return self._record_view(core, raw)
+
+    def _scheduled_wait(self, core, *, root, until, reason, clear, by, ref, wait_id):
+        """One scheduled-event wait set or cleared through ProgRecords' atomic ("prog", "msg") transaction."""
+        prog = f'[ap:{core}]'
+        raw = self._read_raw(core, strict=True)
+        if raw is None:
+            raise ValueError(f'{root}: no card record, so no scheduled wait is written')
+        if not clear and until is None:
+            raise ValueError('a scheduled wait needs --until or --clear')
+        due = None if clear else _epoch(until, "a scheduled wait's until")
+        with self._local_write() as (records, store):
+            from engine.msg import Mail
+            from engine.seats import Seats
+            records.require_migrated()          # fail closed before the mailbox is even read
+            mail = Mail(store, Seats(store), clock=self.clock)
+            mail.require_live()                 # no msg schema reads pre-cutover: MailNotLive, nothing written
+            records.mail = mail
+            if clear:
+                records.clear_scheduled_wait(prog, by=by, now=self.clock())
             else:
-                if item.get('ended') is not None and ending is None:
-                    raise ValueError(f"{decision} has ended ({item['ended'].get('why')}): a typed wait is never reopened")
-                if from_key is not None and item.get('from') not in (None, from_key):
-                    raise ValueError(f"{decision} converts {item['from']}: its from never changes once set")
-                updated = {**item, 'ref': ref, 'since': since, 'ended': ending,
-                           'from': item.get('from') if from_key is None else from_key}
-                if updated == item:
-                    return display_card(card)                      # an exact restatement writes nothing
-                item.update(updated)                               # the anchor is never moved by an upsert
-            card['waits'] = waits
-            card['written_at'] = self.clock()
-            return self._save(card)
+                records.set_scheduled_wait(prog, until=due, reason=reason or '', by=by, ref=ref,
+                                           wait_id=wait_id, now=self.clock())
+        return self._record_view(core, raw)
 
     # @beacon[
     #   id=program-cards@ProgramCards.milestone,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Verify a bound Conductor's Room hold before appending typed milestone evidence under the existing flock. Keep the five-part evidence identity and idempotent restatement rule; Workflowy is untouched.,
+    #   comment=Verify a bound Conductor's Room hold, then append typed milestone evidence in prog_records through ProgRecords.record_milestone: the five-part evidence identity is content-addressed, so an exact restatement writes nothing. No program flock, no JSON write, and Workflowy is untouched.,
     # ]
     def milestone(self, root, *, name, on, at, record, by, revision=None):
         """Local-only (§6.5): the record after the append (the shared display view). ValueError, with nothing written:
@@ -1378,17 +1446,10 @@ class ProgramCards:
             raise ValueError(f"a milestone's on is text or None, not {on!r}")
         if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
             raise ValueError(f"a milestone's revision is an integer or None, not {revision!r}")
-        with self._locked(core):
-            card = self.load(core, strict=True)
-            if card is None:
-                raise ValueError(f'{root}: no card record, so no milestone is written')
-            milestones = _typed_items(card, 'milestones')
-            evidence = (name, on, record, at, revision)
-            if any((m.get('name'), m.get('on'), m.get('record'), m.get('at'), m.get('revision')) == evidence
-                   for m in milestones):
-                return display_card(card)                          # an exact restatement writes nothing
-            milestones.append({'name': name, 'on': on, 'at': at, 'record': record, 'by': by, 'source': 'typed',
-                               'revision': revision})
-            card['milestones'] = milestones
-            card['written_at'] = self.clock()
-            return self._save(card)
+        raw = self._read_raw(core, strict=True)
+        if raw is None:
+            raise ValueError(f'{root}: no card record, so no milestone is written')
+        with self._local_write() as (records, _store):
+            records.record_milestone(f'[ap:{core}]', name=name, on=on, at=at, record=record, by=by,
+                                     revision=revision)
+        return self._record_view(core, raw)

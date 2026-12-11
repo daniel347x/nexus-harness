@@ -17,7 +17,12 @@ inventory paths retain their recorded baseline; joined publication and resident 
 sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`,
 `strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed; W2-B then moved every
 live producer onto it — `msg_counters.cutover_state`, `seats_batch_replies`, `sb_unsettled_episodes` and the seven-pair
-`OUTBOX_WRITES` — fail-closed (`exit 75` pre-flip) until W2-C Step 5 flips the cutover to `(1,'live')` (invariant A3).
+`OUTBOX_WRITES` — fail-closed (`exit 75` pre-flip) until W2-C Step 5 flips the cutover to `(1,'live')` (invariant A3). The W4-B
+program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
+for the card's local sections, the seal ledger and the Seal Queue, while `program-cards/CORE.json` is only a rebuildable
+Workflowy card cache and `program-seals.jsonl` and `seal-queue.json` are retired; the atomic seal's Docket leg joins
+W3-A's real `engine.dk`.
+
 
 ## 1. Stores grouped by entity, with their writers
 
@@ -35,7 +40,8 @@ flowchart LR
         DESK["Desk seat + oc_desk<br/>(engine.desk)"]
         HIST["oc_history.capture (15 min)"]
         UDB["oc_usage_db.build (15 min)<br/>usage_db_quota.sample (5 min)"]
-        APP["Manager App :9911<br/>(marks, notes, stars, seal queue)"]
+        APP["Manager App :9911<br/>(marks, notes, stars; SealQueue over prog_records)"]
+        PROGREC["ProgRecords (scripts/engine/prog/)<br/>sole prog_* writer: card locals, seal ledger, SealQueue;<br/>atomic seal Store.write(('prog','seats','msg','dk'))"]
         WFD["NEXUS daemon<br/>(every Workflowy write)"]
         EXP["oc_export (1 min)"]
         STRW["oc_strands.sweep<br/>(oc-strands.timer, 2 min)"]
@@ -58,8 +64,8 @@ flowchart LR
     subgraph PRG["Programs"]
         ROOT[("Workflowy program root: authored truth<br/>(program_interface.sessions ≤2-row human MIRROR + frozen pre-cutover sessions_archive parts,<br/>ConductorState, quick_state, program_pause, card, seal note)")]
         MPROG[("engine.sqlite3 meta_programs, meta_legs<br/>(rebuildable projection; tenures live in seats_tenures)")]
-        CARDS[("Library app-marks/program-cards/CORE.json<br/>(card copy + local-only stop, typed_wait, milestone)")]
-        SEALS[("Library program-seals.jsonl + seal-queue.json")]
+        CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
+        PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>6 lean kinds · CAS version · zero json_extract ·<br/>records_migrated_at cutover gate · seal_queue_meta")]
         ND[("nexus-data Git programs/ (readable copy)")]
         ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
         ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
@@ -143,8 +149,11 @@ flowchart LR
     DESK --> RUNS
     DESK --> CLAIMS
     APP --> CARDS
-    APP --> SEALS
+    APP -->|"SealQueue / card locals (ProgRecords)"| PROGREC
     APP --> BROWSER
+    CLI -->|"oc.sh seal / room seal / card wait"| PROGREC
+    PROGREC --> PROGDB
+    KEEP -.->|"Watches.step / MailWorker.deliver (read-only SELECT)"| PROGDB
     EXP --> ND
     BAK --> BDEC
     HELD --> RCPT
@@ -157,6 +166,8 @@ flowchart LR
     NAT -.->|"ServerOpenCode feed"| META
     META -.->|"read-only Room / Store.reader (pane_room.py, oc_meta.py)"| APP
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
+    PROGDB -.->|"Room.prog_records / seal* (Store.reader)"| ROOM
+    PROGDB -.->|"ProgRecords.card_locals on load/all"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
 ```
@@ -459,7 +470,8 @@ flowchart LR
 | Programs | `engine/engine.sqlite3` `meta_programs`, `meta_legs`, `meta_sessions`, `meta_cursors`, and `seats_tenures` as the one tenure authority | one program / socket leg / session / Conductor tenure | rebuildable projection (`seats_tenures` projects Conductor `tenure`/`conductor_n`/`is_conductor`/`kind='conductor'` via `Meta._session_view` → `Room._session_data` in registry order; `meta_programs` carries Migration #8's eight policy-cache columns and its `session.context` fingerprint; read via read-only `Room` / `Store.reader` / `Room.policy` in `oc_meta.py`, `pane_room.py` and the Groups 1–7 consumers, zero direct `meta_*` SQL in App readers) | `Meta.step` (read-only toward `seats_tenures`), `Meta.seed_program_policy`, `Meta.upsert_program_policy` |
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
-| Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |
+| Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |
+| Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | rebuildable Workflowy card cache only (zero local sections) | `ProgramCards.write` / `sync` |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
 | Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `seats_deliveries`, `engine_once`, `sb_watches`, `sb_digest`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / standing delivery / once-only send / watch / note / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `sb_digest` takes no new row since W2-B and drops in W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |

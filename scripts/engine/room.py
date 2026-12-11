@@ -25,8 +25,9 @@ from .seats import Seats, ResolveStatus, queue
 from .seats.address import _page_key
 from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
-from .seats.tenures import Hold
-from .store import Store, StoreError
+from .seats.tenures import Hold, _tenure
+from .prog import ProgConflict, ProgInvalidRecord, ProgNotFound, ProgRecords
+from .store import ProgNotMigrated, Store, StoreError
 
 
 def _query(method):
@@ -39,7 +40,15 @@ def _query(method):
             return self._answer(error=("mark_migration_pending", str(error)))
         except MarkNotFoundError as error:
             return self._answer(error=("not_found", str(error)))
-        except MarkAddressError as error:
+        except ProgNotMigrated as error:
+            return self._answer(
+                coverage={**self.meta._coverage(), "prog": "migration_pending"},
+                error=("prog_migration_pending", str(error)))
+        except ProgNotFound as error:
+            return self._answer(error=("not_found", str(error)))
+        except ProgConflict as error:
+            return self._answer(error=("conflict", str(error)))
+        except ProgInvalidRecord as error:
             return self._answer(error=("invalid_argument", str(error)))
         except (NoSuchSession, NoSuchProgram, NoSuchSocket) as error:
             return self._answer(error=("not_found", str(error)))
@@ -379,18 +388,28 @@ class Room:
 
     def _standing(self, *, role=None, session=None):
         """The explicitly permitted standing-tenure read, including stores with no standing schema."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        cols = {r["name"] for r in self.store.read("PRAGMA table_info(seats_tenures)")}
+        if not cols:
             return []
-        where, args = ["scope = ''"], []
+        where, args = [], []
+        if "scope" in cols:
+            where.append("scope=''")
+
         if role is not None:
             where.append("role=?")
             args.append(role)
         if session is not None:
             where.append("session=?")
             args.append(session)
+        order = "number DESC, sub_ordinal DESC" if "sub_ordinal" in cols else "number DESC"
         return [dict(r) for r in self.store.read(
-            "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where))
-             + " ORDER BY number DESC, sub_ordinal DESC", args)]
+            "SELECT * FROM seats_tenures" + (" WHERE " + " AND ".join(where) if where else "")
+            + f" ORDER BY {order}", args)]
+
+    def _standing_open(self, row) -> bool:
+        """Openness is the explicit state (W4-A §6.1), with the older timestamp rule only for a store without it."""
+        return row["state"] == "open" if "state" in row else row.get("ended_at") is None
+
 
     def _table_rows(self, table, where="", args=()):
         """Read an explicitly owned standing or engine table only if its schema is already present."""
@@ -405,10 +424,11 @@ class Room:
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
         decl = self.seats.roles.roles[role]
-        current = next((r for r in self._standing(role=role) if r["state"] == "open"), None)
+        current = next((r for r in self._standing(role=role) if self._standing_open(r)), None)
         fallback = ELECT_FALLBACK.get(decl.elect) if decl.how == "elected" else None
         if current is None and fallback:
-            current = next((r for r in self._standing(role=fallback) if r["state"] == "open"), None)
+            current = next((r for r in self._standing(role=fallback) if self._standing_open(r)), None)
+
         return current
 
     def _role_name(self, scope, role="conductor"):
@@ -445,7 +465,7 @@ class Room:
         if answer["data"] is None:
             return answer
         s = answer["data"]
-        held = next((r for r in self._standing(session=sid) if r["ended_at"] is None), None)
+        held = next((r for r in self._standing(session=sid) if self._standing_open(r)), None)
         address = (f"role:{held['role']}" if held else f"socket:{s['socket']}" if s["socket"] else
                    f"program:{s['program']}" if s["role"] == "conductor" and s["program"] else f"session:{sid}")
         answer["data"] = {"session": sid, "backend": s["backend"], "address": address,
@@ -526,7 +546,7 @@ class Room:
     #   id=engine-room@Room.program,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons.,
+    #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons; its scheduled_wait is the open typed wait from prog_records when that schema is present and migrated, and null otherwise.,
     # ]
     @_query
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
@@ -541,7 +561,13 @@ class Room:
         data = _program_data(view)
         allocator = self.allocator(p)
         data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
-                    work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records)
+                    work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records,
+                    scheduled_wait=None)
+        # The typed scheduled wait is a program record (W4-B): a store with no prog_meta, or one still awaiting its
+        # cutover gate, projects no wait here — never a guessed one from a retired file.
+        if self._has_table("prog_meta") and ProgRecords.is_migrated(self.store):
+            wait = ProgRecords.open_scheduled_wait(self.store, p)
+            data["scheduled_wait"] = wait.body if wait is not None else None
         # Additive mailbox projections (W2-A §6.7): only this detail answer carries them (Room.programs() rows keep
         # their exact key set), and they are read-only counts plus the overdue ids a Manager acts on.
         messages_waiting = {"count": 0, "overdue": 0, "overdue_ids": []}
@@ -691,6 +717,106 @@ class Room:
                               error=("unknown_coverage", reason) if status == "unknown" else None)
         answer["ok"] = status in ("current", "stale") and record.get("policy") is not None
         return answer
+
+    #   id=engine-room@Room.prog_records,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=One program's program records as a narrow keyset page (default limit 20, opaque cursor carrying the last row's program kind and id), read strictly from the store Room was opened with and never written; an unmigrated store answers prog_migration_pending instead of an empty list.,
+    # ]
+    @_query
+    def prog_records(self, program: str, *, kind: str | None = None, open_only: bool = False,
+                     limit: int = 20, cursor: str | None = None) -> dict:
+        """One program's records, oldest key first, paged by an opaque keyset cursor."""
+        p = _handle(program)
+        limit = _limit(limit)
+        after = _uncursor("prog_records", cursor)
+        if after is not None:
+            if not (isinstance(after, list) and len(after) == 3 and all(isinstance(value, str) for value in after)):
+                raise ValueError("invalid cursor for this question")
+            after = tuple(after)
+        rows, more = ProgRecords.list_records(self.store, p, kind=kind, open_only=open_only,
+                                              limit=limit, after=after)
+        return self._answer(items=[row.to_dict() for row in rows], more=more,
+                            cursor=_cursor("prog_records", [rows[-1].program, rows[-1].kind, rows[-1].id])
+                            if more and rows else None)
+
+    # @beacon[
+    #   id=engine-room@Room.seal,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=One program's current seal record read by primary key: whether it is sealed or reopened, its outcome via oc_seal_ledger.outcome, its seal handle and original sealed_at, and the whole record; a pre-cutover store answers prog_migration_pending, never sealed=False.,
+    # ]
+    @_query
+    def seal(self, program: str) -> dict:
+        """The program's current seal record, its state and its one outcome rule."""
+        import oc_seal_ledger
+        p = _handle(program)
+        entry = ProgRecords.seal_get(self.store, p)
+        state = (entry or {}).get("state")
+        return self._answer(data={"program": p, "sealed": bool(entry and state != "reopened"),
+                                  "reopened": bool(entry and state == "reopened"), "state": state,
+                                  "outcome": oc_seal_ledger.outcome(entry),
+                                  "seal_ap": (entry or {}).get("seal"),
+                                  "sealed_at": (entry or {}).get("sealed_at"), "entry": entry})
+
+    # @beacon[
+    #   id=engine-room@Room.seals,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=Every program's current seal record as a core-ordered keyset page (default limit 20), active only unless include_reopened; one store query per page and an unmigrated store answers prog_migration_pending instead of an empty list.,
+    # ]
+    @_query
+    def seals(self, *, include_reopened: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """Every current seal record, core-ordered and paged; reopened programs only when asked for."""
+        limit = _limit(limit)
+        since = _uncursor("seals", cursor)
+        if since is not None and not isinstance(since, str):
+            raise ValueError("invalid cursor for this question")
+        entries = (ProgRecords.seals_latest(self.store) if include_reopened
+                   else ProgRecords.seals_active(self.store))
+        rows = [{"core": core, "program": f"[ap:{core}]", **entry}
+                for core, entry in sorted(entries.items()) if since is None or core > since]
+        return self._answer(items=rows[:limit], more=len(rows) > limit,
+                            cursor=_cursor("seals", rows[limit - 1]["core"]) if len(rows) > limit else None)
+
+    # @beacon[
+    #   id=engine-room@Room.seal_preview,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=Everything sealing this program now would settle, read-only inside one snapshot: the current seal, open typed waits, the open conductor tenure, pending messages and wakes, in-flight messages, open Docket decisions and their active Desk cards; an unmigrated store answers prog_migration_pending.,
+    # ]
+    @_query
+    def seal_preview(self, program: str) -> dict:
+        """What sealing would settle now; never a write."""
+        p = _handle(program)
+        return self._answer(data=ProgRecords.preview_seal(self.store, p).to_dict())
+
+    # @beacon[
+    #   id=engine-room@Room.seal_queue,
+    #   slice_labels=opc-room-api,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=The Manager App's Seal Queue as a narrow keyset page: the global pause and counters plus queued/running entries when active_only (default limit 20, cursor by queued_at and id); consumed by oc_carry_forward.seal_all_busy, and an unmigrated or unreadable store answers an error, never an idle queue.,
+    # ]
+    @_query
+    def seal_queue(self, *, active_only: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
+        """The Seal Queue's global facts and its entry page."""
+        limit = _limit(limit)
+        after = _uncursor("seal_queue", cursor)
+        if after is not None:
+            if not (isinstance(after, list) and len(after) == 2 and isinstance(after[0], (int, float))
+                    and not isinstance(after[0], bool) and isinstance(after[1], str)):
+                raise ValueError("invalid cursor for this question")
+            after = (float(after[0]), after[1])
+        result = ProgRecords.seal_queue_status(self.store, active_only=active_only, limit=limit, after=after)
+        entries, more = result["entries"], bool(result["has_more"])
+        token = None
+        if more and entries:
+            last = entries[-1]
+            token = _cursor("seal_queue", [float(last.get("queued_at") or 0.0), str(last.get("id") or "")])
+        return self._answer(data={"paused": result["paused"], "deadlines": result["deadlines"],
+                                  "docks": result["docks"], "entries": entries},
+                            items=entries, more=more, cursor=token)
+
 
     # @beacon[
     #   id=engine-room@allocator,
@@ -1116,7 +1242,8 @@ class Room:
     #   id=engine-room@Room.holds,
     #   slice_labels=opc-room-api,opc-engine,opc-addressing,
     #   kind=ast,
-    #   comment=Read program or declared standing authority without writes or YAML fallback over open seats_tenures rows; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths.,
+    #   comment=Read program or declared standing authority without writes or YAML fallback; definitive false is a successful query and unread coverage returns ok None. Manager resolution follows declaration-driven SQL health rather than Seats.ensure paths. Standing rows are decoded through seats.tenures._tenure into the five-field Hold, and standing openness is the W4-A state column.,
+
     # ]
     @_query
     def holds(self, scope: str, *, session: str | None = None, role: str = "conductor",
@@ -1144,9 +1271,8 @@ class Room:
                 mine = next((r for r in rows if r["session"] == sid), None)
                 if mine is None and current and current["role"] != name:
                     mine = next((r for r in self._standing(role=current["role"]) if r["session"] == sid), None)
-                from .seats import tenures as tenure_crud
-                hold = Hold("", name, sid, tenure_crud._tenure(mine) if mine else None,
-                            tenure_crud._tenure(current) if current else None)
+                hold = Hold("", name, sid, _tenure(mine) if mine else None, _tenure(current) if current else None)
+
                 data.update(ok=hold.ok, holder_session=current["session"] if current else None,
                             holder_number=current["number"] if current else None,
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else
