@@ -23,7 +23,7 @@ import time
 from typing import Any, Mapping, Sequence
 import uuid
 
-from proc_witness import boot_id as _kernel_boot_id, witness_matches
+from proc_witness import boot_id as _kernel_boot_id, proc_witness, witness_matches
 
 from ..store import ProgError, ProgNotMigrated, RetentionStep, Store, Tx
 
@@ -295,7 +295,7 @@ def _migrated_stamp(target: Any) -> float | None:
 #   id=prog-boom@Boom,
 #   slice_labels=opc-boom,opc-engine,
 #   kind=ast,
-#   comment=Boom's sole writer over the eight prog_boom_* tables: a fail-closed migrated_v2_at gate on every command, one BEGIN IMMEDIATE transaction (plus CAS version and the (started_at, run_id) total order) per state change, atomic program/alias identity with a rename cascade, publication supersession fencing, terminal monotonicity, a 1h debounced non-standing touch, waiter witnesses, zero-I/O step/prune/sweep steps and the off-keeper path-confined reclaim; no SQL JSON-extraction predicate anywhere.,
+#   comment=Boom's sole writer over the eight prog_boom_* tables: a fail-closed migrated_v2_at gate on every command, one BEGIN IMMEDIATE transaction (plus CAS version and the (started_at, run_id) total order) per state change, atomic program/alias identity with a rename cascade, durable operation_id binding (record_operation) and typed owner-witness handoff (attach_owner replace_dead), publication supersession fencing, terminal monotonicity, a 1h debounced non-standing touch, waiter witnesses, zero-I/O step/prune/sweep steps and the off-keeper path-confined reclaim; no SQL JSON-extraction predicate anywhere.,
 # ]
 class Boom:
     """One store's Boom authority.  ``clock`` is the time source (tests), ``spawner`` the detached child launcher,
@@ -418,7 +418,7 @@ class Boom:
     #   id=prog-boom@Boom.claim_run,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Claim or join one build run in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by canonical request_sha256, join of the one compatible active run (full_owed/kind=full upgrade on refresh), SQLite-only recovery of a completed writer's unpublished generation, a cooldown that only refresh bypasses, and a new launching run whose account upsert never clears retry_eligible_at or an older attempt's last_attempt._* fence.,
+    #   comment=Claim or join one build run in ONE BEGIN IMMEDIATE transaction: durable operation_id dedup/conflict by canonical request_sha256, join of the one compatible active run (union-merging keepUnder/keep_under case-insensitively, joined by session/promptAuthor and humanJoined/human_joined into its detail, full_owed/kind=full upgrade on refresh), SQLite-only recovery of a completed writer's unpublished generation, a cooldown that only refresh bypasses, and a new launching run whose account upsert never clears retry_eligible_at or an older attempt's last_attempt._* fence.,
     # ]
     def claim_run(self, *, program_uuid: str, program: str, account_key: str, is_standing: bool,
                   mode: str, kind: str, config_model: str, config_effort: str, config_policy: str,
@@ -466,10 +466,47 @@ class Boom:
                     detail_now = {}
                 changed_detail = False
                 if detail:
-                    for key in ("keep_under", "keepUnder", "joined", "human_joined", "humanJoined"):
-                        if key in detail:
-                            detail_now[key] = detail[key]
-                            changed_detail = True
+                    if "keep_under" in detail or "keepUnder" in detail:
+                        merged_keep: list[str] = []
+                        seen_keep: set[str] = set()
+                        for seq in (detail_now.get("keepUnder"), detail_now.get("keep_under"),
+                                    detail.get("keepUnder"), detail.get("keep_under")):
+                            if isinstance(seq, (list, tuple)):
+                                for raw in seq:
+                                    if isinstance(raw, str) and raw.strip():
+                                        val = raw.strip()
+                                        norm = val.lower()
+                                        if norm not in seen_keep:
+                                            seen_keep.add(norm)
+                                            merged_keep.append(val)
+                        detail_now["keepUnder"] = merged_keep
+                        if "keep_under" in detail_now or "keep_under" in detail:
+                            detail_now["keep_under"] = list(merged_keep)
+                        changed_detail = True
+                    if "joined" in detail:
+                        merged_joined: list[dict] = []
+                        seen_joined: set[tuple[Any, bool]] = set()
+                        for seq in (detail_now.get("joined"), detail.get("joined")):
+                            if isinstance(seq, (list, tuple)):
+                                for item in seq:
+                                    if isinstance(item, dict):
+                                        ident = (item.get("session"), bool(item.get("promptAuthor")))
+                                        if ident not in seen_joined:
+                                            seen_joined.add(ident)
+                                            merged_joined.append(dict(item))
+                        detail_now["joined"] = merged_joined
+                        changed_detail = True
+                    if "human_joined" in detail or "humanJoined" in detail:
+                        merged_human = bool(
+                            detail_now.get("humanJoined")
+                            or detail_now.get("human_joined")
+                            or detail.get("humanJoined")
+                            or detail.get("human_joined")
+                        )
+                        detail_now["humanJoined"] = merged_human
+                        if "human_joined" in detail_now or "human_joined" in detail:
+                            detail_now["human_joined"] = merged_human
+                        changed_detail = True
                 if changed_detail:
                     updates["detail_json"] = _dump(detail_now)
                 if refresh:
@@ -549,30 +586,108 @@ class Boom:
             run = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (rid,))
             return {"action": "claimed", "run": self._run_dict(run), "spawn_needed": True}
 
+    def record_operation(
+        self,
+        operation_id: str,
+        run_id: str,
+        *,
+        program_uuid: str,
+        program: str,
+        account_key: str,
+        mode: str,
+        config_model: str,
+        config_effort: str,
+        config_policy: str,
+        no_chinese: bool = False,
+        hint: str | None = None,
+        answer_agent: str | None = None,
+        research_agent: str | None = None,
+        now: float | None = None,
+    ) -> dict:
+        """Durably bind an ``operation_id`` to an existing run (e.g. a cached ready answer) in one tx."""
+        self.require_migrated()
+        op_id = (operation_id or "").strip()
+        rid = (run_id or "").strip()
+        puuid = (program_uuid or "").strip().lower()
+        prog = (program or "").strip()
+        akey = (account_key or "").strip()
+        if not op_id or not rid or not puuid or not prog or not akey:
+            raise BoomError("record_operation needs non-empty operation_id, run_id, program_uuid, "
+                            "program and account_key")
+        req_sha = request_sha256(
+            program_uuid=puuid, account_key=akey, mode=mode, hint=hint,
+            config_model=config_model, config_effort=config_effort, config_policy=config_policy,
+            no_chinese=no_chinese, answer_agent=answer_agent, research_agent=research_agent)
+        ts = float(self.clock() if now is None else now)
+        with self.store.write("prog") as tx:
+            op = self._fetch(tx, "SELECT * FROM prog_boom_operations WHERE operation_id = ?", (op_id,))
+            if op is not None:
+                if op["request_sha256"] != req_sha or op["program"] != prog:
+                    raise OperationConflictError(
+                        f"operation_id {op_id!r} already names a different request or program")
+                return {"recorded": False, "operation_id": op_id, "run_id": op["run_id"],
+                        "request_sha256": op["request_sha256"]}
+            run = self._fetch(tx, "SELECT run_id FROM prog_boom_runs WHERE run_id = ?", (rid,))
+            if run is None:
+                raise BoomError(f"unknown run {rid!r}")
+            self._record_operation(tx, op_id, rid, prog, req_sha, ts)
+            return {"recorded": True, "operation_id": op_id, "run_id": rid, "request_sha256": req_sha}
+
     # ------------------------------------------------------------------ owner & stage transitions
 
     def attach_owner(self, run_id: str, pid: int, start_token: str, boot_id: str, *,
-                     now: float | None = None) -> dict:
-        """CAS-attach a launched owner to a still-``launching`` run (an already-attached identical witness re-attaches)."""
+                     replace_dead: bool = False, now: float | None = None) -> dict:
+        """CAS-attach a launched owner (default: ``launching`` with NULL or identical witness).
+
+        With ``replace_dead=True``, also allows attaching to any non-terminal, unpublished run whose owner witness
+        is NULL, identical, or proven dead via ``proc_witness.witness_matches`` (never clobbering another live owner).
+        """
         self.require_migrated()
         ts = float(self.clock() if now is None else now)
+        pid_int = int(pid)
+        start_str = str(start_token)
+        boot_str = str(boot_id)
         with self.store.write("prog") as tx:
+            if not replace_dead:
+                cursor = tx.execute(
+                    "UPDATE prog_boom_runs SET owner_pid=?, owner_start=?, owner_boot_id=?, updated_at=?, "
+                    "version=version+1 WHERE run_id=? AND state='launching' "
+                    "AND (owner_pid IS NULL OR (owner_pid=? AND owner_start=? AND owner_boot_id=?))",
+                    (pid_int, start_str, boot_str, ts, run_id, pid_int, start_str, boot_str))
+                row = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
+                applied = cursor.rowcount == 1
+                return {"applied": applied,
+                        "reason": "attached" if applied else "already_abandoned_or_owned",
+                        "run": self._run_dict(row)}
+            row = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
+            if row is None or row["state"] in TERMINAL_STATES or row["publication_state"] == "published":
+                return {"applied": False, "reason": "already_abandoned_or_owned", "run": self._run_dict(row)}
+            same_owner = (row["owner_pid"] == pid_int and row["owner_start"] == start_str
+                          and row["owner_boot_id"] == boot_str)
+            can_replace = (row["owner_pid"] is None or same_owner)
+            if not can_replace:
+                live = witness_matches(
+                    {"pid": row["owner_pid"], "start_ticks": row["owner_start"], "boot_id": row["owner_boot_id"]},
+                    current_boot_id=self._current_boot_id())
+                can_replace = live is False
+            if not can_replace:
+                return {"applied": False, "reason": "already_abandoned_or_owned", "run": self._run_dict(row)}
             cursor = tx.execute(
                 "UPDATE prog_boom_runs SET owner_pid=?, owner_start=?, owner_boot_id=?, updated_at=?, "
-                "version=version+1 WHERE run_id=? AND state='launching' "
-                "AND (owner_pid IS NULL OR (owner_pid=? AND owner_start=? AND owner_boot_id=?))",
-                (pid, str(start_token), str(boot_id), ts, run_id, pid, str(start_token), str(boot_id)))
-            row = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
+                "version=version+1 WHERE run_id=? AND state NOT IN ('ready','failed','cancelled') "
+                "AND publication_state != 'published' AND version=?",
+                (pid_int, start_str, boot_str, ts, run_id, row["version"]))
+            updated = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
             applied = cursor.rowcount == 1
             return {"applied": applied,
                     "reason": "attached" if applied else "already_abandoned_or_owned",
-                    "run": self._run_dict(row)}
+                    "run": self._run_dict(updated)}
 
     # @beacon[
     #   id=prog-boom@Boom.record_failure,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Commit one terminal failure under strict terminal monotonicity (a published or already-terminal run answers applied=False, reason=already_terminal) with (started_at, run_id) fencing of last_attempt_* and retry_eligible_at and NEVER a published_* mutation; stage-specific gatherer/writer/publication columns are set only for their own failed stage.,
+    #   comment=Commit one terminal failure under strict terminal monotonicity (a published or already-terminal run answers applied=False, reason=already_terminal) with (started_at, run_id) fencing of last_attempt_* and retry_eligible_at and NEVER a published_* mutation; stage-specific gatherer/writer columns are set only for their own failed stage, and a publication failure moves publication_state to 'failed' only when it is permanent (generation_blob_missing/publish_recovery_failed, an incomplete writer, no generation hash, or retries at MAX_PUBLISH_RETRIES) while a transient error on a completed fsynced draft keeps it 'pending' for recovery.,
     # ]
     def record_failure(self, run_id: str, *, failed_stage: str, error_code: str, error_detail: str,
                        set_cooldown: bool = True, quota_refused: bool = False,
@@ -603,7 +718,14 @@ class Boom:
             elif failed_stage == "gatherer" and run["gatherer_state"] in ("none", "running"):
                 updates["gatherer_state"] = "failed"
             elif failed_stage == "publication":
-                updates["publication_state"] = "failed"
+                permanent_pub_failure = (
+                    error_code in ("generation_blob_missing", "publish_recovery_failed")
+                    or run["writer_state"] != "completed"
+                    or run["generation_sha256"] is None
+                    or int(run["publish_retries"] or 0) >= MAX_PUBLISH_RETRIES
+                )
+                if permanent_pub_failure:
+                    updates["publication_state"] = "failed"
             cursor = tx.execute(
                 "UPDATE prog_boom_runs SET " + ", ".join(f"{name}=?" for name in updates) +
                 " WHERE run_id=? AND state NOT IN ('ready','failed','cancelled') "
@@ -747,7 +869,7 @@ class Boom:
     #   id=prog-boom@Boom.publish_account,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=Publish one run's generated body in ONE BEGIN IMMEDIATE transaction: a stale run whose (started_at, run_id) is not newer than the account's published pair becomes 'superseded' with the account left byte-identical, otherwise the run and every published_* and last_attempt_* account column move atomically, retry cooldown clears, and an optional gathering stamp updates the program.,
+    #   comment=Publish one run's generated body in ONE BEGIN IMMEDIATE transaction: a stale run whose (started_at, run_id) is not newer than the account's published pair becomes 'superseded' with the account left byte-identical, otherwise the run and every published_* and last_attempt_* account column move atomically (record_id advancing to every non-superseded publication's record_id), retry cooldown clears, and an optional gathering stamp updates the program.,
     # ]
     def publish_account(self, run_id: str, *, body_path: str, body_sha256: str,
                         cut_path: str | None = None, cut_sha256: str | None = None,
@@ -821,7 +943,7 @@ class Boom:
                 "version": account["version"] + 1,
             }
             if record_id is not None:
-                account_updates["record_id"] = record_id if account["record_id"] is None else account["record_id"]
+                account_updates["record_id"] = record_id
             self._update_one(tx, "prog_boom_accounts", ("program_uuid", "account_key"),
                              (run["program_uuid"], run["account_key"]), account_updates)
             if gathering_sha256 is not None or gathering_at is not None:
@@ -890,7 +1012,7 @@ class Boom:
     #   id=prog-boom@Boom.step,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's zero-disk-I/O Boom pass: scans at most 8 non-terminal runs, CAS-fails a NULL-witness launching run after the 30s start grace, leaves a live or unknown owner alone, and for a dead owner either spawns at most ONE detached view_run --publish-only child per pass while publish_retries < 2, fails it as publish_recovery_failed at the cap, or fails it as owner_died without cooldown; no hashing, fsync, unlink or rmtree ever runs here.,
+    #   comment=The keeper's zero-disk-I/O Boom pass: scans at most 8 non-terminal runs, CAS-fails a NULL-witness launching run after the 30s start grace, leaves a live or unknown owner alone, and for a dead owner either spawns at most ONE detached view_run --publish-only child per pass while publish_retries < 2 and records that live child's proc_witness as the run owner, fails it as publish_recovery_failed at the cap, or fails it as owner_died without cooldown; no hashing, fsync, unlink or rmtree ever runs here.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """One bounded owner/publication recovery pass (SQLite + proc_witness only)."""
@@ -949,11 +1071,21 @@ class Boom:
                         errors.append(f"{run['run_id']}: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
                         continue
                     try:
-                        self._spawner(
+                        proc = self._spawner(
                             ["bash", str(OC_SH), "view_run", "--publish-only", "--run", run["run_id"]],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
                         spawned_publish += 1
+                        pid = getattr(proc, "pid", None)
+                        if isinstance(pid, int) and pid > 0:
+                            witness = proc_witness(pid, include_boot_id=False)
+                            if witness is not None and current_boot is not None:
+                                try:
+                                    self.attach_owner(
+                                        run["run_id"], int(witness["pid"]), str(witness["start_ticks"]),
+                                        str(current_boot), replace_dead=True, now=ts)
+                                except Exception:  # noqa: BLE001 — child also attaches on entry
+                                    pass
                         did.append(f"{run['run_id']}: spawned view_run --publish-only")
                     except Exception as error:  # noqa: BLE001 — the retry is spent, but the keeper continues
                         errors.append(f"{run['run_id']}: publish spawn failed: {type(error).__name__}")
@@ -1113,13 +1245,14 @@ class Boom:
     #   id=prog-boom@Boom.reclaim_step,
     #   slice_labels=opc-boom,opc-engine,
     #   kind=ast,
-    #   comment=The off-keeper reclaim: path-confines every candidate strictly inside the view-summaries and boom-research roots, and for an idle non-standing account writes and fsyncs its permanent questions/<record_id>.json BEFORE unlinking confined bodies and deleting the account + reclaim rows (a failed question write keeps everything); scratch/blob/cut/gathering paths are removed idempotently and an outside path is refused without touching the file.,
+    #   comment=The off-keeper reclaim: path-confines every candidate strictly inside the view-summaries and boom-research roots, and for an idle non-standing account re-verifies idleness (past the idle window measured no earlier than the sweep's queued_at, no active run, no live waiter), writes and fsyncs its permanent questions/<record_id>.json, re-checks the account version and idleness so a concurrent touch or new run drops the claim, THEN unlinks confined bodies and deletes the account only through one CAS (version + idle cutoff + NOT EXISTS active run) guarded DELETE (a failed question write keeps everything); scratch/blob/cut/gathering paths are removed idempotently and an outside path is refused without touching the file.,
     # ]
     def reclaim_step(self, *, limit: int = 32, budget_s: float = 10.0, root: Path | None = None,
                      scratch: Path | None = None, now: float | None = None) -> dict:
         """Off-keeper disk reclamation, question durability first, strictly confined to the two content roots."""
         self.require_migrated()
         ts = float(self.clock() if now is None else now)
+        current_boot = self._current_boot_id()
         conf_root = Path(root or self._resolved_root()).resolve()
         conf_scratch = Path(scratch or self._resolved_scratch()).resolve()
         started = time.monotonic()
@@ -1155,6 +1288,12 @@ class Boom:
                     errors.append(f"refused standing account {account['program_uuid']}/{account['account_key']}")
                     self._drop_reclaim(item["path"])
                     continue
+                # Idleness is never measured from a clock running behind the sweep that established it.
+                idle_ref = max(ts, float(item["queued_at"] or ts))
+                if not self._account_idle_eligible(account, idle_ref, current_boot):
+                    self._drop_reclaim(item["path"])
+                    continue
+                expected_version = account["version"]
                 record_id = account["record_id"] or account["published_run_id"] or item["record_id"]
                 if record_id:
                     question_path = conf_root / account["program_uuid"] / "questions" / f"{record_id}.json"
@@ -1164,6 +1303,11 @@ class Boom:
                         except OSError as error:
                             errors.append(f"question write failed for {record_id}: {type(error).__name__}: {error}")
                             continue
+                fresh = self._fetch_account(account["program_uuid"], account["account_key"])
+                if (fresh is None or fresh["is_standing"] == 1 or fresh["version"] != expected_version
+                        or not self._account_idle_eligible(fresh, idle_ref, current_boot)):
+                    self._drop_reclaim(item["path"])
+                    continue
                 blocked = False
                 for column in ("body_path", "cut_path"):
                     value = account[column]
@@ -1185,12 +1329,22 @@ class Boom:
                         errors.append(f"unlink failed for {value}: {type(error).__name__}: {error}")
                 if blocked:
                     continue
+                cutoff = idle_ref - IDLE_SWEEP_SECONDS
                 with self.store.write("prog") as tx:
-                    tx.execute(
-                        "DELETE FROM prog_boom_accounts WHERE program_uuid=? AND account_key=? AND is_standing=0",
-                        (account["program_uuid"], account["account_key"]))
+                    cursor = tx.execute(
+                        "DELETE FROM prog_boom_accounts "
+                        "WHERE program_uuid=? AND account_key=? AND is_standing=0 AND version=? "
+                        "AND COALESCE(last_used_at, published_at, last_attempt_at, 0) <= ? "
+                        "AND NOT EXISTS ("
+                        "  SELECT 1 FROM prog_boom_runs r "
+                        "  WHERE r.program_uuid=prog_boom_accounts.program_uuid "
+                        "    AND r.account_key=prog_boom_accounts.account_key "
+                        "    AND r.state NOT IN ('ready','failed','cancelled')"
+                        ")",
+                        (account["program_uuid"], account["account_key"], expected_version, cutoff))
                     tx.execute("DELETE FROM prog_boom_reclaim WHERE path=?", (item["path"],))
-                reclaimed += 1
+                if cursor.rowcount == 1:
+                    reclaimed += 1
                 continue
             path = Path(item["path"])
             if not confined(path):
@@ -1293,6 +1447,51 @@ class Boom:
     def _drop_reclaim(self, path: str) -> None:
         with self.store.write("prog") as tx:
             tx.execute("DELETE FROM prog_boom_reclaim WHERE path=?", (path,))
+
+    def _account_idle_eligible(self, account: Mapping[str, Any], ts: float,
+                               current_boot: str | None) -> bool:
+        """Whether one account is still provably idle: non-standing, past the idle window (``ts`` is the idleness
+        reference, never earlier than the sweep's enqueue), no active run, no live waiter (dead waiter witnesses are
+        pruned here)."""
+        if account["is_standing"] != 0:
+            return False
+        last_activity = account["last_used_at"]
+        if last_activity is None:
+            last_activity = account["published_at"]
+        if last_activity is None:
+            last_activity = account["last_attempt_at"]
+        if last_activity is None:
+            last_activity = 0.0
+        if float(last_activity) > ts - IDLE_SWEEP_SECONDS:
+            return False
+        if self.store.read(
+                "SELECT 1 FROM prog_boom_runs WHERE program_uuid=? AND account_key=? "
+                "AND state NOT IN ('ready','failed','cancelled') LIMIT 1",
+                (account["program_uuid"], account["account_key"])):
+            return False
+        waiters = self.store.read(
+            "SELECT w.* FROM prog_boom_waiters w JOIN prog_boom_runs r ON r.run_id = w.run_id "
+            "WHERE r.program_uuid = ? AND r.account_key = ?",
+            (account["program_uuid"], account["account_key"]))
+        dead: list[dict] = []
+        live = False
+        for waiter in waiters:
+            waiter_row = dict(waiter)
+            match = witness_matches(
+                {"pid": waiter_row["pid"], "start_ticks": waiter_row["start_token"],
+                 "boot_id": waiter_row["boot_id"]}, current_boot_id=current_boot)
+            if match is True:
+                live = True
+            else:
+                dead.append(waiter_row)
+        if dead:
+            with self.store.write("prog") as tx:
+                for waiter_row in dead:
+                    tx.execute(
+                        "DELETE FROM prog_boom_waiters WHERE run_id=? AND pid=? AND start_token=? AND boot_id=?",
+                        (waiter_row["run_id"], waiter_row["pid"], waiter_row["start_token"],
+                         waiter_row["boot_id"]))
+        return not live
 
     @staticmethod
     def _question_ready(question_path: Path) -> bool:
