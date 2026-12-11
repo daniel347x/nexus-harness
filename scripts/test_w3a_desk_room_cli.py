@@ -495,7 +495,7 @@ def test_cli_decide_applied_exit_5_prints_effective_rev(tmp_path, monkeypatch, c
                       "data": {"backend_unreachable": unreachable}}
             assert oc_room.exit_code(answer) == (5 if unreachable else 1)
         assert oc_room.exit_code({"ok": False, "error": {"code": "invalid_argument"}, "data": {}}) == 2
-        assert oc_room.exit_code({"ok": False, "error": {"code": "conflict"}, "data": {}}) == 1
+        assert oc_room.exit_code({"ok": False, "error": {"code": "conflict"}, "data": {}}, verb="decide") == 1
         assert oc_room.exit_code({"ok": True, "error": None, "data": {}}) == 0
         cli(["decide", "applied", decision, "--rev", "not a revision", "--session", w.sid], 2)
 
