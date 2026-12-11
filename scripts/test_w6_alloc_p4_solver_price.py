@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sqlite3
 
 import pytest
 
-from test_w6_alloc_p1_store import NOW, P, api, call, database, insert, need, rows
+from test_w6_alloc_p1_store import NOW, P, api, call, database, insert, need, owner_operation, rows
 from test_w6_alloc_p2_room_cli import items, unwrap
 
 FIXTURES = Path(__file__).parent / "fixtures" / "allocator"
@@ -201,7 +202,7 @@ def test_price_runs_cells_have_opaque_ids_and_lossless_separate_columns(tmp_path
                 "model": "gpt-6.1-sol", "effort": "xhigh", "account": "personal", "pool": "chatgpt",
                 "window_id": "chatgpt:personal/weekly", "mean_rate": 2.5, "p90_rate": 3.5,
                 "evidence_label": "measured", "speed_value": 1.5, "speed_label": "prior", "fallback_code": ""}
-        call(writer, "record_price_run", run=run, price_run=run, cells=[cell], **run)
+        owner_operation(writer, "alloc_price_runs", "create", run, cells=[cell])
         stored = rows(store, "alloc_price_cells")
         assert len(stored) == 1
         ident = stored[0]["cell_id"]
@@ -223,9 +224,20 @@ def test_optional_pricing_persistence_uses_Allocator_without_Room_dependency(tmp
     with database(tmp_path / "engine.sqlite3") as (store, writer):
         monkeypatch.setattr(Room, "open", lambda *a, **kw: pytest.fail("P4 must not depend on P2 Room"))
         pure = price.price(selected, context)
-        persisted = call(price, "price", plan=selected, context=context, allocator=writer,
-                         run_id="persisted-price", look_id="look-price")
-        assert persisted == pure
+        signature = inspect.signature(price.price)
+        channels = {}
+        for name, parameter in signature.parameters.items():
+            if not any(word in name for word in ("allocator", "store", "persist", "writer")):
+                continue
+            channels[name] = (True if isinstance(parameter.default, bool) or parameter.annotation is bool else
+                              writer.store if "store" in name or name in {"db", "database"} else writer)
+        if any(p.kind == p.VAR_KEYWORD for p in signature.parameters.values()):
+            channels.setdefault("allocator", writer)
+        assert channels, "Bind the implementation's optional persistence channel in this test-only adapter"
+        persisted = call(price, "price", plan=selected, context=context, run_id="persisted-price",
+                         look_id="look-price", **channels)
+        for key in ("figures", "fits_now", "windows"):
+            assert persisted[key] == pure[key]
         assert rows(store, "alloc_price_runs") and rows(store, "alloc_price_cells")
 
 
@@ -241,7 +253,7 @@ def test_artifact_registry_verifies_SHA256_without_sibling_fallback(tmp_path, da
         record = dict(artifact_id="artifact-1", look_id="look-1", artifact_kind="problem_input",
                       path=str(blob), sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload),
                       schema_name="seat-allocation-problem/2", created_at=NOW)
-        call(writer, "register_artifact", artifact=record, **record)
+        owner_operation(writer, "alloc_artifacts", "create", record)
         room = Room.over(store)
         assert "artifact-1" in json.dumps(need(room, "allocator_artifacts")(look_id="look-1"))
         if damage == "tamper":

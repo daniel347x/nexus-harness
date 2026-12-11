@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import pickle
 import select
 import signal
 import sqlite3
@@ -26,7 +27,7 @@ import pytest
 
 from test_w6_alloc_p1_store import (
     NOW, P, Q, R, api, call, checkpoint, commit, database, fingerprint, hold,
-    insert, live_mail, need, queue, rows,
+    insert, live_mail, need, owner_operation, queue, rows,
 )
 from test_w6_alloc_p2_room_cli import cli, items, unwrap
 from test_w6_alloc_p4_solver_price import typed_keys
@@ -103,8 +104,32 @@ def seed(path, kind="steer"):
 def state_from_room(store):
     from engine.room import Room
     value = unwrap(need(Room.over(store), "allocator_loop_state")())
-    # The public question may wrap the compatibility projection as "state".
-    return value.get("state", value)
+    # Only Room method signatures are fixed, not this question's inner
+    # projection shape. Normalize the typed row or compatibility envelope in
+    # the fixture, without inventing any persisted state or falling back to a
+    # legacy file.
+    value = value.get("state", value)
+    if "mode" in value and isinstance(value.get("programs"), dict):
+        return value
+    look = value.get("look_state", value.get("look", value))
+    if isinstance(look, list):
+        look = next(row for row in look if row.get("scope") == "*")
+    result = dict(value)
+    for source, target in (("loop_mode", "mode"), ("loop_frozen", "frozen"),
+                           ("last_look_id", "last_look_id"), ("look_at", "last_look_at")):
+        if source in look:
+            result[target] = look[source]
+    result["acting_on"] = look.get("acting_on", json.loads(look.get("acting_on_json", "[]")))
+    result["spend_cursor"] = {
+        "at": look.get("spend_cursor_at"), "started_at": look.get("spend_started_at"),
+        "seen": look.get("spend_seen", json.loads(look.get("spend_seen_json", "{}")))}
+    programs = value.get("programs", value.get("queue", {}))
+    if isinstance(programs, list):
+        programs = {p.get("queue_key", p.get("program")): p for p in programs}
+    result["programs"] = {
+        key: {**row, **{k.removesuffix("_json"): json.loads(v) for k, v in row.items()
+                        if k.endswith("_json") and isinstance(v, str)}} for key, row in programs.items()}
+    return result
 
 
 def child_command(directory, kind, fault, *, now=NOW, counterfactual=""):
@@ -167,7 +192,7 @@ def test_a_real_post_commit_process_death_retries_without_mail_or_policy_duplica
     first = from_disk(tmp_path, "SELECT * FROM alloc_program_policy")
     assert len(from_disk(tmp_path, "SELECT * FROM msg_messages")) == 1
     assert len(from_disk(tmp_path, "SELECT * FROM alloc_actuations WHERE kind='steer'")) == 1
-    run_child(tmp_path)
+    run_child(tmp_path, kind="retry-directive")
     assert len(from_disk(tmp_path, "SELECT * FROM msg_messages")) == 1
     assert from_disk(tmp_path, "SELECT * FROM alloc_program_policy") == first
     assert len(from_disk(tmp_path, "SELECT * FROM alloc_actuations WHERE kind='steer'")) == 1
@@ -353,20 +378,35 @@ def test_f_solver_race_is_checked_at_production_commit_inside_BEGIN_IMMEDIATE(tm
             result = original(*args, **kwargs)
             with Store.open(tmp_path / "engine.sqlite3") as other:
                 if race == "first hold":
-                    hold(other)
+                    owner_operation(api().Allocator(other), "alloc_holds", "create", {
+                        "hold_id": "concurrent-hold", "queue_key": P, "program": P, "owner_kind": "dan",
+                        "held_at": NOW, "release_kind": "manual", "state": "active", "version": 1,
+                        "reason_text": "Dan holds this program.",
+                        "updated_at": NOW, "updated_by": "fixture"})
                 elif race == "Conductor handoff":
                     with other.write("meta") as tx:
                         tx.execute("UPDATE meta_programs SET conductor='ses_new' WHERE handle=?", (P,))
                         tx.execute("UPDATE meta_tenures SET state='handed_over',until=? WHERE program=?", (NOW, P))
                 else:
-                    sql = {
-                        "queue edit": "UPDATE alloc_queue SET version=version+1,note='New Dan instruction'",
-                        "ladder deletion": "DELETE FROM alloc_ladders WHERE ladder_id='ladder'",
-                        "rung edit": "UPDATE alloc_ladder_rungs SET banned=1 WHERE ladder_id='ladder'",
-                        "budget withdrawal": "UPDATE alloc_look_state SET openrouter_dollars_a_day=0 WHERE scope='*'",
-                    }[race]
-                    with other.write("alloc") as tx:
-                        tx.execute(sql)
+                    owner = api().Allocator(other)
+                    if race == "queue edit":
+                        entry = rows(other, "alloc_queue")[0]
+                        owner_operation(owner, "alloc_queue", "set", {**entry, "note": "New Dan instruction"},
+                                        expected_version=entry["version"])
+                    elif race == "budget withdrawal":
+                        look = rows(other, "alloc_look_state", "WHERE scope='*'")[0]
+                        owner_operation(owner, "alloc_look_state", "set",
+                                        {"scope": "*", "openrouter_dollars_a_day": 0})
+                    else:
+                        ladder = rows(other, "alloc_ladders", "WHERE ladder_id='ladder'")[0]
+                        if race == "ladder deletion":
+                            owner_operation(owner, "alloc_ladders", "remove", ladder,
+                                            expected_version=ladder["version"])
+                        else:
+                            rungs = rows(other, "alloc_ladder_rungs", "WHERE ladder_id='ladder'")
+                            rungs[0]["banned"] = 1
+                            owner_operation(owner, "alloc_ladders", "set", ladder, rungs=rungs,
+                                            expected_version=ladder["version"])
             happened.append(True)
             return result
         monkeypatch.setattr(loop, "decide", during_solve)
@@ -498,10 +538,14 @@ def test_protection_removed_idempotency_counterexample_duplicates_real_outbox_ef
         queue(store)
         writer.mail = live_mail(store)
         commit(writer)
-        # Removing the semantic identity barrier makes an identical intended
-        # steer a fresh operation; both Mail rows are real, not mock counts.
-        commit(writer, ident="unguarded-retry")
-        assert len(rows(store, "msg_messages")) == 2
+        # Remove the persisted semantic identity barrier, not the input key.
+        # Mail's own key still deduplicates, but the same intended act bumps
+        # policy again: Mail idempotence alone cannot protect the transaction.
+        with store.write("alloc") as tx:
+            tx.execute("DELETE FROM alloc_actuations")
+            tx.execute("DELETE FROM alloc_directives")
+        commit(writer)
+        assert len(rows(store, "msg_messages")) == 1
         assert rows(store, "alloc_program_policy")[0]["version"] == 2
 
 
@@ -528,10 +572,16 @@ def _driver(directory, kind, fault, now, counterfactual):
     import oc_allocator_loop as loop
     from engine.store import Store
     directory, now = Path(directory), float(now)
-    source_kind = "steer" if kind == "undo" else kind
+    source_kind = "steer" if kind in ("undo", "retry-directive") else kind
     f, fallback_state = look_inputs(source_kind, now)
     with Store.open(directory / "engine.sqlite3") as store:
         writer = api().Allocator(store, mail=live_mail(store))
+        if kind == "retry-directive":
+            with (directory / "directive-input.pickle").open("rb") as source:
+                positional, named = pickle.load(source)
+            result = need(writer, "commit_directive_and_notify")(*positional, **named)
+            assert len(result) == 4
+            return
         state = state_from_room(store)
         # Compatibility projection is still allocator state, not a new authority.
         assert isinstance(state.get("programs"), dict)
@@ -589,6 +639,15 @@ def _driver(directory, kind, fault, now, counterfactual):
                             tx.execute("UPDATE alloc_look_state SET spend_cursor_at=?,spend_seen_json=? WHERE scope='*'",
                                        (now, json.dumps({"already-charged": NOW-1000, "late-priced": NOW-1800})))
                     os._exit(9)
+                if fault == "after-directive":
+                    # Capture the actual production call before it commits;
+                    # a fresh interpreter retries these exact semantic bytes.
+                    named = {k: v for k, v in kwargs.items() if k not in {"mail", "tx", "store"}
+                             and v is not getattr(api(), "UNSET", None)}
+                    with (directory / "directive-input.pickle").open("wb") as out:
+                        pickle.dump((args, named), out)
+                        out.flush()
+                        os.fsync(out.fileno())
                 result = original(self, *args, **kwargs)
                 if fault == "after-child":
                     deadline = time.monotonic() + 15

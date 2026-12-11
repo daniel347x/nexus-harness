@@ -270,6 +270,48 @@ def test_import_dry_run_idempotence_anti_clobber_and_field_map(tmp_path):
         assert "skipped_newer_in_db" in json.dumps(report)
 
 
+@pytest.mark.parametrize("klass,care,expected_class,expected_care,warned", [
+    ("ordinary", "flexible", "important", "flexible", False),
+    ("not a class", "open", "important", "open", True),
+    ("critical", "", "critical", "flexible", False),
+    ("background", " CAREFUL ", "background", "careful", False),
+    ("important", " New Care ", "important", "new care", True),
+])
+def test_import_class_coercion_and_care_preservation_are_not_the_same_rule(
+        tmp_path, klass, care, expected_class, expected_care, warned):
+    _, l, c = legacy_files(tmp_path)
+    note = ("```yaml\nallocator_queue:\n"
+            f"  - program: \"{P}\"\n    class: {json.dumps(klass)}\n    care: {json.dumps(care)}\n```\n")
+    with database(tmp_path / "engine.sqlite3", old=True) as (store, _):
+        report = import_notes(store, note, l.read_text(), c, dry_run=False)
+        assert not report.get("errors"), report
+        row = rows(store, "alloc_queue")[0]
+        assert (row["class"], row["care"], row["state"]) == (expected_class, expected_care, "active")
+        if warned:
+            assert report.get("warnings"), "Unknown class or care must remain visible as an importer warning"
+
+
+@pytest.mark.parametrize("release,kind", [
+    ("dan", "manual"), ("resume", "resume"),
+    (f"sealed {Q} {R}", "sealed"), ("at 2026-12-12T00:00:00Z", "at"),
+])
+def test_import_release_rules_are_typed_and_blockers_are_normalized(tmp_path, release, kind):
+    _, l, c = legacy_files(tmp_path)
+    note = (f'```yaml\nallocator_queue:\n  - program: "{P}"\n'
+            f'    hold: "Wait for the named event."\n    release: "{release}"\n'
+            '    held_at: "2026-12-11T00:00:00Z"\n```\n')
+    with database(tmp_path / "engine.sqlite3", old=True) as (store, _):
+        report = import_notes(store, note, l.read_text(), c, dry_run=False)
+        assert not report.get("errors"), report
+        row = rows(store, "alloc_holds")[0]
+        assert row["release_kind"] == kind
+        assert (row["release_at"] is not None) is (kind == "at")
+        if kind == "manual":
+            assert row["owner_kind"] == "dan"
+        if kind == "sealed":
+            assert {r["blocker_program"] for r in rows(store, "alloc_hold_blockers")} == {Q, R}
+
+
 @pytest.mark.parametrize("broken", [
     "```yaml\nallocator_queue: [broken\n```",
     '```yaml\nallocator_queue:\n  - program: "[ap:PROG01]"\nspikes:\n'

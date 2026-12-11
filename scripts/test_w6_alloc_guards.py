@@ -62,6 +62,9 @@ LEGACY_FILES = {"actions.sqlite3", "state.json", "statements.json", "settings.js
 FILE_IO = {"open", "read_text", "read_bytes", "write_text", "write_bytes", "load", "dump",
            "connect", "read_json", "atomic_json"}
 INSPECTIONS = {"startswith", "endswith", "rsplit", "split", "index", "find", "removesuffix"}
+UNAMBIGUOUS_WRITES = WRITER_METHODS - {"set_policy", "record_look", "reconcile_step", "prune_step"}
+STEADY_READERS = {"oc_posture.py", "oc_seat_posture.py", "oc_allocator_loop.py", "oc_allocator_cockpit.py",
+                  "engine/seats/policy.py", "engine/switchboard/admission.py"}
 WRITE_SQL = re.compile(
     r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM|"
     r"CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX|TRIGGER|VIEW)(?:\s+IF\s+NOT\s+EXISTS)?)\s+[\"`[]?(?:\w+\.)?alloc_\w+",
@@ -115,6 +118,27 @@ def allocator_path(path):
             name.startswith(("oc_allocator", "allocator_")) or path.startswith("allocator_stability/"))
 
 
+def solver_label_names(scope):
+    """Track names obtained from LP labels, not unrelated ladder-name locals."""
+    tainted = set()
+    def label(node):
+        return any(isinstance(n, ast.Attribute) and n.attr in {"name", "names"} or
+                   isinstance(n, ast.Name) and n.id in tainted for n in ast.walk(node))
+    for _ in range(3):
+        for node in ast.walk(scope):
+            if isinstance(node, (ast.For, ast.comprehension)) and label(node.iter):
+                target = node.target
+                # enumerate(model.names) gives (index, label), not two labels.
+                if isinstance(target, (ast.Tuple, ast.List)):
+                    target = target.elts[-1]
+                tainted.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+            if isinstance(node, ast.Assign) and label(node.value):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        tainted.add(target.id)
+    return tainted
+
+
 def imports(tree, path, available):
     module = path.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
     package = module.split(".")[:-1] if not path.endswith("/__init__.py") else module.split(".")
@@ -156,6 +180,15 @@ def scan(sources, crunch=None):
         def resolved(name):
             first, dot, rest = name.partition(".")
             return aliases.get(first, first) + (dot + rest if dot else "")
+        owners = {}
+        for scope in ast.walk(tree):
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for member in ast.walk(scope):
+                    owners[member] = scope
+        label_scopes = {scope: solver_label_names(scope) for scope in set(owners.values())}
+        allocator_instances = {
+            name for name, value in assignments.items() if isinstance(value, ast.Call) and
+            resolved(dotted(value.func)).startswith("engine.alloc.Allocator")}
         def add(code, node):
             findings.add(Finding(code, path, node.lineno))
         migration = path == MIGRATOR
@@ -181,6 +214,8 @@ def scan(sources, crunch=None):
                 args = set().union(*(constants(a, assignments) for a in node.args)) if node.args else set()
                 if leaf == "parse_steer":
                     add("prose inverse", node)
+                if path in STEADY_READERS and leaf in {"import_w6", "import_legacy"}:
+                    add("steady migration fallback", node)
                 if not migration and (leaf in PARSER_NAMES or leaf == "extract_yaml_block" and "seat_ladders" in args):
                     add("legacy parser", node)
                 if not migration and alloc and leaf in FILE_IO:
@@ -196,14 +231,16 @@ def scan(sources, crunch=None):
                 if alloc and not migration and path != "engine/alloc/models.py":
                     if leaf in {"endswith", "rstrip"} and "%" in args:
                         add("string cap", node)
-                    if leaf in {"fullmatch", "match", "search", "compile"} and any(
-                            "([hd])" in a and "\\d+" in a or "([dh])" in a and "\\d+" in a for a in args):
+                    if (Path(path).name.startswith(("oc_allocator", "allocator_")) and
+                            leaf in {"fullmatch", "match", "search", "compile"} and any(
+                            "([hd])" in a and "\\d+" in a or "([dh])" in a and "\\d+" in a for a in args)):
                         add("string lookback", node)
                 if path == "oc_allocator_plan.py":
                     inspected = node.func.value if isinstance(node.func, ast.Attribute) else None
                     text = ast.unparse(inspected) if inspected is not None else ""
                     if leaf in INSPECTIONS and (".name" in text or
-                                                isinstance(inspected, ast.Name) and inspected.id in {"name", "label"}):
+                            isinstance(inspected, ast.Name) and
+                            inspected.id in label_scopes.get(owners.get(node), set())):
                         add("solver label inspection", node)
                 if any("json_extract" in a.lower() and "alloc_" in a.lower() for a in args):
                     add("SQL JSON selection", node)
@@ -212,7 +249,11 @@ def scan(sources, crunch=None):
                         add("foreign allocator writer", node)
                     if leaf == "write" and "alloc" in args:
                         add("foreign allocator writer", node)
-                    if leaf in WRITER_METHODS and path not in ROUTES:
+                    receiver = raw.partition(".")[0]
+                    allocator_call = (leaf in UNAMBIGUOUS_WRITES or
+                                      name.startswith("engine.alloc.") or receiver in allocator_instances or
+                                      receiver in {"writer", "allocator", "alloc"})
+                    if leaf in WRITER_METHODS and allocator_call and path not in ROUTES:
                         add("unregistered allocator route", node)
                 if path == "oc_allocator_loop.py" and leaf == "write_policy":
                     # Undo currently lives inside main, not a top-level undo().
@@ -221,7 +262,8 @@ def scan(sources, crunch=None):
                         add("atomic route bypass", node)
             if path == "oc_allocator_plan.py" and isinstance(node, ast.Compare):
                 expr = ast.unparse(node)
-                if ".name" in expr or any(isinstance(n, ast.Name) and n.id in {"name", "label"}
+                if ".name" in expr or any(isinstance(n, ast.Name) and
+                                         n.id in label_scopes.get(owners.get(node), set())
                                          for n in ast.walk(node)):
                     add("solver label inspection", node)
     if crunch is not None and "seat_ladders" in json.loads(crunch):
@@ -262,9 +304,9 @@ def test_independent_route_manifest_covers_every_declared_production_boundary():
     closure = reachable(graph, ROUTES)
     assert "engine/alloc/store.py" in closure
     assert "engine/room.py" in closure
-    assert "engine/alloc/migrate.py" not in reachable(graph, {
-        "oc_posture.py", "oc_seat_posture.py", "oc_allocator_loop.py",
-        "oc_allocator_cockpit.py", "engine/seats/policy.py", "engine/switchboard/admission.py"})
+    # Deferred CLI imports are graph edges too. Do not call a lazy public
+    # re-export a steady-state parser execution merely because it is reachable.
+    assert not [f for f in findings if f.code == "steady migration fallback"]
     assert not [f for f in findings if f.code in {
         "foreign allocator writer", "unregistered allocator route", "atomic route bypass"}]
 
@@ -295,6 +337,7 @@ PLANTED = [
     ("new_side_door.py", "tx.execute('UPDATE alloc_queue SET state=?', ('active',))\n", "foreign allocator writer"),
     ("new_side_door.py", "store.write('alloc')\n", "foreign allocator writer"),
     ("new_side_door.py", "writer.commit_look_checkpoint(look_id='lost')\n", "unregistered allocator route"),
+    ("oc_posture.py", "import_w6(store, dry_run=False)\n", "steady migration fallback"),
     ("engine/alloc/store.py", "def set_policy_and_notify(self):\n    return self.set_policy()\n",
      "atomic route bypass"),
     ("oc_allocator_loop.py", "def main(args):\n    if args.verb == 'undo':\n        write_policy(program, change)\n",
@@ -341,6 +384,8 @@ def test_one_time_import_and_one_way_debug_prose_are_not_falsely_banned():
                   "Path('state.json').read_text()\nparse_queue(note)\npath.with_suffix('.problem.json')\n",
         "oc_allocator_plan.py": "def diagnostic(row):\n    return {'name': row.name}\n",
         "unrelated_subsystem.py": "from pathlib import Path\nPath('state.json').read_text()\n",
+        "engine/meta/index.py": "def prune(store):\n    return prune_step(store)\n",
+        "oc_meta.py": "import re\nre.fullmatch(r'(\\d+)\\s*([dh])', value)\n",
         "engine/alloc/store.py": "def set_policy_and_notify(self):\n"
                                 "    return self.commit_directive_and_notify()\n",
     }

@@ -139,10 +139,16 @@ def ladder(store, ident, scope_kind, scope_key, agent, *, company=None, no_chine
 
 def resolved_ladder(room, **kwargs):
     """The envelope may expose a mapping or normalized resolved records."""
-    data = unwrap(need(room, "allocator_ladders")(resolved=True, **kwargs))
-    if isinstance(data, dict) and "ladders" in data:
-        return data["ladders"]
-    return data
+    return unwrap(need(room, "allocator_ladders")(resolved=True, **kwargs))
+
+
+def named_values(value, key):
+    if isinstance(value, dict):
+        return ([value[key]] if key in value else []) + [
+            result for nested in value.values() for result in named_values(nested, key)]
+    if isinstance(value, list):
+        return [result for nested in value for result in named_values(nested, key)]
+    return []
 
 
 def test_boom_overlay_is_caller_scoped_and_preserves_company_roles_rules_and_cash(tmp_path):
@@ -157,7 +163,8 @@ def test_boom_overlay_is_caller_scoped_and_preserves_company_roles_rules_and_cas
         assert "ds41go-flash" in json.dumps(boom)
         assert "grok47sub-xhigh" in json.dumps(boom) and "must-not-replace-company" not in json.dumps(boom)
         assert "implementer" in json.dumps(boom) and "quick worker" in json.dumps(boom)
-        assert "no_chinese" in json.dumps(boom) and "true" in json.dumps(boom).lower()
+        assert named_values(boom, "no_chinese") == named_values(ordinary, "no_chinese")
+        assert any(named_values(boom, "no_chinese")), "The company-facing exclusion must remain effective"
         assert "sol61-openrouter" in json.dumps(boom)
         with store.write("alloc") as tx:
             tx.execute("UPDATE alloc_look_state SET openrouter_dollars_a_day=0 WHERE scope='*'")

@@ -35,6 +35,38 @@ loop_mode loop_frozen acting_on_json last_look_id spend_cursor_at spend_started_
 spend_seen_json ladders_revision budget_revision chatgpt_edge_anchor chatgpt_edge_reset_at
 openrouter_dollars_a_day claude_reserve_points_a_day login_stands_json imported_w6_at
 """.split())
+COLUMNS = {
+    "alloc_queue": """queue_key program words note class care state unlined lines_min lines_max lines_fixed
+    audit_level audit_final cap_pool cap_kind cap_value cap_unit start_cmd_json sort_order pinned_until
+    pinned_directive_id stand_since last_steer_at line_change_at start_attempted started_root
+    line_credit_initialized window_ledger_json demand_exposure_json version updated_at updated_by source""",
+    "alloc_holds": """hold_id queue_key program state owner_kind held_at release_kind release_at reason_text
+    released_at released_by version updated_at updated_by""",
+    "alloc_hold_blockers": "hold_id blocker_program",
+    "alloc_spikes": """spike_id label starts_at release_by pace state first_spend_at cancelled_at cancelled_by
+    note version updated_at updated_by""",
+    "alloc_spike_programs": "spike_id program",
+    "alloc_spike_families": "spike_id family",
+    "alloc_ladders": """ladder_id scope_kind scope_key ladder_name roles_json enabled pinned no_chinese version
+    updated_at updated_by source""",
+    "alloc_ladder_rungs": "ladder_id tier ordinal agent model effort account route_pool cash_route_ok banned",
+    "alloc_directives": """directive_id payload_sha256 look_id program verb disposition supersedes_directive_id
+    has_lines lines lines_held_by_dan has_audit_level audit_level has_seats has_closed_families
+    closed_families_json has_wait wait_until wait_reason wait_account why rendered_text created_at created_by""",
+    "alloc_directive_seats": "directive_id role_or_ladder rank_order agent account slot_count",
+    "alloc_actuations": """actuation_id look_id slot kind subject mode submission_state application_state
+    directive_id message_id policy_version line_changed seat_changed credit_at_change_json
+    line_credit_at_change_json started_root pool selected_account target_account decision_kind decision_sequence
+    edge_anchor notice_actuation_id batch_sequence owner_pid owner_start_ticks owner_boot_id child_pid child_pgid
+    child_start_ticks child_boot_id resolution_basis error_code detail_json at""",
+    "alloc_price_runs": "run_id look_id program seed basis_fingerprint schema_version created_at duration_ms",
+    "alloc_price_cells": """cell_id run_id program ladder role agent model effort account pool window_id mean_rate
+    p90_rate evidence_label speed_value speed_label fallback_code""",
+    "alloc_artifacts": "artifact_id look_id artifact_kind path sha256 size_bytes schema_name reclaim_eligible created_at",
+    "alloc_notices": """notice_id look_id scope code state severity subject_program subject_pool subject_seat
+    subject_role signature_sha256 observed_count batch_sequence first_seen_at last_seen_at cleared_at
+    margin_value headline detail_json""",
+}
 EVENTS = frozenset(("alloc." + name) for name in """
 policy_changed look_recorded queue_changed hold_changed spike_changed ladder_changed
 directive_committed actuation_recorded actuation_resolved look_checkpoint_committed
@@ -97,16 +129,98 @@ def call(obj, name, **values):
         hints = typing.get_type_hints(fn)
     except (NameError, TypeError):
         hints = {}
+    def record_value(value, annotation):
+        if isinstance(value, dict) and isinstance(annotation, type) and is_dataclass(annotation):
+            expanded = dict(value)
+            for field, encoded in value.items():
+                if field.endswith("_json") and isinstance(encoded, str):
+                    expanded.setdefault(field.removesuffix("_json"), json.loads(encoded))
+            return annotation(**{f.name: expanded[f.name] for f in fields(annotation) if f.name in expanded})
+        origin = typing.get_origin(annotation)
+        if isinstance(value, (list, tuple)) and origin is not None and typing.get_args(annotation):
+            subtype = typing.get_args(annotation)[0]
+            converted = [record_value(item, subtype) for item in value]
+            return tuple(converted) if isinstance(value, tuple) else converted
+        return value
     for key, value in list(bound.items()):
-        cls = hints.get(key)
-        if isinstance(value, dict) and isinstance(cls, type) and is_dataclass(cls):
-            bound[key] = cls(**{f.name: value[f.name] for f in fields(cls) if f.name in value})
+        bound[key] = record_value(value, hints.get(key))
     selected = bound if variadic else {k: v for k, v in bound.items() if k in parameters}
     try:
         signature.bind(**selected)
     except TypeError as error:
         pytest.fail(f"{name} cannot bind the specified contract payload: {error}")
     return fn(**selected)
+
+
+def owner_operation(writer, table, action, payload, **values):
+    """Bind an unspecified CRUD helper by capability, never by a locked name.
+
+    The Conductor approved this seam in Q&A 8IVWXS. Candidate method bodies
+    and their local callees must reference the target table and a SQL mutation;
+    common semantic names rank candidates but are not required exports. Binding
+    is preflight-only: exactly one owner method is called, never trial writes.
+    """
+    module = importlib.import_module(type(writer).__module__)
+    tree = ast.parse(inspect.getsource(module))
+    definitions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    def closure(name):
+        pending, seen = [name], set()
+        while pending:
+            current = pending.pop()
+            if current in seen or current not in definitions:
+                continue
+            seen.add(current)
+            for node in ast.walk(definitions[current]):
+                if isinstance(node, ast.Call):
+                    leaf = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                        node.func.id if isinstance(node.func, ast.Name) else "")
+                    if leaf in definitions:
+                        pending.append(leaf)
+        return "\n".join(ast.unparse(definitions[n]) for n in seen)
+    row = dict(payload)
+    for key, value in payload.items():
+        if key.endswith("_json") and isinstance(value, str):
+            row.setdefault(key.removesuffix("_json"), json.loads(value))
+    supplied = {**row, "table": table, "entity": table.removeprefix("alloc_"),
+                "row": row, "record": row, "fields": row, "changes": row, "patch": row,
+                "updated_by": "fixture", "source": "dan", "now": NOW, **values}
+    # A record-style price/artifact/ladder helper can use its domain noun.
+    nouns = {"alloc_price_runs": ("run", "price_run"), "alloc_artifacts": ("artifact",),
+             "alloc_queue": ("entry", "queue_entry"), "alloc_holds": ("hold", "hold_record"),
+             "alloc_ladders": ("ladder",), "alloc_look_state": ("state", "loop_state", "settings", "budget")}
+    for noun in nouns.get(table, ()):
+        supplied.setdefault(noun, row)
+    aliases = {"queue_key": ("key", "program"), "ladder_id": ("ident", "id"),
+               "artifact_id": ("ident", "id"), "run_id": ("ident", "id")}
+    for key, names in aliases.items():
+        if key in row:
+            for name in names:
+                supplied.setdefault(name, row[key])
+    words = {"create": ("create", "insert", "add", "record", "register", "save", "put", "set", "upsert"),
+             "set": ("set", "update", "patch", "save", "put", "configure", "upsert"),
+             "remove": ("remove", "delete", "drop")}[action]
+    candidates = []
+    for name, fn in inspect.getmembers(writer, callable):
+        if name.startswith("_") or not any(word in name.lower() for word in words):
+            continue
+        source = closure(name)
+        if table not in source or not any(word in source.upper() for word in ("INSERT", "UPDATE", "DELETE")):
+            continue
+        signature = inspect.signature(fn)
+        variadic = any(p.kind == p.VAR_KEYWORD for p in signature.parameters.values())
+        selected = supplied if variadic else {k: v for k, v in supplied.items() if k in signature.parameters}
+        if "expected_version" in supplied and "expect_version" in signature.parameters:
+            selected["expect_version"] = supplied["expected_version"]
+        try:
+            signature.bind(**selected)
+        except TypeError:
+            continue
+        noun = table.removeprefix("alloc_").removesuffix("s")
+        score = (0 if noun in name.lower() else 1, next(i for i, w in enumerate(words) if w in name.lower()), name)
+        candidates.append((score, name))
+    assert candidates, f"No bindable Allocator-owned {action} operation for {table}; extend only the test binding seam"
+    _, name = min(candidates)
+    return call(writer, name, **supplied)
 
 
 def rows(store, table, where="", args=()):
@@ -210,16 +324,72 @@ def fingerprint(store):
 
 
 def old_decode(row):
-    """W1-F2's _decode look branch with the original validators frozen locally."""
-    out = dict(row)
-    for key in {"closed_families", "role_seats", "extra_seats", "hard_accounts",
-                "closed_routes", "watch_accounts"} & out.keys():
-        out[key] = json.loads(out[key])
-    assert out["scope"] == "*" or out["scope"].startswith("program:[ap:")
-    for key in ("hard_accounts", "watch_accounts"):
-        assert isinstance(out[key], list) and all(isinstance(v, str) and v.strip() for v in out[key])
-    assert isinstance(out["closed_routes"], dict)
-    return out
+    """Execute the original W1-F2 _decode, not a W6 replacement decoder.
+
+    Its look-only dependencies are frozen here as well. The unused policy
+    branch is retained verbatim so additive columns exercise the actual old
+    decoder's branch and JSON-field intersection.
+    """
+    import re
+    class CoverageError(Exception):
+        pass
+    def _strings(value, name, *, allowed=None):
+        if not isinstance(value, (list, tuple, set, frozenset)) or any(
+                not isinstance(v, str) or not v.strip() for v in value):
+            raise ValueError(f"{name} must be a list of nonempty strings")
+        out = sorted(set(value))
+        if allowed is not None and set(out) - allowed:
+            raise ValueError(f"{name} has unknown values: {', '.join(sorted(set(out) - allowed))}")
+        return out
+    def canonical_program(program):
+        text = str(program or "").strip().removeprefix("program:")
+        match = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]|([A-Za-z0-9]+)", text, re.I)
+        if not match:
+            raise ValueError("expected a program AP handle")
+        return f"[ap:{(match[1] or match[2]).upper()}]"
+    def _scope(value):
+        return "*" if value == "*" else "program:" + canonical_program(value)
+    def _routes(value):
+        if not isinstance(value, dict) or any(not isinstance(k, str) or not k.strip() for k in value):
+            raise ValueError("closed_routes must be an account mapping")
+        json.dumps(value, allow_nan=False)
+        return value
+    JSON_FIELDS = frozenset(("closed_families", "role_seats", "extra_seats", "hard_accounts",
+                             "closed_routes", "watch_accounts"))
+    STATES = frozenset(("active", "paused", "stopped", "halted"))
+    SOURCES = frozenset(("allocator_loop", "allocator_seat", "manager", "dan", "seed"))
+    FAMILIES = frozenset(("claude", "chatgpt", "grok", "kimi", "glm", "go", "ollama", "cmdcode",
+                          "opendesign", "neon", "openrouter"))
+    def _seats(value):
+        if not isinstance(value, dict) or any(
+                not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+                for k, v in value.items()):
+            raise ValueError("role_seats must map role names to seat names")
+        return {" ".join(k.lower().split()): v for k, v in value.items()}
+    # Verbatim _decode from the pinned scripts/engine/alloc/store.py.
+    def _decode(row):
+        if row is None:
+            return None
+        out = dict(row)
+        try:
+            for key in JSON_FIELDS & out.keys():
+                out[key] = json.loads(out[key])
+            if "program" in out:
+                canonical_program(out["program"])
+                if out["state"] not in STATES or out["source"] not in SOURCES:
+                    raise ValueError("unknown policy enum")
+                _strings(out["closed_families"], "closed_families", allowed=FAMILIES)
+                _seats(out["role_seats"])
+                _strings(out["extra_seats"], "extra_seats")
+            else:
+                _scope(out["scope"])
+                _strings(out["hard_accounts"], "hard_accounts")
+                _strings(out["watch_accounts"], "watch_accounts")
+                _routes(out["closed_routes"])
+        except (ValueError, TypeError, KeyError) as error:
+            raise CoverageError(f"invalid allocator row: {error}") from error
+        return out
+    return _decode(row)
 
 
 @pytest.mark.parametrize("old", [False, True], ids=["fresh", "W1-F2"])
@@ -230,6 +400,8 @@ def test_all_seventeen_tables_additive_migration_and_old_decoder(tmp_path, old):
         assert actual == TABLES == set(api().ALLOC_TABLES)
         assert set(api().ALLOC_CORE_TABLES) == {"alloc_program_policy", "alloc_look_state"}
         assert LOOK_COLUMNS <= {r["name"] for r in store.read("PRAGMA table_info(alloc_look_state)")}
+        for table, required in COLUMNS.items():
+            assert set(required.split()) <= {r["name"] for r in store.read(f"PRAGMA table_info({table})")}, table
         row = rows(store, "alloc_look_state", "WHERE scope='*'")[0]
         assert (row["imported_w6_at"] is None) is old
         if old:
@@ -370,9 +542,51 @@ def test_partial_unique_indexes_hold_and_effective_directive(tmp_path):
         with pytest.raises(sqlite3.IntegrityError):
             insert(store, "alloc_directives", **directive("second"))
         insert(store, "alloc_directives", **directive("proposal", disposition="proposed"))
-        indexes = rows(store, "sqlite_master", "WHERE type='index' AND sql IS NOT NULL")
-        assert any("WHERE state = 'active'" in r["sql"] or "WHERE state='active'" in r["sql"] for r in indexes)
-        assert any("effective" in r["sql"] and "UNIQUE" in r["sql"].upper() for r in indexes)
+        for table, column in (("alloc_holds", "queue_key"), ("alloc_directives", "program")):
+            indexes = store.read(f"PRAGMA index_list({table})")
+            assert any(r["unique"] and r["partial"] and
+                       [c["name"] for c in store.read(f"PRAGMA index_info({r['name']})")] == [column]
+                       for r in indexes)
+
+
+@pytest.mark.parametrize("kind,release_at", [("at", None), ("manual", NOW), ("resume", NOW), ("sealed", NOW)])
+def test_hold_clock_presence_is_exactly_iff_release_at(tmp_path, kind, release_at):
+    with database(tmp_path / "engine.sqlite3") as (store, _):
+        queue(store)
+        with pytest.raises(sqlite3.IntegrityError):
+            hold(store, release_kind=kind, release_at=release_at)
+
+
+def test_company_facing_tier_and_normalized_seat_constraints(tmp_path):
+    with database(tmp_path / "engine.sqlite3") as (store, _):
+        insert(store, "alloc_ladders", ladder_id="global", scope_kind="global", scope_key="*",
+               ladder_name="implementers", updated_at=NOW, updated_by="fixture", source="dan")
+        for ordinal, tier in enumerate(("preferred", "acceptable", "last_resort", "company_facing")):
+            insert(store, "alloc_ladder_rungs", ladder_id="global", tier=tier, ordinal=ordinal, agent="sol61-xhigh")
+        for patch in ({"tier": "fallback"}, {"ordinal": -1}, {"agent": ""}, {"cash_route_ok": 2}, {"banned": 2}):
+            payload = {"ladder_id": "global", "tier": "preferred", "ordinal": 10, "agent": "another", **patch}
+            with pytest.raises(sqlite3.IntegrityError):
+                insert(store, "alloc_ladder_rungs", **payload)
+        insert(store, "alloc_directives", **directive())
+        insert(store, "alloc_directive_seats", directive_id="directive-1", role_or_ladder="implementers",
+               rank_order=0, agent="sol61-xhigh", slot_count=2)
+        for patch in ({"slot_count": 0}, {"rank_order": -1}, {"agent": ""}, {"role_or_ladder": ""}):
+            payload = {"directive_id": "directive-1", "role_or_ladder": "prompts",
+                       "rank_order": 1, "agent": "another", **patch}
+            with pytest.raises(sqlite3.IntegrityError):
+                insert(store, "alloc_directive_seats", **payload)
+
+
+def ref_instance(cls, kind):
+    """Only kind's contract is fixed; neutral required coordinates are test data."""
+    signature = inspect.signature(cls)
+    values = {"kind": kind}
+    for name, param in signature.parameters.items():
+        if name == "kind" or param.default is not inspect.Parameter.empty:
+            continue
+        annotation = str(param.annotation)
+        values[name] = "" if "str" in annotation and "int" not in annotation else 0
+    return cls(**values)
 
 
 def test_cap_lookback_and_closed_ref_models():
@@ -405,10 +619,22 @@ def test_cap_lookback_and_closed_ref_models():
                               (m.ConstraintRefKind, m.ConstraintRef, expected_rows)):
         assert set(enum.__members__) == names
         for kind in enum:
-            call(m, cls.__name__, kind=kind, program=P, period=0, block="implementers",
-                 seat="sol61-xhigh", account="chatgpt:personal", window_id="window-1", index=0)
+            assert ref_instance(cls, kind).kind is kind
         with pytest.raises(TypeError):
-            call(m, cls.__name__, kind="unregistered", program=P, period=0, index=0)
+            ref_instance(cls, "unregistered")
+
+
+def test_entity_models_are_stdlib_only_frozen_dataclasses():
+    m = api("engine.alloc.models")
+    expected = """Cap Lookback VariableRef ConstraintRef QueueEntry HoldRecord SpikeRecord LadderRecord LadderRung
+    DirectiveRecord DirectiveSeat ActuationRecord PriceRun PriceCell ArtifactRecord NoticeRecord AllocatorReport""".split()
+    for name in expected:
+        cls = getattr(m, name, None)
+        assert is_dataclass(cls) and cls.__dataclass_params__.frozen, name
+    tree = ast.parse(Path(m.__file__).read_text())
+    imports = [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+    imports += [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+    assert not any(name.startswith(("sqlite3", "oc_common", "workflowy", "engine.store")) for name in imports)
 
 
 def test_idempotency_precedes_mail_cas_and_policy_update(tmp_path, monkeypatch):
@@ -545,7 +771,15 @@ def test_prune_preserves_heads_pins_and_effective_rows_and_nulls_predecessors(tm
         with store.write("alloc") as tx:
             tx.execute("UPDATE alloc_look_state SET last_look_id='latest-look' WHERE scope='*'")
         monkeypatch.setattr(Path, "unlink", lambda *a, **kw: pytest.fail("Keeper retention must not unlink files"))
-        call(writer, "prune_step", now=NOW, after=None, limit=50)
+        after = None
+        for _ in range(64):  # Harness ceiling, not a product pass-count requirement.
+            result = call(writer, "prune_step", now=NOW, after=after, limit=50)
+            after = result.get("cursor") if isinstance(result, dict) else getattr(result, "cursor", None)
+            if (not rows(store, "alloc_directives", "WHERE directive_id='old'") and
+                    not rows(store, "alloc_actuations", "WHERE actuation_id='old-act'") and
+                    not rows(store, "alloc_price_runs", "WHERE run_id='obsolete'") and
+                    rows(store, "alloc_artifacts", "WHERE artifact_id='obsolete'")[0]["reclaim_eligible"] == 1):
+                break
         assert {r["directive_id"] for r in rows(store, "alloc_directives")} == {"new", "pinned"}
         assert rows(store, "alloc_directives", "WHERE directive_id='new'")[0]["supersedes_directive_id"] is None
         assert {r["actuation_id"] for r in rows(store, "alloc_actuations")} == {"head"}
@@ -553,3 +787,29 @@ def test_prune_preserves_heads_pins_and_effective_rows_and_nulls_predecessors(tm
         assert {r["artifact_id"]: r["reclaim_eligible"] for r in rows(store, "alloc_artifacts")} == {
             "obsolete": 1, "latest": 0}
         assert not store.read("PRAGMA foreign_key_check")
+
+
+def test_prune_step_is_bounded_and_price_cells_cascade(tmp_path):
+    with database(tmp_path / "engine.sqlite3") as (store, writer):
+        for index in range(61):
+            ident = f"old-run-{index}"
+            insert(store, "alloc_price_runs", run_id=ident, look_id=ident, basis_fingerprint="basis",
+                   created_at=NOW-31*86400)
+            insert(store, "alloc_price_cells", cell_id=f"cell-{index}", run_id=ident, program=P,
+                   ladder="implementers", role="implementer", agent="sol61-xhigh", window_id="weekly",
+                   evidence_label="measured")
+        before = len(rows(store, "alloc_price_runs"))
+        result = call(writer, "prune_step", now=NOW, after=None, limit=50)
+        remaining = len(rows(store, "alloc_price_runs"))
+        assert 0 <= before-remaining <= 50
+        assert len(rows(store, "alloc_price_cells")) == remaining
+        cursor = result.get("cursor") if isinstance(result, dict) else getattr(result, "cursor", None)
+        for _ in range(64):
+            result = call(writer, "prune_step", now=NOW, after=cursor, limit=50)
+            next_count = len(rows(store, "alloc_price_runs"))
+            assert 0 <= remaining-next_count <= 50
+            remaining = next_count
+            cursor = result.get("cursor") if isinstance(result, dict) else getattr(result, "cursor", None)
+            if remaining == 0:
+                break
+        assert remaining == 0 and rows(store, "alloc_price_cells") == []
