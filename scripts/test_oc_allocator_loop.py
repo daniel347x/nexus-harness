@@ -3561,7 +3561,10 @@ def test_login_freeze_after_crash_does_not_recover_old_anchor(fixture, tmp_path,
     fixture["running"]["chatgpt_active"] = target
     _, saved, _ = run_fixture(fixture, tmp_path, state=state)
     assert saved["chatgpt_edge_anchor"] == fixture["now"]
-    assert [args[0] for args in calls] == ["chatgpt_accounts", "steer"]
+    assert [args[0] for args in calls] == ["chatgpt_accounts"]
+    from engine.store import Store
+    with Store.open() as store:   # the crashed switch's ONE covering notice is a typed actuation
+        assert len(store.read("SELECT 1 FROM alloc_actuations WHERE kind='login_notice'")) == 1
 
 
 def test_pool_fixture_three_claude_rooms_fill_in_expiry_order(fixture, monkeypatch):
@@ -3740,10 +3743,11 @@ def test_start_dry_run_first_refusal_and_never_resend(fixture, tmp_path, monkeyp
     state = seeded(fixture)
     state.update(mode="acting", acting_on=["*"])
     calls = []
+    import oc_receipt
+    receipt_line = oc_receipt.format_receipt(oc_receipt.build_receipt("ok", root="[ap:EXAMPL]"))
     def invoke(args, text=None):
         calls.append(args)
-        return {"exit_code": 0, "stdout": json.dumps({"outcome": "started", "root": "[ap:EXAMPL]"}),
-                "stderr": ""}
+        return {"exit_code": 0, "stdout": receipt_line + "\n", "stderr": ""}
     monkeypatch.setattr(loop, "_launch", invoke)
     record, saved, _ = run_fixture(fixture, tmp_path, state=state)
     assert len(calls) == 2

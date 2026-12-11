@@ -3195,7 +3195,7 @@ def reconcile_actions(state, actions):
         if action["kind"] not in {"steer", "start"}:
             if (state["mode"] == "acting" and not state.get("frozen") and
                     action["kind"] == "login_switch" and action["at"] >
-                    max(state.get("last_look_at", 0), state.get("chatgpt_edge_reset_at", 0))
+                    max(state.get("last_look_at") or 0, state.get("chatgpt_edge_reset_at") or 0)
                     and number(action.get("edge_anchor"))):
                 state["chatgpt_edge_anchor"] = action["edge_anchor"]
             continue
@@ -5007,7 +5007,7 @@ def _witnessed_effect(write, *, kind, subject, program, look_id, slot, arguments
         result = {"exit_code": child.returncode, "stdout": stdout or "", "stderr": stderr or "",
                   "error": None, "timed_out": False}
     if kind == "start":
-        root = started_root(result)
+        root = started_root({"result": result})
         write.finish_external_actuation(
             act_row["actuation_id"],
             submission_state="sent" if result.get("exit_code") == 0 else "failed",
