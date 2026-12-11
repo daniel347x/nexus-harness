@@ -6,14 +6,55 @@ them (an empty index), so a read-only view of a store the keeper's Meta step nev
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 import base64
 from typing import Any, Mapping, Sequence
 
-from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep,
+from ..store import (RETENTION_DELETE_LIMIT, RETENTION_EXAMINE_LIMIT, RetentionStep, StoreError,
                      step_retention_delete)
 
 SCHEMA_NAME = "meta.index"
+# Step 11's meta_legs shape: the 21 indexed columns in their existing order (Step 1 plus Steps 2-4) and then the eight
+# landing-projection columns. ``status`` is the ONE landing-status column and carries the closed vocabulary (a legacy
+# free-form value moves to landing_heading_text during the rebuild); the eight projections are NULL until a durable
+# meta_leg_landings row grades the leg, so a leg indexed from a listing has no invented landing truth.
+# The post-cutover freeze (L7WER9 rev 6 §6.2): once prog_meta records the cutover, no writer may touch the eight
+# deprecated W1-F3 cache columns, so a late old-snapshot oc_policy is aborted at the SQLite boundary (sqlite3.
+# IntegrityError) while its accepted Workflowy edit is preserved for --verify. put_program never writes those columns.
+# They are installed by ensure() rather than inside Step 11 because their WHEN clause reads prog_meta: SQLite compiles a
+# trigger body when it fires, so on a store without the program schema (a bare Meta fixture) such a trigger would make
+# every meta_programs write fail. ensure() installs them the moment the gate's table exists and re-checks each call, and
+# the cutover's own apply() applies the program schema before it applies this one, so no gated store is ever unfenced.
+_FREEZE_TRIGGERS = (
+    ("meta_programs_freeze_legacy_policy_upd",
+     "CREATE TRIGGER IF NOT EXISTS meta_programs_freeze_legacy_policy_upd "
+     "BEFORE UPDATE OF stage_config_handle, policy_source, policy_json, policy_revision, policy_as_of "
+     "ON meta_programs "
+     "WHEN EXISTS (SELECT 1 FROM prog_meta WHERE key = 'engine_typed_migrated_at') "
+     "BEGIN SELECT RAISE(ABORT, 'meta_programs legacy policy columns are frozen after engine_typed cutover'); END"),
+    ("meta_programs_freeze_legacy_policy_ins",
+     "CREATE TRIGGER IF NOT EXISTS meta_programs_freeze_legacy_policy_ins "
+     "BEFORE INSERT ON meta_programs "
+     "WHEN (NEW.stage_config_handle IS NOT NULL OR NEW.policy_source IS NOT NULL "
+     "OR NEW.policy_json IS NOT NULL OR NEW.policy_revision IS NOT NULL OR NEW.policy_as_of IS NOT NULL) "
+     "AND EXISTS (SELECT 1 FROM prog_meta WHERE key = 'engine_typed_migrated_at') "
+     "BEGIN SELECT RAISE(ABORT, 'meta_programs legacy policy columns are frozen after engine_typed cutover'); END"),
+)
+_META_LEGS_V11_SQL = (
+    "CREATE TABLE {name}(socket TEXT PRIMARY KEY, program TEXT, line TEXT, leg INTEGER, title TEXT, "
+    "status TEXT NULL CHECK(status IS NULL OR status IN "
+    "('dispatched','running','partial','done','continues','abandoned')), "
+    "heading TEXT, result TEXT, dispatched_at REAL, started_at REAL, landed_at REAL, worker TEXT, read_at REAL, "
+    "node TEXT, marker TEXT, human TEXT, noted REAL, execution_id TEXT, message_uuid TEXT, attributed TEXT, "
+    "note_revision TEXT, "
+    "outcome TEXT NULL CHECK(outcome IS NULL OR outcome IN ('done','partial','continues','failed')), "
+    "landing_source TEXT NULL CHECK(landing_source IS NULL OR landing_source IN "
+    "('typed_api','socket_boundary','legacy_heading')), "
+    "landing_seq INTEGER NULL CHECK(landing_seq IS NULL OR landing_seq >= 1), "
+    "landing_heading_line INTEGER NULL, landing_heading_text TEXT NULL, human_ap TEXT NULL, "
+    "result_execution_id TEXT NULL, result_input_uuid TEXT NULL)"
+)
 SCHEMA = (
     ("CREATE TABLE meta_cursors(feed TEXT PRIMARY KEY, cursor TEXT, store_identity TEXT, at REAL, state TEXT, "
      "since REAL, why TEXT)",
@@ -114,29 +155,165 @@ SCHEMA = (
      "ON meta_program_summaries(kind, is_running DESC, handle ASC)",
      "CREATE INDEX IF NOT EXISTS meta_program_summaries_transition "
      "ON meta_program_summaries(next_transition_at) WHERE next_transition_at IS NOT NULL"),
+    # 11 · W6-Engine-Typed (L7WER9 rev 6 §6.2–§6.4): the typed projection layer. Step 10 is shipped (live stores sit at
+    # version 10) and is never touched; everything new is appended here. meta_programs gains the eight durable-truth
+    # columns and the post-cutover legacy-policy freeze triggers, meta_sessions the seven typed columns plus one-time
+    # has_card1 backfill, meta_legs a copy-drop-copy rebuild that reuses ``status`` for the landing vocabulary, and
+    # meta_cursors the typed bookmark columns beside ONE singleton ``meta_index_meta``. Durable meta_program_truth and
+    # meta_leg_landings stay in meta.records, outside TABLES, so a rebuild never erases company truth or landings.
+    (
+        "ALTER TABLE meta_programs ADD COLUMN sensitivity_class TEXT NOT NULL DEFAULT 'standard' "
+        "CHECK(sensitivity_class IN ('standard', 'company_restricted'))",
+        "ALTER TABLE meta_programs ADD COLUMN job_ap TEXT NULL "
+        "CHECK(job_ap IS NULL OR (substr(job_ap,1,4)='[ap:' AND substr(job_ap,-1,1)=']' AND length(job_ap)>=7))",
+        "ALTER TABLE meta_programs ADD COLUMN card_node_uuid TEXT NULL",
+        "ALTER TABLE meta_programs ADD COLUMN working_notes_uuid TEXT NULL",
+        "ALTER TABLE meta_programs ADD COLUMN skyview_ap TEXT NULL "
+        "CHECK(skyview_ap IS NULL OR (substr(skyview_ap,1,4)='[ap:' AND substr(skyview_ap,-1,1)=']' "
+        "AND length(skyview_ap)>=7))",
+        "ALTER TABLE meta_programs ADD COLUMN brief_ap TEXT NULL "
+        "CHECK(brief_ap IS NULL OR (substr(brief_ap,1,4)='[ap:' AND substr(brief_ap,-1,1)=']' "
+        "AND length(brief_ap)>=7))",
+        "ALTER TABLE meta_programs ADD COLUMN project_map_ap TEXT NULL "
+        "CHECK(project_map_ap IS NULL OR (substr(project_map_ap,1,4)='[ap:' AND substr(project_map_ap,-1,1)=']' "
+        "AND length(project_map_ap)>=7))",
+        "ALTER TABLE meta_programs ADD COLUMN source_commit TEXT NULL",
+        "CREATE INDEX IF NOT EXISTS meta_programs_sensitivity ON meta_programs(sensitivity_class) "
+        "WHERE sensitivity_class = 'company_restricted'",
+        "ALTER TABLE meta_sessions ADD COLUMN has_card1 INTEGER NOT NULL DEFAULT 0 CHECK(has_card1 IN (0, 1))",
+        "ALTER TABLE meta_sessions ADD COLUMN job_root_ap TEXT NULL "
+        "CHECK(job_root_ap IS NULL OR (substr(job_root_ap,1,4)='[ap:' AND substr(job_root_ap,-1,1)=']' "
+        "AND length(job_root_ap)>=7))",
+        "ALTER TABLE meta_sessions ADD COLUMN worktree_path TEXT NULL",
+        "ALTER TABLE meta_sessions ADD COLUMN repo_root TEXT NULL",
+        "ALTER TABLE meta_sessions ADD COLUMN seat_role_id TEXT NULL",
+        "ALTER TABLE meta_sessions ADD COLUMN record_dock_uuid TEXT NULL",
+        "ALTER TABLE meta_sessions ADD COLUMN assignment_purpose TEXT NULL "
+        "CHECK(assignment_purpose IS NULL OR assignment_purpose IN ("
+        "'implementation','support','audit','spec','conductor','manager',"
+        "'helper','research','prose','housekeeping','experiment','other'))",
+        "CREATE INDEX IF NOT EXISTS meta_sessions_has_card1 ON meta_sessions(backend, has_card1) WHERE has_card1 = 0",
+        "CREATE INDEX IF NOT EXISTS meta_sessions_purpose ON meta_sessions(program, assignment_purpose) "
+        "WHERE program IS NOT NULL",
+        # The ONE permitted json_extract in scripts/engine/: a one-time additive backfill of a typed column (A9).
+        "UPDATE meta_sessions SET has_card1 = CASE "
+        "WHEN facts IS NOT NULL AND json_valid(facts) AND json_extract(facts, '$.card1') IS NOT NULL THEN 1 ELSE 0 END",
+        _META_LEGS_V11_SQL.format(name="meta_legs_v11"),
+        "INSERT INTO meta_legs_v11(socket, program, line, leg, title, status, heading, result, dispatched_at, "
+        "started_at, landed_at, worker, read_at, node, marker, human, noted, execution_id, message_uuid, attributed, "
+        "note_revision, outcome, landing_source, landing_seq, landing_heading_line, landing_heading_text, human_ap, "
+        "result_execution_id, result_input_uuid) "
+        "SELECT socket, program, line, leg, title, "
+        "CASE WHEN status IN ('dispatched','running','partial','done','continues','abandoned') THEN status ELSE NULL "
+        "END, heading, result, dispatched_at, started_at, landed_at, worker, read_at, node, marker, human, noted, "
+        "execution_id, message_uuid, attributed, note_revision, NULL, NULL, NULL, NULL, "
+        "CASE WHEN status IS NOT NULL AND status NOT IN "
+        "('dispatched','running','partial','done','continues','abandoned') THEN status ELSE NULL END, "
+        "NULL, NULL, NULL FROM meta_legs",
+        "DROP TABLE meta_legs",
+        _META_LEGS_V11_SQL.format(name="meta_legs"),
+        "INSERT INTO meta_legs SELECT * FROM meta_legs_v11",
+        "DROP TABLE meta_legs_v11",
+        "CREATE INDEX IF NOT EXISTS meta_legs_program ON meta_legs(program)",
+        "ALTER TABLE meta_cursors ADD COLUMN cursor_kind TEXT NOT NULL DEFAULT 'epoch' "
+        "CHECK(cursor_kind IN ('int','float','path','token','json','epoch'))",
+        "ALTER TABLE meta_cursors ADD COLUMN cursor_int INTEGER NULL",
+        "ALTER TABLE meta_cursors ADD COLUMN cursor_path TEXT NULL",
+        "ALTER TABLE meta_cursors ADD COLUMN cursor_offset INTEGER NULL",
+        "CREATE TABLE IF NOT EXISTS meta_index_meta ("
+        "id INTEGER PRIMARY KEY CHECK(id = 1), "
+        "index_identity TEXT NOT NULL, "
+        "schema_rev INTEGER NOT NULL DEFAULT 11, "
+        "sessions_version INTEGER NOT NULL DEFAULT 0, "
+        "listing_programs_rev INTEGER NOT NULL DEFAULT 0, "
+        "listing_sessions_rev INTEGER NOT NULL DEFAULT 0, "
+        "summaries_event_id INTEGER NOT NULL DEFAULT 0, "
+        "summaries_schema_version INTEGER NOT NULL DEFAULT 0, "
+        "summaries_coverage_fingerprint TEXT NULL, "
+        "holds_snapshot_json TEXT NULL "
+        "CHECK(holds_snapshot_json IS NULL OR json_valid(holds_snapshot_json)), "
+        "seatbases_json TEXT NULL CHECK(seatbases_json IS NULL OR json_valid(seatbases_json)), "
+        "updated_at REAL NOT NULL)",
+        # ONE singleton out of the seven fake singleton rows; the JSON arrow operators read the packed W4-E cursor so
+        # index.py keeps json_extract for the has_card1 backfill alone.
+        "INSERT INTO meta_index_meta(id, index_identity, schema_rev, sessions_version, listing_programs_rev, "
+        "listing_sessions_rev, summaries_event_id, summaries_schema_version, summaries_coverage_fingerprint, "
+        "holds_snapshot_json, seatbases_json, updated_at) "
+        "SELECT 1, "
+        "COALESCE((SELECT cursor FROM meta_cursors WHERE feed='index.identity'), lower(hex(randomblob(16)))), 11, "
+        "COALESCE((SELECT CAST(cursor AS INTEGER) FROM meta_cursors WHERE feed='sessions.version'), 0), "
+        "COALESCE((SELECT CAST(cursor AS INTEGER) FROM meta_cursors WHERE feed='listing.programs'), 0), "
+        "COALESCE((SELECT CAST(cursor AS INTEGER) FROM meta_cursors WHERE feed='listing.sessions'), 0), "
+        "COALESCE((SELECT CAST(cursor ->> '$.event_id' AS INTEGER) FROM meta_cursors "
+        "WHERE feed='program_summaries'), 0), "
+        "COALESCE((SELECT CAST(cursor ->> '$.schema_version' AS INTEGER) FROM meta_cursors "
+        "WHERE feed='program_summaries'), 0), "
+        "(SELECT cursor ->> '$.coverage_fingerprint' FROM meta_cursors WHERE feed='program_summaries'), "
+        "(SELECT cursor FROM meta_cursors WHERE feed='holds'), "
+        "(SELECT cursor FROM meta_cursors WHERE feed='seatbases'), "
+        "CAST(strftime('%s','now') AS REAL) "
+        "WHERE NOT EXISTS (SELECT 1 FROM meta_index_meta WHERE id = 1)",
+        "DELETE FROM meta_cursors WHERE feed IN ('sessions.version','index.identity','listing.programs',"
+        "'listing.sessions','holds','seatbases','program_summaries')",
+    ),
 )
-VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
-IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
-PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_cursors' row: the materialized summaries' event cursor (W4-E)
+VERSION = "sessions.version"     # meta_index_meta: the last version a session row was written at
+IDENTITY = "index.identity"      # meta_index_meta: this index's identity (a new one whenever the index is emptied)
+PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_index_meta: the materialized summaries' event cursor (W4-E)
 PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
-TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_program_summaries")
+LISTING_PROGRAMS = "listing.programs"             # meta_index_meta: the programs listing's revision witness
+LISTING_SESSIONS = "listing.sessions"             # meta_index_meta: the sessions listing's revision witness
+# The seven singleton feeds Step 11 moved out of meta_cursors: set_cursor routes them, and cursors() projects the two
+# that a pre-P7 Meta still reads (holds, seatbases) from the singleton so nothing is lost before the cutover lands.
+_RETIRED_FEEDS = (VERSION, IDENTITY, LISTING_PROGRAMS, LISTING_SESSIONS, PROGRAM_SUMMARIES_CURSOR, "holds", "seatbases")
+_PROJECTED_FEEDS = ("holds", "seatbases")
+TABLES = ("meta_cursors", "meta_index_meta", "meta_sessions", "meta_programs", "meta_legs", "meta_program_summaries")
 SESSION_COLUMNS = ("id", "backend", "program", "socket", "parent", "conductor", "launched_by", "kind", "role", "place",
                    "line", "leg", "title", "created", "last_input", "last_input_at", "recency", "phase", "phase_at",
                    "archived", "busy", "tracked", "problems", "facts", "updated_at", "assignment", "version",
                    "state", "lifetime_class", "state_at", "state_source", "closed_at", "ended_at", "end_reason", "decider",
-                   "assignment_at")
-PROGRAM_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
-                   "conductor_n", "launched_by", "read_at", "version", "updated_at", "records",
-                   "stage_config_handle", "policy_source", "policy_json", "policy_coverage", "policy_revision",
-                   "superseded_root_policy", "policy_as_of", "policy_last_error")
+                   "assignment_at", "has_card1", "job_root_ap", "worktree_path", "repo_root", "seat_role_id",
+                   "record_dock_uuid", "assignment_purpose")
+PROGRAM_TYPED_COLUMNS = ("sensitivity_class", "job_ap", "card_node_uuid", "working_notes_uuid", "skyview_ap",
+                         "brief_ap", "project_map_ap", "source_commit")
+# Every meta_programs column put_program writes: the eight deprecated W1-F3 policy caches are deliberately absent so a
+# post-cutover write never trips meta_programs_freeze_legacy_policy_{ins,upd}.
+PROGRAM_WRITE_COLUMNS = ("handle", "core", "root_id", "name", "kind", "promoted", "status", "registry", "conductor",
+                         "conductor_n", "launched_by", "read_at", "version", "updated_at", "records",
+                         *PROGRAM_TYPED_COLUMNS)
+PROGRAM_COLUMNS = PROGRAM_WRITE_COLUMNS
 LEG_COLUMNS = ("socket", "program", "line", "leg", "title", "status", "heading", "result", "dispatched_at",
                "started_at", "landed_at", "worker", "read_at", "node", "marker", "human", "noted", "execution_id",
-               "message_uuid", "attributed", "note_revision")
+               "message_uuid", "attributed", "note_revision", "outcome", "landing_source", "landing_seq",
+               "landing_heading_line", "landing_heading_text", "human_ap", "result_execution_id", "result_input_uuid")
+_LANDING_COLUMNS = ("status", "outcome", "landing_source", "landing_seq", "landing_heading_line", "landing_heading_text",
+                    "human_ap", "result_execution_id", "result_input_uuid")
+_LANDING_STATUSES = ("dispatched", "running", "partial", "done", "continues", "abandoned")
 _JSON = {"facts", "problems", "promoted", "registry", "records", "state_source", "decider", "policy_json"}
 
 
 def ensure(store) -> None:
+    """Apply the index schema, then install the post-cutover freeze triggers once their gate's table exists."""
     store.schema(SCHEMA_NAME, SCHEMA)
+    _install_freeze_triggers(store)
+
+
+def _install_freeze_triggers(store) -> None:
+    """Create the two legacy-policy freeze triggers verbatim, idempotently, whenever ``prog_meta`` exists.
+
+    A store that has not admitted the program schema yet keeps no trigger at all (its ``meta_programs`` writes must
+    keep working); every later ``ensure`` re-checks, and ``typed_migrate.apply`` applies the program schema before this
+    one, so the fence is in place before the gate it reads can ever be stamped.
+    """
+    if getattr(store, "read_only", False) or not store.table_exists("prog_meta"):
+        return
+    held = {row["name"] for row in store.read("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    wanted = [(name, sql) for name, sql in _FREEZE_TRIGGERS if name not in held]
+    if not wanted:
+        return
+    with store.write("meta") as tx:
+        for _, sql in wanted:
+            tx.execute(sql)
 
 
 def present(store) -> bool:
@@ -173,18 +350,169 @@ def cursor(store, feed: str) -> str | None:
 # ------------------------------------------------------------------ cursors and coverage
 
 def cursors(store) -> dict[str, dict]:
-    return {r["feed"]: dict(r) for r in _read(store, "SELECT * FROM meta_cursors")}
+    """Every feed bookmark, plus the two pre-P7 hold/seat-base singletons projected from ``meta_index_meta``.
+
+    ``meta_cursors`` itself carries zero rows for the seven retired singleton feeds (Step 11 moved them); the two that
+    a pre-P7 ``Meta`` still reads through this map (``holds``, ``seatbases``) answer here from the singleton until the
+    cutover turns those readers into the typed accessors below.
+    """
+    out = {r["feed"]: dict(r) for r in _read(store, "SELECT * FROM meta_cursors")}
+    held = index_meta(store)
+    if held:
+        for feed in _PROJECTED_FEEDS:
+            value = held.get(f"{feed}_snapshot_json" if feed == "holds" else "seatbases_json")
+            if value is not None and feed not in out:
+                out[feed] = {"feed": feed, "cursor": value, "state": "ok"}
+    return out
 
 
-def set_cursor(tx, feed: str, cursor, *, store_identity=None, state="ok", why=None, now=None) -> None:
-    """Advance one feed's cursor and say it was read (state ``ok``); a feed recovering from ``silent`` also advances the
-    sessions witness, because its rows' coverage projection (and so their lifecycle) changes with it."""
+def _has_index_meta(source) -> bool:
+    """Whether the ONE typed singleton table exists on this store or this transaction's store (never a write)."""
+    execute = getattr(source, "execute", None)
+    if execute is not None:
+        try:
+            return execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_index_meta'").fetchone() is not None
+        except sqlite3.Error:
+            return False
+    try:
+        return bool(source is not None and source.table_exists("meta_index_meta"))
+    except (StoreError, sqlite3.Error, OSError):
+        return False
+
+
+def _singleton(source) -> dict | None:
+    """``meta_index_meta``'s one row, or None when the table or its row is absent."""
+    if not _has_index_meta(source):
+        return None
+    execute = getattr(source, "execute", None)
+    rows = (execute("SELECT * FROM meta_index_meta WHERE id=1").fetchall() if execute is not None
+            else source.read("SELECT * FROM meta_index_meta WHERE id=1"))
+    return dict(rows[0]) if rows else None
+
+
+# @beacon[
+#   id=engine-meta-index@index_meta,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Read the ONE typed singleton (index identity, session version, both listing revision witnesses, summaries cursor, hold and seat-base snapshots) from meta_index_meta; a store that predates Step 11 answers None so callers keep their own reading and never create the table.,
+# ]
+def index_meta(store) -> dict | None:
+    """``meta_index_meta``'s one row (``schema_rev`` 11), or None on a store that predates it; never a write."""
+    return _singleton(store)
+
+
+def _ensure_meta_row(tx, now: float | None = None) -> dict:
+    """Insert the singleton when it is absent (a fresh store, or right after ``drop``) and return its row."""
     now = time.time() if now is None else now
-    prior = tx.execute("SELECT state FROM meta_cursors WHERE feed=?", (feed,)).fetchone()
-    tx.execute("INSERT INTO meta_cursors(feed, cursor, store_identity, at, state, since, why) VALUES (?,?,?,?,?,?,?) "
-               "ON CONFLICT(feed) DO UPDATE SET cursor=excluded.cursor, store_identity=excluded.store_identity, "
-               "at=excluded.at, state=excluded.state, since=NULL, why=NULL",
-               (feed, None if cursor is None else str(cursor), store_identity, now, state, None, why))
+    tx.execute("INSERT OR IGNORE INTO meta_index_meta(id, index_identity, schema_rev, updated_at) VALUES (1, ?, 11, ?)",
+               (__import__("uuid").uuid4().hex, now))
+    return dict(tx.execute("SELECT * FROM meta_index_meta WHERE id=1").fetchone())
+
+
+# @beacon[
+#   id=engine-meta-index@advance,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Advance one listing revision witness (listing.programs or listing.sessions) on the ONE typed singleton inside the caller's meta transaction and return the new revision; a feed that is not a listing witness is refused with nothing written.,
+# ]
+def advance(tx, feed: str, *, now: float | None = None) -> int:
+    """Bump ``listing_programs_rev`` or ``listing_sessions_rev`` on ``meta_index_meta``; → the new revision."""
+    column = {LISTING_PROGRAMS: "listing_programs_rev", LISTING_SESSIONS: "listing_sessions_rev"}.get(feed)
+    if column is None:
+        raise ValueError(f"{feed!r} is not a listing feed ({LISTING_PROGRAMS}, {LISTING_SESSIONS})")
+    now = time.time() if now is None else now
+    _ensure_meta_row(tx, now)
+    tx.execute(f"UPDATE meta_index_meta SET {column}={column}+1, updated_at=? WHERE id=1", (now,))
+    return int(tx.execute(f"SELECT {column} FROM meta_index_meta WHERE id=1").fetchone()[0])
+
+
+def _set_singleton_feed(tx, feed: str, cursor, now: float) -> bool:
+    """Route one retired singleton feed into ``meta_index_meta``; → whether it was routed (its table exists)."""
+    if not _has_index_meta(tx):
+        return False
+    row = _ensure_meta_row(tx, now)
+    if feed == VERSION:
+        tx.execute("UPDATE meta_index_meta SET sessions_version=?, updated_at=? WHERE id=1",
+                   (int(cursor or 0), now))
+    elif feed == IDENTITY:
+        if cursor is not None and str(cursor) != str(row["index_identity"]):
+            tx.execute("UPDATE meta_index_meta SET index_identity=?, updated_at=? WHERE id=1", (str(cursor), now))
+    elif feed in (LISTING_PROGRAMS, LISTING_SESSIONS):
+        column = "listing_programs_rev" if feed == LISTING_PROGRAMS else "listing_sessions_rev"
+        tx.execute(f"UPDATE meta_index_meta SET {column}=?, updated_at=? WHERE id=1", (int(cursor or 0), now))
+    elif feed == PROGRAM_SUMMARIES_CURSOR:
+        try:
+            value = json.loads(cursor) if isinstance(cursor, str) and cursor else {}
+        except ValueError:
+            value = {}
+        tx.execute("UPDATE meta_index_meta SET summaries_event_id=?, summaries_schema_version=?, "
+                   "summaries_coverage_fingerprint=?, updated_at=? WHERE id=1",
+                   (int(value.get("event_id") or 0), int(value.get("schema_version") or 0),
+                    value.get("coverage_fingerprint"), now))
+    elif feed in _PROJECTED_FEEDS:
+        column = "holds_snapshot_json" if feed == "holds" else "seatbases_json"
+        tx.execute(f"UPDATE meta_index_meta SET {column}=?, updated_at=? WHERE id=1",
+                   (None if cursor is None else str(cursor), now))
+    else:   # pragma: no cover — _RETIRED_FEEDS is the closed list this branch is called with
+        return False
+    return True
+
+
+def _meta_cursor_columns(tx) -> bool:
+    """Whether ``meta_cursors`` carries Step 11's typed bookmark columns yet (a pre-Step-11 store answers False)."""
+    try:
+        return "cursor_kind" in {row["name"] for row in tx.execute("PRAGMA table_info(meta_cursors)")}
+    except sqlite3.Error:
+        return False
+
+
+def _cursor_kind(cursor, explicit: str | None) -> str:
+    """The typed kind of one bookmark position, taken explicitly or inferred from the packed value it came as."""
+    if explicit is not None:
+        if explicit not in ("int", "float", "path", "token", "json", "epoch"):
+            raise ValueError(f"unknown cursor_kind: {explicit!r}")
+        return explicit
+    if isinstance(cursor, bool):
+        return "int"
+    if isinstance(cursor, int):
+        return "int"
+    if isinstance(cursor, float):
+        return "float"
+    text = str(cursor or "").strip()
+    return "json" if text[:1] in ("[", "{") else "token"
+
+
+def set_cursor(tx, feed: str, cursor, *, store_identity=None, state="ok", why=None, now=None,
+               cursor_kind=None, cursor_int=None, cursor_path=None, cursor_offset=None) -> None:
+    """Advance one feed's cursor and say it was read (state ``ok``); a feed recovering from ``silent`` also advances the
+    sessions witness, because its rows' coverage projection (and so their lifecycle) changes with it.
+
+    The seven retired singleton feeds (``sessions.version``, ``index.identity``, ``listing.*``, ``program_summaries``,
+    ``holds``, ``seatbases``) are routed into ``meta_index_meta`` whenever it exists, so ``meta_cursors`` stays a real
+    feed-bookmark table; a real bookmark also carries its typed position (``cursor_kind``/``cursor_int``/``cursor_path``/
+    ``cursor_offset``) beside ``store_identity`` and the packed ``cursor``.
+    """
+    now = time.time() if now is None else now
+    if feed in _RETIRED_FEEDS and _set_singleton_feed(tx, feed, cursor, now):
+        return
+    if not _meta_cursor_columns(tx):
+        # A store that has not reached Step 11 yet (the one-time W4-E cursor write): the seven packed columns it knows.
+        tx.execute("INSERT INTO meta_cursors(feed, cursor, store_identity, at, state, since, why) "
+                   "VALUES (?,?,?,?,?,?,?) ON CONFLICT(feed) DO UPDATE SET cursor=excluded.cursor, "
+                   "store_identity=excluded.store_identity, at=excluded.at, state=excluded.state, since=NULL, why=NULL",
+                   (feed, None if cursor is None else str(cursor), store_identity, now, state, None, why))
+        return
+    kind = _cursor_kind(cursor, cursor_kind)
+    tx.execute("INSERT INTO meta_cursors(feed, cursor, store_identity, at, state, since, why, cursor_kind, "
+               "cursor_int, cursor_path, cursor_offset) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+               "ON CONFLICT(feed) DO UPDATE SET cursor=excluded.cursor, "
+               "store_identity=COALESCE(excluded.store_identity, meta_cursors.store_identity), "
+               "at=excluded.at, state=excluded.state, since=NULL, why=NULL, cursor_kind=excluded.cursor_kind, "
+               "cursor_int=excluded.cursor_int, cursor_path=excluded.cursor_path, "
+               "cursor_offset=excluded.cursor_offset",
+               (feed, None if cursor is None else str(cursor), store_identity, now, state, None, why, kind,
+                cursor_int if cursor_int is not None else (int(cursor) if kind == "int" else None),
+                cursor_path, cursor_offset))
 
 
 
@@ -286,27 +614,52 @@ def sessions(store, *, ids=None, program=None, socket=None, tracked=None, busy=N
 
 
 def cardless(store, backend: str, limit: int) -> list[dict]:
-    """The newest ``limit`` session rows of ``backend`` whose facts hold no ``card1`` (P3 [ap:Y1I5DT] E2.1: rows the card
-    writer has not written yet, from before it or read as history), newest first. Read-only."""
-    sql = ("SELECT * FROM meta_sessions WHERE backend=? AND instr(COALESCE(facts, ''), '\"card1\"') = 0 "
-           "ORDER BY recency DESC, id LIMIT ?")
+    """The newest ``limit`` session rows of ``backend`` whose typed ``has_card1`` is 0 (P3 [ap:Y1I5DT] E2.1: rows the
+    card writer has not written yet, from before it or read as history), newest first, through
+    ``meta_sessions_has_card1``. Read-only."""
+    sql = ("SELECT * FROM meta_sessions WHERE backend=? AND has_card1 = 0 ORDER BY recency DESC, id LIMIT ?")
     return [_row(r) for r in _read(store, sql, (backend, int(limit)))]
+
+
+def _session_version(tx) -> tuple[int, str]:
+    """The store-wide session version head and this index's identity, from the singleton (or a pre-Step-11 store)."""
+    held = _singleton(tx)
+    if held is not None:
+        return int(held["sessions_version"] or 0), str(held["index_identity"])
+    row = tx.execute("SELECT cursor FROM meta_cursors WHERE feed=?", (VERSION,)).fetchone()
+    identity = tx.execute("SELECT cursor FROM meta_cursors WHERE feed=?", (IDENTITY,)).fetchone()
+    return int((row["cursor"] if row else None) or 0), str((identity["cursor"] if identity else "") or "")
+
+
+def has_card1(row: Mapping) -> int:
+    """The typed card fact of one session row: 1 when its ``facts`` hold a ``card1`` mapping, else 0."""
+    if row.get("has_card1") is not None:
+        return 1 if int(row["has_card1"]) else 0
+    return 1 if isinstance((row.get("facts") or {}).get("card1"), dict) else 0
 
 
 def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
     """Upsert whole session rows (one statement for the batch); ``replace=False`` adds only rows the index lacks (a
     writer beside the keeper never overwrites a row it wrote meanwhile). Each row written takes the next versions of
-    the store-wide sequence (§2.6 of [ap:E7O4O0]: a card's version), and the index gets its identity on its first
-    write. → the rows written."""
+    the store-wide sequence (§2.6 of [ap:E7O4O0]: a card's version), ``has_card1`` is derived once from ``facts``, and
+    the index gets its identity on its first write. → the rows written."""
     if not rows:
         return 0
-    row = tx.execute("SELECT cursor FROM meta_cursors WHERE feed=?", (VERSION,)).fetchone()
-    head = int((row["cursor"] if row else None) or 0)
-    rows = [{**r, "socket": socket_handle(r.get("socket")), "version": head + n} for n, r in enumerate(rows, 1)]
-    tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok') ON CONFLICT(feed) DO UPDATE SET "
-               "cursor=excluded.cursor", (VERSION, str(head + len(rows))))
-    tx.execute("INSERT OR IGNORE INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok')",
-               (IDENTITY, __import__("uuid").uuid4().hex))
+    head, identity = _session_version(tx)
+    rows = [{**r, "socket": socket_handle(r.get("socket")), "version": head + n, "has_card1": has_card1(r)}
+            for n, r in enumerate(rows, 1)]
+    if _has_index_meta(tx):
+        _ensure_meta_row(tx)
+        if not identity:
+            tx.execute("UPDATE meta_index_meta SET index_identity=?, updated_at=? WHERE id=1",
+                       (__import__("uuid").uuid4().hex, time.time()))
+        tx.execute("UPDATE meta_index_meta SET sessions_version=?, updated_at=? WHERE id=1",
+                   (head + len(rows), time.time()))
+    else:
+        tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok') ON CONFLICT(feed) DO UPDATE SET "
+                   "cursor=excluded.cursor", (VERSION, str(head + len(rows))))
+        tx.execute("INSERT OR IGNORE INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok')",
+                   (IDENTITY, __import__("uuid").uuid4().hex))
     cols = ",".join(SESSION_COLUMNS)
     verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
     return tx.executemany(f"{verb} INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
@@ -325,15 +678,19 @@ def session_changes(store, since: int = 0, *, identity: str | None = None, limit
     ``{identity, version, reset, has_more, rows}``. ``identity``: the one the caller's cursor was read under; a different
     one (the index was emptied and rebuilt) is a reset, read from 0. ``version`` is the last row's while ``has_more``,
     else the head."""
-    held = cursors(store)
-    now_is = (held.get(IDENTITY) or {}).get("cursor")
+    held = index_meta(store)
+    if held is not None:
+        now_is, head = str(held["index_identity"]), int(held["sessions_version"] or 0)
+    else:
+        legacy = cursors(store)
+        now_is = (legacy.get(IDENTITY) or {}).get("cursor")
+        head = int((legacy.get(VERSION) or {}).get("cursor") or 0)
     reset = identity is not None and identity != now_is
     since = 0 if reset else int(since or 0)
     rows = [_row(r) for r in _read(store, "SELECT * FROM meta_sessions WHERE version > ? ORDER BY version LIMIT ?",
                                    (since, int(limit) + 1))]
     more = len(rows) > limit
     rows = rows[:limit]
-    head = int((held.get(VERSION) or {}).get("cursor") or 0)
     return {"identity": now_is, "version": rows[-1]["version"] if more else head, "reset": reset, "has_more": more,
             "rows": rows}
 
@@ -362,10 +719,47 @@ def unindexed_programs(store, limit: int = 50) -> list[str]:
                                         (limit,))]
 
 
+def _durable_truth(source, handle) -> dict | None:
+    """The durable program truth of ``handle`` from ``meta.records`` (one lazily imported reader; never a write)."""
+    from . import records as durable
+
+    return durable.program_truth(source, handle)
+
+
+def _durable_landing(source, socket) -> dict | None:
+    """The durable leg landing of ``socket`` from ``meta.records`` (one lazily imported reader; never a write)."""
+    from . import records as durable
+
+    return durable.leg_landing(source, socket)
+
+
+# @beacon[
+#   id=engine-meta-index@put_program,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Upsert one rebuildable program row inside the caller's meta transaction with the DURABLE meta_program_truth fields (sensitivity, job and card pointers, project map, source commit) and its durable kind overlaid, defaulting sensitivity to standard; the eight deprecated W1-F3 policy columns are never written, so a post-cutover write cannot trip meta_programs_freeze_legacy_policy_{ins,upd}.,
+# ]
 def put_program(tx, row: dict) -> None:
-    cols = ",".join(PROGRAM_COLUMNS)
-    tx.execute(f"INSERT OR REPLACE INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_COLUMNS))})",
-               tuple(dump(row.get(c)) if c in _JSON else row.get(c) for c in PROGRAM_COLUMNS))
+    """Upsert one program row, overlaying the durable truth of ``meta_program_truth`` when this store holds one.
+
+    The overlay is what survives ``drop``: a rebuild re-ingests Workflowy and lands a standard projection, then this
+    reader of the durable table restores ``company_restricted`` and the typed pointers. The legacy policy cache columns
+    stay untouched by design (they are deprecated; the typed authority is ``prog_records(kind='program_config')``).
+    """
+    values = dict(row)
+    durable = _durable_truth(tx, values.get("handle"))
+    if durable is not None:
+        for column in PROGRAM_TYPED_COLUMNS:
+            if durable.get(column) is not None:
+                values[column] = durable[column]
+        if durable.get("kind") is not None:
+            values["kind"] = durable["kind"]
+    values["sensitivity_class"] = values.get("sensitivity_class") or "standard"
+    cols = ",".join(PROGRAM_WRITE_COLUMNS)
+    updates = ",".join(f"{column}=excluded.{column}" for column in PROGRAM_WRITE_COLUMNS if column != "handle")
+    tx.execute(f"INSERT INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_WRITE_COLUMNS))}) "
+               f"ON CONFLICT(handle) DO UPDATE SET {updates}",
+               tuple(dump(values.get(c)) if c in _JSON else values.get(c) for c in PROGRAM_WRITE_COLUMNS))
 
 
 # @beacon[
@@ -526,13 +920,29 @@ def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:
 #   id=engine-meta-index@put_leg,
 #   slice_labels=opc-engine,opc-room-api,opc-programs,
 #   kind=ast,
-#   comment=Upsert one indexed leg row and advance BOTH listing witnesses in the caller's meta transaction: a leg's line and number project onto its session rows, so a cached session listing is stale too, never only the program listing.,
+#   comment=Upsert one indexed leg row inside the caller's meta transaction, overlaying the socket's DURABLE meta_leg_landings truth (status, outcome, landing source and sequence, heading, episode ids) when one exists and otherwise moving a non-enum legacy status into landing_heading_text with status NULL; status stays the one landing column and both listing witnesses advance through the same step.,
 # ]
 def put_leg(tx, row: dict) -> None:
-    """Upsert one leg row; its line/leg project onto its session rows, so both listing witnesses advance."""
+    """Upsert one leg row, overlaying the durable landing and normalising a legacy non-enum status.
+
+    An unbacked legacy row (a heading the earlier engine stored as a status) keeps its words in
+    ``landing_heading_text`` and answers NULL for the closed status vocabulary, so the CHECK never refuses an import.
+    """
+    values = dict(row)
+    values["socket"] = socket_handle(values.get("socket"))
+    landing = _durable_landing(tx, values["socket"])
+    if landing is not None:
+        for column in _LANDING_COLUMNS:
+            values[column] = landing.get(column)
+        for column in ("landed_at", "note_revision"):
+            if landing.get(column) is not None:
+                values[column] = landing[column]
+    elif values.get("status") is not None and values["status"] not in _LANDING_STATUSES:
+        values["landing_heading_text"] = values.get("landing_heading_text") or values["status"]
+        values["status"] = None
     cols = ",".join(LEG_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
-               tuple(row.get(c) for c in LEG_COLUMNS))
+               tuple(values.get(c) for c in LEG_COLUMNS))
 
 
 # ------------------------------------------------------------------ program summaries (W4-E)
@@ -665,7 +1075,19 @@ def summary_coverage_mismatches(store, coverage_fingerprint: str, *,
 
 
 def program_summary_cursor(store) -> dict[str, Any] | None:
-    """The materialization cursor (``event_id``, ``schema_version``, ``coverage_fingerprint``) or None."""
+    """The materialization cursor (``event_id``, ``schema_version``, ``coverage_fingerprint``) or None.
+
+    Read from the ONE typed singleton when it exists (Step 11), else from the packed W4-E meta_cursors row a store
+    that predates Step 11 still carries.
+    """
+    held = index_meta(store)
+    if held is not None:
+        if not (held.get("summaries_event_id") or held.get("summaries_schema_version")
+                or held.get("summaries_coverage_fingerprint")):
+            return None
+        return {"event_id": int(held["summaries_event_id"] or 0),
+                "schema_version": int(held["summaries_schema_version"] or 0),
+                "coverage_fingerprint": str(held["summaries_coverage_fingerprint"] or "")}
     rows = _read(store, "SELECT cursor FROM meta_cursors WHERE feed=?", (PROGRAM_SUMMARIES_CURSOR,))
     if not rows or not rows[0]["cursor"]:
         return None
@@ -674,6 +1096,56 @@ def program_summary_cursor(store) -> dict[str, Any] | None:
         return {"event_id": int(value["event_id"]), "schema_version": int(value["schema_version"]),
                 "coverage_fingerprint": str(value["coverage_fingerprint"])}
     except (TypeError, ValueError, KeyError):
+        return None
+
+
+# @beacon[
+#   id=engine-meta-index@holds_snapshot,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Read the hold-reconciliation snapshot the hold step remembers between passes from the ONE typed singleton (holds_snapshot_json); a store that predates Step 11 answers None so the step starts from its own state.,
+# ]
+def holds_snapshot(store) -> dict | None:
+    """The remembered hold snapshot (``{"seen", "held", "left"}``), or None when none was recorded."""
+    held = index_meta(store)
+    return _load_json(held.get("holds_snapshot_json")) if held else None
+
+
+def set_holds_snapshot(tx, payload, *, now=None) -> None:
+    """Record the hold step's snapshot on the typed singleton inside the caller's meta transaction."""
+    now = time.time() if now is None else now
+    _ensure_meta_row(tx, now)
+    tx.execute("UPDATE meta_index_meta SET holds_snapshot_json=?, updated_at=? WHERE id=1",
+               (dump(payload) if payload is not None else None, now))
+
+
+# @beacon[
+#   id=engine-meta-index@seatbases_snapshot,
+#   slice_labels=opc-program-core,opc-engine,
+#   kind=ast,
+#   comment=Read the last seat-base map the hold step saw from the ONE typed singleton (seatbases_json); a store that predates Step 11 answers None so the step keeps its own reading.,
+# ]
+def seatbases_snapshot(store) -> dict | None:
+    """The last registered seat-base map (``{session id: handle}``), or None when none was recorded."""
+    held = index_meta(store)
+    return _load_json(held.get("seatbases_json")) if held else None
+
+
+def set_seatbases_snapshot(tx, payload, *, now=None) -> None:
+    """Record the seat-base map the hold step saw on the typed singleton inside the caller's meta transaction."""
+    now = time.time() if now is None else now
+    _ensure_meta_row(tx, now)
+    tx.execute("UPDATE meta_index_meta SET seatbases_json=?, updated_at=? WHERE id=1",
+               (dump(payload) if payload is not None else None, now))
+
+
+def _load_json(text):
+    """One decoded JSON column from the singleton, or None for an absent or unreadable value."""
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
         return None
 
 

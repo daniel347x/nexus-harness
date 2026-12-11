@@ -180,6 +180,12 @@ def parser():
             p.add_argument("--decider")
         if name == "cards":
             p.add_argument("--program")
+    typed = verbs.add_parser("typed-migrate", parents=[common])
+    typed.add_argument("--dry-run", action="store_true", dest="dry_run")
+    typed.add_argument("--apply", action="store_true")
+    typed.add_argument("--verify", action="store_true")
+    typed.add_argument("--adopt-late-external", action="store_true", dest="adopt_late_external")
+
     p = verbs.add_parser("decision", parents=[common])
     p.add_argument("target")
     decide = verbs.add_parser("decide", parents=[common])
@@ -451,6 +457,9 @@ def _command_verb(args):
         return getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
     if args.verb == "mail-import-cutover":
         return bool(getattr(args, "apply", False))
+    if args.verb == "typed-migrate":
+        return bool(getattr(args, "apply", False) or getattr(args, "verify", False)
+                    or getattr(args, "adopt_late_external", False))
     action = getattr(args, "action_or_scope", None)
     return args.verb == "tenure" and (action in ("bind", "end", "set-report")
                                       or (action == "backfill" and bool(getattr(args, "apply", False))))
@@ -618,9 +627,37 @@ def _bookkeeping(room, a, page):
     raise ValueError("expected bookkeeping journals|migrate|ack-handoff|abandon|reclaim")
 
 
+def _typed_migrate(room, a):
+    """The one-time W6-Engine-Typed cutover: a plan (dry run), the apply, the verified closure or a late adoption."""
+    from engine.meta import typed_migrate as migrator
+    modes = [flag for flag in ("apply", "verify", "adopt_late_external") if a.get(flag)]
+    if len(modes) > 1:
+        raise ValueError("choose one of --dry-run, --apply, --verify, --adopt-late-external")
+    meta = getattr(room, "meta", None)
+    shared = {"store": room.store, "meta": meta,
+              "records_feed": ((meta.feeds or {}).get("records") if meta is not None else None),
+              "clock": getattr(room, "clock", None)}
+    try:
+        if a.get("verify"):
+            return room._answer(data=migrator.verify_typed_migration(**shared))
+        if a.get("adopt_late_external"):
+            return room._answer(data=migrator.adopt_late_external_writes(**shared))
+        if a.get("apply"):
+            return room._answer(data=migrator.apply_typed_migration(**shared))
+        return room._answer(data=migrator.plan_typed_migration(**shared))
+    except migrator.TypedMigrationRefused as error:
+        return _failure("typed_migration_refused", str(error))
+    except (migrator.TypedMigrationOldWriterActive, migrator.TypedMigrationStaleSnapshot) as error:
+        return _failure("typed_migration_old_writer", str(error))
+    except migrator.TypedMigrationConflict as error:
+        return _failure("typed_migration_conflict", str(error))
+
+
 def dispatch(room, args):
     a = vars(args)
     verb = a["verb"]
+    if verb == "typed-migrate":
+        return _typed_migrate(room, a)
     fresh, indexed = a.get("fresh", False), a.get("index_only", False)
     if fresh and indexed:
         raise ValueError("fresh and index_only are mutually exclusive")
@@ -1356,6 +1393,14 @@ def exit_code(answer, verb=None):
         return 75
     if code == "cutover_blocked":
         return 4
+    if code == "typed_migration_refused":
+        return 3
+    if code == "typed_migration_old_writer":
+        return 4
+    if code == "typed_migration_conflict":
+        return 6
+    if verb == "typed-migrate" and (answer.get("data") or {}).get("verified") is False:
+        return 5
     if code == "invalid_argument":
         return 2
     if verb == "bookkeeping" and code == "not_found":
@@ -1398,10 +1443,33 @@ def _bookkeeping_line(data, at):
     return f"bookkeeping · as of {at}"
 
 
+def _typed_migrate_lines(data, at):
+    """One or two lines for a typed-migrate answer: the verdict, the programs, and every late external write."""
+    if data.get("verified") is True:
+        return [f"typed-migrate verified · engine_typed_verified_at stamped · as of {at}"]
+    if data.get("verified") is False:
+        lines = [f"typed-migrate NOT verified · {len(data.get('late_external_writes') or ())} late external write(s)"
+                 f" · {len(data.get('problems') or ())} problem(s) · as of {at}"]
+        lines.extend(f"late · {item.get('program')} · {item.get('kind')}" for item in data.get("late_external_writes") or ())
+        lines.extend(f"problem · {reason}" for reason in data.get("problems") or ())
+        return lines
+    if data.get("already_migrated"):
+        return [f"typed-migrate · already migrated at {data.get('migrated_at')} · as of {at}"]
+    if data.get("applied"):
+        return [f"typed-migrate applied · {len(data.get('programs') or ())} program(s) · "
+                f"{len(data.get('skipped_sealed_malformed') or ())} sealed malformed skipped · as of {at}"]
+    if data.get("adopted") is not None:
+        return [f"typed-migrate adopted {len(data.get('adopted'))} late external write(s) · as of {at}"]
+    return [f"typed-migrate dry run · {len(data.get('programs') or ())} program(s) planned · "
+            f"{len(data.get('active') or ())} active · as of {at}"]
+
+
 def present(answer, verb):
     """One compact line per entity or turn; neither a closed holder nor stale evidence is called running."""
     at, data = _at(answer["as_of"]), answer.get("data") or {}
     lines = []
+    if verb == "typed-migrate":
+        lines.extend(_typed_migrate_lines(data, at))
     holder = data.get("holder") if verb == "program" else data if verb == "holder" else None
     if verb == "boom" and data:
         lines.append(f"{data.get('program') or '?'} · {data.get('program_uuid') or '?'}"
