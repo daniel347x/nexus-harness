@@ -8,6 +8,7 @@ import json
 import sys
 
 from conductor_bookkeeping import BookkeepingError, BookkeepingRuntime, execute_step, pack_finished, plan_step
+from engine.store import ProgNotMigrated
 
 
 def parser():
@@ -45,7 +46,9 @@ async def run(args, *, runtime=None):
     # (the oc_archive_daily.daily and oc_view_run.owner precedents).
     from oc_seal import SealClient as Workflowy
     async with Workflowy() as wf:
-        return await carry(BookkeepingRuntime(wf))
+        runtime = BookkeepingRuntime(wf)
+        runtime.engine_authority = True
+        return await carry(runtime)
 
 
 def render(receipt):
@@ -95,7 +98,7 @@ def render(receipt):
 #   id=oc-step@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Execute through the bookkeeping owner's Conductor hold fence, or replay its stored final receipt; a retired writer's exit 5 propagates unchanged. Dry runs remain read-only and --pack remains the existing programless daily cut. Preserve native wait outcomes and exact re-arms without deciding the next job.,
+#   comment=Execute through the bookkeeping owner's Conductor hold fence, or replay its stored final receipt; before cutover ProgNotMigrated prints bookkeeping_migration_pending and exits 75, and a retired writer's exit 5 propagates unchanged. Dry runs remain read-only and --pack remains the existing programless daily cut. Preserve native wait outcomes and exact re-arms without deciding the next job.,
 # ]
 def main(argv=None):
     """Adapt authored steps and the daily store pass to the shared engine."""
@@ -105,6 +108,12 @@ def main(argv=None):
         command.error("the following arguments are required: page (unless --pack is given)")
     try:
         receipt = asyncio.run(run(args))
+    except ProgNotMigrated as error:
+        value = {"outcome": "failed", "step": "check", "code": "bookkeeping_migration_pending",
+                 "message": str(error)}
+        print(json.dumps(value, ensure_ascii=False) if args.json
+              else f"step: bookkeeping_migration_pending: {error}", file=sys.stderr)
+        return 75
     except BookkeepingError as error:
         value = {"outcome": error.outcome, "step": error.step, "code": error.code, "message": str(error)}
         print(json.dumps(value, ensure_ascii=False) if args.json else f"step: {error.step}: {error}", file=sys.stderr)

@@ -21,6 +21,73 @@ class Interrupted(BaseException):
     pass
 
 
+async def legacy_inventory(runtime, program):
+    """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and
+    surface daemon refusals before projection. The program's earlier-record Docks are
+    discovered through the existing oc_view_story owner (cut ledger, root-note lines,
+    siblings), read archive-inclusively, and returned oldest first with their rows.
+    The cut ledger's recorded placements (oc_archive_cut.recorded_placements) come back
+    beside them as `placements` and each Dock's moved-root order as `dock_root_order`,
+    for the history reader's virtual placement; an unreadable ledger keeps today's
+    standard-error note and yields no placements. The retained-anchor order comes back
+    beside them too as `retained_anchor_order`: for each archived subtree root the recorded
+    placements name as an anchor, witnesses read by _retained_anchor_order from the root's
+    own archive export and the snapshot the referring placement event cites — NEXUS's
+    archive serving order is a display projection, and such an anchor stands at its
+    witnessed gap among the live siblings, never at the display tail; evidence that fails a
+    check is a named unavailable reason, never a refusal. A named Dock that cannot be read
+    is a named preflight failure; a discovery source that cannot be read prints its note to
+    standard error, never a refusal."""
+    import sys
+    from collections import defaultdict
+    B = engine()
+    from oc_archive_inventory import inventory_from_scry
+    from oc_view_story import _earlier_records
+    value = B._reply(await runtime.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
+                                                    "include_archives": True, "size_limit": 0}))
+    if value.get("success") is False or value.get("error"):
+        error = value.get("error") or {}
+        code = error.get("code", "inventory_unreadable") if isinstance(error, dict) else "inventory_unreadable"
+        message = (error.get("message") or str(error)) if isinstance(error, dict) else str(error)
+        raise B.BookkeepingError(f"Workflowy node.scry failed for {program} ({code}): {message}", code=code)
+    terrain = inventory_from_scry(value)
+    root_row = terrain["root"]
+    rows, records, notes, missing = await _earlier_records(runtime.wf, root_row, {row["id"] for row in terrain["rows"]})
+    for note in notes:
+        print(note, file=sys.stderr)
+    if missing:
+        first = missing[0]
+        raise B.BookkeepingError(
+            f"The earlier-record Dock {first.get('handle') or first.get('dock')} could not be read: {first.get('reason')}",
+            code="inventory_unreadable")
+    ordered = B._earlier_record_order(records, root_row.get("note") or "")
+    by_dock = defaultdict(list)
+    for row in rows:
+        by_dock[row["earlier_record"]["dock"]].append(row)
+    nodes = [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))]
+    try:
+        from oc_archive_cut import ledger_read, recorded_placements
+        events = ledger_read()
+        placements, dock_order = recorded_placements(events, root_row["id"], root_row.get("ap_id"))
+    except (OSError, UnicodeError, ValueError):
+        events, placements, dock_order = [], {}, {}
+    retained = B._retained_anchor_order(nodes, events, root_row["id"], root_row.get("ap_id"), placements)
+    return {"root": root_row["id"],
+            "nodes": nodes,
+            "earlier_records": [record["handle"] for record in ordered],
+            "placements": placements, "dock_root_order": dock_order,
+            "retained_anchor_order": retained}
+
+_BOOKKEEPING = engine()
+
+
+class LegacyInventoryRuntime(_BOOKKEEPING.BookkeepingRuntime):
+    """Test-only runtime exposing the legacy full inventory without changing production."""
+
+    async def inventory(self, program):
+        return await legacy_inventory(self, program)
+
+
 class EffectRuntime(ReadRuntime):
     def __init__(self, *, quick=False):
         super().__init__(quick=quick)

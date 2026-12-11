@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import conductor_bookkeeping as B
-from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted
+from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted, LegacyInventoryRuntime
 from test_conductor_bookkeeping_forms import fenced, handoff_request
 from test_oc_step import episode
 
@@ -184,7 +184,7 @@ def test_scry_refusal_reaches_both_command_errors(
         raise AssertionError("the adapter built oc_view.Workflowy; it must construct oc_seal.SealClient")
 
     monkeypatch.setattr(oc_view, "Workflowy", retired_client)
-    runtime_type = B.BookkeepingRuntime
+    runtime_type = LegacyInventoryRuntime
     directory = tmp_path / "journal"
     monkeypatch.setattr(adapter, "BookkeepingRuntime",
                         lambda client: runtime_type(client, journal_directory=directory))
@@ -197,9 +197,15 @@ def test_scry_refusal_reaches_both_command_errors(
     argv += ["--dry-run"] if dry_run else []
     argv += ["--json"] if json_output else []
 
-    assert adapter.main(argv) == 2
+    assert adapter.main(argv) == (75 if not dry_run else 2)
     captured = capsys.readouterr()
     assert not captured.out
+    if not dry_run:
+        rendered = captured.err
+        assert "bookkeeping_migration_pending" in rendered
+        assert len(calls) == 0 and wf.notes == before and not wf.writes
+        assert not directory.exists()
+        return
     if json_output:
         error = json.loads(captured.err)
         assert error["code"] == "operation_failed"
@@ -230,7 +236,7 @@ def test_runtime_inventory_requests_complete_archive_inclusive_scry(root_note):
         calls.append((family, verb, copy.deepcopy(params)))
         return json.dumps(reply)
 
-    runtime = B.BookkeepingRuntime(SimpleNamespace(call=scry))
+    runtime = LegacyInventoryRuntime(SimpleNamespace(call=scry))
     inventory = asyncio.run(runtime.inventory("[ap:PROG]"))
     assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
                                      "include_archives": True, "size_limit": 0})]
@@ -269,7 +275,7 @@ def test_handoff_dry_run_accepts_empty_note_group_through_real_inventory(tmp_pat
         return json.dumps({"root": root, "children": root["children"], "node_count": len(nodes),
                            "export_root_children_status": "complete"})
 
-    runtime.inventory = B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory
+    runtime.inventory = LegacyInventoryRuntime(SimpleNamespace(call=scry)).inventory
     request = request_for(runtime)
     path = tmp_path / "request.yaml"
     path.write_text(yaml.safe_dump({"handoff_request": request}), encoding="utf-8")
@@ -291,7 +297,7 @@ def test_runtime_inventory_still_validates_successful_scry_completeness():
                 "children": [], "node_count": 2, "export_root_children_status": "complete"}
 
     with pytest.raises(InventoryIncomplete, match="node_count mismatch"):
-        asyncio.run(B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
+        asyncio.run(LegacyInventoryRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
 
 
 @pytest.mark.parametrize("quick", [False, True])
@@ -761,7 +767,7 @@ def test_production_reconciliation_reads_native_identity_not_a_title(tmp_path, m
     root = B._yaml(B._fence_blocks(root_note)[0][1])
     root["program_interface"]["sessions"].append(row)
     fake.notes["[ap:PROG]"] = root_name, fenced(root)
-    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path)
+    runtime = LegacyInventoryRuntime(fake, journal_directory=tmp_path)
     producer = {"schema_version": 1, "id": "handoff-003", "session_number": 3}
     journal = SimpleNamespace(program="[ap:PROG]", plan={"input": producer, "session": {
         "number": 3, "opencode_session_id": "cc-conductor" if backend == "claude" else "ses_conductor"}})
@@ -903,7 +909,7 @@ def claude_reconcile(tmp_path, monkeypatch, record, *, bound=False, target=None)
                         lambda *args, **kwargs: (None, {record["execution_id"]: record}, None))
     monkeypatch.setattr(oc_claude, "status",
                         lambda target: {"record": record, "phase": "gone", "labels": record.get("labels") or {}})
-    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path)
+    runtime = LegacyInventoryRuntime(fake, journal_directory=tmp_path)
     journal = SimpleNamespace(program="[ap:PROG]", plan={
         "input": {"session_number": 3}, "session": {"number": 3, "opencode_session_id": "cc-conductor"}})
     receipt = {"number": 4, "argv": ["launch", "[ap:PROG]", "--self-resume"], "child_finished": True,
@@ -1059,7 +1065,7 @@ def test_successful_existing_owner_receipt_adds_no_native_availability_gate(tmp_
     root = B._yaml(B._fence_blocks(note)[0][1])
     root["program_interface"]["sessions"].append({"number": 4, "opencode_session_id": "ses_successor4", "state": "running"})
     runtime.notes["[ap:PROG]"] = name, fenced(root)
-    owner = B.BookkeepingRuntime(runtime, journal_directory=tmp_path)
+    owner = LegacyInventoryRuntime(runtime, journal_directory=tmp_path)
     async def unavailable(*args, **kwargs):
         raise AssertionError("A conclusive launch receipt must not commission another native availability check.")
     monkeypatch.setattr(owner, "_handoff_native_evidence", unavailable)
@@ -1108,7 +1114,7 @@ def test_production_self_resume_adapter_keeps_its_exact_command_and_raw_result(t
         "echo 'The existing owner reports an exact phase, not an inferred absence.'\n"
         "printf '%s\\n' '" + launch_rec + "'\n"
         "exit " + str(raw_exit) + "\n")
-    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path / "journal")
+    runtime = LegacyInventoryRuntime(fake, journal_directory=tmp_path / "journal")
     runtime.launcher = str(script)
     async def reconcile(*, journal, receipt):
         return {**receipt, "status": "unknown", "target": "ses_successor4", "phase": "created"}
@@ -1151,7 +1157,7 @@ def recorded_self_resume(tmp_path, successor=None):
         "  *' --dry-run '*) printf '%s\\n' '" + dry_rec + "'; exit 0;;\n"
         "esac\n"
         "echo 'CREATED ses_successor4'\n")
-    runtime = B.BookkeepingRuntime(fake, journal_directory=tmp_path / "journal")
+    runtime = LegacyInventoryRuntime(fake, journal_directory=tmp_path / "journal")
     runtime.launcher = str(script)
 
     async def reconcile(*, journal, receipt):
@@ -1273,7 +1279,7 @@ def test_production_card_adapter_reuses_the_owner_and_adopts_a_lost_write(tmp_pa
     card = {"progress": "~40% · Continuing the current program."} if occasion == "handoff" else {
         "result": "The authored stop.", "owed": "none", "no_report": "The authored reason."}
     journal = SimpleNamespace(plan={"kind": "handoff", "input": {"session_number": 3, "occasion": occasion}})
-    owner = B.BookkeepingRuntime(runtime, journal_directory=tmp_path)
+    owner = LegacyInventoryRuntime(runtime, journal_directory=tmp_path)
     assert asyncio.run(owner.write_card("[ap:PROG]", card, journal=journal))["written"]
     before = node["note"]
     recovered = asyncio.run(owner.write_card("[ap:PROG]", card, journal=journal))

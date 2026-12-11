@@ -2898,36 +2898,228 @@ def _clock(runtime):
     return clock() if clock else datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-async def _context(program, runtime):
-    """Read current root/state and complete registry using their existing owners."""
-    from oc_registry import read_registry
+def _runtime_store(runtime):
+    """The engine store behind a runtime, opened lazily exactly once."""
+    store = getattr(runtime, "store", None)
+    if store is None:
+        from engine.store import Store
+        store = Store.open()
+        runtime.store = store
+    return store
+
+
+def _runtime_bookkeeping(runtime):
+    bookkeeping = getattr(runtime, "bookkeeping", None)
+    if bookkeeping is None:
+        from engine.prog.bookkeeping import Bookkeeping
+        bookkeeping = Bookkeeping(_runtime_store(runtime))
+        runtime.bookkeeping = bookkeeping
+    return bookkeeping
+
+
+def _runtime_room(runtime):
+    room = getattr(runtime, "room", None)
+    if room is None:
+        from engine.room import Room
+        room = Room.open()
+        runtime.room = room
+    return room
+
+
+def _scry_value(reply, program=None):
+    value = _reply(reply)
+    error = value.get("error") if isinstance(value, dict) else None
+    if value.get("success") is False or error:
+        error = error or {}
+        code = error.get("code", "inventory_unreadable") if isinstance(error, dict) else "inventory_unreadable"
+        message = (error.get("message") or str(error)) if isinstance(error, dict) else str(error)
+        raise BookkeepingError(f"The Workflowy node.scry failed for {program or 'the program'} ({code}): {message}", code=code)
+    return value
+
+
+def _scry_rows(value):
+    """Flatten one node.scry reply into normalized rows with their exact note and parent."""
+    rows = []
+
+    def visit(raw, parent):
+        row = dict(raw)
+        identifier = row.get("id") or row.get("uuid")
+        _require(bool(identifier), "A scried row has no identity.", code="inventory_unreadable")
+        row["id"] = row["uuid"] = identifier
+        row["ap_id"] = row.get("ap_id") or identifier
+        row["parent_id"] = row.get("parent_id") or parent
+        row["name"] = row.get("name") or row.get("title") or identifier
+        row["title"] = row.get("title") or _ordinary(row["name"])
+        if row.get("note") is None:
+            row["note"] = ""
+        _require(isinstance(row.get("note"), str), f"The scried row {identifier} carries no readable note.",
+                 code="inventory_unreadable")
+        rows.append(row)
+        for child in row.pop("children", None) or []:
+            if isinstance(child, dict):
+                visit(child, identifier)
+
+    root = value.get("root")
+    if isinstance(root, dict):
+        visit(root, None)
+    else:
+        for child in value.get("children") or []:
+            if isinstance(child, dict):
+                visit(child, None)
+    return rows
+
+
+def _is_history_row(row):
+    title = str((row or {}).get("title") or (row or {}).get("name") or "")
+    return bool(re.search(r"📁\s*Conductor history", title))
+
+
+def _engine_backed(runtime):
+    """Whether this runtime carries the engine store whose authority the saga enforces."""
+    return bool(getattr(runtime, "engine_authority", False)) or any(
+        getattr(runtime, name, None) is not None for name in ("store", "bookkeeping", "room"))
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_light_context,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=O(1) startup context from SQLite prog_conductor_state plus open items and one shallow root depth=1 read, with a shallow StageConfiguration policy fallback; zero history-Dock children read and no Unit recursion. Bare test doubles keep the legacy inventory seam.,
+# ]
+async def _light_context(program, runtime):
+    """O(1) startup context: SQLite authority plus one shallow root read, zero history children."""
     wf = runtime.wf
     root_name, root_note = await wf.read_note(program)
-    tree = await _await(runtime.inventory(program))
-    t = _Tree(tree)
-    root = {**t.root, "name": root_name, "note": root_note}
-    t.index.rows[root["id"]].update(root)
-    try:
-        interface, registry = await read_registry(wf, root_note, inventory=t.nodes)
-    except Exception as error:
-        raise BookkeepingError(f"The complete registry could not be read: {error}", code="registry_unreadable") from error
-    state = state_adapter(root, t.nodes)
-    if state["kind"] == "full":
-        name, note = await wf.read_note(state["handle"])
-        target = t.index.rows[state["id"]]
-        target.update(name=name, note=note)
-        state = state_adapter(root, t.nodes)
+    if not _engine_backed(runtime):
+        inventory = getattr(runtime, "inventory", None)
+        tree = await _await(inventory(program)) if callable(inventory) else \
+            {"root": program, "nodes": [{"id": program, "ap_id": program, "parent": None,
+                                         "name": root_name, "note": root_note}]}
+        nodes = list(tree.get("nodes") or [])
+        root_id = tree.get("root")
+        root_id = root_id.get("id") if isinstance(root_id, dict) else (root_id or program)
+        root = next((row for row in nodes if row.get("id") == root_id), None)
+        if root is None:
+            root = {"id": root_id, "ap_id": root_id, "parent": None, "name": root_name,
+                    "title": root_name, "note": root_note}
+            nodes = [root, *nodes]
+        root = {**root, "name": root_name, "note": root_note}
+        children = [row for row in nodes if (row.get("parent_id") or row.get("parent")) == root_id]
+        from oc_common import quick_policy as _quick_policy
+        quick = _quick_policy(root_note)
+        state = state_adapter(root, nodes)
+        policy = quick[0] if quick else _record(root_note, "policy")
+        if not policy:
+            handle = state["value"].get("stage_configuration")
+            if handle:
+                _, policy_note = await wf.read_note(handle)
+                policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+        if not isinstance(policy, dict):
+            policy = {}
+        try:
+            from oc_registry import read_registry
+            interface, registry = await read_registry(wf, root_note, inventory=nodes)
+        except Exception as error:
+            raise BookkeepingError(f"The program registry could not be read: {error}",
+                                   code="registry_unreadable") from error
+        return {"program": program, "root": root, "tree": {"root": root_id, "nodes": nodes},
+                "state": state, "policy": policy, "interface": interface, "registry": registry,
+                "root_children": children}
+    shallow = _scry_value(await wf.call("node", "scry", {
+        "root_handle": program, "depth": 1, "allow_anchor_dock": True,
+        "include_archives": True, "size_limit": 0}), program)
+    rows = _scry_rows(shallow)
+    _require(bool(rows), "The program root did not resolve.", code="state_invalid")
+    root = rows[0]
+    root.update(name=root_name, note=root_note)
+    root_rows = [{**row, "parent_id": root["id"]} if index == 0 else row for index, row in enumerate(rows)]
+    children = [row for row in root_rows if row.get("parent_id") == root["id"]]
     from oc_common import quick_policy
     quick = quick_policy(root_note)
-    policy = quick[0] if quick else _record(root_note, "policy")
+    bookkeeping = _runtime_bookkeeping(runtime)
+    baton = bookkeeping.get_baton(_runtime_store(runtime), program)
+    if baton is not None and not quick:
+        from engine.prog.bookkeeping import render_conductor_state
+        items = [row for kind in ("in_flight", "wait", "scope_entry", "unreviewed_arrival")
+                 for row in baton.get("items", {}).get(kind, [])]
+        rendered, _digest_note = render_conductor_state(baton, items)
+        value = _record(rendered, "conductor_state", required=True)
+        body, offset, key_node, value_node = _document(rendered, "conductor_state")
+        window_start = offset + body.rfind("\n", 0, key_node.start_mark.index) + 1
+        window_end = offset + value_node.end_mark.index
+        state = {"kind": "full", "key": "conductor_state",
+                 "handle": baton.get("state_handle") or program, "id": baton.get("state_handle") or program,
+                 "name": "⚙️ ConductorState", "note": rendered, "value": value,
+                 "version": int(baton.get("version") or 1),
+                 "history_dock_ap": baton.get("history_dock_ap"),
+                 "window": rendered[window_start:window_end], "window_start": window_start, "window_end": window_end,
+                 "bytes": len(rendered.encode("utf-8")), "basis": "SQLite prog_conductor_state mirror UTF-8"}
+    else:
+        state = state_adapter(root, children)
+    policy = None
+    room = getattr(runtime, "room", None)
+    reader = getattr(room, "policy", None) if room is not None else None
+    if callable(reader):
+        try:
+            answer = reader(program)
+            if isinstance(answer, dict) and answer.get("ok") and isinstance(answer.get("data"), dict):
+                policy = answer["data"]
+        except Exception:
+            policy = None
+    if not policy:
+        policy = quick[0] if quick else _record(root_note, "policy")
     if not policy:
         handle = state["value"].get("stage_configuration")
         _require(handle, "The current StageConfiguration is not named.", code="state_invalid")
         _, policy_note = await wf.read_note(handle)
         policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
     _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
-    return {"root": root, "tree": {**tree, "nodes": t.nodes}, "state": state, "policy": policy,
-            "interface": interface, "registry": registry}
+    registry = []
+    try:
+        store = _runtime_store(runtime)
+        rows = store.read(
+            "SELECT number, sub_ordinal, session, state, report_ap, version, agent, model, variant "
+            "FROM seats_tenures WHERE scope = ? AND role = 'conductor' "
+            "ORDER BY number DESC, sub_ordinal DESC", (f"program:{program}",))
+        registry = [dict(row) for row in rows]
+    except Exception:
+        registry = []
+    if not registry:
+        try:
+            room = _runtime_room(runtime)
+            cursor = None
+            for _page in range(20):
+                page = room.tenures(f"program:{program}", limit=500, cursor=cursor)
+                if not isinstance(page, dict) or not page.get("ok"):
+                    break
+                registry.extend(page.get("items") or [])
+                cursor = page.get("next_cursor")
+                if not page.get("has_more") or not cursor:
+                    break
+        except Exception:
+            registry = []
+    interface = _record(root_note, "program_interface") or {}
+    return {"program": program, "root": root, "tree": {"root": root["id"], "nodes": root_rows},
+            "state": state, "policy": policy, "interface": interface, "registry": registry,
+            "root_children": children}
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_context,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Route a caller to the O(1) light context, or to the bounded active-scope inventory when it names scope handles; bare test doubles keep the legacy full-inventory read.,
+# ]
+async def _context(program, runtime, *, scope_handles=()):
+    """Read current root/state/registry shallowly; a scoped caller gets only its active subtree."""
+    if not _engine_backed(runtime):
+        return await _light_context(program, runtime)
+    if scope_handles:
+        context = await _light_context(program, runtime)
+        tree = await _await(runtime.scope_inventory(program, scope_handles=tuple(scope_handles)))
+        context["tree"] = {**tree}
+        return context
+    return await _light_context(program, runtime)
 
 
 def _cast_rows(cast):
@@ -3171,7 +3363,8 @@ async def plan_step(page: str, *, runtime, max_s: int | None = None) -> dict:
     name, note = await runtime.wf.read_note(page)
     parsed = parse_return_page(note, page)
     run = parsed["run"]
-    context = await _context(run["program"], runtime)
+    context = await _context(run["program"], runtime,
+                             scope_handles=(run["scope"], *[item["socket"] for item in run["returned"]]))
     tree, state, policy = context["tree"], context["state"], context["policy"]
     t = _Tree(tree)
     for returned in run["returned"]:
@@ -3425,7 +3618,10 @@ async def plan_handoff(program: str, request: dict, *, runtime) -> dict:
     submitted_text = getattr(request, "submitted_text", None) or yaml.safe_dump(
         {"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted_text, program)
-    context = await _context(program, runtime)
+    light = await _light_context(program, runtime)
+    active = [handle for handle in (light["state"]["value"].get("active_scopes") or ())
+              if isinstance(handle, str) and HANDLE.fullmatch(handle)]
+    context = await _context(program, runtime, scope_handles=tuple(dict.fromkeys(active))) if active else light
     for handle in request.get("next_reads", []):
         await _resolve_reference(runtime, handle, context["tree"])
     state, now = context["state"], _clock(runtime)
@@ -3525,7 +3721,28 @@ def _handoff_rows(state):
              "status": row.get("status", row.get("state"))} for row in rows]
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_startup_facts,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Pointer-only handoff facts (program, state handle/version/updated, predecessor, successor number) that point the successor at oc.sh room program --baton; the legacy verbose projection stays for bare test doubles.,
+# ]
 def _startup_facts(plan, state, *, observation_file, carried_ids=(), registry=None):
+    from oc_binding import row_session_id
+    rows = registry if registry is not None else plan["context"]["registry"]
+    numbers = [int(r.get("number", r.get("n", 0))) for r in rows]
+    reservations = [r for r in rows if not row_session_id(r) and r.get("state") == "registered"]
+    return {
+        "schema_version": 1, "program": plan["program"],
+        "state": {"handle": state["handle"], "version": int(state["value"].get("version", 0)),
+                  "updated": state["value"].get("updated")},
+        "predecessor": {"number": plan["input"]["session_number"],
+                        "session_id": (plan.get("session") or {}).get("session") or row_session_id(plan["session"])},
+        "successor_number": max(numbers) if reservations else max(numbers, default=0) + 1,
+    }
+
+
+def _startup_facts_legacy(plan, state, *, observation_file, carried_ids=(), registry=None):
     from oc_binding import row_session_id
     from oc_archive_inventory import decode_record
     rows = registry if registry is not None else plan["context"]["registry"]
@@ -3553,7 +3770,7 @@ def _startup_facts(plan, state, *, observation_file, carried_ids=(), registry=No
 def _handoff_report_body(plan, *, sizes, recorded_at, author, human=None, continuation=False):
     request, session = plan["input"], plan["session"]
     from oc_binding import row_session_id
-    sid = row_session_id(session)
+    sid = (session or {}).get("session") or row_session_id(session) or ""
     header = {
         "schema_version": 1, "program": plan["program"], "session_number": request["session_number"],
         "opencode_session_id": sid if sid.startswith("ses_") else None,
@@ -3598,7 +3815,8 @@ async def _complete_handoff_plan(plan, *, runtime):
     from oc_binding import row_session_id
     request, context, state = plan["input"], plan["context"], plan["state"]
     sessions = [r for r in context["registry"] if int(r.get("number", r.get("n", 0))) == request["session_number"]]
-    _require(len(sessions) == 1 and row_session_id(sessions[0]),
+    session_id = (sessions[0].get("session") if sessions else None) or (row_session_id(sessions[0]) if sessions else None)
+    _require(len(sessions) == 1 and session_id,
              "The hand-over session number must name its existing bound registry row.", code="registry_invalid")
     plan["session"] = copy.deepcopy(sessions[0])
     _require(request["report"]["observed_state"] in ("in_progress", "blocked", "work_complete"),
@@ -3635,7 +3853,7 @@ async def _complete_handoff_plan(plan, *, runtime):
     reports = [n for n in tree.nodes if (_record(n["note"], "conductor_report") or {}).get(
         "session_number") == request["session_number"] and tree.administrative(n)
         and n["parent_id"] == tree.root["id"] and n["title"] == report_title]
-    linked = sessions[0].get("report")
+    linked = sessions[0].get("report_ap") or sessions[0].get("report")
     if linked:
         name, note = await runtime.wf.read_note(linked)
         header = _record(note, "conductor_report", required=True)
@@ -3689,7 +3907,8 @@ async def _complete_handoff_plan(plan, *, runtime):
     carried = [identifier for identifier, row in known.items() if not row.get("handled_at")]
     carried += [item.get("observation", item).get("return_id") for item in request.get("unhandled_returns", [])]
     plan["observation_preview"] = {"path": str(journal.observation_file), "limitations": limitations}
-    plan["startup_facts"] = _startup_facts(
+    facts_hook = _startup_facts if plan.get("sqlite_authority") else _startup_facts_legacy
+    plan["startup_facts"] = facts_hook(
         plan, {**state, "value": plan["state_plan"]["after"]}, observation_file=journal.observation_file,
         carried_ids=list(dict.fromkeys(i for i in carried if i)))
     # The dry-run launch owner is read-only; it does not require a throwaway facts file.
@@ -4143,8 +4362,46 @@ def _publish_pack(path, sources):
 #   kind=ast,
 #   comment=Daily bookkeeping retention pass: cuts finished inputs, abandons sealed unfinished operations, and packs folders after 14 days or History's completed program trim into one verified Library file per program and month. Serializes on pack.lock, skips held execution locks, keeps unsealed resume inputs and return projections until final trim, and publishes pack-status.json atomically.,
 # ]
+def _sync_packed_journal(base, folder_name, operation):
+    """Keep the SQLite ledger in step with a packed directory; only the live bookkeeping base syncs."""
+    from engine.prog.bookkeeping import Bookkeeping, default_bookkeeping_dir
+    if Path(base) != default_bookkeeping_dir() or os.environ.get("OC_BOOKKEEPING_DIR"):
+        return
+    try:
+        from engine.store import Store
+        store = Store.open()
+    except Exception:
+        return
+    try:
+        if not Bookkeeping.is_migrated(store):
+            return
+        key = f"{folder_name}:{operation.name}"
+        with store.write("prog") as tx:
+            tx.execute("UPDATE prog_operation_journals SET journal_dir = NULL, updated_at = ?, version = version + 1 "
+                       "WHERE journal_key = ? AND journal_dir IS NOT NULL", (time.time(), key))
+            tx.execute("UPDATE prog_operation_journals SET outcome = 'abandoned', updated_at = ?, version = version + 1 "
+                       "WHERE journal_key = ? AND outcome IN ('in_progress', 'unknown')", (time.time(), key))
+    except Exception:
+        return
+    finally:
+        store.close()
+
+
 def pack_finished(*, program=None, trimmed=False, directory=None, library_directory=None,
                   now=None, dry_run=False):
+    """Pack confident operations under the shared migration lock and keep prog_operation_journals in step when migrated and the live base packs."""
+    from engine.prog.bookkeeping import acquire_bookkeeping_shared_lock, default_bookkeeping_dir
+    base = Path(directory) if directory is not None else default_bookkeeping_dir()
+    if directory is None:
+        with acquire_bookkeeping_shared_lock(base):
+            return _pack_finished_locked(program=program, trimmed=trimmed, directory=directory,
+                                         library_directory=library_directory, now=now, dry_run=dry_run)
+    return _pack_finished_locked(program=program, trimmed=trimmed, directory=directory,
+                                 library_directory=library_directory, now=now, dry_run=dry_run)
+
+
+def _pack_finished_locked(*, program=None, trimmed=False, directory=None, library_directory=None,
+                          now=None, dry_run=False):
     """Judge every stored operation; the first daily run is the activation pass."""
     import oc_history_settings
     settings = oc_history_settings.load()
@@ -4247,6 +4504,8 @@ def pack_finished(*, program=None, trimmed=False, directory=None, library_direct
                                                                "returns": include_projection})
                                     for operation in members:
                                         shutil.rmtree(operation)
+                                        if directory is None:
+                                            _sync_packed_journal(folder, folder.name, operation)
                                         result["packed"] += 1
                                     if include_projection:
                                         projection.unlink()
@@ -4654,25 +4913,65 @@ def log_note(plan, journal, *, basis=None):
     return text
 
 
+def _receipt_payload(journal):
+    """The bounded digest facts a Conductor run receipt carries, never the submitted dumps."""
+    produce = journal.data.get("produce") or {}
+    return {
+        "schema_version": 1,
+        "identity": copy.deepcopy(journal.identity),
+        "operation_id": journal.operation,
+        "kind": journal.plan.get("kind"),
+        "outcome": journal.data.get("outcome"),
+        "input_sha256": journal.input_sha256,
+        "input_bytes": len(journal.submitted.encode("utf-8")),
+        "phase2_state_version": journal.data.get("phase2_state_version"),
+        "produced_handles": {key: produce.get(key)
+                             for key in ("log", "report", "human", "receipt", "history_dock", "sockets")},
+        "warnings": list(journal.data.get("warnings") or []),
+        "successor": {key: copy.deepcopy(item) for key, item in (journal.data.get("successor") or {}).items()
+                      if key not in ("output", "native_evidence")},
+        "next": journal.data.get("next"),
+        "journal_path": str(journal.journal_path),
+        "steps": [{"name": name, "status": (value or {}).get("status")}
+                  for name, value in (journal.data.get("steps") or {}).items()],
+    }
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_receipt_note,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Emit only the compact conductor_run digest, deterministically trimmed to the 2,048-byte ceiling; never a raw submitted input or classifications dump.,
+# ]
 def _receipt_note(journal):
-    text = _fenced({"conductor_run": journal.summary()})
-    text += "\n## Submitted input\n\n~~~~markdown\n" + journal.submitted + "\n~~~~\n"
-    request = journal.plan["input"]
-    classes = request["run"].get("state", {}) if journal.plan["kind"] == "step" else request.get("tidy", {})
-    return text + "\n## Submitted classifications\n\n" + _fenced({"classified": classes})
+    """Emit only the compact conductor_run digest, always within the 2,048-byte ceiling."""
+    payload = _receipt_payload(journal)
+    while True:
+        text = _fenced({"conductor_run": payload})
+        if len(text.encode("utf-8")) <= 2048:
+            return text
+        if payload.get("steps"):
+            payload["steps"] = []
+            continue
+        if payload.get("warnings"):
+            payload["warnings"] = payload["warnings"][:-1]
+            continue
+        raise BookkeepingError("The receipt digest exceeds its byte budget.", code="receipt_overflow",
+                               step="receipt", outcome="unknown")
 
 
 # @beacon[
 #   id=conductor-bookkeeping@publish_receipt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Publish one citable administrative receipt beneath the submitted page or live state; preserve the input snapshot and create its intended receipt step before serializing the current block. A changed frozen receipt is unfrozen before its exact edit. The final publication of a completed pass freezes only a block equal to journal.summary; stale text stays writable with a process-log explanation. Return pages and their human children never freeze here.,
+#   comment=Publish one compact citable receipt beneath the bounded history Dock (the submitted page or live state only for bare test doubles); preserve no raw input snapshot and create its intended receipt step before serializing the current block. A changed frozen receipt is unfrozen before its exact edit. The final publication of a completed pass freezes only a block equal to journal.summary; stale text stays writable with a process-log explanation. Return pages and their human children never freeze here.,
 # ]
 async def publish_receipt(journal, *, runtime, create_only=False, final=False):
     """Prepare the receipt row before publishing; only a completed pass's final exact readback freezes it alone."""
     async with journal.executing():
         journal.initialize()
-        parent = journal.plan.get("page") or journal.plan["state"]["handle"]
+        parent = (journal.data.get("produce") or {}).get("history_dock") or journal.plan.get("page") or \
+            journal.plan["state"]["handle"]
         receipt = journal.data["produce"].get("receipt")
         if not receipt:
             # The submitted snapshot is immutable, even if a worker later fills its page.
@@ -4690,7 +4989,7 @@ async def publish_receipt(journal, *, runtime, create_only=False, final=False):
                    if block[0] in RECORD_INFOS and re.search(r"^conductor_run:", block[1], re.M)]
         _require(len(matches) == 1, "The citable receipt block is missing or ambiguous.",
                  code="receipt_conflict", step="receipt", outcome="unknown")
-        replacement = _fenced({"conductor_run": journal.summary()}).rstrip("\n")
+        replacement = _fenced({"conductor_run": _receipt_payload(journal)}).rstrip("\n")
         old = note[matches[0][3]:matches[0][4]]
         if old != replacement:
             base = "receipt publication"
@@ -4718,7 +5017,7 @@ async def publish_receipt(journal, *, runtime, create_only=False, final=False):
             await exact_edit(journal, name, runtime=runtime, target=receipt, search=old, replacement=replacement)
         if final and journal.data["outcome"] == "completed":
             receipt_name, live = await runtime.wf.read_note(receipt)
-            if _record(live, "conductor_run") != journal.summary():
+            if _record(live, "conductor_run") != _receipt_payload(journal):
                 with journal.process_log.open("a", encoding="utf-8") as stream:
                     stream.write("Receipt remains writable: its conductor_run block differs from journal.summary().\n")
                 return receipt
@@ -5206,6 +5505,12 @@ async def _step_sockets(journal, *, runtime):
         journal.save()
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_step_record,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Capture the immutable Conductor log beneath the bounded history Dock, freeze it, and record the human child and pointer; under SQLite authority no legacy state-phase write runs.,
+# ]
 async def _step_record(journal, *, runtime):
     plan = journal.plan
     if "step log basis" not in journal.data:
@@ -5214,7 +5519,8 @@ async def _step_record(journal, *, runtime):
         journal.save()
     content = journal.data["effects"].get("step log capture", {}).get("params", {}).get("content") or log_note(
         plan, journal, basis=journal.data["step log basis"])
-    log = await capture_artifact(journal, "step log capture", runtime=runtime, parent=plan["program"],
+    log = await capture_artifact(journal, "step log capture", runtime=runtime,
+                                 parent=journal.data.get("produce", {}).get("history_dock") or plan["program"],
                                  title=f"Conductor log · {journal.operation}", content=content)
     journal.data["produce"]["log"] = log
     journal.save()
@@ -5222,7 +5528,8 @@ async def _step_record(journal, *, runtime):
     after = _assignment_projection(plan, journal.data["produce"]["sockets"], final=True)
     after["log_head"] = log
     before = _assignment_projection(plan, journal.data["produce"]["sockets"], final=False)
-    await _state_phase(journal, "record and human", after, runtime=runtime, baseline=before)
+    if not journal.data.get("sqlite_authority"):
+        await _state_phase(journal, "record and human", after, runtime=runtime, baseline=before)
     human = await capture_artifact(
         journal, "human capture", runtime=runtime, parent=plan["page"],
         title="🗣️ For the human · " + _ordinary(plan["page_name"]),
@@ -5258,6 +5565,10 @@ async def _record_start_id(journal, job, receipt, *, runtime):
     if not target:
         return
     plan = journal.plan
+    if journal.data.get("sqlite_authority"):
+        journal.data.setdefault("start_ids", {})[job["key"]] = target
+        journal.save()
+        return
     t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
     same = lambda a, b: _same_node(t, a, b)
     _, note = await runtime.wf.read_note(plan["state"]["handle"])
@@ -5676,17 +5987,418 @@ async def _saved_step(page, *, runtime):
     return candidates[0] if candidates else None
 
 
+def _journal_key(journal):
+    core = re.search(r"\[ap:([A-Za-z0-9]+)\]", journal.program)
+    _require(core is not None, "The program needs an AP identity for bookkeeping.", code="state_invalid")
+    return f"{core[1].upper()}:{journal.directory.name}"
+
+
+def _require_execution_store(runtime):
+    """Fail closed before cutover for the engine-backed runtime; bare test doubles keep their legacy seam."""
+    if not _engine_backed(runtime):
+        return
+    _runtime_bookkeeping(runtime).require_migrated()
+
+
+def _baton_items(baton):
+    return [row for kind in ("in_flight", "wait", "scope_entry", "unreviewed_arrival")
+            for row in (baton or {}).get("items", {}).get(kind, [])]
+
+
+def _phase2_extra(desired):
+    skip = {"schema_version", "version", "updated", "history_dock", "log_head", "pending_halt",
+            "next_step", "next_reads", "in_flight", "waits", "active_scopes", "unreviewed_arrivals",
+            "handoff_status", "handoff"}
+    return {key: copy.deepcopy(value) for key, value in (desired or {}).items() if key not in skip}
+
+
+def _phase2_items(desired, previous):
+    upserts, settles = [], []
+    current = {row.get("socket"): row for row in (previous.get("in_flight") or [])
+               if isinstance(row, dict) and isinstance(row.get("socket"), str)}
+    wanted = {}
+    for row in desired.get("in_flight") or []:
+        socket = row.get("socket") if isinstance(row, dict) else None
+        if not isinstance(socket, str) or not HANDLE.fullmatch(socket):
+            continue
+        wanted[socket] = row
+        upserts.append({"item_kind": "in_flight", "item_key": socket, "socket_ap": socket,
+                        "session_id": row.get("session_id"), "status": "open",
+                        "payload": copy.deepcopy(row)})
+    settles.extend(("in_flight", socket) for socket in sorted(current.keys() - wanted.keys()))
+    previous_scopes = {handle for handle in (previous.get("active_scopes") or []) if isinstance(handle, str)}
+    wanted_scopes = {handle for handle in (desired.get("active_scopes") or []) if isinstance(handle, str)}
+    upserts.extend({"item_kind": "scope_entry", "item_key": handle, "status": "open",
+                    "payload": {"handle": handle}} for handle in sorted(wanted_scopes))
+    settles.extend(("scope_entry", handle) for handle in sorted(previous_scopes - wanted_scopes))
+    return upserts, settles
+
+
+def _record_phase0(journal, runtime):
+    bookkeeping = _runtime_bookkeeping(runtime)
+    journal_key = _journal_key(journal)
+    bookkeeping.record_journal(
+        journal_key=journal_key, program=journal.program, operation_id=journal.operation,
+        kind=journal.plan["kind"], instruction_ref=journal.plan.get("page"),
+        input_sha256=journal.input_sha256, input_bytes=len(journal.submitted.encode("utf-8")),
+        outcome="in_progress", journal_dir=str(journal.directory), journal_path=str(journal.journal_path),
+        summary=journal.summary())
+    journal.data["journal_key"] = journal_key
+    journal.save()
+    return journal_key
+
+
+def _record_terminal(journal, runtime):
+    bookkeeping = _runtime_bookkeeping(runtime)
+    outcome = journal.data.get("outcome") or "in progress"
+    finished = None
+    if outcome == "completed":
+        raw_finished = journal.data.get("finished_at")
+        if isinstance(raw_finished, (int, float)):
+            finished = float(raw_finished)
+        elif raw_finished:
+            try:
+                finished = datetime.fromisoformat(str(raw_finished).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                finished = None
+    bookkeeping.record_journal(
+        journal_key=journal.data.get("journal_key") or _journal_key(journal),
+        program=journal.program, operation_id=journal.operation, kind=journal.plan["kind"],
+        instruction_ref=journal.plan.get("page"), input_sha256=journal.input_sha256,
+        input_bytes=len(journal.submitted.encode("utf-8")), outcome=outcome,
+        receipt_ap=(journal.data.get("produce") or {}).get("receipt"),
+        journal_dir=str(journal.directory), journal_path=str(journal.journal_path),
+        summary=journal.summary(), finished_at=finished)
+
+
+async def _ensure_history_dock(journal, *, runtime):
+    """Phase 1: one pinned local Conductor history Dock, reused with zero writes once recorded."""
+    from engine.prog.bookkeeping import HISTORY_DOCK_PIN_REASON
+    plan = journal.plan
+    bookkeeping = _runtime_bookkeeping(runtime)
+    state = bookkeeping.get_baton(_runtime_store(runtime), journal.program) or {}
+    if state.get("history_dock_ap"):
+        dock = state["history_dock_ap"]
+        version = int(state.get("version") or plan["state"].get("version") or 1)
+    else:
+        rows = await runtime.children(journal.program)
+        existing = next((row for row in rows if _is_history_row(row)), None)
+        if existing is not None:
+            dock = existing.get("ap_id") or existing["id"]
+        else:
+            reply = _reply(await runtime.wf.call("anchor", "dock.create", {
+                "parent_handle": journal.program,
+                "topic": f"📁 Conductor history · {journal.program}",
+                "description": "Bounded Conductor logs, Reports, and run receipts (W4-D); "
+                               "always writable, frozen children archive individually.",
+                "local": True, "ap_id": "auto", "record_kind": "scope"}))
+            detail = reply.get("detail") or {}
+            roots = detail.get("root_node_ids") or []
+            dock = (roots[0] if roots else None) or reply.get("uuid") or reply.get("ap_id")
+            _require(isinstance(dock, str) and HANDLE.fullmatch(dock),
+                     "The history Dock did not resolve.", code="history_dock_unavailable",
+                     step="history dock", outcome="unknown")
+        await runtime.wf.call("node", "pin", {"handles": [dock], "reason": HISTORY_DOCK_PIN_REASON,
+                                              "by": "Conductor bookkeeping"})
+        result = bookkeeping.set_history_dock(journal.program, dock,
+                                              state_handle=plan["state"].get("handle"))
+        version = int(result["version"])
+    plan["state"]["history_dock_ap"] = dock
+    plan["state"]["version"] = max(int(plan["state"].get("version") or 1), version)
+    journal.data["expected_version"] = int(plan["state"]["version"])
+    journal.data.setdefault("produce", {})["history_dock"] = dock
+    journal.save()
+    return dock
+
+
+async def _capture_step_log(journal, *, runtime, parent):
+    plan = journal.plan
+    if "step log basis" not in journal.data:
+        journal.data["step log basis"] = copy.deepcopy(plan["state"]["value"])
+        journal.save()
+    content = journal.data["effects"].get("step log capture", {}).get("params", {}).get("content") or         log_note(plan, journal, basis=journal.data["step log basis"])
+    log = await capture_artifact(journal, "step log capture", runtime=runtime, parent=parent,
+                                 title=f"Conductor log · {journal.operation}", content=content)
+    journal.data["produce"]["log"] = log
+    journal.save()
+    await _freeze_artifact(journal, "step log freeze", runtime=runtime, target=log, source=plan["page"])
+    return log
+
+
+def _commit_sqlite_step(journal, runtime, *, log_handle):
+    """Phase 2 for a step: one authoritative SQLite commit, then current-version readback."""
+    from engine.prog.bookkeeping import BookkeepingConflict as ProgBookkeepingConflict
+    plan = journal.plan
+    bookkeeping = _runtime_bookkeeping(runtime)
+    sockets = journal.data["produce"].get("sockets") or {}
+    desired = _assignment_projection(plan, sockets, final=False)
+    previous = plan["state"]["value"]
+    upserts, settles = _phase2_items(desired, previous)
+    try:
+        result = bookkeeping.step(
+            journal.program, journal_key=_journal_key(journal),
+            expected_version=int(journal.data.get("expected_version") or plan["state"]["version"]),
+            next_step=desired.get("next_step"), next_reads=desired.get("next_reads") or [],
+            pending_halt=desired.get("pending_halt"), log_head_ap=log_handle,
+            state_extra=_phase2_extra(desired), upsert_items=upserts, settle_items=settles)
+    except ProgBookkeepingConflict as error:
+        journal.failure("phase2", "failed", str(error))
+        bookkeeping.record_journal(
+            journal_key=_journal_key(journal), program=journal.program, operation_id=journal.operation,
+            kind=plan["kind"], instruction_ref=plan.get("page"), input_sha256=journal.input_sha256,
+            input_bytes=len(journal.submitted.encode("utf-8")), outcome="failed",
+            journal_dir=str(journal.directory), journal_path=str(journal.journal_path),
+            summary=journal.summary())
+        raise BookkeepingError(str(error), code="state_conflict", step="phase2", outcome="failed") from error
+    plan["state"]["version"] = int(result["current_state_version"])
+    journal.data["phase2_state_version"] = int(result["state_version"])
+    journal.data["sqlite_authority"] = True
+    journal.save()
+    return result
+
+
+def _commit_sqlite_handoff(journal, runtime, *, log_handle):
+    """Phase 2 for a handoff: the baton and its ledger commit in one SQLite transaction."""
+    from engine.prog.bookkeeping import BookkeepingConflict as ProgBookkeepingConflict
+    plan = journal.plan
+    bookkeeping = _runtime_bookkeeping(runtime)
+    desired = plan["state_plan"]["after"]
+    previous = plan["state_plan"]["before"]
+    upserts, settles = _phase2_items(desired, previous)
+    try:
+        result = bookkeeping.handoff(
+            journal.program, journal_key=_journal_key(journal),
+            expected_version=int(journal.data.get("expected_version") or plan["state"]["version"]),
+            reason=plan["input"]["reason"], predecessor_n=int(plan["input"]["session_number"]),
+            successor_n=None, chat_notes=plan["input"].get("chat_only_notes", []),
+            next_step=desired.get("next_step"), next_reads=desired.get("next_reads") or [],
+            pending_halt=desired.get("pending_halt"), log_head_ap=log_handle,
+            state_extra=_phase2_extra(desired), upsert_items=upserts, settle_items=settles)
+    except ProgBookkeepingConflict as error:
+        journal.failure("phase2", "failed", str(error))
+        bookkeeping.record_journal(
+            journal_key=_journal_key(journal), program=journal.program, operation_id=journal.operation,
+            kind=plan["kind"], instruction_ref=plan.get("page"), input_sha256=journal.input_sha256,
+            input_bytes=len(journal.submitted.encode("utf-8")), outcome="failed",
+            journal_dir=str(journal.directory), journal_path=str(journal.journal_path),
+            summary=journal.summary())
+        raise BookkeepingError(str(error), code="state_conflict", step="phase2", outcome="failed") from error
+    plan["state"]["version"] = int(result["current_state_version"])
+    journal.data["phase2_state_version"] = int(result["state_version"])
+    journal.data["sqlite_authority"] = True
+    journal.save()
+    return result
+
+
+async def _render_state_mirror(journal, *, runtime):
+    """Phase 3 monotonic mirror: current SQLite state wins, a stray edit is only a warning."""
+    plan = journal.plan
+    if plan["state"]["kind"] != "full":
+        return
+    from engine.prog.bookkeeping import render_conductor_state
+    bookkeeping = _runtime_bookkeeping(runtime)
+    store = _runtime_store(runtime)
+    async with journal.mutating_program():
+        _, live = await runtime.wf.read_note(plan["state"]["handle"])
+        drift = bookkeeping.check_mirror_drift(store, journal.program, live)
+        if drift["drifted"]:
+            warnings = journal.data.setdefault("warnings", [])
+            if "mirror_drift_detected" not in warnings:
+                warnings.append("mirror_drift_detected")
+            journal.save()
+        baton = bookkeeping.get_baton(store, journal.program)
+        if baton is None:
+            return
+        rendered, digest = render_conductor_state(baton, _baton_items(baton))
+        journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": digest}
+        journal.save()
+        if live != rendered:
+            await runtime.wf.call("node", "edit", {"node_handle": plan["state"]["handle"], "note": rendered})
+        bookkeeping.set_rendered_sha256(journal.program, digest, min_version=int(baton["version"]))
+
+
+async def _flush_finished_observations(data):
+    """A repeat of a finished operation repairs any observation publication left pending."""
+    records = data.get("observation_records") or {}
+    if data.get("kind") != "handoff" or not records or not (data.get("observations") or {}).get("pending"):
+        return data
+    path = data.get("journal")
+    if not path:
+        return data
+    journal_path = Path(str(path))
+    try:
+        saved = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return data
+    stored = saved.get("observation_records") or {}
+    observation_file = (saved.get("observations") or {}).get("path") or data.get("observations", {}).get("path") or ""
+    for key, row in stored.items():
+        if row.get("published"):
+            continue
+        try:
+            merged = await asyncio.to_thread(observe_return, row["value"], observation_file=str(observation_file))
+            row.update(value=merged, published=True, error=None)
+        except Exception:
+            continue
+    pending = [key for key, row in stored.items() if not row.get("published")]
+    limitations = list((saved.get("observation_limitations") or []))
+    ids = [row.get("value", {}).get("return_id") for row in stored.values() if row.get("published")]
+    saved["observations"] = {"path": str(observation_file), "ids": [i for i in ids if i],
+                             "limitations": limitations, "pending": pending}
+    _atomic_json(journal_path, saved)
+    return saved
+
+
 # @beacon[
 #   id=conductor-bookkeeping@execute_step,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished steps directly from their journal before constructing an executor; otherwise carry the authored return through resumable effects native-owner starts cards and waits. A Conductor that no longer holds the plan's program is refused before the first effect. Freeze only the final exact receipt and then cut its full input to identity; never freeze the return page or human child or decide work.,
+#   comment=Fail closed pre-cutover, hold the shared migration lock, and run the A->B-safe Phase 0-4 saga for a full program: one pinned history Dock, one Phase-2 SQLite commit, Dock-parented log/human/receipt, a monotonic mirror and a compact <=2 KiB receipt; a finished repeat repairs only pending observations. Quick programs and bare test doubles keep the legacy orchestration seam.,
 # ]
 async def execute_step(page: str, *, runtime, max_s: int | None = None) -> dict:
+    """Fail closed before cutover, then run the bounded Phase 0-4 saga for a full program."""
+    from engine.prog.bookkeeping import acquire_bookkeeping_shared_lock
+    if not _engine_backed(runtime):
+        return await _execute_step_legacy(page, runtime=runtime, max_s=max_s)
+    _require_execution_store(runtime)
+    with acquire_bookkeeping_shared_lock():
+        plan = await _saved_step(page, runtime=runtime)
+        if plan and _operation_finished(plan):
+            return copy.deepcopy(plan)
+        plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
+        if plan["state"]["kind"] != "full":
+            return await _execute_step_legacy(page, runtime=runtime, max_s=max_s)
+        return await _execute_step_saga(plan, page, runtime=runtime, max_s=max_s)
+
+
+async def _execute_step_saga(plan, page, *, runtime, max_s):
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(plan["program"])
+    journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
+    journal.runtime = runtime
+    async with journal.executing():
+        if journal.data and _operation_finished(journal.data):
+            return await _flush_finished_observations(copy.deepcopy(journal.data))
+        journal.initialize()
+        plan = journal.plan
+        journal.data["sqlite_authority"] = True
+        journal.save()
+        try:
+            _record_phase0(journal, runtime)
+            dock = await _ensure_history_dock(journal, runtime=runtime)
+            if journal.data["steps"].get("check", {}).get("status") != "completed":
+                checked = await plan_step(page, runtime=runtime, max_s=max_s)
+                _require(checked["input"]["note"] == plan["input"]["note"],
+                         "The submitted page changed before effects; plan the current operation.",
+                         code="input_conflict")
+                journal.step("check", "completed")
+                journal.recovered("check")
+            await _step_sockets(journal, runtime=runtime)
+            log = await _capture_step_log(journal, runtime=runtime, parent=dock)
+            async with journal.mutating_program():
+                _commit_sqlite_step(journal, runtime=runtime, log_handle=log)
+                journal.step("phase2", "completed")
+                journal.recovered("phase2")
+            await _step_record(journal, runtime=runtime)
+            await _incoming_observations(journal, runtime=runtime)
+            if journal.data["steps"].get("start", {}).get("status") != "completed":
+                journal.step("start", "in progress")
+                journal.data.pop("start_job", None)
+                authored = plan["input"]["run"]["start"]
+                authored = authored if isinstance(authored, list) else [authored] if authored else []
+                by_key = {job["key"]: job for job in plan["jobs"]}
+                for start in authored:
+                    job = by_key[start.get("job", "main")]
+                    journal.data["start_job"] = job["key"]
+                    await _start_job(journal, job, runtime=runtime)
+                journal.data["starts_settled"] = True
+                journal.save()
+                for job in plan["jobs"]:
+                    if job["key"] in journal.data.get("starts", {}):
+                        journal.data["start_job"] = job["key"]
+                        await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
+                journal.data.pop("start_job", None)
+                journal.step("start", "completed")
+                journal.recovered("start")
+                journal.recovered("id readback")
+            if journal.data["steps"].get("card and parse", {}).get("status") != "completed":
+                journal.step("card and parse", "in progress")
+                if not journal.data.get("card_completed"):
+                    card = plan["input"]["run"].get("card", {})
+                    if card:
+                        journal.data.setdefault("card_intent", copy.deepcopy(card))
+                        journal.save()
+                        journal.data["card"] = await _await(runtime.write_card(plan["program"], card, journal=journal))
+                    journal.data["card_completed"] = True
+                    journal.save()
+                checked = await _await(runtime.check_records(plan, journal=journal))
+                journal.data["records_check"] = checked
+                journal.save()
+                _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
+                         code="records_invalid", step="card and parse")
+                journal.step("card and parse", "completed")
+                journal.recovered("card and parse")
+            journal.data["then"], journal.data["on_return"] = plan.get("then"), plan.get("on_return")
+            journal.save()
+            await _render_state_mirror(journal, runtime=runtime)
+            await publish_receipt(journal, runtime=runtime, create_only=True)
+            await _step_wait(journal, runtime=runtime, max_s=max_s)
+        except Exception as error:
+            start_job = journal.data.get("start_job")
+            if isinstance(error, BookkeepingError):
+                step, outcome = error.step, error.outcome
+            elif start_job and journal.data.get("current_step") == "start":
+                step, outcome = "start " + start_job, "unknown"
+            else:
+                step, outcome = journal.data.get("current_step", "execution"), "failed"
+            journal.failure(step, outcome, str(error))
+            if any(r.get("target") for r in journal.data.get("starts", {}).values()):
+                journal.data["starts_settled"] = True
+                journal.save()
+                try:
+                    async with journal.mutating_program():
+                        for job in plan["jobs"]:
+                            if job["key"] in journal.data.get("starts", {}):
+                                await _record_start_id(journal, job, journal.data["starts"][job["key"]],
+                                                       runtime=runtime)
+                except Exception as follow_error:
+                    journal.failure("id readback", "unknown", str(follow_error))
+                await _step_wait(journal, runtime=runtime, max_s=max_s)
+        else:
+            for name in sorted(journal.data.get("pending", {})):
+                journal.recovered(name)
+        journal.recovered("wait")
+        journal.data["outcome"] = _step_outcome(journal)
+        journal.data["next"] = (
+            "The supplied return was carried out; read its receipt and the native wait outcome."
+            if journal.data["outcome"] == "completed"
+            else "Reconcile the named unfinished bookkeeping and re-arm the retained exact wait commands; "
+                 "do not repeat a start.")
+        journal.save()
+        try:
+            await publish_receipt(journal, runtime=runtime)
+        except BookkeepingError as error:
+            journal.failure(error.step, error.outcome, str(error))
+        else:
+            settled = _step_outcome(journal)
+            if settled != journal.data["outcome"] or settled == "completed":
+                journal.data["outcome"] = settled
+                journal.save()
+                if settled == "completed":
+                    try:
+                        await publish_receipt(journal, runtime=runtime, final=True)
+                    except BookkeepingError as error:
+                        journal.failure(error.step, error.outcome, str(error))
+        _finish_operation(journal, runtime=runtime)
+        _record_terminal(journal, runtime)
+        return copy.deepcopy(journal.data)
+
+
+async def _execute_step_legacy(page: str, *, runtime, max_s: int | None = None) -> dict:
     """Replay a finished receipt, or resume the full plan and cut it after final publication."""
     plan = await _saved_step(page, runtime=runtime)
     if plan and _operation_finished(plan):
-        return copy.deepcopy(plan)
+        return await _flush_finished_observations(copy.deepcopy(plan))
     plan = plan or await plan_step(page, runtime=runtime, max_s=max_s)
     from conductor_fence import require_conductor_hold
     require_conductor_hold(plan["program"])   # a retired Conductor cuts no step for the program
@@ -6016,7 +6728,31 @@ async def _carry_handoff_observations(journal, *, runtime):
     await _flush_observations(journal)
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_handoff_log_and_tidy,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Capture and freeze the handoff log beneath the bounded history Dock and record the tidied projection; the legacy state-phase body remains only for bare test doubles.,
+# ]
 async def _handoff_log_and_tidy(journal, *, runtime):
+    if not journal.data.get("sqlite_authority"):
+        return await _handoff_log_and_tidy_legacy(journal, runtime=runtime)
+    plan = journal.plan
+    content = journal.data["effects"].get("handoff log capture", {}).get("params", {}).get("content") or \
+        log_note(plan, journal)
+    log = await capture_artifact(journal, "handoff log capture", runtime=runtime,
+                                 parent=journal.data.get("produce", {}).get("history_dock") or plan["program"],
+                                 title=f"Conductor log · {journal.operation}", content=content)
+    journal.data["produce"]["log"] = log
+    journal.save()
+    await _freeze_artifact(journal, "handoff log freeze", runtime=runtime, target=log,
+                           source=plan["state"]["handle"])
+    journal.data["tidied_state"] = copy.deepcopy(plan["state_plan"]["after"])
+    journal.data["tidy_inventory"] = copy.deepcopy(plan["inventory"])
+    journal.save()
+
+
+async def _handoff_log_and_tidy_legacy(journal, *, runtime):
     plan = journal.plan
     content = journal.data["effects"].get("handoff log capture", {}).get("params", {}).get("content") or log_note(plan, journal)
     log = await capture_artifact(journal, "handoff log capture", runtime=runtime, parent=plan["program"],
@@ -6037,30 +6773,7 @@ async def _handoff_log_and_tidy(journal, *, runtime):
     journal.save()
 
 
-async def _handoff_baton(journal, *, runtime):
-    plan, captures = journal.plan, []
-    for index, item in enumerate(plan["input"].get("chat_only_notes", [])):
-        target = await capture_artifact(
-            journal, "chat note " + str(index), runtime=runtime, parent=plan["working_notes"],
-            title=f"Working note · {journal.operation} · {index + 1}",
-            content=_fenced({"conductor_chat_note": {"program": journal.program, "operation": journal.operation,
-                                                      **copy.deepcopy(item)}}), record_kind="note")
-        captures.append({"handle": target, **{key: item[key] for key in ("class", "speaker", "time", "at") if key in item}})
-    desired = copy.deepcopy(plan["state_plan"]["after"])
-    desired["log_head"] = journal.data["produce"]["log"]
-    desired["handoff"]["chat_only_notes"] = captures
-    desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
-    await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
-    _, note = await runtime.wf.read_note(plan["state"]["handle"])
-    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
-        plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
-    journal.data["sizes"] = copy.deepcopy(plan["sizes"])
-    journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")
-    journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": _digest(note)}
-    journal.save()
-
-
-async def _link_handoff_report(journal, *, runtime, report):
+async def _link_handoff_report_legacy(journal, *, runtime, report):
     """Use the registry owner's exact row projection, not another sessions serializer."""
     name = "registry report link"
     stored = journal.data["effects"].get(name)
@@ -6107,6 +6820,71 @@ async def _link_handoff_report(journal, *, runtime, report):
     journal.save()
 
 
+# @beacon[
+#   id=conductor-bookkeeping@_handoff_baton,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Capture chat-only Working notes, and under SQLite authority record sizes without any direct state edit; the legacy YAML baton body remains only for bare test doubles.,
+# ]
+async def _handoff_baton(journal, *, runtime):
+    plan, captures = journal.plan, []
+    for index, item in enumerate(plan["input"].get("chat_only_notes", [])):
+        target = await capture_artifact(
+            journal, "chat note " + str(index), runtime=runtime, parent=plan["working_notes"],
+            title=f"Working note · {journal.operation} · {index + 1}",
+            content=_fenced({"conductor_chat_note": {"program": journal.program, "operation": journal.operation,
+                                                      **copy.deepcopy(item)}}), record_kind="note")
+        captures.append({"handle": target, **{key: item[key] for key in ("class", "speaker", "time", "at") if key in item}})
+    if journal.data.get("sqlite_authority"):
+        journal.data["sizes"] = copy.deepcopy(plan["sizes"])
+        journal.data["chat_captures"] = captures
+        journal.save()
+        return
+    desired = copy.deepcopy(plan["state_plan"]["after"])
+    desired["log_head"] = journal.data["produce"]["log"]
+    desired["handoff"]["chat_only_notes"] = captures
+    desired["handoff"]["unhandled_returns"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
+    await _state_phase(journal, "write the baton", desired, runtime=runtime, baseline=journal.data["tidied_state"])
+    _, note = await runtime.wf.read_note(plan["state"]["handle"])
+    measured = state_adapter({**plan["context"]["root"], "note": note}, plan["context"]["tree"]["nodes"]) if (
+        plan["state"]["kind"] == "quick") else {"bytes": len(note.encode("utf-8"))}
+    journal.data["sizes"] = copy.deepcopy(plan["sizes"])
+    journal.data["sizes"]["state"].update(bytes_after_tidy=measured["bytes"], after_basis="actual")
+    journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": _digest(note)}
+    journal.save()
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_link_handoff_report,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Attach the Report through W4-A tenures.set_report under expected_version, strictly scoped to the stopping session number, with the legacy registry-row projection only for bare test doubles.,
+# ]
+async def _link_handoff_report(journal, *, runtime, report):
+    """W4-A's sole (program, number)->Report link, CAS-scoped to the stopping session only."""
+    if not journal.data.get("sqlite_authority"):
+        return await _link_handoff_report_legacy(journal, runtime=runtime, report=report)
+    from engine.seats import tenures
+    number = int(journal.plan["input"]["session_number"])
+    scope = f"program:{journal.program}"
+    tenure = tenures.get(_runtime_store(runtime), scope, "conductor", number)
+    if tenure is None:
+        journal.data.setdefault("warnings", []).append("report_link_tenure_missing")
+        journal.save()
+        return
+    if tenure.report_ap != report:
+        tenures.set_report(_runtime_store(runtime), scope, "conductor", number, report,
+                           expected_version=tenure.version, overwrite=tenure.report_ap is not None)
+    journal.data["registry_link"] = {"program": journal.program, "number": number, "report": report}
+    journal.save()
+
+
+# @beacon[
+#   id=conductor-bookkeeping@_handoff_account,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Capture or continue the numbered Conductor Report beneath the bounded history Dock, add its human child, then link through W4-A CAS; tethers and development-artifact receipts keep their existing owners.,
+# ]
 async def _handoff_account(journal, *, runtime):
     plan, request = journal.plan, journal.plan["input"]
     for index, item in enumerate(request.get("tethers", [])):
@@ -6141,7 +6919,8 @@ async def _handoff_account(journal, *, runtime):
     else:
         text = _handoff_report_body(plan, sizes=journal.data["sizes"], recorded_at=plan["state_plan"]["after"]["updated"],
                                     author=f"Conductor -{request['session_number']:03d}")
-        report = await capture_artifact(journal, "report capture", runtime=runtime, parent=plan["program"],
+        report = await capture_artifact(journal, "report capture", runtime=runtime,
+                                         parent=journal.data.get("produce", {}).get("history_dock") or plan["program"],
                                          title=f"Conductor Report · {request['session_number']:03d}", content=text,
                                          tags=["prog-report--expand"], record_kind="report")
     journal.data["produce"]["report"] = report
@@ -6184,7 +6963,9 @@ async def _handoff_seat(journal, *, runtime):
         context = await _context(journal.program, runtime)
         carried = list(dict.fromkeys(r["value"]["return_id"] for r in journal.data.get("observation_records", {}).values()))
         facts = _startup_facts(journal.plan, context["state"], observation_file=journal.observation_file,
-                               carried_ids=carried, registry=context["registry"])
+                               carried_ids=carried, registry=context["registry"]) if journal.data.get("sqlite_authority") else \
+            _startup_facts_legacy(journal.plan, context["state"], observation_file=journal.observation_file,
+                                  carried_ids=carried, registry=context["registry"])
         journal.data["startup_facts"] = facts
         # The requested seat (if any) stays on the receipt beside its existing fields.
         journal.data["successor"] = receipt = {"status": "in progress", "phase": "intent",
@@ -6234,6 +7015,10 @@ async def _handoff_successor_record(journal, *, runtime):
     receipt = journal.data["successor"]
     if receipt["status"] != "bound":
         return
+    if journal.data.get("sqlite_authority"):
+        journal.data["successor_recorded"] = {"number": receipt.get("number"), "target": receipt.get("target")}
+        journal.save()
+        return
     _, note = await runtime.wf.read_note(journal.plan["state"]["handle"])
     live = _record(note, journal.plan["state"]["key"], required=True)
     _require(isinstance(live.get("handoff"), dict),
@@ -6275,15 +7060,126 @@ async def _handoff_mutation_section(journal, step):
 #   id=conductor-bookkeeping@execute_handoff,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Return finished stops from their journal before constructing an executor; otherwise resume log tidy baton Report human registry HTML and existing self-resume outside the short mutation section. A Conductor that no longer holds the program is refused before the stop, the tidy or a seated successor. After card and exact final publication cut the input to identity; retain uncertain successors and return evidence without replacing a doubtful launch.,
+#   comment=Fail closed pre-cutover, hold the shared migration lock, and run the A->B-safe Phase 0-4 handoff saga for a full program: one pinned history Dock, one Phase-2 SQLite baton commit, Dock-parented log/Report/receipt, a W4-A CAS Report link scoped to the stopping session, a monotonic mirror and a compact <=2 KiB receipt. Quick programs and bare test doubles keep the legacy orchestration seam.,
 # ]
 async def execute_handoff(program: str, request: dict, *, runtime) -> dict:
+    """Fail closed before cutover, then run the bounded Phase 0-4 handoff saga for a full program."""
+    from engine.prog.bookkeeping import acquire_bookkeeping_shared_lock
+    if not _engine_backed(runtime):
+        return await _execute_handoff_legacy(program, request, runtime=runtime)
+    _require_execution_store(runtime)
+    with acquire_bookkeeping_shared_lock():
+        submitted = getattr(request, "submitted_text", None) or yaml.safe_dump(
+            {"handoff_request": dict(request)}, sort_keys=False)
+        request = parse_handoff_file(submitted, program)
+        plan = await _saved_handoff(program, request, runtime=runtime)
+        if plan and _operation_finished(plan):
+            return copy.deepcopy(plan)
+        plan = plan or await plan_handoff(program, request, runtime=runtime)
+        if plan["state"]["kind"] != "full":
+            return await _execute_handoff_legacy(program, request, runtime=runtime)
+        return await _execute_handoff_saga(plan, runtime=runtime)
+
+
+async def _execute_handoff_saga(plan, *, runtime):
+    from conductor_fence import require_conductor_hold
+    require_conductor_hold(plan["program"])
+    _require(plan["state_plan"]["selection_complete"],
+             "Every entry in the reviewed tidy inventory needs its keep or retire disposition before execution.")
+    journal = OperationJournal(plan, directory=getattr(runtime, "journal_directory", None))
+    journal.runtime = runtime
+    async with journal.executing():
+        if journal.data and _operation_finished(journal.data):
+            return await _flush_finished_observations(copy.deepcopy(journal.data))
+        journal.initialize()
+        plan = journal.plan
+        plan["sqlite_authority"] = True
+        journal.data["sqlite_authority"] = True
+        journal.save()
+        try:
+            _record_phase0(journal, runtime)
+            dock = await _ensure_history_dock(journal, runtime=runtime)
+            for step in plan["steps"]:
+                if journal.data["steps"].get(step, {}).get("status") == "completed":
+                    continue
+                async with _handoff_mutation_section(journal, step):
+                    journal.step(step, "in progress")
+                    if step == "export":
+                        if not journal.data.get("sqlite_authority"):
+                            _, note = await runtime.wf.read_note(plan["state"]["handle"])
+                            _require(_digest(note) == plan["export"]["sha256"],
+                                     "The state changed after preflight; preserve the live note and reconcile this plan.",
+                                     code="state_conflict", step="export", outcome="unknown")
+                        journal.data["export"] = copy.deepcopy(plan["export"])
+                        journal.save()
+                    elif step == "log and tidy":
+                        await _handoff_log_and_tidy(journal, runtime=runtime)
+                    elif step == "write the baton":
+                        _commit_sqlite_handoff(journal, runtime=runtime,
+                                               log_handle=journal.data["produce"].get("log"))
+                        await _handoff_baton(journal, runtime=runtime)
+                        await _carry_handoff_observations(journal, runtime=runtime)
+                        await publish_receipt(journal, runtime=runtime, create_only=True)
+                    elif step == "check records":
+                        checked = await _await(runtime.check_records(plan, journal=journal))
+                        journal.data["records_check"] = checked
+                        journal.save()
+                        _require(not checked.get("errors"), f"Records check failed: {checked.get('errors')}",
+                                 code="records_invalid", step=step)
+                    elif step == "file the account":
+                        await _handoff_account(journal, runtime=runtime)
+                    elif step == "link HTML":
+                        if plan["html_link"].get("command"):
+                            await _handoff_owner(journal, "HTML landing", lambda: runtime.land_handoff_html(
+                                plan["input"]["card"]["report"], journal.data["produce"]["human"], journal=journal))
+                        else:
+                            journal.data.setdefault("owner_effects", {})["HTML landing"] = {
+                                "status": "completed", "result": copy.deepcopy(plan["html_link"])}
+                            journal.save()
+                    elif step == "freeze":
+                        for kind in ("human", "report"):
+                            await _freeze_artifact(
+                                journal, "report human freeze" if kind == "human" else "report freeze",
+                                runtime=runtime, target=journal.data["produce"][kind],
+                                source=plan["state"]["handle"])
+                    elif step == "seat the successor":
+                        await _handoff_seat(journal, runtime=runtime)
+                    elif step == "record successor":
+                        await _handoff_successor_record(journal, runtime=runtime)
+                    elif step == "card":
+                        await _handoff_owner(journal, "card", lambda: runtime.write_card(
+                            plan["program"], plan["card"], journal=journal))
+                    journal.step(step, "completed")
+                    journal.recovered(step)
+                    await _checkpoint(runtime, "after handoff step", step, journal)
+            await _render_state_mirror(journal, runtime=runtime)
+        except Exception as error:
+            step = error.step if isinstance(error, BookkeepingError) else journal.data.get("current_step", "handoff")
+            journal.failure(step, error.outcome if isinstance(error, BookkeepingError) else "failed", str(error))
+        journal.data["outcome"] = ("unknown" if any(v["outcome"] == "unknown" for v in journal.data.get("pending", {}).values())
+                                    else "failed" if journal.data.get("pending") else "completed")
+        journal.data["next"] = (
+            "The authored stop is recorded; the live state and receipt hold the actual successor facts."
+            if journal.data["outcome"] == "completed"
+            else "Reconcile the named unfinished effect and the preserved successor evidence; "
+                 "do not start a replacement.")
+        journal.save()
+        try:
+            await publish_receipt(journal, runtime=runtime, final=True)
+        except BookkeepingError as error:
+            journal.failure(error.step, error.outcome, str(error))
+        _finish_operation(journal, runtime=runtime)
+        _record_terminal(journal, runtime)
+        return copy.deepcopy(journal.data)
+
+
+async def _execute_handoff_legacy(program: str, request: dict, *, runtime) -> dict:
     """Replay a finished stop, or resume its full input through the final receipt and cut."""
     submitted = getattr(request, "submitted_text", None) or yaml.safe_dump({"handoff_request": dict(request)}, sort_keys=False)
     request = parse_handoff_file(submitted, program)
     plan = await _saved_handoff(program, request, runtime=runtime)
     if plan and _operation_finished(plan):
-        return copy.deepcopy(plan)
+        return await _flush_finished_observations(copy.deepcopy(plan))
     plan = plan or await plan_handoff(program, request, runtime=runtime)
     from conductor_fence import require_conductor_hold
     require_conductor_hold(plan["program"])   # before the stop, the tidy or a successor is seated
@@ -6738,71 +7634,84 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 #   comment=Adapt the shared Workflowy native start wait card and records owners to returns and hand-overs (resolving self.launcher canonically via published_source.stable_entry); surface daemon scry refusals before inventory projection and retain existing self-resume dry run HTML registry and doubtful-launch evidence without a replacement or routing service; the return_loop boundaries hand an adopted program's waits (its own return_loop: adopted and stage 2 live) to the Switchboard through oc.sh switchboard, adopting no program themselves.,
 # ]
 class BookkeepingRuntime:
-    """Reuse existing step and stop owners; preserve inventory refusals and doubtful-launch evidence."""
-    def __init__(self, wf, *, journal_directory=None):
+    """Reuse existing step and stop owners; O(1) light reads and a bounded active-scope inventory."""
+    def __init__(self, wf, *, journal_directory=None, store=None, bookkeeping=None, room=None):
         from published_source import stable_entry
         self.wf = wf
         self.journal_directory = journal_directory
         self.launcher = str(stable_entry("scripts/oc.sh", origin=__file__))
-
-    async def inventory(self, program):
-        """Read the complete archive-inclusive tree; request it uncapped (size_limit 0) and
-        surface daemon refusals before projection. The program's earlier-record Docks are
-        discovered through the existing oc_view_story owner (cut ledger, root-note lines,
-        siblings), read archive-inclusively, and returned oldest first with their rows.
-        The cut ledger's recorded placements (oc_archive_cut.recorded_placements) come back
-        beside them as `placements` and each Dock's moved-root order as `dock_root_order`,
-        for the history reader's virtual placement; an unreadable ledger keeps today's
-        standard-error note and yields no placements. The retained-anchor order comes back
-        beside them too as `retained_anchor_order`: for each archived subtree root the recorded
-        placements name as an anchor, witnesses read by _retained_anchor_order from the root's
-        own archive export and the snapshot the referring placement event cites — NEXUS's
-        archive serving order is a display projection, and such an anchor stands at its
-        witnessed gap among the live siblings, never at the display tail; evidence that fails a
-        check is a named unavailable reason, never a refusal. A named Dock that cannot be read
-        is a named preflight failure; a discovery source that cannot be read prints its note to
-        standard error, never a refusal."""
-        from oc_archive_inventory import inventory_from_scry
-        from oc_view_story import _earlier_records
-        value = _reply(await self.wf.call("node", "scry", {"root_handle": program, "allow_anchor_dock": True,
-                                                        "include_archives": True, "size_limit": 0}))
-        if value.get("success") is False or value.get("error"):
-            error = value.get("error") or {}
-            code = error.get("code", "inventory_unreadable") if isinstance(error, dict) else "inventory_unreadable"
-            message = (error.get("message") or str(error)) if isinstance(error, dict) else str(error)
-            raise BookkeepingError(f"Workflowy node.scry failed for {program} ({code}): {message}", code=code)
-        terrain = inventory_from_scry(value)
-        root_row = terrain["root"]
-        rows, records, notes, missing = await _earlier_records(self.wf, root_row, {row["id"] for row in terrain["rows"]})
-        for note in notes:
-            print(note, file=sys.stderr)
-        if missing:
-            first = missing[0]
-            raise BookkeepingError(
-                f"The earlier-record Dock {first.get('handle') or first.get('dock')} could not be read: {first.get('reason')}",
-                code="inventory_unreadable")
-        ordered = _earlier_record_order(records, root_row.get("note") or "")
-        by_dock = defaultdict(list)
-        for row in rows:
-            by_dock[row["earlier_record"]["dock"]].append(row)
-        nodes = [*terrain["rows"], *(row for record in ordered for row in by_dock.get(record["dock"], []))]
-        try:
-            from oc_archive_cut import ledger_read, recorded_placements
-            events = ledger_read()
-            placements, dock_order = recorded_placements(events, root_row["id"], root_row.get("ap_id"))
-        except (OSError, UnicodeError, ValueError):
-            events, placements, dock_order = [], {}, {}
-        retained = _retained_anchor_order(nodes, events, root_row["id"], root_row.get("ap_id"), placements)
-        return {"root": root_row["id"],
-                "nodes": nodes,
-                "earlier_records": [record["handle"] for record in ordered],
-                "placements": placements, "dock_root_order": dock_order,
-                "retained_anchor_order": retained}
+        self.store = store
+        self.bookkeeping = bookkeeping
+        self.room = room
 
     async def children(self, parent):
-        tree = await self.inventory(parent)
-        root = tree["root"]
-        return [row for row in tree["nodes"] if row["parent_id"] == root]
+        """Read only the direct depth-1 children of one node; never recurse."""
+        value = _scry_value(await self.wf.call("node", "scry", {
+            "root_handle": parent, "depth": 1, "allow_anchor_dock": True,
+            "include_archives": True, "size_limit": 0}), parent)
+        rows = _scry_rows(value)
+        root_id = rows[0]["id"] if rows else parent
+        return [row for row in rows if row.get("parent_id") == root_id]
+
+# @beacon[
+#   id=conductor-bookkeeping@BookkeepingRuntime.scope_inventory,
+#   slice_labels=opc-basic,opc-program-core,
+#   kind=ast,
+#   comment=Normalize only the requested active scopes: ancestor spines, their depth-1 siblings and the target subtrees, excluding the history Dock, the sessions archive and explicit Docks; zero history-Dock children read.,
+# ]
+    async def scope_inventory(self, program, *, scope_handles=(), exclude_docks=()):
+        """Normalize only the active scope spines and their immediate context; zero history children."""
+        wf = self.wf
+        root_name, root_note = await wf.read_note(program)
+        shallow = _scry_value(await wf.call("node", "scry", {
+            "root_handle": program, "depth": 1, "allow_anchor_dock": True,
+            "include_archives": True, "size_limit": 0}), program)
+        rows = _scry_rows(shallow)
+        _require(bool(rows), "The program root did not resolve.", code="state_invalid")
+        root = rows[0]
+        root.update(name=root_name, note=root_note)
+        by_id, order = {}, []
+
+        def add(row):
+            identifier = row.get("id")
+            if identifier and identifier not in by_id:
+                row.setdefault("completed", False)
+                by_id[identifier] = row
+                order.append(identifier)
+
+        add(root)
+        for row in rows[1:]:
+            add(row)
+        interface = _record(root_note, "program_interface") or {}
+        excluded = {str(handle) for handle in exclude_docks}
+        try:
+            state_row = _runtime_bookkeeping(self).get_state(_runtime_store(self), program)
+        except Exception:
+            state_row = None
+        if state_row and state_row.get("history_dock_ap"):
+            excluded.add(state_row["history_dock_ap"])
+        if interface.get("sessions_archive"):
+            excluded.add(interface["sessions_archive"])
+        for handle in scope_handles:
+            reply = _reply(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full"}))
+            spine = reply.get("rows") or (reply.get("detail") or {}).get("rows") or []
+            for row in spine:
+                add(dict(row))
+            for row in spine:
+                sub = _scry_value(await wf.call("node", "scry", {
+                    "root_handle": row.get("id"), "depth": 1, "allow_anchor_dock": True,
+                    "include_archives": True, "size_limit": 0}), row.get("id"))
+                for child in _scry_rows(sub):
+                    if child.get("parent_id") == row.get("id"):
+                        add(child)
+            deep = _scry_value(await wf.call("node", "scry", {
+                "root_handle": handle, "allow_anchor_dock": True,
+                "include_archives": True, "size_limit": 0}), handle)
+            for row in _scry_rows(deep):
+                add(row)
+        nodes = [by_id[identifier] for identifier in order if identifier not in excluded]
+        return {"root": root["id"], "nodes": nodes, "earlier_records": [], "placements": {},
+                "dock_root_order": {}, "retained_anchor_order": {}}
 
     async def preflight(self, context, parsed, jobs):
         import oc_seat

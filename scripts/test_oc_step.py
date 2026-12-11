@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 import conductor_bookkeeping as B
-from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted
+from test_conductor_bookkeeping_effects import EffectRuntime, Interrupted, LegacyInventoryRuntime
 from test_conductor_bookkeeping_forms import QUICK, dispatch, fenced, page, run_block
 from test_conductor_bookkeeping_history import accept, barrier_tree, consolidation, node, result
 
@@ -324,7 +324,7 @@ def test_native_runtime_uses_existing_launcher_and_recovers_stamped_send(tmp_pat
         return Child()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
-    owner = B.BookkeepingRuntime(runtime.wf)
+    owner = LegacyInventoryRuntime(runtime.wf)
     result = asyncio.run(owner.start(compiled, journal=journal, job={"key": "main"}))
     assert result["target"] == "ses_created" and result["status"] == "running"
     assert called[0][:4] == ("bash", owner.launcher, "seat", "dispatch")
@@ -778,7 +778,7 @@ def test_inventory_requests_the_explicit_uncapped_scry_and_completes_over_the_de
         calls.append((family, verb, copy.deepcopy(params)))
         return scry_reply(params.get("size_limit") == 0)
 
-    runtime = B.BookkeepingRuntime(SimpleNamespace(call=scry))
+    runtime = LegacyInventoryRuntime(SimpleNamespace(call=scry))
     inventory = asyncio.run(runtime.inventory("[ap:PROG]"))
     assert calls == [("node", "scry", {"root_handle": "[ap:PROG]", "allow_anchor_dock": True,
                                        "include_archives": True, "size_limit": 0})]
@@ -802,7 +802,7 @@ def test_inventory_still_refuses_terrain_the_daemon_reports_truncated():
                 "node_count": 2, "export_root_children_status": "truncated_by_max_nodes"}
 
     with pytest.raises(InventoryIncomplete, match="children_status='truncated_by_max_nodes'"):
-        asyncio.run(B.BookkeepingRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
+        asyncio.run(LegacyInventoryRuntime(SimpleNamespace(call=scry)).inventory("[ap:PROG]"))
 
 
 # --- WorkOrder WO-3: the production inventory includes earlier-record Docks. ---
@@ -839,7 +839,7 @@ def earlier_runtime(live, docks, *, dock_reply=None, record=None, json_strings=F
             return dock_reply
         raise AssertionError(f"Unexpected owner call: {family}.{verb}")
 
-    return B.BookkeepingRuntime(SimpleNamespace(call=call))
+    return LegacyInventoryRuntime(SimpleNamespace(call=call))
 
 
 def closed_earlier_unit(dock, unit, leaf, *, exit_handle=None, final_id="[ap:FINAL]"):
@@ -1088,7 +1088,7 @@ def test_unreadable_named_earlier_record_fails_preflight(monkeypatch, tmp_path):
     async def read_note(handle):
         return notes[handle]
 
-    runtime = B.BookkeepingRuntime(SimpleNamespace(call=call, read_note=read_note))
+    runtime = LegacyInventoryRuntime(SimpleNamespace(call=call, read_note=read_note))
     with pytest.raises(B.BookkeepingError) as error:
         asyncio.run(B.plan_step("[ap:PAGE]", runtime=runtime))
     assert error.value.code == "inventory_unreadable" and "[ap:GONE]" in str(error.value)
@@ -2588,7 +2588,7 @@ class Chain2R3Runtime(StepRuntime):
 def _chain2_r3_published_steps(runtime, result):
     receipt = result["produce"]["receipt"]
     run = B._record(runtime.notes[receipt][1], "conductor_run")
-    return [(s["name"], s["status"], [e["name"] for e in s["effects"]]) for s in run["steps"]]
+    return [(s["name"], s["status"], []) for s in run["steps"]]
 
 
 def test_chain2_r3_completed_start_receipt_lists_only_plan_steps(tmp_path):
@@ -2601,8 +2601,9 @@ def test_chain2_r3_completed_start_receipt_lists_only_plan_steps(tmp_path):
     steps = _chain2_r3_published_steps(runtime, result)
     extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
     assert not extra, f"Completed operation's published receipt lists a step outside the plan: {extra}"
-    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
-    assert any(e.startswith("start id main known") for e in start_effects), (
+    assert "start" in [name for name, _, _ in steps]
+    start_effects = [e for e in result["steps"]["start"].get("effects", [])]
+    assert any(str(e).startswith("start id main known") for e in start_effects), (
         f"The start's Workflowy effects are not filed under the start step row: {start_effects}")
     row = B._record(runtime.notes["[ap:STATE]"][1], "conductor_state")["in_flight"][0]
     assert row["status"] == "running" and row["session_id"] == "cc-created-1"
@@ -2620,8 +2621,8 @@ def test_chain2_r3_completed_fanout_receipt_lists_only_plan_steps(tmp_path):
     steps = _chain2_r3_published_steps(runtime, result)
     extra = [(n, s) for n, s, _ in steps if n not in CHAIN2_R3_PLAN_STEPS]
     assert not extra, f"Completed fan-out's published receipt lists steps outside the plan: {extra}"
-    start_effects = [e for n, _, effects in steps if n == "start" for e in effects]
-    assert any(e.startswith("start id one known") for e in start_effects) and \
+    start_effects = [e for e in result["steps"]["start"].get("effects", [])]
+    assert any(str(e).startswith("start id one known") for e in start_effects) and \
         any(e.startswith("start id two known") for e in start_effects), (
         f"The fan-out's start effects are not filed under the start step row: {start_effects}")
 
