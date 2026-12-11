@@ -9,27 +9,41 @@
 # visibility; a failed replacement after a real stop is reported as DOWN, never as untouched.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# Unbound-checkout prelude: production proxy code always runs from the bound published snapshot. A checkout or
-# worktree invocation re-enters through the source seam, refreshing origin/main only for restart.
-if [ ! -f "$HERE/../.published-source.json" ]; then
-  if [ "${1:-status}" = "restart" ]; then
-    exec /bin/bash "$HERE/../scripts/source_entry.sh" --refresh proxy/oc_payload_proxy.sh -- "$@"
-  fi
-  exec /bin/bash "$HERE/../scripts/source_entry.sh" proxy/oc_payload_proxy.sh -- "$@"
+# Unbound-checkout prelude: production proxy code always runs from the bound published snapshot. The ONE shared
+# prelude owns the route: a checkout, a checkout_local manifest or a restart's requested refresh re-enters through
+# the source seam; a bound snapshot runs in place.
+OPC_PRELUDE_SCRIPT=proxy/oc_payload_proxy.sh
+OPC_PRELUDE_REFRESH=0
+if [ "${1:-status}" = "restart" ]; then OPC_PRELUDE_REFRESH=1; fi
+OPC_PRELUDE_SKIP=0
+if [ -f "$HERE/../scripts/_published_source_prelude.sh" ]; then
+  source "$HERE/../scripts/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$HERE/../scripts/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$HERE/../scripts/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/opencode-payload-proxy"
-PIDF="$STATE/proxy.pid"; DRAINF="$STATE/proxy.draining.pid"; LOGF="$STATE/proxy.log"; PORT="${OC_PROXY_PORT:-4097}"
+PIDF="$STATE/proxy.pid"; DRAINF="$STATE/proxy.draining.pid"; REGF="$STATE/proxy.registration.json"
+LOGF="$STATE/proxy.log"; PORT="${OC_PROXY_PORT:-4097}"
+_witness_py="${OC_PY:-python3}"
+_witness_script="$HERE/../scripts/proc_witness.py"
 mkdir -p "$STATE"
 
 # The canonical checkout this snapshot belongs to and this snapshot's own commit: a bound proxy may own the
 # canonical checkout's process (the first upgrade) or any materialized runtime-store snapshot's, whatever commit
-# that predecessor started on.
-_manifest_value() {  # field name -> this snapshot's .published-source.json value, "" when unbound
-  local manifest="$HERE/../.published-source.json" value=""
-  if [ -f "$manifest" ]; then
-    value="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); print(d.get(sys.argv[2]) or "")' "$manifest" "$1" 2>/dev/null || true)"
-  fi
-  printf '%s' "$value"
+# that predecessor started on. The identity is read through the one published-source contract (no wrapper-owned
+# JSON parser); an unbound checkout has none and falls back to this tree.
+_manifest_value() {  # field name -> this snapshot's published identity value, "" when unbound
+  "${OC_PY:-python3}" -I - "$HERE/.." "$1" 2>/dev/null <<'PY' || true
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+try:
+    from published_source import identity_from_file
+    identity = identity_from_file(sys.argv[1]) or {}
+except Exception:
+    identity = {}
+print(identity.get(sys.argv[2]) or "")
+PY
 }
 CANONICAL_CHECKOUT="$(_manifest_value checkout)"
 BOUND_COMMIT="$(_manifest_value commit)"
@@ -38,9 +52,10 @@ BOUND_COMMIT="$(_manifest_value commit)"
 CANONICAL_PROXY="$CANONICAL_CHECKOUT/proxy/oc_payload_proxy.py"
 _RUNTIME_PROXY_RE='^/var/lib/opencode-companion/runtime/opencode-companion/[0-9a-f]{40}/proxy/oc_payload_proxy\.py$'
 
-alive() {
-  [[ "${1:-}" =~ ^[0-9]+$ ]] && kill -0 "$1" 2>/dev/null &&
-    [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != Z ]
+alive() {  # pid -> true while it exists and is not a zombie or dead process
+  local state
+  state="$(proc_state "${1:-}")" || return 1
+  [ "${state%% *}" != Z ] && [ "${state%% *}" != X ]
 }
 owned() {
   alive "${1:-}" || return 1
@@ -55,18 +70,55 @@ owned() {
   done
   return 1
 }
-listeners() { ss -ltnp "sport = :$PORT"; }
-listening() { listeners | grep -q "pid=$1,"; }
+# Listener ownership is read from the kernel's socket inodes, never from a PID printed inside `ss` text: a process
+# is listening when one of its open socket fds is an inode the port's listening socket currently reports.
 listener_inodes() { { ss -Hltnpe "sport = :$PORT" | grep -oE 'ino:[0-9]+' | cut -d: -f2 | sort -un | tr '\n' ' '; } || true; }
-listener_inodes_of() { { ss -Hltnpe "sport = :$PORT" | grep -E "pid=$1," | grep -oE 'ino:[0-9]+' | cut -d: -f2 | sort -un | tr '\n' ' '; } || true; }
+listener_inodes_of() {  # pid -> this process's open inodes that are listening on $PORT now
+  local fd target wanted out=""
+  [ -n "${1:-}" ] && [[ "$1" =~ ^[0-9]+$ ]] || return 0
+  wanted=" $(listener_inodes) "
+  [ -n "${wanted// /}" ] || return 0
+  for fd in "/proc/$1"/fd/*; do
+    [ -r "$fd" ] || continue
+    target="$(readlink "$fd" 2>/dev/null)" || continue
+    [[ "$target" =~ ^socket:\[([0-9]+)\]$ ]] || continue
+    if [[ "$wanted" == *" ${BASH_REMATCH[1]} "* ]]; then out+="${BASH_REMATCH[1]} "; fi
+  done
+  printf '%s' "$out"
+}
+listening() { [ -n "$(listener_inodes_of "${1:-}")" ]; }
+listener_pids() {  # every live process whose open fd is a current listener inode of $PORT
+  local fd target pid inodes seen=" "
+  inodes=" $(listener_inodes) "
+  [ -n "${inodes// /}" ] || return 0
+  for fd in /proc/[0-9]*/fd/*; do
+    [ -r "$fd" ] || continue
+    target="$(readlink "$fd" 2>/dev/null)" || continue
+    [[ "$target" =~ ^socket:\[([0-9]+)\]$ ]] || continue
+    [[ "$inodes" == *" ${BASH_REMATCH[1]} "* ]] || continue
+    pid="${fd#/proc/}"; pid="${pid%%/*}"
+    if [[ "$seen" != *" $pid "* ]]; then seen+="$pid "; printf '%s\n' "$pid"; fi
+  done
+}
 port_holder() {
   local pids
-  [[ -n "$(ss -Hltn -l "sport = :$PORT")" ]] || return 0
-  pids="$( { listeners | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un | tr '\n' ' '; } || true )"
-  [[ -n "$pids" ]] || { printf 'an unattributed listener\n'; return 0; }
+  [[ -n "$(listener_inodes)" ]] || return 0
+  pids="$( { listener_pids | sort -un | tr '\n' ' '; } || true )"
+  [[ -n "${pids// /}" ]] || { printf 'an unattributed listener\n'; return 0; }
   printf '%s\n' "${pids% }"
 }
 tracked() { cat "$PIDF" "$DRAINF" 2>/dev/null | sort -un || true; }
+registration_ok() {  # the registration beside the pid file names a live process of this exact recorded identity
+  [ -f "$REGF" ] || return 1
+  [ -f "$_witness_script" ] || return 1
+  "$_witness_py" "$_witness_script" verify --file "$REGF" >/dev/null 2>&1
+}
+write_registration() {  # pid -> publish this snapshot's service-runtime/1 witness beside the pid file
+  [ -f "$_witness_script" ] || return 0
+  "$_witness_py" "$_witness_script" write --file "$REGF" --service payload-proxy --pid "$1" \
+    --port "$PORT" --commit "${BOUND_COMMIT:-}" --mode published ||
+    echo "[proxy] registration not written; status will fall back to its cmdline check" >&2
+}
 # Honest activation readback: GET /_proxy/status must answer as the exact new pid and, inside a bound snapshot,
 # report that snapshot's own commit. Draining predecessors keep their own startup source and are reported apart.
 verify_restart_source() {  # pid, expected commit ("" when unbound) -> observed commit on stdout
@@ -171,7 +223,7 @@ stop_all() {
   done
   [[ -z "$inodes" ]] || inodes="$(printf '%s\n' $inodes | sort -un | tr '\n' ' ')"
   for i in "${!stopped[@]}"; do wait_exit "${stopped[i]}" "${starts[i]}" "$inodes"; done
-  rm -f "$PIDF" "$DRAINF"
+  rm -f "$PIDF" "$DRAINF" "$REGF"
 }
 collect_before_restart() {
   python3 "$HERE/stream_observation.py" --collect-before-restart || echo '[proxy] native retention unavailable · observation only' >&2
@@ -213,6 +265,11 @@ case "${1:-status}" in
       # P5 §3.4: a restart checks the snapshot it is about to start before it stops anything; a start does not.
       python3 "$HERE/../scripts/service_env.py" --check --service payload-proxy || exit $?
     fi
+    # A present registration is the identity authority: when it does not verify as the live recorded process
+    # (dead, reused, zombie or another boot) the pid file is not trusted; status never deletes it, and neither do we.
+    if [ -f "$REGF" ]; then
+      registration_ok || old=""
+    fi
     if ! owned "$old" || ! listening "$old"; then
       owned "$old" && remember_drainer "$old"
       old=""
@@ -220,7 +277,7 @@ case "${1:-status}" in
     old_listeners=()
     while read -r p; do
       if owned "$p"; then old_listeners+=("$p"); [[ -n "$old" ]] || old="$p"; fi
-    done < <(listeners | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -un)
+    done < <(listener_pids)
     if [[ "$mode" == start && -n "$old" ]]; then
       printf '%s\n' "$old" > "$PIDF"; echo "already running (pid $old) on :$PORT"; exit 0
     fi
@@ -263,6 +320,7 @@ case "${1:-status}" in
       exit "$rc"
     fi
     printf '%s\n' "$NEW" > "$PIDF"
+    write_registration "$NEW"
     echo "$path: running (pid $NEW) on http://127.0.0.1:$PORT  log: $LOGF"
     if [[ "$mode" == restart ]]; then
       observed="$(verify_restart_source "$NEW" "$BOUND_COMMIT")" || {
@@ -281,9 +339,12 @@ case "${1:-status}" in
     echo "stopped (all tracked calls drained)" ;;
   status)
     current="$(cat "$PIDF" 2>/dev/null || true)"
-    if owned "$current"; then echo "running (pid $current) on :$PORT"; else echo "NOT running"; fi
+    if [ -f "$REGF" ]; then
+      if registration_ok; then echo "running (pid $current) on :$PORT"; else echo "NOT running"; fi
+    elif owned "$current"; then echo "running (pid $current) on :$PORT"; else echo "NOT running"; fi
     while read -r p; do owned "$p" && echo "draining (pid $p)" || true; done < <(cat "$DRAINF" 2>/dev/null || true)
-    listeners
+    inodes="$(listener_inodes)"
+    [ -z "${inodes// /}" ] || echo "listener inodes on :$PORT: $inodes"
     if [ -f "$STATE/requests.jsonl" ]; then echo "requests logged: $(wc -l < "$STATE/requests.jsonl")  ($STATE/requests.jsonl)"; fi ;;
   log) tail -n "${2:-20}" "$STATE/requests.jsonl" 2>/dev/null || echo "no requests yet" ;;
   tail) tail -n "${2:-30}" "$LOGF" ;;
