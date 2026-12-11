@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import re
 import threading
 import time
 
 from standing_agents import REPO, OC_SH, run_child, _Job  # the same child runner and in-flight record
+from memory import ids  # the one Desk/Memory id codec
 
 SCHEMA = 1
 KEEP_SECONDS = 15.0     # one window's reading answers again for this long
@@ -75,7 +75,7 @@ class DeskHistory:
         """One window or one exact ruling → (HTTP code, payload), or None when the page went away while it waited."""
         if id is not None:
             id = str(id).strip().upper()
-            if not re.fullmatch(r'DR-\d{8}-\d+', id):
+            if not ids.is_valid(id, expected_kind="DR"):
                 raise DeskHistoryError(400, 'id must be DR-YYYYMMDD-NNN')
             since = 'id:' + id
         elif since not in SINCE:
@@ -126,7 +126,7 @@ class DeskHistory:
     def explain(self, id, *, gone=None, wait=0.25):
         """Ask the Desk for one report; no completed action reply is cached."""
         id = str(id).strip().upper()
-        if not re.fullmatch(r'DR-\d{8}-\d+', id):
+        if not ids.is_valid(id, expected_kind="DR"):
             raise DeskHistoryError(400, 'id must be DR-YYYYMMDD-NNN')
         with self.lock:
             job, new = self.explaining.get(id), False

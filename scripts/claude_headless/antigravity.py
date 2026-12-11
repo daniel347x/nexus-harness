@@ -64,6 +64,7 @@ from .seat_prompt import (
     compose_agy_conductor_prompt,
 )
 import native_surface
+import session_ids  # the one runtime-session codec
 from .store import ORDER_STEP_S, private_dir, private_file
 from .wire import member_raw
 from .workflowy import WorkflowyInvocations, probe_workflowy_invocation
@@ -651,12 +652,11 @@ def compose_conductor_prompt(*, strict: bool = False, source: Path | None = None
 
 
 def host_id(value):
-    if not isinstance(value, str) or not value.startswith('agy-'):
-        raise ValueError('use an exact agy-<host UUID> execution id')
-    sid = value[4:]
-    if str(uuid.UUID(sid)) != sid:
-        raise ValueError('use an exact canonical agy-<host UUID> execution id')
-    return sid
+    """The bare host UUID of one exact `agy-<uuid>` execution id; session_ids is the one parser."""
+    try:
+        return session_ids.parse_agy_id(value)
+    except ValueError as error:
+        raise ValueError('use an exact canonical agy-<host UUID> execution id') from error
 
 
 # @beacon[

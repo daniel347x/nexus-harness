@@ -21,7 +21,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from oc_export_git import Repo
-from memory import formats, quote, seats, store
+from memory import formats, ids, quote, seats, store
 from memory.gitwriter import MemoryWriter, Queued, RequestFailed
 from published_source import latest_published_root, stable_entry
 
@@ -32,7 +32,6 @@ KINDS = {"decision", "priority", "rule", "plan", "circumstance", "idea"}
 SCOPES = {"one-off", "time-bounded", "standing"}
 DEFAULT_DAYS = {"circumstance": 3, "priority": 7, "plan": 14, "decision": 30}
 TOPIC = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-RUN = re.compile(r"CW-\d{8}-\d{6}")
 
 
 def _now() -> datetime:
@@ -113,7 +112,11 @@ def _stale(claim, now) -> bool:
 
 
 def _run_file(cfg, run: str) -> Path:
-    if not RUN.fullmatch(run):
+    try:
+        parsed = ids.parse_id(run, expected_kind="CW")
+    except ValueError as error:
+        raise ValueError("a claim-writer run must be CW-YYYYMMDD-HHMMSS") from error
+    if len(parsed.seq_str) != 6:
         raise ValueError("a claim-writer run must be CW-YYYYMMDD-HHMMSS")
     return Path(cfg["state_dir"]).expanduser() / "claims/runs" / run / "run.json"
 
@@ -308,7 +311,7 @@ def cmd_claim_add(args, cfg) -> int:
             counter = max(occupied, default=0)
             for claim in accepted:
                 counter += 1
-                claim["id"] = prefix + f"{counter:03d}"
+                claim["id"] = ids.format_id("CLM", now, counter)
             for item in _all_claims(topics):
                 if isinstance(item.get("superseded_by"), dict):
                     item["superseded_by"] = item["superseded_by"]["id"]
