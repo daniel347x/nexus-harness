@@ -690,6 +690,75 @@ def test_commit_artifact_takes_only_an_artifact_folder_inside_the_repository(wor
             ex.commit_artifact(folder, title="x", reason="x")
 
 
+# ----------------------------------------------------------------------------- manifests fail closed
+
+def test_a_pre_manifest_repository_with_export_content_is_refused_not_read_as_empty(world):
+    import oc_export_manifest as M
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    # A genuinely empty repository is the one that still bootstraps.
+    assert ex._load_index() == M.empty_index_manifest(ex._load_index()["updated_at"])
+    with repo.bulk():
+        legacy = "programs/2026/11/28--OLD001--legacy/README.md"
+        repo.write(legacy, b"# [ap:OLD001] A pre-manifest program\n")
+        repo.add([legacy])
+        repo.commit("Pre-manifest export content\n")
+    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
+        ex._load_index()
+    # No unit is exported as if the repository were empty: the root manifest would shadow the old units.
+    program(src)
+    out = export(world)
+    assert out.error and "ManifestMissingError" in out.error and "manifest-backfill" in out.error
+    assert not (repo.path / "manifest.json").exists()
+
+
+def test_a_missing_advertised_unit_manifest_is_a_named_migration_error(world):
+    import oc_export_manifest as M
+    src, repo, ex = world["src"], world["repo"], world["ex"]
+    program(src)
+    first = export(world)
+    assert first.error is None, first.error
+    with repo.bulk():
+        repo.remove([first.folder + "/manifest.json"])
+        repo.commit("Lose an advertised unit manifest\n")
+    again = export(world)
+    assert again.error and "ManifestMissingError" in again.error and "manifest-backfill" in again.error
+    assert not repo.staged()
+    folder = repo.path / first.folder / "artifacts/RPT001"
+    folder.mkdir(parents=True)
+    (folder / "index.html").write_text("<title>A report</title>", encoding="utf-8")
+    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
+        ex.commit_artifact(folder, title="A report", reason="artifact")
+    assert not repo.staged() and "artifacts/RPT001/index.html" not in repo.ls_files(first.folder)
+
+
+def test_manifest_backfill_takes_record_kind_from_the_raw_heading_tags(world):
+    import oc_export_manifest as M
+    repo = world["repo"]
+    folder = "programs/2026/12/11--KIND11--historical-records"
+    header = ("---\nnode: 11111111-2222-4333-8444-555555555555\nap: KIND11\nprogram: KIND11\n"
+              "created: 2026-12-11T12:00:00Z\nstate: live\n---\n\n")
+    files = {
+        f"{folder}/README.md": header + "# [ap:KIND11] Historical records #prog-root\n\nThe index.\n",
+        f"{folder}/spec.md": header + "# [ap:SPEC11] Specification #prog-spec\n\nA durable spec.\n",
+        f"{folder}/decision.md": header + "# [ap:DEC111] Decision #prog-decision\n\nA durable decision.\n",
+        f"{folder}/human.md": header + "# [ap:HUMA11] 🗣️ For the human · the result #prog-human\n\nReadable.\n",
+        f"{folder}/recon.md": header + "# [ap:RECO11] Recon #prog-recon\n\nA socket's recon note.\n",
+        f"{folder}/plain.md": header + "# A plain chapter with no tags\n\nUntagged prose.\n",
+    }
+    with repo.bulk():
+        for path, text in files.items():
+            repo.write(path, text.encode())
+        repo.add(sorted(files))
+        repo.commit("Pre-manifest historical records\n")
+    M.backfill_from_git(repo)
+    unit = M.load_unit_manifest(repo.path, folder)
+    kinds = {record["path"].rsplit("/", 1)[-1]: record["record_kind"] for record in unit["records"]}
+    assert kinds == {"spec.md": "spec", "decision.md": "decision", "human.md": "human",
+                     "recon.md": "socket", "plain.md": "page"}
+    # The human-readable title still drops the AP-ID and the trailing tags.
+    assert unit["title"] == "Historical records"
+
+
 # ----------------------------------------------------------------------------- phase 3: Docks by tag
 
 def tagged_dock(src, dock=uid(60), name="[ap:DOCKAA] 📚 Research Notes Demo docs #wfy-ns #git--nexus"):

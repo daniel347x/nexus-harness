@@ -325,6 +325,12 @@ def _heading_title(text: str | None) -> str:
     return L.plain_title(match[1]) if match else ""
 
 
+def _raw_heading(text: str | None) -> str:
+    """The first Markdown heading verbatim, its trailing tags kept: they are the record-kind evidence."""
+    match = re.search(r"(?m)^#{1,6}[ \t]+(.*)$", text or "")
+    return match[1].strip() if match else ""
+
+
 def _archive_marks(readme: str | None) -> dict[str, str]:
     """README links of files no longer in Workflowy: their relative path → the archive file named."""
     marks = {}
@@ -412,7 +418,7 @@ def _backfill_unit(repo, folder: str, files: list[str], head_time: str) -> dict:
             "path": path,
             "node_uuid": header.get("node") or "",
             "ap_id": anchor_ids.canonical_ap(record_ap) if record_ap else None,
-            "record_kind": infer_record_kind(_heading_title(_strip_header(text))),
+            "record_kind": infer_record_kind(_raw_heading(_strip_header(text))),
             "export_state": "frozen" if header.get("state") == "frozen" else "live",
             "created_at": header.get("created") or created_at,
             "archived_to": readme_marks.get(path[len(folder) + 1:]),

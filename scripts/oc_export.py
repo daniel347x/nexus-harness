@@ -564,14 +564,23 @@ class Exporter:
 
     # ------------------------------------------------------------------ finding folders by AP-ID
     def _load_index(self) -> dict:
-        """The root manifest from the working tree; a bare pre-manifest repository reads as no units."""
+        """The root manifest; a repository with committed export content but no manifest is refused, never
+        read as empty (a fresh repository bootstraps to an empty index)."""
         if (self.repo.path / "manifest.json").is_file():
             return M.load_index_manifest(self.repo.path)
+        if self.repo.ls_files("programs") or self.repo.ls_files("docks") or self.repo.ls_files("reports"):
+            raise M.ManifestMissingError(
+                "Root manifest.json is missing beside committed export content; "
+                "run `oc.sh export manifest-backfill` first.")
         return M.empty_index_manifest(L.iso_utc(self.clock()))
 
-    def _load_unit_manifest(self, folder: str | None) -> dict | None:
-        if folder and (self.repo.path / folder / "manifest.json").is_file():
-            return M.load_unit_manifest(self.repo.path, folder)
+    def _load_unit_manifest(self, folder: str | None, *, advertised: bool = False) -> dict | None:
+        """The unit's manifest from its folder. `advertised` (a folder the root manifest already names) fails
+        closed with ManifestMissingError, so a lost unit manifest is never mistaken for a brand-new unit."""
+        if not folder:
+            return None
+        if advertised or (self.repo.path / folder / "manifest.json").is_file():
+            return M.load_unit_manifest(self.repo, folder)
         return None
 
     def find_folder(self, unit: Unit) -> str | None:
@@ -630,7 +639,7 @@ class Exporter:
         self._dirs = None
         existing_folder = self.find_folder(unit)
         prepared.folder_at_prepare = existing_folder
-        existing_manifest = self._load_unit_manifest(existing_folder)
+        existing_manifest = self._load_unit_manifest(existing_folder, advertised=existing_folder is not None)
         prepared.existing_manifest = existing_manifest
         if existing_folder is None:
             folder = (L.program_folder(root.created, unit.core, root.name, quick) if unit.kind == "program"
@@ -816,7 +825,10 @@ class Exporter:
         """Write this unit's manifest and the root index inside the caller's writer.lock; return both paths to stage.
         A manifest equal to the committed one ignoring updated_at keeps its stamp, so an unchanged unit writes nothing."""
         unit, root = prepared.unit, prepared.root
-        existing = self._load_unit_manifest(folder)
+        if prepared.folder_at_prepare is None or folder != prepared.folder_at_prepare:
+            existing = None  # a brand-new unit, or a promotion whose new folder has no manifest yet
+        else:
+            existing = self._load_unit_manifest(folder, advertised=True)
         ap = L.ap_of(root.name)
         core = ap or root.id.replace("-", "")[:8].lower()
         live_records = [dict(record) for record in prepared.manifest_records]
@@ -890,7 +902,7 @@ class Exporter:
     def _publish_earlier_manifests(self, folder: str, extra_records: list[dict], archive: str) -> None:
         """The typed `not_found` fallback's manifests: the archived pages join the unit's records with their
         destination, and the root index entry follows; staged under the caller's Repo.bulk()."""
-        unit_manifest = self._load_unit_manifest(folder)
+        unit_manifest = self._load_unit_manifest(folder, advertised=True)
         if unit_manifest is None:
             return
         paths = {record["path"] for record in extra_records}
@@ -1373,7 +1385,7 @@ class Exporter:
                     raise ExportFailed(f"its program {unit.core} could not be exported first: {first.error}")
                 out.commits += first.commits
                 folder = first.folder
-            unit_manifest = self._load_unit_manifest(folder) or {}
+            unit_manifest = self._load_unit_manifest(folder, advertised=True) or {}
             by_ident = {}
             for record in unit_manifest.get("records") or ():
                 token = L.ap_of(record.get("ap_id")) or str(record.get("node_uuid") or "").replace("-", "")[:8].lower()
@@ -1500,9 +1512,9 @@ class Exporter:
     def _publish_artifact_manifests(self, rel: Path, paths: list[str]) -> None:
         """Carry one artifact folder into its unit's manifest and the root index (inside the caller's writer.lock);
         the root manifest is staged only when its bytes changed. A standalone reports/ artifact carries no unit.
-        A pre-manifest repository keeps its old commit shape until `oc.sh export manifest-backfill` runs."""
-        if not (self.repo.path / "manifest.json").is_file():
-            return
+        An advertised unit's manifest must exist (ManifestMissingError otherwise): a genuinely empty repository
+        bootstraps, while a pre-manifest repository with export content is refused until
+        `oc.sh export manifest-backfill` runs."""
         ident = rel.name
         prefix = rel.as_posix().rstrip("/") + "/"
         rel_files = sorted(path[len(prefix):] for path in paths if path.startswith(prefix))
@@ -1510,9 +1522,10 @@ class Exporter:
         unit_core = M.unit_ident_for_path(index, rel.as_posix())
         if unit_core:
             folder = str(((index.get("units") or {}).get(unit_core) or {}).get("folder") or "")
-            unit_manifest = self._load_unit_manifest(folder)
+            unit_manifest = self._load_unit_manifest(folder, advertised=True)
             if unit_manifest is None:
-                return
+                raise M.ManifestMissingError(
+                    f"the root manifest names no folder for {unit_core}; run `oc.sh export manifest-backfill` first.")
             artifacts = [artifact for artifact in unit_manifest.get("artifacts") or ()
                          if artifact.get("ident") != ident]
             if rel_files:

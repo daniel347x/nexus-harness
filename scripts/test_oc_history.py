@@ -592,6 +592,105 @@ def test_valid_turns_accepts_v1_v2_and_v3_bodies_and_nothing_else():
         assert not h.valid_turns(bad)
 
 
+# A user turn shaped exactly as the App writes a Reply: a header, Its Turn id, Summary, then Dan's words.
+REPLY_TURN_ID = 'item:claude:cc-11111111-1111-4111-8111-111111111111@msg_previous'
+
+
+def app_reply_turn(words='I want the earlier point kept with its own offset.'):
+    return ('**↩ REPLY TO AN EARLIER MESSAGE.** This answers your reply in another conversation, not your latest '
+            'message.\nIt began: “An earlier opening, not Dan\'s reply.”\n'
+            'Turn id: `' + REPLY_TURN_ID + '`\n\n**Summary of what I am replying to:**\n\n> A summary.\n\n'
+            '**User says:**\n\n' + words)
+
+
+def write_one(tmp_path, turns, key='claude:cc-' + UUID):
+    """Publish one synthetic capture through write_session and return (con, key)."""
+    con = h.open_archive(tmp_path / 'archive.sqlite3')
+    reduced = h.Reduced(turns=turns, witness=h.compact({'kind': 'fixture-turns'}),
+                        raw_bytes=sum(len(str(t['text'])) for t in turns), cost=1.0, tokens=None)
+    row = {'key': key, 'unit_key': 'program:ABC123', 'backend': 'claude', 'id': key.split(':', 1)[1],
+           'kind': 'main', 'role': 'worker', 'created_at': MS, 'last_at': MS + 1000, 'source_json': '{}'}
+    assert h.write_session(con, row, reduced, ledger={}, unit_telemetry=None) is True
+    return con, key
+
+
+def turn_segments(con, key):
+    return [dict(row) for row in con.execute(
+        'SELECT seq,author_kind,segments_json FROM session_turns WHERE key=? ORDER BY seq', (key,))]
+
+
+def test_app_reply_turns_keep_offsets_and_item_keys_in_write_session_and_backfill_turns(tmp_path):
+    from memory import l1_history as l1
+    text = ('A plain opening paragraph.\n\n---\n\n' + app_reply_turn() + '\n\n---\n\nA plain closing paragraph.')
+    con, key = write_one(tmp_path, [{'seq': 0, 'role': 'assistant', 'ts': MS, 'text': 'An answer.', 'id': 'a1'},
+                                    {'seq': 1, 'role': 'user', 'ts': MS + 1, 'text': text, 'id': 'u1'}])
+    try:
+        rows = turn_segments(con, key)
+        assert rows[1]['author_kind'] == 'dan'
+        segments = json.loads(rows[1]['segments_json'])
+        assert [segment['kind'] for segment in segments] == ['said', 'reply_prefix', 'reply_user', 'said']
+        assert segments[1]['item_key'] == segments[2]['item_key'] == REPLY_TURN_ID
+        assert text[segments[1]['start']:segments[1]['end']].startswith('**↩ REPLY TO AN EARLIER MESSAGE.**')
+        assert text[segments[2]['start']:segments[2]['end']] == 'I want the earlier point kept with its own offset.'
+        verdict, _ = l1._persisted_authorship({'text': text}, {'author_kind': 'dan',
+                                                              'segments_json': rows[1]['segments_json']})
+        assert verdict.reply_sections[0].item_key == REPLY_TURN_ID
+        assert 'I want the earlier point kept' in verdict.text
+        # The same body through the V3 backfill: identical author_kind, offsets and item_key.
+        con.execute('UPDATE sessions SET archive_version=3 WHERE key=?', (key,))
+        con.execute('DELETE FROM session_turns WHERE key=?', (key,))
+        con.commit()
+        assert h.backfill_turns(con, batch=10)['sessions'] == 1
+        assert turn_segments(con, key) == rows
+    finally:
+        con.close()
+
+
+def test_relayed_dan_segments_slice_his_exact_words_without_the_sender_label(tmp_path):
+    from memory import l1_history as l1
+    words = '"Keep the existing paths and take identity from the manifest."'
+    text = ('\n\n   Dan writes: ' + words + ' \n\n'
+            "Manager-Session-351 adds (its reading, not Dan's): I will keep both.\n"
+            '(relayed by Manager-Session-351)')
+    con, key = write_one(tmp_path, [{'seq': 0, 'role': 'user', 'ts': MS, 'text': text, 'id': 'u1'}])
+    try:
+        rows = turn_segments(con, key)
+        assert rows[0]['author_kind'] == 'relayed_dan'
+        segments = json.loads(rows[0]['segments_json'])
+        assert len(segments) == 1 and segments[0]['kind'] == 'relayed'
+        sliced = text[segments[0]['start']:segments[0]['end']]
+        assert sliced == words
+        assert 'Dan writes' not in sliced and 'relayed by' not in sliced and 'adds' not in sliced
+        verdict, _ = l1._persisted_authorship({'text': text}, {'author_kind': 'relayed_dan',
+                                                              'segments_json': rows[0]['segments_json']})
+        assert verdict.kind == 'relayed' and verdict.text == words
+    finally:
+        con.close()
+
+
+def test_backfilled_turns_mark_their_period_stale_so_the_next_export_reimages_it(archive_env):
+    e, key = archive_env, 'opencode:' + SID
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    # An older archiver's V3 row: no turn table entries; the first image therefore carries none for it.
+    e.con.execute('UPDATE sessions SET archive_version=3 WHERE key=?', (key,))
+    e.con.execute('DELETE FROM session_turns WHERE key=?', (key,))
+    e.con.commit()
+    first = h.export_archive(e.con)
+    assert not first['failures'] and [row['period'] for row in first['exported']] == ['2026-10']
+    assert h.backfill_turns(e.con, batch=10)['sessions'] == 1
+    assert '2026-10' in json.loads(h.meta_get(e.con, 'export_stale_periods') or '[]')
+    second = h.export_archive(e.con)
+    assert not second['failures'] and [row['period'] for row in second['exported']] == ['2026-10']
+    rebuilt = e.tmp / 'rebuilt-after-backfill.sqlite3'
+    h.rebuild(h.oc_history_settings.load().export_dir, rebuilt)
+    restored = h.open_archive(rebuilt, readonly=True)
+    try:
+        assert restored.execute('SELECT archive_version FROM sessions WHERE key=?', (key,)).fetchone()[0] == 4
+        assert restored.execute('SELECT count(*) FROM session_turns WHERE key=?', (key,)).fetchone()[0] == 2
+    finally:
+        restored.close()
+
+
 @pytest.mark.parametrize('old_version', [1, 2])
 def test_the_version_bump_copies_every_readable_conversation_again_once(archive_env, old_version):
     e = archive_env

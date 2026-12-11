@@ -389,7 +389,7 @@ def _valid_segments(segments, length):
 #   id=opc-history@classify_turn_metadata,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The one turn classifier behind a body's author_kind and its offset-addressed segments: assistant turns are assistant; a user turn's L1 verdict (classify_turn, reused, never copied) maps onto the closed TURN_AUTHOR_KINDS and exact character ranges of its said relayed pasted unsure reply-prefix and reply-user parts, so memory slices prose instead of re-deriving it and no prose is duplicated.,
+#   comment=The one turn classifier behind a body's author_kind and its offset-addressed segments: assistant turns are assistant; a user turn's L1 verdict (classify_turn, reused, never copied) maps onto the closed TURN_AUTHOR_KINDS and exact character ranges of its said relayed pasted unsure reply-prefix and reply-user parts, so memory slices prose instead of re-deriving it and no prose is duplicated. A relayed turn's range starts past its sender label and must slice back to the verdict text; an App Reply section takes its item_key from the paired L1 ReplySection in source order, never from the section string itself.,
 # ]
 def classify_turn_metadata(turn, prev_assistant_text=''):
     """``(author_kind, segments)`` for one reduced turn; segments are ordered ranges into ``turn['text']``."""
@@ -413,28 +413,36 @@ def classify_turn_metadata(turn, prev_assistant_text=''):
         addition = l1.ADDS.search(body)
         if addition:
             body = body[:addition.start()]
-        start = base + (len(body) - len(body.lstrip()))
+        start = base + (head.end() if head else 0) + (len(body) - len(body.lstrip()))
+        end = start + len(verdict.text)
+        if verdict.text and raw[start:end] != verdict.text:
+            raise ValueError(f'relayed turn text is not at its computed offset: {start}-{end}')
         return 'relayed_dan', _checked_segments(
-            [{'kind': 'relayed', 'start': start, 'end': start + len(verdict.text), 'item_key': None}]
+            [{'kind': 'relayed', 'start': start, 'end': end, 'item_key': None}]
             if verdict.text else [], raw)
     segments = []
     if verdict.reply_sections:
+        replies = list(verdict.reply_sections)
+        found = 0
         for section_start, section_end in _reply_spans(stripped):
             section = stripped[section_start:section_end]
             says = l1.USER_SAYS.search(section)
             if l1.REPLY.match(section):
+                # parse_replies keeps one ReplySection per REPLY.match section, in this same source order.
+                item_key = replies[found].item_key if found < len(replies) else None
+                found += 1
                 prefix = section[:says.end()] if says else section
                 prefix_start = base + section_start + (len(prefix) - len(prefix.lstrip()))
                 prefix_end = base + section_start + len(prefix.rstrip())
                 if prefix_end > prefix_start:
                     segments.append({'kind': 'reply_prefix', 'start': prefix_start, 'end': prefix_end,
-                                     'item_key': section.item_key})
+                                     'item_key': item_key})
                 user = section[says.end():] if says else ''
                 user_start = base + section_start + (says.end() if says else 0) + (len(user) - len(user.lstrip()))
                 user_end = base + section_start + (says.end() if says else 0) + len(user.rstrip())
                 if user_end > user_start:
                     segments.append({'kind': 'reply_user', 'start': user_start, 'end': user_end,
-                                     'item_key': section.item_key})
+                                     'item_key': item_key})
                 continue
             for start, end in _shifted(_paragraph_spans(section), base + section_start):
                 segments.append({'kind': l1.paragraph_class(stripped[start - base:end - base]),
@@ -1641,11 +1649,12 @@ def backfill_facts(con, settings, *, sources=None, batch=20, limit=None):
 #   id=opc-history@backfill_turns,
 #   slice_labels=opc-history,opc-stores,
 #   kind=ast,
-#   comment=The bounded one-off backfill of persisted V4 turn authorship: for every legacy or turn-table-less session, classify its stored body turns into session_turns rows and raise archive_version to 4 in short key-ordered transactions, leaving the compressed body byte-identical unless rewrite-bodies is asked. Never reads a live source, never rewrites history by accident, and resumes where it stopped.,
+#   comment=The bounded one-off backfill of persisted V4 turn authorship: for every legacy or turn-table-less session, classify its stored body turns into session_turns rows and raise archive_version to 4 in short key-ordered transactions, leaving the compressed body byte-identical unless rewrite-bodies is asked. Each backfilled session's export period joins export_stale_periods in the same transaction, so a following export_archive re-images that period with the new turn rows. Never reads a live source, never rewrites history by accident, and resumes where it stopped.,
 # ]
-def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False):
+def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False, export_grain=None):
     """Populate ``session_turns`` for V1-V3 rows; ``batch`` is one transaction's size, not a total cap."""
     started = time.perf_counter()
+    grain = export_grain or oc_history_settings.load().export_grain
     report = {'sessions': 0, 'turns': 0, 'rewritten': 0, 'skipped': 0, 'failed': [], 'stopped': None}
     last = ''
     while True:
@@ -1658,8 +1667,10 @@ def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False):
         progressed = 0
         con.execute('BEGIN IMMEDIATE')
         try:
+            periods = set()
             for key in keys:
-                stored = con.execute('SELECT archive_version FROM sessions WHERE key=?', (key,)).fetchone()
+                stored = con.execute('SELECT archive_version, created_at FROM sessions WHERE key=?',
+                                     (key,)).fetchone()
                 body = con.execute('SELECT body FROM bodies WHERE key=?', (key,)).fetchone()
                 if stored is None or body is None:
                     report['skipped'] += 1
@@ -1679,9 +1690,13 @@ def backfill_turns(con, *, batch=50, max_seconds=None, rewrite_bodies=False):
                                 (hashlib.sha256(raw).hexdigest(), len(compressed), len(turns), key))
                     report['rewritten'] += 1
                 con.execute('UPDATE sessions SET archive_version=? WHERE key=?', (ARCHIVE_VERSION, key))
+                periods.add(period_for(stored['created_at'], grain))
                 report['sessions'] += 1
                 report['turns'] += len(turn_rows)
                 progressed += 1
+            stale = set(json.loads(meta_get(con, 'export_stale_periods') or '[]'))
+            if periods - stale:
+                meta_set(con, 'export_stale_periods', compact(sorted(stale | periods)))
             con.commit()
         except BaseException:
             con.rollback()

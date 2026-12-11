@@ -13,6 +13,7 @@ import time
 
 from memory import edges, labels, retention, store
 from memory import l2_sessions as pages
+import record_kinds
 from oc_export_manifest import (ManifestMissingError, is_manifest_path, unit_ident_for_path,
                                 validate_index_manifest, validate_unit_manifest)
 
@@ -307,7 +308,7 @@ class ReportText(HTMLParser):
 #   id=opc-memory@l3_document,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Builds current L3 Git record text from the unit and record manifests (program, export state, kind, node identity and creation; a manifested file's own header is never read as schema), falling back to the direct unit's frontmatter only for an unmanifested file; book records inherit program creation and keep the file modification time separately.,
+#   comment=Builds current L3 Git record text from the unit and record manifests (program, export state, node identity and creation; a manifested file's own header is never read as schema), projecting a manifested record_kind through H05 record_kinds.retrieval_kind_of so docs.kind stays inside the locked L3 vocabulary while meta keeps the raw kind, falling back to the direct unit's frontmatter only for an unmanifested file; book records inherit program creation and keep the file modification time separately.,
 # ]
 def document(db, path, item, modified, program_title=None, *, unit_manifest=None, record_manifest=None):
     meta = dict(item["frontmatter"])
@@ -327,7 +328,8 @@ def document(db, path, item, modified, program_title=None, *, unit_manifest=None
                if raw_created and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
                else pages.timestamp(raw_created)) or modified
     if record_manifest is not None:
-        kind = record_manifest["record_kind"]
+        kind = (record_kinds.retrieval_kind_of(record_manifest["record_kind"])
+                or labels.kind_of_title(item["raw_title"], item["tags"], path))
     elif Path(path).name == "CARD.md":
         kind = "card"
     elif Path(path).name == "README.md" or item["suffix"] == "ROOT":
@@ -444,11 +446,36 @@ async def stream_roots(args, cfg, *, wf=None):
     return counts
 
 
+def _record_path(path: str) -> bool:
+    """An L3 record source: Markdown or an HTML report, never a manifest."""
+    return not is_manifest_path(path) and (
+        path.endswith(".md") or labels.kind_of_title("", path=path) == "html-report")
+
+
+def _unit_markdown_paths(db, unit_manifest, folder):
+    """Every Markdown path one unit's manifest — or its already-indexed L3 docs — names under `folder`; a
+    removed or renamed record is re-read (and so reconciled) by this one list."""
+    named = [unit_manifest.get(name) for name in ("card_path", "book_path", "index_path")]
+    named.extend(record.get("path") for record in unit_manifest.get("records") or ())
+    named.extend(row[0] for row in db.execute(
+        "SELECT DISTINCT path FROM docs WHERE level=3 AND substr(path, 1, ?) = ?",
+        (len(folder) + 1, folder + "/")))
+    return sorted({str(path) for path in named
+                   if path and str(path).endswith(".md") and not is_manifest_path(str(path))})
+
+
+def _manifest_added(reader, previous):
+    """True when the root manifest exists at the pinned commit but not at the previous one (a backfill commit)."""
+    if not previous or previous == reader.sha:
+        return False
+    return not reader.git("ls-tree", "--name-only", previous, "--", "manifest.json").strip()
+
+
 # @beacon[
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; reads the root manifest.json first (a missing one raises ManifestMissingError naming manifest-backfill), takes unit/record identity from <unit>/manifest.json blobs at the same commit, never indexes a manifest.json, and partitions cache-only Manager stream exports and unchanged pages.,
+#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; reads the root manifest.json first (a missing one raises ManifestMissingError naming manifest-backfill), takes unit/record identity from <unit>/manifest.json blobs at the same commit and raises ManifestMissingError for an advertised folder without one instead of a live frontmatter fallback, never indexes a manifest.json, and partitions cache-only Manager stream exports and unchanged pages. A changed unit manifest, or a root manifest added since the previous commit, expands that unit's card, book, index, records and indexed doc paths into this run with a non-zero modification date, so a manifest-only commit refreshes L3's metadata without admitting the manifest itself.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
@@ -460,28 +487,56 @@ def ingest(args, cfg, *, wf=None, repo=None):
         raise ManifestMissingError(
             "Root manifest.json is missing at HEAD; run `oc.sh export manifest-backfill` first.")
     index = validate_index_manifest(json.loads(raw_index))
-    paths = reader.changed(previous, full=getattr(args, "full", False),
-                           since=first_since(args, cfg) if not previous else None)
-    paths = [path for path in paths
-             if not is_manifest_path(path)
-             and (path.endswith(".md") or labels.kind_of_title("", path=path) == "html-report")]
+    changed = reader.changed(previous, full=getattr(args, "full", False),
+                             since=first_since(args, cfg) if not previous else None)
+    paths = sorted({path for path in changed if _record_path(path)})
     folders = {}
     for path in paths:
         core = unit_ident_for_path(index, path)
         if core:
             folders[core] = str((index.get("units") or {}).get(core, {}).get("folder") or "")
-    raw_units = reader.read([f"{folder}/manifest.json" for folder in sorted(set(folders.values())) if folder])
-    units_by_core, records_by_path = {}, {}
+    advertised = {}
+    for path in changed:
+        if path == "manifest.json" or not is_manifest_path(path):
+            continue
+        folder = path[: -len("/manifest.json")]
+        core = unit_ident_for_path(index, folder)
+        if core:
+            advertised[folder] = core
+    if _manifest_added(reader, previous):
+        for core, entry in (index.get("units") or {}).items():
+            folder = str((entry or {}).get("folder") or "")
+            if folder:
+                advertised.setdefault(folder, core)
+    raw_units = reader.read([f"{folder}/manifest.json" for folder
+                             in sorted(set(folders.values()) | set(advertised)) if folder])
+    units_by_core, records_by_path, expanded = {}, {}, {}
     for core, folder in folders.items():
         raw = raw_units.get(f"{folder}/manifest.json")
         if raw is None:
-            continue
-        unit_manifest = validate_unit_manifest(json.loads(raw))
+            raise ManifestMissingError(
+                f"{folder}/manifest.json is missing; run `oc.sh export manifest-backfill` first.")
+        units_by_core[core] = validate_unit_manifest(json.loads(raw))
+    for folder, core in sorted(advertised.items()):
+        raw = raw_units.get(f"{folder}/manifest.json")
+        if raw is None:
+            raise ManifestMissingError(
+                f"{folder}/manifest.json is missing; run `oc.sh export manifest-backfill` first.")
+        unit_manifest = units_by_core.get(core) or validate_unit_manifest(json.loads(raw))
         units_by_core[core] = unit_manifest
+        stamp = reader.modified([f"{folder}/manifest.json"]).get(f"{folder}/manifest.json") or now
+        for path in _unit_markdown_paths(db, unit_manifest, folder):
+            expanded.setdefault(path, stamp)
+    for unit_manifest in units_by_core.values():
         for record in unit_manifest.get("records") or ():
             records_by_path[record["path"]] = record
+    paths = sorted({path for path in set(paths) | set(expanded) if _record_path(path)})
     files = reader.read(paths)
     modified = reader.modified([path for path, text in files.items() if text is not None])
+    for path, stamp in expanded.items():
+        if not modified.get(path):
+            stored = db.execute("SELECT MAX(modified_ts) FROM docs WHERE level=3 AND path=?", (path,)).fetchone()[0]
+            modified[path] = int(stored or 0) or stamp
     counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
               "commit": reader.sha}
     parsed = {}
