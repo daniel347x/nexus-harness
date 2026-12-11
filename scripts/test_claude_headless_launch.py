@@ -426,13 +426,14 @@ def test_the_profile_environment_overrides_inherited_short_values(tmp_path):
 def test_sanitize_environment_is_a_pure_copy_and_reports_names_only(tmp_path):
     source = {
         "A": "1",
+        "SHELL": "/bin/bash",
         "ANTHROPIC_API_KEY": "x",
         "CLAUDE_CODE_USE_FOUNDRY": "1",
         "ANTHROPIC_FOUNDRY_BASE_URL": "https://foundry.example.invalid",
         "KEEP": "2",
     }
     sanitized, removed = launch.sanitize_environment(source)
-    assert sanitized == {"A": "1", "KEEP": "2"}
+    assert sanitized == {"A": "1", "SHELL": "/bin/bash", "KEEP": "2"}
     assert removed == ["ANTHROPIC_API_KEY", "ANTHROPIC_FOUNDRY_BASE_URL", "CLAUDE_CODE_USE_FOUNDRY"]
     assert source["ANTHROPIC_API_KEY"] == "x"  # not mutated
     default_sanitized, default_removed = launch.sanitize_environment()

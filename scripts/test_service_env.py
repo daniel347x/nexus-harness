@@ -75,7 +75,7 @@ def test_each_service_holds_no_planted_name_and_every_declared_starter_name(serv
     # Every declared name this starter had is held; the manager's names (less its runtime ones) are held too.
     missing = [name for name in declaration['starter'] if name in PLANTED and name not in built.env]
     assert missing == []
-    assert built.env['HOME'] == '/home/someone' and built.env['LANG'] == 'C.UTF-8'
+    assert built.env['HOME'] == '/home/someone' and built.env['LANG'] == 'C.UTF-8' and built.env['SHELL'] == '/bin/bash'
     assert 'CLAUDE_CODE_SESSION_ID' not in built.env
     assert built.env['TERM'] == 'manager-term'  # a declared name the manager also holds
     assert [name for name in ('PATH', 'PWD', 'OLDPWD', 'SHLVL', '_') if name in built.env] == ['PATH']
@@ -185,7 +185,7 @@ def test_no_user_path_or_value_reaches_the_record(manager, monkeypatch, tmp_path
 def test_child_environment_drops_runtime_names_and_keeps_ordinary_context(manager):
     environ = {**PLANTED, 'OPENAI_API_KEY': 'sk-fake', 'WORKFLOWY_MCP_BEARER': 'bearer-fake',
                'HTTPS_PROXY': 'http://proxy:1', 'PATH': '/usr/bin:/bin', 'HOME': '/home/someone',
-               'CLAUDE_CODE_FUTURE_Y': 'a name nobody listed'}
+               'SHELL': '/bin/bash', 'CLAUDE_CODE_FUTURE_Y': 'a name nobody listed'}
     before = dict(environ)
     env, dropped = service_env.child_environment(environ)
     # The first five of the eight planted names, GIT_EDITOR and an unseen name in a known namespace are dropped;
