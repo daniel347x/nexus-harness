@@ -95,8 +95,8 @@ flowchart LR
     end
 
     subgraph MEM["Dan's memory"]
-        IDX[("~/.cache memory/index.sqlite3 (L1-L6 index; derived)")]
-        CLAIMS[("nexus-data memory/claims/*.md, horizon.md (truth)")]
+        IDX[("~/.cache memory/index.sqlite3 (v3 L1-L6 index; derived)")]
+        CLAIMS[("~/.local/state memory/claims.sqlite3 (truth: 9 tables, Group P)<br/>→ one-way S10 nexus-data memory/claims/*.md, horizon.md")]
     end
 
     subgraph SEAT["Seats and standing roles"]
@@ -161,6 +161,7 @@ flowchart LR
     MPROG -.->|"read-only Room / engine.meta.index (zero meta_* SQL)"| APP
     RUL -.-> IDX
     HISTDB -.-> IDX
+    CLAIMS -.->|"changed_since"| IDX
 ```
 
 ### 1a. Marks, notes and views: one engine store, no JSON fallback (W5-A)
@@ -370,6 +371,7 @@ atomically.
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
 | Record kinds | `config/record_kinds.toml` → `scripts/record_kinds.py` | one record kind's family, test, tags and L3 retrieval projection | config (single source) | `scripts/record_kinds.py` (read-only projection; no shadow dict) |
 | Dock vocabulary | `config/nexus_vocab.toml` → `scripts/nexus_vocab.py` | one NEXUS Dock base/postfix snapshot and its live `system.config.get` decoder | config (single source; live decode only on explicit fetch) | `scripts/nexus_vocab.py` (pure local classifier; zero per-node RPC) |
+| Memory vocab | `config/memory_vocab.toml` → `scripts/memory/vocab.py` | the seven document-key prefixes, the closed enums and the claim default days | config (single source, stat-cached frozen loader) | `scripts/memory/vocab.py` (`load_vocab`, `split_doc_key`, `format_doc_key`, `validate_enum`) |
 | Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `engine_once`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / once-only send / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` are dropped at W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | **retired at W2-C**: no live writer; a pre-cutover `log.jsonl` is read-only history | none (the Mail rows are truth) |
 | Messages | process memory of `oc_steer.py --queue` (**retired at W2-C**) | a held send is a `msg_messages` row (`when='idle'`) | truth is the Mail row | `Mail.send` / `MailWorker` |
@@ -387,7 +389,7 @@ atomically.
 | Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
-| Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
+| Memory | `~/.local/state/opencode-companion/memory/claims.sqlite3` (9 tables, `0600`, Group `P`); `~/.cache/opencode-companion/memory/index.sqlite3` (v3); `nexus-data/memory/claims/*.md`, `horizon.md` | one claim / claim run / S10 render receipt; one indexed document, chunk, vector, edge; one strictly one-way rendered copy | truth (`claims.sqlite3`; no persisted topic header or per-quote metadata) / derived (`index.sqlite3`) / rendered copy (the Markdown) | `ClaimsStore` + `oc.sh mem claims`, `oc.sh mem ingest`, `gitwriter`'s S10 renderer |
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one standing-role tenure / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Program designs | `docket_*` tables | none: the Docket is designed only | — | — |

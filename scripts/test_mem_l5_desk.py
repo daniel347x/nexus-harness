@@ -76,8 +76,8 @@ def doc(db, rid):
 
 
 def watermark(db):
-    return tuple(store.get_meta(db, key) for key in (
-        "l5_desk_store_id", "l5_desk_seq", "l5_desk_chain_hash"))
+    wm = store.get_watermark(db, "l5_desk") or {}
+    return (wm.get("store_id"), wm.get("cursor_int"), wm.get("chain_hash"))
 
 
 def put_doc(db, key, *, level=5, path=None, at=NOW, text="Phantom ruling"):
@@ -113,7 +113,7 @@ def test_pre_flip_gate_writes_no_docs_or_watermarks_and_has_no_git_fallback(db, 
         tx.execute("UPDATE desk_counters SET value=?,text_value=? WHERE key='cutover_state'", (version, state))
     def forbidden(*a, **kw):
         pytest.fail("L5 must not read a Git fallback")
-    monkeypatch.setattr(l45, "GitRead", forbidden)
+    monkeypatch.setattr(l45, "GitRead", forbidden, raising=False)
     before = db.total_changes
     with pytest.raises(CutoverNotLive):
         ingest(db, cfg, desk)
@@ -129,7 +129,7 @@ def test_cli_cutover_tempfail_is_75_for_handler_and_main(db, desk, cfg, monkeypa
     args = oc_mem.build_parser().parse_args(["ingest", "--levels", "5", "--no-embed"])
     args.store = db
     assert oc_mem.cmd_ingest(args, cfg) == 75
-    record = json.loads(store.get_meta(db, "last_ingest"))
+    record = json.loads(store.get_manifest(db)["last_ingest_json"])
     assert record["cutover_not_live"] is True and record["exit_code"] == 75
     assert watermark(db) == (None, None, None)
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
@@ -166,7 +166,7 @@ def test_live_ingest_ignores_repo_and_never_uses_git(db, desk, cfg, monkeypatch)
     def forbidden(*a, **kw):
         pytest.fail("L5 must not start a Git reader or subprocess")
     import subprocess
-    monkeypatch.setattr(l45, "GitRead", forbidden)
+    monkeypatch.setattr(l45, "GitRead", forbidden, raising=False)
     monkeypatch.setattr(subprocess, "run", forbidden)
     class NoGit:
         def __getattr__(self, key):
@@ -284,12 +284,12 @@ def test_incremental_expired_admission_deletes_stale_doc_and_preserves_external_
     store.add_edges(db, [{"src": "ruling:" + old["id"], "rel": "appears_in", "dst": "wf:external",
                          "src_level": 5, "dst_level": 3, "how": "mechanical"}])
     attach_vectors(db, old["id"])
-    before_generation = int(store.get_meta(db, "vec_generation", 0))
+    before_generation = store.get_manifest(db)["vec_generation"]
     result = ingest(db, cfg, desk)
     assert result["mode"] == "incremental" and result["expired_skipped"] == result["deleted"] == 1
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0
     assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:external"
-    assert int(store.get_meta(db, "vec_generation")) > before_generation
+    assert store.get_manifest(db)["vec_generation"] > before_generation
 
 
 @pytest.mark.parametrize("skew", ["identity", "rewind", "missing", "divergent"])
@@ -303,9 +303,9 @@ def test_restore_skew_rebuilds_and_prunes_only_desk_l5(db, desk, cfg, tmp_path, 
     legacy = "ruling:DR-20261209-998"
     put_doc(db, phantom, path="desk:DR-20261209-999", text="A phantom that must vanish")
     put_doc(db, legacy, path="memory/rulings/old.md")
-    put_doc(db, "non-desk", path="other:keep")
+    put_doc(db, "nx:non-desk", path="other:keep")
     for level in range(1, 5):
-        put_doc(db, f"preserved:{level}", level=level, path="desk:DR-preserve", at=NOW - 900 * DAY_MS)
+        put_doc(db, f"nx:preserved-{level}", level=level, path="desk:DR-preserve", at=NOW - 900 * DAY_MS)
     preserved = [tuple(r) for r in db.execute("SELECT * FROM docs WHERE level<5 ORDER BY key")]
     source = desk
     restored = None
@@ -329,13 +329,13 @@ def test_restore_skew_rebuilds_and_prunes_only_desk_l5(db, desk, cfg, tmp_path, 
                     tuple(r) for r in desk.store.read("SELECT ruling_id,authority_rev,updated_at_ms FROM desk_rulings")]
         result = ingest(db, cfg, source)
         assert result["mode"] == "rebuild" and result["deleted"] == 2
-        assert watermark(db) == (result["store_id"], str(result["seq"]), result["chain_hash"])
+        assert watermark(db) == (result["store_id"], result["seq"], result["chain_hash"])
         assert result["chain_hash"] == source.seq_witness(result["seq"])[2]
         assert db.execute("SELECT count(*) FROM docs WHERE key IN (?,?)", (phantom, legacy)).fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM docs WHERE key='non-desk'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM docs WHERE key='nx:non-desk'").fetchone()[0] == 1
         assert [tuple(r) for r in db.execute("SELECT * FROM docs WHERE level<5 ORDER BY key")] == preserved
         assert not db.execute("SELECT rowid FROM fts_l5 WHERE fts_l5 MATCH 'vanish'").fetchall()
-        assert store.get_meta(db, "l5_desk_rebuild_in_progress") == "0"
+        assert (store.get_watermark(db, "l5_desk") or {}).get("rebuild_in_progress") == 0
     finally:
         if restored:
             restored.close()
@@ -354,7 +354,8 @@ def test_phase_two_catches_write_that_moved_behind_keyset_cursor(db, desk, cfg, 
     monkeypatch.setattr(l45, "replace_document", mutate_after_read)
     result = ingest(db, cfg, desk)
     assert result["mode"] == "rebuild" and result["seq"] == 2
-    assert doc(db, rid)["state"] == "confirmed"
+    assert json.loads(doc(db, rid)["meta_json"])["state"] == "confirmed"
+    assert doc(db, rid)["adjudication_state"] is None
     assert json.loads(doc(db, rid)["meta_json"])["fate"]["note"] == "Caught by tail"
 
 
@@ -380,9 +381,10 @@ def test_second_restore_mid_rebuild_restarts_from_phase_zero(db, desk, cfg, tmp_
         monkeypatch.setattr(l45, "replace_document", switch_after_page)
         result = ingest(db, cfg, source)
         assert result["mode"] == "rebuild" and result["chain_hash"] == restored.seq_witness(2)[2]
-        assert doc(db, rid)["state"] == "overruled"
+        assert json.loads(doc(db, rid)["meta_json"])["state"] == "overruled"
+        assert doc(db, rid)["adjudication_state"] is None
         assert json.loads(doc(db, rid)["meta_json"])["fate"]["note"] == "Restored generation"
-        assert store.get_meta(db, "l5_desk_rebuild_in_progress") == "0"
+        assert (store.get_watermark(db, "l5_desk") or {}).get("rebuild_in_progress") == 0
 
 
 def test_interrupted_phase_three_keeps_flag_old_marker_and_atomic_prune(db, desk, cfg, monkeypatch):
@@ -397,12 +399,12 @@ def test_interrupted_phase_three_keeps_flag_old_marker_and_atomic_prune(db, desk
     monkeypatch.setattr(l45, "_desk_watermark", interrupted)
     with pytest.raises(RuntimeError, match="Interrupted"):
         l45.ingest_rulings(SimpleNamespace(store=db, full=True, now_ms=NOW), cfg, desk=desk)
-    assert watermark(db) == old and store.get_meta(db, "l5_desk_rebuild_in_progress") == "1"
+    assert watermark(db) == old and (store.get_watermark(db, "l5_desk") or {}).get("rebuild_in_progress") == 1
     assert db.execute("SELECT 1 FROM docs WHERE key='ruling:DR-phantom'").fetchone()
     monkeypatch.setattr(l45, "_desk_watermark", original)
     assert ingest(db, cfg, desk)["mode"] == "rebuild"
     assert not db.execute("SELECT 1 FROM docs WHERE key='ruling:DR-phantom'").fetchone()
-    assert store.get_meta(db, "l5_desk_rebuild_in_progress") == "0"
+    assert (store.get_watermark(db, "l5_desk") or {}).get("rebuild_in_progress") == 0
 
 
 def test_incremental_page_documents_and_progress_commit_atomically(db, desk, cfg, monkeypatch):
@@ -429,7 +431,7 @@ def test_persistent_mid_rebuild_divergence_has_bounded_restart(db, desk, cfg, mo
         ingest(db, cfg, desk)
     assert len(starts) == 3
     assert watermark(db) == (None, None, None)
-    assert store.get_meta(db, "l5_desk_rebuild_in_progress") == "1"
+    assert (store.get_watermark(db, "l5_desk") or {}).get("rebuild_in_progress") == 1
     monkeypatch.setattr(l45, "_check_desk_prefix", check)
     assert ingest(db, cfg, desk)["mode"] == "rebuild"
 
@@ -454,7 +456,7 @@ def test_incremental_five_page_budget_commits_each_page_and_resumes(db, desk, cf
     commits, commit = [], db.commit
     def track_commit():
         assert desk.store._read_tx is None
-        commits.append(int(store.get_meta(db, "l5_desk_seq")))
+        commits.append(int((store.get_watermark(db, "l5_desk") or {}).get("cursor_int") or 0))
         commit()
     monkeypatch.setattr(db, "commit", track_commit)
     first = ingest(db, cfg, desk)
@@ -471,8 +473,8 @@ def test_incremental_five_page_budget_commits_each_page_and_resumes(db, desk, cf
 def test_status_reports_integer_sequence_in_json_and_text(db, cfg, monkeypatch, capsys):
     monkeypatch.setattr(oc_mem, "lazy", lambda *a: None)
     assert oc_mem.status_data(db, cfg)["l5_desk_seq"] is None
-    store.set_meta(db, "l5_desk_seq", 42)
-    store.set_meta(db, "l4_commit", "1234567890abcdef")
+    store.set_watermark(db, "l5_desk", cursor_int=42)
+    store.set_watermark(db, "l3_nexus", cursor_text="1234567890abcdef")
     db.commit()
     assert oc_mem.status_data(db, cfg)["l5_desk_seq"] == 42
     assert oc_mem.cmd_status(SimpleNamespace(store=db, json=True), cfg) == 0
@@ -495,12 +497,12 @@ def test_cli_live_ingest_requests_scratch_trim_and_gate_maps_to_tempfail(db, des
     args.store = db
     assert oc_mem.cmd_ingest(args, cfg) == 0
     assert calls == [True]
-    assert json.loads(store.get_meta(db, "last_ingest"))["prune"]["desk_runs"]["removed"] == 0
+    assert json.loads(store.get_manifest(db)["last_ingest_json"])["prune"]["desk_runs"]["removed"] == 0
     def gated(*a, **kw):
         raise CutoverNotLive("The source was restored before scratch trimming")
     monkeypatch.setattr(module, "trim_desk_runs", gated)
     assert oc_mem.cmd_ingest(args, cfg) == 75
-    assert json.loads(store.get_meta(db, "last_ingest"))["cutover_not_live"] is True
+    assert json.loads(store.get_manifest(db)["last_ingest_json"])["cutover_not_live"] is True
 
 
 class TracedIndex(store.Index):
@@ -517,7 +519,7 @@ class TracedIndex(store.Index):
 
 
 def test_open_reader_converted_wal_index_does_not_wait_for_write_lock(db, cfg):
-    put_doc(db, "reader-fixture", level=1)
+    put_doc(db, "h:reader-fixture", level=1)
     assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
     with closing(sqlite3.connect(cfg["index_path"], isolation_level=None)) as blocker:
         blocker.execute("BEGIN IMMEDIATE")
@@ -529,29 +531,29 @@ def test_open_reader_converted_wal_index_does_not_wait_for_write_lock(db, cfg):
                 assert reader.row_factory is sqlite3.Row
                 assert reader.execute("PRAGMA query_only").fetchone()[0] == 1
                 assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-                assert reader.chunk_by_ref("reader-fixture")["doc_key"] == "reader-fixture"
-                assert reader.doc_text("reader-fixture") == "Phantom ruling"
+                assert reader.chunk_by_ref("h:reader-fixture")["doc_key"] == "h:reader-fixture"
+                assert reader.doc_text("h:reader-fixture") == "Phantom ruling"
         finally:
             blocker.rollback()
 
 
 def test_open_reader_runs_zero_ddl_write_commit_or_reclaim(db, cfg, monkeypatch):
-    put_doc(db, "reader-fixture", level=1)
+    put_doc(db, "h:reader-fixture", level=1)
     monkeypatch.setattr(store, "Index", TracedIndex)
     with closing(store.open_reader(cfg)) as reader:
-        reader.doc_text("reader-fixture")
-        reader.chunk_by_ref("reader-fixture")
+        reader.doc_text("h:reader-fixture")
+        reader.chunk_by_ref("h:reader-fixture")
         trace = [sql.strip().lower() for sql in reader.statements]
         assert trace[0] == "pragma query_only = on"
         assert not any(re.search(r"\b(create|drop|alter|vacuum|reindex|analyze|begin|commit|end|rollback|savepoint|release)\b",
                                  sql) for sql in trace)
-        assert {arg for act, arg in reader.actions if act == sqlite3.SQLITE_PRAGMA} == {"query_only"}
+        assert {arg for act, arg in reader.actions if act == sqlite3.SQLITE_PRAGMA} == {"query_only", "user_version"}
         assert not any(act in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
                               sqlite3.SQLITE_TRANSACTION) for act, arg in reader.actions)
         with pytest.raises(sqlite3.OperationalError):
             reader.execute("CREATE TABLE forbidden(x)")
         with pytest.raises(sqlite3.OperationalError):
-            reader.set_meta("forbidden", "never")
+            store.update_manifest(reader, embed_mode="never")
         reader.statements.clear()
         with pytest.raises(sqlite3.OperationalError, match="read-only memory index connection cannot commit"):
             reader.commit()
@@ -559,20 +561,20 @@ def test_open_reader_runs_zero_ddl_write_commit_or_reclaim(db, cfg, monkeypatch)
 
 
 def test_open_reader_path_precedence_defaults_and_no_missing_file_creation(db, cfg, tmp_path, monkeypatch):
-    put_doc(db, "reader-fixture", level=1)
+    put_doc(db, "h:reader-fixture", level=1)
     path = tmp_path / "absent" / "never.sqlite3"
     with pytest.raises((FileNotFoundError, sqlite3.OperationalError)):
         store.open_reader(path=path)
     assert not path.exists() and not path.parent.exists()
     with closing(store.open_reader({"index_path": str(path)}, path=cfg["index_path"])) as reader:
-        assert reader.doc_text("reader-fixture")
+        assert reader.doc_text("h:reader-fixture")
     monkeypatch.setattr(memory_config, "load", lambda: cfg)
     with closing(store.open_reader()) as reader:
-        assert reader.doc_text("reader-fixture")
+        assert reader.doc_text("h:reader-fixture")
     db.close()
     # Works with no writer alive, after the last writer checkpointed the WAL.
     with closing(store.open_reader(cfg)) as reader:
-        assert reader.doc_text("reader-fixture")
+        assert reader.doc_text("h:reader-fixture")
 
 
 def scratch_run(desk, cfg, name, *, state="finished", started=NOW - 60 * DAY_MS,
