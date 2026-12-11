@@ -2364,7 +2364,7 @@ class Meta:
                             "index": coverage_entry("not_indexed", why=NOT_INDEXED)}
             else:
                 snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
-                            "tenures": [], "members": index.sessions(self.store, program=p)}
+                            "tenures": index.tenures_for(self.store, p), "members": index.sessions(self.store, program=p)}
             return self._program_view(p, snapshot, self._listing(coverage), shape=shape, sessions=sessions)
         if row is None:
             snapshot = self._fresh_program(p)
@@ -2373,7 +2373,7 @@ class Meta:
             coverage = {**coverage, **snapshot["read"], "index": idx, "linked": self._linked(coverage)}
         else:
             snapshot = {"row": row, "legs": _socket_legs(self.store, index.legs(self.store, p)),
-                        "tenures": [], "members": index.sessions(self.store, program=p)}
+                        "tenures": index.tenures_for(self.store, p), "members": index.sessions(self.store, program=p)}
         # its members come from the index on both paths (a fresh read joins the index's to those stamped now), and the
         # sessions History pruned from their backends (no backend lists them any more)
         pruned = self._pruned(p, snapshot)

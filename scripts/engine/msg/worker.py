@@ -593,8 +593,9 @@ class MailWorker:
         # this same transaction against prog_records (no card flock), and the transaction is released before Step C's
         # native call.
         resolved, is_redirect, redirect_header = self._resolve_target(msg)
+        use_desk = self.mail.desk_mirror is not None and str(msg["key"]).startswith("desk:")
 
-        with self.store.write("msg") as tx:
+        with self._outcome_tx(use_desk) as tx:
             # W4-B: the cutover gate is read FIRST, before any custody row is touched, so an unmigrated store fails
             # closed (ProgNotMigrated) with the attempt unmarked and the wake still pending.
             if is_wait_wake and not _prog_migrated(tx):

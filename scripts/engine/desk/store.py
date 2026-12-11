@@ -839,6 +839,9 @@ class Desk:
                                     wake_landed=False, tx=tx)
                     tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' WHERE ruling_id=?",
                                ("ruling:" + rid, rid))
+            elif docket is not None and outcome in ("to-dan", "to-manager"):
+                # W3-A: a card to Dan or the Manager names that decider on its decision (no delivery of its own here).
+                docket.on_desk_card(tx, did, outcome=outcome, now=at / 1000.0)
             self._advance_ruling(tx, rid, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0], msg, True

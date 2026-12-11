@@ -226,8 +226,17 @@ def prepare_file_store(path=None):
     seated.ensure(store)
     meta_closes.ensure(store)
     Mail.ensure(store)
-    # A test's fresh store stands for a deployed one: both cutovers this train lands are already migrated
-    # (W4-B's prog records and W5-A's marks), so production readers see a post-migration deployment.
+    mark_cutovers(store)
+    return store
+
+
+def mark_cutovers(store) -> None:
+    """A test's fresh store stands for a deployed one: both cutovers this train lands read as migrated.
+
+    W4-B's ``prog_records`` gate (``records_migrated_at``) and W5-A's mark gate (``mark_meta.migrated_at``) are
+    seeded here, so production readers see a post-migration deployment; a test that asserts the pre-cutover
+    refusal opens its own store and never calls this.
+    """
     from engine.prog import Boom, ProgRecords
     ProgRecords.ensure(store)
     Boom.ensure(store)
@@ -236,7 +245,6 @@ def prepare_file_store(path=None):
     from engine.mark.store import MarkStore
     mark_schema(store)
     MarkStore(store).mark_migrated_for_test()
-    return store
 
 
 def make_launch_owner(*, kind="seat", lifetime_class=None, program=None, accounting_owner=None, row=None,

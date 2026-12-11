@@ -197,6 +197,8 @@ class _World:
         with self.store.write("desk") as tx:
             tx.execute("UPDATE desk_counters SET value=1,text_value='live' WHERE key='cutover_state'")
         Mail.ensure(self.store)
+        from fixtures.w1_fixtures import mark_cutovers
+        mark_cutovers(self.store)   # this train's prog + mark cutovers read as migrated on a world's fresh store
         # W2-B adds this producer gate. Do not invent its table on the W2-A base.
         if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_counters'"):
             with self.store.write("msg") as tx:
@@ -256,6 +258,13 @@ class _World:
         else:
             row["execution"] = {"backend": backend, "id": self.sid}
         root["registry"].append(row)
+        # W4-A: seats_tenures is the one tenure authority a joined Room.holds reads; the world's registry row lands there.
+        from fixtures.w1_fixtures import put_tenures
+        from engine.seats import tenures as seated
+        seated.ensure(self.store)
+        with self.store.write("seats") as tx:
+            tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{PROGRAM}",))
+            put_tenures(tx, PROGRAM, root["registry"], now=T0)
         title = f"{PROGRAM}-{number:03d} · Acceptance program"
         if self.runtime == "claude":
             self.feeds["claude"].put({
@@ -735,8 +744,8 @@ def test_applied_refuses_stale_holder_and_superseded_rev_exit_5(tmp_path, monkey
                 assert w.store.db.total_changes == changes
             assert all(kwargs["fresh"] is True for _, kwargs in w.hold_calls)
             # A silent records source still uses indexed tenures; remove that fallback too.
-            with w.store.write("meta") as tx:
-                tx.execute("DELETE FROM meta_tenures WHERE program=?", (PROGRAM,))
+            with w.store.write("seats") as tx:
+                tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{PROGRAM}",))
             w.records.down = True
             assert w.holds(f"program:{PROGRAM}", session=w.sid, fresh=True)["ok"] is None
             before = _snapshot(w.store, ("dk_decisions", "engine_events"))
