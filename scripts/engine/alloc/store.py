@@ -104,9 +104,7 @@ def _decode(row):
 
 
 def present(store):
-    return {r["name"] for r in store.read(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
-        "('alloc_program_policy','alloc_look_state')")} == {"alloc_program_policy", "alloc_look_state"}
+    return store.table_exists("alloc_program_policy") and store.table_exists("alloc_look_state")
 
 
 def read_policy(store, program):

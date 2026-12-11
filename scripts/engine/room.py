@@ -70,6 +70,16 @@ def _query(method):
     return read
 
 
+def _listing(method):
+    """One read-only snapshot for a bulk listing: every schema probe inside it shares one census."""
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        snapshot = self.store.read_snapshot() if getattr(self.store, "read_only", False) else nullcontext()
+        with snapshot:
+            return method(self, *args, **kwargs)
+    return read
+
+
 def _limit(value):
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError("limit must be a positive integer")
@@ -281,6 +291,7 @@ class Room:
     #   comment=Read durable close receipts with state session and release-stuck filters and opaque keyset paging. Missing schemas return an empty list without any ensure or native request.,
     # ]
     @_query
+    @_listing
     def closes(self, *, state=None, session=None, release_stuck=False, limit=20, cursor=None):
         rows, more, token = close_state.list(self.store, state=state,
                                              session_id=_sid(session) if session else None,
@@ -343,7 +354,7 @@ class Room:
 
     def _standing(self, *, role=None, session=None):
         """The explicitly permitted standing-tenure read, including stores with no standing schema."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        if not self.store.table_exists("seats_tenures"):
             return []
         where, args = [], []
         if role is not None:
@@ -358,13 +369,13 @@ class Room:
 
     def _table_rows(self, table, where="", args=()):
         """Read an explicitly owned standing or engine table only if its schema is already present."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)):
+        if not self.store.table_exists(table):
             return []
         return [dict(r) for r in self.store.read(f"SELECT * FROM {table}" + (" WHERE " + where if where else ""), args)]
 
     def _has_table(self, name: str) -> bool:
         """Whether an established table exists, without any admission step: the probe the mailbox questions use."""
-        return bool(self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+        return self.store.table_exists(name)
 
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
@@ -493,6 +504,7 @@ class Room:
     #   comment=Read one program's canonical ProgramView, acting Conductor holder, open legs, and optional paged sessions (index-only, cold, fresh, or History-inclusive) with explicit coverage and stale reasons.,
     # ]
     @_query
+    @_listing
     def program(self, handle: str, *, sessions: bool = False, running: bool = False,
                 state: str | None = None, limit: int = 20,
                 cursor: str | None = None, fresh: bool = False, index_only: bool = False,
@@ -828,6 +840,7 @@ class Room:
     #   comment=Page tenure history in descending number order for a standing role (seats_tenures joined with Meta lifecycle) or a program (live plus archived registry tenures with canonical lifecycle).,
     # ]
     @_query
+    @_listing
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,
                 index_only: bool = False) -> dict:
         _limit(limit)
@@ -881,6 +894,7 @@ class Room:
     #   comment=Page indexed sessions through live lifecycle projections with optional any-generation release-stuck filtering. Ended scans stored closed and ended rows for A1 reclassification; archived and fresh socket loss stay concrete and filtered keyset pages retain exact order.,
     # ]
     @_query
+    @_listing
     def sessions(self, *, running: bool = False, program: str | None = None, kind: str | None = None,
                  state: str | None = None, lifetime_class: str | None = None, backend: str | None = None,
                  release_stuck: bool = False, limit: int = 20, cursor: str | None = None) -> dict:
@@ -946,6 +960,7 @@ class Room:
     #   kind=ast,
     #   comment=Read many exact session ids in one batched view read (a display path's ids, never one session() call per id): the same canonical data session(id, index_only=True) answers, absent for an id the index does not hold.,
     # ]
+    @_listing
     def sessions_by_id(self, ids) -> dict:
         """``session(id, index_only=True)`` data for each of ``ids`` at once: ``{id: data}`` in one batched read, and
         only ids the index holds (an absent id is the caller's to answer for). A store failure raises
@@ -1146,6 +1161,7 @@ class Room:
     #   comment=Read one Workflowy socket's program, leg status, and keyset-paged attributed sessions (newest first) from Meta (indexed, cold, or fresh=True).,
     # ]
     @_query
+    @_listing
     def socket(self, handle: str, *, limit: int = 20, cursor: str | None = None,
                fresh: bool = False, index_only: bool = False) -> dict:
         _modes(fresh, index_only)

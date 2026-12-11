@@ -7117,6 +7117,7 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, previous_sigterm)
         _claude_reader.claude_list.close()
         httpd.program_card_snapshot.close()
+        _opencode_programs.close()
     return 0
 
 

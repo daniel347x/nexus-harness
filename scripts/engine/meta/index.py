@@ -128,7 +128,7 @@ def ensure(store) -> None:
 
 def present(store) -> bool:
     """Whether the index's tables exist on this store (the keeper's Meta step has run on it)."""
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_sessions'"))
+    return store.table_exists("meta_sessions")
 
 
 def _read(store, sql: str, args=()) -> list:
@@ -137,7 +137,7 @@ def _read(store, sql: str, args=()) -> list:
 
 def _has_program_summaries(store) -> bool:
     """Whether this store carries the materialized summaries table (an older or read-only store may not)."""
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_program_summaries'"))
+    return store.table_exists("meta_program_summaries")
 
 
 def dump(value) -> str | None:
@@ -353,6 +353,17 @@ def legs(store, program: str) -> list[dict]:
                                    (program,))]
 
 
+def legs_for_sockets(store, sockets) -> list[dict]:
+    """Every leg of every named socket in one read: a session page shares sockets, so never one query per row."""
+    wanted = [s for s in dict.fromkeys(sockets or ()) if s]
+    out = []
+    for at in range(0, len(wanted), 500):
+        chunk = wanted[at:at + 500]
+        out.extend(_row(r) for r in _read(
+            store, f"SELECT * FROM meta_legs WHERE socket IN ({','.join('?' * len(chunk))})", chunk))
+    return out
+
+
 def unnoted(store, statuses, limit: int, *, skip=()) -> list[dict]:
     """Legs in ``statuses`` whose status was never taken from their socket's note (``noted`` NULL), newest first, at
     most ``limit``, none named in ``skip``: the step's rehydration reads them (``Meta._rehydrate``)."""
@@ -533,8 +544,7 @@ def set_program_summary_cursor(tx, *, event_id: int, schema_version: int, covera
 def stale_summary_handles(tx_or_store) -> list[str]:
     """Sorted summary handles with no ``meta_programs`` row any more (deleted programs; Meta.step removes them)."""
     store = getattr(tx_or_store, "store", tx_or_store)
-    if not _has_program_summaries(store) or not store.read(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"):
+    if not _has_program_summaries(store) or not store.table_exists("meta_programs"):
         return []
     return [row["handle"] for row in store.read(
         "SELECT s.handle FROM meta_program_summaries s LEFT JOIN meta_programs p ON p.handle = s.handle "

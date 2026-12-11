@@ -292,7 +292,6 @@ def readers(module, store):
         "seals_active": lambda: cls.seals_active(store),
         "preview_seal": lambda: cls.preview_seal(store, P),
         "seal_queue_status": lambda: cls.seal_queue_status(store),
-        "change_witness": lambda: cls.change_witness(store),
     }
 
 

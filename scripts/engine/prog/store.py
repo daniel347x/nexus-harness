@@ -9,9 +9,9 @@ What a caller learns:
   writing). ``is_migrated`` / ``require_migrated``: the fail-closed cutover gate over
   ``prog_meta['records_migrated_at']``; every writer and every reader below calls it first, so an unmigrated store
   raises ``ProgNotMigrated`` with zero side effects instead of answering empty.
-- The eleven read helpers (``get``, ``list_records``, ``card_locals``, ``card_locals_many``,
-  ``open_scheduled_wait``, ``seal_get``, ``seals_latest``, ``seals_active``, ``preview_seal``, ``seal_queue_status``,
-  ``change_witness``) are static and work on a writable ``Store`` or a ``Store.reader()`` alike.
+- The ten read helpers (``get``, ``list_records``, ``card_locals``, ``card_locals_many``,
+  ``open_scheduled_wait``, ``seal_get``, ``seals_latest``, ``seals_active``, ``preview_seal``,
+  ``seal_queue_status``) are static and work on a writable ``Store`` or a ``Store.reader()`` alike.
 - The card-local writers (``record_resume``, ``record_stop``, ``upsert_decision_wait``, ``set_scheduled_wait``,
   ``clear_scheduled_wait``, ``record_milestone``) keep the exact ``ProgramCards`` local shapes; ``set_scheduled_wait``
   and ``clear_scheduled_wait`` commit the wait and its wake in ONE literal ``("prog", "msg")`` transaction.
@@ -562,17 +562,6 @@ class ProgRecords:
         return {"paused": data.get("paused"), "deadlines": data.get("deadlines", 0),
                 "docks": data.get("docks", 0), "entries": [_load(row["body"]) for row in rows],
                 "has_more": has_more}
-
-    @staticmethod
-    def change_witness(store: Store, kinds: Sequence[str] = RECORD_KINDS) -> tuple:
-        ProgRecords.require_migrated(store)
-        selected = tuple(kinds) or RECORD_KINDS
-        data_version = int(store.read("PRAGMA data_version")[0][0])
-        meta = store.read("SELECT MAX(updated_at) FROM prog_meta")
-        marks = ",".join("?" * len(selected))
-        rows = store.read(f"SELECT MAX(updated_at), COUNT(*) FROM prog_records WHERE kind IN ({marks})",
-                          selected)
-        return (data_version, meta[0][0] if meta else None, rows[0][0], int(rows[0][1]))
 
     # ------------------------------------------------------------------ the card-local writers
 

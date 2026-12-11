@@ -321,9 +321,6 @@ def test_pane_program_cards_sqlite_cache_invalidation_witness(isolated, monkeypa
             initial = builder.read()
             builder._lap()
             assert builder.read()["revision"] == initial["revision"] and reads == ["cards"]
-            witness = module.ProgRecords.change_witness(store)
-            assert witness == module.ProgRecords.change_witness(store)
-            assert len(witness) == 4
             original_mark = pane._cards_mark(cards)
             changes = (
                 lambda: cards.resume(P, at=T + 1),

@@ -1369,9 +1369,9 @@ class Meta:
         declared = getattr(getattr(self.seats, "roles", None), "roles", None)
         names = tuple(declared) if declared is not None else _standing_role_names()
         rows = []
-        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
-            ddl = self.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
-            wide = bool(ddl) and "scope" in (ddl[0]["sql"] or "").lower() and "state" in (ddl[0]["sql"] or "").lower()
+        ddl = self.store.table_sql("seats_tenures")
+        if ddl is not None:
+            wide = "scope" in ddl.lower() and "state" in ddl.lower()
             if wide:
                 rows = self.store.read("SELECT * FROM seats_tenures WHERE scope = '' AND state = 'open'")
             else:
@@ -1975,9 +1975,15 @@ class Meta:
         if fresh:
             coverage = {**coverage, **self._busy_now(wanted, read)}
         out, tenures = {}, {}
+        page = [read[sid] for sid in wanted if sid in read]
+        tenures = self._tenures_for(sorted({r.get("program") for r in page if r.get("program")}))
+        sockets = {index.socket_handle(r["socket"]) for r in page if r.get("socket")}
+        leg_by_socket = {leg["socket"]: leg for leg in index.legs_for_sockets(self.store, sockets)}
+        closes_by_session = close_state.for_sessions(self.store, [r["id"] for r in page])
         for sid in wanted:
             row = read.get(sid)
-            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures) if row else SessionView(
+            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures,
+                                          legs=leg_by_socket, closes=closes_by_session) if row else SessionView(
                 sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
                 None, None, _holding(holds.get(sid)), (),
                 {**coverage, "index": coverage_entry("not_indexed", why=NOT_INDEXED)})
@@ -2453,8 +2459,8 @@ class Meta:
         out: dict[str, list[dict[str, Any]]] = {handle: [] for handle in want}
         if not want:
             return out
-        ddl = self.store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
-        wide = bool(ddl) and "scope" in (ddl[0]["sql"] or "").lower()
+        ddl = self.store.table_sql("seats_tenures")
+        wide = bool(ddl) and "scope" in ddl.lower()
         if wide:
             for at in range(0, len(want), BATCH):
                 chunk = want[at:at + BATCH]
@@ -2522,7 +2528,7 @@ class Meta:
         A store without the ``prog_meta`` schema predates W4-B: it has no scheduled waits (nothing to project). A store
         that HAS the schema but is not migrated keeps W4-B's fail-closed gate: ``ProgNotMigrated`` propagates.
         """
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prog_meta'"):
+        if not self.store.table_exists("prog_meta"):
             return {}
         try:
             from ..prog import ProgRecords
@@ -2581,7 +2587,7 @@ class Meta:
         tenures = self._tenures_for(chosen)
         tenure_sessions = self._tenure_sessions(tenures, member_ids)
         card_locals: dict[str, dict] = {}
-        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prog_meta'"):
+        if self.store.table_exists("prog_meta"):
             try:
                 from ..prog import ProgRecords
                 card_locals = ProgRecords.card_locals_many(self.store, chosen)
@@ -2639,10 +2645,12 @@ class Meta:
 
     # ------------------------------------------------------------------ views from rows
 
-    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None) -> SessionView:
+    def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None,
+                      *, legs: dict | None = None, closes: dict | None = None) -> SessionView:
         """One indexed (or cold-read) row with birth attribution and its orthogonal assessment.
-        ``tenures`` ({program: its tenures}): a batch's cache,
-        so its Conductor number reads each program's tenures once (``sessions``). Canonical phase and metadata come
+        ``tenures`` ({program: its tenures}), ``legs`` ({socket: leg}) and ``closes`` ({session: its close rows}):
+        a batch's caches, so a page reads each program's tenures, each socket's leg and each session's closes once
+        (``sessions``/``_program_view``). Canonical phase and metadata come
         from this answer's row, including fresh rows, never a reverse mapping of the legacy Reading. A History prune
         is terminal evidence from History itself, independent of the live backend's current availability."""
         facts = row.get("facts") or {}
@@ -2650,7 +2658,8 @@ class Meta:
         state = _lifecycle_read(row, evidence)
         if state is not None and state != row.get("state"):
             row = _lifecycle(row, prior=row, now=self.clock())
-        leg = index.leg(self.store, index.socket_handle(row["socket"])) if row.get("socket") else None
+        socket = index.socket_handle(row["socket"]) if row.get("socket") else None
+        leg = (legs.get(socket) if legs is not None else index.leg(self.store, socket)) if socket else None
         stamp = oc_stamp.read_launch_stamp(facts) or {}
         stamp_leg = stamp.get("leg") if isinstance(stamp.get("leg"), int) else None
         program = row.get("program")
@@ -2665,7 +2674,8 @@ class Meta:
             "fresh_socket_gone": row.get("end_reason") == "fresh_socket_gone",
             "accounting_owner": owner, "holder": holds if isinstance(holds, dict) else None},
             observed_at=row.get("updated_at"), now=self.clock())
-        assessment = close_state.project_assessment(assessment, self.close_rows(row["id"]))
+        assessment = close_state.project_assessment(
+            assessment, closes.get(row["id"], []) if closes is not None else self.close_rows(row["id"]))
         tenure, is_conductor, own_n, _, fork_source = _conductor_identity(row, facts, program, bound)
         view = SessionView(row["id"], row.get("backend") or "?", row.get("place") or "UNPLACED", row.get("role"),
                            program, row.get("conductor"), rules.started_by(facts, row.get("launched_by")),
@@ -2894,7 +2904,12 @@ class Meta:
         session_views = ()
         if sessions:
             holds, bound = self._holds(), {handle: tenures}
-            session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound) for m in members)
+            sockets = {index.socket_handle(m["socket"]) for m in members if m.get("socket")}
+            leg_by_socket = {leg["socket"]: leg for leg in index.legs_for_sockets(self.store, sockets)}
+            closes_by_session = close_state.for_sessions(self.store, [m["id"] for m in members])
+            session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound,
+                                                     legs=leg_by_socket, closes=closes_by_session)
+                                  for m in members)
         view = ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
                            tuple({"name": name, "legs": tuple(items)} for name, items in lines.items()),

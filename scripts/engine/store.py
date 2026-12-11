@@ -646,6 +646,34 @@ class Store:
                 self._rollback()
                 raise
 
+    def tables(self) -> dict[str, str]:
+        """Every table's name → CREATE statement, from ONE ``sqlite_master`` read per open transaction or snapshot.
+
+        A bulk listing asks several schema questions inside one snapshot (the session index, the record tables, the
+        seat tenures and the program records); one query per question would make a page's statement count depend on
+        the number of helpers rather than on the page. The census is keyed by the open transaction object and dropped
+        with it, so a table created after a snapshot is seen by the next one — never inside the snapshot SQLite has
+        already fixed.
+        """
+        tx = self._read_tx or self._tx
+        if tx is None:
+            return {row["name"]: row["sql"] for row in self.read(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'")}
+        cached = getattr(self, "_table_census", None)
+        if cached is None or cached[0] is not tx:
+            cached = (tx, {row["name"]: row["sql"] for row in self.read(
+                "SELECT name, sql FROM sqlite_master WHERE type='table'")})
+            self._table_census = cached
+        return cached[1]
+
+    def table_exists(self, name: str) -> bool:
+        """Whether the store carries ``name``, from the one per-snapshot ``tables()`` census."""
+        return name in self.tables()
+
+    def table_sql(self, name: str) -> str | None:
+        """``name``'s CREATE statement, or ``None``, from the one per-snapshot ``tables()`` census."""
+        return self.tables().get(name)
+
     # ------------------------------------------------------------------ once-only acts
 
     @contextmanager

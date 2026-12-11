@@ -44,6 +44,16 @@ W2-A P1 ([ap:Z6W2VV] §6.1) adds the mailbox and Strand boundaries: each package
 multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` allowlist (W2-B P1 completes it to
 the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair), Seats imports neither ``engine.msg``
 nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+
+W4-E ([ap:HO3JKL] §6.5) adds the constant-SQL rule and the four App backdoor guards:
+
+16. every bulk ``Room.*`` listing issues a constant number of SQL statements per page: ``N=5`` and ``N=100``
+    differ by zero statements, with at most two constant ``sqlite_master`` probes and zero per-row reads;
+17. no non-test App file imports or names ``engine.meta.index``;
+18. the retired P0 #3 / W4-B names (``listing_revision``, ``LISTING_*``, ``_EnginePauseCache``,
+    ``_seals_ledger_stamp``, ``change_witness``) never return to production code;
+19. ``PRAGMA data_version`` belongs to ``pane_tokens.py``'s own ``usage.sqlite`` connection, never the engine store;
+20. only the background followers (and ``pane_room``'s own definitions) drain sessions or programs.
 """
 from __future__ import annotations
 
@@ -1239,3 +1249,348 @@ def test_w2a_seats_never_imports_the_mailbox_or_the_strand(tmp_path, line):
     (seats / "planted.py").write_text(f"{line}\n", encoding="utf-8")
     found = seats_imports_meta_or_switchboard(engine)
     assert found and all(item.startswith("seats/planted.py:1 ") for item in found)
+
+
+# ------------------------------------------------------------------ W4-E: constant SQL and retired backdoors
+
+
+def trace_sql_count(room, fn):
+    """W4-E §6.5: run ``fn`` with SQLite's trace callback on the Room's one read-only connection.
+
+    ``Room`` reads through the store it was built over (``Store.reader()`` → ``room.store.db``), so the callback
+    sees every statement the call issues, including statements inside a ``read_snapshot``. The callback is cleared
+    in ``finally`` so a later assertion never inherits it. → ``(fn's result, the statements in order)``.
+    """
+    statements: list[str] = []
+    connection = room.store.db
+    connection.set_trace_callback(statements.append)
+    try:
+        return fn(), statements
+    finally:
+        connection.set_trace_callback(None)
+
+
+def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
+    """W4-E §6.5 / Inv. 5: every bulk ``Room.*`` listing is a constant number of SQL statements per page.
+
+    Two real ext4 worlds (``W4EWorld``: 5 vs 100 programs, two sessions each, pruned tenure ids and close rows) are
+    materialized by ``Meta.step`` and every one of the seven bulk listings is traced. ``N=100`` must add zero
+    statements, keep at most two constant ``sqlite_master`` probes, and stay strictly read-only. The unmaterialized
+    ``Room.programs`` fallback is traced too, and a planted per-row read in ``Room.sessions`` must break the same
+    assertion — so the guard cannot pass by accident.
+    """
+    from engine.meta import index
+    from engine.room import Room
+    from test_engine_program_summaries import assert_read_only
+    from test_w4e_sql_trace_and_static_guards import _assert_constant, _bulk_world, _queries
+
+    small = _bulk_world(tmp_path / "small", monkeypatch, 5)
+    large = _bulk_world(tmp_path / "large", monkeypatch, 100)
+    try:
+        calls_small, calls_large = _queries(small), _queries(large)
+        assert set(calls_small) == set(calls_large)
+        for label in calls_small:
+            _, sql_small = trace_sql_count(small.room, calls_small[label])
+            _, sql_large = trace_sql_count(large.room, calls_large[label])
+            assert_read_only(sql_small)
+            assert_read_only(sql_large)
+            _assert_constant(sql_small, sql_large, label)
+        # The unmaterialized fallback is a bulk listing too: no summaries, no cursor.
+        for world in (small, large):
+            with world.store.write("meta") as tx:
+                tx.execute("DELETE FROM meta_program_summaries")
+                tx.execute("DELETE FROM meta_cursors WHERE feed=?", (index.PROGRAM_SUMMARIES_CURSOR,))
+        _, sql_small = trace_sql_count(small.room, calls_small["programs"])
+        _, sql_large = trace_sql_count(large.room, calls_large["programs"])
+        assert_read_only(sql_small)
+        assert_read_only(sql_large)
+        _assert_constant(sql_small, sql_large, "unmaterialized programs")
+        # A planted per-row query must create an actual SQL slope on these same worlds.
+        original = Room.sessions
+
+        def per_row_sessions(self, **kwargs):
+            answer = original(self, **kwargs)
+            for row in answer.get("items") or ():
+                self.store.read("SELECT id FROM meta_sessions WHERE id=?", (row["id"],))
+            return answer
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Room, "sessions", per_row_sessions)
+            _, planted_small = trace_sql_count(small.room, calls_small["sessions"])
+            _, planted_large = trace_sql_count(large.room, calls_large["sessions"])
+        with pytest.raises(AssertionError):
+            _assert_constant(planted_small, planted_large, "planted per-row sessions")
+    finally:
+        small.close()
+        large.close()
+
+
+W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
+                       "listing_revision", "LISTING_PROGRAMS", "LISTING_SESSIONS", "LISTING_FEEDS")
+W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
+W4E_DRAIN_ALLOWED = {
+    "transcription-pane/claude_live.py": frozenset({("ClaudeList", "_fill"), ("ClaudeList", "follow")}),
+    "transcription-pane/pane_program_cards.py": frozenset({
+        ("SnapshotBuilder", "_programs"), ("SnapshotBuilder", "_drain_room_programs"),
+        (None, "room_programs"), (None, "_drain_room_programs")}),
+    "transcription-pane/opencode_programs.py": frozenset({("OpenCodePrograms", "_read_snapshot")}),
+}
+
+
+def _w4e_production_files(repo: Path, roots=("scripts", "transcription-pane")):
+    """Every non-test, non-fixture ``.py`` file under the named repository roots."""
+    for root in roots:
+        for path in python_files(repo / root):
+            rel = path.relative_to(repo).as_posix()
+            if _is_test(rel) or "fixtures" in path.parts:
+                continue
+            yield path
+
+
+def _w4e_dotted(node):
+    """``engine.meta.index.session`` for the outer attribute node, else ``None``."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def _w4e_parents(tree):
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    return parents
+
+
+def _w4e_enclosing(node, parents):
+    """The nearest ``(class, function)`` around a node; both ``None`` at module level."""
+    klass = function = None
+    current = parents.get(id(node))
+    while current is not None:
+        if function is None and isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = current.name
+        elif klass is None and isinstance(current, ast.ClassDef):
+            klass = current.name
+        current = parents.get(id(current))
+    return klass, function
+
+
+def app_direct_meta_index_imports(repo: Path) -> list[str]:
+    """W4E-1: no non-test App file imports ``engine.meta.index`` or names the chain."""
+    found = []
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        rel = path.relative_to(repo).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = _w4e_parents(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "engine.meta.index" or alias.name.startswith("engine.meta.index."):
+                        found.append(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module == "engine.meta":
+                    for alias in node.names:
+                        if alias.name == "index":
+                            found.append(f"{rel}:{node.lineno} imports index from engine.meta")
+                elif node.module and (node.module == "engine.meta.index"
+                                      or node.module.startswith("engine.meta.index.")):
+                    found.append(f"{rel}:{node.lineno} imports from {node.module}")
+            elif isinstance(node, ast.Attribute):
+                dotted = _w4e_dotted(node)
+                if not dotted or not (dotted == "engine.meta.index"
+                                      or dotted.startswith("engine.meta.index.")):
+                    continue
+                up = parents.get(id(node))
+                if isinstance(up, ast.Attribute) and up.value is node:
+                    continue   # the prefix of a longer chain: one finding, not two
+                found.append(f"{rel}:{node.lineno} names {dotted}")
+    return sorted(found)
+
+
+def retired_w4e_symbols(repo: Path) -> list[str]:
+    """W4E-2: the retired P0 #3 / W4-B names never return to production code."""
+    found = set()
+    retired = set(W4E_RETIRED_SYMBOLS)
+    for path in _w4e_production_files(repo):
+        rel = path.relative_to(repo).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in retired:
+                found.add(f"{rel}:{node.lineno} defines {node.name}")
+            elif isinstance(node, ast.Name) and node.id in retired:
+                found.add(f"{rel}:{node.lineno} names {node.id}")
+            elif isinstance(node, ast.Attribute) and node.attr in retired:
+                found.add(f"{rel}:{node.lineno} names {node.attr}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[-1] in retired or alias.asname in retired:
+                        found.add(f"{rel}:{node.lineno} imports {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name in retired or alias.asname in retired:
+                        found.add(f"{rel}:{node.lineno} imports {alias.name}")
+    return sorted(found)
+
+
+def app_engine_pragma_data_version(repo: Path) -> list[str]:
+    """W4E-3: ``data_version`` belongs to ``pane_tokens.py``'s own ``usage.sqlite``, never the engine store."""
+    found = []
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        rel = path.relative_to(repo).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = _w4e_parents(tree)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                    and "data_version" in node.value.lower()):
+                continue
+            if rel != W4E_DATA_VERSION_HOME:
+                found.append(f"{rel}:{node.lineno} names data_version")
+                continue
+            unit = node
+            while not isinstance(unit, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                unit = parents[id(unit)]
+            text = ast.unparse(unit)
+            if "room.store" in text or STORE_FILE in text:
+                found.append(f"{rel}:{node.lineno} runs data_version against the engine store")
+    return sorted(found)
+
+
+def app_drain_calls_outside_followers(repo: Path) -> list[str]:
+    """W4E-4: only the background followers (and ``pane_room``'s own definitions) drain."""
+    found = []
+    drains = {"drain_sessions", "drain_programs"}
+    for path in _w4e_production_files(repo, ("transcription-pane",)):
+        rel = path.relative_to(repo).as_posix()
+        if rel == "transcription-pane/pane_room.py":
+            continue
+        allowed = W4E_DRAIN_ALLOWED.get(rel, frozenset())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        parents = _w4e_parents(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = (func.attr if isinstance(func, ast.Attribute)
+                    else func.id if isinstance(func, ast.Name) else None)
+            if name not in drains:
+                continue
+            klass, function = _w4e_enclosing(node, parents)
+            if (klass, function) in allowed:
+                continue
+            found.append(f"{rel}:{node.lineno} drains in {klass or '-'}.{function or '-'}")
+    return sorted(found)
+
+
+def test_w4e1_app_direct_meta_index_imports_live_and_planted(tmp_path):
+    """W4E-1: the App never reaches through ``engine.meta.index``; each import or chain is caught."""
+    assert app_direct_meta_index_imports(REPO) == []
+    cases = [
+        ("transcription-pane/server.py", "from engine.meta import index as meta_index\n"),
+        ("transcription-pane/pane_program_cards.py", "import engine.meta.index as index\n"),
+        ("transcription-pane/server.py", "import engine\nengine.meta.index.session(store, sid)\n"),
+    ]
+    for number, (relative, source) in enumerate(cases):
+        root = tmp_path / "w4e1" / str(number)
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        found = app_direct_meta_index_imports(root)
+        assert found and any(Path(relative).name in item for item in found), (relative, found)
+
+
+def test_w4e2_retired_w4e_symbols_live_and_planted(tmp_path):
+    """W4E-2: every retired name is deleted from production code, and each spelling is caught."""
+    assert retired_w4e_symbols(REPO) == []
+    cases = [
+        ("transcription-pane/pane_program_cards.py", "class _EnginePauseCache:\n    pass\n"),
+        ("transcription-pane/pane_program_cards.py", "_engine_pause_cache = object()\n"),
+        ("transcription-pane/pane_program_cards.py", "def _seals_ledger_stamp():\n    return None\n"),
+        ("transcription-pane/claude_live.py", "pane_room.listing_revision(room)\n"),
+        ("scripts/engine/room.py", "class Room:\n    def listing_revision(self):\n        return 0\n"),
+        ("scripts/engine/meta/index.py",
+         "LISTING_PROGRAMS = 'listing.programs'\nLISTING_SESSIONS = 'listing.sessions'\n"),
+        ("scripts/engine/prog/store.py", "class ProgRecords:\n    def change_witness(self):\n        return ()\n"),
+        ("transcription-pane/pane_program_cards.py", "ProgRecords.change_witness(store)\n"),
+    ]
+    for number, (relative, source) in enumerate(cases):
+        root = tmp_path / "w4e2" / str(number)
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        found = retired_w4e_symbols(root)
+        assert found and any(Path(relative).name in item for item in found), (relative, found)
+
+
+def test_w4e3_app_engine_pragma_data_version_live_and_planted(tmp_path):
+    """W4E-3: the App's only ``data_version`` reader is ``pane_tokens.py`` on its own ``usage.sqlite``."""
+    assert app_engine_pragma_data_version(REPO) == []
+    violations = [
+        ("transcription-pane/pane_program_cards.py", "room.store.read('PRAGMA data_version')\n"),
+        ("transcription-pane/server.py", "sql = 'pragma DATA_VERSION'\n"),
+        ("transcription-pane/pane_tokens.py", "room.store.read('PRAGMA data_version')\n"),
+        ("transcription-pane/pane_tokens.py", f"database = {STORE_FILE!r}\nsql = 'PRAGMA data_version'\n"),
+    ]
+    for number, (relative, source) in enumerate(violations):
+        root = tmp_path / "w4e3" / str(number)
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        found = app_engine_pragma_data_version(root)
+        assert found and any(Path(relative).name in item for item in found), (relative, found)
+    allowed = tmp_path / "w4e3" / "allowed"
+    path = allowed / "transcription-pane/pane_tokens.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("database = 'usage.sqlite'\ndef unchanged(conn):\n"
+                    "    return conn.execute('PRAGMA data_version')\n", encoding="utf-8")
+    assert app_engine_pragma_data_version(allowed) == []
+
+
+def test_w4e4_app_drain_calls_outside_followers_live_and_planted(tmp_path):
+    """W4E-4: request-thread and CLI drains are gone; only the four background followers may drain."""
+    assert app_drain_calls_outside_followers(REPO) == []
+    violations = [
+        ("transcription-pane/view_writer.py", "pane_room.drain_sessions(room)\n"),
+        ("transcription-pane/server.py", "pane_room.drain_programs(room)\n"),
+        ("transcription-pane/opencode_programs.py",
+         "class OpenCodePrograms:\n    def programs(self):\n        return pane_room.drain_sessions(room)\n"),
+        ("transcription-pane/opencode_programs.py",
+         "class OpenCodePrograms:\n    def activity(self):\n        return pane_room.drain_programs(room)\n"),
+        ("transcription-pane/pane_program_cards.py",
+         "def request_cards():\n    return pane_room.drain_programs(room)\n"),
+        ("transcription-pane/claude_live.py",
+         "def request_sessions():\n    return pane_room.drain_sessions(room)\n"),
+    ]
+    for number, (relative, source) in enumerate(violations):
+        root = tmp_path / "w4e4" / str(number)
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        found = app_drain_calls_outside_followers(root)
+        assert found and any(Path(relative).name in item for item in found), (relative, found)
+    allowed = tmp_path / "w4e4" / "allowed"
+    files = {
+        "transcription-pane/pane_tokens.py":
+            "database = 'usage.sqlite'\ndef unchanged(conn):\n    return conn.execute('PRAGMA data_version')\n",
+        "transcription-pane/pane_room.py":
+            "def drain_sessions(room):\n    return room.sessions()\n"
+            "def drain_programs(room):\n    return room.programs()\n",
+        "transcription-pane/opencode_programs.py":
+            "class OpenCodePrograms:\n    def _read_snapshot(self):\n"
+            "        return pane_room.drain_sessions(room), pane_room.drain_programs(room)\n",
+        "transcription-pane/pane_program_cards.py":
+            "class SnapshotBuilder:\n    def _programs(self):\n        return pane_room.drain_programs(room)\n"
+            "def room_programs():\n    return pane_room.drain_programs(room)\n",
+        "transcription-pane/claude_live.py":
+            "class ClaudeList:\n    def _fill(self):\n        return pane_room.drain_sessions(room)\n"
+            "    def follow(self):\n        return pane_room.drain_programs(room)\n",
+    }
+    for relative, source in files.items():
+        path = allowed / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    assert app_drain_calls_outside_followers(allowed) == []

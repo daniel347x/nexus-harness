@@ -34,7 +34,7 @@ flowchart LR
         CARDS["Handler._cards_route<br/>→ ClaudeList card map (<instance>.<rev>);<br/>foreign token at once, 503 on shutdown"]
         OR["Handler._opencode_route<br/>→ OpenCodePrograms.programs (Room membership/placement + HTTP enrich, 8 s cache)<br/>/ .activity (1 s cache): native evidence + fresh Room projections + A7 unknown overlay"]
         PC["Handler._program_cards_route<br/>immutable snapshot by revision and page;<br/>unchanged envelope only when revision matches"]
-        Builder["one program-cards-builder thread<br/>local card store, ★ SessionPins and every Room.programs page (including sealed);<br/>canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
+        Builder["one program-cards-builder thread (singleflight follower)<br/>Room.changes(PROGRAM_CARD_EVENT_KINDS) → Room.programs(handles=…);<br/>local card store, ★ SessionPins, canonical turn_live, quiet_since, pause and lifecycle;<br/>rebuild changed cores, publish cards and seals together"]
         Truth["Room + session_card.assess<br/>phase, turn_live, settled and activity;<br/>process_kept is list availability only"]
         MF["Handler._marks_route → ItemFavoritesKind.read<br/>ItemStars.page: own index cache and revision,<br/>at most 200 entries and their retained notes"]
         PS["Handler._program_seal_route<br/>seal queue + SealScan state"]
@@ -77,12 +77,13 @@ Program cards use one immutable publication for every tab. A matching `rev` answ
 100 cores per page, including report, pause and seal metadata. The browser adopts the
 whole single-revision walk; a changed revision starts it again at the current first page.
 Only the builder joins local evidence, never a request thread. `SnapshotBuilder`
-consumes canonical `Room.programs` projections for work, quiet time, pause and lifecycle.
-`_EnginePauseCache` retains its read-only connection lifecycle and cheap index witnesses,
-refreshing canonical `Room.program(index_only=True)` pause facts only when they change.
-Room names and kinds fill only missing display fields, preserving
-local `ProgramCards` authored sections and the 5-field `PAUSE_FIELDS` shape with zero
-direct `meta_*` SQL. `universe.session_key` normalizes canonical three-runtime session
+is a singleflight background follower on canonical `Room.changes(kinds=PROGRAM_CARD_EVENT_KINDS)`;
+each event refreshes only the changed handles through `Room.programs(handles=…)`, and idle
+heartbeats cause no `Room.programs` call at all. `pauses()` answers from the builder's own
+snapshot, so `_EnginePauseCache`, `_engine_pause_cache` and `_seals_ledger_stamp` are gone,
+along with every `PRAGMA data_version` read of `engine.sqlite3`. Room names and kinds fill only
+missing display fields, preserving local `ProgramCards` authored sections and the 5-field
+`PAUSE_FIELDS` shape with zero direct `meta_*` SQL. `universe.session_key` normalizes canonical three-runtime session
 keys across Claude, Neon and OpenCode. `/api/claude/glance` (`ClaudeGlance`) and
 `/api/claude/turns` keep their local JSONL/ledger fast paths and fall back to read-only
 `Room.turns` via `pane_room.py` on local miss.
@@ -102,7 +103,7 @@ flowchart TD
     Follower["ClaudeList: one 'claude-list-follower' thread per App server<br/>≤ 1 lap per second while a view or watched card was asked within 600 s;<br/>sleeps after 60 s without a request"]
     Lap["ClaudeList.follow (one lap)"]
     Health["health every 10 s (best-effort, 10 s backoff on outage)"]
-    Changes["Warm Room delta: Room.changes(since, limit=100) via pane_room.py,<br/>paged; reset refills on retention gap / backward head / store replacement;<br/>initial no-store start keeps legacy host changes"]
+    Changes["Warm Room delta: Room.changes(since, limit=100, kinds=SESSION_EVENT_KINDS)<br/>via pane_room.py, paged; reset refills on retention gap / backward head /<br/>store replacement; initial no-store start keeps legacy host changes"]
     Cards["_sync_cards (P3 W2.1 + A7): watched card/1 map ({session: card}, 600 s);<br/>seat_turn.changes(cursor, ids=…, hold_s=0) per store (+ read-only engine index<br/>for OpenCode), then _overlay_unknown_cards enforces Room-unknown precedence"]
     Fill["_fill: complete Room.sessions drains for Claude and all Neon roles (fixes F28)<br/>validated before publication, enriched locally via host selectors;<br/>fail-closed retention on established store loss"]
     Members["_membership: universe() per view over canonical session_key evidence;<br/>closes missing program/session edges via Room.program / Room.session<br/>(A7 unknown excluded from live view)"]
@@ -188,6 +189,42 @@ one lock so A7 `unknown` suppresses native busy/shell waits and `/api/opencode/a
 W2.7's delta from base `6a9e1839` is recorded in [ap:7CJ1T2], including the landed commit and fixture evidence.
 The pane keeps only MARK and the final status rows; the seal child owns the root-read file under
 `$XDG_STATE_HOME/opencode-companion/pane/` (`~/.local/state` when unset).
+
+## The W4-E component after-diagram
+
+`[ap:HO3JKL]` §6.6's component diagram after `W4-E`: `Meta.step` materializes the per-program summaries, `Room`
+serves them read-only under the constant-SQL guard, and the three App followers read `Room.changes(kinds=…)` with
+zero request-thread drains.
+
+```mermaid
+flowchart LR
+    subgraph WRITERS["Single-Writer SQLite Producers (Zero Cross-Module Violations)"]
+        MS["Meta.step (5 s, Store.write('meta'))<br/>dirty-set D + coverage_fingerprint change<br/>+ next_transition_at&lt;=now (pause.until, due_at, due_at+QUIET_GRACE)<br/>upserts changed meta_program_summaries · 0 churn on healthy heartbeats<br/>emits META_KINDS 'program.changed' on bundle change"]
+        PR["W4-B ProgRecords (Store.write('prog'))<br/>emits PROG_KINDS (incl. seal_request_changed)"]
+        ST["W4-A Seats Tenures (Store.write('seats'))<br/>emits SEATS_KINDS 'tenure.changed'"]
+    end
+    subgraph STORE["engine.sqlite3 (Indexed O(1) Query Surface)"]
+        SUM[("meta_program_summaries<br/>PK handle · idx(is_running DESC, handle)<br/>coverage_fingerprint (semantic only)<br/>partial idx(next_transition_at)<br/>summary_json (0 json_extract)")]
+        EV[("engine_events<br/>idx(kind, id) · RECORD_ONLY<br/>program.changed · prog.* · tenure.changed · seat.*")]
+        MS --> SUM & EV
+        PR & ST --> EV
+    end
+    subgraph ROOM["Room Facade (Store.reader · O(1) SQL Trace Guard · listing_revision DELETED)"]
+        RP["Room.programs(handles/keyset · 1 read_snapshot)<br/>check semantic coverage_fingerprint first (0 stale positive fields)<br/>1 SQL page &lt;2 ms + &lt;5 s read-only overlay for un-folded prog.*/tenure.*<br/>&amp; due boundaries (pause.until, due_at, due_at+QUIET_GRACE)"]
+        RC["Room.changes(since, limit, kinds)<br/>head cursor on 0 matches · reset on prune"]
+        RS["Room.program(sessions=True) batched<br/>Room._session_data['fork_at']<br/>Meta._seals _SEALS_FAILED (LG-106)"]
+        SUM --> RP
+        EV --> RP & RC
+    end
+    subgraph APP["Manager App — Zero Request-Thread Drains · Zero meta.index · Zero PRAGMA data_version"]
+        SB["SnapshotBuilder (background follower)<br/>Room.changes(PROGRAM_CARD_KINDS) → Room.programs(handles)<br/>0 drains on idle heartbeats · _EnginePauseCache DELETED"]
+        OCP["OpenCodePrograms (background follower)<br/>Room.changes(SESSION_KINDS) · HTTP reads immutable snapshot"]
+        VW["view_writer.managers → Room.sessions(kind='manager')<br/>server.py:3757 → Room.session['fork_at']"]
+        RC --> SB & OCP
+        RP --> SB
+        RS --> VW
+    end
+```
 
 ## Where cost grows with programs and sessions
 
