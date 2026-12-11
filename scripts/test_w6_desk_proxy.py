@@ -308,7 +308,7 @@ def runtime_child(mode, cfg_path, url):
             os.kill(os.getpid(), signal.SIGKILL)
 
         oc_seat.oc_create_session = created
-    with Store.open(cfg["engine_store_path"]) as store:
+    with H.Store.open(cfg["engine_store_path"]) as store:
         d = Desk(store)
         if mode == "kill after claim":
             claim(d)
@@ -524,7 +524,7 @@ def test_desk_proxy_kill_between_session_create_and_send_recovers_first_input(db
 
 
 def followup_child(path, phase):
-    with Store.open(path) as store:
+    with H.Store.open(path) as store:
         d = desk_for(store)
         if phase == "before commit":
             store.db.set_trace_callback(lambda sql: os._exit(74) if sql.strip().upper() == "COMMIT" else None)
