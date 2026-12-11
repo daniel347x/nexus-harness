@@ -1215,7 +1215,7 @@ class Room:
     #   id=engine-room@Room.tenures,
     #   slice_labels=opc-room-api,opc-engine,
     #   kind=ast,
-    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never json_extract.,
+    #   comment=Page seats_tenures for a standing role (scope '') or a program's Conductor tenure in descending (number, sub_ordinal) keyset order, projecting the 27 typed fields with the session lifecycle and phase joined from Meta; strictly read-only and never a SQL JSON predicate.,
     # ]
     @_query
     def tenures(self, scope: str, *, limit: int = 20, cursor: str | None = None,

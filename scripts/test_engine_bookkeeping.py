@@ -1855,6 +1855,17 @@ class TestP5Callers:
         _bind(env.store, 4, session="ses_dead4")
         tenures.end(env.store, Seats(env.store).roles, scope=f"program:{P}", role="conductor",
                     expect=4, ending="ended", now=NOW + 5)
+        # Launch still numbers successors from the root registry, not the tenure rows.
+        interface = _decode(env.wf.rows[P]["note"], "program_interface")
+        interface["sessions_archive_version"] = 1
+        interface["sessions"] = [
+            {"number": 3, "opencode_session_id": "cc-conductor", "state": "stopped"},
+            {"number": 4, "opencode_session_id": "ses_dead4", "state": "stopped"},
+        ]
+        env.wf.rows[P]["note"] = _fenced({"program_interface": interface})
+        env.wf.rows[ARCHIVE]["note"] = _fenced({
+            "conductor_sessions_archive": {"schema_version": 1, "program": P, "sessions": []},
+        })
         with env.store.write("prog") as tx:
             tx.execute("UPDATE prog_conductor_state SET handoff_active=1, handoff_successor_n=4, "
                        "handoff_reason='An undelivered baton.' WHERE program=?", (P,))

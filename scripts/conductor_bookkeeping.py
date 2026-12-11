@@ -3028,6 +3028,18 @@ def _engine_backed(runtime):
         getattr(runtime, name, None) is not None for name in ("store", "bookkeeping", "room"))
 
 
+def _quick_root(note: str) -> tuple[dict, dict] | None:
+    """(policy, quick_state) of a quick program root, read from its own policy block.
+
+    W1-F3 retires the external ``oc_common.quick_policy`` reader for every production caller but its three named
+    homes, so this shallow read stands in: only ``profile: quick`` counts, exactly as that reader decided."""
+    policy = _record(note, "policy")
+    if not isinstance(policy, dict) or str(policy.get("profile") or "").strip() != "quick":
+        return None
+    state = _record(note, "quick_state")
+    return policy, (state if isinstance(state, dict) else {})
+
+
 # @beacon[
 #   id=conductor-bookkeeping@_light_context,
 #   slice_labels=opc-basic,opc-program-core,
@@ -3053,8 +3065,7 @@ async def _light_context(program, runtime):
             nodes = [root, *nodes]
         root = {**root, "name": root_name, "note": root_note}
         children = [row for row in nodes if (row.get("parent_id") or row.get("parent")) == root_id]
-        from oc_common import quick_policy as _quick_policy
-        quick = _quick_policy(root_note)
+        quick = _quick_root(root_note)
         state = state_adapter(root, nodes)
         policy = quick[0] if quick else _record(root_note, "policy")
         if not policy:
@@ -3064,12 +3075,11 @@ async def _light_context(program, runtime):
                 policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
         if not isinstance(policy, dict):
             policy = {}
-        try:
-            from oc_registry import read_registry
-            interface, registry = await read_registry(wf, root_note, inventory=nodes)
-        except Exception as error:
-            raise BookkeepingError(f"The program registry could not be read: {error}",
-                                   code="registry_unreadable") from error
+        # W4-A: seats_tenures is the one tenure authority; a bare double has no store, so its registry rows are the
+        # root's own bounded human-mirror rows, never a retired archive reader.
+        interface = _record(root_note, "program_interface") or {}
+        sessions = interface.get("sessions") if isinstance(interface.get("sessions"), list) else []
+        registry = [row for row in sessions if isinstance(row, dict)]
         return {"program": program, "root": root, "tree": {"root": root_id, "nodes": nodes},
                 "state": state, "policy": policy, "interface": interface, "registry": registry,
                 "root_children": children}
@@ -3082,8 +3092,7 @@ async def _light_context(program, runtime):
     root.update(name=root_name, note=root_note)
     root_rows = [{**row, "parent_id": root["id"]} if index == 0 else row for index, row in enumerate(rows)]
     children = [row for row in root_rows if row.get("parent_id") == root["id"]]
-    from oc_common import quick_policy
-    quick = quick_policy(root_note)
+    quick = _quick_root(root_note)
     bookkeeping = _runtime_bookkeeping(runtime)
     baton = bookkeeping.get_baton(_runtime_store(runtime), program)
     if baton is not None and not quick:
@@ -7775,7 +7784,8 @@ class BookkeepingRuntime:
         add(root)
         for row in rows[1:]:
             add(row)
-        interface = _record(root_note, "program_interface") or {}
+        # W4-A: the root keeps only the bounded human mirror; the pre-cutover sessions archive pointer is retired,
+        # so the only source exclusions are the caller's Docks and the bookkeeping history Dock below.
         excluded = {str(handle) for handle in exclude_docks}
         try:
             state_row = _runtime_bookkeeping(self).get_state(_runtime_store(self), program)
@@ -7783,8 +7793,6 @@ class BookkeepingRuntime:
             state_row = None
         if state_row and state_row.get("history_dock_ap"):
             excluded.add(state_row["history_dock_ap"])
-        if interface.get("sessions_archive"):
-            excluded.add(interface["sessions_archive"])
         for handle in scope_handles:
             reply = _reply(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full"}))
             spine = reply.get("rows") or (reply.get("detail") or {}).get("rows") or []

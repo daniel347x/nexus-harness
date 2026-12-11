@@ -2777,3 +2777,322 @@ def test_w4c_boom_static_guards_pass_on_repo():
     for scanner in (w4c_boom_retired_files, w4c_prog_no_json_extract, w4c_no_boom_cache_sweep,
                     w4c_boom_bridge_no_ram_state, w4c_socket_wait_no_run_json_or_lock):
         assert scanner(REPO) == [], scanner.__name__
+
+
+# ------------------------------------------------------------------ W4-D ([ap:LLW6KF] §8 P7): bookkeeping boundaries
+#
+# Six negative postconditions of the Conductor-bookkeeping cutover, each a scanner over live source and a planted
+# violation that must bite. Two seams are deliberately exempt and named below: the pre-cutover/bare-double capture
+# roots (`_record_projection`, `_handoff_log_and_tidy_legacy`) and Meta's record-kind regex table (`meta/kinds.py`).
+
+W4D_STARTUP_FILES = ("scripts/conductor_bookkeeping.py", "scripts/conductor_loads.py", "scripts/oc_launch.py")
+W4D_LEGACY_CAPTURE_SEAMS = frozenset({"_record_projection", "_handoff_log_and_tidy_legacy"})
+W4D_CONDUCTOR_TITLES = ("Conductor log", "Conductor Report", "Conductor run")
+W4D_ROOT_PARENT_FORMS = ('plan["program"]', "plan['program']", 'plan.get("page")', "plan.get('page')",
+                         'plan["state"]["handle"]', "plan['state']['handle']")
+W4D_RECEIPT_DUMPS = ("## Submitted input", "## Submitted classifications")
+W4D_BATON_COLUMNS = ("active_scopes_json", "handoff_unhandled_returns_json", "last_operation_key")
+W4D_AUTHORITY_CALLS = ("_record", "decode_record", "state_record")
+W4D_DISK_CALLS = frozenset({"flock", "rmtree", "unlink", "rmdir"})
+W4D_RETENTION_METHODS = (
+    ("scripts/engine/keeper.py", "Keeper", ("_prune_bookkeeping_items_step", "_prune_bookkeeping_journals_step")),
+    ("scripts/engine/prog/bookkeeping.py", "Bookkeeping", ("prune_items_step", "prune_journals_step")),
+)
+W4D_HANDOFF_VERBOSE = ("unresolved rows:", "unreviewed arrivals:", "carried:")
+
+
+def _w4d_parents(tree):
+    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def _w4d_enclosing_function(node, parents) -> str:
+    """The name of the innermost function holding ``node`` (``<module>`` at module level)."""
+    current = node
+    while current in parents:
+        current = parents[current]
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return current.name
+    return "<module>"
+
+
+def _w4d_unparse(node) -> str:
+    try:
+        return ast.unparse(node)
+    except Exception:  # noqa: BLE001 — an unfamiliar expression is compared as written
+        return ""
+
+
+def _w4d_scry_scope(node) -> tuple[ast.AST | None, int | None]:
+    """The ``root_handle`` expression and literal ``depth`` of one ``node.scry`` call (None when not a scry)."""
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "call":
+        args = node.args
+        if not (len(args) >= 3 and all(isinstance(part, ast.Constant) for part in args[:2])
+                and args[0].value == "node" and args[1].value == "scry"):
+            return None, None
+        spec = args[2]
+    elif isinstance(func, ast.Attribute) and func.attr == "scry" and node.args:
+        spec = node.args[0]
+    else:
+        return None, None
+    if not isinstance(spec, ast.Dict):
+        return None, None
+    values = {key.value: value for key, value in zip(spec.keys, spec.values)
+              if isinstance(key, ast.Constant) and isinstance(key.value, str)}
+    depth = values.get("depth")
+    return values.get("root_handle"), (depth.value if isinstance(depth, ast.Constant)
+                                       and isinstance(depth.value, int) else None)
+
+
+def w4d_uncapped_program_scry(repo: Path) -> list[str]:
+    """W4-D §14.1(1): no ``BookkeepingRuntime.inventory`` and no uncapped ``node.scry`` rooted at the program."""
+    found = []
+    for relative in W4D_STARTUP_FILES:
+        path = repo / relative
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "BookkeepingRuntime":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "inventory":
+                        found.append(f"{relative}:{item.lineno} uncapped BookkeepingRuntime.inventory survives")
+            if isinstance(node, ast.Call):
+                root, depth = _w4d_scry_scope(node)
+                if isinstance(root, ast.Name) and root.id == "program" and depth != 1:
+                    found.append(f"{relative}:{node.lineno} uncapped node.scry rooted at the program")
+    return sorted(found)
+
+
+def w4d_root_parent_conductor_captures(repo: Path) -> list[str]:
+    """W4-D §14.1(2): no Conductor log/Report/run capture is parented at the program root, the page or the state."""
+    path = repo / "scripts" / "conductor_bookkeeping.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    parents = _w4d_parents(tree)
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "capture_artifact"):
+            continue
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
+        parent, title = keywords.get("parent"), keywords.get("title")
+        if parent is None or title is None:
+            continue
+        if _w4d_unparse(parent) not in W4D_ROOT_PARENT_FORMS:
+            continue
+        words = [part.value for part in ast.walk(title)
+                 if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+        if not any(phrase in text for phrase in W4D_CONDUCTOR_TITLES for text in words):
+            continue
+        owner = _w4d_enclosing_function(node, parents)
+        if owner in W4D_LEGACY_CAPTURE_SEAMS:
+            continue
+        found.append(f"scripts/conductor_bookkeeping.py:{node.lineno} root-parented Conductor capture in {owner}")
+    return sorted(found)
+
+
+def w4d_raw_submitted_receipt_dumps(repo: Path) -> list[str]:
+    """W4-D §14.1(3): the receipt never carries the raw submitted input or classification dumps."""
+    path = repo / "scripts" / "conductor_bookkeeping.py"
+    if not path.exists():
+        return []
+    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for dump in W4D_RECEIPT_DUMPS:
+                if dump in node.value:
+                    found.append(f"scripts/conductor_bookkeeping.py:{node.lineno} raw receipt dump {dump!r}")
+    return sorted(found)
+
+
+def w4d_prog_bookkeeping_sql_and_meta_authority(repo: Path) -> list[str]:
+    """W4-D §14.1(4): ``OWNERS['prog'] == 'prog'``, zero SQL ``json_extract`` in ``prog/bookkeeping*``, and no
+    ConductorState YAML authority read in ``scripts/engine/meta/`` (``meta/kinds.py`` keeps the title regex)."""
+    found = []
+    if OWNERS.get("prog") != "prog":
+        found.append(f"OWNERS['prog'] is {OWNERS.get('prog')!r}, not 'prog'")
+    prog = repo / "scripts" / "engine" / "prog"
+    for path in sorted(prog.glob("bookkeeping*.py")):
+        relative = path.relative_to(repo).as_posix()
+        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if "json_extract" in line.lower():
+                found.append(f"{relative}:{number} forbidden SQL json_extract")
+    meta = repo / "scripts" / "engine" / "meta"
+    if meta.is_dir():
+        for path in sorted(meta.glob("*.py")):
+            if path.name == "kinds.py":
+                continue
+            relative = path.relative_to(repo).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    func = node.func
+                    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                    if name not in W4D_AUTHORITY_CALLS:
+                        continue
+                    values = [part.value for part in node.args
+                              if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+                    values.extend(keyword.value.value for keyword in node.keywords
+                                  if isinstance(keyword.value, ast.Constant) and isinstance(keyword.value.value, str))
+                    if "conductor_state" in values:
+                        found.append(f"{relative}:{node.lineno} ConductorState YAML authority read via {name}")
+                if isinstance(node, ast.Attribute) and node.attr == "state_record":
+                    found.append(f"{relative}:{node.lineno} state_record authority reader in Meta")
+    return sorted(found)
+
+
+def w4d_keeper_disk_io_in_bookkeeping_retention(repo: Path) -> list[str]:
+    """W4-D §14.1(6): the keeper's and Bookkeeping's retention steps take no ``flock``/``rmtree``/``unlink``/``rmdir``."""
+    found = []
+    for relative, class_name, methods in W4D_RETENTION_METHODS:
+        path = repo / relative
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.ClassDef) and node.name == class_name):
+                continue
+            for item in node.body:
+                if not (isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in methods):
+                    continue
+                for inner in ast.walk(item):
+                    if not isinstance(inner, ast.Call):
+                        continue
+                    func = inner.func
+                    name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+                    if name in W4D_DISK_CALLS:
+                        found.append(f"{relative}:{inner.lineno} {class_name}.{item.name} calls {name}")
+    return sorted(found)
+
+
+def w4d_handoff_facts_pointer_only(repo: Path) -> list[str]:
+    """W4-D §14.1(5): ``render_handoff_facts`` stays pointer-only and ``prog_conductor_state`` keeps no duplicate
+    baton columns (``active_scopes_json``, ``handoff_unhandled_returns_json``, ``last_operation_key``)."""
+    found = []
+    facts = repo / "scripts" / "conductor_handoff_facts.py"
+    if facts.exists():
+        tree = ast.parse(facts.read_text(encoding="utf-8", errors="replace"))
+        for node in ast.walk(tree):
+            if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == "render_handoff_facts"):
+                continue
+            docstring = ast.get_docstring(node, clean=False)
+            for inner in ast.walk(node):
+                if not (isinstance(inner, ast.Constant) and isinstance(inner.value, str)):
+                    continue
+                if docstring is not None and inner.value == docstring:
+                    continue
+                for word in W4D_HANDOFF_VERBOSE:
+                    if word in inner.value:
+                        found.append(f"scripts/conductor_handoff_facts.py:{inner.lineno} verbose {word!r} "
+                                     "in render_handoff_facts")
+    bookkeeping = repo / "scripts" / "engine" / "prog" / "bookkeeping.py"
+    if bookkeeping.exists():
+        tree = ast.parse(bookkeeping.read_text(encoding="utf-8", errors="replace"))
+        for node in _strings_without_docstrings(tree):
+            for column in W4D_BATON_COLUMNS:
+                if column in node.value:
+                    found.append(f"scripts/engine/prog/bookkeeping.py:{node.lineno} duplicate baton column {column}")
+    return sorted(found)
+
+
+def test_w4d_no_uncapped_program_scry_in_bookkeeping_or_startup(tmp_path):
+    """P7.2 / W4-D §14.1(1): the joined tree is clean and a planted uncapped program scry bites."""
+    hits = w4d_uncapped_program_scry(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts").mkdir(parents=True)
+    (sample / "scripts" / "conductor_bookkeeping.py").write_text(
+        "async def w4d_planted(runtime, program):\n"
+        "    return await runtime.wf.call('node', 'scry', {'root_handle': program, 'size_limit': 0})\n",
+        encoding="utf-8")
+    found = w4d_uncapped_program_scry(sample)
+    assert found and found[0].startswith("scripts/conductor_bookkeeping.py:"), found
+    assert "uncapped node.scry" in found[0]
+
+
+def test_w4d_no_root_parent_conductor_log_or_report_capture(tmp_path):
+    """P7.2 / W4-D §14.1(2): the joined tree is clean and a planted root-parented capture bites."""
+    hits = w4d_root_parent_conductor_captures(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts").mkdir(parents=True)
+    (sample / "scripts" / "conductor_bookkeeping.py").write_text(
+        "async def w4d_planted(journal, plan, runtime):\n"
+        "    return await capture_artifact(journal, 'planted log', runtime=runtime, parent=plan['program'], "
+        "title='Conductor log · Planted', content='A planted violation.')\n", encoding="utf-8")
+    found = w4d_root_parent_conductor_captures(sample)
+    assert found and "root-parented Conductor capture in w4d_planted" in found[0], found
+
+
+def test_w4d_no_raw_submitted_input_or_classifications_receipt_dump(tmp_path):
+    """P7.2 / W4-D §14.1(3): the joined tree is clean and a planted raw receipt dump bites."""
+    hits = w4d_raw_submitted_receipt_dumps(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts").mkdir(parents=True)
+    (sample / "scripts" / "conductor_bookkeeping.py").write_text(
+        "def _receipt_note(journal):\n"
+        "    return '## Submitted input\\nRaw submitted bytes.'\n", encoding="utf-8")
+    found = w4d_raw_submitted_receipt_dumps(sample)
+    assert found and "## Submitted input" in found[0], found
+
+
+def test_w4d_prog_bookkeeping_zero_json_extract_and_owners_prog(tmp_path):
+    """P7.2 / W4-D §14.1(4): the joined tree is clean; a planted SQL json predicate and a planted Meta
+    ConductorState authority read both bite."""
+    hits = w4d_prog_bookkeeping_sql_and_meta_authority(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (sample / "scripts" / "engine" / "meta").mkdir(parents=True)
+    (sample / "scripts" / "engine" / "prog" / "bookkeeping.py").write_text(
+        "def w4d_planted(store):\n"
+        "    return store.read(\"SELECT json_extract(summary_json, '$.x') FROM prog_operation_journals\")\n",
+        encoding="utf-8")
+    found = w4d_prog_bookkeeping_sql_and_meta_authority(sample)
+    assert any("forbidden SQL json_extract" in item for item in found), found
+    (sample / "scripts" / "engine" / "meta" / "feeds.py").write_text(
+        "from conductor_bookkeeping import _record\n"
+        "def w4d_planted(note):\n"
+        "    return _record(note, 'conductor_state', required=True)\n", encoding="utf-8")
+    found = w4d_prog_bookkeeping_sql_and_meta_authority(sample)
+    assert any("ConductorState YAML authority read via _record" in item for item in found), found
+
+
+def test_w4d_no_keeper_disk_io_in_bookkeeping_retention(tmp_path):
+    """P7.2 / W4-D §14.1(6): the joined tree is clean and a planted inline deletion bites."""
+    hits = w4d_keeper_disk_io_in_bookkeeping_retention(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (sample / "scripts" / "engine" / "prog" / "bookkeeping.py").write_text(
+        "class Bookkeeping:\n"
+        "    def prune_items_step(self, now, after=None):\n"
+        "        import shutil\n"
+        "        shutil.rmtree('/fixture/journal')\n"
+        "        return None\n", encoding="utf-8")
+    found = w4d_keeper_disk_io_in_bookkeeping_retention(sample)
+    assert found and "Bookkeeping.prune_items_step calls rmtree" in found[0], found
+
+
+def test_w4d_handoff_facts_pointer_only_and_no_duplicate_baton_columns(tmp_path):
+    """P7.2 / W4-D §14.1(5): the joined tree is clean; a planted verbose Handoff fact and a planted duplicate
+    baton column both bite."""
+    hits = w4d_handoff_facts_pointer_only(REPO)
+    assert hits == [], f"AssertionError: {hits}"
+    sample = tmp_path / "sample"
+    (sample / "scripts" / "engine" / "prog").mkdir(parents=True)
+    (sample / "scripts" / "conductor_handoff_facts.py").write_text(
+        "def render_handoff_facts(program, baton):\n"
+        "    return 'unresolved rows:\\ncarried: raw hashes'\n", encoding="utf-8")
+    found = w4d_handoff_facts_pointer_only(sample)
+    assert any("verbose 'unresolved rows:'" in item for item in found), found
+    (sample / "scripts" / "engine" / "prog" / "bookkeeping.py").write_text(
+        "W4D_PLANTED_SCHEMA = 'CREATE TABLE prog_conductor_state(last_operation_key TEXT)'\n",
+        encoding="utf-8")
+    found = w4d_handoff_facts_pointer_only(sample)
+    assert any("duplicate baton column last_operation_key" in item for item in found), found
