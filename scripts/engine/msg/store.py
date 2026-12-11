@@ -859,6 +859,15 @@ class Mail:
                 tx.event("mail.handover_resolved", at=ts, program=message["program"], subject=f"M-{mid}",
                          module="msg", resolution="consumed")
             return
+        # A settled review is never presented again: a later owner change re-keys the notice
+        # (inherit:M-...:<tenure>:<session>), so without this guard every resolved review re-pages each new holder.
+        if obligation is not None and obligation["state"] != "open":
+            return
+        # Inherited pre-cutover rows (legacy=1) carry no delivered_scope/tenure and an unknowable consumption, so the
+        # holder comparison below always fails for them: they get no per-row review, carry or Manager page. Any review
+        # already open for them stays listed by `oc.sh room mail inherited` for a bulk disposition.
+        if int(message["legacy"] or 0) == 1:
+            return
         logical_scope = message["recipient"]
         owner_scope, owner_tenure, owner_session = self._holder_tuple(message)
         delivered = (message["delivered_scope"], message["delivered_tenure"], message["delivered_to"])
