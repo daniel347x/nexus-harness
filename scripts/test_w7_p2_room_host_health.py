@@ -244,7 +244,7 @@ def test_claude_incident_unpersisted_is_a_card_fault_and_assessment_code(gone):
     assert {"code": "incident_unpersisted", "detail": "host incident did not persist"} in card["faults"]
     assert "infrastructure_error" not in {fault["code"] for fault in card["faults"]}
     assessment = session_card.assess(card, context={"coverage_state": "ok"}, now=1000.0)
-    assert "incident_unpersisted" in assessment["diagnostics"]["codes"]
+    assert any(isinstance(c, dict) and set(c) == {"code", "subtype", "detail"} and c["code"] == "incident_unpersisted" and c["subtype"] is None for c in assessment["diagnostics"]["codes"])
     assert record == before
 
 
