@@ -1913,7 +1913,8 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
     try:
         sources._history_con, sources._history_writable = con, False
         keep_since = int(history.meta_get(con, 'keep_rule_since') or 0)
-        columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at'
+        columns = ('key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,'
+                   'raw_bytes,pruned_at,is_subagent,agent_id')
         if con and 'restored_at' in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
             columns += ',restored_at'
         archived = {r['key']: dict(r) for r in con.execute('SELECT ' + columns + ' FROM sessions')} if con else {}
@@ -1981,7 +1982,7 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
 
         def manager(row):
             return bool(row.get('manager') or str(row.get('role') or '').lower() == 'manager'
-                        or str(archived.get(row['key'], {}).get('role') or '').lower() == 'manager')
+                        or archived.get(row['key'], {}).get('role') == 'manager')
 
         def kept(row):
             nonlocal keeps
@@ -2191,7 +2192,7 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
             if row.get('eligible') and row.get('delete_with') and not rows[row['delete_with']].get('eligible'):
                 exclude(row, 'R7', 'main conversation is kept', row['delete_with'])
         offered = [r for group in groups for r in group['sessions']] + freestanding
-        totals = dict.fromkeys((name for a in adapters.values() for name in a.byte_stores), 0)
+        totals = dict.fromkeys((name for a in adapters.values() for name in getattr(a, 'byte_stores', ())), 0)
         eligible = [r for r in offered if r.get('eligible')]
         if not health and eligible:
             try:
@@ -2211,14 +2212,15 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
             for store, size in sizes.items():
                 totals[store] += size
         host_caps = {name: name in (health.get('implemented') or ()) for name in
-                     {a.forget_capability for a in adapters.values() if a.forget_capability} | {'hold'}}
+                     {getattr(a, 'forget_capability', None) for a in adapters.values()
+                      if getattr(a, 'forget_capability', None)} | {'hold'}}
         host_caps.update(antigravity_operations=health.get('antigravity_operations') or [], state_root=health.get('state_root'))
         host_caps['runtime_health'] = health
         originals = sum(not r.get('delete_with') and adapters[r['backend']].can_forget(host_caps) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
                 'keep_rule_since': keep_since or None, 'trim_freestanding_days': free_days,
                 'trim_program_idle_days': member_days, 'keeps': keeps, 'program_states': states,
-                'stars': {'state': standing['state'], 'path': standing['path']},
+                'stars': {'state': standing.get('state'), 'path': standing.get('path')},
                 'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
                 'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
                     'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
@@ -2230,7 +2232,9 @@ def plan(now=None, *, con=None, settings=None, sources=None, host=None, workflow
                                'unverified_sessions': sum(r.get('verification') != 'ok' for r in eligible)},
                     'excluded_by_rule': dict(Counter(r.get('rule') for r in offered if not r.get('eligible')))},
                 'host': host_caps, 'originals': {'dir': settings.originals_dir, 'files': originals},
-                'program_facts': facts, 'source_failures': failures, 'metrics': json.loads(history.compact(vars(sources.metrics))),
+                'program_facts': facts, 'source_failures': failures,
+                'metrics': json.loads(history.compact(
+                    vars(getattr(sources, 'metrics', None)) if getattr(sources, 'metrics', None) is not None else {})),
                 'inventory': getattr(sources, 'neon_inventory_status', None),
                 'duration_seconds': time.perf_counter() - start,
                 'legacy_copies': "not measured by the archiver (OpenCode's database is not read; §5 D9)"}

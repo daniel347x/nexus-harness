@@ -289,7 +289,7 @@ def test_schema_permissions_and_pragmas(tmp_path):
     assert con.execute('PRAGMA busy_timeout').fetchone()[0] == 10000
     assert {r[1] for r in con.execute('PRAGMA table_info(sessions)')} == set(h.SESSION_COLUMNS)
     assert {r[1] for r in con.execute('PRAGMA table_info(units)')} == set(h.UNIT_COLUMNS)
-    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '2', 'archive_version': '3',
+    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '3', 'archive_version': '4',
                                                       'created_at': h.meta_get(con, 'created_at')}
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
@@ -508,7 +508,7 @@ CURRENT_QUEUED_BODY = LEGACY_QUEUED_BODY[:-1] + (
 def test_t5_reducer_body_bytes_match_their_distinct_frozen_baselines(tmp_path, current, expected):
     path = jsonl(tmp_path / 'golden.jsonl', golden_queued_records(current))
     assert h.compact(h.reduce_claude(path).turns).encode() == expected
-    assert (h.SCHEMA_VERSION, h.ARCHIVE_VERSION) == (2, 3)
+    assert (h.SCHEMA_VERSION, h.ARCHIVE_VERSION) == (3, 4)
 
 
 def test_v3_claude_keeps_messages_delivered_mid_turn_with_their_origin_and_input_id(tmp_path):
@@ -607,7 +607,7 @@ def test_the_version_bump_copies_every_readable_conversation_again_once(archive_
     again = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     assert again['archived'] == 2 and again['unchanged'] == 0  # the same witnesses, copied again by the current reducers
     assert body(e.con, CC)[0]['id'] == 'record-user' and body(e.con, 'opencode:' + SID)[0]['id'] == 'u1'
-    assert {r[0] for r in e.con.execute('SELECT archive_version FROM sessions')} == {3}
+    assert {r[0] for r in e.con.execute('SELECT archive_version FROM sessions')} == {4}
     third = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     assert third['archived'] == 0 and third['unchanged'] == 2  # once only
 
@@ -629,7 +629,7 @@ def test_export_then_rebuild_round_trips_v3_bodies_beside_v1_and_v2_ones(archive
     assert stored[CC][2]['origin'] == 'queued' and stored[OC][1]['end'] == 'succeeded' and stored[OC][2]['origin'] == 'synthetic'
     path = h.export_path(h.oc_history_settings.load(), MS)
     lines = export_lines(path)
-    assert lines[0]['archive_version'] == 3
+    assert lines[0]['archive_version'] == 4
     for line in lines:
         if line['type'] != 'session':
             continue
@@ -646,7 +646,7 @@ def test_export_then_rebuild_round_trips_v3_bodies_beside_v1_and_v2_ones(archive
     result = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'rebuilt.sqlite3')
     rebuilt = h.open_archive(result['path'], readonly=True)
     try:
-        assert dict(rebuilt.execute('SELECT key,archive_version FROM sessions')) == {CC: 2, OC: 3, second: 1}
+        assert dict(rebuilt.execute('SELECT key,archive_version FROM sessions')) == {CC: 2, OC: 4, second: 1}
         assert body(rebuilt, OC) == stored[OC] and h.valid_turns(body(rebuilt, OC))
         assert [t['id'] for t in body(rebuilt, CC)] == ['record-user', 'msg_1', 'msg_2'] and 'id' not in body(rebuilt, second)[0]
     finally:
@@ -933,7 +933,7 @@ def test_export_complete_atomic_and_idempotent(archive_env, monkeypatch):
     assert head['month'] == '2026-10' and head['sessions'] == 2 and head['units'] == 1
     unit = lines[1]
     assert set(unit) == {'type', *h.UNIT_COLUMNS}
-    assert {line['type'] for line in lines[2:]} == {'session', 'facts'}
+    assert {line['type'] for line in lines[2:]} == {'session', 'facts', 'session_turns'}
     for line in (line for line in lines[2:] if line['type'] == 'session'):
         assert set(line) == {'type', *h.SESSION_COLUMNS}
         assert isinstance(line['turns'], list)
@@ -1837,7 +1837,7 @@ def test_trim_one_live_or_not_ended_member_keeps_program_whole(trim_env, state):
 def test_trim_manager_spellings_in_program_stay_only_while_current(trim_env, role, current):
     e = trim_env
     key = CC if role == 'Manager' else OC
-    e.con.execute('UPDATE sessions SET role=? WHERE key=?', (role, key))
+    e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (key,))
     if role == 'Manager':
         e.sources.records[0]['role'] = role
     if current:
@@ -2763,7 +2763,7 @@ def test_the_compact_copy_keeps_turn_and_tool_rows_beside_an_unchanged_body(arch
     e = archive_env
     _path, command = telemetry_transcript(e.path)
     h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
-    assert h.ARCHIVE_VERSION == 3 and h.valid_turns(body(e.con, CC))
+    assert h.ARCHIVE_VERSION == 4 and h.valid_turns(body(e.con, CC))
     assert [t['tools'][0]['preview'] for t in body(e.con, CC) if t.get('tools')][0] == h.compact({'command': command})[:120]
     facts = facts_of(e.con, CC)
     assert [(t['kind'], t['leg'], t['absorbed']) for t in facts['turns']] == [
