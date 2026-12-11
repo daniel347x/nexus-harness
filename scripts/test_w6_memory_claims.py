@@ -842,6 +842,7 @@ def test_at_a06_claim_writer_run_and_finish_use_durable_run_rows_and_h19_ids(env
         pass
     monkeypatch.setattr(claims, "_now", lambda: NOW)
     monkeypatch.setattr(claims, "_ingest", lambda *args: None)
+    monkeypatch.setattr(claims, "latest_published_root", lambda *args: ROOT, raising=False)
     monkeypatch.setattr(claims.seats, "caller_category", lambda: "terminal")
     _forbid_legacy(monkeypatch)
     minted = []
@@ -1035,8 +1036,8 @@ def test_at_a09_group_p_online_snapshot_guarded_delete_and_restore(tmp_path, mon
         sink.write(staged.read_bytes())
     checksum = hashlib.sha256(packed.read_bytes()).hexdigest()
     entry = {"status": "ok", "held_in": name, "mode": "packed", "kind": "sqlite",
-             "file": packed.name, "sha256": checksum,
-             "files": {packed.name: {"sha256": checksum, "bytes": packed.stat().st_size}}}
+             "bytes": staged.stat().st_size,
+             "packed": [{"file": packed.name, "sha256": checksum, "bytes": packed.stat().st_size}]}
     (folder / "receipt.json").write_text(json.dumps({"groups": {"P": entry},
         "checksums": {packed.name: checksum}, "started_at": "2026-12-11T12:00:00Z"}))
     # The same staged artifact must pass the real stage-zone name guard.
@@ -1130,7 +1131,7 @@ def test_at_a11_tables_discovers_every_sqlite_group_and_reads_real_backups(tmp_p
     mapping = {"local_root": str(root), "groups": {
         **{g: {"kind": "sqlite"} for g in groups}, "A": {"kind": "tree"},
         "G": {"kind": "nodes"}, "S": {"kind": "tree"}}}
-    monkeypatch.setattr(catalog_mod, "load_catalog", lambda: catalog)
+    monkeypatch.setattr(catalog_mod, "load_catalog", lambda *args, **kwargs: catalog)
     config = mapping if form == "mapping" else catalog if form == "catalog" else None
     result = census.tables({"id": "store:fixture", "backup_group": group}, backup_config=config,
                            cache=tmp_path / "census-cache")
