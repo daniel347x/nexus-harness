@@ -138,14 +138,15 @@ def _boom_waiter(marker, add):
 #   id=oc-socket-wait@boom_wait,
 #   slice_labels=opc-basic,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Observe a typed boom run before native allocation through the read-only Room.boom_run projection and register this wait's live process witness in prog_boom_waiters every 5 s; publication proves readiness while failed pending and unknown remain distinct from native session idleness. A pending receipt whose owner is gone ends the wait with exit 4 and the look that resumes it, never a re-arm forever; a handed-over wait returns 9 before registering.,
+#   comment=Observe a typed boom run before native allocation through the read-only Room.boom_run projection and register this wait's live process witness in prog_boom_waiters every 5 s; publication proves readiness while failed pending and unknown remain distinct from native session idleness. A pending receipt whose owner is gone ends the wait with exit 4 and the look that resumes it, never a re-arm forever, but a NULL-witness launching run stays pending inside OWNER_START_GRACE_S (30 s of started_at) and an attached owner that is dead is never excused; a handed-over wait returns 9 before registering.,
 # ]
 def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="oc_seat.sh", out=print,
-              sleep=time.sleep, clock=time.monotonic, poll=LAP_S, register=None, gone=None):
+              sleep=time.sleep, clock=time.monotonic, wall=time.time, poll=LAP_S, register=None, gone=None):
     """Return None for an ordinary socket; never interpret native seat idleness as boom completion.
     `gone(run)` says a pending receipt has no running owner (default: the run's live owner witness from
-    Room.boom_run; an injected `receipt` reader with no `gone` is never judged ownerless)."""
-    from engine.prog.boom import BoomNotMigrated
+    Room.boom_run, respecting OWNER_START_GRACE_S for a newly claimed NULL-witness launching run;
+    an injected `receipt` reader with no `gone` is never judged ownerless)."""
+    from engine.prog.boom import BoomNotMigrated, OWNER_START_GRACE_S
     read = read or (lambda: read_socket(socket))
     try:
         marker = boom_marker(read())
@@ -154,13 +155,25 @@ def boom_wait(socket, max_s, *, read=None, receipt=None, superseded=None, hint="
     if not marker:
         return None
     injected = receipt is not None
-    gone = gone or ((lambda run: False) if injected else (lambda run: run.get("owner_alive") is False))
+
+    def _default_gone(run):
+        if run.get("owner_alive") is not False:
+            return False
+        if run.get("state") == "launching" and run.get("owner_pid") is None:
+            started = run.get("started_at")
+            if started is None:
+                started = run.get("startedAt")
+            if isinstance(started, (int, float)) and float(wall()) - float(started) < OWNER_START_GRACE_S:
+                return False
+        return True
+
+    gone = gone or ((lambda run: False) if injected else _default_gone)
     if receipt is None:
         def receipt():
             from engine.room import Room
             from engine.store import Store
             with Store.reader() as store:
-                answer = Room.over(store).boom_run(marker["run_id"])
+                answer = Room.over(store, clock=wall).boom_run(marker["run_id"])
             error = answer.get("error") or {}
             if not answer.get("ok"):
                 if error.get("code") == "boom_migration_pending":
