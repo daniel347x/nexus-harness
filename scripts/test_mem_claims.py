@@ -778,6 +778,7 @@ def test_group_p_restore_rotates_identity_and_level_four_rebuilds(env, tmp_path,
         assert claims_store.meta()["seq"] == 2  # caught back up with the old watermark
     consumed = json.loads(marker.read_text(encoding="utf-8"))
     assert consumed["consumed_at"] is not None
+    assert marker.stat().st_mode & 0o777 == 0o600
 
     second = l45_files.ingest_claims(args, cfg)
     assert second["mode"] == "rebuild"
