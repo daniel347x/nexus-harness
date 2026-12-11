@@ -137,7 +137,7 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom_gatherers ladder (the crunch file's replacement while config/claude-crunch.json names one, else the seat ladders page) and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
+#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom_gatherers ladder (the typed crunch_overlay:boom overlay when engine.sqlite3 holds one, else the ordinary ladder) and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
@@ -148,18 +148,18 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 #   id=oc-view-research@seat_choices,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One boom role's seat plan of up to two non-Neon seats: an explicit or environment agent is rung zero, then the role's ladder as the crunch file (config/claude-crunch.json) has replaced it, else as the seat ladders page reads, else its built-in default; walls and program rules skip rungs and DeepSeek pools go by room.,
+#   comment=One boom role's seat plan of up to two non-Neon seats: an explicit or environment agent is rung zero, then the role's ladder as the typed crunch_overlay:boom overlay has replaced it, else as engine.sqlite3 holds it, else its built-in default; walls and program rules skip rungs and DeepSeek pools go by room.,
 # ]
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
     """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse. The ladder is the
-    crunch file's replacement for the role while config/claude-crunch.json names one, else the page's, else the
-    role's built-in default."""
+    typed boom overlay's replacement for the role while engine.sqlite3 holds one, else the ordinary ladder's, else
+    the role's built-in default."""
     from background_seat_policy import check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
         ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
-        if why or (source != posture.LADDERS_PAGE and not posture.disabled()):
+        if why or (source not in (posture.LADDERS_PAGE, posture.LADDERS_SOURCE) and not posture.disabled()):
             print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
     else:
         bands, ladders = reading
@@ -218,7 +218,7 @@ async def prepare_seats(run, roles, *, progress=None):
         return
     bands, at, why = ({}, None, None) if posture.disabled() else await asyncio.to_thread(posture.read_bands)
     ladders, source = ({}, "posture check off") if posture.disabled() else await asyncio.to_thread(posture.read_ladders)
-    if why or (source != posture.LADDERS_PAGE and not posture.disabled()):
+    if why or (source not in (posture.LADDERS_PAGE, posture.LADDERS_SOURCE) and not posture.disabled()):
         print(f"⚠️ Boom seat reading: {why or source}; using available ladder order.", file=sys.stderr)
     for role in missing:
         claimed = (run.get("seats") or {}).get(role) or []
@@ -230,9 +230,10 @@ async def prepare_seats(run, roles, *, progress=None):
 
 
 def crunch_first(role, *, no_chinese=False) -> str | None:
-    """The crunch file's first seat for a boom role (`seat_ladders` in config/claude-crunch.json), or None when it
-    names none for it. Under the no-Chinese rule only an allow-listed seat is offered: the answering agent's crunch
-    seat (Sol) holds on a company-facing program, and a Chinese-provider seat never does."""
+    """The typed boom overlay's first seat for a boom role (an enabled `crunch_overlay:boom` ladder in
+    engine.sqlite3), or None when the engine holds none for it. Under the no-Chinese rule only an allow-listed seat
+    is offered: the answering agent's crunch seat (Sol) holds on a company-facing program, and a Chinese-provider
+    seat never does."""
     rungs = posture.helper_rungs(claude_crunch.ladders({}), ladder_name=BOOM_ROLES[role][0])
     if not rungs:
         return None

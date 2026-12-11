@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Dan's allocator overlay: show, add, set, hold, lift, remove, move, spike and check.
 
-Run through oc.sh. --page selects a scratch copy; the default is the live status page.
+`engine.sqlite3` is the one authority, behind `engine.alloc.Allocator` for every write and behind `Room` for
+every read. A mutation commits in SQLite first and a one-way post-commit mirror publishes the queue page
+(`--page` selects that page), so a mirror failure never rolls a commit back. Run through oc.sh.
 Only --words, --care, --note and --why carry supplied words; every prose flag also takes a
 --X-file PATH, or - for stdin, read literally. Automatic lifecycle calls print facts.
 """
@@ -19,217 +21,305 @@ from pathlib import Path
 
 import yaml
 
-from oc_common import WorkflowyHTTP, note_json, prose_flag
-from oc_posture import QUEUE_PAGE, iso, parse_queue
+from oc_common import WorkflowyHTTP, prose_flag
+from oc_posture import QUEUE_PAGE, iso, parse_moment
 
-
-def _error_code(data=None, exc=None):
-    """Structured NEXUS error code from a decoded reply dict or exception, else None."""
-    if isinstance(data, dict):
-        err = data.get("error")
-        if isinstance(err, dict) and isinstance(err.get("code"), str):
-            return err["code"]
-    if exc is not None:
-        from workflowy_invocation import as_dict, tool_error
-        err = tool_error(exc)
-        if isinstance(err, dict) and isinstance(err.get("code"), str):
-            return err["code"]
-        raw = as_dict(getattr(exc, "error", None))
-        nested = raw.get("data") if isinstance(raw.get("data"), dict) else raw
-        if isinstance(nested, dict) and isinstance(nested.get("code"), str):
-            return nested["code"]
-    return None
-
-
-def _edit_search_missed(data):
-    """True when node.edit reported a successful no-op search miss (edit_results[].matched is False or no_op)."""
-    if not isinstance(data, dict):
-        return False
-    results = data.get("edit_results")
-    if isinstance(results, list) and any(isinstance(row, dict) and row.get("matched") is False for row in results):
-        return True
-    return data.get("no_op") is True
+AP_HANDLE = re.compile(r"^(?:program:)?\[ap:[A-Za-z0-9]+\]$", re.I)
+CLASSES = ("critical", "important", "background")
+_MISSING = object()
 
 
 def warn(text):
     print(f"⚠️ allocator queue: {text}", file=sys.stderr)
 
 
-def sections(note, key):
-    """Exact line ranges, including unknown fields; never serialize the page."""
-    lines = note.splitlines(keepends=True)
-    bodies = [(m.group(1), note[:m.start(1)].count("\n"))
-              for m in re.finditer(r"```(?:yaml|yml)?[ \t]*\n(.*?)```", note, re.S)]
-    if not bodies:
-        bodies = [(m.group(), note[:m.start()].count("\n")) for m in
-                  re.finditer(rf"^{key}:[^\n]*(?:\n[ \t]+[^\n]*)*", note, re.M)]
-    for body, base in bodies:
-        try:
-            tree = yaml.compose(body)
-            if not isinstance(tree, yaml.MappingNode):
-                continue
-            pair = next(((k, v) for k, v in tree.value if k.value == key), None)
-            if pair is None:
-                continue
-            key_node, value = pair
-            head = base + key_node.start_mark.line
-            if not isinstance(value, yaml.SequenceNode):
-                warn(f"{key} has an unexpected form; reading past it")
-                continue
-            items = []
-            for node in value.value:
-                start = base + node.start_mark.line
-                end = base + node.end_mark.line
-                if end < len(lines) and lines[end][:node.end_mark.column].strip():
-                    end += 1
-                raw = body[node.start_mark.index:node.end_mark.index] if value.flow_style else "".join(lines[start:end])
-                try:
-                    data = yaml.safe_load(raw)
-                    data = data if value.flow_style else data[0]
-                except (yaml.YAMLError, TypeError, KeyError):
-                    data = None
-                if not isinstance(data, dict):
-                    warn(f"reading past a non-mapping {key} entry")
-                    data = None
-                items.append((raw, data, node))
-            return lines, head, items
-        except yaml.YAMLError as error:
-            warn(f"unusual YAML: {str(error).splitlines()[0]}; reading the next fence")
-    return lines, None, []
+def _clip(text, limit: int) -> str:
+    clean = " ".join(str(text or "").split())
+    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
 
 
-def fields(raw, changes):
-    """Replace supplied fields only, retaining all other lines and hand comments."""
-    loaded = yaml.safe_load(raw)
-    if isinstance(loaded, dict):
-        return yaml.safe_dump({**loaded, **changes}, default_flow_style=True, sort_keys=False,
-                              allow_unicode=True, width=100000).strip()
-    if not loaded or not isinstance(loaded[0], dict):
-        warn("entry is not a mapping; left unchanged")
-        return raw
-    if raw.lstrip().startswith("- {"):
-        prefix = re.match(r"^([ \t]*)", raw).group(1)
-        return prefix + yaml.safe_dump([{**loaded[0], **changes}], sort_keys=False, allow_unicode=True,
-                                      width=100000).replace("\n", "\n" + prefix).rstrip() + "\n"
-    lines = raw.splitlines(keepends=True)
-    indent = re.match(r"^(\s*)-", raw).group(1) + "  "
-    for key, value in changes.items():
-        match = next((i for i, line in enumerate(lines)
-                      if re.match(rf"^(?:{re.escape(indent)}|{re.escape(indent[:-2])}- ){re.escape(key)}\s*:", line)), None)
-        prefix = lines[match][:lines[match].index(key)] if match is not None else indent
-        replacement = f"{prefix}{key}: {json.dumps(value, ensure_ascii=False)}\n"
-        if match is None:
-            lines.append(replacement)
-            continue
-        end = match + 1
-        while end < len(lines) and lines[end].strip() and (
-                len(lines[end]) - len(lines[end].lstrip()) > len(indent)):
-            end += 1
-        lines[match:end] = [replacement]
-    return "".join(lines)
+# ----------------------------------------------------------------------------- the typed store
 
 
-def plan(note, key, identity, changes=None, *, remove=False, before=None, after=None, raw_entry=None):
-    """One exact search/replace; identity is a program handle or a one-based spike number."""
-    lines, head, items = sections(note, key)
-    selected = next((item for n, item in enumerate(items, 1)
-                     if (key == "allocator_queue" and (item[1] or {}).get("program") == identity)
-                     or (key == "spikes" and n == identity)), None)
+def _open_alloc():
+    """(store, writer, room): one writable engine store with its Allocator and a Room over the same store."""
+    from engine.alloc import Allocator
+    from engine.room import Room
+    from engine.store import Store
+    store = Store.open()
+    try:
+        writer = Allocator(store)
+    except BaseException:
+        store.close()
+        raise
+    return store, writer, Room.over(store)
+
+
+def _open_room():
+    """A read-only Room over engine.sqlite3; a missing or unreadable store raises."""
+    from engine.room import Room
+    return Room.open()
+
+
+def _items(answer) -> list[dict]:
+    """One Room answer's rows; an error envelope is no rows and its own message is the caller's warning."""
+    if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+        return []
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    rows = data.get("items") or answer.get("items") or []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _program_key(program) -> tuple[str | None, str]:
+    """(the canonical [ap:CORE] program, the queue key): an AP handle canonicalizes, any other words are the key."""
+    text = str(program or "").strip()
+    if not text:
+        raise ValueError("a program handle or a queue key is required")
+    if AP_HANDLE.match(text):
+        from engine.alloc import canonical_program
+        core = canonical_program(text)
+        return core, core
+    return None, text
+
+
+def _entry_and_hold(room, program) -> tuple[dict | None, dict | None]:
+    """The committed queue row for one program or key, and its one active hold."""
+    prog, key_id = _program_key(program)
+    rows = _items(room.allocator_queue(program=prog, include_removed=True) if prog
+                  else room.allocator_queue(include_removed=True))
+    entry = next((row for row in rows
+                  if (row.get("queue_key") == key_id if prog is None else row.get("program") == prog)), None)
+    holds = _items(room.allocator_holds(program=prog, active_only=True) if prog
+                   else room.allocator_holds(active_only=True))
+    hold = next((row for row in holds
+                 if (row.get("queue_key") == key_id if prog is None else row.get("program") == prog)), None)
+    return entry, hold
+
+
+def _release_parts(release, active):
+    """(release_kind, release_at, blocker programs) from the release words, or the hold already in force."""
+    text = str(release or "").strip()
+    lowered = text.lower()
+    if lowered in ("dan", "manual"):
+        return "manual", None, []
+    if lowered == "sealed" or lowered.startswith("sealed "):
+        return "sealed", None, [token for token in text.split()[1:] if token]
+    if lowered.startswith("at "):
+        return "at", parse_moment(text[3:].strip()), []
+    if not text and active is not None:
+        return (active.get("release_kind") or "resume", active.get("release_at"),
+                [str(b) for b in active.get("blockers") or ()])
+    return "resume", None, []
+
+
+async def _mirror(wf, page) -> dict | None:
+    """Publish the committed queue page strictly after the commit, from a fresh read-only store."""
+    if wf is None:
+        return None
+    from engine.alloc.render import sync_queue_mirror
+    from engine.store import Store
+    store = None
+    try:
+        store = Store.reader()
+        result = await sync_queue_mirror(store, wf, handle=page)
+        if isinstance(result, dict) and result.get("mirror_synced") is False:
+            warn(f"the queue page was not mirrored: {result.get('error')}")
+        return result
+    except Exception as error:  # noqa: BLE001 - SQLite stays committed; the mirror says so and carries on
+        warn(f"the queue page was not mirrored: {' '.join(str(error).split())[:200]}")
+        return None
+    finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
+                pass
+
+
+def _queue_updates(changes: dict) -> dict:
+    """The alloc_queue columns one changes mapping names, normalized to the locked SQL checks."""
+    updates: dict = {}
+    if "words" in changes:
+        updates["words"] = str(changes.get("words") or "")
+    if "note" in changes:
+        updates["note"] = str(changes.get("note") or "")
+    if "care" in changes:
+        updates["care"] = str(changes.get("care") or "").strip().lower() or "flexible"
+    if "unlined" in changes:
+        updates["unlined"] = int(bool(changes.get("unlined")))
+    if "class" in changes:
+        klass = str(changes.get("class") or "important").strip().lower()
+        if klass == "ordinary":
+            klass = "important"
+        if klass not in CLASSES:
+            warn(f"class {klass!r} read as important")
+            klass = "important"
+        updates["class"] = klass
+    for column in ("lines_fixed", "lines_min", "lines_max"):
+        if column in changes and changes[column] is not None:
+            updates[column] = int(changes[column])
+    return updates
+
+
+def _desired_order(rows: list[dict], key_id: str, before, after) -> dict[str, int]:
+    """The whole queue's sort_order after landing key_id immediately before `before` or after `after`."""
+    anchor = before or after
+    order = [row["queue_key"] for row in rows if row["queue_key"] != key_id]
+    if anchor and anchor in order:
+        index = order.index(anchor) + (1 if after else 0)
+    else:
+        if anchor:
+            warn("move destination was not found; placing the entry last")
+        index = len(order)
+    order.insert(index, key_id)
+    return {queue_key: position for position, queue_key in enumerate(order)}
+
+
+def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, stamp_hold: bool) -> bool:
+    """Create, re-date, replace or lift the one active hold named by `changes`; → whether anything changed."""
+    hold_change = changes.get("hold", _MISSING)
+    touched = "release" in changes or "held_at" in changes
+    if hold_change is _MISSING and not (touched and active is not None):
+        return False
+    if hold_change is False:
+        if active is None:
+            return False
+        writer.lift_hold(hold_id=active["hold_id"], reason=str(changes.get("why") or ""),
+                         expected_version=active["version"], updated_by="allocator_queue")
+        return True
+    if hold_change is None:
+        return False
+    kind, release_at, blockers = _release_parts(changes.get("release"), active)
+    reason = hold_change if isinstance(hold_change, str) else ""
+    held_at = None
+    if changes.get("held_at") is not None:
+        held_at = parse_moment(changes.get("held_at"))
+    elif stamp_hold:
+        held_at = now
+    if active is not None:
+        same_shape = ((active.get("release_kind") or "resume") == kind
+                      and active.get("release_at") == release_at
+                      and [str(b) for b in active.get("blockers") or ()] == blockers)
+        updates = {"reason_text": reason or str(active.get("reason_text") or "")}
+        if held_at is not None:
+            updates["held_at"] = held_at
+        if same_shape:
+            writer.set_hold(hold_id=active["hold_id"], row=updates, expected_version=active["version"],
+                            updated_by="allocator_queue")
+            return True
+        writer.lift_hold(hold_id=active["hold_id"], reason=reason or "replaced",
+                         expected_version=active["version"], updated_by="allocator_queue")
+    writer.create_hold(hold_id=f"hold-{key_id}-{int(now)}", queue_key=key_id, program=prog, state="active",
+                       owner_kind="dan", held_at=held_at if held_at is not None else now, release_kind=kind,
+                       release_at=release_at, reason_text=reason, blockers=blockers,
+                       updated_by="allocator_queue")
+    return True
+
+
+def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, stamp_hold,
+                resume_only, now: float) -> bool:
+    """One queue row's typed write: create, update, reorder, hold or remove; never a note edit."""
+    prog, key_id = _program_key(program)
+    entry, active = _entry_and_hold(room, program)
+    if resume_only and (active is None or (active.get("release_kind") or "resume") != "resume"):
+        return False
     if remove:
-        if selected and selected[0].startswith("{"):
-            text = selected[0]
-            match = re.search(re.escape(text) + r"\s*,\s*|,\s*" + re.escape(text), note)
-            return (match.group(), "") if match else (text, "")
-        return (selected[0], "") if selected else None
-    if selected:
-        return selected[0], fields(selected[0], changes or {})
-    data = {"program": identity, "words": identity, "class": "important", "care": "flexible",
-            **(changes or {})} if key == "allocator_queue" else changes or {}
-    raw = raw_entry or "  " + yaml.safe_dump([data], sort_keys=False, allow_unicode=True,
-                                           width=100000).replace("\n", "\n  ").rstrip() + "\n"
-    flow = bool(items and items[0][0].startswith("{"))
-    if flow:
-        raw = raw_entry or yaml.safe_dump(data, default_flow_style=True, sort_keys=False,
-                                         allow_unicode=True, width=100000).strip()
-    target = next((item for item in items if (item[1] or {}).get("program") == (before or after)), None)
-    if target:
-        return target[0], (raw + (", " if flow else "") + target[0] if before
-                           else target[0] + (", " if flow else "") + raw)
-    if before or after:
-        warn("move destination was not found; placing the entry last")
-    if items:
-        return items[-1][0], items[-1][0] + (", " if flow else "") + raw
-    if head is not None:
-        old = lines[head]
-        new = re.sub(r"\s*\[\s*\]", "", old.rstrip("\n")) + "\n" + raw
-        return old, new
-    # No readable list: add a readable fence without destroying the unexpected form.
-    return None, f"\n```yaml\n{key}:\n{raw}```\n"
+        if entry is None:
+            return False
+        writer.remove_queue_entry(queue_key=entry["queue_key"], expected_version=entry["version"])
+        return True
+    updates = _queue_updates(changes)
+    wanted_order = _desired_order(_items(room.allocator_queue(include_removed=False)), key_id, before, after) \
+        if (before or after) else None
+    if wanted_order is not None:
+        updates["sort_order"] = wanted_order[key_id]
+    if entry is None:
+        row = {"queue_key": key_id, "words": key_id, "source": "dan", **updates}
+        if prog is not None:
+            row["program"] = prog
+        writer.create_queue_entry(row=row, updated_by="allocator_queue")
+    elif updates:
+        writer.set_queue_entry(queue_key=entry["queue_key"], row=updates, expected_version=entry["version"],
+                               updated_by="allocator_queue")
+    held = _apply_release(writer, active, changes, key_id=key_id, prog=prog, now=now, stamp_hold=stamp_hold)
+    if wanted_order is not None:
+        rows = {row["queue_key"]: row for row in _items(room.allocator_queue(include_removed=False))}
+        for queue_key, position in wanted_order.items():
+            row = rows.get(queue_key)
+            if row is not None and int(row.get("sort_order") or 0) != position:
+                writer.set_queue_entry(queue_key=queue_key, row={"sort_order": position},
+                                       expected_version=row["version"], updated_by="allocator_queue")
+    return bool(updates or held or entry is None)
+
+
+def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float) -> bool:
+    """Add one spike with its typed programs/families, or expire one by its one-based show number."""
+    spikes = _items(room.allocator_spikes(active_only=False))
+    if remove:
+        index = int(program or 0)
+        if not 0 < index <= len(spikes):
+            return False
+        row = spikes[index - 1]
+        writer.set_spike(spike_id=row["spike_id"], state="expired", cancelled_at=now,
+                         cancelled_by="allocator_queue", expected_version=row["version"])
+        return True
+    start = parse_moment(changes.get("from"))
+    release = parse_moment(changes.get("release_by"))
+    if start is None or release is None:
+        warn("a spike needs --from and --release-by")
+        return False
+    programs = changes.get("for") or []
+    programs = [programs] if isinstance(programs, str) else list(programs)
+    families = changes.get("on") or []
+    families = [families] if isinstance(families, str) else list(families)
+    why = changes.get("why")
+    try:
+        pace = float(changes.get("pace"))
+    except (TypeError, ValueError):
+        warn("a spike needs a numeric --pace between 0 and 1")
+        return False
+    writer.create_spike(row={"spike_id": f"spike-{int(now)}-{len(spikes) + 1}", "label": _clip(why, 80) or "spike",
+                             "starts_at": start, "release_by": release, "pace": pace, "state": "pending",
+                             "note": None if why is None else str(why)},
+                        programs=programs, families=families, updated_by="allocator_queue")
+    return True
 
 
 # @beacon[
 #   id=oc-allocator-queue@edit,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Edit only one overlay entry with an exact live search and replace; preserve unknown fields and retry one changed-entry conflict once. Print before and after and warn without failing the caller.,
+#   comment=The single queue writer, shared by the CLI and the lifecycle owners: it commits the typed row in engine.sqlite3 behind Allocator first (create, update with its version witness, sort_order reorder, one active hold created/redated/replaced/lifted, or a spike add/expire) and only then publishes the one-way queue mirror from a fresh read-only store, so a mirror failure is said and never rolls the commit back. It never reads a Workflowy note and never parses prose.,
 # ]
 async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_queue", remove=False,
                before=None, after=None, raw_entry=None, out=print, stamp_hold=True, resume_only=False):
-    """The single queue writer, shared by the CLI and lifecycle owners."""
-    for attempt in range(2):
-        try:
-            _, note = await wf.read_note(page)
-            queue = parse_queue(note)
-            for warning in queue["warnings"]:
-                warn(warning)
-            entry = next((e for e in queue["entries"] if e["program"] == program), {})
-            if resume_only and (not entry.get("held") or entry.get("release") != "resume"):
-                return False
-            if stamp_hold and changes and (changes.get("hold") or ("release" in changes and entry.get("held"))):
-                changes = {**changes, "held_at": datetime.fromtimestamp(time.time(), timezone.utc).isoformat().replace("+00:00", "Z")}
-            patch = plan(note, key, program, changes, remove=remove, before=before, after=after,
-                         raw_entry=raw_entry)
-            if patch is None or patch[0] == patch[1]:
-                return False
-            old, new = patch
-            label = f"spike {program or 'new'}" if key == "spikes" else program
-            def shown(text, *, added=False):
-                rows = sections(text, key)[2]
-                return next((raw for n, (raw, item, _) in enumerate(rows, 1)
-                             if (key == "allocator_queue" and (item or {}).get("program") == program)
-                             or (key == "spikes" and n == (len(rows) if program is None and added else program))), "")
-            out(f"🎛️ {label} before:\n{shown(note) or '(absent)'}")
-            if old is None:
-                reply = await wf.call("node", "append_note", {"node_handle": page, "text": new, "separator": ""})
-            else:
-                reply = await wf.call("node", "edit", {"node_handle": page, "note_search": old,
-                                                     "note_replace": new, "diff": "none"})
-            data = note_json(reply)
-            if not data:
-                warn(f"entry outcome was not readable: {reply}")
-                return False
-            if data.get("success") is False or data.get("error"):
-                if attempt == 0 and _error_code(data) == "concurrent_edit_detected":
-                    warn("entry changed meanwhile; re-reading and retrying once")
-                    continue
-                warn(f"entry was not changed: {reply}")
-                return False
-            if old is not None and _edit_search_missed(data):
-                if attempt == 0:
-                    warn("entry changed meanwhile; re-reading and retrying once")
-                    continue
-                warn(f"entry was not changed: {reply}")
-                return False
-            projected = note + new if old is None else note.replace(old, new, 1)
-            out(f"🎛️ {label} after:\n{shown(projected, added=True) if not remove else '(removed)'}")
-            return True
-        except Exception as error:
-            if attempt == 0 and _error_code(exc=error) == "concurrent_edit_detected":
-                warn("entry changed meanwhile; re-reading and retrying once")
-                continue
-            warn(f"{program}: {error}; continuing")
-            return False
-    return False
+    """The single queue writer: SQLite first, the mirror strictly after the commit."""
+    changes = dict(changes or {})
+    store = None
+    changed = False
+    try:
+        store, writer, room = _open_alloc()
+        now = time.time()
+        if key == "spikes":
+            changed = _edit_spikes(writer, room, program, changes, remove=remove, now=now)
+        else:
+            changed = _edit_queue(writer, room, program, changes, remove=remove, before=before, after=after,
+                                  stamp_hold=stamp_hold, resume_only=resume_only, now=now)
+    except Exception as error:  # noqa: BLE001 - a refused write warns; a lifecycle caller is never blocked
+        warn(f"{program}: {error}; continuing")
+        return False
+    finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:  # noqa: BLE001 - an already-closed writer closes nothing
+                pass
+    if changed:
+        label = f"spike {program or 'new'}" if key == "spikes" else program
+        out(f"🎛️ {label}: {'removed' if remove else 'committed'} in engine.sqlite3, {iso(time.time())}")
+    if changed or remove:
+        await _mirror(wf, page)
+    return changed
 
 
 def queue_flags(parser, *, keep=False):
@@ -246,7 +336,7 @@ def queue_flags(parser, *, keep=False):
 #   id=oc-allocator-queue@require_holds,
 #   slice_labels=opc-allocator-agent,opc-addressing,
 #   kind=ast,
-#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms, a normalize entry) is checked through conductor_fence.require_conductor_hold, so a retired Conductor edits nobody's overlay. Reads (show, check) never ask, and every non-Conductor caller passes.,
+#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms) is checked through conductor_fence.require_conductor_hold before any store opens, so a retired Conductor edits nobody's overlay and commits nothing. Reads (show, check) never ask, and every non-Conductor caller passes.,
 # ]
 def require_holds(programs) -> None:
     """Refuse a retired Conductor before an overlay edit names any program it no longer holds."""
@@ -256,10 +346,23 @@ def require_holds(programs) -> None:
 
 
 async def event(program, args=None, **kwargs):
-    """Use a separate client so an overlay failure never invalidates its caller's client."""
+    """Use a separate client so an overlay failure never invalidates its caller's client.
+
+    The typed overlay commits whether or not a client can be opened: the page is a one-way mirror, never the
+    authority, so an unreachable Workflowy costs the mirror and never the queue row.
+    """
     try:
-        async with WorkflowyHTTP() as wf:
+        client, wf = None, None
+        try:
+            client = WorkflowyHTTP()
+            wf = await client.__aenter__()
+        except Exception as error:  # noqa: BLE001 - the mirror is optional; the typed write is not
+            warn(f"{program}: the page mirror is unavailable ({error}); the typed overlay still commits")
+        try:
             await lifecycle(wf, program, args, **kwargs)
+        finally:
+            if wf is not None:
+                await client.__aexit__(None, None, None)
     except Exception as error:
         warn(f"{program}: {error}; lifecycle continues")
 
@@ -281,18 +384,31 @@ def card_done(program):
         warn(f"{program}: card done queue removal was not started: {error}")
 
 
+def _read_entry(program) -> tuple[dict | None, dict | None]:
+    """(the committed entry, its one active hold); a missing or unreadable store is simply an absent overlay."""
+    try:
+        room = _open_room()
+    except Exception:  # noqa: BLE001 - a program that was never queued has no store yet; the writer creates it
+        return None, None
+    try:
+        return _entry_and_hold(room, program)
+    except Exception:  # noqa: BLE001 - an odd overlay never changes a successful lifecycle event
+        return None, None
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=oc-allocator-queue@lifecycle,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Best-effort lifecycle overlay updates: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. Automatic output is factual; prose repair hints teach a quoted heredoc.,
+#   comment=Best-effort lifecycle overlay updates against engine.sqlite3: full launches ensure an entry, explicit queue flags carry supplied words, resumes lift only resume releases, a keep-hold resume re-dates that hold's held_at instead, and seals or quick done remove entries. The current entry and its one active hold are read from Room, never a Workflowy note. Automatic output is factual; prose repair hints teach a quoted heredoc.,
 # ]
 async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=False, remove=False,
                     fact=None, page=QUEUE_PAGE, show_rules=False):
     """A missing or odd overlay never changes a successful lifecycle event."""
     try:
-        _, note = await wf.read_note(page)
-        entry = next((e for e in parse_queue(note)["entries"] if e["program"] == program), None)
+        entry, hold = _read_entry(program)
         changes = {field: getattr(args, f"queue_{field}", None) for field in ("class", "care", "note", "hold")}
         changes = {k: v for k, v in changes.items() if v is not None}
         if remove:
@@ -304,7 +420,8 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
                 if "hold" in changes:
                     changes.update(release="resume", held_at=iso(time.time()))
                 await edit(wf, program, changes, page=page)
-            held_resume = (resume and entry and entry["held"] and entry.get("release", "resume") == "resume"
+            held_resume = (resume and hold is not None
+                           and (hold.get("release_kind") or "resume") == "resume"
                            and "hold" not in changes)
             if held_resume and not getattr(args, "keep_hold", False):
                 if await edit(wf, program, {"hold": False}, page=page, resume_only=True):
@@ -318,9 +435,12 @@ async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=
                     warn(f"{program}: kept on resume, but held_at was not re-dated; posture may report this hold "
                          "released")
             if show_rules and entry:
-                print(f"🎛️ {program}: {json.dumps(entry, ensure_ascii=False, default=str)}")
-                command = "lift" if entry["held"] else "set"
-                option = "--why-file -" if entry["held"] else "--note-file -"
+                shown = {**entry, "held": hold is not None,
+                         "release": (hold or {}).get("release_kind"),
+                         "hold": (hold or {}).get("reason_text")}
+                print(f"🎛️ {program}: {json.dumps(shown, ensure_ascii=False, default=str)}")
+                command = "lift" if hold is not None else "set"
+                option = "--why-file -" if hold is not None else "--note-file -"
                 print(f'  Change it: oc.sh allocator_queue {command} "{program}" {option} <<\'EOF\'   '
                       "# the literal words, then EOF alone on its own line")
             if ensure and not changes.get("note") and not (entry or {}).get("note"):
@@ -340,16 +460,30 @@ def cited_session(text):
 #   id=oc-allocator-queue@check,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Read every recorded Dan rules steer in each listed program and prompt when its session is newer than the note's newest cited session; page through all matches and never edit.,
+#   comment=Read every recorded Dan rules steer in each listed program and prompt when its session is newer than the newest session the committed queue note cites: the note is read from engine.sqlite3 for every program the typed queue holds (a caller's stale copy is never trusted), all matches are paged through, and nothing is edited.,
 # ]
 async def check(wf, entries):
     """A session-number heuristic, not an automatic rewrite of Dan's words."""
+    live: dict[str, str] = {}
+    try:
+        room = _open_room()
+        try:
+            for row in _items(room.allocator_queue()):
+                if row.get("program"):
+                    live[row["program"]] = str(row.get("note") or "")
+        finally:
+            room.store.close()
+    except Exception as error:  # noqa: BLE001 - an unreadable store keeps the caller's own note
+        warn(f"the committed queue is unreadable: {' '.join(str(error).split())[:160]}")
     findings = []
-    for entry in entries:
+    for entry in entries or [{"program": program, "note": note} for program, note in live.items()]:
+        handle = entry.get("program")
+        if not handle:
+            continue
         newest, offset = 0, 0
         try:
             while True:
-                text = await wf.call("node", "search", {"root_handle": entry["program"], "name_filter": "*📨 Steer*",
+                text = await wf.call("node", "search", {"root_handle": handle, "name_filter": "*📨 Steer*",
                                     "query": "Dan rules:", "context_lines": 0, "match_width": 0,
                                     "include_completed": True, "max_matches": 200, "offset": offset})
                 newest = max(newest, cited_session(text))
@@ -357,76 +491,119 @@ async def check(wf, entries):
                 if not more or int(more.group(1)) <= offset:
                     break
                 offset = int(more.group(1))
-            cited = cited_session(entry.get("note"))
+            cited = cited_session(live[handle] if handle in live else entry.get("note"))
             if newest > cited:
-                findings.append(f"{entry['program']}: note cites session {cited or 'none'}; "
+                findings.append(f"{handle}: note cites session {cited or 'none'}; "
                                 f"newest Dan rules steer cites session {newest}. Reread the note against that ruling.")
         except Exception as error:
-            warn(f"{entry['program']} note check unavailable: {error}")
+            warn(f"{handle} note check unavailable: {error}")
     return findings
 
 
-def _clip(text, limit: int) -> str:
-    clean = " ".join(str(text or "").split())
-    return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
+# ----------------------------------------------------------------------------- output
 
 
-def render_show(note: str, queue: dict, *, program: str | None = None, verbose: bool = False) -> str:
-    """Render `oc.sh allocator_queue show`: one line per entry by default; full YAML for one program or --verbose."""
-    if program:
-        matches = [raw.rstrip() for raw, data, _ in sections(note, "allocator_queue")[2]
-                   if (data or {}).get("program") == program]
-        return "\n".join(matches) if matches else f"No allocator_queue entry for {program}"
-    if verbose:
-        raw_entries = "\n".join(raw for raw, _, _ in sections(note, "allocator_queue")[2])
-        raw_spikes = "\n".join(f"spike {n}:\n{raw}" for n, (raw, _, _) in
-                               enumerate(sections(note, "spikes")[2], 1))
-        return raw_entries + ("\n" + raw_spikes if raw_spikes else "")
+def _entry_line(entry: dict, rank_w: int) -> str:
+    handle = entry.get("program") or entry.get("queue_key")
+    rank = int(entry.get("rank") or 0)
+    cls_care = f"{entry.get('class') or 'important'}/{entry.get('care') or 'flexible'}"
+    if entry.get("held"):
+        kind = entry.get("release_kind") or "resume"
+        display = "dan" if kind == "manual" else kind
+        why = _clip(entry.get("hold"), 56) if entry.get("hold") else "no reason"
+        state = f"held ({display}: {why})"
+    elif entry.get("unlined"):
+        state = "unlined"
+    else:
+        state = "active"
+    note_mark = " · note" if entry.get("note") else ""
+    raw_words = str(entry.get("words") or "").strip()
+    tail = "" if (not raw_words or raw_words == handle) else f" — {_clip(raw_words, 56)}"
+    return f"  #{rank:<{rank_w}} {handle} {cls_care} · {state}{note_mark}{tail}"
+
+
+def _spike_line(number: int, spike: dict) -> str:
+    target = ", ".join(map(str, spike.get("programs") or spike.get("for") or ())) or "?"
+    why = _clip(spike.get("why") or spike.get("note"), 56)
+    return (f"  spike {number}: for {target} · from {spike.get('from') or iso(spike.get('starts_at'))} · "
+            f"pace {spike.get('pace')} · release_by {iso(spike.get('release_by'))}"
+            f" · {spike.get('state')}" + (f" — {why}" if why else ""))
+
+
+def render_show(queue: dict, *, program: str | None = None, verbose: bool = False) -> str:
+    """`oc.sh allocator_queue show`: one line per entry by default; full YAML for one program or --verbose."""
     entries = queue.get("entries") or []
     spikes = queue.get("spikes") or []
+    if program:
+        matches = [entry for entry in entries
+                   if program in (entry.get("program"), entry.get("queue_key"))]
+        if not matches:
+            return f"No allocator_queue entry for {program}"
+        return "\n".join(yaml.safe_dump(entry, sort_keys=False, allow_unicode=True, width=100000).rstrip()
+                         for entry in matches)
+    if verbose:
+        parts = [_render_mirror(queue)]
+        if spikes:
+            parts.append(f"Spikes ({len(spikes)}):")
+            parts.extend(_spike_line(number, spike) for number, spike in enumerate(spikes, 1))
+        return "\n".join(parts)
     if not entries and not spikes:
         return "Allocator queue is empty."
     lines = []
     if entries:
-        lines.append(f'Allocator queue ({len(entries)} entries · show "[ap:X]" or --verbose for full notes/holds):')
-        rank_w = len(str(max(int(e.get("rank") or i) for i, e in enumerate(entries, 1))))
-        for i, entry in enumerate(entries, 1):
-            handle = entry["program"]
-            rank = int(entry.get("rank") or i)
-            cls_care = f"{entry.get('class') or 'important'}/{entry.get('care') or 'flexible'}"
-            if entry.get("held"):
-                rel = entry.get("release") or "resume"
-                why = _clip(entry.get("hold"), 56) if entry.get("hold") else "no reason"
-                state = f"held ({rel}: {why})"
-            elif entry.get("unlined"):
-                state = "unlined"
-            else:
-                state = "active"
-            note_mark = " · note" if entry.get("note") else ""
-            raw_words = str(entry.get("words") or "").strip()
-            tail = "" if (not raw_words or raw_words == handle) else f" — {_clip(raw_words, 56)}"
-            lines.append(f"  #{rank:<{rank_w}} {handle} {cls_care} · {state}{note_mark}{tail}")
+        lines.append(f'Allocator queue ({len(entries)} entries · show "[ap:X]" or --verbose for full rows):')
+        rank_w = len(str(max(int(entry.get("rank") or index) for index, entry in enumerate(entries, 1))))
+        for entry in entries:
+            lines.append(_entry_line(entry, rank_w))
     if spikes:
         lines.append(f"Spikes ({len(spikes)}):")
-        for n, spike in enumerate(spikes, 1):
-            target = ", ".join(map(str, spike.get("for") or [])) or "?"
-            why = _clip(spike.get("why"), 56) if spike.get("why") else ""
-            lines.append(f"  spike {n}: for {target} · from {spike.get('from')} · pace {spike.get('pace')} · "
-                         f"release_by {spike.get('release_by')}" + (f" — {why}" if why else ""))
+        for number, spike in enumerate(spikes, 1):
+            lines.append(_spike_line(number, spike))
     return "\n".join(lines)
+
+
+def _render_mirror(queue: dict) -> str:
+    """The queue page's own YAML, rendered from the committed generation the mirror publishes."""
+    from engine.alloc.render import _queue_snapshot, render_queue_mirror
+    from engine.store import Store
+    store = None
+    try:
+        store = Store.reader()
+        with store.read_snapshot():
+            return render_queue_mirror(_queue_snapshot(store)).rstrip()
+    except Exception:  # noqa: BLE001 - a typed dump of the read rows is always available
+        return "\n".join(yaml.safe_dump(entry, sort_keys=False, allow_unicode=True, width=100000).rstrip()
+                         for entry in queue.get("entries") or [])
+
+
+def _show(args) -> int:
+    """Read the committed queue and print it; a read never opens a mirror client."""
+    from oc_posture import read_queue_from_room
+    queue, source, error = read_queue_from_room()
+    if queue is None:
+        warn(error or "the allocator queue is unreadable")
+        return 0
+    if args.json:
+        entries = [entry for entry in queue["entries"]
+                   if not args.program or args.program in (entry.get("program"), entry.get("queue_key"))]
+        print(json.dumps({**queue, "source": source, "entries": entries},
+                         ensure_ascii=False, indent=2, default=str))
+    else:
+        print(render_show(queue, program=args.program, verbose=args.verbose))
+    return 0
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--page", default=QUEUE_PAGE, help="status page handle; use a scratch copy for tests")
+    p.add_argument("--page", default=QUEUE_PAGE, help="mirror page handle; the engine is the authority either way")
     sub = p.add_subparsers(dest="command", required=True)
     show = sub.add_parser("show")
     show.add_argument("program", nargs="?")
     show.add_argument("--json", action="store_true")
     show.add_argument("-v", "--verbose", action="store_true",
-                      help="print the full raw YAML entries including complete notes and holds")
+                      help="print the whole queue page YAML including complete notes and holds")
     sub.add_parser("check")
-    sub.add_parser("normalize", help="one-time conversion of hold: true comments to hold strings")
+    sub.add_parser("normalize", help="a no-op: holds already carry their typed reason in engine.sqlite3")
     for name in ("add", "set", "hold", "lift", "remove", "move"):
         child = sub.add_parser(name)
         child.add_argument("program")
@@ -456,46 +633,58 @@ def parser():
     return p
 
 
+def _verb_programs(args) -> list:
+    """The programs one mutating verb names, for the Conductor fence before anything opens."""
+    if args.command in ("show", "check", "normalize"):
+        return []
+    if args.command == "spike":
+        if args.action == "add":
+            return list(args.programs or [])
+        try:
+            room = _open_room()
+            try:
+                spikes = _items(room.allocator_spikes(active_only=False))
+            finally:
+                room.store.close()
+        except Exception:  # noqa: BLE001 - an unreadable store leaves the fence to the write itself
+            return []
+        row = spikes[args.number - 1] if 0 < args.number <= len(spikes) else None
+        return list((row or {}).get("programs") or ())
+    return [getattr(args, "program", None)]
+
+
 async def run(args):
-    async with WorkflowyHTTP() as wf:
-        _, note = await wf.read_note(args.page)
-        queue = parse_queue(note)
-        for warning in queue["warnings"]:
-            warn(warning)
-        if args.command == "show":
-            entries = [e for e in queue["entries"] if not args.program or e["program"] == args.program]
-            print(json.dumps({**queue, "entries": entries}, ensure_ascii=False, indent=2, default=str) if args.json
-                  else render_show(note, queue, program=args.program, verbose=args.verbose))
-        elif args.command == "check":
-            print("\n".join(await check(wf, queue["entries"])) or "No notes lag a recorded Dan rules session.")
-        elif args.command == "normalize":
-            for raw, data, _ in sections(note, "allocator_queue")[2]:
-                if isinstance(data, dict) and data.get("hold") is True:
-                    entry = next(e for e in queue["entries"] if e["program"] == data["program"])
-                    if entry["hold"]:
-                        require_holds([data.get("program")])
-                        await edit(wf, data["program"], {"hold": entry["hold"]}, page=args.page, stamp_hold=False)
+    require_holds(_verb_programs(args))
+    if args.command == "show":
+        return _show(args)
+    if args.command == "normalize":
+        print("🎛️ allocator queue: every hold already carries its typed reason in engine.sqlite3; nothing to convert.")
+        return 0
+    client, wf = None, None
+    try:
+        client = WorkflowyHTTP()
+        wf = await client.__aenter__()
+    except Exception as error:  # noqa: BLE001 - the typed write commits whether or not the mirror can
+        warn(f"the page mirror is unavailable ({error}); the typed write still commits")
+    try:
+        if args.command == "check":
+            from oc_posture import read_queue_from_room
+            queue, _, error = read_queue_from_room()
+            if error:
+                warn(error)
+            print("\n".join(await check(wf, (queue or {}).get("entries") or []))
+                  or "No notes lag a recorded Dan rules session.")
         elif args.command == "spike":
-            values = {k: v for k, v in vars(args).items() if k in ("from", "pace", "release_by", "why", "on") and v is not None}
+            values = {k: v for k, v in vars(args).items()
+                      if k in ("from", "pace", "release_by", "why", "on") and v is not None}
             if args.action == "add":
                 values["for"] = args.programs
-                values["pace"] = float(values["pace"])
-                require_holds(args.programs)
-            else:
-                spikes = queue.get("spikes") or []
-                held = spikes[args.number - 1] if 0 < args.number <= len(spikes) else None
-                names = (held or {}).get("for")
-                require_holds([names] if isinstance(names, str) else names or [])
             await edit(wf, getattr(args, "number", None), values, page=args.page, key="spikes",
                        remove=args.action == "remove")
         elif args.command == "move":
-            require_holds([args.program])
-            raw = next((raw for raw, data, _ in sections(note, "allocator_queue")[2]
-                        if (data or {}).get("program") == args.program), None)
-            if raw and await edit(wf, args.program, remove=True, page=args.page):
-                await edit(wf, args.program, page=args.page, raw_entry=raw, before=args.before, after=args.after)
+            if await edit(wf, args.program, remove=True, page=args.page):
+                await edit(wf, args.program, page=args.page, before=args.before, after=args.after)
         else:
-            require_holds([args.program])
             changes = {k: v for k, v in vars(args).items()
                        if k in ("words", "care", "note", "release", "unlined") and v is not None}
             if getattr(args, "klass", None) is not None:
@@ -504,9 +693,13 @@ async def run(args):
                 changes.update(hold=args.why, held_at=iso(time.time()))
             if args.command == "lift":
                 changes["hold"] = False
+                changes["why"] = args.why
                 if args.why:
                     print(f"🎛️ {args.program}: {args.why}")
             await edit(wf, args.program, changes, page=args.page, remove=args.command == "remove")
+    finally:
+        if wf is not None:
+            await client.__aexit__(None, None, None)
     return 0
 
 
@@ -514,12 +707,18 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh with a scratch-page override for tests; read-only show (one line per program by default, full YAML for one named program or --verbose), check and targeted entry edits share the posture parser. A Conductor that no longer holds a program the verb names is refused before the edit; reads never ask. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
+#   comment=Run the allocator overlay verbs through oc.sh: read-only show (one line per program by default, the committed row YAML for one named program, the page YAML for --verbose) and check never open a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program the verb names is refused with exit 5 before any store or client opens and writes nothing; reads never ask. Prose flags (words, care, note, why) also take a --X-file PATH, or - for stdin, read literally. Failures warn and never block a lifecycle caller.,
 # ]
 def main(argv=None):
+    args = parser().parse_args(argv)
     try:
-        return asyncio.run(run(parser().parse_args(argv)))
+        return asyncio.run(run(args))
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 1
     except Exception as error:
+        if type(error).__name__ == "ConductorRetiredError":
+            print(str(error), file=sys.stderr)
+            return 5
         warn(f"{error}; no lifecycle event is blocked")
         return 0
 

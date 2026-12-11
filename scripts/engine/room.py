@@ -888,8 +888,6 @@ class Room:
                 if kind == "crunch_overlay":
                     for tier in ("preferred", "acceptable", "last_resort"):
                         entry[tier] = found[tier]
-                    if found["company_facing"]:
-                        entry["company_facing"] = found["company_facing"]
                 else:
                     entry.update({"roles": list(row.get("roles") or []),
                                   "no_chinese": int(row["no_chinese"]), **found})

@@ -7,8 +7,8 @@ a resident process that runs its startup snapshot (the Manager App's Boom bridge
 code until it is restarted. Nothing here is an admission gate: no file, an unreadable file or a line that is not
 there means "as before", and a failed read is an empty policy.
 
-    seat_ladders         role ladders of the seat ladders page [ap:UM3CSW] replaced whole for the crunch
-                         (`ladders`): the boom's seat choice then runs unchanged on them
+    seat_ladders         RETIRED and ignored: the boom's ladder crunches live in engine.sqlite3 as
+                         `crunch_overlay:boom` rows (`oc.sh room allocator ladders`), and `ladders` reads them
     desk_reports_auto    false while a Desk finish starts no automatic report writer (`desk_reports_auto`)
     memory_seats         temporary registered quick-agent choices below the memory user's overlay
     sealed_models        standing, selector and checker choices for the public stateless stopgap
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sys
 
 FILE = Path("config") / "claude-crunch.json"
 SOURCE = "config/claude-crunch.json"
@@ -52,31 +53,75 @@ def policy() -> dict:
 #   id=claude-crunch@ladders,
 #   slice_labels=opc-boom,opc-allocator,
 #   kind=ast,
-#   comment=The seat ladders as the crunch file has them: each role ladder its seat_ladders names loses the page's three tiers and takes the file's, keeping the page ladder's other keys (its company_facing order); every other ladder, and the whole mapping when it names none, is as read.,
+#   comment=The boom's ladders as engine.sqlite3 has them: one read-only Room.allocator_ladders(overlay_scope="boom", resolved=True) supplies every ladder the crunch overlay replaces (its three tiers replace the page's, its company_facing order is preserved from the global ladder), merged over the caller's page mapping so every other ladder is as read; a retired file seat_ladders is one stderr deprecation and is never applied, and an absent or unadmitted store returns the page unchanged.,
 # ]
-def ladders(page: dict | None) -> dict:
-    """The `seat_ladders` mapping with each ladder the crunch file names replaced: its three tiers are the file's
-    (a tier it leaves out is empty), its other keys stay (the company-facing order the no-Chinese rule reads)."""
+def ladders(page: dict | None = None) -> dict:
+    """The page's ladders with the typed `crunch_overlay:boom` ladders applied: each named ladder takes the
+    overlay's three tiers, keeps its own other keys and the engine's company-facing order."""
     page = dict(page or {})
-    overlay = policy().get("seat_ladders")
-    if not isinstance(overlay, dict):
+    settings = policy()
+    if "seat_ladders" in settings:
+        print("⚠️ claude_crunch: config/claude-crunch.json 'seat_ladders' is deprecated and ignored; manage boom "
+              "overlays with `oc.sh room allocator ladders --scope crunch_overlay:boom` (set or remove).",
+              file=sys.stderr)
+    resolved = _boom_ladders()
+    if not resolved:
         return page
-    for name, tiers in overlay.items():
-        clean = {}
-        for tier in TIERS:
-            listed = tiers.get(tier) if isinstance(tiers, dict) else None
-            listed = [listed] if isinstance(listed, str) else listed if isinstance(listed, (list, tuple)) else []
-            clean[tier] = [seat.strip() for seat in listed if isinstance(seat, str) and seat.strip()]
-        if not any(clean.values()):
-            continue   # a line with no seat changes nothing
+    out = dict(page)
+    for name, entry in resolved.items():
+        if not isinstance(entry, dict):
+            continue
         current = page.get(name) if isinstance(page.get(name), dict) else {}
-        page[name] = {**{key: value for key, value in current.items() if key not in TIERS}, **clean}
-    return page
+        merged = {key: value for key, value in current.items() if key not in TIERS}
+        merged.update({tier: list(entry.get(tier) or ()) for tier in TIERS})
+        if entry.get("company_facing"):
+            merged["company_facing"] = list(entry["company_facing"])
+        out[name] = merged
+    return out
+
+
+def _engine_answer(**kwargs) -> dict | None:
+    """One read-only Room.allocator_ladders answer, or None when the engine cannot be read or admitted."""
+    room = None
+    try:
+        from engine.room import Room
+        room = Room.open()
+        return room.allocator_ladders(**kwargs)
+    except Exception:  # noqa: BLE001 - an absent or unadmitted store is the page's answer, never a refusal
+        return None
+    finally:
+        if room is not None:
+            try:
+                room.store.close()
+            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
+                pass
+
+
+def _boom_ladders() -> dict | None:
+    """The resolved boom overlay ladders, or None when engine.sqlite3 holds no enabled crunch_overlay:boom row."""
+    if not _has_boom_overlay():
+        return None
+    answer = _engine_answer(overlay_scope="boom", resolved=True)
+    if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+        return None
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    return data.get("ladders") if isinstance(data.get("ladders"), dict) else {}
+
+
+def _has_boom_overlay() -> bool:
+    """Whether engine.sqlite3 holds any enabled `crunch_overlay:boom` ladder row."""
+    answer = _engine_answer(overlay_scope=None, resolved=False)
+    if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+        return False
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    return any(isinstance(row, dict) and row.get("scope_kind") == "crunch_overlay"
+               and row.get("scope_key") == "boom" and row.get("enabled")
+               for row in data.get("items") or ())
 
 
 def source(as_read: str | None) -> str | None:
-    """The ladders' provenance for a run record: the page's source, then the crunch file when it replaced a ladder."""
-    return f"{as_read or 'no ladder'} · {SOURCE}" if ladders({}) else as_read
+    """The ladders' provenance for a run record: the page's source and, when the typed overlay is in force, its scope."""
+    return f"{as_read or 'engine.sqlite3'} · crunch_overlay:boom" if _has_boom_overlay() else as_read
 
 
 def desk_reports_auto() -> bool:

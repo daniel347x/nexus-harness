@@ -1,17 +1,5 @@
 {
-  "_note": "Dan's Claude-less days, 2026-12-08 to Sunday 2026-12-13 (Plan 1 [ap:Y95RQ2], his go at 12:40 EST): every temporary switch of the crunch, in one committed file. scripts/claude_crunch.py reads it at use time from the newest published main, so a push is live at the next start of every oc.sh caller (the Manager App's Boom bridge and the engine keeper keep their startup snapshot until the Manager restarts them). To end a switch, delete its line; to end the crunch, delete this file. A ladder under seat_ladders replaces that ladder of the seat ladders page [ap:UM3CSW] whole, as moving or deleting its lines there would (a company-facing program keeps the page's own company_facing order): boom_answerers loses its Opus rung, so a question fails with 'No open rung on the boom boom_answerers ladder' while ChatGPT is walled instead of spending Claude (add \"last_resort\": [\"opus55-xhigh\"] to let it fall back); boom_gatherers loses its Grok rung, so the Desk keeps Grok's room and the gatherer goes to GLM 5.4, then the coldest open DeepSeek pool. desk_reports_auto false: a Desk finish still enrolls its run's owed reports but starts no writer, and the bare `oc.sh desk explain` waits; `oc.sh desk explain DR-YYYYMMDD-NNN` still writes.",
-  "seat_ladders": {
-    "boom_answerers": {
-      "preferred": ["sol61-xhigh"],
-      "acceptable": [],
-      "last_resort": []
-    },
-    "boom_gatherers": {
-      "preferred": ["glm54sub-max"],
-      "acceptable": ["ds41opendesign-flash", "ds41ollama-flash", "ds41cmdcode-flash", "ds41go-flash"],
-      "last_resort": []
-    }
-  },
+  "_note": "Dan's Claude-less days, 2026-12-08 to Sunday 2026-12-13 (Plan 1 [ap:Y95RQ2], his go at 12:40 EST): every temporary switch of the crunch, in one committed file. scripts/claude_crunch.py reads it at use time from the newest published main, so a push is live at the next start of every oc.sh caller (the Manager App's Boom bridge and the engine keeper keep their startup snapshot until the Manager restarts them). To end a switch, delete its line; to end the crunch, delete this file. The boom's ladder crunches are not here any more: engine.sqlite3 is the one ladder authority, so a boom overlay is set or removed with `oc.sh room allocator ladders set --scope crunch_overlay:boom <ladder>` and `oc.sh room allocator ladders remove --scope crunch_overlay:boom <ladder>` (a crunch overlay replaces only preferred, acceptable and last_resort and keeps the global company-facing order); a seat_ladders key left in this file is ignored with one deprecation warning. desk_reports_auto false: a Desk finish still enrolls its run's owed reports but starts no writer, and the bare `oc.sh desk explain` waits; `oc.sh desk explain DR-YYYYMMDD-NNN` still writes.",
   "desk_reports_auto": false,
   "memory_seats": {
     "desk": {"agent": "quick-grok47sub-xhigh", "effort": "xhigh"},

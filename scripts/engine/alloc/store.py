@@ -1301,7 +1301,8 @@ class Allocator:
             tx.event("alloc.spike_changed", at=at, subject=key, module="alloc", state=data.get("state", "pending"))
         return data
 
-    def mark_spike_started(self, *, spike_id, first_spend_at=UNSET, now=None, updated_by: str = "oc_posture"):
+    def mark_spike_started(self, *, spike_id, first_spend_at=UNSET, expected_version=UNSET,
+                           now=None, updated_by: str = "oc_posture"):
         """Record the first spend that moves a spike ``pending|late`` → ``started``."""
         at = _at(now)
         _require_admitted(self.store)
@@ -1309,11 +1310,13 @@ class Allocator:
             row = tx.execute("SELECT * FROM alloc_spikes WHERE spike_id=?", (spike_id,)).fetchone()
             if row is None:
                 raise ConflictError("unknown_spike")
+            if expected_version is not UNSET and row["version"] != expected_version:
+                raise ConflictError("stale_spike_version")
             if row["state"] not in ("pending", "late"):
                 return _row_dict(row)
             spent = at if first_spend_at is UNSET else _number(first_spend_at, "first_spend_at")
-            tx.execute("UPDATE alloc_spikes SET state='started', first_spend_at=?, updated_at=?, updated_by=? "
-                       "WHERE spike_id=?", (spent, at, updated_by, spike_id))
+            tx.execute("UPDATE alloc_spikes SET state='started', first_spend_at=?, version=version+1, "
+                       "updated_at=?, updated_by=? WHERE spike_id=?", (spent, at, updated_by, spike_id))
             tx.event("alloc.spike_changed", at=at, subject=spike_id, module="alloc", state="started")
             return _row_dict(tx.execute("SELECT * FROM alloc_spikes WHERE spike_id=?", (spike_id,)).fetchone())
 

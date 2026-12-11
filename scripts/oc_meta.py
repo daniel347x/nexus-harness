@@ -728,14 +728,24 @@ def _blocks_compare(handle) -> dict:
         old = t.pricing_bootstrap(db, [{**run, "block": old_block(run["role"])} for run in runs], {}, until)[
             "tokens_per_hour"]
     try:
-        from engine.meta.feeds import WorkflowyRecords
-        from oc_common import extract_yaml_block
-        note = (WorkflowyRecords().root("[ap:UM3CSW]") or {}).get("note") or ""
-        ladder_roles = sorted((extract_yaml_block(note, "seat_ladders") or {}).get("roles") or {})
+        from engine.room import Room
+        room = None
+        try:
+            room = Room.open()
+            answer = room.allocator_ladders(overlay_scope=None, resolved=True)
+        finally:
+            if room is not None:
+                try:
+                    room.store.close()
+                except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
+                    pass
+        if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+            raise RuntimeError("the typed ladders are unreadable")
+        ladder_roles = sorted(((answer.get("data") or {}).get("roles") or {}))
     except Exception as error:  # noqa: BLE001 — the ladders unread: said, and the rest still compared
         ladder_roles, unread = [], f"{type(error).__name__}: {error}"
     else:
-        unread = None if ladder_roles else "no roles read from SEAT LADDERS [ap:UM3CSW]"
+        unread = None if ladder_roles else "no roles read from engine.sqlite3"
 
     def priced(role, profiles, block_of):   # oc_allocator_price._list_rate's profile for a missing cell
         key = role if profiles.get(role) else _role(role)

@@ -4,15 +4,15 @@
     oc.sh posture                              # family table, login proposals, per-program spend, drift
     oc.sh posture --json                       # the same, for the allocator agent and the forklift
     oc.sh posture --at 2026-11-18T05:00:19Z    # replay a past moment: nothing after it is read
-    oc.sh posture --queue-file PATH            # the status page from a saved note (tests, replays; - for stdin)
+    oc.sh posture --queue-file PATH            # a saved normalized queue as JSON (tests, replays; - for stdin)
 
 Per subscription family (the posture design A4 [ap:XGR7BU] §4): each login's used %, its line to the
 95% aim, its 1 h and 6 h burn (never across a reset); the family's line (Claude's less Dan's buffer of
 10 points a day), a planned spike's lowered line, the ratio and the band: cold < 0.7 · on line 0.7–1.3
 · hot > 1.3 · wall. Per program: six-hour spend by family and by role group (contract W1), `landed`
 beside a group with no call in 15 minutes. Logins: A4 §5d's sort, as a proposal. Drift between the
-status page [ap:153CP4] and what the machines see. No account or allocator state is changed;
-the local Neon reader may update its scalar-only file cache.
+committed queue in engine.sqlite3 and what the machines see. No account or allocator policy is changed; a
+live first spend durably marks its spike started, and the local Neon reader may update its scalar-only file cache.
 
 Points are percent points of one login's meter. A program's points are the meter's measured burn
 shared out by the program's API-dollar share of that family's calls in the same six hours.
@@ -20,7 +20,6 @@ shared out by the program's API-dollar share of that family's calls in the same 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import math
 import os
@@ -115,128 +114,116 @@ def r2(value):
     return None if value is None else round(float(value), 2)
 
 
-# ----------------------------------------------------------------------------- the status page
+# ----------------------------------------------------------------------------- the typed queue
 
-def queue_fence(note: str) -> str | None:
-    """The raw ```yaml fence that holds `allocator_queue:` (its comments carry `hold: true` reasons)."""
-    for fence in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", flags=re.S):
-        if re.search(r"^\s*allocator_queue\s*:", fence, flags=re.M):
-            return fence
-    return None
+def _alloc_items(answer) -> list[dict]:
+    """One Room answer's rows, or nothing when the read itself is in doubt (the caller names the warning)."""
+    if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+        return []
+    data = answer.get("data") if isinstance(answer.get("data"), dict) else {}
+    items = data.get("items") or answer.get("items") or []
+    return [row for row in items if isinstance(row, dict)]
 
 
-def hold_comments(fence: str | None) -> dict[str, str]:
-    """program → the comment on its `hold:` line, for `hold: true  # why`."""
-    found: dict[str, str] = {}
-    current = None
-    for line in (fence or "").splitlines():
-        program = re.match(r"^\s*-\s*program\s*:\s*[\"']?([^\"'#\s]+)", line)
-        if program:
-            current = program.group(1)
-            continue
-        hold = re.match(r"^\s*hold\s*:[^#]*#\s*(.+?)\s*$", line)
-        if hold and current:
-            found[current] = hold.group(1)
-    return found
+def _answer_error(answer) -> str | None:
+    """The one line a failed Room answer carries, for a warning that never becomes an error."""
+    if not isinstance(answer, dict):
+        return "no answer"
+    error = answer.get("error")
+    if isinstance(error, dict):
+        return str(error.get("message") or error.get("code") or "") or None
+    return str(error) if error else None
+
+
+def _release_text(hold: dict | None) -> str | None:
+    """A typed hold's one-line release reading: resume · dan · sealed <blockers> · at <ISO>."""
+    if not hold:
+        return None
+    kind = hold.get("release_kind") or "resume"
+    if kind == "manual":
+        return "dan"
+    if kind == "sealed":
+        return " ".join(["sealed", *(str(b) for b in hold.get("blockers") or ())])
+    if kind == "at":
+        return f"at {iso(hold.get('release_at'))}"
+    return str(kind)
 
 
 # @beacon[
-#   id=oc-posture@parse_queue,
-#   slice_labels=opc-allocator,
+#   id=oc-posture@read_queue_from_room,
+#   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Reads Dan's status-page overlay (`allocator_queue/2`) into ranked entries — words, class, care, hold and its reason, release, held_at, unlined — plus `spikes`, reading past unknown fields and naming every malformed row; an unreadable fence is one warning and an empty overlay, never an error.,
+#   comment=Reads the committed allocator queue, its active holds and its spikes from one Room.open() reader (engine.sqlite3 behind Store.reader, never a Workflowy page), normalizes every typed row into the entry and spike shapes the posture joins use (program, queue_key, words, class, care, note, unlined, held, hold, held_at, release_kind, owner_kind, release_at, blockers, release text; spike_id, version, label, starts_at, from, release_by, pace, state, first_spend_at, programs, for, families, on), and returns (queue, source, why not) with an unreadable or unadmitted store reported as one warning rather than an error.,
 # ]
-def parse_queue(note: str) -> dict:
-    """The status page (A4 §3, `allocator-queue/2`), tolerant: string or `hold: true # why`, `note`,
-    `class: ordinary` (important), and `spikes:` in the same fence or a separate one."""
-    from oc_common import extract_yaml_block
-    warnings: list[str] = []
-    block = {}
-    candidates = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)
-    for candidate in candidates or [note or ""]:
-        parsed = extract_yaml_block(candidate, "allocator_queue") or {}
-        if not parsed and "allocator_queue:" in candidate:
-            # A fence body is bare YAML, while the shared reader's bare-block
-            # fallback intentionally accepts only indented children.
-            import yaml
-            try:
-                parsed = yaml.safe_load(candidate)
-            except yaml.YAMLError:
-                parsed = None
-        if isinstance(parsed, dict) and "allocator_queue" in parsed:
-            if isinstance(parsed["allocator_queue"], list) or parsed["allocator_queue"] is None:
-                block = parsed
-                break
-            warnings.append("allocator_queue is not a list; reading the next fence")
-    if not block and queue_fence(note or ""):
-        warnings.append("allocator_queue YAML was not readable; continuing without an overlay")
-    raw = block.get("allocator_queue") or []
-    if not isinstance(raw, list):
-        warnings.append("allocator_queue is not a list; read as empty")
-        raw = []
-    spikes = block.get("spikes")
-    if spikes is None:
-        spikes = (extract_yaml_block(note or "", "spikes") or {}).get("spikes")
-    if spikes is None:
-        spikes = []
-    if not isinstance(spikes, list):
-        warnings.append("spikes is not a list; read as empty")
-        spikes = []
-    comments = hold_comments(queue_fence(note or ""))
-    entries = []
-    for rank, item in enumerate(raw, start=1):
-        if not isinstance(item, dict) or not item.get("program"):
-            warnings.append(f"entry {rank} has no program; skipped")
-            continue
-        program = str(item["program"]).strip()
-        klass = str(item.get("class") or "important").strip().lower()
-        if klass == "ordinary":
-            klass = "important"
-        if klass not in ("critical", "important", "background"):
-            warnings.append(f"{program}: class {klass!r} read as important")
-            klass = "important"
-        hold = item.get("hold")
-        if isinstance(hold, str) and hold.strip():
-            held, reason = True, hold.strip()
-        elif hold is True:
-            held, reason = True, comments.get(program)
-        elif hold and not isinstance(hold, bool):
-            held, reason = True, str(hold)
-            warnings.append(f"{program}: unexpected hold form, retained as held")
-        else:
-            held, reason = False, None
-        unknown = set(item) - {"program", "words", "class", "care", "hold", "note", "release", "unlined", "held_at"}
-        if unknown:
-            warnings.append(f"{program}: reading past additional fields: {', '.join(sorted(map(str, unknown)))}")
-        entries.append({**item, "rank": rank, "program": program, "words": str(item.get("words") or program).strip(),
-                        "class": klass, "care": str(item.get("care") or "flexible").strip().lower(),
-                        "held": held, "hold": reason, "note": item.get("note"),
-                        "release": str(item.get("release") or "resume"), "unlined": item.get("unlined") is True})
-    return {"entries": entries, "spikes": [s for s in spikes if isinstance(s, dict)], "warnings": warnings}
-
-
-async def _read_page(handle: str) -> str:
-    from oc_common import Workflowy
-    async with Workflowy() as wf:
-        _, note = await wf.read_note(handle)
-    return note
-
-
-def read_queue_note(args) -> tuple[str | None, str, str | None]:
-    """(note, source, error): a saved note, the live page, or nothing."""
-    if args.no_queue:
-        return None, "none", None
-    if args.queue_file:
-        from oc_common import read_text_source
-        try:
-            return read_text_source(args.queue_file, strip=False, allow_empty=True), args.queue_file, None
-        except (OSError, UnicodeError, SystemExit) as error:
-            return None, args.queue_file, f"status page unreadable: {' '.join(str(error).split())[:200]}"
+def read_queue_from_room() -> tuple[dict | None, str, str | None]:
+    """The committed queue from `engine.sqlite3` behind Room; (queue, source, why it could not be read)."""
+    source = "engine.sqlite3"
     try:
-        return asyncio.run(_read_page(args.queue)), args.queue, None
-    except Exception as exc:  # noqa: BLE001 - a missing page is reported, never fatal
-        return None, args.queue, f"status page unreadable: {' '.join(str(exc).split())[:200]}"
+        from engine.room import Room
+        room = Room.open()
+    except Exception as exc:  # noqa: BLE001 - an absent or unreadable store is one warning, never fatal
+        return None, source, f"allocator queue unreadable: {' '.join(str(exc).split())[:200]}"
+    try:
+        queue = room.allocator_queue()
+        holds = room.allocator_holds(active_only=True)
+        spikes = room.allocator_spikes(active_only=False)
+    except Exception as exc:  # noqa: BLE001 - the posture reading continues without an overlay
+        return None, source, f"allocator queue unreadable: {' '.join(str(exc).split())[:200]}"
+    finally:
+        try:
+            room.store.close()
+        except Exception:  # noqa: BLE001 - a reader that is already gone closes nothing
+            pass
+    for answer in (queue, holds, spikes):
+        if not isinstance(answer, dict) or answer.get("error") or answer.get("ok") is False:
+            return None, source, (f"allocator queue unreadable: {_answer_error(answer)}"
+                                  if _answer_error(answer) else "allocator queue unreadable: unknown coverage")
+    active = {row.get("program") or row.get("queue_key"): row for row in _alloc_items(holds)}
+    entries = []
+    for rank, row in enumerate(_alloc_items(queue), start=1):
+        hold = active.get(row.get("program")) or active.get(row.get("queue_key")) or None
+        blockers = [str(b) for b in (hold or {}).get("blockers") or ()]
+        entries.append({**row, "rank": rank,
+                        "program": row.get("program") or row.get("queue_key"),
+                        "queue_key": row.get("queue_key"),
+                        "words": str(row.get("words") or ""),
+                        "class": row.get("class") or "important",
+                        "care": row.get("care") or "flexible",
+                        "note": row.get("note"),
+                        "unlined": bool(row.get("unlined")),
+                        "held": hold is not None,
+                        "hold": (hold or {}).get("reason_text"),
+                        "held_at": (hold or {}).get("held_at"),
+                        "release_kind": (hold or {}).get("release_kind"),
+                        "owner_kind": (hold or {}).get("owner_kind"),
+                        "release_at": (hold or {}).get("release_at"),
+                        "blockers": blockers,
+                        "blocker_programs": blockers,
+                        "release": _release_text(hold)})
+    spike_rows = [{**row, "for": list(row.get("programs") or ()),
+                   "from": iso(row.get("starts_at")), "why": row.get("note"),
+                   "on": list(row.get("families") or ())} for row in _alloc_items(spikes)]
+    return {"entries": entries, "spikes": spike_rows, "warnings": []}, source, None
 
+
+def _queue_from_json(path: str) -> tuple[dict | None, str, str | None]:
+    """A saved normalized queue for a replay or a test: JSON only, never the retired page grammar."""
+    from oc_common import read_text_source
+    try:
+        text = read_text_source(path, strip=False, allow_empty=True)
+    except (OSError, UnicodeError, SystemExit) as exc:
+        return None, path, f"status page unreadable: {' '.join(str(exc).split())[:200]}"
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        return None, path, f"status page is not JSON: {' '.join(str(exc).split())[:200]}"
+    if not isinstance(data, dict):
+        return None, path, "status page is not a JSON object"
+    entries = data.get("entries") if isinstance(data.get("entries"), list) else []
+    spikes = data.get("spikes") if isinstance(data.get("spikes"), list) else []
+    return ({"entries": [row for row in entries if isinstance(row, dict)],
+             "spikes": [row for row in spikes if isinstance(row, dict)],
+             "warnings": [str(w) for w in data.get("warnings") or ()]}, path, None)
 
 # ----------------------------------------------------------------------------- spikes
 
@@ -244,13 +231,15 @@ def read_queue_note(args) -> tuple[str | None, str, str | None]:
 #   id=oc-posture@spike_state,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=One planned spike's state at the moment (A4 §6): started once a `for` program spends after `from` minus two hours; expired at `release_by` with no such spend; late past `from`; pending before it. Pending and late hold the lowered line.,
+#   comment=One planned spike's state at the moment (A4 §6) from its typed times: started once a `for` program spends (durably recorded), expired at release_by with no such spend, late past starts_at, pending before it. Pending and late hold the lowered line, and both typed epoch seconds and the retired page text are read.,
 # ]
 def spike_state(spike: dict, now: float, first_spend: float | None) -> str:
     """pending · late · started · expired, from the spike's times and its programs' first spend after
     `from` minus two hours (``first_spend``: None when none of them has spent since)."""
-    start = parse_moment(spike.get("from"))
-    release = parse_moment(spike.get("release_by"))
+    start = spike.get("starts_at") if spike.get("starts_at") is not None else parse_moment(spike.get("from"))
+    release = spike.get("release_by")
+    if not isinstance(release, (int, float)) or isinstance(release, bool):
+        release = parse_moment(release)
     if first_spend is not None:
         return "started"
     if release is not None and now >= release:
@@ -264,7 +253,7 @@ def spike_state(spike: dict, now: float, first_spend: float | None) -> str:
 #   id=oc-posture@spike_factor,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The share of a login's line a spike in force leaves for now: its pace when the login's family is covered (its `on` list, else every family) and its reset falls after `from`; 1 (the full line) when it resets before `from`, since that room expires anyway.,
+#   comment=The share of a login's line a spike in force leaves for now: its pace when the login's family is covered (its typed families, an empty set meaning every family) and its reset falls after its typed starts_at; 1 (the full line) when it resets before the start, since that room expires anyway.,
 # ]
 def spike_factor(family: str, resets_at: float | None, spikes: list[dict]) -> float:
     """The lowest `pace` among spikes in force that cover this login, else 1.0."""
@@ -272,10 +261,10 @@ def spike_factor(family: str, resets_at: float | None, spikes: list[dict]) -> fl
     for spike in spikes:
         if spike.get("state") not in ("pending", "late"):
             continue
-        covered = spike.get("on")
+        covered = spike.get("families") if "families" in spike else spike.get("on")
         if covered and family not in [str(f).strip().lower() for f in covered]:
             continue
-        start = parse_moment(spike.get("from"))
+        start = spike.get("starts_at") if spike.get("starts_at") is not None else parse_moment(spike.get("from"))
         if start is None or resets_at is None or resets_at <= start:
             continue
         try:
@@ -906,11 +895,37 @@ def propose_logins(logins: list[dict], selected: dict, *, now: float, aim: float
     return proposals
 
 
+def _mark_spikes_started(rows: list[tuple[dict, float]], now: float) -> None:
+    """Record each observed first spend durably, with its version witness; a refused write is never fatal."""
+    try:
+        from engine.alloc import UNSET, Allocator
+        from engine.store import Store
+        store = Store.open()
+    except Exception:  # noqa: BLE001 - an unadmitted or absent store leaves the reading advisory
+        return
+    try:
+        writer = Allocator(store)
+        for raw, first in rows:
+            try:
+                writer.mark_spike_started(spike_id=str(raw["spike_id"]), first_spend_at=first,
+                                          expected_version=raw.get("version", UNSET), now=now,
+                                          updated_by="oc_posture")
+            except Exception:  # noqa: BLE001 - a stale or unknown spike never fails the posture
+                continue
+    except Exception:  # noqa: BLE001 - the writer's own setup failure is the same advisory outcome
+        return
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001 - an already-closed store closes nothing
+            pass
+
+
 # @beacon[
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=Join quota burn bands and login proposals with Room execution truth; recent calls remain accounting evidence rather than running and paused programs never work by inference. Preserve the existing burn math and separate named or unattributed Neon evidence; unknown usage is never zero or cold.,
+#   comment=Join quota burn bands and login proposals with Room execution truth; recent calls remain accounting evidence rather than running and paused programs never work by inference. Spikes are read from their typed programs/starts_at/families and a live first spend is durably recorded with its version witness; missing dates and unknown forms stay visible, and unknown usage is never zero or cold.,
 # ]
 def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_source: str,
                   queue_error: str | None, view: dict | None, view_error: str | None,
@@ -931,18 +946,28 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
         warnings.append(view_error)
 
     spikes = []
+    started = []
     for raw in queue["spikes"]:
-        names = raw.get("for") or []
+        names = raw.get("programs") or raw.get("for") or []
         names = names if isinstance(names, list) else [names]
         handles = [str(n) if str(n).startswith("[ap:") else by_words.get(str(n).strip().lower()) for n in names]
-        start = parse_moment(raw.get("from"))
+        start = raw.get("starts_at") if raw.get("starts_at") is not None else parse_moment(raw.get("from"))
         first = (first_spend_after(conn, [h for h in handles if h], start - SPIKE_EARLY, until)
                  if start is not None else None)
-        spike = {"for": names, "programs": handles, "from": raw.get("from"), "pace": raw.get("pace"),
-                 "release_by": raw.get("release_by"), "why": raw.get("why"), "on": raw.get("on"),
+        spike = {"for": names, "programs": handles, "from": raw.get("from"), "starts_at": start,
+                 "pace": raw.get("pace"), "release_by": raw.get("release_by"),
+                 "why": raw.get("why") if raw.get("why") is not None else raw.get("note"),
+                 "on": raw.get("on"),
+                 "families": raw.get("families") if "families" in raw else raw.get("on"),
                  "first_spend": iso(first)}
         spike["state"] = spike_state(spike, now, first)
+        if spike["state"] != "started" and raw.get("state") == "started":
+            spike["state"] = "started"   # a durable first spend stays started whatever the window now holds
         spikes.append(spike)
+        if first is not None and raw.get("spike_id") and raw.get("state") in ("pending", "late"):
+            started.append((raw, first))
+    if started and not replay:
+        _mark_spikes_started(started, now)
 
     logins, balances = read_logins(conn, now, until, aim, db_path)
     native_readings = None if replay else subscription_readings("neon", renew="never")
@@ -1070,7 +1095,7 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
                 drift.append(f"{words}: no calls for 24 h and no hold: finished? hold it or remove it")
             if program["held"] and not program["hold"]:
                 drift.append(f"{words}: a hold with no reason")
-            for blocker in re.findall(r"\[ap:[A-Z0-9]+\]", str(program.get("hold") or "")):
+            for blocker in program.get("blockers") or program.get("blocker_programs") or ():
                 if blocker in seals and blocker != handle:
                     drift.append(f"{words}: its hold names {blocker}, now sealed: is the hold's reason met?")
         elif program["running"] and program["kind"] == "full" and not program["sealed"]:
@@ -1110,29 +1135,52 @@ def build_posture(conn, *, now: float, replay: bool, queue: dict | None, queue_s
 #   id=oc-posture@hold_release,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=Report only the hold's named release evidence: a card resume in a later whole second than held_at, the named blocker sealed, or the stated clock reached. Missing legacy dates and unknown forms remain visible with the command that clears them; running alone proves no resume.,
+#   comment=Report only the hold's named release evidence from its typed release_kind: a card resume in a later whole second than held_at, every normalized blocker sealed, or the stated clock reached; a manual hold is Dan's alone. Prose is never parsed for program handles, missing legacy dates and unknown forms stay visible with the command that clears them, and running alone proves no resume.,
 # ]
 def hold_release(entry, card, seals, now):
     """Only the named event releases a hold; running is never resume evidence. Both moments compare in whole
     seconds, so a hold re-dated after the card's stamp (a keep-hold resume) never reads as released by it."""
     if not entry.get("held"):
         return False, None
-    release = entry.get("release") or "resume"
+    release = entry.get("release")
+    kind = entry.get("release_kind")
+    if kind is None:
+        text = str(release if release is not None else "resume").strip()
+        kind = ("resume" if text in ("", "resume") else
+                "manual" if text in ("dan", "manual") else
+                "sealed" if text.startswith("sealed ") else
+                "at" if text.startswith("at ") else "unknown")
     try:
-        if release == "resume":
-            held_at = parse_moment(entry.get("held_at"))
+        if kind == "resume":
+            held_at = entry.get("held_at")
+            if not isinstance(held_at, (int, float)) or isinstance(held_at, bool):
+                held_at = parse_moment(held_at)
+            else:
+                held_at = float(held_at)
             if held_at is None:
                 return False, "no held_at: lifted by the next resume, or allocator_queue lift"
-            resumed = float(card.get("resumed_at") or 0)
+            resumed = float((card or {}).get("resumed_at") or 0)
             return math.floor(resumed) > math.floor(held_at), "resume must be later than held_at"
-        if release == "dan":
+        if kind == "manual":
             return False, "Dan lifts this hold with allocator_queue lift"
-        if release.startswith("sealed "):
-            blocker = release[7:].strip()
-            return blocker in seals, f"waiting for {blocker} to be sealed"
-        if release.startswith("at "):
-            moment = parse_moment(release[3:])
-            return moment is not None and now >= moment, f"release at {release[3:]}"
+        if kind == "sealed":
+            blockers = entry.get("blockers")
+            if not blockers:
+                blockers = entry.get("blocker_programs")
+            if not blockers and isinstance(release, str) and release.startswith("sealed "):
+                blockers = [token for token in release[7:].split() if token]
+            blockers = [str(b).strip() for b in blockers or () if str(b).strip()]
+            if not blockers:
+                return False, "a sealed hold with no named blocker; allocator_queue lift"
+            waiting = [b for b in blockers if b not in seals]
+            return not waiting, f"waiting for {', '.join(waiting or blockers)} to be sealed"
+        if kind == "at":
+            moment = entry.get("release_at")
+            if not isinstance(moment, (int, float)) or isinstance(moment, bool):
+                text = str(release or "")
+                moment = parse_moment(text[3:]) if text.startswith("at ") else None
+            return (moment is not None and now >= moment,
+                    f"release at {iso(moment) if moment is not None else release}")
     except (ValueError, TypeError):
         return False, f"unreadable release or held_at: {release}; next resume or allocator_queue lift"
     return False, f"unknown release {release!r}; allocator_queue lift"
@@ -1355,7 +1403,7 @@ def render(report: dict, *, show_all: bool = False) -> str:
 #   id=oc-posture@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Read measured posture with current cards and positively observed live busy sessions, never aggregate view counts, plus hold releases and runaway contributors. Default text keeps every running, governed and held program plus the top 15 six-hour burners and caps quiet/low-burn rows via oc_common.cap_line (--all prints the full list). Keep separate monthly and annual login evidence; replay imports none of today's cards bindings sign-ins or liveness.,
+#   comment=Read measured posture with current cards and positively observed live busy sessions, never aggregate view counts, plus hold releases and runaway contributors. The queue, its holds and its spikes come from engine.sqlite3 behind Room (a saved JSON queue is for replay and tests only). Default text keeps every running, governed and held program plus the top 15 six-hour burners and caps quiet/low-burn rows via oc_common.cap_line (--all prints the full list). Keep separate monthly and annual login evidence; replay imports none of today's cards bindings sign-ins or liveness.,
 # ]
 def main(argv=None) -> int:
     """Read one ledger snapshot with live session evidence, or replay calls without live reads."""
@@ -1366,7 +1414,7 @@ def main(argv=None) -> int:
     parser.add_argument("--at", help="replay this past UTC moment (ISO); nothing after it is read")
     parser.add_argument("--db", default=str(quota.default_db()), help="the usage database")
     parser.add_argument("--queue", default=QUEUE_PAGE, help="the status page handle")
-    parser.add_argument("--queue-file", help="read the status page note from this file instead")
+    parser.add_argument("--queue-file", help="read a saved JSON queue from this file instead")
     parser.add_argument("--no-queue", action="store_true", help="read no status page")
     parser.add_argument("--no-view", action="store_true", help="skip live session inventory (liveness from calls only)")
     parser.add_argument("--aim", type=float, default=AIM, help="percent each login aims for at its reset")
@@ -1382,8 +1430,9 @@ def main(argv=None) -> int:
     except ValueError as exc:
         print(f"oc.sh posture: {exc}", file=sys.stderr)
         return 2
-    note, source, error = read_queue_note(args)
-    queue = parse_queue(note) if note is not None else None
+    note, source, error = (_queue_from_json(args.queue_file) if args.queue_file else
+                           (None, "none", None) if args.no_queue else read_queue_from_room())
+    queue = note
     view, view_error = ({}, None) if (replay or args.no_view) else read_view()
     path = Path(args.db).expanduser().resolve()
     if not path.exists():
