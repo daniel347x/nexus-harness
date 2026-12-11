@@ -67,6 +67,19 @@ def drain_sessions(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[
         cursor = ans["next_cursor"]
 
 
+def drain_programs(room: Room, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
+    """Read every program page, discarding partial results on failure."""
+    items, cursor = [], None
+    while True:
+        ans = room.programs(limit=page_size, cursor=cursor, **kwargs)
+        if not drain_ok(ans):
+            return [], ans
+        items.extend(ans["items"])
+        if not ans.get("has_more") or not ans.get("next_cursor"):
+            return items, ans
+        cursor = ans["next_cursor"]
+
+
 def drain_socket(room: Room, handle: str, *, page_size: int = 200, **kwargs) -> tuple[list[dict], dict | None]:
     """Read every socket member page, discarding partial results on failure."""
     items, cursor = [], None

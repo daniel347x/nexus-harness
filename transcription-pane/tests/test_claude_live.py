@@ -1454,19 +1454,18 @@ class ConsumerParityTests(unittest.TestCase):
         self.assertIn(EX, touched)
         self.assertEqual(held.evidence[EX]['lifecycle']['state'], 'ended')
 
-    def test_room_sessions_reads_only_the_local_index(self):
+    def test_room_sessions_reads_only_the_local_index_in_one_batched_read(self):
         from engine.room import Room
         from types import SimpleNamespace
         calls = []
         closed = []
-        def session(sid, **kwargs):
-            calls.append((sid, kwargs))
-            self.assertEqual(kwargs, {'index_only': True})
-            return {'data': {'phase': 'unknown'}}
-        room = SimpleNamespace(session=session, store=SimpleNamespace(close=lambda: closed.append(True)))
+        def sessions_by_id(ids):
+            calls.append(list(ids))
+            return {sid: {'phase': 'unknown'} for sid in ids}
+        room = SimpleNamespace(sessions_by_id=sessions_by_id, store=SimpleNamespace(close=lambda: closed.append(True)))
         with patch.object(Room, 'open', return_value=room):
             self.assertEqual(claude_live.room_sessions([EX, EX]), {EX: {'phase': 'unknown'}})
-        self.assertEqual(calls, [(EX, {'index_only': True})])
+        self.assertEqual(calls, [[EX]])
         self.assertEqual(closed, [True])
 
     def test_snapshot_order_uses_projected_turns_not_raw_busy_fields(self):
