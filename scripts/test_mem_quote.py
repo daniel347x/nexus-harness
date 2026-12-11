@@ -24,7 +24,7 @@ def add_turn(index, key, *, session="Manager-Session-350", ts=BASE, paragraphs, 
         chunks.append({"text": text, "class": (classes[i] if classes else "said")})
     doc = {"key": key, "level": 1, "author": "dan", "kind": "turn", "session": session,
            "event_ts": ts, "title": None, "program": None, "ap": None, "path": None,
-           "state": None, "meta_json": {}}
+           "meta_json": {}}
     assert index.upsert_doc(doc, chunks) is True
     index.commit()
 

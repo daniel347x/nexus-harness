@@ -32,14 +32,16 @@ def add(db, key="h:old#words", level=1, text="No shadow. Just bring it live.", *
 
 
 def legacy(path):
-    """A pre-M1 file, not a current schema pretending to be the old encoding."""
+    """A pre-M1 file: schema v3 metadata, but unconverted reclaim, plain FTS and f16 vectors."""
     db = sqlite3.connect(path)
     db.executescript(store.SCHEMA)
     db.execute(store.EMBED_SCHEMA)
     for level in range(1, 7):
         db.execute(f"""CREATE VIRTUAL TABLE fts_l{level} USING fts5(
             text, heading, title, tokenize='unicode61 remove_diacritics 2')""")
-    store.set_meta(db, "schema_version", "1")
+    db.execute("INSERT INTO index_manifest(id,schema_version,vector_encoding,vec_generation,"
+               "embed_mode,updated_ts) VALUES(1,3,'f16',0,'not built yet',0)")
+    db.execute("PRAGMA user_version=3")
     db.commit()
     db.close()
     return store.open_index(path)
@@ -54,7 +56,7 @@ def test_fresh_schema_is_incremental_and_keeps_text_only_in_chunks(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
     for level in range(1, 7):
-        hit = add(db, key=f"level:{level}", level=level)
+        hit = add(db, key=f"nx:level-{level}", level=level)
         sql = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (f"fts_l{level}",)).fetchone()[0]
         assert "content=" in sql and "content_rowid=" in sql
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (
@@ -98,7 +100,8 @@ def test_legacy_open_and_ingest_do_not_launch_a_conversion(tmp_path):
     assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
     assert db.execute("SELECT length(v) FROM vec").fetchone()[0] == 4096
     assert db.execute("SELECT 1 FROM sqlite_master WHERE name='fts_l1_content'").fetchone()
-    assert store.get_meta(db, "schema_version") == "1"
+    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert store.get_manifest(db)["vector_encoding"] == "f16"
     assert l1(db)["1"]
     assert oc_mem.status_data(db, settings(tmp_path))["levels"]["1"]["vectors"] == 1
     # The explicit conversion entry exists, but ordinary open never calls it.
@@ -198,7 +201,7 @@ def test_delete_returns_pages_without_a_whole_file_vacuum(tmp_path):
 def old_fixture(path):
     db = legacy(path)
     for level in range(1, 7):
-        hit = add(db, key=f"level:{level}", level=level)
+        hit = add(db, key=f"nx:level-{level}", level=level)
         vector = np.zeros(embed.DIMENSIONS, dtype="<f2")
         vector[level] = 1
         db.execute("INSERT INTO vec(chunk_id,space,model,v,page_sha) VALUES(?,?,?,?,?)",

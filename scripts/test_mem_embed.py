@@ -140,7 +140,7 @@ def test_probe_switches_to_flat(db):
                 raise embed.EmbeddingError("400", status=400, input_rejected=True)
             return super().embed(pages, **kwargs)
     result = embed.probe_client(db, Flat())
-    assert result["mode"] == store.get_meta(db, "embed_mode") == "flat"
+    assert result["mode"] == store.get_manifest(db)["embed_mode"] == "flat"
     assert result["dimensions"] == 2048 and "400" in result["reason"]
     rows = add(db)
     pages = list(embed.document_pages(db, rows[0]["doc_id"], {rows[1]["chunk_id"]}, {}, "flat"))
@@ -160,8 +160,8 @@ def test_context_sent_not_stored_and_resumable(db, cfg, monkeypatch, context_row
     assert result["chunks"] == 1 and result["remaining_selected"] == 0
     assert ("Opening context" in client.calls[1][0][0]) == context_rows
     assert [r[0] for r in db.execute("SELECT chunk_id FROM vec")] == [rows[1]["chunk_id"]]
-    assert int(store.get_meta(db, "vec_generation")) == 1
-    assert json.loads(store.get_meta(db, "last_embed"))["chunks"] == 1
+    assert int(store.get_manifest(db)["vec_generation"]) == 1
+    assert json.loads(store.get_manifest(db)["last_embed_json"])["chunks"] == 1
     again = embed.embed_pending(args(db), cfg)
     assert again["chunks"] == 0 and again["selected"] == 0 and len(client.calls) == 2
 
@@ -226,10 +226,10 @@ def test_retries_then_pending_and_no_key_anywhere(db, cfg, monkeypatch, capsys):
     output = capsys.readouterr()
     log = (Path(cfg["state_dir"]) / "ingest.log").read_text()
     assert SENTINEL not in output.out + output.err + log + str(caught.value)
-    result = json.loads(store.get_meta(db, "last_embed"))
+    result = json.loads(store.get_manifest(db)["last_embed_json"])
     assert result["failed_requests"] == 1 and result["remaining_selected"] == 2
     assert db.execute("SELECT count(*) FROM vec").fetchone()[0] == 0
-    assert SENTINEL not in json.dumps(result) + str(list(db.execute("SELECT * FROM meta")))
+    assert SENTINEL not in json.dumps(result) + str(list(db.execute("SELECT * FROM index_manifest")))
 
 
 @pytest.mark.parametrize("status", [400, 500, 503])
@@ -322,7 +322,7 @@ def put(db, cid, axis=0, model=embed.MODEL):
     vector[axis] = 1
     db.execute("INSERT OR REPLACE INTO vec(chunk_id,space,model,v) VALUES(?,?,?,?)",
                (cid, embed.SPACE, model, vector.tobytes()))
-    store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+    store.bump_vec_generation(db)
     db.commit()
     return vector
 
@@ -370,7 +370,7 @@ def test_bad_cache_rebuild_and_bad_stored_vector_fail_open(db, cfg, monkeypatch)
     vectors.cache_paths(cfg, 1)[0].write_bytes(b"broken")
     assert vectors.source(db, ["shadow"], [1], cfg=cfg)["lists"]
     db.execute("UPDATE vec SET v=?", (b"broken",))
-    store.set_meta(db, "vec_generation", 10)
+    store.update_manifest(db, vec_generation=10)
     db.commit()
     result = vectors.source(db, ["shadow"], [1], cfg=cfg)
     assert not result["lists"] and "meaning vectors unavailable" in result["reason"]
@@ -410,7 +410,7 @@ def test_query_failure_keyword_only_footer_contains_no_key(db, cfg, monkeypatch,
     text, wire = search.render_text(answer), search.render_json(answer)
     assert answer["levels"]["1"] and "keyword only" in text
     assert str(status or "RuntimeError") in answer["footer"]["meaning_reason"]
-    assert SENTINEL not in text + wire + str(list(db.execute("SELECT * FROM meta")))
+    assert SENTINEL not in text + wire + str(list(db.execute("SELECT * FROM index_manifest")))
     assert SENTINEL not in capsys.readouterr().out
     assert delays == []  # One hosted query call, not document-fill retry delays.
 
@@ -615,7 +615,7 @@ def test_equal_width_does_not_make_query_or_cache_spaces_compatible(db, cfg, mon
     assert metadata["space"] == embed.SPACE and metadata["dimensions"] == 2048
     metadata["space"] = "another-model-2048"
     paths[2].write_text(json.dumps(metadata))
-    assert vectors.load_matrix(paths, store.get_meta(db, "vec_generation"),
+    assert vectors.load_matrix(paths, store.get_manifest(db)["vec_generation"],
                                vectors.database_identity(db)) is None
     assert vectors.level_matrix(db, 1, cfg)[0].shape == (1, 1024)
     assert json.loads(paths[2].read_text())["space"] == embed.SPACE
@@ -650,9 +650,9 @@ def test_rebuild_and_retirement_commands_preserve_sources_and_active_vectors(db,
     monkeypatch.setattr(embed, "make_client", never)
     monkeypatch.setattr(oc_mem.config, "load", lambda: cfg)
     assert oc_mem.main(["embed", "--rebuild-cache", "--json"]) == 0
-    assert json.loads(store.get_meta(db, "last_embed"))["matrix_rows"]["1"] == 1
+    assert json.loads(store.get_manifest(db)["last_embed_json"])["matrix_rows"]["1"] == 1
     assert oc_mem.main(["embed", "--retire-space", "pplx-ctx-1024", "--json"]) == 0
-    result = json.loads(store.get_meta(db, "last_embed"))["retired"]
+    result = json.loads(store.get_manifest(db)["last_embed_json"])["retired"]
     assert result["rows"] == 1 and result["payload_bytes"] == 2048
     assert result["cache_bytes_freed"] == len(b"old cache bytes")
     assert not old.exists() and unrelated.read_bytes() == b"keep"

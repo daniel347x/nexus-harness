@@ -44,7 +44,8 @@ def document(conversation, entry):
 def ingest(args, cfg, *, conversations=None, read=None, archive_path=None):
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
-    after = 0 if getattr(args, "full", False) else int(store.get_meta(db, "l3_history_archived_at", 0))
+    after = 0 if getattr(args, "full", False) else int(
+        (store.get_watermark(db, "l3_history") or {}).get("cursor_int") or 0)
     if conversations is None:
         conversations, _ = manager_turns.conversations(archive_path=archive_path, after=after, live=False)
     read = read or (lambda conv: manager_turns.turns(conv, archive_path=archive_path))
@@ -73,7 +74,6 @@ def ingest(args, cfg, *, conversations=None, read=None, archive_path=None):
                 counts["deleted"] += 1
         watermark = max(watermark, conv.archived_at)
         db.commit()
-    store.set_meta(db, "l3_history_archived_at", watermark)
-    store.set_meta(db, "last_l3_history_ingest", json.dumps(counts))
+    store.set_watermark(db, "l3_history", cursor_int=watermark, last_counts_json=json.dumps(counts))
     db.commit()
     return counts

@@ -73,10 +73,10 @@ def test_non_search_scan_windows_keep_their_since_spelling():
 @pytest.mark.parametrize("level", range(1, 7))
 def test_event_since_is_inclusive_and_uses_event_date_not_current_text_or_composition(db, level):
     # Old-created pages and later-composed claims still have their source event date.
-    old = add(db, f"fixture:old-L{level}", "Quasar text was edited yesterday.", level=level,
+    old = add(db, f"nx:old-L{level}", "Quasar text was edited yesterday.", level=level,
               event_ts=NOW - 1, modified_ts=NOW + DAY, meta={"written": {"at": "2099-01-01T00:00:00Z"}})
-    boundary = add(db, f"fixture:boundary-L{level}", "Quasar words at the threshold.", level=level)
-    newer = add(db, f"fixture:new-L{level}", "Quasar words after the threshold.", level=level,
+    boundary = add(db, f"nx:boundary-L{level}", "Quasar words at the threshold.", level=level)
+    newer = add(db, f"nx:new-L{level}", "Quasar words after the threshold.", level=level,
                 event_ts=NOW + 1)
     answer = search.search(db, search.Query("quasar", levels=[level], event_since=NOW,
                                            no_vectors=True, live=False, now_ms=NOW))

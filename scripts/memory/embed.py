@@ -24,7 +24,7 @@ from urllib import error, request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from memory.store import get_meta, set_meta
+from memory.store import bump_vec_generation, get_manifest, update_manifest
 from memory.spaces import HOSTED, LOCAL, configured_space
 from memory import codec
 
@@ -36,6 +36,12 @@ DIMENSIONS = HOSTED.dimensions
 RETRY_SECONDS = (5, 20, 60)
 # An estimate, not a budget: §12's 6.5 M tokens for approximately $0.80.
 ESTIMATED_DOLLARS_PER_MILLION_TOKENS = 0.12
+
+
+def _embed_mode(db) -> str:
+    """The recorded probe mode; an index that has not been probed still means contextual."""
+    mode = get_manifest(db)["embed_mode"]
+    return "contextual" if mode in (None, "", "not built yet") else mode
 
 
 class EmbeddingError(Exception):
@@ -435,7 +441,7 @@ def probe_client(db, client):
         fallback = "nested input refused: 400; using flat items with page context"
         vectors, usage = client.embed(pages, mode="flat")
         mode = "flat"
-    set_meta(db, "embed_mode", mode)
+    update_manifest(db, embed_mode=mode)
     db.commit()
     return {"mode": mode, "dimensions": vectors.shape[1], "reason": fallback, **usage}
 
@@ -486,7 +492,7 @@ def save_vectors(db, batch, matrix, model, partials=None, *, space=HOSTED):
             saved += cur.rowcount
             del grouped[target]
         if saved:
-            set_meta(db, "vec_generation", int(get_meta(db, "vec_generation", 0)) + 1)
+            bump_vec_generation(db)
             for key, sha in {(t.key, t.page_sha) for p in batch for t in p.targets if t}:
                 db.execute("""UPDATE embedding_docs SET embedded_ts=?,refresh_sha=NULL,refresh_ts=NULL
                     WHERE doc_key=? AND space=? AND refresh_sha=? AND EXISTS(
@@ -515,7 +521,7 @@ def add_usage(record, usage):
 def finish_record(db, record, started, *, quiet=False):
     record["seconds"] = round(time.monotonic() - started, 3)
     record["dollars"] = round(record["dollars"], 9)
-    set_meta(db, "last_embed", json.dumps(record, ensure_ascii=False))
+    update_manifest(db, last_embed_json=json.dumps(record, ensure_ascii=False))
     db.commit()
     if not quiet:
         print(f"embed: {record.get('chunks', 0)} chunks · {record['tokens']} tokens · "
@@ -576,14 +582,13 @@ def embed_pending(args, cfg) -> dict:
             wanted = {r[0] for r in db.execute(
                 "SELECT chunk_id FROM chunks WHERE doc_id=? AND retrievable=1", (doc_id,))}
             plan["estimated_tokens"] = sum(p.tokens for p in document_pages(
-                db, doc_id, wanted, settings, get_meta(db, "embed_mode", "contextual")))
+                db, doc_id, wanted, settings, _embed_mode(db)))
             plan["selected_estimated_tokens"] = sum(p.tokens for p in document_pages(
-                db, doc_id, documents.get(doc_id, set()), settings,
-                get_meta(db, "embed_mode", "contextual")))
+                db, doc_id, documents.get(doc_id, set()), settings, _embed_mode(db)))
         db.commit()
         record["selected"] = sum(map(len, documents.values()))
         if not documents:
-            record.update(mode=get_meta(db, "embed_mode", "contextual"), reason="no pending chunks")
+            record.update(mode=_embed_mode(db), reason="no pending chunks")
         else:
             client = make_client(cfg, getattr(args, "provider", None))
             result = probe_client(db, client)
