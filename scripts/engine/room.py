@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
 import json
+import re
 import sqlite3
 import time
 
@@ -238,7 +239,7 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting and inherited_reviews. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -563,6 +564,16 @@ class Room:
                 )[0][0])
                 inherited_reviews = {"open": open_n}
         data.update(messages_waiting=messages_waiting, inherited_reviews=inherited_reviews)
+        # The docket's decision facts (W3-A §6.2): only this detail answer carries them, read-only and fail-closed when
+        # the table is absent (a store predating W3-A keeps its shape, with zero open decisions and no resume debt).
+        open_decisions, resume_owed = 0, []
+        if self._has_table("dk_decisions"):
+            open_decisions = int(self.store.read(
+                "SELECT COUNT(*) FROM dk_decisions WHERE program = ? AND state = 'open'", (p,))[0][0])
+            resume_owed = [row["id"] for row in self.store.read(
+                "SELECT id FROM dk_decisions WHERE program = ? AND state = 'applied' AND resume_owed = 1 "
+                "AND resume_paid_at IS NULL ORDER BY seq ASC", (p,))]
+        data.update(open_decisions=open_decisions, resume_owed=resume_owed)
         items, more, next_cursor, session_stale = None, False, None, []
         if data["allocator"] is None:
             session_stale.append("allocator: " + (allocator.get("error") or {}).get("message", "unknown coverage"))
@@ -1741,3 +1752,193 @@ class Room:
                  for row in selected]
         return self._answer(items=items, coverage={"store": "ok"}, more=more,
                             cursor=_cursor("mark_history", items[-1]["id"]) if (more and items) else None)
+
+    # ------------------------------------------------------------------ decisions (W3-A §6.2–6.3: read-only)
+
+    # @beacon[
+    #   id=engine-room@Room.decisions,
+    #   slice_labels=opc-room-api,opc-decisions,opc-engine,
+    #   kind=ast,
+    #   comment=Read decisions in seq order, 20 per page, with open, owing-resume, program and decider filters and each row's freshly computed effective revision and authority; a store without the docket's table answers unknown coverage with zero writes.,
+    # ]
+    @_query
+    def decisions(self, *, open_only: bool = False, owing_resume: bool = False, program: str | None = None,
+                  decider: str | None = None, limit: int = 20, cursor: str | None = None) -> dict:
+        """Decisions as facts, oldest first, 20 per page; the effective instruction is computed, never stored."""
+        from .dk.store import compute_effective
+        _limit(limit)
+        after_seq = _uncursor("decisions", cursor)
+        if after_seq is not None and (not isinstance(after_seq, int) or isinstance(after_seq, bool)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("dk_decisions"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["dk_decisions table not present"],
+                                error=("unknown_coverage", "dk_decisions table not present"))
+        where: list[str] = []
+        args: list = []
+        if open_only:
+            where.append("state = 'open'")
+        if owing_resume:
+            where.append("state = 'applied' AND resume_owed = 1 AND resume_paid_at IS NULL")
+        if program is not None:
+            where.append("program = ?")
+            args.append(_handle(program))
+        if decider is not None:
+            where.append("decider = ?")
+            args.append(decider)
+        if after_seq is not None:
+            where.append("seq > ?")
+            args.append(after_seq)
+        sql = "SELECT * FROM dk_decisions" + (" WHERE " + " AND ".join(where) if where else "") \
+              + " ORDER BY seq ASC LIMIT ?"
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(sql, (*args, limit + 1))
+            more = len(rows) > limit
+            page = rows[:limit]
+            items = []
+            for row in page:
+                effective = compute_effective(snap, row["id"])
+                items.append({
+                    "id": row["id"], "seq": int(row["seq"]), "program": row["program"], "asker": row["asker"],
+                    "decider": row["decider"], "state": row["state"], "closing": row["closing"],
+                    "effective_rev": effective["about_rev"] if effective else None,
+                    "effective_authority": effective["authority"] if effective else None,
+                    "applied_rev": row["applied_rev"], "resume_owed": bool(row["resume_owed"]),
+                    "resume_paid_at": row["resume_paid_at"], "opened_at": row["opened_at"],
+                    "closed_at": row["closed_at"], "refs": json.loads(row["refs_json"] or "[]"),
+                })
+        next_cursor = _cursor("decisions", int(page[-1]["seq"])) if more else None
+        return self._answer(data={"count": len(items), "open_only": bool(open_only),
+                                  "owing_resume": bool(owing_resume)},
+                            items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.decision,
+    #   slice_labels=opc-room-api,opc-decisions,opc-engine,
+    #   kind=ast,
+    #   comment=Read one decision by D-N or one Desk ruling by DR-…, with its rulings, fates, instruction messages, card-open flag and freshly computed effective instruction; a bound DR-… answers exactly its D-N data and a historical unbound ruling answers decision null.,
+    # ]
+    @_query
+    def decision(self, target: str) -> dict:
+        """One decision or one Desk ruling by ``D-N`` (any case) or ``DR-YYYYMMDD-NNN``."""
+        text = str(target or "").strip().upper()
+        if re.fullmatch(r"D-\d+", text):
+            return self._decision_by_id(text)
+        if re.fullmatch(r"DR-\d{8}-\d+", text):
+            return self._decision_by_ruling(text)
+        raise ValueError("expected decision id D-<n> or ruling id DR-YYYYMMDD-NNN")
+
+    def _decision_by_id(self, did: str) -> dict:
+        from .dk.store import compute_effective
+        if not self._has_table("dk_decisions"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["dk_decisions table not present"],
+                                error=("unknown_coverage", "dk_decisions table not present"))
+        with self.store.read_snapshot() as snap:
+            rows = snap.read("SELECT * FROM dk_decisions WHERE id = ?", (did,))
+            if not rows:
+                return self._answer(error=("not_found", f"decision {did} not found"))
+            row = dict(rows[0])
+            rulings: list[dict] = []
+            if self._has_table("desk_rulings"):
+                from .desk.store import Desk
+                rulings = [card for card in Desk(self.store)._read(
+                    "SELECT r.* FROM desk_rulings r WHERE r.decision_id = ? "
+                    "ORDER BY r.written_at_ms, r.ruling_id", (did,))]
+                fates: list[dict] = []
+                if rulings and self._has_table("desk_ruling_fates"):
+                    rids = [card["id"] for card in rulings]
+                    marks = ",".join("?" for _ in rids)
+                    fates = [dict(item) for item in snap.read(
+                        f"SELECT * FROM desk_ruling_fates WHERE ruling_id IN ({marks}) "
+                        "ORDER BY ruling_id, fate_seq", rids)]
+            else:
+                fates = []
+            instructions = ([dict(item) for item in snap.read(
+                "SELECT * FROM msg_messages WHERE about = ? AND kind = 'ruling' ORDER BY id", (did,))]
+                if self._has_table("msg_messages") else [])
+            effective = compute_effective(snap, did)
+        return self._answer(data={
+            "decision": row,
+            "card_open": any(card["outcome"] in ("to-dan", "to-manager") and card["state"] == "active"
+                             for card in rulings),
+            "effective": effective,
+            "instructions": instructions,
+            "rulings": rulings,
+            "fates": fates,
+            "resume_owed": bool(row["resume_owed"] and row["resume_paid_at"] is None),
+            "resume_paid_at": row["resume_paid_at"],
+        })
+
+    def _decision_by_ruling(self, ruling_id: str) -> dict:
+        if not self._has_table("desk_rulings"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["desk_rulings table not present"],
+                                error=("unknown_coverage", "desk_rulings table not present"))
+        rows = self.store.read("SELECT decision_id FROM desk_rulings WHERE ruling_id = ?", (ruling_id,))
+        if not rows:
+            return self._answer(error=("not_found", f"ruling {ruling_id} not found"))
+        bound = rows[0]["decision_id"]
+        if bound is not None:
+            return self._decision_by_id(bound)
+        from .desk.store import Desk
+        desk = Desk(self.store)
+        card = desk.ruling_by_id(ruling_id)
+        return self._answer(data={
+            "decision": None,
+            "card_open": bool(card and card["outcome"] in ("to-dan", "to-manager") and card["state"] == "active"),
+            "effective": None,
+            "instructions": [],
+            "rulings": [card] if card is not None else [],
+            "fates": desk.fates_for(ruling_id),
+            "resume_owed": False,
+            "resume_paid_at": None,
+        })
+
+    # @beacon[
+    #   id=engine-room@Room.cards,
+    #   slice_labels=opc-room-api,opc-desk-rulings,opc-engine,
+    #   kind=ast,
+    #   comment=Read open Desk cards exactly as Desk.open_cards() hydrates them, oldest first, 20 per page with a (written_at_ms, ruling_id) keyset and an optional program; each row gains only its bound decision_id and decider, and a store without the Desk tables answers unknown coverage with zero writes.,
+    # ]
+    @_query
+    def cards(self, *, program: str | None = None, limit: int = 20, cursor: str | None = None) -> dict:
+        """Open cards (to-dan/to-manager, active) as ``Desk.open_cards()`` reads them, oldest first, 20 per page."""
+        from .desk.store import Desk
+        _limit(limit)
+        after = _uncursor("cards", cursor)
+        if after is not None and not (
+                isinstance(after, list) and len(after) == 2 and isinstance(after[0], (int, float))
+                and not isinstance(after[0], bool) and isinstance(after[1], str)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("desk_rulings"):
+            return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
+                                stale=["desk_rulings table not present"],
+                                error=("unknown_coverage", "desk_rulings table not present"))
+        where = ["r.outcome IN ('to-dan','to-manager')", "r.state = 'active'"]
+        args: list = []
+        page_key = _handle(program) if program is not None else None
+        if page_key is not None:
+            where.append("r.program_ap = ?")
+            args.append(page_key)
+        if after is not None:
+            where.append("(r.written_at_ms > ? OR (r.written_at_ms = ? AND r.ruling_id > ?))")
+            args.extend([int(after[0]), int(after[0]), after[1]])
+        sql = ("SELECT r.* FROM desk_rulings r INDEXED BY desk_rulings_open_cards WHERE "
+               + " AND ".join(where) + " ORDER BY r.written_at_ms, r.ruling_id LIMIT ?")
+        deciders = ({row["id"]: row["decider"] for row in self.store.read("SELECT id, decider FROM dk_decisions")}
+                    if self._has_table("dk_decisions") else {})
+        desk = Desk(self.store)   # the schema is already present (probed above): its ensure is a version no-op
+        with self.store.read_snapshot() as snap:
+            rows = snap.read(sql, (*args, limit + 1))
+            more = len(rows) > limit
+            page = rows[:limit]
+            items = desk._hydrate(snap, page)
+        for card, raw in zip(items, page):
+            decision_id = raw["decision_id"]
+            card["decision_id"] = decision_id
+            card["decider"] = deciders.get(decision_id) if decision_id in deciders else (
+                "dan" if raw["outcome"] == "to-dan" else "primary")
+        next_cursor = (_cursor("cards", [int(page[-1]["written_at_ms"]), page[-1]["ruling_id"]]) if more else None)
+        return self._answer(data={"count": len(items), "program": page_key}, items=items, more=more,
+                            cursor=next_cursor)

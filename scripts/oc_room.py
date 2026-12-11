@@ -18,7 +18,7 @@ from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendi
 from engine.alloc import ConflictError
 from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
-from engine.room import Room, _mail_summary, _parse_mail_id
+from engine.room import Room, _handle, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.store import Store, StoreError
 
@@ -157,6 +157,50 @@ def parser():
             p.add_argument("--description")
             p.add_argument("--remove-recent", action="store_true")
             p.add_argument("--expect-version", type=int)
+    for name in ("decisions", "cards"):
+        p = verbs.add_parser(name, parents=[common])
+        if name == "decisions":
+            p.add_argument("--open", action="store_true")
+            p.add_argument("--owing-resume", action="store_true", dest="owing_resume")
+            p.add_argument("--program")
+            p.add_argument("--decider")
+        if name == "cards":
+            p.add_argument("--program")
+    p = verbs.add_parser("decision", parents=[common])
+    p.add_argument("target")
+    decide = verbs.add_parser("decide", parents=[common])
+    actions = decide.add_subparsers(dest="action", required=True, parser_class=_Parser)
+    opened = actions.add_parser("open", parents=[common])
+    opened.add_argument("--asker", required=True)
+    opened.add_argument("--decider", required=True, choices=("inbox", "desk", "primary", "dan"))
+    opened.add_argument("--program")
+    opened.add_argument("--message", type=int)
+    opened.add_argument("--key")
+    opened.add_argument("--ref", action="append", default=[], metavar="KIND=REF")
+    answered = actions.add_parser("answer", parents=[common])
+    answered.add_argument("target")
+    answered.add_argument("--authority", required=True, choices=("dan", "manager"))
+    answered.add_argument("--card")
+    answered.add_argument("--when", choices=("now", "idle"), default="now")
+    answered.add_argument("--file", required=True)
+    answered.add_argument("--actor-ref", dest="actor_ref")
+    answered.add_argument("--by-turn", dest="by_turn")
+    answered.add_argument("--key")
+    answered.add_argument("--ref", action="append", default=[], metavar="KIND=REF")
+    applied = actions.add_parser("applied", parents=[common])
+    applied.add_argument("target")
+    applied.add_argument("--rev", required=True)
+    applied.add_argument("--session")
+    closed = actions.add_parser("close", parents=[common])
+    closed.add_argument("target")
+    closed.add_argument("--closing", required=True,
+                        choices=("applied", "delivered", "answered", "wiped", "withdrawn", "program_sealed", "moot"))
+    closed.add_argument("--why-file", dest="why_file")
+    closed.add_argument("--by")
+    backfill = actions.add_parser("backfill", parents=[common])
+    mode = backfill.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", dest="dry_run")
+    mode.add_argument("--apply", action="store_true")
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -222,6 +266,25 @@ _MAIL_RENDER_VERBS = (*_MAIL_VERBS, "resolve")
 def _read_text_arg(path_str):
     """One body or reason: the exact file's text, or standard input when the argument is ``-``."""
     return sys.stdin.read() if path_str == "-" else Path(path_str).read_text(encoding="utf-8")
+
+
+def _revision(value):
+    """One applied revision: a positive integer, never a bool or a word (a bad one is an invalid argument)."""
+    text = str(value).strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"revision is a positive integer, not {value!r}")
+    return int(text)
+
+
+def _refs(values):
+    """``--ref KIND=REF`` values as the docket's closed ``{kind, ref}`` items, in the order given."""
+    refs = []
+    for value in values or ():
+        kind, sep, ref = str(value).partition("=")
+        if not sep or not kind.strip() or not ref.strip():
+            raise ValueError("--ref expects KIND=REF")
+        refs.append({"kind": kind.strip(), "ref": ref.strip()})
+    return refs
 
 
 def _caller_identity(room):
@@ -378,6 +441,15 @@ def dispatch(room, args):
         return _mail_answer(room, a)
     if verb == "batch":
         return _batch_settle(room, a)
+    if verb == "decisions":
+        return room.decisions(open_only=a["open"], owing_resume=a["owing_resume"], program=a.get("program"),
+                              decider=a.get("decider"), **page)
+    if verb == "decision":
+        return room.decision(a["target"])
+    if verb == "cards":
+        return room.cards(program=a.get("program"), **page)
+    if verb == "decide":
+        return _decide(room, a)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
 
@@ -508,6 +580,55 @@ def _mail_resolve_handover(room, args):
         obligation = mail.resolve_handover(mid, resolution=resolution, caller_session=caller_sid,
                                            caller_role=caller_role, evidence=evidence)
     return room._answer(data=obligation)
+
+
+def _decide(room, args):
+    """One docket command on this Room's writable store: open, answer, applied, close or the activation backfill."""
+    from engine.desk import Desk
+    from engine.dk import (DecisionConflict, DecisionNotFound, Docket, StaleHolderOrRevError,
+                           UnknownAuthorityError)
+    action = args["action"]
+    rev = _revision(args["rev"]) if action == "applied" else None   # a word is a bad ask before any write
+    store = room.store
+    Mail.ensure(store)
+    Docket.ensure(store)
+    mail = Mail(store, room.seats, meta=room.meta, door=room.door, clock=room.clock)
+    docket = Docket(store, mail=mail, desk=Desk(store), meta=room.meta, seats=room.seats, clock=room.clock,
+                    holds_fn=lambda scope, **kw: room.holds(scope, **kw)["data"])
+    try:
+        if action == "open":
+            program = _handle(args["program"]) if args.get("program") else None
+            decider = args["decider"]
+            decision = docket.open(asker=args["asker"], decider=decider, program=program,
+                                   message=args.get("message"), key=args.get("key"), refs=_refs(args.get("ref")))
+            return room._answer(data={"decision": decision})
+        if action == "answer":
+            body = _read_text_arg(args["file"])
+            answered = docket.answer(args["target"], authority=args["authority"], body=body,
+                                     actor_ref=args.get("actor_ref"), by_turn=args.get("by_turn"),
+                                     card_ruling_id=args.get("card"), when=args["when"],
+                                     key=args.get("key"), refs=_refs(args.get("ref")))
+            return room._answer(data=answered)
+        if action == "applied":
+            caller = args.get("session") or calling_session()
+            return room._answer(data=docket.applied(args["target"], rev=rev, caller_session=caller))
+        if action == "close":
+            why = _read_text_arg(args["why_file"]).strip() if args.get("why_file") else ""
+            caller, role = _caller_identity(room)
+            by = args.get("by") or role or caller or "manager"
+            return room._answer(data=docket.close(args["target"], closing=args["closing"], by=by, why=why))
+        applied_mode = bool(args.get("apply"))
+        return room._answer(data=docket.backfill_cohort(dry_run=not applied_mode))
+    except StaleHolderOrRevError as error:
+        code = "superseded_rev" if "revision" in str(error).lower() else "stale_holder"
+        return _failure(code, str(error), data={"effective_rev": error.effective_rev,
+                                                "effective": error.effective})
+    except UnknownAuthorityError as error:
+        return _failure("unknown_authority", str(error))
+    except DecisionNotFound as error:
+        return _failure("not_found", str(error))
+    except DecisionConflict as error:
+        return _failure("conflict", str(error))
 
 
 def _allocator_set(room, args):
@@ -786,7 +907,8 @@ def exit_code(answer):
         return 75
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
-    if code in ("unknown_coverage", "unauthorized") or \
+    if code in ("unknown_coverage", "unauthorized", "stale_holder", "superseded_rev",
+                "unknown_authority") or \
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
     if code == "copy_unavailable":
@@ -893,6 +1015,50 @@ def present(answer, verb):
         state = ("cleared" if data.get("cleared_at") else "active") if verb == "mark" else (
             data.get("state") or ("saved" if data.get("saved") else "ok"))
         lines.append(f"{identity} · {detail} · {state}" if detail else f"{identity} · {state}")
+    elif verb == "decisions":
+        for row in answer.get("items") or ():
+            eff = (f" · effective rev {row['effective_rev']} ({row['effective_authority']})"
+                   if row.get("effective_rev") else " · no effective instruction")
+            lines.append(f"{row['id']} · {row.get('program') or 'no program'} · decider {row['decider']}"
+                         f" · {row['state']}{' · ' + row['closing'] if row.get('closing') else ''}{eff}")
+        if answer.get("items") == []:
+            lines.append(f"no decisions · as of {at}")
+    elif verb == "decision":
+        decision = data.get("decision") if isinstance(data, dict) else None
+        if decision:
+            lines.append(f"{decision['id']} · {decision.get('program') or 'no program'}"
+                         f" · decider {decision['decider']} · {_state(decision)} · as of {at}")
+        else:
+            lines.append(f"ruling not bound to a decision (historical) · as of {at}")
+        effective = (data or {}).get("effective")
+        if effective:
+            lines.append(f"effective revision {effective['about_rev']} · {effective['authority']}")
+        for card in (data or {}).get("rulings") or ():
+            lines.append(f"  card {card['id']} · {card['outcome']} · {card['state']}")
+    elif verb == "cards":
+        for row in answer.get("items") or ():
+            lines.append(f"{row['id']} · {row.get('outcome')} · {(row.get('item') or {}).get('program') or 'no program'}"
+                         f" · decision {row.get('decision_id') or 'none'} · decider {row.get('decider') or '?'}")
+        if answer.get("items") == []:
+            lines.append(f"no open cards · as of {at}")
+    elif verb == "decide" and data:
+        decision = data.get("decision") if isinstance(data.get("decision"), dict) else None
+        if decision is not None:
+            lines.append(f"{decision.get('id')} · decider {decision.get('decider')} · {_state(decision)} · as of {at}")
+        message = data.get("message") if isinstance(data.get("message"), dict) else None
+        if message is not None and message.get("about_rev") is not None:
+            lines.append(f"revision {message['about_rev']}"
+                         + (" · fenced: a higher authority stands, nothing was sent" if data.get("fenced") else ""))
+        if data.get("restatement"):
+            lines.append("restatement: this revision was already applied")
+        if "resume_paid" in data:   # the applied answer carries both flags
+            lines.append(f"resume owed: {str(bool(data.get('resume_owed'))).lower()}"
+                         f" · paid: {str(bool(data['resume_paid'])).lower()}"
+                         + (f" · {data['why']}" if data.get("why") else ""))
+        if "dry_run" in data:
+            lines.append(f"backfill · {'dry run' if data['dry_run'] else 'applied'}"
+                         f" · cards {data.get('cards_created')}/{data.get('cards_found')}"
+                         f" · waits {data.get('waits_created')}/{data.get('waits_found')}")
     elif holder is not None:
         number = holder.get("number")
         name = f"Conductor -{number:03d}" if number is not None and (
@@ -951,7 +1117,8 @@ def present(answer, verb):
     if verb == "changes" and data:
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
-        if verb in ("programs", "marks", "notes", "views"):   # their rows are presented whole above
+        if verb in ("programs", "marks", "notes", "views", "decisions", "cards"):
+            # their rows are presented whole above, never as session rows
             continue
         if verb == "closes":
             lines.append(f"session:{row['session_id']} · generation {row['generation']} · {row['mode']}"
@@ -977,6 +1144,9 @@ def present(answer, verb):
         lines.append(f"no matching rows · as of {at}")
     if answer.get("error"):
         lines.append(f"{answer['error']['code']}: {answer['error']['message']}")
+        if answer["error"]["code"] in ("stale_holder", "superseded_rev"):
+            effective_rev = (answer.get("data") or {}).get("effective_rev")
+            lines.append(f"effective revision: {effective_rev if effective_rev is not None else 'none'}")
     if data.get("redirect"):
         lines.append(data["redirect"])
     lines.extend(f"stale: {reason}" for reason in answer.get("stale") or ())
@@ -985,10 +1155,10 @@ def present(answer, verb):
     return "\n".join(lines)
 
 
-def _failure(code, message):
+def _failure(code, message, *, data=None):
     return {"ok": code == "unknown_coverage", "as_of": time.time(),
             "coverage": {"store": "silent" if code == "unknown_coverage" else "unknown"},
-            "stale": [message] if code == "unknown_coverage" else [], "data": None, "items": None,
+            "stale": [message] if code == "unknown_coverage" else [], "data": data, "items": None,
             "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
 
 
@@ -996,7 +1166,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), docket reads (decisions, decision D-‹n›|DR-…, cards) and writes (decide open|answer|applied|close|backfill), and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers and the decide docket bind one writable store to this Room's own Meta, clock and holder reads), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, a stale holder, superseded revision or unknown authority exits 5 with the effective revision printed, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -1005,7 +1175,7 @@ def main(argv=None):
     try:
         args = parser().parse_args(argv)
         verb, as_json = args.verb, getattr(args, "json", False)
-        room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
+        room = Room.open_commands() if verb in ("close", "hold", "release-hold", "decide") else Room.open()
         answer = dispatch(room, args)
     except MarkMigrationPendingError as error:
         answer = _failure("mark_migration_pending", str(error))

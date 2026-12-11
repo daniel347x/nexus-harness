@@ -159,6 +159,33 @@ def adapt_desk_valid(store: Store, raw_fn):
     return _check
 
 
+def _checker_takes_tx(checker) -> bool:
+    """Whether a source-validity checker expects ``(tx, message)`` rather than one ``message`` row (the Desk fence)."""
+    try:
+        parameters = list(inspect.signature(checker).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [item for item in parameters
+                  if item.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    return any(item.kind is inspect.Parameter.VAR_POSITIONAL for item in parameters) or len(positional) >= 2
+
+
+def _call_validity_checker(checker, tx, msg_dict: dict) -> tuple[bool, str | None]:
+    """Call a source-validity checker inside its accepting transaction.
+
+    A checker that takes ``(tx, message)`` runs with the transaction (the docket's ``instruction_valid`` fence); a
+    W2-A checker that takes one ``message`` row still runs one-arg, so the older boolean predicates stay green. A
+    ``(ok, reason)`` pair keeps its reason; any other truthiness is one boolean.
+    """
+    if _checker_takes_tx(checker):
+        result = checker(tx, msg_dict)
+    else:
+        result = checker(msg_dict)
+    if isinstance(result, tuple) and len(result) == 2:
+        return bool(result[0]), None if result[1] is None else str(result[1])
+    return bool(result), None
+
+
 def _should_return_unlive(resolved: address.Resolved) -> bool:
     """Whether a non-LIVE resolution ends the message now: a landed or sealed row, a programme no source has, or a
     standalone session/socket that has ended or vanished. An existing programme with no live holder is never one."""
@@ -848,7 +875,7 @@ class Mail:
                 allowed = True
                 if checker is not None:
                     try:
-                        allowed = bool(checker(dict(message)))
+                        allowed, _reason = _call_validity_checker(checker, tx, dict(message))
                     except Exception:  # noqa: BLE001 — a failed validity check fails closed, zero carry
                         allowed = False
                 if not allowed:

@@ -125,7 +125,9 @@ MAX_UNANSWERED_REASKS = 3          # W2-B P5: a genuinely unanswered item stalls
 LAUNCHER = str(stable_entry("scripts/oc.sh", origin=__file__))
 WRAPPER = str(Path(__file__).resolve().with_name("offer_wrapper.py"))
 REPO = Path(__file__).resolve().parents[3]
-DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
+DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked",
+               "decision_id")   # the item's one D-N rides through to the Desk untouched (pure dict copy; no engine.dk here)
+DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
 TARGET = r"(?:(?:program|socket):)?\[ap:[A-Za-z0-9]+\]|session:\S+|(?:role:)?[a-z][a-z0-9_]*"
@@ -732,18 +734,19 @@ def desk_batch(batch_id: str, offered: list[tuple[str, int, dict]], *, now: floa
 #   id=engine-seats@as_offered,
 #   slice_labels=opc-engine,opc-desk-delivery,opc-addressing,
 #   kind=ast,
-#   comment=Shapes one inbox item for offer_to_desk: passes an allocator's own notice directly with reply 'role:allocator' (no [ap:<page>] materialization workaround; requires a live allocator holder) while stripping any stray program/sid and keeping non-allocator role targets with the primary.,
+#   comment=Shapes one inbox item for offer_to_desk: passes an allocator's own notice directly with reply 'role:allocator' (no [ap:<page>] materialization workaround; requires a live allocator holder) while stripping any stray program/sid and keeping non-allocator role targets with the primary. The item's one decision id (decision_id, the docket's D-N) rides through untouched on either branch: the stored item goes as stored, the allocator's copy keeps every key but program/sid, and desk_batch carries it into desk-batch/1 (DESK_FIELDS) as a pure dict value — never an engine.dk import here.,
 # ]
 def _as_offered(seats, item: dict) -> dict | None:
     """The item as the Desk's offer carries it, or None when it is not the Desk's. An item with an address (a program or
-    a reply address) that no standing role answers (``_role_of``) goes as stored. The allocator's own notice, whose
-    answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]), carrying ``reply: "role:allocator"`` directly
-    (no ``[ap:PAGE]`` materialization workaround; ``oc_desk`` accepts offered allocator own notices and routes rulings to
-    ``role:allocator``, resolved to the current holder at delivery time). Any stray ``program`` or ``sid`` is omitted on
-    the offer's copy so ``role:allocator`` is its only address; the stored item stays untouched. With nobody holding the
-    allocator (or an unreadable holder), its notice is not offered and stays with the primary. A message another sender
-    addresses to the allocator (``role:allocator``, the allocator's page) is no notice of the allocator's own: it stays
-    with the primary, as every item another standing role answers does."""
+    a reply address) that no standing role answers (``_role_of``) goes as stored, its ``decision_id`` included as
+    stored. The allocator's own notice, whose answer goes to the allocator role, goes too (Dan's ruling [ap:F8AWGW]),
+    carrying ``reply: "role:allocator"`` directly (no ``[ap:PAGE]`` materialization workaround; ``oc_desk`` accepts
+    offered allocator own notices and routes rulings to ``role:allocator``, resolved to the current holder at delivery
+    time). Any stray ``program`` or ``sid`` is omitted on the offer's copy so ``role:allocator`` is its only address;
+    the stored item stays untouched, and its ``decision_id`` is kept (a plain dict value: the docket is never imported
+    here). With nobody holding the allocator (or an unreadable holder), its notice is not offered and stays with the
+    primary. A message another sender addresses to the allocator (``role:allocator``, the allocator's page) is no
+    notice of the allocator's own: it stays with the primary, as every item another standing role answers does."""
     if not (item.get("program") or item.get("reply")):
         return None
     answered_by = _role_of(seats, item)

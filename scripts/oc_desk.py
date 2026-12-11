@@ -35,6 +35,7 @@ from memory import config, desk_records as records, formats, manager_turns, seat
 import claude_crunch
 from oc_export_git import proc_start_time
 from engine.desk import Desk, OfferWithdrawn, mirror_mail, process_alive
+from engine.dk import Docket
 from engine.msg import Mail, MailNotLive
 from engine.msg.vocab import parse_recipient
 from engine.seats import Seats
@@ -306,6 +307,14 @@ def _open_live_desk(cfg, *, read_only: bool = False, desk=None):
         d.close()
 
 
+def _open_docket_and_mail(d):
+    """Compose the one Docket and Mail over a writable Desk's store, ensuring both schemas first."""
+    Mail.ensure(d.store)
+    Docket.ensure(d.store)
+    mail = getattr(d, "mail", None) or Mail(d.store, Seats(d.store))
+    return Docket(d.store, mail=mail, desk=d), mail
+
+
 def _offer_spec(args) -> dict | None:
     """Validate and return the engine offer triple from CLI args, or None for a hand-started run."""
     token = getattr(args, "offer_token", None)
@@ -353,7 +362,7 @@ def _desk_run_record(row: dict, run_items, reply_lines, *, none_accepted: bool =
 #   id=opc-memory@desk_run,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record (format, run, desk, session, state, batch, item ref/accepted/why, reply_lines, desk_session, why), and a late launcher receipt records its session without moving a run that already left starting.,
+#   comment=Starts one Desk batch on engine.desk inside the exact live gate: loads modes and the conversation feed, allocates the Desk label in the database, creates the run and every item payload, preallocates offered-run session and first-input ids, runs offer CAS (offering to claimed to accepted or released) on the engine store, and keeps only drafts/rounds scratch on disk (never run.json or cards.json). Every --json exit prints one canonical desk-run/1 record (format, run, desk, session, state, batch, item ref/accepted/why, reply_lines, desk_session, why), and a late launcher receipt records its session without moving a run that already left starting. W3-A P3 composes the Docket over the same store and opens or reuses one D- decision per accepted item in the same write as the run.,
 # ]
 def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=None,
             engine_store=None, new_execution_id=None, desk=None):
@@ -387,6 +396,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
                   "state": "none accepted", "batch": batch.get("batch"),
                   "items": _desk_run_items_view(run_items), "reply_lines": [], "desk_session": None}, args)
             return 0
+        docket, _mail = _open_docket_and_mail(d)
         label = d.allocate_desk_label()
         run_id = "DK-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         # A second launch in the same UTC second gets the next UTC second-shaped id.
@@ -412,6 +422,7 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
             creator_pid=os.getpid(), creator_start_ticks=str(proc_start_time(os.getpid())),
             mode_by_program={str(item.get("program")): records.mode_for(modes, item.get("program"))
                              for item in batch["items"]},
+            docket=docket,
         )
         reply_lines = [f"{item['ref']} (noted)" for item in run_items if item["accepted"]]
         if offer is not None:
@@ -539,7 +550,7 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id, compose the voice message with it and enqueue the one kind='ruling' message atomically inside the single (desk, msg) transaction (a withdrawn offer exits 1). The command reports sent pending when a message was created and none otherwise; no delivery seam runs after the commit. One detached level-5 ingest starts only when a new ruling was created.,
+#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id, compose the voice message with it and enqueue the one kind='ruling' message atomically inside the single (desk, msg) transaction (a withdrawn offer exits 1). The command reports sent pending when a message was created and none otherwise; no delivery seam runs after the commit. W3-A P3 supplies the Docket and Mail so commit_ruling binds the ruling's decision, carries the docket revision header, fences or supersedes pending instructions and updates a card's decider inside its one transaction. One detached level-5 ingest starts only when a new ruling was created.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, seats=None, look_fn=None, standing_fn=None, desk=None):
@@ -624,11 +635,12 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
             delivery = {"target_address": target_address, "route_kind": route_kind,
                         "fallback_program": fallback_program, "voice_label": run["desk_label"],
                         "message_builder": compose}
+        docket, mail = _open_docket_and_mail(d)
         if delivery is not None and getattr(args, "when", None) is not None:
             delivery["when"] = args.when
         try:
             ruling_dict, message, created_new = d.commit_ruling(
-                run["run_id"], draft["item"], ruling_payload, delivery=delivery)
+                run["run_id"], draft["item"], ruling_payload, delivery=delivery, docket=docket, mail=mail)
         except OfferWithdrawn:
             print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
             return 1
@@ -1306,7 +1318,7 @@ def cmd_mode(args, cfg, *, caller_details=None, desk=None):
 #   id=opc-memory@desk_fate,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Handles desk close, confirm, overrule and wipe: validates the DR id, then delegates the attested fate to Desk.record_fate, which writes the fate witness, advances the ruling's authority and supersedes the unsent deliveries it invalidates in one transaction; a Desk caller may not override a Manager, Dan or legacy fate (exit 1).,
+#   comment=Handles desk close, confirm, overrule and wipe: validates the DR id, then delegates the attested fate to Desk.record_fate, which writes the fate witness, advances the ruling's authority and supersedes the unsent deliveries it invalidates in one transaction; a Desk caller may not override a Manager, Dan or legacy fate (exit 1). W3-A P3 supplies the Docket and Mail so a direct fate mirrors into docket.on_desk_fate and withdraws its pending instruction inside the same transaction.,
 # ]
 def cmd_fate(args, cfg, *, caller_details=None, desk=None):
     """Change only this command's fate fields through the Desk's attested authority."""
@@ -1316,9 +1328,10 @@ def cmd_fate(args, cfg, *, caller_details=None, desk=None):
             return 1
         if not RULING_ID_RE.fullmatch(args.ruling):
             raise ValueError("ruling not found: " + args.ruling)
+        docket, mail = _open_docket_and_mail(d)
         try:
             updated = d.record_fate(args.ruling, args.command, note=args.note, by_turn=args.by_turn,
-                                    caller_details=caller_details)
+                                    caller_details=caller_details, docket=docket, mail=mail)
         except PermissionError as error:
             print("REFUSED: " + str(error))
             return 1

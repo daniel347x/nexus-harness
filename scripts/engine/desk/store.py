@@ -1,15 +1,18 @@
 """Desk's normalized ruling authority and indexed snapshot reads, inactive on live command paths until D-4.
 
-All writes belong to module desk. Offer acceptance crosses the Seats ownership seam before, never inside,
+Desk tables are written directly as module desk; dk and msg rows only through the injected Docket and Mail
+seams inside the same declared transaction. Offer acceptance crosses the Seats ownership seam before, never inside,
 a desk transaction. The sequence witness has no pruning here: import Phase 2 may rebuild it before
 phase4_moving; thereafter it is append-only, including after the exact (1, live) protocol flip.
 """
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 import secrets
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -91,6 +94,59 @@ def _ms(value):
     if value is None or isinstance(value, (int, float)):
         return int(value) if value is not None else None
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
+
+
+_AP_RE = re.compile(r"^\[ap:[A-Z0-9]{4,}\]$")
+
+
+def _program_of(*values) -> str | None:
+    """The first bracketed [ap:CORE] program handle among the candidates, else None."""
+    for value in values:
+        text = str(value or "").strip()
+        if _AP_RE.fullmatch(text):
+            return text
+    return None
+
+
+def _canonical_asker(item) -> str:
+    """One decision's asker from a batch item's reply address, a bare AP or session id, else its program or the Manager."""
+    from ..msg.vocab import InvalidRecipient, parse_recipient
+    for candidate in (item.get("reply_address"), item.get("reply")):
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        if _AP_RE.fullmatch(text):
+            text = "program:" + text
+        elif text.startswith(("cc-", "agy-", "ses_")):
+            text = "session:" + text
+        try:
+            return parse_recipient(text)
+        except InvalidRecipient:
+            continue
+    program = _program_of(item.get("program"), item.get("program_ap"))
+    return "program:" + program if program else "manager"
+
+
+def _canonical_recipient(address) -> str:
+    """A Desk delivery target as a canonical Mail recipient (a bare AP handle names its program)."""
+    from ..msg.vocab import parse_recipient
+    text = str(address or "").strip()
+    if _AP_RE.fullmatch(text):
+        text = "program:" + text
+    return parse_recipient(text)
+
+
+def _delivery_text(delivery: dict, ruling_id: str) -> str:
+    """The raw ruling body a delivery carries, composed with the allocated ruling id."""
+    builder = delivery.get("message_builder")
+    if callable(builder):
+        return builder(ruling_id)
+    text = delivery.get("message_text")
+    if callable(text):
+        return text(ruling_id)
+    if not isinstance(text, str):
+        raise ValueError("a delivery needs message_builder or message_text")
+    return text
 
 
 def _insert(tx, table: str, row: dict):
@@ -345,7 +401,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id, so no ruling exists without its message and no message without its ruling; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id inside that transaction when a caller supplies a builder, so no ruling exists without its message and no message without its ruling; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. W3-A P3 binds accepted run items and new rulings to their Docket decisions inside the same literal write set (desk+dk, plus msg when a Mail is wired): an instructing ruling's Mail body carries the docket revision header, a fenced revision and superseded pending instructions are withdrawn and the docket's supersedes notice sent in that transaction, a card's decider is updated, and record_fate runs on a caller's outer dk+desk+msg transaction without narrowing it while mirroring direct fates through docket.on_desk_fate. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -501,9 +557,19 @@ class Desk:
                    offer_token: str | None = None, offer_accepted_at_ms: int | None = None,
                    first_input_uuid: str | None = None, creator_pid: int | None = None,
                    creator_start_ticks: str | None = None, mode_by_program: dict | None = None,
-                   why: str | None = None, now_ms: int | None = None) -> dict:
+                   why: str | None = None, now_ms: int | None = None, docket=None) -> dict:
         at, offer = _now(now_ms), offer or {}
-        with self.store.write("desk") as tx:
+
+        @contextmanager
+        def _tx():
+            if docket is not None:
+                with self.store.write(("desk", "dk")) as tx:
+                    yield tx
+            else:
+                with self.store.write("desk") as tx:
+                    yield tx
+
+        with _tx() as tx:
             _insert(tx, "desk_runs", dict(run_id=run_id, desk_label=desk_label, batch_id=batch_id, state=state,
                 desk_session=desk_session, proxy_session=proxy_session, proxy_round=proxy_round,
                 proxy_round_completed=proxy_round_completed, offer_role=offer_role or offer.get("role"),
@@ -512,10 +578,26 @@ class Desk:
                 creator_pid=creator_pid, creator_start_ticks=creator_start_ticks, started_at_ms=at, why=why,
                 mode_by_program_json=_json(mode_by_program) if mode_by_program is not None else None))
             for item in items:
+                did = item.get("decision_id")
+                if docket is not None and int(item.get("accepted", True)) == 1 and did is None:
+                    item_ref = item.get("ref", item.get("item_ref"))
+                    message_id = item.get("message_id")
+                    message_id = message_id if isinstance(message_id, int) else None
+                    opened = docket.open(
+                        asker=_canonical_asker(item),
+                        decider="desk",
+                        program=_program_of(item.get("program"), item.get("program_ap")),
+                        message=message_id,
+                        key=f"run:{run_id}:{item_ref}" if message_id is None else None,
+                        refs=[{"kind": "run", "ref": run_id}],
+                        now=at / 1000.0,
+                        tx=tx,
+                    )
+                    did = opened["id"]
                 _insert(tx, "desk_run_items", dict(run_id=run_id, item_ref=item.get("ref", item.get("item_ref")),
                     inbox_n=item.get("inbox_n"), program_ap=item.get("program", item.get("program_ap")),
                     sender=item.get("sender", item.get("from")), reply_address=item.get("reply_address"),
-                    asked_at_ms=_ms(item.get("at", item.get("asked_at_ms"))), decision_id=item.get("decision_id"),
+                    asked_at_ms=_ms(item.get("at", item.get("asked_at_ms"))), decision_id=did,
                     accepted=int(item.get("accepted", True)),
                     unaccepted_why=item.get("unaccepted_why", item.get("why")),
                     item_payload_json=_json(item)))
@@ -607,12 +689,16 @@ class Desk:
         return ruling, dict(deliveries[0]) if deliveries else None, False
 
     def commit_ruling(self, run_id: str, item_ref: str, ruling_payload: dict, *, delivery: dict | None = None,
-                      confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None, bool]:
+                      confirm_fn: Callable | None = None, now_ms: int | None = None,
+                      docket=None, mail=None) -> tuple[dict, dict | None, bool]:
         """Existing item wins before either offer or active-run gates, including a finished run's retry.
 
         A delivering outcome needs a live Mail authority before anything is written; the Desk rows and the one outbox
         message then commit together in a single ("desk","msg") transaction, so there is never a ruling without its
-        message, nor a message without its ruling."""
+        message, nor a message without its ruling. With a docket wired the write set widens to ("desk","dk","msg"): a
+        run item with no decision opens one inside the same transaction, an instructing ruling carries the docket
+        revision header and binds ``about=decision_id``, a fenced revision withdraws as ``fenced``, superseded pending
+        instructions are withdrawn with the supersedes notice in that transaction, and a card's decider is updated."""
         with self.store.read_snapshot() as snap:
             existing = self._existing(snap, run_id, item_ref)
             if existing is not None:
@@ -623,11 +709,27 @@ class Desk:
                 else "ruling_to_manager" if outcome == "to-manager" else None)
         if kind is not None and delivery is None:
             raise ValueError(f"{outcome} requires a delivery payload")
-        mail = self._mail() if kind is not None else None
+        mail = mail if mail is not None else (self._mail() if kind is not None else None)
         if mail is not None:
             mail.require_live()
+
+        @contextmanager
+        def _tx():
+            if docket is not None and mail is not None:
+                with self.store.write(("desk", "dk", "msg")) as opened:
+                    yield opened
+            elif docket is not None:
+                with self.store.write(("desk", "dk")) as opened:
+                    yield opened
+            elif mail is not None:
+                with self.store.write(("desk", "msg")) as opened:
+                    yield opened
+            else:
+                with self.store.write("desk") as opened:
+                    yield opened
+
         self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
-        with self.store.write(("desk", "msg")) as tx:
+        with _tx() as tx:
             with self.store.read_snapshot() as snap:
                 existing = self._existing(snap, run_id, item_ref)
                 if existing is not None:
@@ -636,6 +738,28 @@ class Desk:
             item = tx.execute("SELECT * FROM desk_run_items WHERE run_id=? AND item_ref=?", (run_id, item_ref)).fetchone()
             if item is None or item["accepted"] != 1:
                 raise ValueError(f"accepted Desk item not found: {run_id} / {item_ref}")
+            item_meta = _load(item["item_payload_json"], {})
+            did = item["decision_id"]
+            if docket is not None and did is None:
+                message_id = item_meta.get("message_id")
+                message_id = message_id if isinstance(message_id, int) else None
+                asker_item = {**item_meta,
+                              "reply_address": item["reply_address"] or item_meta.get("reply_address"),
+                              "program": item["program_ap"] or item_meta.get("program"),
+                              "program_ap": item["program_ap"] or item_meta.get("program_ap")}
+                opened = docket.open(
+                    asker=_canonical_asker(asker_item),
+                    decider="desk",
+                    program=_program_of(item["program_ap"], item_meta.get("program")),
+                    message=message_id,
+                    key=f"run:{run_id}:{item_ref}",
+                    refs=[{"kind": "run", "ref": run_id}],
+                    now=at / 1000.0,
+                    tx=tx,
+                )
+                did = opened["id"]
+                tx.execute("UPDATE desk_run_items SET decision_id=? WHERE run_id=? AND item_ref=?",
+                           (did, run_id, item_ref))
             day = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y%m%d")
             rid = f"DR-{day}-{self._counter(tx, 'DR-' + day, at):03d}"
             seq = tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0] + 1
@@ -646,10 +770,9 @@ class Desk:
                 show_dan=p.get("show_dan"), attention=p.get("attention"), desk_label=run["desk_label"],
                 written_by=(p.get("written") or {}).get("by") or ("desk " + (run["desk_session"] or "")),
                 written_at_ms=at, written_day=f"{day[:4]}-{day[4:6]}-{day[6:]}",
-                decision_id=item["decision_id"], updated_seq=seq, updated_at_ms=at))
+                decision_id=did, updated_seq=seq, updated_at_ms=at))
             known = {"id", "state", "outcome", "item", "written", "bar", "bar_met", "undoable", "show_dan", "attention",
                      "title", "question", "ruling", "recommend", "waiting", "gate1", "grill", "see_also", "notes", "rests_on"}
-            item_meta = _load(item["item_payload_json"], {})
             canonical_item = {"ref": item_ref, "inbox_n": item["inbox_n"], "program": item["program_ap"],
                               "from": item["sender"], "asked_at": item_meta.get("at")}
             _insert(tx, "desk_ruling_bodies", dict(ruling_id=rid, title=p.get("title"), question=p.get("question"),
@@ -669,22 +792,60 @@ class Desk:
             tx.execute("UPDATE desk_run_items SET ruling_id=? WHERE run_id=? AND item_ref=?", (rid, run_id, item_ref))
             msg = None
             if kind is not None:
-                target = "role:primary" if kind == "ruling_to_manager" else delivery["target_address"]
-                msg = mail.send(key=message_key("ruling:" + rid), kind="ruling",
-                                when=delivery.get("when") or "now", sender="desk", recipient=target,
-                                program=delivery.get("fallback_program") or item["program_ap"],
-                                body=_delivery_text(delivery, rid), authority="desk", sender_actor="desk",
-                                sender_class="standing_role", author_kind="desk_ruling", about=rid,
-                                wake_landed=False, tx=tx)
-                tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' WHERE ruling_id=?",
-                           ("ruling:" + rid, rid))
+                if docket is not None and outcome in ("settled", "going-ahead", "decided"):
+                    prep = docket.on_desk_ruling(tx, did, ruling_id=rid, outcome=outcome, now=at / 1000.0)
+                    dkey = "ruling:" + rid
+                    program = _program_of(delivery.get("fallback_program"), item["program_ap"])
+                    recipient = _canonical_recipient(delivery["target_address"])
+                    msg = mail.send(
+                        key=message_key(dkey), kind="ruling", when=delivery.get("when") or "now",
+                        sender="desk", recipient=recipient, program=program,
+                        body=prep["header"] + _delivery_text(delivery, rid), authority="desk",
+                        sender_actor="desk", sender_class="standing_role", author_kind="desk_ruling",
+                        about=did, about_rev=prep["about_rev"], policy_kinds=("ruling",),
+                        wake_landed=False, tx=tx,
+                    )
+                    if prep["fenced"]:
+                        mail.withdraw(msg["id"], by="engine", why="fenced", auto=True, tx=tx)
+                        tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='superseded' "
+                                   "WHERE ruling_id=?", (dkey, rid))
+                    else:
+                        for old_id in prep["withdraw_ids"]:
+                            mail.withdraw(int(old_id), by="desk",
+                                          why=f"superseded by {did} rev {prep['about_rev']}",
+                                          auto=True, tx=tx)
+                        if prep["emit_supersedes"]:
+                            mail.send(
+                                key=f"supersedes:{did}:r{prep['about_rev']}", kind="notice", when="now",
+                                sender="desk", recipient=recipient, program=program,
+                                body=(f"Decision {did}: revision {prep['about_rev']} from desk supersedes "
+                                      f"earlier revision(s). Check `oc.sh room decision {did}` and act only on "
+                                      f"revision {prep['about_rev']}."),
+                                authority="desk", sender_actor="desk", sender_class="standing_role",
+                                author_kind="system_notice", about=did, about_rev=prep["about_rev"],
+                                policy_kinds=("ruling", "notice"), wake_landed=False, tx=tx,
+                            )
+                        tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' "
+                                   "WHERE ruling_id=?", (dkey, rid))
+                else:
+                    if docket is not None and outcome in ("to-dan", "to-manager"):
+                        docket.on_desk_card(tx, did, outcome=outcome, now=at / 1000.0)
+                    target = "role:primary" if kind == "ruling_to_manager" else delivery["target_address"]
+                    msg = mail.send(key=message_key("ruling:" + rid), kind="ruling",
+                                    when=delivery.get("when") or "now", sender="desk", recipient=target,
+                                    program=delivery.get("fallback_program") or item["program_ap"],
+                                    body=_delivery_text(delivery, rid), authority="desk", sender_actor="desk",
+                                    sender_class="standing_role", author_kind="desk_ruling", about=rid,
+                                    wake_landed=False, tx=tx)
+                    tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' WHERE ruling_id=?",
+                               ("ruling:" + rid, rid))
             self._advance_ruling(tx, rid, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0], msg, True
-
     def record_fate(self, ruling_id: str, command: str, *, note: str | None = None, by_turn: str | None = None,
                     caller_details: Callable | None = None, actor_kind: str | None = None,
-                    actor_ref: str | None = None, now_ms: int | None = None) -> dict:
+                    actor_ref: str | None = None, now_ms: int | None = None, tx=None, docket=None,
+                    mail=None) -> dict:
         """Apply a caller-attested fate (primary verb; no prose-derived identity) and its delivery partition atomically."""
         new_state, at = FATE_STATES[command], _now(now_ms)
         if actor_kind is None:
@@ -697,19 +858,37 @@ class Desk:
             actor_ref = actor_ref or identity.get("conversation") or identity.get("session")
         if actor_kind not in ("desk", "manager", "dan"):
             raise PermissionError("Desk fates require an attested desk, manager or terminal caller")
-        with self.store.write("desk") as tx:
-            row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
+        active_mail = mail if mail is not None else getattr(self, "mail", None)
+
+        @contextmanager
+        def _tx():
+            if tx is not None:
+                yield tx
+                return
+            if docket is not None and active_mail is not None:
+                with self.store.write(("desk", "dk", "msg")) as inner:
+                    yield inner
+                return
+            if docket is not None:
+                with self.store.write(("desk", "dk")) as inner:
+                    yield inner
+                return
+            with self.store.write("desk") as inner:
+                yield inner
+
+        with _tx() as cur_tx:
+            row = cur_tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
             if row is None:
                 raise ValueError(f"ruling not found: {ruling_id}")
             if actor_kind == "desk" and row["authority_actor"] in ("manager", "dan", "legacy_fate"):
                 raise PermissionError("the Desk cannot override a Manager, Dan or legacy fate")
-            fate_seq = tx.execute("SELECT COALESCE(MAX(fate_seq),0)+1 FROM desk_ruling_fates WHERE ruling_id=?",
-                                  (ruling_id,)).fetchone()[0]
-            _insert(tx, "desk_ruling_fates", dict(ruling_id=ruling_id, fate_seq=fate_seq, command=command,
+            fate_seq = cur_tx.execute("SELECT COALESCE(MAX(fate_seq),0)+1 FROM desk_ruling_fates WHERE ruling_id=?",
+                                      (ruling_id,)).fetchone()[0]
+            _insert(cur_tx, "desk_ruling_fates", dict(ruling_id=ruling_id, fate_seq=fate_seq, command=command,
                 new_state=new_state, actor_kind=actor_kind, actor_ref=actor_ref, by_turn=by_turn, note=note, at_ms=at))
-            tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=? WHERE ruling_id=?",
-                       (new_state, actor_kind, ruling_id))
-            for delivery in tx.execute("SELECT * FROM desk_deliveries WHERE ruling_id=?", (ruling_id,)).fetchall():
+            cur_tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=?"
+                           " WHERE ruling_id=?", (new_state, actor_kind, ruling_id))
+            for delivery in cur_tx.execute("SELECT * FROM desk_deliveries WHERE ruling_id=?", (ruling_id,)).fetchall():
                 invalid = ((delivery["kind"] == "ruling_to_program" and new_state in ("answered", "overruled", "wiped"))
                            or (delivery["kind"] == "ruling_to_manager" and new_state != "active"))
                 if not invalid or delivery["state"] not in ("pending", "claimed", "failed"):
@@ -717,25 +896,36 @@ class Desk:
                 d = dict(delivery)
                 if d["route_kind"] == "direct_steer":
                     if d["dispatched_message_id"] is None:
-                        self._supersede(tx, d, new_state, at)
+                        self._supersede(cur_tx, d, new_state, at)
                 else:
-                    tx.execute("UPDATE desk_deliveries SET attempt_seq=attempt_seq+1, updated_at_ms=? WHERE delivery_key=?",
-                               (at, d["delivery_key"]))
-                    door = tx.execute("SELECT key FROM engine_once WHERE key=? OR key LIKE ?",
-                                      (d["door_key"], d["door_key"] + "@%")).fetchall()
+                    cur_tx.execute("UPDATE desk_deliveries SET attempt_seq=attempt_seq+1, updated_at_ms=?"
+                                   " WHERE delivery_key=?", (at, d["delivery_key"]))
+                    door = cur_tx.execute("SELECT key FROM engine_once WHERE key=? OR key LIKE ?",
+                                          (d["door_key"], d["door_key"] + "@%")).fetchall()
                     young = d["first_claimed_at_ms"] is None or at - d["first_claimed_at_ms"] < 6 * DAY_MS
                     if not door and young:
-                        self._supersede(tx, d, new_state, at, bump=False)
+                        self._supersede(cur_tx, d, new_state, at, bump=False)
                     elif d["state"] == "claimed":
-                        tx.execute("UPDATE desk_deliveries SET state='dispatched', updated_at_ms=? WHERE delivery_key=?",
-                                   (at, d["delivery_key"]))
-                        tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE ruling_id=?", (ruling_id,))
-            if not tx.execute(CARDS_OR_SHOWN_SQL, (row["run_id"],)).fetchall():
-                tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+1,"
+                        cur_tx.execute("UPDATE desk_deliveries SET state='dispatched', updated_at_ms=?"
+                                       " WHERE delivery_key=?", (at, d["delivery_key"]))
+                        cur_tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE ruling_id=?",
+                                       (ruling_id,))
+            if not cur_tx.execute(CARDS_OR_SHOWN_SQL, (row["run_id"],)).fetchall():
+                cur_tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+1,"
                     " last_error=?, updated_at_ms=? WHERE delivery_key=? AND kind='card_notice'"
                     " AND state IN ('pending','claimed','failed') AND dispatched_message_id IS NULL",
                     (f"superseded by {new_state}", at, "notice:" + row["run_id"]))
-            self._advance_ruling(tx, ruling_id, at)
+            if docket is not None and row["decision_id"] is not None:
+                docket.on_desk_fate(cur_tx, row["decision_id"], ruling_id=ruling_id, command=command,
+                                    new_state=new_state, actor_kind=actor_kind, now=at / 1000.0)
+                if (command == "overrule" and active_mail is not None and "msg" in cur_tx.modules
+                        and row["delivery_key"]):
+                    for pending in cur_tx.execute(
+                            "SELECT id FROM msg_messages WHERE key=? AND state='pending'",
+                            ("desk:" + row["delivery_key"],)).fetchall():
+                        active_mail.withdraw(int(pending["id"]), by=actor_kind or "desk",
+                                             why=f"ruling {ruling_id} overruled", auto=True, tx=cur_tx)
+            self._advance_ruling(cur_tx, ruling_id, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]
 
@@ -818,18 +1008,26 @@ class Desk:
             modes = {r["scope"]: {"bar": _load(r["bar_json"]), "grill": r["grill_mode"]} for r in rows}
             return {"default": modes.pop("default"), "programs": modes}
 
-    def attach_decision(self, ruling_id: str, decision_id: str, *, now_ms: int | None = None) -> bool:
-        with self.store.write("desk") as tx:
-            row = tx.execute("SELECT decision_id FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
+    def attach_decision(self, ruling_id: str, decision_id: str, *, now_ms: int | None = None, tx=None) -> bool:
+        @contextmanager
+        def _tx():
+            if tx is not None:
+                yield tx
+                return
+            with self.store.write("desk") as inner:
+                yield inner
+
+        with _tx() as cur_tx:
+            row = cur_tx.execute("SELECT decision_id FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
             if row is None:
                 raise ValueError(f"ruling not found: {ruling_id}")
             if row[0] is not None and row[0] != decision_id:
                 raise ValueError(f"ruling {ruling_id} is already bound to another decision")
             if row[0] == decision_id:
                 return False
-            tx.execute("UPDATE desk_rulings SET decision_id=? WHERE ruling_id=? AND (decision_id IS NULL OR decision_id=?)",
-                       (decision_id, ruling_id, decision_id))
-            tx.execute("UPDATE desk_run_items SET decision_id=? WHERE ruling_id=?", (decision_id, ruling_id))
+            cur_tx.execute("UPDATE desk_rulings SET decision_id=? WHERE ruling_id=?"
+                           " AND (decision_id IS NULL OR decision_id=?)", (decision_id, ruling_id, decision_id))
+            cur_tx.execute("UPDATE desk_run_items SET decision_id=? WHERE ruling_id=?", (decision_id, ruling_id))
             return True
 
     def record_standing_receipt(self, delivery_key: str, send_key: str, receipt: Any, *,

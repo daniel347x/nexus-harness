@@ -1,9 +1,10 @@
 """The runtime mail worker CLI (W2-A §6.6 item 3): ``oc.sh mail_worker --runtime ‹runtime›``.
 
-One bounded MailWorker pass over the engine store: the mailbox schema is ensured, the Door, Seats, Meta and Mail are
-wired through their existing constructors — with the Desk mirror and the Seats return mirror through runtime
-``getattr`` (A1), so either companion may land first — and the worker drains due looks then eligible takes for one
-runtime. ``--json`` prints the pass summary as one object; otherwise one human-readable line.
+One bounded MailWorker pass over the engine store: the mailbox and docket schemas are ensured, the Door, Seats, Meta,
+Docket and Mail are wired through their existing constructors — with the Desk delivery-validity predicate, the Desk
+mirror and the Seats return mirror through runtime ``getattr`` (A1), so either companion may land first, and Mail's
+fence is ``Docket.instruction_valid`` — and the worker drains due looks then eligible takes for one runtime. ``--json``
+prints the pass summary as one object; otherwise one human-readable line.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import json
 
 from engine import desk as engine_desk
 from engine import meta as engine_meta
+from engine.dk import Docket
 from engine.door import Door
 from engine.msg import Mail, MailWorker
 from engine.msg.store import adapt_desk_valid
@@ -24,7 +26,7 @@ from engine.store import Store
 #   id=oc-mail-worker@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox schema ensured, the real Door/Seats/Meta/Mail wired with the Desk delivery-validity predicate and both companion mirrors through runtime getattr (A1, None when absent), one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
+#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox and docket schemas ensured, the real Door/Seats/Meta/Docket/Mail wired with the Desk delivery-validity predicate, both companion mirrors through runtime getattr (A1, None when absent) and Docket.instruction_valid as the mailbox fence, one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
 # ]
 def main(argv=None) -> int:
     """Run one mail worker pass for ``--runtime``; print its summary and exit 0."""
@@ -34,13 +36,17 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     with Store.open() as store:
         Mail.ensure(store)
+        Docket.ensure(store)
         door = Door(store)
         seats = Seats(store, door=door)
         meta_reader = engine_meta.Meta(store)
+        docket = Docket(store, meta=meta_reader, seats=seats)
         mail = Mail(store, seats, meta=meta_reader, door=door,
                     desk_valid=adapt_desk_valid(store, getattr(engine_desk, "delivery_valid", None)),
+                    instruction_valid=docket.instruction_valid,
                     desk_mirror=getattr(engine_desk, "mirror_mail", None),
                     return_mirror=getattr(seats_batch, "on_mail_returned", None))
+        docket.mail = mail
         worker = MailWorker(store, args.runtime, door=door, mail=mail, clock=mail.clock)
         summary = worker.run_once()
     if args.json:

@@ -40,7 +40,8 @@ from ..seats import Seats
 from ..seats import address
 from ..seats.address import Resolved, ResolveStatus
 from ..store import Store, Tx
-from .store import Mail, WorkerWitness, ensure_seats_read_schemas, _should_return_unlive
+from .store import (Mail, WorkerWitness, ensure_seats_read_schemas, _should_return_unlive,
+                    _checker_takes_tx, _call_validity_checker)
 from .vocab import InvalidRecipient
 
 RUNTIMES = frozenset({"claude", "opencode", "antigravity"})
@@ -199,33 +200,44 @@ class MailWorker:
                     resolved.redirect or f"Redirected from {msg['recipient']} to {resolved.canonical}.")
         return resolved, bool(resolved.redirect), resolved.redirect
 
-    def _check_validity(self, msg: Mapping[str, Any], ts: float,
-                        *, resolved: Resolved | None = None) -> tuple[str, str | None]:
+    def _check_validity(self, msg: Mapping[str, Any], ts: float, *,
+                        resolved: Resolved | None = None, tx=None) -> tuple[str, str | None]:
         """Re-check ``not_before``, the source validity predicates and a handover presentation's review state.
 
         A ``handover:M-`` presentation carrying ``intended_session`` must name the CURRENT live holder: when a
         ``resolved`` object is supplied, the stored obligation owner is not enough and a presentation addressed to a
-        session that no longer holds the address withdraws as ``review_owner_changed`` (its key stays rearmable)."""
+        session that no longer holds the address withdraws as ``review_owner_changed`` (its key stays rearmable).
+
+        The source validity predicates run with the accepting transaction when one is open (the docket's
+        ``instruction_valid`` fence, called ``(tx, message)``); a predicate that needs a transaction and meets none
+        here is left to the in-transaction re-check in :meth:`take`."""
         if msg["not_before"] is not None and float(msg["not_before"]) > ts:
             return "not_before", "not_before in future"
         about = msg["about"] or ""
         checker = self.mail.desk_valid if about.startswith(("DR-", "desk:", "run:")) else (
             self.mail.instruction_valid if about.startswith(("D-", "dk:")) else None)
+        if checker is not None and tx is None and _checker_takes_tx(checker):
+            checker = None   # a transaction-scoped fence is re-checked inside the accepting transaction
         if checker is not None:
             try:
-                ok = bool(checker(dict(msg)))
+                ok, reason = _call_validity_checker(checker, tx, dict(msg))
             except Exception as exc:  # noqa: BLE001 — a failed validity read fails closed, pending for review
                 return "validity_error", f"{type(exc).__name__}: {exc}"
             if not ok:
-                return "invalid_withdraw", "source validity predicate returned False"
+                return "invalid_withdraw", reason or "source validity predicate returned False"
         if about.startswith("handover:M-"):
             try:
                 orig_id = int(about[len("handover:M-"):])
             except ValueError:
                 return "invalid_withdraw", "review_owner_changed"
-            orig = self.store.read("SELECT consumed_state FROM msg_messages WHERE id = ?", (orig_id,))
-            ob = self.store.read(
-                "SELECT state, owner_session FROM msg_handover_obligations WHERE message = ?", (orig_id,))
+            first_sql = "SELECT consumed_state FROM msg_messages WHERE id = ?"
+            second_sql = "SELECT state, owner_session FROM msg_handover_obligations WHERE message = ?"
+            if tx is not None:
+                orig = tx.execute(first_sql, (orig_id,)).fetchall()
+                ob = tx.execute(second_sql, (orig_id,)).fetchall()
+            else:
+                orig = self.store.read(first_sql, (orig_id,))
+                ob = self.store.read(second_sql, (orig_id,))
             if (not ob or ob[0]["state"] != "open"
                     or (orig and orig[0]["consumed_state"] == "consumed")
                     or (msg["intended_session"] and ob[0]["owner_session"] != msg["intended_session"])):
@@ -265,7 +277,7 @@ class MailWorker:
     #   id=msg@MailWorker.take,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit custody for one eligible pending row: keyset-page the due rows in bounded batches so unheld, busy or other-runtime rows never hide a deliverable one, resolve and pin each first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before, compose the exact body, mint the native id and CAS pending->delivering plus one sending attempt with write_started_at NULL and the taken message version recorded.,
+    #   comment=Commit custody for one eligible pending row: keyset-page the due rows in bounded batches so unheld, busy or other-runtime rows never hide a deliverable one, resolve and pin each first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before and the source validity predicates inside the accepting transaction (a fenced instruction withdrawn why='fenced'), compose the exact body, mint the native id and CAS pending->delivering plus one sending attempt with write_started_at NULL and the taken message version recorded.,
     # ]
     def take(self, now: float | None = None, busy_skip: set[tuple[str, str]] | None = None,
              *, seen: set[int] | None = None) -> dict | None:
@@ -321,6 +333,24 @@ class MailWorker:
                         continue
                     if cur["not_before"] is not None and float(cur["not_before"]) > ts:
                         tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
+                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
+                        continue
+                    v_state, v_why = self._check_validity(dict(cur), ts, resolved=resolved, tx=tx)
+                    if v_state == "invalid_withdraw":
+                        tx.execute(
+                            "UPDATE msg_messages SET state = 'withdrawn', why = ?, settled_at = ?, waiting_for = NULL, "
+                            "version = version + 1 WHERE id = ? AND state = 'pending'",
+                            (v_why or "source validity predicate returned False", ts, cur["id"]))
+                        tx.event("mail.withdrawn", at=ts, program=cur["program"], subject=f"M-{cur['id']}",
+                                 module="msg", by="engine",
+                                 why=v_why or "source validity predicate returned False", auto=True)
+                        continue
+                    if v_state == "not_before":
+                        tx.execute("UPDATE msg_messages SET waiting_for = 'not_before' "
+                                   "WHERE id = ? AND state = 'pending'", (cur["id"],))
+                        continue
+                    if v_state == "validity_error":
+                        tx.execute("UPDATE msg_messages SET waiting_for = 'invalid' "
                                    "WHERE id = ? AND state = 'pending'", (cur["id"],))
                         continue
                     composed_body, body_sha, carried_note_ids = self._compose_body(
@@ -470,7 +500,7 @@ class MailWorker:
     #   id=msg@MailWorker.deliver,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-#   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-resolves the live holder INSIDE it — so a handover committed just before it abandons with zero sends — and re-verifies witness, message delivering state, the custodied message version, an ask's unanswered state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip (a same-id retake instead stays look-only uncertain), an invalid Desk identity withdraws and mirrors, and anything else becomes look-only uncertain with its Desk mirror in that same transaction.,
+#   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-resolves the live holder INSIDE it — so a handover committed just before it abandons with zero sends — and re-verifies witness, message delivering state, the custodied message version, an ask's unanswered state, not_before, the source validity predicates inside that transaction (a superseded instruction withdrawn with its exact reason), holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip (a same-id retake instead stays look-only uncertain), an invalid Desk identity withdraws and mirrors, and anything else becomes look-only uncertain with its Desk mirror in that same transaction.,
     # ]
     def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
                 busy_skip: set[tuple[str, str]] | None = None) -> dict:
@@ -617,7 +647,7 @@ class MailWorker:
                 tx.execute("UPDATE msg_messages SET state = 'pending', waiting_for = ?, version = version + 1 "
                            "WHERE id = ? AND state = 'delivering'", (wf, cur_m["id"]))
                 return {"outcome": "abandoned", "reason": "pin_or_holder_changed"}
-            v_state, v_why = self._check_validity(cur_m, ts, resolved=resolved)
+            v_state, v_why = self._check_validity(cur_m, ts, resolved=resolved, tx=tx)
             if v_state == "invalid_withdraw":
                 tx.execute("UPDATE msg_attempts SET state = 'abandoned', version = version + 1 "
                            "WHERE id = ? AND state = 'sending' AND write_started_at IS NULL",
