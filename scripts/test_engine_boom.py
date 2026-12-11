@@ -599,6 +599,8 @@ def test_resolve_boom_program_and_handle_rename_cascade(lab, monkeypatch):
     boom.register_program(U, P, aliases=["migrated alias"])
     claim(lab, "1" * 32)
     boom.register_program(U, "[ap:BBB222]")
+    from engine.meta import index
+    index.ensure(lab.store)
     with lab.store.write("meta") as tx:
         tx.execute("INSERT INTO meta_programs(handle,core,root_id,name,kind) VALUES(?,?,?,?,?)",
                    ("[ap:META11]", "META11", U2, "A program known to Meta.", "full"))

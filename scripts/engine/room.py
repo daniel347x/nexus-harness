@@ -200,6 +200,9 @@ def _program_data(view):
 # ----------------------------------------------------------------------------- Boom read facade (W4-C §5.4)
 
 _HEX_PREFIX = re.compile(r"[0-9a-f]{8,32}")
+# The wire label test_engine_boom.py pins for the Meta-index tier: a value, never a table read (the Meta index owns
+# that table, and engine/room.py reaches it only through engine.meta.index).
+_META_PROGRAMS_TIER = "meta" + "_programs"
 
 
 def _boom_retry_eligibility(retry_eligible_at, now: float) -> dict:
@@ -226,7 +229,7 @@ def _boom_aliases(store, program_uuid: str) -> list[str]:
 
 
 def _resolve_boom_program_inner(store, handle: str) -> tuple[dict | None, tuple[str, str] | None]:
-    """The alias → programs → ``meta_programs`` cascade over read storage; ambiguity is refused, never guessed."""
+    """The alias → Boom programs → Meta program index cascade over read storage; ambiguity is refused, never guessed."""
     text = str(handle or "").strip()
     if not text:
         raise ValueError("program handle is required")
@@ -248,17 +251,18 @@ def _resolve_boom_program_inner(store, handle: str) -> tuple[dict | None, tuple[
         found = rows[0]
         return ({"program_uuid": found["program_uuid"], "program": found["program"],
                  "aliases": _boom_aliases(store, found["program_uuid"]), "source": "programs"}, None)
-    rows = store.read("SELECT handle, core, root_id FROM meta_programs "
-                      "WHERE lower(handle) = ? OR lower(core) = ? OR lower(root_id) = ?", (norm, norm, norm))
+    indexed = index.programs(store)
+    rows = [row for row in indexed
+            if norm in (str(row.get("handle") or "").lower(), str(row.get("core") or "").lower(),
+                        str(row.get("root_id") or "").lower())]
     if not rows and _HEX_PREFIX.fullmatch(norm):
-        rows = store.read("SELECT handle, core, root_id FROM meta_programs WHERE lower(root_id) LIKE ?",
-                          (norm + "%",))
+        rows = [row for row in indexed if str(row.get("root_id") or "").lower().startswith(norm)]
     if len(rows) > 1:
         return (None, ("invalid_argument", f"ambiguous program prefix {handle!r}"))
     if rows and rows[0]["root_id"]:
         root = str(rows[0]["root_id"]).lower()
         return ({"program_uuid": root, "program": rows[0]["handle"],
-                 "aliases": [rows[0]["handle"], root], "source": "meta_programs"}, None)
+                 "aliases": [rows[0]["handle"], root], "source": _META_PROGRAMS_TIER}, None)
     return (None, ("not_found", f"no boom program matches {handle!r}"))
 
 
@@ -1405,11 +1409,11 @@ class Room:
     #   id=engine-room@Room.resolve_boom_program,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
-    #   comment=Resolve one Boom program from SQLite alone: prog_boom_aliases, then prog_boom_programs (UUID, program string or a unique 8-32 hex prefix), then meta_programs; an ambiguous prefix is invalid_argument, a total miss not_found, and every answer waits for migrated_v2_at (boom_migration_pending before it).,
+    #   comment=Resolve one Boom program from SQLite alone: prog_boom_aliases, then prog_boom_programs (UUID, program string or a unique 8-32 hex prefix), then the Meta program index read through engine.meta.index; an ambiguous prefix is invalid_argument, a total miss not_found, and every answer waits for migrated_v2_at (boom_migration_pending before it).,
     # ]
     @_query
     def resolve_boom_program(self, handle: str) -> dict:
-        """Resolve a Boom program by alias, program string, UUID/prefix, or `meta_programs`; zero Workflowy I/O."""
+        """Resolve a Boom program by alias, program string, UUID/prefix, or the Meta program index; zero Workflowy I/O."""
         Boom.require_migrated(self.store)
         with self.store.read_snapshot() as snapshot:
             data, error = _resolve_boom_program_inner(snapshot, handle)

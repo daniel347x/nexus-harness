@@ -40,7 +40,7 @@ flowchart TD
         ENGINE_READ["engine Store.reader: Meta cards and data_version"]
         ROOM["Room program/session/holder/health envelopes<br/>one current lifecycle and execution authority"]
         SOCKET["oc_socket_wait.watch: note and holder reads every 90 s"]
-        BOOM["oc_socket_wait.boom_wait: local receipt every 5 s"]
+        BOOM["oc_socket_wait.boom_wait: Room.boom_run + prog_boom_waiters every 5 s"]
         HISTORY["oc_history capture / sweep / archive"]
         SWEEP["oc-history-sweep.timer: the daily sweep, without the App"]
         CHECK["oc_engine check: system timer every minute"]
@@ -82,7 +82,6 @@ flowchart TD
     PREFIX["oc_agy.resolve_id: exact ID locally; prefix is one resolve request"]
     OC["OpenCode service API"]
     WF["Workflowy node reads"]
-    LOCAL["Local receipt files"]
     TELEMETRY_SOURCES["Program Core and local telemetry sources; disposable parse cache"]
 
     LIST -->|"read-only Room (pane_room.py)"| ENGINE_READ
@@ -112,7 +111,7 @@ flowchart TD
     MCP --> IPC
     SOCKET --> WF
     SOCKET -->|"Claude Manager holder inventory"| IPC
-    BOOM --> LOCAL
+    BOOM -->|"read-only Room.boom_run (Store.reader)"| ENGINE_READ
     META --> OC
     IPC --> FRONT
     PREFIX --> IPC
@@ -170,7 +169,7 @@ browser page, archive child or keeper has its own budget and cursor.
 | Native steer queue, `oc_steer.agy_queue` | Stored card verdict and existing local Manager/send-admission policy | Initial card, then held changes; no nested wait and no state loop | Only an explicitly queued command; no Send in this observer |
 | OpenCode seat wait, `oc_seat.do_wait` | Meta card through `follow`, proxy diagnostics, one terminal native message read and accounting | Local engine component holds on autocommit `PRAGMA data_version` checks every 0.5 s; no repeated live state reads or timer in the wait | Stale or unindexed cards use the writer's one shared fresh observation, never persisted; terminal history does not decide phase |
 | Socket fallback, `oc_socket_wait.watch` | One Workflowy note and possible Claude Manager holder inventory | Every 90 s; local handover check between reads every 5 s | Stable Result/PARTIAL on two reads is collection evidence, not native process exit |
-| Typed boom wait, `oc_socket_wait.boom_wait` | Local run receipt, with socket fallback if it disappears | Every 5 s | Observes publication, not session idleness |
+| Typed boom wait, `oc_socket_wait.boom_wait` | Read-only `Room.boom_run(run_id)` over `Store.reader()` plus the live `prog_boom_waiters` witness; the socket marker names the run and stays the fallback if its note disappears | One `Room.boom_run` read every 5 s; registers and unregisters through `Boom.register_waiter` | Observes publication, not session idleness; zero `run.json` I/O |
 | Keeper Meta feed, `Meta.step` | Claude changes and inventory, OpenCode sessions and messages, Neon changes/select/inputs, NEXUS journal | Keeper targets a 5 s pass; backend pages and changed-session input reads multiply requests | Continues when no model turn is active; unavailable feeds remain unknown |
 | Fresh Meta views, `Meta.session` / `_busy_now` / `_fresh_program` | Stored cards or backend lifecycle reads, depending on question and backend | Single fresh Neon session selects its card twice; fresh batch selects once per id; fresh program selects all backends plus missing linked records | Caller driven; fresh does not uniformly mean live transcript observation |
 | Standing recovery and health | `oc_standing.read_session` through `Room.session`, with separate `holder_exists` and `resumable_holder`; App roles from `standing_roles`, `Room.holder` and `Room.health` | Held-role recovery once per minute after boot readiness; explicit health reads remain caller-driven; App standing view keeps its visible clock and server reuse | Unknown health is not stopped, and a closed resumable holder is not a working turn; retained standing-role launch policy is unchanged |

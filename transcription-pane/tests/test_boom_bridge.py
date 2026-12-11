@@ -2,7 +2,7 @@
 
 No real oc.sh, CLI, Workflowy, provider or model is ever run: a runner stands in for the child, except the cleanup case,
 which runs a tiny bash script under the real run_child to prove the process group is killed and reaped. Every answer
-first passes the read-only cutover gate, so the store here is a real ext4 engine.sqlite3 with the prog.boom schema and
+first passes the read-only cutover gate, so the store here is a real ext4 engine store with the prog.boom schema and
 prog_boom_meta['migrated_v2_at'] stamped, and the read modes are proved in-process from Room plus the disk blobs.
 """
 import scratch_settings  # noqa: F401  (a scratch Library before any pane import)
@@ -77,7 +77,7 @@ def bridge(runner, clock=None, activity=None, start=inline):
 
 @pytest.fixture(autouse=True)
 def engine(tmp_path, monkeypatch):
-    """A real ext4 engine.sqlite3 with prog.boom applied and the cutover gate stamped, per test."""
+    """A real ext4 engine store with prog.boom applied and the cutover gate stamped, per test."""
     from engine.prog import ensure
     from engine.prog.boom import Boom
     folder = tmp_path / 'engine'
