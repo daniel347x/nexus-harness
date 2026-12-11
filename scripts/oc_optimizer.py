@@ -1017,6 +1017,11 @@ async def _records(program: str) -> dict:
         name, note = await wf.read_note(program)
         note = html.unescape(note or "")
         interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+        if not stage_handle and isinstance(interface, dict):
+            # W4-A's root pointer stands in only while Room.policy has no authoritative stage handle.
+            seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
+            value = seed.get("stage_configuration")
+            stage_handle = (value.get("handle") if isinstance(value, dict) else value) or None
         _, kids = await cached_children(wf, program)
         working = next((k for k in kids if WORKING_NOTES.match(k.get("name") or "")), None)
         found = [k for k in kids if HOT_LIST.match(k.get("name") or "")]
@@ -1025,6 +1030,15 @@ async def _records(program: str) -> dict:
     found.sort(key=lambda k: "Test hot list" in (k.get("name") or ""))      # a 🏎️ page before an older 🔥 one
     hot = found[0] if found else None
     tests = policy.get("tests") or {}
+    if not tests and stage_handle:
+        try:
+            _, stage_note = await wf.read_note(str(stage_handle))
+        except Exception:  # noqa: BLE001 — an unreadable stage note leaves policy's answer as it is
+            stage_note = ""
+        stage = (extract_yaml_block(html.unescape(stage_note or ""), "stage_configuration") or {}).get(
+            "stage_configuration") or {}
+        if isinstance(stage, dict) and isinstance(stage.get("tests"), dict):
+            tests = stage["tests"]
     maps = policy.get("maps") or ([policy["map"]] if policy.get("map") else [])
     return {"name": re.sub(r"^\[name:[^\]]*\]\s*", "", name or "").strip(), "quick": is_quick,
             "policy": policy, "plan": policy.get("job") if is_quick else interface.get("state"),

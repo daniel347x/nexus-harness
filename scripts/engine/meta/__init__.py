@@ -2567,6 +2567,22 @@ class Meta:
         raw_manager_session = labels.get("manager_session")
         manager_session = (raw_manager_session.strip() if isinstance(raw_manager_session, str)
                            and raw_manager_session.strip() else None)
+        # W4-A: a primary-role tenure names the Manager Session it serves (its title, else its number + sub ordinal);
+        # the authority's answer wins over a card label.
+        own_tenures = (self._read_seats_tenures(session=row["id"]) if hasattr(self, "_read_seats_tenures") else [])
+        primary = next((item for item in own_tenures if (item.get("scope") or "") == ""
+                        and item.get("role") == "primary"), None)
+        if primary is not None:
+            import re as _re
+            match = _re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(primary.get("title") or ""), _re.I)
+            sub = (match.group(2).lower() if (match and match.group(2))
+                   else str(primary.get("sub_ordinal") or "").strip().lower())
+            if match:
+                ordinal = int(match.group(1))
+                manager_session = f"{ordinal}-{sub}" if sub else str(ordinal)
+            elif primary.get("number") is not None:
+                number = int(primary.get("number") or 0)
+                manager_session = f"{number}-{sub}" if sub else str(number)
         display = dict(shown["display"]) if isinstance(shown.get("display"), dict) else None
         prompt_drift = session_card.prompt_drift_of(shown)
         context = copy.deepcopy(shown["context"]) if isinstance(shown.get("context"), dict) else None
@@ -3408,8 +3424,9 @@ def _conductor_identity(row: dict, facts: dict, program: str | None,
             numbers = [n for n in (_tenure_number(t.get("number")) for t in bound or () if t.get("session"))
                        if n is not None]
             current = own_n == max(numbers) if numbers else False
-            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n, "sub_ordinal": 0,
-                     "current": current}, True, own_n, "conductor", fork_source)
+            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n,
+                     "sub_ordinal": own.get("sub_ordinal") or "", "current": current}, True, own_n,
+                    "conductor", fork_source)
         if rules.is_conductor_session(session):
             return None, True, number, "conductor", fork_source
     return None, False, (None if program is None else number), row.get("kind"), fork_source
