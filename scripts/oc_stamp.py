@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -370,6 +370,55 @@ class _LiveRows(Mapping):
         return len(_load().rows)
 
 
+class _LiveT3RowNames(Mapping):
+    """Read-only family -> t3 row name view backed by the live registry, in its t3_row_order."""
+
+    def __getitem__(self, family: str) -> str:
+        return _load().t3_names[family]
+
+    def __iter__(self):
+        return iter(_load().t3_row_order)
+
+    def __len__(self) -> int:
+        return len(_load().t3_row_order)
+
+
+class _LiveMapping(Mapping):
+    """Read-only view of one live registry mapping (role_words, audit_roles), read fresh from _load()."""
+
+    def __init__(self, source):
+        self._source = source
+
+    def __getitem__(self, key):
+        return self._source()[key]
+
+    def __iter__(self):
+        return iter(self._source())
+
+    def __len__(self) -> int:
+        return len(self._source())
+
+
+class _LiveFlagSet(Set):
+    """Read-only set view of the live registry's flagged rows, read fresh from _load()."""
+
+    def __init__(self, source):
+        self._source = source
+
+    def __contains__(self, value) -> bool:
+        return value in self._source()
+
+    def __iter__(self):
+        return iter(self._source())
+
+    def __len__(self) -> int:
+        return len(self._source())
+
+    @classmethod
+    def _from_iterable(cls, it):
+        return frozenset(it)
+
+
 def _lookup(rows: Mapping[str, RoleCode], code: str) -> RoleCode | None:
     text = code.strip()
     if not text:
@@ -385,12 +434,13 @@ def _lookup(rows: Mapping[str, RoleCode], code: str) -> RoleCode | None:
 
 
 ROWS: Mapping[str, str] = _LiveRows()
-_INITIAL = _load()
-T3_ROW_NAMES: dict[str, str] = {name: _INITIAL.t3_names[name] for name in _INITIAL.t3_row_order}
-READER_ONLY_ROWS = frozenset(code for code, row in _INITIAL.rows.items() if row.reader_only)
-AUTO_HELPER_ROWS = frozenset(code for code, row in _INITIAL.rows.items() if row.auto_helper)
-ROLE_ROWS: dict[str, str] = dict(_INITIAL.role_words)
-AUDIT_ROLES: dict[str, tuple[str | None, str]] = dict(_INITIAL.audit_roles)
+T3_ROW_NAMES: Mapping[str, str] = _LiveT3RowNames()
+READER_ONLY_ROWS: Set[str] = _LiveFlagSet(
+    lambda: frozenset(code for code, row in _load().rows.items() if row.reader_only))
+AUTO_HELPER_ROWS: Set[str] = _LiveFlagSet(
+    lambda: frozenset(code for code, row in _load().rows.items() if row.auto_helper))
+ROLE_ROWS: Mapping[str, str] = _LiveMapping(lambda: _load().role_words)
+AUDIT_ROLES: Mapping[str, tuple[str | None, str]] = _LiveMapping(lambda: _load().audit_roles)
 
 
 # @beacon[
@@ -463,21 +513,22 @@ def work_kind(row_code: str | None, seat_role: str | None = None, *,
 
 
 def telemetry_role(row: str | None, *, path: Path | None = None) -> str | None:
-    """The canonical telemetry role of one codebook row, with the family and audit-position fallbacks."""
+    """The canonical telemetry role of one codebook row: a registered row's own value (an explicit empty one stays
+    None), else the AUDIT_ position map, then the family, else None."""
     code = str(row or "").strip()
     if not code:
         return None
     registry = _load(path)
     role = _lookup(registry.rows, code)
-    if role is not None and role.telemetry_role:
+    if role is not None:
         return role.telemetry_role
     family, _, position = code.partition(".")
     upper = family.upper()
+    if upper.startswith("AUDIT_"):
+        return {"findings": "FINDINGS AUDITOR", "adjudicator": "ADJUDICATOR"}.get(position, "AUDITOR")
     known = registry.families.get(upper)
     if known is not None and known.telemetry_role:
         return known.telemetry_role
-    if upper.startswith("AUDIT_"):
-        return {"findings": "FINDINGS AUDITOR", "adjudicator": "ADJUDICATOR"}.get(position, "AUDITOR")
     return None
 
 
@@ -538,18 +589,20 @@ def display_group(row: str | None, *, path: Path | None = None) -> str:
 
 
 def allocator_block(row: str | None, *, path: Path | None = None) -> str:
-    """The allocator block of one codebook row (audit position, row override, family, else unknown)."""
+    """The allocator block of one codebook row: the live registry loads first (so a corrupt registry fails closed
+    even for AUDIT* codes); a registered row's own value wins, else an unregistered AUDIT* row reads by position
+    (adjudicator/verdict writer decide, every other audit finds), then the family, else unknown."""
     code = str(row or "").strip()
     if not code:
         return "unknown"
+    registry = _load(path)
+    role = _lookup(registry.rows, code)
+    if role is not None:
+        return role.allocator_block
     family, _, position = code.partition(".")
     upper = family.upper()
     if upper.startswith("AUDIT"):
         return "deciding" if position.lower() in ("adjudicator", "verdict_writer") else "findings"
-    registry = _load(path)
-    role = _lookup(registry.rows, code)
-    if role is not None and role.allocator_block:
-        return role.allocator_block
     known = registry.families.get(upper)
     if known is not None and known.allocator_block:
         return known.allocator_block
@@ -646,9 +699,9 @@ def ap_handle(value) -> str | None:
     return None
 
 
-def check_row(code):
-    """(the canonical code, None) for a known row; (the value as given, a warning) for an unknown one; (None, None)
-    for no row. Case is normalised only to a known code; reader-only rows are known (a writer warns on them itself)."""
+def _check_row(code, rows: Mapping[str, RoleCode]) -> tuple[Any, str | None]:
+    """(the canonical code, None) for a row known in `rows`; (the value as given, a warning) for an unknown one;
+    (None, None) for no row. One registry snapshot in, so a snapshot helper never mixes two generations."""
     if code is None:
         return None, None
     if not isinstance(code, str):
@@ -656,36 +709,30 @@ def check_row(code):
     text = code.strip()
     if not text:
         return None, None
-    known = _lookup(_load().rows, text)  # exact first, then folded; the first code wins a folded tie
+    known = _lookup(rows, text)  # exact first, then folded; the first code wins a folded tie
     if known is not None:
         return known.code, None
     return text, f"unknown row {text!r}"
 
 
-# @beacon[
-#   id=oc-stamp@row_options,
-#   slice_labels=opc-optimizer-clock,opc-basic,
-#   kind=ast,
-#   comment=List the one ROWS vocabulary from the sole config/stamp_rows.json registry, including separate ANALYST.wallclock clock work and ANALYST.tower architecture clearance; callers choose existing reader and verbosity projections without inventing row codes.,
-# ]
-def row_options(*, reader_only: bool = False, verbose: bool = False, include_all: bool = False,
-                cap_flag: str = "--all") -> str:
-    """ROWS for people, grouped by family.
+def check_row(code):
+    """(the canonical code, None) for a known row; (the value as given, a warning) for an unknown one; (None, None)
+    for no row. Case is normalised only to a known code; reader-only rows are known (a writer warns on them itself)."""
+    return _check_row(code, _load().rows)
 
-    Default is compact one line per family (`FAMILY: .sub1, .sub2, ...`), omitting auto-computed
-    `HELPER.<parent>` rows (and reader-only rows unless `include_all` or `reader_only`) with one
-    `oc_common.cap_line` footer. `verbose=True` prints one code per line with its label;
-    `include_all=True` includes auto `HELPER.<parent>` and reader-only rows.
-    """
+
+def _row_options(registry: _Registry, *, reader_only: bool = False, verbose: bool = False,
+                 include_all: bool = False, cap_flag: str = "--all") -> str:
+    """The `FAMILY: .sub1, .sub2, ...` / verbose / `--all` rendering of one registry snapshot's rows."""
     show_reader_only = include_all or reader_only
     show_auto_helpers = include_all
     families: dict[str, list[str]] = {}
     omitted = 0
-    for code in ROWS:
-        if code in READER_ONLY_ROWS and not show_reader_only:
+    for code, role in registry.rows.items():
+        if role.reader_only and not show_reader_only:
             omitted += 1
             continue
-        if code in AUTO_HELPER_ROWS and not show_auto_helpers:
+        if role.auto_helper and not show_auto_helpers:
             omitted += 1
             continue
         families.setdefault(code.split(".", 1)[0], []).append(code)
@@ -697,7 +744,8 @@ def row_options(*, reader_only: bool = False, verbose: bool = False, include_all
         for codes in families.values():
             for code in codes:
                 indent = "  " if "." in code else ""
-                label = ROWS[code] + ("  (reader-only: never passed)" if code in READER_ONLY_ROWS else "")
+                role = registry.rows[code]
+                label = role.label + ("  (reader-only: never passed)" if role.reader_only else "")
                 lines.append(f"{indent}{code:<{max(width - len(indent), len(code) + 2)}}{label}")
     else:
         for family, codes in families.items():
@@ -705,10 +753,10 @@ def row_options(*, reader_only: bool = False, verbose: bool = False, include_all
             for code in codes:
                 if "." in code:
                     sub = "." + code.split(".", 1)[1]
-                    if code in READER_ONLY_ROWS:
+                    if registry.rows[code].reader_only:
                         sub += " (reader-only)"
                     subs.append(sub)
-            head = family + (" (reader-only)" if family in READER_ONLY_ROWS else "")
+            head = family + (" (reader-only)" if registry.rows[family].reader_only else "")
             lines.append(f"{head}: {', '.join(subs)}" if subs else head)
     if omitted:
         from oc_common import cap_line
@@ -716,6 +764,25 @@ def row_options(*, reader_only: bool = False, verbose: bool = False, include_all
         if tail := cap_line(omitted, flag=cap_flag, noun=noun):
             lines.append(tail)
     return "\n".join(lines)
+
+
+# @beacon[
+#   id=oc-stamp@row_options,
+#   slice_labels=opc-optimizer-clock,opc-basic,
+#   kind=ast,
+#   comment=List the one ROWS vocabulary from the sole config/stamp_rows.json registry, read from one live _load() snapshot per call, including separate ANALYST.wallclock clock work and ANALYST.tower architecture clearance; callers choose existing reader and verbosity projections without inventing row codes.,
+# ]
+def row_options(*, reader_only: bool = False, verbose: bool = False, include_all: bool = False,
+                cap_flag: str = "--all") -> str:
+    """ROWS for people, grouped by family.
+
+    Default is compact one line per family (`FAMILY: .sub1, .sub2, ...`), omitting auto-computed
+    `HELPER.<parent>` rows (and reader-only rows unless `include_all` or `reader_only`) with one
+    `oc_common.cap_line` footer. `verbose=True` prints one code per line with its label;
+    `include_all=True` includes auto `HELPER.<parent>` and reader-only rows. One `_load()` snapshot per call.
+    """
+    return _row_options(_load(), reader_only=reader_only, verbose=verbose, include_all=include_all,
+                        cap_flag=cap_flag)
 
 
 # Refusing, not warning. The Field Notes' headless rule is that an unknown value warns, never refuses, unless refusing
@@ -727,16 +794,17 @@ def row_options(*, reader_only: bool = False, verbose: bool = False, include_all
 #   id=oc-stamp@row_refusal,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one check of a launcher's --row against the live JSON registry: (the canonical code, None) when it may be stamped (case folded to a known code; none when not required); (None, the whole refusal) for an unknown or reader-only code, or a missing one where `required` (the Manager's launch forms): what was passed, why it is refused and compact options by family (row_options). The caller prints it and starts nothing.,
+#   comment=The one check of a launcher's --row against the live JSON registry, from one _load() snapshot per call: (the canonical code, None) when it may be stamped (case folded to a known code; none when not required); (None, the whole refusal) for an unknown or reader-only code, or a missing one where `required` (the Manager's launch forms): what was passed, why it is refused and compact options by family (row_options). The caller prints it and starts nothing.,
 # ]
 def row_refusal(row, *, required: bool = False, where: str = "",
                 nothing: str = "Nothing started.") -> tuple[str | None, str | None]:
     """(code, None) to stamp, or (None, message) to refuse with. `where` names the launch form in a missing-row refusal;
     `nothing` is the caller's own ending (`Nothing started.`, `Nothing written.`, `Nothing sent.`)."""
-    code, why = check_row(row)
+    registry = _load()
+    code, why = _check_row(row, registry.rows)
     if why:
         reason = f"--row {row!r} refused: it is not a codebook row (oc_stamp.ROWS)."
-    elif code in READER_ONLY_ROWS:
+    elif code is not None and registry.rows[code].reader_only:
         reason = f"--row {code!r} refused: a reader-only row, the readers' own label, never stamped at a launch."
     elif code is None and required:
         reason = (f"--row is required here{f' ({where})' if where else ''}: every session the Manager starts carries "
@@ -745,7 +813,7 @@ def row_refusal(row, *, required: bool = False, where: str = "",
         return code, None
     return None, (f"❌ {reason} {nothing}\n   Pass --row CODE, the row of this session's own work (FAMILY, or "
                   "FAMILY.sub when you know it). The options, by family (also `oc.sh stamp --rows`):\n"
-                  + row_options(cap_flag="oc.sh stamp --rows --all"))
+                  + _row_options(registry, cap_flag="oc.sh stamp --rows --all"))
 
 
 def check_kind(kind):
@@ -804,26 +872,28 @@ def audit_family(containers) -> str | None:
 #   id=oc-stamp@role_row,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The default row for a seat's declared role code from the registry's role_words and audit_roles: a direct valid codebook row code first, then exact AUDIT_ROLES (with container family from audit_family) or ROLE_ROWS (implementer, spec author, … SUPPORT → SURVEY.support, RECON → RECON_FALLBACK; a remediation implementer IMPL.repair_chain); unknown role words return None rather than substring-guessing.,
+#   comment=The default row for a seat's declared role code from the registry's live role_words and audit_roles, read from one _load() snapshot per call: a direct valid codebook row code first, then exact AUDIT_ROLES (with container family from audit_family) or ROLE_ROWS (implementer, spec author, … SUPPORT → SURVEY.support, RECON → RECON_FALLBACK; a remediation implementer IMPL.repair_chain); unknown role words return None rather than substring-guessing.,
 # ]
 def role_row(role, *, remediation: bool = False, family: str | None = None) -> str | None:
     """The default row for a seat's declared role code (`IMPLEMENTER`, `spec_author`, `PRE-PASS`, `FINDINGS_AUDITOR`,
     or a direct codebook row code like `IMPL.primary`), or None. `family` is the audit family of the socket's
-    container (audit_family), for auditors. Unknown role words stay None (never guessed by substring)."""
+    container (audit_family), for auditors. Unknown role words stay None (never guessed by substring). One `_load()`
+    snapshot per call."""
     if not isinstance(role, str):
         return None
+    registry = _load()
     key = re.sub(r"[\s_-]+", " ", role).strip().casefold()
-    if key in AUDIT_ROLES:
-        fixed, position = AUDIT_ROLES[key]
+    if key in registry.audit_roles:
+        fixed, position = registry.audit_roles[key]
         family = fixed or family
         if not family:
             return None
-        return f"{family}.{position}" if f"{family}.{position}" in ROWS else family
-    row = ROLE_ROWS.get(key)
+        return f"{family}.{position}" if f"{family}.{position}" in registry.rows else family
+    row = registry.role_words.get(key)
     if row is not None:
         return "IMPL.repair_chain" if row == "IMPL.primary" and remediation else row
-    direct, why = check_row(role)
-    if direct and not why and direct not in READER_ONLY_ROWS:
+    direct, why = _check_row(role, registry.rows)
+    if direct and not why and not registry.rows[direct].reader_only:
         if direct == "IMPL.primary" and remediation:
             return "IMPL.repair_chain"
         return direct
@@ -834,15 +904,16 @@ def role_row(role, *, remediation: bool = False, family: str | None = None) -> s
 #   id=oc-stamp@t3_helper_row,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Amendment 3: a helper's row from its parent's stamped row, `HELPER.‹the t3 row name›` through T3_ROW_NAMES (ordered by the registry's t3_row_order; IMPL.primary → HELPER.Implementer, AUDIT_REMED.focused → HELPER.Auditor of a remediation (chain round)); None for no row or an unmapped family, where the caller keeps the launch form (HELPER.quick …).,
+#   comment=Amendment 3: a helper's row from its parent's stamped row, `HELPER.‹the t3 row name›` through the live T3_ROW_NAMES view (ordered by the registry's t3_row_order; IMPL.primary → HELPER.Implementer, AUDIT_REMED.focused → HELPER.Auditor of a remediation (chain round)), read from one _load() snapshot per call; None for no row or an unmapped family, where the caller keeps the launch form (HELPER.quick …).,
 # ]
 def t3_helper_row(parent_row) -> str | None:
     """`HELPER.‹name›` for a parent's row (`FAMILY` or `FAMILY.sub`), or None when there is no row or T3_ROW_NAMES
-    does not map its family. Never raises."""
-    row, _ = check_row(parent_row)
+    does not map its family. Never raises. One `_load()` snapshot per call."""
+    registry = _load()
+    row, _ = _check_row(parent_row, registry.rows)
     if not isinstance(row, str):
         return None
-    name = T3_ROW_NAMES.get(row.split(".", 1)[0].strip().upper())
+    name = registry.t3_names.get(row.split(".", 1)[0].strip().upper())
     return f"HELPER.{name}" if name else None
 
 
@@ -850,20 +921,21 @@ def t3_helper_row(parent_row) -> str | None:
 #   id=oc-stamp@launch_stamp,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The launch stamp a launcher writes into Claude launch labels or OpenCode session metadata: all seven LAUNCH_KEYS, None where unknown (an OpenCode fork must overwrite its base's), plus the warnings to print as one ⚠️ line. ROWS stays the sole live row-code view of config/stamp_rows.json and LAUNCHERS stays launcher identifiers; non-program lane attribution comes from config/session_kinds.toml and birth-stamped accounting_owner rather than per-kind ROWS codes. An unknown row or launcher, a reader-only row, a non-AP handle: kept as given, warned, never refused.,
+#   comment=The launch stamp a launcher writes into Claude launch labels or OpenCode session metadata: all seven LAUNCH_KEYS, None where unknown (an OpenCode fork must overwrite its base's), plus the warnings to print as one ⚠️ line. ROWS stays the sole live row-code view of config/stamp_rows.json and LAUNCHERS stays launcher identifiers, with the rows read from one _load() snapshot per call; non-program lane attribution comes from config/session_kinds.toml and birth-stamped accounting_owner rather than per-kind ROWS codes. An unknown row or launcher, a reader-only row, a non-AP handle: kept as given, warned, never refused.,
 # ]
 def launch_stamp(*, launcher, row=None, row_by=None, program=None, socket=None, leg=1) -> tuple[dict, list[str]]:
     """Every LAUNCH_KEY, explicit None where unknown, and the warnings. `row_by` defaults to `default` when a row is
-    given without it, and is None when there is no row."""
+    given without it, and is None when there is no row. One `_load()` snapshot per call."""
     warnings: list[str] = []
     try:
+        registry = _load()
         launcher_v = _scalar(launcher.strip() if isinstance(launcher, str) else launcher)
         if launcher_v not in LAUNCHERS:
             warnings.append(f"unknown launcher {launcher!r}")
-        row_v, why = check_row(row)
+        row_v, why = _check_row(row, registry.rows)
         if why:
             warnings.append(why)
-        elif row_v in READER_ONLY_ROWS:
+        elif row_v is not None and registry.rows[row_v].reader_only:
             warnings.append(f"row {row_v} is reader-only")
         row_by_v = None
         if row_v is not None:
