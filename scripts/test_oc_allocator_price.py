@@ -609,8 +609,8 @@ def test_option_ratios_native_prices_and_matched_speed(context):
     assert len(result["options"]) == 3
     assert all(row["label"] == "prior" for row in result["options"])
     assert result["options"][0]["eta"]["deciding"] > 0
-    assert result["prices"]["gpt-test@max|implementers"]["chatgpt:main/weekly"]["mean"] == 1
-    assert result["prices"]["gpt-test@max|implementers"]["claude:main/weekly"]["mean"] == 0
+    assert result["prices"][("gpt-test@max", "implementers")]["chatgpt:main/weekly"]["mean"] == 1
+    assert result["prices"][("gpt-test@max", "implementers")]["claude:main/weekly"]["mean"] == 0
     assert result["speed"]["gpt-test@max"] == {"value": 1.0, "label": "prior"}
     context["speed"] = {"gpt-test@max": {"value": 1.3, "label": "measured"}}
     assert price.option_ratios(context["program"], context)["speed"]["gpt-test@max"]["label"] == "measured"
@@ -827,7 +827,7 @@ def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknown
     assert tag == before
 
 
-def saved_look(tmp_path, look, *, problem_artifact=False):
+def saved_look(tmp_path, look, *, problem_artifact=False, problem=None):
     """Register one committed look (and optionally its problem input) in the engine store."""
     import hashlib
 
@@ -842,12 +842,12 @@ def saved_look(tmp_path, look, *, problem_artifact=False):
         writer = Allocator(store)
         writer.ensure_schema()
         writer.register_artifact(artifact_id="look_record:look-1", look_id="look-1",
-                                 artifact_kind="look_record", path=str(path),
+                                 artifact_kind="look_snapshot", path=str(path),
                                  sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                                  size_bytes=path.stat().st_size)
         if problem_artifact:
             side = tmp_path / "look-problem.json"
-            side.write_text(json.dumps(look.get("problem") or {}))
+            side.write_text(json.dumps(problem if problem is not None else (look.get("problem") or {})))
             writer.register_artifact(artifact_id="problem_input:look-1", look_id="look-1",
                                      artifact_kind="problem_input", path=str(side),
                                      sha256=hashlib.sha256(side.read_bytes()).hexdigest(),
@@ -867,11 +867,12 @@ def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, 
     recorded.update(audit_level_fixed="standard", current={"seats": {"implementers": [actual]}})
     row = {"key": "[ap:P]", "lines": 2, "audit_level": None, "seats": {
         "prompts": copy.deepcopy(recorded["ladders"]["prompts"]["seats"][0])}}
-    look = {"allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
+    look = {"look_id": "look-1", "allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
             "problem": {"programs": [recorded]}, "evaluator_context": context}
+    problem_input = look.get("problem")
     if source == "sidecar":
         look.pop("problem")
-    engine = saved_look(tmp_path, look, problem_artifact=(source == "sidecar"))
+    engine = saved_look(tmp_path, look, problem_artifact=(source == "sidecar"), problem=problem_input)
     monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
     written = tmp_path / "look.json"
     before = copy.deepcopy(look)

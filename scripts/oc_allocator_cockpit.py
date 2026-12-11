@@ -729,6 +729,7 @@ def _latest(directory):
     """The newest committed look from engine.sqlite3 and its registered artifact; no legacy file is read."""
     notes = []
     report, look = {}, {}
+    rows = []
     from engine.room import Room
     room = None
     try:

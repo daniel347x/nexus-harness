@@ -1020,7 +1020,9 @@ class Allocator:
             elif kind == "login_switch":
                 live = tx.execute("SELECT 1 FROM alloc_actuations WHERE kind='login_switch' AND pool=? "
                                   "AND selected_account=? AND target_account=? "
-                                  "AND submission_state IN ('submitted','sent','uncertain')",
+                                  "AND submission_state IN ('submitted','sent','uncertain') "
+                                  "AND application_state NOT IN "
+                                  "('applied','failed','superseded','not_applicable')",
                                   (pool, selected_account, target_account)).fetchone()
                 if live is not None:
                     raise ConflictError("login_switch_in_flight")

@@ -174,7 +174,7 @@ def _price_parts(key):
 def _price_entry(prices, seat, ladder):
     """One seat's window cells for one ladder; the typed pair first, a stored text key only for old fixtures."""
     entry = (prices or {}).get((seat, ladder))
-    if entry is None:
+    if not entry:
         entry = (prices or {}).get(f"{seat}|{ladder}")
     return entry or {}
 
@@ -1322,9 +1322,9 @@ def standing_allocation(p, current):
                 row[field][name] = known if isinstance(chosen, list) else known[0]
     option = next((o for o in p.get("options", []) if o["audit_level"] == row.get("audit_level")), {})
     for name, block in p.get("ladders", {}).items():
-        factor = (row.get("lines", 0) if name == "implementers" else
-                  option.get("eta", {}).get(name, 0) * row.get("lines", 0) +
-                  p.get("overhead_seat_hours_per_hour", {}).get(name, 0))
+        factor = ((row.get("lines") or 0) if name == "implementers" else
+                  (option.get("eta", {}).get(name, 0) or 0) * (row.get("lines") or 0) +
+                  (p.get("overhead_seat_hours_per_hour", {}).get(name, 0) or 0))
         if block.get("roles") and factor > 0 and not row["seats"].get(name):
             unknown.append(name)
     return row, sorted(set(unknown))
@@ -5143,7 +5143,9 @@ def _notice_records(allocation, recommendations, margins, look_id, now):
             look_id, "overhead_overrun" if overhead else "manager_recommendation",
             "overhead_overrun" if overhead else "other",
             _text_or(notice.get("text") or key), severity="action",
-            subject_program=(key.rsplit(":", 1)[0].removeprefix("manager:overhead:") if overhead else None),
+            subject_program=((key.removeprefix("manager:overhead:").split("]")[0] + "]")
+                             if overhead and re.match(r"\[ap:[A-Za-z0-9]{6}\]",
+                                                      key.removeprefix("manager:overhead:")) else None),
             subject_pool=notice.get("pool") or "", signature=notice.get("signature"),
             margin=(margins.get(key) or {}).get("new"), now=now,
             detail={"key": key, "signature": notice.get("signature"),

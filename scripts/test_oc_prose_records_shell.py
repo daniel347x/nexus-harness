@@ -8,6 +8,7 @@ and apostrophe stay literal in the stored record. No live service or live Manage
 """
 from __future__ import annotations
 
+import json
 import sys
 import textwrap
 
@@ -346,16 +347,8 @@ def test_the_launcher_keeps_dans_words_in_the_posture_page(tmp_path):
         assert cli.main() == 0
         assert seen["queue"]["entries"][0]["note"] == «WORDS», seen
         """, tmp_path)
-    queue = textwrap.dedent("""\
-        ```yaml
-        allocator_queue:
-          - program: "[ap:MDQ6N8]"
-            words: seat allocator
-            class: ordinary
-            note: Dan's $58 and $0.19 stay literal; `printf unexpected` stays text.
-        spikes: []
-        ```
-        """)
+    queue = json.dumps({"entries": [{"program": "[ap:MDQ6N8]", "words": "seat allocator",
+                                     "class": "ordinary", "note": WORDS}], "spikes": []})
     run_prose_command(tmp_path, f"posture --json --db {tmp_path / 'usage.sqlite'} --queue-file - "
                                 "--at 2026-11-18T05:00:19Z", setup, stdin=queue)
 
