@@ -641,7 +641,7 @@ def find_question(record, *, root=None, program=None):
 #   id=oc-view-cache@choose_action,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt hour first, then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
+#   comment=Pure cadence policy, the standing account's: refresh and the failed-attempt cooldown first (an explicit nextAutomaticAt is the sole authority when the attempt carries the key — None means an immediate retry, a number waits until it; only a keyless attempt falls back to failed_at + one hour), then purpose/policy rebuilds, cold or changed-writer builds, the successful-generation hour, cheap unknown probes, and due updates (a full after three deltas or a day); plan_build then applies the measured budget. A question (always a tool question) asked again is decided by question_action instead (its hour, then a delta when its records changed); request consults this for a question only when it has no earlier answer to build on, or on --refresh. Age or messages alone never spend a call.,
 # ]
 def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     """Choose work without mutating account, cut, attempt, or successful counters.
@@ -668,9 +668,15 @@ def choose_action(entry, configuration, probe=None, refresh=False, now=None):
     attempt = entry.get("attempt") or {}
     failed_at = _number(attempt.get("at"))
     failed = attempt.get("state") in {"failed", "refused", "quota-refused", "quota_refused"} or attempt.get("quotaRefused") is True
-    if failed and failed_at is not None and now < failed_at + HOUR:
-        return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
-                      next_at=failed_at + HOUR)
+    if failed:
+        if "nextAutomaticAt" in attempt:
+            next_at = _number(attempt.get("nextAutomaticAt"))
+            if next_at is not None and now < next_at:
+                return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
+                              next_at=next_at)
+        elif failed_at is not None and now < failed_at + HOUR:
+            return action(None, "The latest failed or quota-refused attempt waits one hour before an automatic retry.",
+                          next_at=failed_at + HOUR)
 
     previous = entry.get("configuration") or {}
     policy_changed = (probe.get("policyChanged") is True
