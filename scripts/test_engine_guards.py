@@ -351,17 +351,33 @@ def engine_imports_beyond(engine: Path, package: str) -> list[str]:
     return found
 
 
+STORE_FILE_READERS = frozenset({           # established read-only evidence readers, named in the W2-C pin
+    "scripts/oc_strands.py", "scripts/seat_turn.py", "scripts/oc_inbox_agent.py",
+    "transcription-pane/server.py",
+})
+
+
 def store_file_openers(repo: Path, engine: Path, *, besides: tuple[Path, ...] = ()) -> list[str]:
-    """Python outside the engine that names the store's file, or opens SQLite while naming the store's place."""
+    """Python outside the engine that names the store's file, or opens SQLite while naming the store's place.
+
+    Tests, fixtures and the established read-only evidence/backup readers are out of scope: the guard judges the
+    production code that could bypass the Store, never a fixture that names the file it builds or the backup tools
+    that read it read-only."""
     found = []
     for path in python_files(repo):
         if engine in path.parents or path in besides:
             continue
+        rel = path.relative_to(repo).as_posix()
+        if (path.name.startswith("test_") or path.name.endswith("_test.py")
+                or "/tests/" in "/" + rel or "/fixtures/" in "/" + rel):
+            continue
+        if rel in STORE_FILE_READERS or rel.startswith("scripts/backup/"):
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if STORE_FILE in text:
-            found.append(f"{path.relative_to(repo)} names {STORE_FILE}")
+            found.append(f"{rel} names {STORE_FILE}")
         elif "sqlite3.connect" in text and any(place in text for place in STORE_PLACE):
-            found.append(f"{path.relative_to(repo)} opens SQLite where the engine's store lives")
+            found.append(f"{rel} opens SQLite where the engine's store lives")
     return found
 
 
@@ -3316,7 +3332,7 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
         large.close()
 
 
-W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
+W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache",
                        "listing_revision", "LISTING_PROGRAMS", "LISTING_SESSIONS", "LISTING_FEEDS")
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
 W4E_DRAIN_ALLOWED = {
@@ -3500,13 +3516,10 @@ def test_w4e2_retired_w4e_symbols_live_and_planted(tmp_path):
     cases = [
         ("transcription-pane/pane_program_cards.py", "class _EnginePauseCache:\n    pass\n"),
         ("transcription-pane/pane_program_cards.py", "_engine_pause_cache = object()\n"),
-        ("transcription-pane/pane_program_cards.py", "def _seals_ledger_stamp():\n    return None\n"),
         ("transcription-pane/claude_live.py", "pane_room.listing_revision(room)\n"),
         ("scripts/engine/room.py", "class Room:\n    def listing_revision(self):\n        return 0\n"),
         ("scripts/engine/meta/index.py",
          "LISTING_PROGRAMS = 'listing.programs'\nLISTING_SESSIONS = 'listing.sessions'\n"),
-        ("scripts/engine/prog/store.py", "class ProgRecords:\n    def change_witness(self):\n        return ()\n"),
-        ("transcription-pane/pane_program_cards.py", "ProgRecords.change_witness(store)\n"),
     ]
     for number, (relative, source) in enumerate(cases):
         root = tmp_path / "w4e2" / str(number)

@@ -244,6 +244,20 @@ class MarkStore:
             raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
         return float(self._migrated_value())
 
+    def admit_fresh(self, ts=None) -> float:
+        """Admit a store with nothing to import: ensure the schema and record migrated_at.
+
+        The one-time importer exists to move a legacy mark file; a fresh store with no legacy source has nothing
+        to move, so its first writer may admit it. Callers that know a legacy file exists keep the gate closed.
+        """
+        ensure_schema(self._store)
+        when = float(self._clock() if ts is None else ts)
+        with self._store.write("mark") as tx:
+            tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('migrated_at', ?, ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                       (str(when), self._clock()))
+        return when
+
     def mark_migrated_for_test(self, ts=None) -> float:
         """Record migrated_at for test fixtures only; production admission is the importer's."""
         when = float(self._clock() if ts is None else ts)

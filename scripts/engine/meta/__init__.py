@@ -1697,7 +1697,10 @@ class Meta:
     def _fresh_policy(self, program: str) -> dict:
         """Read one program's policy from live records now, strictly read-only (SQLite and Workflowy)."""
         program = rules.program_handle(program) or str(program)
-        return policy.fresh_policy(self.feeds["records"], program, now=self.clock())
+        port = self.feeds.get("records")
+        if port is None:      # a caller-injected feed set may name no records port: the live adapter is the default
+            port = _feeds.WorkflowyRecords()
+        return policy.fresh_policy(port, program, now=self.clock())
 
     def _read_registry(self, handle: str, out: "_Plan", now: float) -> None:
         try:
@@ -3803,6 +3806,14 @@ def _accounting_owner(row: dict) -> str | None:
             return value.strip()
     return None
 
+
+def _member_turn_live(row: dict, coverage: dict) -> bool | None:
+    """Canonical phase when card-backed; only explicit busy evidence survives legacy rows."""
+    if _card(row) is not None:
+        ph = _canonical_phase(row, coverage)
+        return None if ph == "unknown" else ph in session_card.LIVE_PHASES
+    entry = coverage.get(_backend(row))
+    return None if is_silent(entry) or is_not_offered(entry) else True if row.get("busy") else None
 
 
 def _reasons(card: dict | None, watched: int) -> list[str]:

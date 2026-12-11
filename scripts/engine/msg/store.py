@@ -865,6 +865,9 @@ class Mail:
                 "AND (consumed_state IS NULL OR consumed_state != 'consumed') "
                 "AND (recipient LIKE 'program:%' OR recipient LIKE 'role:%' OR recipient = 'manager') "
                 "AND (about IS NULL OR about NOT LIKE 'handover:M-%') "
+                "AND COALESCE(legacy, 0) = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM msg_handover_obligations h "
+                "WHERE h.message = msg_messages.id AND h.state != 'open') "
                 "UNION "
                 "SELECT message AS id FROM msg_handover_obligations WHERE state = 'open'"
                 ") WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",

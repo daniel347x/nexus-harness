@@ -74,11 +74,19 @@ class SessionPins:
     def _marks(self, read_only=False):
         """One mark store for a read or a write: the injected store, else the engine store itself."""
         if self._store is not None:
-            yield MarkStore(self._store, clock=self.clock)
+            marks = MarkStore(self._store, clock=self.clock)
+            if not read_only and not marks.is_migrated() and (self.path is None or not self.path.exists()):
+                marks.admit_fresh()
+            yield marks
             return
         store = Store.reader() if read_only else Store.open()
         try:
-            yield MarkStore(store, clock=self.clock)
+            marks = MarkStore(store, clock=self.clock)
+            if not read_only and not marks.is_migrated() and (self.path is None or not self.path.exists()):
+                # A fresh store with no legacy mark file has nothing for the importer to move: admit it now,
+                # so the first pin on a new install works. An existing legacy file keeps the gate closed.
+                marks.admit_fresh()
+            yield marks
         finally:
             store.close()
 

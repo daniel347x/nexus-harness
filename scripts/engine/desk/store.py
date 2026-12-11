@@ -301,15 +301,6 @@ def mirror_mail(tx, message: Mapping[str, Any], attempt: Mapping[str, Any] | Non
     _advance_ruling_tx(tx, about, at_ms)
 
 
-def _delivery_text(delivery: Mapping[str, Any], ruling_id: str) -> str:
-    """Compose one Desk message, letting a builder see the allocated ruling id."""
-    builder = delivery.get("message_builder")
-    if callable(builder):
-        return builder(ruling_id)
-    text = delivery.get("message_text")
-    return text(ruling_id) if callable(text) else text
-
-
 def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
     """Extract readable receipt text from a latest msg_attempts row's evidence column, or None when absent."""
     if not attempt:

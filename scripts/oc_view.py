@@ -2302,12 +2302,13 @@ def _sealed_model(ap, value, twin, parse, default):
 
 
 def _boom_not_migrated(error) -> bool:
-    """Whether error is the typed pre-cutover Boom refusal (engine is imported lazily by this view)."""
+    """Whether error is a typed pre-cutover refusal: Boom, or the program records' own gate (both exit 75)."""
     try:
         from engine.prog.boom import BoomNotMigrated
+        from engine.store import ProgNotMigrated
     except ImportError:
         return False
-    return isinstance(error, BoomNotMigrated)
+    return isinstance(error, (BoomNotMigrated, ProgNotMigrated))
 
 
 def _boom_migration_exit(error, *, json_mode: bool) -> None:

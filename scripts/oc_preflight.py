@@ -1397,9 +1397,15 @@ async def run(args: argparse.Namespace) -> int:
                                "error": {"code": "unknown_coverage",
                                          "message": str(error).splitlines()[0][:160]}}
                 pdata = (pol_ans.get("data") or {}) if isinstance(pol_ans, dict) else {}
+                pre_seed = iface.get("seed") if isinstance(iface, dict) and isinstance(iface.get("seed"), dict) else {}
+                quick_seed = str(pre_seed.get("kind") or "").strip().lower() in ("job", "quick")
                 if pol_ans.get("ok") is False:
-                    r.bad("program policy", f"{pdata.get('policy_coverage') or 'unknown'}: "
-                                            f"{pdata.get('policy_last_error') or (pol_ans.get('error') or {}).get('message') or 'unreadable'}")
+                    if quick_seed and (pdata.get("policy_coverage") or "") in ("stage_config_missing", "not_indexed"):
+                        # A quick job carries no StageConfiguration policy: nothing is wrong when it names none.
+                        r.note("program policy", "a quick job carries no StageConfiguration policy")
+                    else:
+                        r.bad("program policy", f"{pdata.get('policy_coverage') or 'unknown'}: "
+                                                f"{pdata.get('policy_last_error') or (pol_ans.get('error') or {}).get('message') or 'unreadable'}")
                 if pdata.get("superseded_root_policy_present"):
                     r.note("superseded root policy stub present",
                            f"authoritative StageConfiguration is {pdata.get('stage_config_handle')}; the next "

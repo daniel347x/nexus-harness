@@ -117,14 +117,6 @@ SCHEMA = (
 )
 VERSION = "sessions.version"     # meta_cursors' row: the last version a session row was written at
 IDENTITY = "index.identity"      # meta_cursors' row: this index's identity (dropped with the index, then new)
-# The App's change witnesses (P0 #3, 2026-12-10): every write a program or session listing can show advances one of
-# these counters in the same transaction, so a reader proves "nothing it could show changed" with two primary-key
-# lookups instead of PRAGMA data_version, which ticks on the engine heartbeat and every desk/seat/allocator write.
-LISTING_PROGRAMS = "listing.programs"   # meta_programs, meta_legs, the record kinds, a listing write
-LISTING_SESSIONS = "listing.sessions"   # meta_sessions, the close rows, a prune, a backend feed's coverage transition,
-                                        # and meta_legs: their line/leg and conductor projections
-                                        # ride every session row a cached session drain serves
-LISTING_FEEDS = (LISTING_PROGRAMS, LISTING_SESSIONS)
 PROGRAM_SUMMARIES_CURSOR = "program_summaries"   # meta_cursors' row: the materialized summaries' event cursor (W4-E)
 PROGRAM_SUMMARIES_SCHEMA_VERSION = 1             # the summary_json payload's schema version (W4-E P1)
 TABLES = ("meta_cursors", "meta_sessions", "meta_programs", "meta_legs", "meta_program_summaries")
@@ -172,55 +164,10 @@ def _row(row) -> dict:
     return out
 
 
-# ------------------------------------------------------------------ listing witnesses
-
-def advance(tx, feed: str) -> None:
-    """Advance one listing witness inside the caller's meta transaction.
-
-    A counter, never a timestamp: a write that changes no row a listing can show does not call this, and two writes
-    in one transaction still move it. ``LISTING_PROGRAMS`` covers programs, legs, tenures and the record kinds a leg's
-    stored kind filters by; ``LISTING_SESSIONS`` covers session rows, close receipts, prunes and a backend feed's
-    coverage transitions (a silent or recovered feed projects its sessions unknown or known again). A leg or a tenure
-    write advances BOTH: its line/leg and tenure/conductor projections ride every session row a cached session drain
-    serves, so a session reader left on the old counter would serve pre-binding ``kind``/``conductorN``/``tenure``."""
-    tx.execute("INSERT INTO meta_cursors(feed, cursor, state) VALUES (?, '1', 'ok') ON CONFLICT(feed) DO UPDATE SET "
-               "cursor=CAST(CAST(meta_cursors.cursor AS INTEGER)+1 AS TEXT)",
-               (feed,))
-
-
 def cursor(store, feed: str) -> str | None:
     """One feed's cursor by primary key: an O(1) read for a caller that needs one, never the whole table."""
     rows = _read(store, "SELECT cursor FROM meta_cursors WHERE feed=?", (feed,))
     return rows[0]["cursor"] if rows else None
-
-
-# @beacon[
-#   id=engine-meta-index@listing_revision,
-#   slice_labels=opc-engine,opc-room-api,opc-programs,
-#   kind=ast,
-#   comment=The listings' O(1) change witness, from two meta_cursors counters advanced in the same transaction as every write a program or session listing can show: programs, legs, tenures and record kinds; session rows, close receipts, prunes, a backend feed's coverage transitions, and the legs and tenures whose line/leg and tenure/conductor projections ride every session row. Never ticks on engine_heartbeat, desk, seat or allocator writes, so an idle reader proves nothing changed without PRAGMA data_version or a table scan.,
-# ]
-def listing_revision(store) -> dict:
-    """What a program or session listing can show, as counters that move only when that changes.
-
-    ``{present, programs_rev, sessions_rev, pauses_rev, combined}``: ``pauses_rev`` is the programs counter (a pause
-    lives in a program's own records) and ``combined`` is ``(programs_rev, sessions_rev)``. A leg or tenure write moves
-    both counters (both listings project it). An absent index answers ``present: False`` and zeros — nothing of it is
-    listed. Two primary-key lookups, no scan and no schema write."""
-    if not present(store):
-        return {"present": False, "programs_rev": 0, "sessions_rev": 0, "pauses_rev": 0, "combined": (0, 0)}
-    held = {r["feed"]: r["cursor"] for r in
-            _read(store, "SELECT feed, cursor FROM meta_cursors WHERE feed IN (?,?)", LISTING_FEEDS)}
-
-    def count(value) -> int:
-        try:
-            return max(0, int(value))
-        except (TypeError, ValueError):
-            return 0
-
-    programs, sessions = count(held.get(LISTING_PROGRAMS)), count(held.get(LISTING_SESSIONS))
-    return {"present": True, "programs_rev": programs, "sessions_rev": sessions, "pauses_rev": programs,
-            "combined": (programs, sessions)}
 
 
 # ------------------------------------------------------------------ cursors and coverage
@@ -238,8 +185,7 @@ def set_cursor(tx, feed: str, cursor, *, store_identity=None, state="ok", why=No
                "ON CONFLICT(feed) DO UPDATE SET cursor=excluded.cursor, store_identity=excluded.store_identity, "
                "at=excluded.at, state=excluded.state, since=NULL, why=NULL",
                (feed, None if cursor is None else str(cursor), store_identity, now, state, None, why))
-    if prior is not None and prior["state"] == "silent":
-        advance(tx, LISTING_SESSIONS)
+
 
 
 def set_silent(tx, feed: str, why: str, *, now=None) -> None:
@@ -250,8 +196,7 @@ def set_silent(tx, feed: str, why: str, *, now=None) -> None:
     tx.execute("INSERT INTO meta_cursors(feed, at, state, since, why) VALUES (?,?,?,?,?) ON CONFLICT(feed) DO UPDATE "
                "SET state='silent', since=COALESCE(meta_cursors.since, excluded.since), why=excluded.why",
                (feed, None, "silent", now, why))
-    if prior is None or prior["state"] != "silent":
-        advance(tx, LISTING_SESSIONS)
+
 
 
 # ------------------------------------------------------------------ sessions
@@ -362,7 +307,6 @@ def put_sessions(tx, rows: list[dict], *, replace: bool = True) -> int:
                "cursor=excluded.cursor", (VERSION, str(head + len(rows))))
     tx.execute("INSERT OR IGNORE INTO meta_cursors(feed, cursor, state) VALUES (?,?,'ok')",
                (IDENTITY, __import__("uuid").uuid4().hex))
-    advance(tx, LISTING_SESSIONS)
     cols = ",".join(SESSION_COLUMNS)
     verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
     return tx.executemany(f"{verb} INTO meta_sessions({cols}) VALUES ({','.join('?' * len(SESSION_COLUMNS))})",
@@ -422,7 +366,6 @@ def put_program(tx, row: dict) -> None:
     cols = ",".join(PROGRAM_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_programs({cols}) VALUES ({','.join('?' * len(PROGRAM_COLUMNS))})",
                tuple(dump(row.get(c)) if c in _JSON else row.get(c) for c in PROGRAM_COLUMNS))
-    advance(tx, LISTING_PROGRAMS)
 
 
 # @beacon[
@@ -460,7 +403,6 @@ def upsert_program_policy(tx, *, handle: str, core: str | None, kind: str | None
 def bump(tx, handle: str, now: float) -> None:
     """A program's answer changed: its version moves (``Changes`` and the overview's cards carry it)."""
     tx.execute("UPDATE meta_programs SET version=version+1, updated_at=? WHERE handle=?", (now, handle))
-    advance(tx, LISTING_PROGRAMS)
 
 
 def leg(store, socket: str) -> dict | None:
@@ -583,8 +525,6 @@ def put_leg(tx, row: dict) -> None:
     cols = ",".join(LEG_COLUMNS)
     tx.execute(f"INSERT OR REPLACE INTO meta_legs({cols}) VALUES ({','.join('?' * len(LEG_COLUMNS))})",
                tuple(row.get(c) for c in LEG_COLUMNS))
-    advance(tx, LISTING_PROGRAMS)
-    advance(tx, LISTING_SESSIONS)
 
 
 # ------------------------------------------------------------------ program summaries (W4-E)
@@ -844,8 +784,6 @@ def prune_step(store, now: float, *, days: float = 30, after: tuple[float, int] 
             predicate=lambda row: not row["busy"] and (row["program"] is None or row["program"] not in live),
             delete_limit=delete_limit, examine_limit=examine_limit,
         )
-        if step.deleted:      # a row a session listing could show left the index
-            advance(tx, LISTING_SESSIONS)
         return step
 
 

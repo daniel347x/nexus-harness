@@ -36,10 +36,8 @@ QUIET = (True, ["Program Core: no session of the program on either backend"], []
 
 @pytest.fixture(autouse=True)
 def _clear_registry_cache():
-    """The full-history registry reader caches one archive note per (handle, revision); a test never reuses another's."""
-    oc_registry._cache.clear()
+    """The registry's retired cache is gone (W4-A): the fixture stays as the tests' one isolation hook."""
     yield
-    oc_registry._cache.clear()
 
 
 def iso(seconds):

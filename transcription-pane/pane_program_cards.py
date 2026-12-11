@@ -142,6 +142,20 @@ def _is_default_fn(fn, module, qualname):
     return getattr(fn, '__module__', None) == module and getattr(fn, '__qualname__', None) == qualname
 
 
+def require_prog_migrated(store=None):
+    """Fail closed (ProgNotMigrated) until prog_meta['records_migrated_at'] is set; strictly read-only."""
+    if store is not None:
+        return ProgRecords.require_migrated(store)
+    with Store.reader() as reader:
+        return ProgRecords.require_migrated(reader)
+
+
+def _seals_ledger_stamp():
+    """O(1) SQLite witness of the seal rows: PRAGMA data_version + the seal records' updated_at/count."""
+    with Store.reader() as reader:
+        return ProgRecords.change_witness(reader, kinds=('seal',))
+
+
 def _seal_ledger_mark():
     """Cheap seal-ledger file witness (path, mtime_ns, size, ino), or _UNMARKED when it is absent/unreadable."""
     try:

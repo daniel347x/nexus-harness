@@ -715,7 +715,6 @@ class ClaudeList:
         self.host_store, self.host_version, self.process = None, None, None
         self.agy_store, self.agy_version = None, None
         self.room_store_id, self.room_cursor = None, None
-        self._fill_revision = None       # (store identity, Room sessions counter) the last validated Room drain read
         self.room_coverage = {}
         self._running_program_cores: set[str] = set()  # Room programs running=True, refreshed with each program drain
         self._room_error: str | None = None            # the last concrete lap-level Room read failure, cleared by a clean lap
@@ -1349,7 +1348,6 @@ class ClaudeList:
             room = pane_room.open_room()
             if room is None:
                 if self.room_store_id is not None:
-                    self._room_error = 'established Room store unavailable'
                     raise ReaderError(502, 'read-failure', 'established Room store unavailable')
             else:
                 store_id = pane_room.store_identity()
@@ -1361,60 +1359,24 @@ class ClaudeList:
                             and (probe.get('coverage') or {}).get('store') != 'silent'
                             and isinstance((probe.get('data') or {}).get('head'), int)
                             and not isinstance((probe.get('data') or {}).get('head'), bool))
-                revision = pane_room.listing_revision(room)
-                rev_key = None if revision is None else revision.get('sessions_rev')
-                reuse = (rev_key is not None and self._fill_revision == (store_id, rev_key)
-                         and self.room_store_id == store_id)
-                if reuse:
-                    # The index still holds what the last validated drain read: reuse those items, read no session
-                    # rows (P0 #3: an idle refill of 5,500 sessions is zero store reads).
-                    held = list(self._room_items.values())
-                    cc_items = [item for item in held if item.get('backend') != 'antigravity']
-                    agy_items = [item for item in held if item.get('backend') == 'antigravity']
-                    cc_ans = agy_ans = None
-                    if not probe_ok:
-                        self._room_error = 'Room inventory drain failed'
-                        raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
-                else:
-                    try:
-                        cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=pane_room.DRAIN_PAGE)
-                    except pane_room.ROOM_READ_ERRORS:
-                        cc_items, cc_ans = [], None
-                    try:
-                        agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
-                    except pane_room.ROOM_READ_ERRORS:
-                        agy_items, agy_ans = [], None
-                    if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
-                        self._room_error = 'Room inventory drain failed'
-                        raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
-                # The inventory succeeded: this fill's lap-level Room read is clean even if the program drain below fails.
-                self._room_error = None
                 try:
-                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
-                except pane_room.ROOM_READ_ERRORS as error:
-                    # A program-drain failure never aborts a full fill: the prior running set stays and the
-                    # observation reports stale until a later drain succeeds.
-                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
-                else:
-                    if (pane_room.drain_ok(prog_ans)
-                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
-                        self._running_program_cores = {
-                            core for item in prog_items if isinstance(item, dict)
-                            and (core := _program_core(item.get('program')))}
-                        self._programs_error = None
-                        self._room_observed_at = float(self.clock())
-                    else:
-                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
+                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=20)
+                except pane_room.ROOM_READ_ERRORS:
+                    cc_items, cc_ans = [], None
+                try:
+                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=20)
+                except pane_room.ROOM_READ_ERRORS:
+                    agy_items, agy_ans = [], None
+                if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                    raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
-                enrichment_errors: list[str] = []
                 try:
                     for r in self._read('list', summary=True, role='Manager'):
                         if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                             host_by_id[r['execution_id']] = r
-                except ReaderError as error:
-                    enrichment_errors.append(f'native host enrichment failed: {error}')
+                except ReaderError:
                     self._host_error = None
                 covered = {'Manager'}
                 settings = self.facade.universe.settings
@@ -1431,8 +1393,7 @@ class ClaudeList:
                             if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                                 host_by_id[r['execution_id']] = r
                         covered.add(view)
-                    except ReaderError as error:
-                        enrichment_errors.append(f'native host enrichment failed: {error}')
+                    except ReaderError:
                         self._host_error = None
                 if self._agy_enabled():
                     try:
@@ -1443,8 +1404,7 @@ class ClaudeList:
                                     norm = normalize_agy_record(r)
                                     if isinstance(norm.get('execution_id'), str):
                                         host_by_id[norm['execution_id']] = norm
-                    except ReaderError as error:
-                        enrichment_errors.append(f'native host enrichment failed: {error}')
+                    except ReaderError:
                         self._host_error = None
                     for item in agy_items:
                         sid = item.get('id')
@@ -1454,13 +1414,9 @@ class ClaudeList:
                             for norm in self._agy_select_one(sid):
                                 if isinstance(norm.get('execution_id'), str):
                                     host_by_id[norm['execution_id']] = norm
-                        except ReaderError as error:
-                            enrichment_errors.append(f'native host enrichment failed: {error}')
+                        except ReaderError:
                             self._host_error = None
                             break
-                # Room-owned rows publish regardless; a native enrichment outage is named in the observation and
-                # clears on the next fully clean pass, so a transient host restart never latches the feed stale.
-                self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
 
                 reset = reset or (self.room_store_id is not None and store_id != self.room_store_id)
                 if reset:

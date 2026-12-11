@@ -2928,6 +2928,13 @@ def _tenure_row(item: dict) -> dict:
     the legacy opencode_session_id an older reader matches an OpenCode base session by."""
     row = dict(item)
     row["report"] = item.get("report_ap")
+    briefs = item.get("briefs_json")
+    if isinstance(briefs, str):
+        try:
+            briefs = json.loads(briefs)
+        except ValueError:
+            briefs = None
+    row["briefs"] = list(briefs) if isinstance(briefs, (list, tuple)) else []
     session = item.get("session")
     row["execution"] = {"backend": item.get("backend"), "id": session,
                         "model": item.get("model"), "variant": item.get("variant")}
@@ -3147,7 +3154,7 @@ async def _light_context(program, runtime):
     try:
         store = _runtime_store(runtime)
         rows = store.read(
-            "SELECT number, sub_ordinal, session, state, report_ap, version, agent, model, variant "
+            "SELECT number, sub_ordinal, session, state, report_ap, version, agent, model, variant, briefs_json "
             "FROM seats_tenures WHERE scope = ? AND role = 'conductor' "
             "ORDER BY number DESC, sub_ordinal DESC", (f"program:{program}",))
         registry = [_tenure_row(dict(row)) for row in rows]
@@ -6964,9 +6971,19 @@ async def _handoff_baton(journal, *, runtime):
 #   kind=ast,
 #   comment=Attach the Report through W4-A tenures.set_report under expected_version, strictly scoped to the stopping session number, with the legacy registry-row projection only for bare test doubles.,
 # ]
+def _tenure_authority_live(runtime) -> bool:
+    """Whether this runtime's store carries the wide ``seats_tenures`` authority (W4-A), not a bare test double."""
+    try:
+        store = _runtime_store(runtime)
+        rows = store.read("SELECT sql FROM sqlite_master WHERE type='table' AND name='seats_tenures'")
+    except Exception:  # noqa: BLE001 — no readable store: no authority to link through
+        return False
+    return bool(rows) and "scope" in str(rows[0][0] if isinstance(rows[0], dict) else rows[0][0]).lower()
+
+
 async def _link_handoff_report(journal, *, runtime, report):
     """W4-A's sole (program, number)->Report link, CAS-scoped to the stopping session only."""
-    if not journal.data.get("sqlite_authority"):
+    if not journal.data.get("sqlite_authority") and not _tenure_authority_live(runtime):
         return await _link_handoff_report_legacy(journal, runtime=runtime, report=report)
     from engine.seats import tenures
     number = int(journal.plan["input"]["session_number"])

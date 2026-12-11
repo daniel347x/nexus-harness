@@ -469,7 +469,7 @@ def _read_permanent_questions(program_uuid: str) -> list[dict]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
+#   comment=Canonical read-only Room questions over Meta facts, the seats_tenures tenure authority, SQLite allocator policy and the prog_boom_* Boom facade (resolve_boom_program, boom, boom_run, boom_runs; strictly Store.read_snapshot, retry eligibility and owner/waiter witnesses projected, boom_migration_pending before migrated_v2_at) and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; Room.changes is the one change feed App followers page; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting, inherited_reviews, open_decisions and resume_owed. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists. The docket questions (decisions, decision, cards) read the decision facts and Desk cards fail-closed with zero writes: a store without the docket's or Desk's tables answers unknown coverage and never admits a schema.,
 
 # ]
 class Room:
@@ -1931,17 +1931,6 @@ class Room:
                                   "reset": bool(since > 0 and floor is not None and since < floor - 1)},
                             items=items, coverage={"store": "ok"}, more=more,
                             cursor=str(items[-1]["id"] if more else head))
-
-    # @beacon[
-    #   id=engine-room@Room.listing_revision,
-    #   slice_labels=opc-room-api,opc-engine,opc-programs,
-    #   kind=ast,
-    #   comment=The program and session listings' O(1) change witness (index.listing_revision): two index counters that move only when a write a listing can show lands, never on the engine heartbeat or desk, seat and allocator writes. The App's followers gate full drains and rebuilds on it, so an idle store costs one primary-key read.,
-    # ]
-    @_query
-    def listing_revision(self) -> dict:
-        """What a program or session listing can show: counters that move only when that changes (never a heartbeat)."""
-        return self._answer(data=index.listing_revision(self.store), coverage={"store": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.keeper,

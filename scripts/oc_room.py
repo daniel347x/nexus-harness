@@ -1377,7 +1377,7 @@ def exit_code(answer, verb=None):
         return 5
     if code == "not_found" and (verb is None or verb in ("tenure", "seal", "reopen", "prog", "boom", "boom-run")):
         return 4
-    if code == "conflict" and verb in ("tenure", "seal", "reopen", "prog"):
+    if code == "conflict" and (verb is None or verb in ("tenure", "seal", "reopen", "prog")):
         return 5
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1

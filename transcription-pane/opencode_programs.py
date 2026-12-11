@@ -590,32 +590,9 @@ class OpenCodePrograms:
             return {}
 
     @staticmethod
-    def _revision(room):
-        """Room's listing witness as a whole (both counters and the store's own answer), or None when Room can't
-        witness it (read as before)."""
-        revision = pane_room.listing_revision(room)
-        return revision if isinstance(revision, dict) else None
-
-    @staticmethod
-    def _running_witness(store_id, revision) -> tuple | None:
-        """The running-program read's change witness: (store identity, both listing counters, seal stamp).
-
-        The third slot is the seal-ledger stamp ``pane_program_cards``' own Room witness carries; this module owns no
-        seal ledger and ``Room.programs(running=True)`` reads none, so it is constant ``None`` — the witness keeps the
-        sibling's shape, not a second change source. ``None`` when no listing witness exists: read as before, never
-        cache."""
-        if store_id is None or not isinstance(revision, dict):
-            return None
-        return (store_id, revision.get('combined'), None)
-
-    # @beacon[
-    #   id=opc-pane@OpenCodePrograms._room_envelopes,
-    #   slice_labels=opc-pane,opc-programs,opc-room-api,
-    #   kind=ast,
-    #   comment=Room's canonical envelopes for the displayed ids from a (store identity, session revision) cache: ids the witness has not answered are read once in one batched Room.sessions_by_id, absent ids are remembered as unknown, and an unchanged witness costs no store read. A failed batched read proves nothing and never commits the revision; two calls at one witness merge their subsets instead of clobbering. An injected room reader answers directly; with no witness the module reads as before.,
-    # ]
     def _room_envelopes(self, ids) -> dict:
-        """Room's canonical envelopes for these ids, cached until its session revision or store identity moves."""
+        """Room's canonical envelopes for these ids in ONE batched read; the App follower owns inventory
+        caching, so this path caches nothing and an injected room reader answers directly."""
         wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
         if not wanted:
             return {}
@@ -625,205 +602,64 @@ class OpenCodePrograms:
         if room is None:
             return {}
         try:
-            revision = self._revision(room)
-            if revision is None:
-                return room_live_envelopes(wanted)
-            rev, store_id = revision.get('sessions_rev'), pane_room.store_identity()
-            with self._room_lock:
-                same = rev == self._room_rev and store_id == self._room_env_store
-                data = dict(self._room_cache) if same else {}
-                absent = set(self._room_absent) if same else set()
-            out = {sid: data[sid] for sid in wanted if sid in data}
-            missing = [sid for sid in wanted if sid not in data and sid not in absent]
-            failed = False
-            if missing:
-                try:
-                    found = room.sessions_by_id(missing)
-                except pane_room.ROOM_READ_ERRORS:
-                    found = None
-                if isinstance(found, dict):
-                    for sid in missing:
-                        item = found.get(sid)
-                        if isinstance(item, dict):
-                            data[sid] = item
-                        else:
-                            absent.add(sid)
-                    out = {sid: data[sid] for sid in wanted if sid in data}
-                else:
-                    # A failed batched read proves nothing: never commit this witness, so the next call asks every
-                    # candidate again instead of trusting a partial answer as complete (P0 #3 r1, F3).
-                    failed = True
-            if not failed:
-                with self._room_lock:
-                    if rev == self._room_rev and store_id == self._room_env_store:
-                        # Two calls at one witness may have filled different subsets: merge, never clobber.
-                        self._room_cache.update(data)
-                        self._room_absent |= absent
-                    else:
-                        # A whole witness installs whole; a concurrent older revision self-heals on the next call.
-                        self._room_rev, self._room_env_store = rev, store_id
-                        self._room_cache, self._room_absent = data, absent
-            return out
+            return dict(room.sessions_by_id(wanted) or {})
+        except pane_room.ROOM_READ_ERRORS:
+            return {}
         finally:
             pane_room.close_room(room)
 
-    # @beacon[
-    #   id=opc-pane@OpenCodePrograms._read_snapshot,
-    #   slice_labels=opc-pane,opc-programs,opc-room-api,
-    #   kind=ast,
-    #   comment=Build an uncapped Room sessions/program snapshot with native display enrichment and unknown precedence; runs only on the persistent opencode-programs-follower (P4) or the legacy no-Room cold read, never on an HTTP request thread. HTTP outages degrade Room rows and failed global drains defer cache retention to the locked publisher. Always closes its read-only Room.,
-    # ]
+
     def _read_snapshot(self, limit: float, *, full=False) -> dict:
         """Build rows, unknown IDs and evidence without publishing any inventory state."""
-        now, programs_error = float(self.clock()), None
-        with self.lock:
-            established = self._room_store_id is not None
-            prior_running = self._running_cores
-            prior_healthy = self._healthy_observation_at
         room = None
         try:
             room = pane_room.open_room()
             if room is None:
-                if established:
-                    # A Room store this reader already read cannot silently become native rows: fail closed so the
-                    # publisher retains the Room-owned cache (sessions, Conductor kind/number, running cores).
-                    return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": 'established Room store unavailable',
-                            "running_cores": prior_running, "programs_error": None, "room_store_id": None,
-                            "room_rev": None, "room_items": None, "room_obs": None}
                 try:
                     sessions = self._list(limit, full=full)
                     busy = self._busy(GLANCE_TIMEOUT)
                     ids = [s['id'] for s in sessions if isinstance(s.get('id'), str)]
-                    views = self._room_envelopes(ids)
+                    views = self.room(ids) if self.room is not None else room_live_envelopes(ids)
                     from oc_view_now import _session_from_room
                     sessions += [_session_from_room({**data, "id": sid}) for sid, data in views.items()
                                  if sid.startswith("ses_") and sid not in ids and data.get("turn_live") is True]
                     rows = project_turn_truth(program_rows(sessions, busy, places=self._placed(sessions)), views)
                     return {
                         "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete",
-                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock(),
-                                   "observation": {"status": 'stale' if rows else 'unknown', "asOf": now,
-                                                   "coverage": {"opencode": 'unknown'},
-                                                   "reasons": ['Room store unavailable']}},
+                                   "sessions": rows, "read": len(sessions), "observedAt": self.clock()},
                         "unknown_ids": frozenset(), "evidence": opencode_evidence(rows),
                         "full_scan": bool(self._last_list_full), "room_error": None,
-                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
-                        "room_rev": None, "room_items": None, "room_obs": None,
                     }
                 except Unavailable as error:
                     return {
                         "result": {"schemaVersion": 1, "backend": "opencode", "status": "unavailable",
-                                   "error": str(error), "sessions": [],
-                                   "observation": {"status": 'unknown', "asOf": now,
-                                                   "coverage": {"opencode": 'unknown'},
-                                                   "reasons": list(dict.fromkeys(
-                                                       ['Room store unavailable', str(error)]))}},
+                                   "error": str(error), "sessions": []},
                         "unknown_ids": frozenset(), "evidence": None, "full_scan": False, "room_error": None,
-                        "running_cores": frozenset(), "programs_error": None, "room_store_id": None,
-                        "room_rev": None, "room_items": None, "room_obs": None,
                     }
-            store_id = pane_room.store_identity()
-            revision = self._revision(room)
-            rev = revision.get('sessions_rev') if isinstance(revision, dict) else None
-            room_by_id, oc_obs = None, None
-            if rev is not None:
-                with self.lock:
-                    if (self._room_drain_rev == rev and self._room_store_id == store_id
-                            and isinstance(self._room_drain_items, dict)):
-                        room_by_id = dict(self._room_drain_items)   # this revision's drain, unchanged: read no rows
-                        oc_obs = self._room_drain_obs
-            reused = room_by_id is not None
-            if room_by_id is None:
-                try:
-                    room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=pane_room.DRAIN_PAGE)
-                    if not pane_room.drain_ok(oc_ans):
-                        error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
-                        message = error.get('message') if isinstance(error, dict) else str(error) if error else None
-                        return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                                "room_error": message or "Room OpenCode inventory drain failed",
-                                "running_cores": prior_running, "programs_error": None, "room_store_id": None,
-                                "room_rev": None, "room_items": None, "room_obs": None}
-                except pane_room.ROOM_READ_ERRORS as error:
+            try:
+                room_items, oc_ans = pane_room.drain_sessions(room, backend='opencode', page_size=200)
+                if not pane_room.drain_ok(oc_ans):
+                    error = oc_ans.get('error') if isinstance(oc_ans, dict) else None
+                    message = error.get('message') if isinstance(error, dict) else str(error) if error else None
                     return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
-                            "room_error": str(error) or "Room OpenCode inventory drain failed",
-                            "running_cores": prior_running, "programs_error": None, "room_store_id": None,
-                            "room_rev": None, "room_items": None, "room_obs": None}
-                oc_obs = {'coverage': dict(oc_ans.get('coverage') or {}),
-                          'stale': [r for r in (oc_ans.get('stale') or ()) if isinstance(r, str)]}
-                room_by_id = {item['id']: item for item in room_items
-                              if isinstance(item, dict) and isinstance(item.get('id'), str)}
-                recent_cutoff = self.clock() - 86400
-                progs = {
-                    item['program'] for item in room_by_id.values()
-                    if isinstance(item.get('program'), str) and item['program'] and (
-                        item.get('turn_live') is True or item.get('phase') in session_card.LIVE_PHASES
-                        or (isinstance(ts := (item.get('recency') or item.get('created') or 0), (int, float))
-                            and ts >= recent_cutoff)
-                    )
-                }
-            else:
-                # This revision's drain already merged its per-program members: reuse them without a session read.
-                progs = set()
-                if oc_obs is None:
-                    oc_obs = {'coverage': {}, 'stale': []}
-            # A program Room reports running keeps its members here whatever their age, including a Conductor
-            # that started long before the recent cutoff; a failed drain never hides that failure as healthy. The read
-            # itself is witnessed: an unchanged clean witness answers from the published cores with zero program reads,
-            # and a moved witness (or a lap after a failed one) re-reads and merges what newly runs, even when the
-            # session revision itself did not move.
-            witness = self._running_witness(store_id, revision) if rev is not None else None
-            with self.lock:
-                cached_witness, cached_handles = self._running_key, self._running_handles
-                cached_error, cached_cores = self._running_error, self._running_cores
-            running: set[str] = set()
-            running_handles: set[str] = set()
-            if witness is None or witness != cached_witness or cached_error is not None:
+                            "room_error": message or "Room OpenCode inventory drain failed"}
+            except pane_room.ROOM_READ_ERRORS as error:
+                return {"result": None, "unknown_ids": frozenset(), "evidence": None, "full_scan": False,
+                        "room_error": str(error) or "Room OpenCode inventory drain failed"}
+            room_by_id = {item['id']: item for item in room_items
+                          if isinstance(item, dict) and isinstance(item.get('id'), str)}
+            recent_cutoff = self.clock() - 86400
+            progs = sorted({
+                item['program'] for item in room_by_id.values()
+                if isinstance(item.get('program'), str) and item['program'] and (
+                    item.get('phase') in ('starting', 'running', 'waiting')
+                    or (isinstance(ts := (item.get('recency') or item.get('created') or 0), (int, float))
+                        and ts >= recent_cutoff)
+                )
+            })
+            for prog in progs:
                 try:
-                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
-                except pane_room.ROOM_READ_ERRORS as error:
-                    prog_items, prog_ans = [], None
-                    programs_error = _drain_error(None, error, 'Room programs drain failed')
-                else:
-                    if (pane_room.drain_ok(prog_ans)
-                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
-                        for item in prog_items:
-                            if not isinstance(item, dict):
-                                continue
-                            handle = item.get('program')
-                            if isinstance(handle, str) and handle:
-                                running_handles.add(handle)
-                                core = _core(handle)
-                                if core:
-                                    running.add(core)
-                        if reused:
-                            # A reused inventory already carries the merges its own drain made: only the witness that
-                            # moved (or a lap recovering from a failed read, or one with no clean baseline) merges
-                            # again, and only the programs that newly run when a clean baseline exists.
-                            if cached_error is None and cached_witness is not None:
-                                progs.update(running_handles - cached_handles)
-                            else:
-                                progs.update(running_handles)
-                        else:
-                            # A fresh inventory merges its live, recent and running programs' members below.
-                            progs.update(running_handles)
-                    else:
-                        programs_error = _drain_error(prog_ans, None, 'Room programs drain failed')
-            else:
-                # The witness is unchanged and the last read was clean: the cached cores stand, zero program reads.
-                running.update(cached_cores)
-            if programs_error:
-                # A failed running-program drain keeps the prior cores and their pre-window members visible; only
-                # a clean drain (or the first-ever snapshot) replaces them, and the publisher keeps the prior set.
-                running.update(prior_running)
-                progs.update(f'[ap:{core}]' for core in prior_running)
-            running.update(core for item in room_by_id.values()
-                           if isinstance(item, dict) and item.get('turn_live') is True
-                           and (core := _core(item.get('program'))))
-            running_cores = frozenset(running)
-            for prog in sorted(progs):
-                try:
-                    _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
+                    _, members, answer = pane_room.drain_program_sessions(room, prog, page_size=200, index_only=True)
                 except pane_room.ROOM_READ_ERRORS:
                     continue  # The successful global inventory still owns these records.
                 if pane_room.drain_ok(answer):
@@ -859,15 +695,6 @@ class OpenCodePrograms:
                 entry = dict(places.get(sid) or {})
                 if isinstance(item.get('program'), str) and item['program']:
                     entry['program'] = item['program']
-                tenure = item.get('tenure')
-                n = _number(item.get('conductor_n'))
-                if n is None and isinstance(tenure, dict):
-                    n = _number(tenure.get('number'))
-                if n is not None:
-                    entry['conductor_n'] = n
-                if item.get('is_conductor') is True or (
-                        isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
-                    entry['is_conductor'] = True
                 if isinstance(item.get('parent'), str) and item['parent']:
                     entry['parent'] = item['parent']
                 if entry:
@@ -878,51 +705,12 @@ class OpenCodePrograms:
                                     if (item.get('state') or 'unknown') == 'unknown')
             views = self.room(list(by_id)) if self.room is not None else room_by_id
             rows = project_turn_truth(program_rows(list(by_id.values()), native_busy - unknown_ids, places=places), views)
-            state = (oc_obs.get('coverage') or {}).get('opencode') or 'unknown'
-            reasons = []
-            # The keeper heartbeat's freshness (one primary-key read) is the store's own liveness: a cached drain can
-            # never ride a dead or never-run keeper out as current. Only the fail-closed direction is applied here; a
-            # cached 'stale' is never upgraded on a reused lap (recovery needs a real listing move or a fresh drain).
-            keeper = pane_room.keeper(room, now=now) if rev is not None else None
-            keeper_state = keeper.get('state') if isinstance(keeper, dict) else None
-            keeper_stale = rev is not None and keeper_state != 'ok'
-            if keeper_stale and state in ('ok', 'unknown'):
-                state = keeper_state if keeper_state in ('stale', 'silent') else 'stale'
-            if state != 'ok':
-                stale = [r for r in (oc_obs.get('stale') or ())
-                         if isinstance(r, str) and r.startswith('opencode:')]
-                reasons.extend(stale or [f'opencode: {state}'])
-            if keeper_stale:
-                why = keeper.get('why') if isinstance(keeper, dict) else None
-                reasons.append('opencode: ' + (why if isinstance(why, str) and why.strip()
-                                               else 'the keeper heartbeat is unreadable'))
-            if http_degraded:
-                reasons.append(str(http_degraded))
-            if programs_error:
-                reasons.append(str(programs_error))
-            reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
-            if state == 'ok' and not http_degraded and not programs_error:
-                status = 'current'
-            elif not rows and (state in ('silent', 'unknown') or http_degraded or programs_error):
-                status = 'unknown'
-            else:
-                status = 'stale'
-            # A stale keeper preserves the last healthy observation's timestamp instead of stamping a fresh one.
-            as_of = now
-            if keeper_stale and isinstance(prior_healthy, (int, float)) and not isinstance(prior_healthy, bool):
-                as_of = float(prior_healthy)
             return {
                 "result": {"schemaVersion": 1, "backend": "opencode", "status": "complete", "sessions": rows,
                            "read": len(by_id), "observedAt": self.clock(),
-                           **({"httpDegraded": http_degraded} if http_degraded else {}),
-                           "observation": {"status": status, "asOf": as_of,
-                                           "coverage": {"opencode": state}, "reasons": reasons}},
+                           **({"httpDegraded": http_degraded} if http_degraded else {})},
                 "unknown_ids": unknown_ids, "evidence": opencode_evidence(rows, unknown_ids=unknown_ids),
-                "full_scan": True, "room_error": None, "running_cores": running_cores,
-                "running_witness": witness, "running_handles": frozenset(running_handles),
-                "programs_error": programs_error, "room_store_id": store_id,
-                "room_rev": rev, "room_items": room_by_id if rev is not None else None,
-                "room_obs": oc_obs if rev is not None else None,
+                "full_scan": True, "room_error": None,
             }
         finally:
             pane_room.close_room(room)
