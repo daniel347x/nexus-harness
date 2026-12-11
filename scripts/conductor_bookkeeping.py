@@ -53,6 +53,7 @@ HANDOFF_KEYS = {
 SUCCESSOR_SEAT_KEYS = ("model", "variant")
 COMMANDS = {"seat.dispatch", "seat.quick", "seat.fork", "seat.resume", "relay.start", "relay.resume"}
 HANDLE = re.compile(r"(?:\[ap:[A-Za-z0-9]+\]|[0-9a-fA-F]{8}(?:[0-9a-fA-F-]{0,28}))")
+AP_ID = re.compile(r"^\[ap:[A-Za-z0-9]+\]$")
 FENCE_OPEN = re.compile(r"^(`{3,}|~{3,})")
 FENCE_INFO_OK = re.compile(r"(?:yaml|yml)?[ \t]*")
 RECORD_INFOS = ("", "yaml", "yml")
@@ -2763,7 +2764,15 @@ def tidy_inventory(state):
     fields = _source_fields(state["note"], state["key"])
     for key in value.keys() - STATE_KEYS:
         # Current script-read legacy fields remain live, even when explicitly selected.
-        part = fields[key]
+        part = fields.get(key)
+        if part is None:
+            # The bounded display mirror dropped this key from a > 8 KiB baton; the planner's
+            # unabridged value still owns it, so it is inventoried from the value, never lost.
+            content = yaml.safe_dump({key: value[key]}, allow_unicode=True, sort_keys=False).strip()
+            items[f"legacy:{key}"] = {"class": "legacy", "id": key, "content": content,
+                                      "source": state["handle"], "leaves": "Unclassified; the Conductor decides.",
+                                      "sha256": _digest(content)}
+            continue
         content = state["note"][part["start"]:part["end"]]
         items[f"legacy:{key}"] = {"class": "legacy", "id": key, "content": content,
                                  "source": state["handle"], "leaves": "Unclassified; the Conductor decides.",
@@ -2924,17 +2933,18 @@ def _clock(runtime):
 
 
 def _tenure_row(item: dict) -> dict:
-    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution and
-    the legacy opencode_session_id an older reader matches an OpenCode base session by."""
+    """One tenure in the shape the registry-shaped readers consume: Room's projection plus report, execution,
+    the stored Briefs list and the legacy opencode_session_id an older reader matches an OpenCode base session by."""
     row = dict(item)
     row["report"] = item.get("report_ap")
-    briefs = item.get("briefs_json")
-    if isinstance(briefs, str):
+    briefs = item.get("briefs")
+    if not isinstance(briefs, (list, tuple)):
+        raw = item.get("briefs_json")
         try:
-            briefs = json.loads(briefs)
-        except ValueError:
-            briefs = None
-    row["briefs"] = list(briefs) if isinstance(briefs, (list, tuple)) else []
+            briefs = json.loads(raw) if isinstance(raw, str) and raw.strip() else []
+        except (TypeError, ValueError):
+            briefs = []
+    row["briefs"] = [value for value in briefs if isinstance(value, str)] if isinstance(briefs, (list, tuple)) else []
     session = item.get("session")
     row["execution"] = {"backend": item.get("backend"), "id": session,
                         "model": item.get("model"), "variant": item.get("variant")}
@@ -3029,6 +3039,53 @@ def _is_history_row(row):
     return bool(re.search(r"📁\s*Conductor history", title))
 
 
+def _row_is_frozen(row):
+    """Whether one shallow row is marked ``#frozen`` by its tag list or its own title."""
+    tags = (row or {}).get("tags")
+    if isinstance(tags, (list, tuple, set)) and any(str(tag).strip().lower() == "#frozen" for tag in tags):
+        return True
+    text = str((row or {}).get("name") or (row or {}).get("title") or "")
+    return "#frozen" in text
+
+
+def _excluded_identity(row, excluded):
+    """Whether one row's UUID or [ap:CORE] appears in the resolved exclusion set."""
+    return bool({value for value in ((row or {}).get("id"), (row or {}).get("ap_id"))
+                 if isinstance(value, str)} & excluded)
+
+
+def _under_excluded(row, by_id, excluded, root_id):
+    """Whether one row is itself excluded or sits beneath an excluded node (never a program row)."""
+    current, seen = row, set()
+    while isinstance(current, dict):
+        if _excluded_identity(current, excluded):
+            return True
+        parent = current.get("parent_id")
+        if not isinstance(parent, str) or parent in seen or parent == root_id:
+            return False
+        seen.add(parent)
+        current = by_id.get(parent)
+    return False
+
+
+async def _resolve_identity(runtime, handle):
+    """One handle's (UUID, [ap:CORE]) pair through node.resolve; either side may be absent."""
+    if not isinstance(handle, str) or not handle.strip():
+        return None, None
+    try:
+        reply = _reply(await runtime.wf.call("node", "resolve", {"node_handle": handle}))
+    except Exception:
+        return None, None
+    if reply.get("success") is False or reply.get("error"):
+        return None, None
+    detail = reply.get("detail") or {}
+    uuid = reply.get("uuid") or detail.get("uuid")
+    ap = reply.get("ap_id") or detail.get("ap_id")
+    if not (isinstance(ap, str) and AP_ID.match(ap)):
+        ap = _ap_from_text(reply.get("name")) or _ap_from_text(detail.get("name"))
+    return (uuid if isinstance(uuid, str) else None), (ap if isinstance(ap, str) else None)
+
+
 def _engine_backed(runtime):
     """Whether this runtime carries the engine store whose authority the saga enforces.
 
@@ -3036,6 +3093,24 @@ def _engine_backed(runtime):
     store, so counting it would force the cutover gate onto every legacy double. The store is the authority."""
     return bool(getattr(runtime, "engine_authority", False)) or any(
         getattr(runtime, name, None) is not None for name in ("store", "bookkeeping"))
+
+
+def _policy_reader_answer(reader, program):
+    """Room.policy's index-only read; a fixture double that predates the keyword keeps its own signature."""
+    try:
+        return reader(program, index_only=True)
+    except TypeError:
+        return reader(program)
+
+
+def _program_has_state(runtime, program):
+    """Whether the engine already carries this program's state row (a migrated program, not a bare double)."""
+    if not _engine_backed(runtime):
+        return False
+    try:
+        return _runtime_bookkeeping(runtime).get_state(_runtime_store(runtime), program) is not None
+    except Exception:
+        return False
 
 
 def _quick_root(note: str) -> tuple[dict, dict] | None:
@@ -3054,7 +3129,7 @@ def _quick_root(note: str) -> tuple[dict, dict] | None:
 #   id=conductor-bookkeeping@_light_context,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=O(1) startup context from SQLite prog_conductor_state plus open items and one shallow root depth=1 read, with Room as the one policy authority when its read answers and a shallow StageConfiguration policy fallback only when it cannot; zero history-Dock children read and no Unit recursion. Bare test doubles keep the legacy inventory seam.,
+#   comment=O(1) startup context from SQLite prog_conductor_state plus open items and one shallow root depth=1 read: the planner value is the unabridged baton (never the <=8 KiB display mirror), the state note is the bounded renderer's output, and Room.policy (index-only over the runtime's own store) is the one policy authority with a shallow pre-index fallback and a fail-closed migrated program; zero history-Dock children read and no Unit recursion. Bare test doubles keep the legacy inventory seam.,
 # ]
 async def _light_context(program, runtime):
     """O(1) startup context: SQLite authority plus one shallow root read, zero history children."""
@@ -3107,10 +3182,10 @@ async def _light_context(program, runtime):
     baton = bookkeeping.get_baton(_runtime_store(runtime), program)
     if baton is not None and not quick:
         from engine.prog.bookkeeping import render_conductor_state
-        items = [row for kind in ("in_flight", "wait", "scope_entry", "unreviewed_arrival")
-                 for row in baton.get("items", {}).get(kind, [])]
+        items = _baton_items(baton)
         rendered, _digest_note = render_conductor_state(baton, items)
-        value = _record(rendered, "conductor_state", required=True)
+        # The planner reads the unabridged SQLite baton; only the display note comes from the bounded renderer.
+        value = _baton_state_value(baton)
         body, offset, key_node, value_node = _document(rendered, "conductor_state")
         window_start = offset + body.rfind("\n", 0, key_node.start_mark.index) + 1
         window_end = offset + value_node.end_mark.index
@@ -3124,38 +3199,51 @@ async def _light_context(program, runtime):
     else:
         state = state_adapter(root, children, room=getattr(runtime, "room", None))
     # W1-F3 §6.1.4: Room is the one live policy authority. An authoritative answer is used exactly; an unreadable
-    # one keeps the shallow quick/StageConfiguration fallback this O(1) startup read needs.
+    # one keeps the shallow quick/StageConfiguration fallback this O(1) startup read needs, and a migrated program
+    # with no policy anywhere fails closed rather than running on a guessed policy.
     policy = None
     policy_source = stage_config_handle = None
     room = getattr(runtime, "room", None)
-    reader = getattr(room, "policy", None) if room is not None else None
-    if callable(reader):
-        try:
-            answer = reader(program)
-        except Exception:
-            answer = None
-        data = (answer.get("data") or {}) if isinstance(answer, dict) else {}
-        if isinstance(answer, dict) and answer.get("ok"):
-            policy = data.get("policy") if isinstance(data, dict) else None
-            if not isinstance(policy, dict):
-                raise BookkeepingError("The program policy is not authoritative: Room answered without a policy.",
-                                       code="state_invalid")
-            policy_source = data.get("policy_source")
-            stage_config_handle = data.get("stage_config_handle")
+    authoritative_failed = False
+    if bool(getattr(runtime, "engine_authority", False)) or room is not None:
+        if room is None:
+            from engine.room import Room
+            room = Room.over(_runtime_store(runtime))
+        reader = getattr(room, "policy", None)
+        if callable(reader):
+            try:
+                answer = _policy_reader_answer(reader, program)
+            except Exception:
+                answer = None
+            if isinstance(answer, dict) and answer.get("ok"):
+                data = answer.get("data") or {}
+                policy = data.get("policy") if isinstance(data, dict) else None
+                if not isinstance(policy, dict):
+                    raise BookkeepingError("The program policy is not authoritative: Room answered without a policy.",
+                                           code="state_invalid")
+                policy_source = data.get("policy_source")
+                stage_config_handle = data.get("stage_config_handle")
+            else:
+                authoritative_failed = True
     if not policy:
         policy = quick[0] if quick else _record(root_note, "policy")
     if not policy:
-        handle = state["value"].get("stage_configuration")
-        _require(handle, "The current StageConfiguration is not named.", code="state_invalid")
-        _, policy_note = await wf.read_note(handle)
-        policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+        handle = (state.get("value") or {}).get("stage_configuration")
+        if handle:
+            _, policy_note = await wf.read_note(handle)
+            policy = _record(policy_note, "stage_configuration") or _record(policy_note, "policy")
+        elif authoritative_failed and _program_has_state(runtime, program):
+            raise BookkeepingError("The program policy is not authoritative and no pre-index policy exists.",
+                                   code="state_invalid")
+        else:
+            _require(False, "The current StageConfiguration is not named.", code="state_invalid")
     _require(isinstance(policy, dict), "The program policy does not parse.", code="state_invalid")
     registry = []
     try:
         store = _runtime_store(runtime)
         rows = store.read(
-            "SELECT number, sub_ordinal, session, state, report_ap, version, agent, model, variant, briefs_json "
-            "FROM seats_tenures WHERE scope = ? AND role = 'conductor' "
+            "SELECT number, sub_ordinal, session, state, report_ap, version, agent, model, variant, backend, "
+            "briefs_json FROM seats_tenures WHERE scope = ? AND role = 'conductor' "
             "ORDER BY number DESC, sub_ordinal DESC", (f"program:{program}",))
         registry = [_tenure_row(dict(row)) for row in rows]
     except Exception:
@@ -4164,9 +4252,24 @@ class OperationJournal:
 
     @asynccontextmanager
     async def mutating_program(self):
-        """Keep the program mutation section short; a native wait never belongs here."""
+        """Keep the program mutation section short; a native wait never belongs here.
+
+        Re-entrant on this journal: the start readback nests inside the error path's section,
+        and a nested flock on a fresh descriptor would block against its own owner."""
+        depth = getattr(self, "_mutation_depth", 0)
+        if depth:
+            self._mutation_depth = depth + 1
+            try:
+                yield self
+            finally:
+                self._mutation_depth = depth
+            return
         async with _file_lock(self.program_directory / "mutation.lock"):
-            yield self
+            self._mutation_depth = 1
+            try:
+                yield self
+            finally:
+                self._mutation_depth = 0
 
     # @beacon[
     #   id=conductor-bookkeeping@OperationJournal.initialize,
@@ -4203,6 +4306,9 @@ class OperationJournal:
                 "next": "Publish the operation receipt; no native work has started.",
             }
             self.save()
+        # CAS protection is only real when the version this operation planned against is kept:
+        # a later operation B may commit while this one is stopped, and its retry must fail closed.
+        self.data.setdefault("expected_version", int((self.plan.get("state") or {}).get("version") or 1))
         self.process_log.touch(exist_ok=True)
         if current_sha256 != self.input_sha256:
             self.data["input_observation"] = {
@@ -4447,29 +4553,40 @@ def _publish_pack(path, sources):
 #   kind=ast,
 #   comment=Daily bookkeeping retention pass: cuts finished inputs, abandons sealed unfinished operations, and packs folders after 14 days or History's completed program trim into one verified Library file per program and month. Serializes on pack.lock, skips held execution locks, keeps unsealed resume inputs and return projections until final trim, and publishes pack-status.json atomically.,
 # ]
-def _sync_packed_journal(base, folder_name, operation):
-    """Keep the SQLite ledger in step with a packed directory; only the live bookkeeping base syncs."""
+def _sync_packed_journal(base, folder_name, operation, store=None):
+    """Keep the SQLite ledger in step with a packed directory; only the live bookkeeping base syncs.
+
+    ``base`` is the bookkeeping root the pack ran against, never the program folder; ``store`` is
+    the test seam that skips the live-base comparison instead of opening the live engine store."""
     from engine.prog.bookkeeping import Bookkeeping, default_bookkeeping_dir
-    if Path(base) != default_bookkeeping_dir() or os.environ.get("OC_BOOKKEEPING_DIR"):
+    if store is None and Path(base).resolve() != default_bookkeeping_dir().resolve():
         return
-    try:
-        from engine.store import Store
-        store = Store.open()
-    except Exception:
-        return
+    owned = False
+    if store is None:
+        try:
+            from engine.store import Store
+            store = Store.open()
+            owned = True
+        except Exception:
+            return
     try:
         if not Bookkeeping.is_migrated(store):
             return
         key = f"{folder_name}:{operation.name}"
+        # `time` is not imported in this module (the old body's `time.time()` was a latent NameError
+        # swallowed by the except below, so the sync never ran even where its gate let it through).
+        stamp = datetime.now(timezone.utc).timestamp()
         with store.write("prog") as tx:
             tx.execute("UPDATE prog_operation_journals SET journal_dir = NULL, updated_at = ?, version = version + 1 "
-                       "WHERE journal_key = ? AND journal_dir IS NOT NULL", (time.time(), key))
-            tx.execute("UPDATE prog_operation_journals SET outcome = 'abandoned', updated_at = ?, version = version + 1 "
-                       "WHERE journal_key = ? AND outcome IN ('in_progress', 'unknown')", (time.time(), key))
+                       "WHERE journal_key = ? AND journal_dir IS NOT NULL", (stamp, key))
+            tx.execute("UPDATE prog_operation_journals SET outcome = 'abandoned', "
+                       "finished_at = COALESCE(finished_at, ?), updated_at = ?, version = version + 1 "
+                       "WHERE journal_key = ? AND outcome IN ('in_progress', 'unknown')", (stamp, stamp, key))
     except Exception:
         return
     finally:
-        store.close()
+        if owned:
+            store.close()
 
 
 def pack_finished(*, program=None, trimmed=False, directory=None, library_directory=None,
@@ -4489,8 +4606,9 @@ def _pack_finished_locked(*, program=None, trimmed=False, directory=None, librar
                           now=None, dry_run=False):
     """Judge every stored operation; the first daily run is the activation pass."""
     import oc_history_settings
+    from engine.prog.bookkeeping import default_bookkeeping_dir
     settings = oc_history_settings.load()
-    base = Path(directory) if directory is not None else Path.home() / ".local/state/opencode-companion/conductor-bookkeeping"
+    base = Path(directory) if directory is not None else default_bookkeeping_dir()
     library = Path(library_directory if library_directory is not None else settings.library_dir) / "conductor-bookkeeping"
     now = _pack_clock(now) if now is not None else datetime.now(timezone.utc)
     result = {"kind": "pack", "dry_run": dry_run, "at": _pack_stamp(now), "ok": True,
@@ -4589,8 +4707,7 @@ def _pack_finished_locked(*, program=None, trimmed=False, directory=None, librar
                                                                "returns": include_projection})
                                     for operation in members:
                                         shutil.rmtree(operation)
-                                        if directory is None:
-                                            _sync_packed_journal(folder, folder.name, operation)
+                                        _sync_packed_journal(base, folder.name, operation)
                                         result["packed"] += 1
                                     if include_projection:
                                         projection.unlink()
@@ -5643,16 +5760,25 @@ async def _step_record(journal, *, runtime):
 #   id=conductor-bookkeeping@_record_start_id,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=Publish a native start receipt's exact session or series id into authored state immediately; keep full-program rows starting until the accepted start batch settles and use the existing verified state phase without resending work.,
+#   comment=Publish a native start receipt's exact session or series id into authored state immediately and into its open prog_conductor_items in_flight row (a missing quick/support row is a no-op); keep full-program rows starting until the accepted start batch settles and use the existing verified state phase without resending work.,
 # ]
 async def _record_start_id(journal, job, receipt, *, runtime):
     target = receipt.get("target")
     if not target:
         return
     plan = journal.plan
+    socket = (journal.data.get("produce") or {}).get("sockets", {}).get(job["key"])
     if journal.data.get("sqlite_authority"):
         journal.data.setdefault("start_ids", {})[job["key"]] = target
         journal.save()
+        if isinstance(socket, str) and socket:
+            running = receipt.get("status") == "running" and journal.data.get("starts_settled", False)
+            payload = {"session_id": target, "status": "running" if running else "starting"}
+            if receipt.get("kind") == "relay":
+                payload["series"] = target
+            async with journal.mutating_program():
+                _runtime_bookkeeping(runtime).update_item(
+                    journal.program, "in_flight", socket, session_id=target, payload_updates=payload)
         return
     t = _Tree(plan["context"]["tree"]) if plan["context"].get("tree") else None
     same = lambda a, b: _same_node(t, a, b)
@@ -6036,13 +6162,72 @@ def _step_outcome(journal):
 #   kind=ast,
 #   comment=Match a stored step by its journal identity before reading any input; return a finished receipt directly and load a full plan only for an unfinished operation. Worker-filled pages and resolved instruction aliases retain the same operation.,
 # ]
+def _journal_key_for(program, directory_name):
+    """One operation's journal key: the program core and the operation's own directory name."""
+    core = re.search(r"\[ap:([A-Za-z0-9]+)\]", str(program or ""))
+    return f"{core[1].upper()}:{directory_name}" if core else None
+
+
+def _finished_at_value(raw):
+    """One disk journal's finished stamp as epoch seconds; None when absent or unreadable."""
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if raw:
+        try:
+            return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+async def _guard_saved_journal(journal_key, plan, runtime):
+    """Refuse an abandoned journal and reconcile a disk-finished one SQLite still holds open.
+
+    The pre-check runs before any disk plan executes, so a refused operation has zero Workflowy
+    and zero native effects; the reconcile only flips the row's own terminal outcome."""
+    if not journal_key or not _engine_backed(runtime):
+        return
+    bookkeeping = _runtime_bookkeeping(runtime)
+    store = _runtime_store(runtime)
+    try:
+        row = bookkeeping.get_journal(store, journal_key)
+    except Exception:
+        return
+    if row is None:
+        return
+    outcome = str(row.get("outcome") or "")
+    if outcome == "abandoned":
+        raise BookkeepingError(
+            f"The operation journal {journal_key} was abandoned; it is never executed or revived.",
+            code="journal_abandoned", step="receipt", outcome="failed")
+    if outcome == "completed" or not _operation_finished(plan):
+        return
+    data = plan
+    program = data.get("program") or ""
+    if not program:
+        return
+    summary = {key: copy.deepcopy(value) for key, value in data.items() if key in (
+        "operation", "kind", "identity", "instruction", "steps", "effects", "next", "observations",
+        "recorded_at", "outcome")}
+    summary.setdefault("outcome", data.get("outcome"))
+    journal_path = str(data.get("journal") or (Path(str(row.get("journal_path") or "")) if row.get("journal_path") else ""))
+    bookkeeping.record_journal(
+        journal_key=journal_key, program=program, operation_id=str(data.get("operation") or ""),
+        kind=data.get("kind") or "step", instruction_ref=data.get("instruction"),
+        input_sha256=str(data.get("input_sha256") or row.get("input_sha256") or _digest("")), input_bytes=0,
+        outcome="completed",
+        receipt_ap=(data.get("produce") or {}).get("receipt"), journal_dir=str(Path(journal_path).parent)
+        if journal_path else None, journal_path=journal_path or str(row.get("journal_path") or "journal.json"),
+        summary=summary, finished_at=_finished_at_value(data.get("finished_at")))
+
+
 async def _saved_step(page, *, runtime):
     """Read the journal first: a finished receipt needs neither input nor an executor."""
     _, note = await runtime.wf.read_note(page)
     run = _record(note, "run")
     directory = Path(getattr(runtime, "journal_directory", None) or
                      Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
-    candidates = []
+    candidates, keys = [], []
     identity = None
     for path in directory.glob("*/*/input.json") if directory.exists() else ():
         saved = None
@@ -6067,9 +6252,14 @@ async def _saved_step(page, *, runtime):
                 continue
         candidates.append(data if _operation_finished(data) else
                           (saved or json.loads(path.read_text(encoding="utf-8")))["plan"])
+        plan = candidates[-1]
+        keys.append(_journal_key_for(data.get("program") or plan.get("program"), path.parent.name))
     _require(len(candidates) <= 1, "The filled page names several operations; retain its Run id to select the continuation.",
              code="input_conflict", step="receipt")
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+    await _guard_saved_journal(keys[0], candidates[0], runtime)
+    return candidates[0]
 
 
 async def _cleanup_superseded_root_stub(plan, runtime) -> None:
@@ -6113,11 +6303,89 @@ def _baton_items(baton):
             for row in (baton or {}).get("items", {}).get(kind, [])]
 
 
+def _iso_utc(value):
+    """One epoch-seconds stamp as the UTC ISO-8601 text the state readers compare."""
+    if isinstance(value, str):
+        return value
+    try:
+        return datetime.fromtimestamp(float(value), timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OSError):
+        return None
+
+
+def _baton_state_value(baton):
+    """The planner's unabridged state value, straight from the SQLite baton and its open items.
+
+    Never parsed from ``render_conductor_state``: that text is the bounded display mirror only,
+    so a capped ``next_step``/``next_reads`` or a ``{count, newest}`` arrivals summary never
+    flows back into SQLite through a later step or hand-off."""
+    extra = {key: copy.deepcopy(value) for key, value in (baton.get("state_extra") or {}).items()
+             if key not in ("truncated", "baton_cmd")}
+    schema_version = extra.pop("schema_version", 1)
+    items = (baton or {}).get("items") or {}
+    in_flight = []
+    for row in items.get("in_flight", []):
+        payload = dict(row.get("payload") or {})
+        in_flight.append({
+            **payload,
+            "socket": row.get("socket_ap") or payload.get("socket"),
+            "session_id": row.get("session_id") or payload.get("session_id"),
+            "status": payload.get("status") if payload.get("status") is not None else row.get("status"),
+        })
+    waits = [dict(row.get("payload") or {}) for row in items.get("wait", [])]
+    scopes = []
+    for row in items.get("scope_entry", []):
+        handle = (row.get("payload") or {}).get("handle") or row.get("item_key")
+        if isinstance(handle, str):
+            scopes.append(handle)
+    arrivals = [dict(row.get("payload") or {}) for row in items.get("unreviewed_arrival", [])]
+    value = dict(extra)
+    value.update({
+        "schema_version": int(schema_version or 1),
+        "version": int(baton.get("version") or 1),
+        "updated": _iso_utc(baton.get("updated_at")),
+        "history_dock": baton.get("history_dock_ap"),
+        "log_head": baton.get("log_head_ap"),
+        "next_step": baton.get("next_step"),
+        "next_reads": list(baton.get("next_reads") or []),
+        "in_flight": in_flight,
+        "waits": waits,
+        "active_scopes": scopes,
+        "unreviewed_arrivals": arrivals,
+    })
+    pending = baton.get("pending_halt")
+    if isinstance(pending, dict):
+        value["pending_halt"] = pending
+    if baton.get("handoff_active"):
+        value["handoff_status"] = {
+            "active": True,
+            "reason": baton.get("handoff_reason"),
+            "predecessor_n": baton.get("handoff_predecessor_n"),
+            "successor_n": baton.get("handoff_successor_n"),
+            "stopped_at": _iso_utc(baton.get("handoff_stopped_at")),
+        }
+    return value
+
+
 def _phase2_extra(desired):
     skip = {"schema_version", "version", "updated", "history_dock", "log_head", "pending_halt",
             "next_step", "next_reads", "in_flight", "waits", "active_scopes", "unreviewed_arrivals",
-            "handoff_status", "handoff"}
+            "handoff_status", "handoff", "truncated", "baton_cmd"}
     return {key: copy.deepcopy(value) for key, value in (desired or {}).items() if key not in skip}
+
+
+def _wait_item_key(wait):
+    """One wait's stable item key: its kind and target (the socket stands in when no target is named)."""
+    if not isinstance(wait, dict):
+        return ""
+    return f"{wait.get('kind', 'wait')}:{wait.get('target') or wait.get('socket') or ''}"
+
+
+def _arrival_item_key(arrival, index):
+    """One unreviewed arrival's stable item key: its return id, else its socket or id, else its index."""
+    if not isinstance(arrival, dict):
+        return str(index)
+    return str(arrival.get("return_id") or arrival.get("socket") or arrival.get("id") or index)
 
 
 def _phase2_items(desired, previous):
@@ -6139,6 +6407,23 @@ def _phase2_items(desired, previous):
     upserts.extend({"item_kind": "scope_entry", "item_key": handle, "status": "open",
                     "payload": {"handle": handle}} for handle in sorted(wanted_scopes))
     settles.extend(("scope_entry", handle) for handle in sorted(previous_scopes - wanted_scopes))
+    # The waits and unreviewed arrivals are items too: a step carries them forward from the state
+    # projection (its run authors none), and a hand-off replaces them with the baton it authors,
+    # so anything absent from the new desired set is settled — never silently kept or dropped.
+    previous_waits = {_wait_item_key(row): row for row in (previous.get("waits") or []) if isinstance(row, dict)}
+    wanted_waits = {_wait_item_key(row): row for row in (desired.get("waits") or []) if isinstance(row, dict)}
+    previous_waits.pop("", None)
+    wanted_waits.pop("", None)
+    upserts.extend({"item_kind": "wait", "item_key": key, "status": "open", "payload": copy.deepcopy(row)}
+                   for key, row in sorted(wanted_waits.items()))
+    settles.extend(("wait", key) for key in sorted(previous_waits.keys() - wanted_waits.keys()))
+    previous_arrivals = {_arrival_item_key(row, index): row
+                         for index, row in enumerate(previous.get("unreviewed_arrivals") or [])}
+    wanted_arrivals = {_arrival_item_key(row, index): row
+                       for index, row in enumerate(desired.get("unreviewed_arrivals") or [])}
+    upserts.extend({"item_kind": "unreviewed_arrival", "item_key": key, "status": "open",
+                    "payload": copy.deepcopy(row)} for key, row in sorted(wanted_arrivals.items()))
+    settles.extend(("unreviewed_arrival", key) for key in sorted(previous_arrivals.keys() - wanted_arrivals.keys()))
     return upserts, settles
 
 
@@ -6159,6 +6444,11 @@ def _record_phase0(journal, runtime):
 def _record_terminal(journal, runtime):
     bookkeeping = _runtime_bookkeeping(runtime)
     outcome = journal.data.get("outcome") or "in progress"
+    if outcome == "completed" and not journal.data.get("finished_at"):
+        # The SQLite terminal row is written before the input is cut, so it must carry its own
+        # completion stamp: _finish_operation runs only after this write succeeds.
+        journal.data["finished_at"] = _clock(runtime)
+        journal.save()
     finished = None
     if outcome == "completed":
         raw_finished = journal.data.get("finished_at")
@@ -6179,41 +6469,101 @@ def _record_terminal(journal, runtime):
         summary=journal.summary(), finished_at=finished)
 
 
+def _ap_from_text(value):
+    """The leading [ap:CORE] handle of one name or handle string, when it carries one."""
+    if isinstance(value, str):
+        match = re.match(r"^\[ap:[A-Za-z0-9]+\]", value.strip())
+        if match:
+            return match.group()
+    return None
+
+
+async def _resolve_ap(runtime, value):
+    """The [ap:CORE] of one node UUID or handle, read through node.resolve; never a guessed UUID."""
+    direct = _ap_from_text(value)
+    if direct:
+        return direct
+    if not isinstance(value, str) or not value.strip():
+        return None
+    reply = _reply(await runtime.wf.call("node", "resolve", {"node_handle": value}))
+    if reply.get("success") is False or reply.get("error"):
+        return None
+    detail = reply.get("detail") or {}
+    for candidate in (reply.get("ap_id"), detail.get("ap_id"), _ap_from_text(reply.get("name")),
+                      _ap_from_text(detail.get("name"))):
+        if isinstance(candidate, str) and AP_ID.match(candidate):
+            return candidate
+    return None
+
+
+async def _history_dock_ap(runtime, reply):
+    """The [ap:CORE] a dock.create acknowledgement names: the AP first, else the UUID resolved to one."""
+    detail = reply.get("detail") or {}
+    for candidate in (detail.get("ap_id"), reply.get("ap_id")):
+        if isinstance(candidate, str) and AP_ID.match(candidate):
+            return candidate
+    roots = detail.get("root_node_ids") or reply.get("root_node_ids") or []
+    uuid = detail.get("uuid") or reply.get("uuid") or (roots[0] if roots else None)
+    return await _resolve_ap(runtime, uuid) if uuid else None
+
+
 async def _ensure_history_dock(journal, *, runtime):
-    """Phase 1: one pinned local Conductor history Dock, reused with zero writes once recorded."""
+    """Phase 1: one pinned local Conductor history Dock, reused with zero writes once recorded.
+
+    The Dock is persisted as its [ap:CORE] handle, never a raw UUID: an acknowledgement that
+    carries only a UUID is resolved through node.resolve before the pin and set_history_dock, and
+    both Workflowy effects run under their Phase-1 names, acknowledged or refused before the row."""
     from engine.prog.bookkeeping import HISTORY_DOCK_PIN_REASON
     plan = journal.plan
     bookkeeping = _runtime_bookkeeping(runtime)
     state = bookkeeping.get_baton(_runtime_store(runtime), journal.program) or {}
-    if state.get("history_dock_ap"):
+    expected = int(journal.data.get("expected_version") or plan["state"].get("version") or 1)
+    journal.data["expected_version"] = expected
+    reused = bool(state.get("history_dock_ap"))
+    if reused:
         dock = state["history_dock_ap"]
         version = int(state.get("version") or plan["state"].get("version") or 1)
     else:
         rows = await runtime.children(journal.program)
         existing = next((row for row in rows if _is_history_row(row)), None)
         if existing is not None:
-            dock = existing.get("ap_id") or existing["id"]
+            candidate = existing.get("ap_id")
+            dock = candidate if isinstance(candidate, str) and AP_ID.match(candidate) else (
+                _ap_from_text(existing.get("name")) or await _resolve_ap(
+                    runtime, existing.get("id") or existing.get("uuid")))
+            _require(bool(dock), "The existing history Dock did not resolve to an [ap:CORE] handle.",
+                     code="history_dock_unavailable", step="history dock", outcome="unknown")
         else:
-            reply = _reply(await runtime.wf.call("anchor", "dock.create", {
-                "parent_handle": journal.program,
-                "topic": f"📁 Conductor history · {journal.program}",
-                "description": "Bounded Conductor logs, Reports, and run receipts (W4-D); "
-                               "always writable, frozen children archive individually.",
-                "local": True, "ap_id": "auto", "record_kind": "scope"}))
-            detail = reply.get("detail") or {}
-            roots = detail.get("root_node_ids") or []
-            dock = (roots[0] if roots else None) or reply.get("uuid") or reply.get("ap_id")
-            _require(isinstance(dock, str) and HANDLE.fullmatch(dock),
-                     "The history Dock did not resolve.", code="history_dock_unavailable",
-                     step="history dock", outcome="unknown")
-        await runtime.wf.call("node", "pin", {"handles": [dock], "reason": HISTORY_DOCK_PIN_REASON,
-                                              "by": "Conductor bookkeeping"})
+            async def verify_dock(effect):
+                found = await _history_dock_ap(runtime, effect.get("result") or {})
+                _require(bool(found), "The history Dock acknowledgement named no [ap:CORE] handle.",
+                         code="history_dock_unavailable", step="history dock", outcome="unknown")
+                return {"target": found}
+
+            created = await keyed_effect(journal, "ensure history dock", runtime=runtime, family="anchor",
+                                         verb="dock.create", params={
+                                             "parent_handle": journal.program,
+                                             "topic": f"📁 Conductor history · {journal.program}",
+                                             "description": "Bounded Conductor logs, Reports, and run receipts (W4-D); "
+                                                            "always writable, frozen children archive individually.",
+                                             "local": True, "ap_id": "auto", "record_kind": "scope"},
+                                         verify=verify_dock)
+            dock = created["target"]
+        # A refused pin raises here (keyed_effect's acknowledgement check) or below before any row is written.
+        pinned = await keyed_effect(journal, "pin history dock", runtime=runtime, family="node", verb="pin", params={
+            "handles": [dock], "reason": HISTORY_DOCK_PIN_REASON, "by": "Conductor bookkeeping"})
+        refused = ((pinned.get("result") or {}).get("detail") or {}).get("refused") or []
+        _require(not refused, "The history Dock pin was refused.", code="history_dock_unavailable",
+                 step="history dock", outcome="unknown")
         result = bookkeeping.set_history_dock(journal.program, dock,
                                               state_handle=plan["state"].get("handle"))
         version = int(result["version"])
+        # Advance only past this operation's own +1: a concurrent commit in between is never jumped.
+        if version == expected + 1:
+            journal.data["expected_version"] = version
+    if not reused:
+        plan["state"]["version"] = max(int(plan["state"].get("version") or 1), version)
     plan["state"]["history_dock_ap"] = dock
-    plan["state"]["version"] = max(int(plan["state"].get("version") or 1), version)
-    journal.data["expected_version"] = int(plan["state"]["version"])
     journal.data.setdefault("produce", {})["history_dock"] = dock
     journal.save()
     return dock
@@ -6239,7 +6589,9 @@ def _commit_sqlite_step(journal, runtime, *, log_handle):
     plan = journal.plan
     bookkeeping = _runtime_bookkeeping(runtime)
     sockets = journal.data["produce"].get("sockets") or {}
-    desired = _assignment_projection(plan, sockets, final=False)
+    # The full projection, committed after the immutable log was captured and frozen: a resolved
+    # returned assignment settles here, and the authored memory retirements reach SQLite too.
+    desired = _assignment_projection(plan, sockets, final=True)
     previous = plan["state"]["value"]
     upserts, settles = _phase2_items(desired, previous)
     try:
@@ -6270,16 +6622,21 @@ def _commit_sqlite_handoff(journal, runtime, *, log_handle):
     from engine.prog.bookkeeping import BookkeepingConflict as ProgBookkeepingConflict
     plan = journal.plan
     bookkeeping = _runtime_bookkeeping(runtime)
-    desired = plan["state_plan"]["after"]
+    desired = copy.deepcopy(plan["state_plan"]["after"])
     previous = plan["state_plan"]["before"]
+    # A hand-off authors its baton: the request's waits and unreviewed returns replace the carried
+    # set, so a wait or arrival the strip does not restate is settled by the same diff.
+    desired["waits"] = copy.deepcopy(plan["input"].get("waits", []))
+    desired["unreviewed_arrivals"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
     upserts, settles = _phase2_items(desired, previous)
+    chat_notes = journal.data.get("chat_captures") or []
     try:
         result = bookkeeping.handoff(
             journal.program, journal_key=_journal_key(journal),
             expected_version=int(journal.data.get("expected_version") or plan["state"]["version"]),
             reason=plan["input"]["reason"], predecessor_n=int(plan["input"]["session_number"]),
-            successor_n=None, chat_notes=plan["input"].get("chat_only_notes", []),
-            next_step=desired.get("next_step"), next_reads=desired.get("next_reads") or [],
+            successor_n=None, chat_notes=chat_notes,
+            next_step=desired.get("next_step"), next_reads=list(plan["input"].get("next_reads", [])),
             pending_halt=desired.get("pending_halt"), log_head_ap=log_handle,
             state_extra=_phase2_extra(desired), upsert_items=upserts, settle_items=settles)
     except ProgBookkeepingConflict as error:
@@ -6299,7 +6656,10 @@ def _commit_sqlite_handoff(journal, runtime, *, log_handle):
 
 
 async def _render_state_mirror(journal, *, runtime):
-    """Phase 3 monotonic mirror: current SQLite state wins, a stray edit is only a warning."""
+    """Phase 3 monotonic mirror: current SQLite state wins, a stray edit is only a warning.
+
+    Every edit is acknowledged and every digest is version-checked: a refused edit never stamps
+    the never-written SHA, and a concurrent version bump re-renders the newer state (bounded)."""
     plan = journal.plan
     if plan["state"]["kind"] != "full":
         return
@@ -6307,22 +6667,35 @@ async def _render_state_mirror(journal, *, runtime):
     bookkeeping = _runtime_bookkeeping(runtime)
     store = _runtime_store(runtime)
     async with journal.mutating_program():
-        _, live = await runtime.wf.read_note(plan["state"]["handle"])
-        drift = bookkeeping.check_mirror_drift(store, journal.program, live)
-        if drift["drifted"]:
-            warnings = journal.data.setdefault("warnings", [])
-            if "mirror_drift_detected" not in warnings:
-                warnings.append("mirror_drift_detected")
+        drift_checked = False
+        for _attempt in range(3):
+            _, live = await runtime.wf.read_note(plan["state"]["handle"])
+            if not drift_checked:
+                drift = bookkeeping.check_mirror_drift(store, journal.program, live)
+                if drift["drifted"]:
+                    warnings = journal.data.setdefault("warnings", [])
+                    if "mirror_drift_detected" not in warnings:
+                        warnings.append("mirror_drift_detected")
+                    journal.save()
+                drift_checked = True
+            baton = bookkeeping.get_baton(store, journal.program)
+            if baton is None:
+                return
+            rendered, digest = render_conductor_state(baton, _baton_items(baton))
+            journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": digest}
             journal.save()
-        baton = bookkeeping.get_baton(store, journal.program)
-        if baton is None:
-            return
-        rendered, digest = render_conductor_state(baton, _baton_items(baton))
-        journal.data["state_readback"] = {"handle": plan["state"]["handle"], "note_sha256": digest}
-        journal.save()
-        if live != rendered:
-            await runtime.wf.call("node", "edit", {"node_handle": plan["state"]["handle"], "note": rendered})
-        bookkeeping.set_rendered_sha256(journal.program, digest, min_version=int(baton["version"]))
+            if live != rendered:
+                reply = _reply(await runtime.wf.call("node", "edit", {
+                    "node_handle": plan["state"]["handle"], "note": rendered}))
+                _require(reply.get("success") is True and not reply.get("error"),
+                         "The ConductorState mirror edit was refused; its digest is not stamped.",
+                         code="mirror_edit_failed", step="mirror", outcome="unknown")
+            result = bookkeeping.set_rendered_sha256(journal.program, digest,
+                                                     min_version=int(baton["version"]))
+            if result.get("updated") is not False:
+                return
+        raise BookkeepingError("The ConductorState mirror kept moving under concurrent commits.",
+                               code="mirror_edit_failed", step="mirror", outcome="unknown")
 
 
 async def _flush_finished_observations(data):
@@ -6408,6 +6781,9 @@ async def _execute_step_saga(plan, page, *, runtime, max_s):
                 journal.step("phase2", "completed")
                 journal.recovered("phase2")
             await _step_record(journal, runtime=runtime)
+            # The run receipt exists before check_records verifies it: a first production step
+            # publishes its create-only receipt here, so the records check never reads a KeyError.
+            await publish_receipt(journal, runtime=runtime, create_only=True)
             await _incoming_observations(journal, runtime=runtime)
             if journal.data["steps"].get("start", {}).get("status") != "completed":
                 journal.step("start", "in progress")
@@ -6421,10 +6797,13 @@ async def _execute_step_saga(plan, page, *, runtime, max_s):
                     await _start_job(journal, job, runtime=runtime)
                 journal.data["starts_settled"] = True
                 journal.save()
-                for job in plan["jobs"]:
-                    if job["key"] in journal.data.get("starts", {}):
-                        journal.data["start_job"] = job["key"]
-                        await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
+                # §7.1: the program mutation section precedes every Store.write("prog"), and the
+                # error path below already reads its start ids inside it.
+                async with journal.mutating_program():
+                    for job in plan["jobs"]:
+                        if job["key"] in journal.data.get("starts", {}):
+                            journal.data["start_job"] = job["key"]
+                            await _record_start_id(journal, job, journal.data["starts"][job["key"]], runtime=runtime)
                 journal.data.pop("start_job", None)
                 journal.step("start", "completed")
                 journal.recovered("start")
@@ -6497,8 +6876,8 @@ async def _execute_step_saga(plan, page, *, runtime, max_s):
                         await publish_receipt(journal, runtime=runtime, final=True)
                     except BookkeepingError as error:
                         journal.failure(error.step, error.outcome, str(error))
-        _finish_operation(journal, runtime=runtime)
         _record_terminal(journal, runtime)
+        _finish_operation(journal, runtime=runtime)
         return copy.deepcopy(journal.data)
 
 
@@ -6685,7 +7064,7 @@ async def _saved_handoff(program, request, *, runtime):
                 Path.home() / ".local/state/opencode-companion/conductor-bookkeeping")
     core = re.fullmatch(r"\[ap:([A-Za-z0-9]+)\]", program)
     directory = base / core[1].upper() if core else base
-    candidates = []
+    candidates, keys = [], []
     identity = None
     for path in directory.glob("*/input.json" if core else "*/*/input.json") if directory.exists() else ():
         saved = None
@@ -6709,8 +7088,13 @@ async def _saved_handoff(program, request, *, runtime):
         if same:
             candidates.append(data if _operation_finished(data) else
                               (saved or json.loads(path.read_text(encoding="utf-8")))["plan"])
+            plan = candidates[-1]
+            keys.append(_journal_key_for(data.get("program") or plan.get("program"), path.parent.name))
     _require(len(candidates) <= 1, "The hand-over identity names several stored operations.", code="input_conflict")
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+    await _guard_saved_journal(keys[0], candidates[0], runtime)
+    return candidates[0]
 
 
 async def _append_handoff_text(journal, name, *, runtime, target, text):
@@ -7236,9 +7620,11 @@ async def _execute_handoff_saga(plan, *, runtime):
                     elif step == "log and tidy":
                         await _handoff_log_and_tidy(journal, runtime=runtime)
                     elif step == "write the baton":
+                        # The Working-note captures exist before the baton commits, so the baton row
+                        # records their real APs, never the $chat_note placeholders.
+                        await _handoff_baton(journal, runtime=runtime)
                         _commit_sqlite_handoff(journal, runtime=runtime,
                                                log_handle=journal.data["produce"].get("log"))
-                        await _handoff_baton(journal, runtime=runtime)
                         await _carry_handoff_observations(journal, runtime=runtime)
                         await publish_receipt(journal, runtime=runtime, create_only=True)
                     elif step == "check records":
@@ -7289,8 +7675,8 @@ async def _execute_handoff_saga(plan, *, runtime):
             await publish_receipt(journal, runtime=runtime, final=True)
         except BookkeepingError as error:
             journal.failure(error.step, error.outcome, str(error))
-        _finish_operation(journal, runtime=runtime)
         _record_terminal(journal, runtime)
+        _finish_operation(journal, runtime=runtime)
         return copy.deepcopy(journal.data)
 
 
@@ -7757,6 +8143,10 @@ def _retained_anchor_order(nodes, events, root_id, program_ap, placements):
 # ]
 class BookkeepingRuntime:
     """Reuse existing step and stop owners; O(1) light reads and a bounded active-scope inventory."""
+    # A real runtime is the one class the saga trusts with the engine authority; a test double
+    # monkeypatched onto this module name never carries it, so the return lane keeps its old seam.
+    _IS_REAL_BOOKKEEPING_RUNTIME = True
+
     def __init__(self, wf, *, journal_directory=None, store=None, bookkeeping=None, room=None):
         from published_source import stable_entry
         self.wf = wf
@@ -7779,10 +8169,14 @@ class BookkeepingRuntime:
 #   id=conductor-bookkeeping@BookkeepingRuntime.scope_inventory,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Normalize only the requested active scopes: ancestor spines, their depth-1 siblings and the target subtrees, excluding the history Dock, the sessions archive and explicit Docks; zero history-Dock children read.,
+#   comment=Normalize only the requested active scopes: ancestor spines clipped strictly at the program (never read above it), their depth-1 siblings and the target subtrees; every excluded identity is resolved to both UUID and AP before any deep read, program and excluded Docks are never deep-scried, completed/#frozen siblings outside the requested spines are excluded, and zero history-Dock children are read.,
 # ]
     async def scope_inventory(self, program, *, scope_handles=(), exclude_docks=()):
-        """Normalize only the active scope spines and their immediate context; zero history children."""
+        """Normalize only the active scope spines and their immediate context; zero history children.
+
+        Ancestor spines are clipped strictly at ``program`` (never read above it), every excluded
+        identity is resolved to both its UUID and its ``[ap:CORE]`` before any deep read, and a
+        deep ``node.scry`` is skipped for the program itself and for an excluded Dock."""
         wf = self.wf
         root_name, root_note = await wf.read_note(program)
         shallow = _scry_value(await wf.call("node", "scry", {
@@ -7792,6 +8186,7 @@ class BookkeepingRuntime:
         _require(bool(rows), "The program root did not resolve.", code="state_invalid")
         root = rows[0]
         root.update(name=root_name, note=root_note)
+        root_ids = {value for value in (root.get("id"), root.get("ap_id")) if isinstance(value, str)}
         by_id, order = {}, []
 
         def add(row):
@@ -7802,35 +8197,75 @@ class BookkeepingRuntime:
                 order.append(identifier)
 
         add(root)
-        for row in rows[1:]:
-            add(row)
-        # W4-A: the root keeps only the bounded human mirror; the pre-cutover sessions archive pointer is retired,
-        # so the only source exclusions are the caller's Docks and the bookkeeping history Dock below.
-        excluded = {str(handle) for handle in exclude_docks}
         try:
             state_row = _runtime_bookkeeping(self).get_state(_runtime_store(self), program)
         except Exception:
             state_row = None
-        if state_row and state_row.get("history_dock_ap"):
-            excluded.add(state_row["history_dock_ap"])
+
+        # 1. The requested spines, clipped at program: an ancestor above it is neither added nor
+        #    descended into (the ancestors reply itself necessarily names the rows above it).
+        spines, named, spine_ids = [], set(scope_handles), set()
         for handle in scope_handles:
             reply = _reply(await wf.call("node", "ancestors", {"node_handle": handle, "detail": "full"}))
             spine = reply.get("rows") or (reply.get("detail") or {}).get("rows") or []
-            for row in spine:
-                add(dict(row))
-            for row in spine:
+            start = next((index for index, row in enumerate(spine)
+                          if row.get("id") in root_ids or row.get("ap_id") in root_ids), None)
+            clipped = [dict(row) for row in spine[start:]] if start is not None else []
+            spines.append(clipped)
+            for row in clipped:
+                for value in (row.get("id"), row.get("ap_id")):
+                    if isinstance(value, str):
+                        spine_ids.add(value)
+        for row in rows[1:]:
+            if named & {value for value in (row.get("id"), row.get("ap_id")) if isinstance(value, str)}:
+                named.update(value for value in (row.get("id"), row.get("ap_id")) if isinstance(value, str))
+
+        # 2. Every excluded identity, in BOTH spellings, from the shallow rows first and only a
+        #    node.resolve when a side is missing — before any deep scry can descend into it.
+        excluded = set()
+        for handle in (*exclude_docks, (state_row or {}).get("history_dock_ap")):
+            if not isinstance(handle, str) or not handle:
+                continue
+            match = next((row for row in rows if handle in (row.get("id"), row.get("ap_id"))), None)
+            if match is not None:
+                excluded.update(value for value in (match.get("id"), match.get("ap_id")) if isinstance(value, str))
+                continue
+            uuid, ap = await _resolve_identity(self, handle)
+            excluded.update(value for value in (handle, uuid, ap) if isinstance(value, str))
+        for row in rows[1:]:
+            identity = {value for value in (row.get("id"), row.get("ap_id")) if isinstance(value, str)}
+            if identity & named or identity & spine_ids:
+                continue
+            if _is_history_row(row) or row.get("completed") is True or _row_is_frozen(row):
+                excluded.update(identity)
+
+        for row in rows[1:]:
+            add(row)
+
+        # 3. Each clipped ancestor's depth-1 context (sibling spec artifacts stay visible), then
+        #    ONLY the target scope's own deep subtree.
+        for clipped in spines:
+            for row in clipped:
+                if _excluded_identity(row, excluded):
+                    continue
+                add(row)
                 sub = _scry_value(await wf.call("node", "scry", {
                     "root_handle": row.get("id"), "depth": 1, "allow_anchor_dock": True,
                     "include_archives": True, "size_limit": 0}), row.get("id"))
                 for child in _scry_rows(sub):
-                    if child.get("parent_id") == row.get("id"):
+                    if child.get("parent_id") == row.get("id") and not _excluded_identity(child, excluded):
                         add(child)
+        for handle in scope_handles:
+            if handle in root_ids or handle in excluded or _excluded_identity(
+                    {"id": handle, "ap_id": handle}, excluded):
+                continue
             deep = _scry_value(await wf.call("node", "scry", {
                 "root_handle": handle, "allow_anchor_dock": True,
                 "include_archives": True, "size_limit": 0}), handle)
             for row in _scry_rows(deep):
                 add(row)
-        nodes = [by_id[identifier] for identifier in order if identifier not in excluded]
+        nodes = [by_id[identifier] for identifier in order
+                 if not _under_excluded(by_id[identifier], by_id, excluded, root.get("id"))]
         return {"root": root["id"], "nodes": nodes, "earlier_records": [], "placements": {},
                 "dock_root_order": {}, "retained_anchor_order": {}}
 
