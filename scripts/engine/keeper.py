@@ -137,29 +137,6 @@ def _ready() -> str | None:
     return readiness()
 
 
-class _LiveWorkflowy:
-    """The mirror step's production Workflowy port: one daemon call at a time, opened per call.
-
-    The keeper's pass is synchronous, so this is the same bridge as ``engine/switchboard/mirror.py:WorkflowyDoor._call``:
-    a private loop runs the daemon's async client under a bound, and the pass's ``PassDeadline`` still bounds the step.
-    Tests never reach it: a ``world`` handed to the keeper names its own doubles."""
-
-    def _call(self, operation):
-        import asyncio
-
-        async def go():
-            from oc_common import WorkflowyHTTP
-            async with WorkflowyHTTP() as wf:
-                return await operation(wf)
-        return asyncio.run(asyncio.wait_for(go(), 90))
-
-    def read_note(self, handle: str):
-        return self._call(lambda wf: wf.read_note(handle))
-
-    def call(self, family: str, verb: str, params: dict | None = None):
-        return self._call(lambda wf: wf.call(family, verb, params))
-
-
 def _claims_open(row: dict) -> bool:
     """A raw mirror row's own claim; a row with no state is the open one (the root's historical shape)."""
     state = row.get("state")
@@ -246,7 +223,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only) and the docket pass (Docket.step: resume debts and one handover snapshot per new conductor tenure, ZERO Workflowy source reads and no card resume); W4-C adds the zero-I/O Boom.step owner/publication recovery on every pass and the SQLite-only prog:boom_runs / prog:boom_blobs housekeeping slots. Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. After Meta's read-only look, adopt forward Workflowy root rows and repair the bounded two-row human mirror one way through engine.seats.mirror.reconcile_mirror, then admit the handover close a committed retired Conductor's immediate teardown missed. Expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only) and the docket pass (Docket.step: resume debts and one handover snapshot per new conductor tenure, ZERO Workflowy source reads and no card resume); W4-C adds the zero-I/O Boom.step owner/publication recovery on every pass and the SQLite-only prog:boom_runs / prog:boom_blobs housekeeping slots. Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. After Meta's read-only look, adopt forward Workflowy root rows and repair only needed bounded two-row human mirrors one way through engine.seats.mirror.reconcile_mirror over one WorkflowyHTTP session per pass (zero nested loops, zero calls when canonical), then admit the handover close a committed retired Conductor's immediate teardown missed. Expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -383,11 +360,13 @@ class Keeper:
     def _mirror_step(self, now: float) -> dict:
         """Adopt/repair the one-way human mirror after Meta's look, then admit retired handovers' teardown."""
         observations = dict(getattr(self.meta, "last_mirror_observations", None) or {})
+        obs_reads = int(getattr(self.meta, "last_mirror_reads", 0) or 0)
         wf, _ = self._mirror_port()
         result = _seats_mirror.reconcile_mirror(
             self.store, self.seats.roles, self.meta, wf, observations=observations,
             mail_send=self.mail.send, notice_builder=handover_snapshot, now=now)
-        did = []
+        did = [f"checked {len(observations)} root(s) "
+               f"({obs_reads} observe, {result.reads} read(s), {result.edits} edit(s))"]
         if result.adopted:
             did.append(f"adopted {result.adopted} unmirrored tenure(s) from a Workflowy root")
         if result.repaired:
@@ -399,13 +378,14 @@ class Keeper:
         return {"did": did, "errors": errors}
 
     def _mirror_port(self):
-        """The pass's Workflowy port: the world's double, else the live daemon outside a test world."""
+        """The pass's Workflowy port: the world's double, else the live WorkflowyHTTP client outside a test world."""
         wf = self.world.get("wf") or self.world.get("workflowy")
         if wf is not None:
             return wf, None
         if self.world:          # a world handed to this keeper names its own doubles: never live I/O in tests
             return None, None
-        return _LiveWorkflowy(), None
+        from oc_common import WorkflowyHTTP
+        return WorkflowyHTTP, None
 
     def _mirror_lost_open(self, observations: dict) -> list[str]:
         """Say when a root lost its open tenure's row while a retired row still claims to run it (P8.5/F4)."""

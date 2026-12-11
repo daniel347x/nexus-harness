@@ -79,7 +79,7 @@ from anchor_ids import own_ap
 import oc_stamp
 import session_card
 import session_kinds
-from workflowy_invocation import missed_since, pass_mark
+from workflowy_invocation import WorkflowyUnreachable, missed_since, pass_mark
 
 from ..store import PROG_KINDS, SEATS_KINDS, ProgNotMigrated, Store
 from . import feeds as _feeds
@@ -112,6 +112,8 @@ FRESH_NOTES = 12             # a cold program() reads at most this many open leg
                              # still their title's first, then newest first)
 LEG_NOTES_PER_PASS = 3       # open legs whose status is still their title's, read from their socket's note per pass at
                              # most (_rehydrate; live: two daemon calls each)
+MIRROR_OBSERVE_PER_PASS = 2  # active unsealed open-tenure program roots polled round-robin per pass at most
+                             # (_observe_mirror_roots; journal-changed roots are already observed by _records)
 INPUT_READS_PER_PASS = 40    # OpenCode sessions whose new inputs are read per pass at most (the rest next pass)
 LINK_DEPTH = 8               # parent links the ladder's builder follows (_owners); real chains are one to three deep
 OPEN_LEGS = ("dispatched", "running")
@@ -301,6 +303,8 @@ class Meta:
         self._closes = None
         # W4-A P3: this pass's raw root mirror observations ({handle: program_interface.sessions}) for Keeper's mirror.
         self.last_mirror_observations: dict[str, list[dict]] = {}
+        self.last_mirror_reads: int = 0
+        self._mirror_observe_cursor: str | None = None
 
     @property
     def closes(self):
@@ -349,7 +353,7 @@ class Meta:
     #   id=engine-meta@step,
     #   slice_labels=opc-engine,opc-host-callers,opc-program-core,opc-data-map,
     #   kind=ast,
-    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; each program root's raw mirror rows are recorded in last_mirror_observations for the Keeper's P8 mirror. W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats.,
+    #   comment=Keeper-only lifecycle projection: drain bounded schema-6 and failed-launch reclassification passes from stored cards before feeds. Commit changed OpenCode rows before host reads, then Claude and Neon plus records; unchanged quiet rows retain provenance and completed migrations perform no further writes. Tenures are read from seats_tenures and never written here; journal-changed roots plus a bounded round-robin slice of active unsealed open-tenure roots are recorded in last_mirror_observations for the Keeper's P8 mirror (never sealed, archived, ended, or finished history). W4-E: at the end of Part B's one meta transaction it incrementally materializes meta_program_summaries from this pass's changed sets, cross-module prog and tenure events, due boundaries and the semantic coverage fingerprint, reusing one seals probe with zero churn on idle heartbeats.,
     # ]
     def step(self, now: float | None = None) -> dict:
         """Read feeds once, in two ``meta`` transactions (P3 [ap:Y1I5DT] E1.2): A, the OpenCode feed's sessions,
@@ -367,6 +371,7 @@ class Meta:
         now = self.clock() if now is None else now
         index.ensure(self.store)
         self.last_mirror_observations = {}
+        self.last_mirror_reads = 0
         self._lifecycle_backfill(now)
         self._lifecycle_fix1_reclassify(now)
         self._watch_socket_reads = {}   # this pass's exact socket reads, reused by E2's two-pass item producer
@@ -1400,17 +1405,74 @@ class Meta:
         return out
 
     def _observe_mirror_roots(self, report: dict) -> None:
-        """Observe the raw root mirror of every program the tenure authority names, once a pass (Keeper's P8 input)."""
-        handles = sorted({str(t.get("scope") or "")[len("program:"):]
-                          for t in self._read_seats_tenures()
-                          if str(t.get("scope") or "").startswith("program:")})
-        for handle in handles:
+        """Observe raw root mirrors for active unsealed programs with an open conductor tenure, bounded per pass.
+
+        Roots whose writes appear in the NEXUS write journal are already fed into ``last_mirror_observations`` by
+        ``_records``; this pass polls at most ``MIRROR_OBSERVE_PER_PASS`` remaining active unsealed roots round-robin
+        so hand edits in Workflowy are noticed without crawling sealed, archived, ended, or finished history.
+        """
+        if not self.store.table_exists("seats_tenures"):
+            return
+        open_scopes = self.store.read(
+            "SELECT DISTINCT scope FROM seats_tenures "
+            "WHERE scope LIKE 'program:%' AND role='conductor' AND state='open' ORDER BY scope"
+        )
+        if not open_scopes:
+            return
+        seals = self._seals()
+        if seals is _SEALS_FAILED:
+            return   # fail closed: never treat sealed programs as unsealed when seals cannot be read
+        candidates = [str(row["scope"])[len("program:"):] for row in open_scopes]
+        progs = {p["handle"]: p for p in index.programs(self.store)}
+        summaries = index.program_summaries_by_handles(self.store, candidates)
+        port = self.feeds.get("records")
+        eligible: list[str] = []
+        for handle in candidates:
             if handle in self.last_mirror_observations:
                 continue
+            prog = progs.get(handle) or {}
+            if str(prog.get("name") or "").lstrip().startswith("⚠️"):
+                continue
+            if prog.get("status") in ("done", "halted", "sealed"):
+                continue
+            if seals is not None:
+                seal_line = seals.get(_core(handle)) or seals.get(handle) if isinstance(seals, Mapping) else None
+            else:
+                seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
+            if rules.lifecycle(seal_line, (prog.get("records") or {}).get("seal"), None)["sealed"]:
+                continue
+            summary = summaries.get(handle)
+            if summary is not None:
+                if str(summary.get("name") or "").lstrip().startswith("⚠️"):
+                    continue
+                if summary.get("status") in ("sealed", "done", "halted"):
+                    continue
+            eligible.append(handle)
+        if not eligible:
+            self._mirror_observe_cursor = None
+            return
+        if len(eligible) <= MIRROR_OBSERVE_PER_PASS:
+            batch = eligible
+            self._mirror_observe_cursor = None
+        else:
+            after = [h for h in eligible if self._mirror_observe_cursor is None or h > self._mirror_observe_cursor]
+            if not after:
+                after = eligible
+            batch = after[:MIRROR_OBSERVE_PER_PASS]
+            if len(batch) < MIRROR_OBSERVE_PER_PASS:
+                batch = batch + [h for h in eligible if h not in batch][:MIRROR_OBSERVE_PER_PASS - len(batch)]
+            self._mirror_observe_cursor = batch[-1]
+        mark = pass_mark()
+        for handle in batch:
+            if missed_since(mark):
+                break
             try:
+                self.last_mirror_reads += 1
                 root = self.feeds["records"].root(handle)
             except Exception as error:  # noqa: BLE001 — one unread root never stops the pass
                 report["errors"].append(f"mirror {handle}: {type(error).__name__}")
+                if isinstance(error, WorkflowyUnreachable) or missed_since(mark):
+                    break
                 continue
             if root is not None:
                 self.last_mirror_observations[handle] = _feeds.raw_mirror_rows(root.get("note") or "")
