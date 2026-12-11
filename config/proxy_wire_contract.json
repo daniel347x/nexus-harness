@@ -1,0 +1,36 @@
+{
+  "schema": "proxy-wire-contract/1",
+  "lifetime_class_header": "x-oc-lifetime-class",
+  "legacy_strip_headers": ["x-oc-agent"],
+  "private_header_prefixes": ["x-oc-observe-"],
+  "anthropic_cache_ttl": {
+    "default": "5m",
+    "valid_ttls": ["5m", "1h", "off"],
+    "overrides": {
+      "manager": "1h",
+      "conductor": "1h"
+    }
+  },
+  "observe": {
+    "schema_version": "2",
+    "headers": [
+      "x-oc-observe-schema",
+      "x-oc-observe-call-id",
+      "x-oc-observe-native-epoch",
+      "x-oc-observe-plugin-generation",
+      "x-oc-observe-plugin-hash",
+      "x-oc-observe-kind",
+      "x-oc-observe-agent",
+      "x-oc-observe-model",
+      "x-oc-observe-native-state"
+    ],
+    "kinds": ["primary", "title", "generate", "compaction"],
+    "native_states": ["observing", "writer_error", "subscriber_error", "retired"],
+    "native_state_fallback": "unavailable",
+    "route_id": "openai",
+    "path_prefix": "/openai/v1/responses",
+    "keep_response_header_prefixes": ["x-ratelimit-", "x-codex-"],
+    "drop_response_headers": ["x-codex-turn-state"],
+    "keep_response_headers_exact": ["openai-processing-ms", "x-request-id", "openai-model"]
+  }
+}

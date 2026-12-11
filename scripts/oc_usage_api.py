@@ -49,7 +49,25 @@ def register_provider(spec: dict[str, Any]) -> None:
     name = spec["id"]
     if name in PROVIDERS:
         raise RuntimeError(f"duplicate usage provider: {name}")
-    PROVIDERS[name] = spec
+    PROVIDERS[name] = _catalog_defaults(name, spec)
+
+
+def _catalog_defaults(name: str, spec: dict[str, Any]) -> dict[str, Any]:
+    """Fill a built-in provider's integration id and capabilities from the one provider catalog.
+
+    A registration that is not a built-in meter (the synthetic providers the tests register) is
+    kept exactly as it was given: the catalog is the source for the built-ins, never a filter.
+    """
+    import allocator_providers
+    if name not in allocator_providers.subscription_providers():
+        return spec
+    provider = allocator_providers.provider_spec(name)
+    filled = dict(spec)
+    if "integration_id" not in filled and provider.get("call_provider"):
+        filled["integration_id"] = provider["call_provider"]
+    if "capabilities" not in filled:
+        filled["capabilities"] = copy.deepcopy(provider["capabilities"])
+    return filled
 
 
 def _credential_get(route: str, timeout: int) -> Any:

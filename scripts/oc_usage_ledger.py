@@ -278,9 +278,4 @@ api.register_provider({
     "cache": "ledger-usage",
     "wake": {"what": "one call load into the usage database now", "due": wake_due, "run": wake_run,
              "ttl": WAKE_TIMEOUT + 30, "cooldown": 900, "scope": "provider"},
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": [],
-    },
 })

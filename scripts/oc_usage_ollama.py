@@ -174,7 +174,6 @@ def ollama_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "ollama",
-    "integration_id": "ollama-cloud",
     "url": OLLAMA_BALANCE_URL,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json",
                             "User-Agent": USER_AGENT},
@@ -182,9 +181,4 @@ api.register_provider({
     "render": render_ollama,
     "source": "api/balance · OpenCode saved credential",
     "cache": "ollama-usage",
-    "capabilities": {
-        "quota_kind": "both", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": 10, "model_families": ["ollama-cloud/"],
-    },
 })

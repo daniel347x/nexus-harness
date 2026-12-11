@@ -290,7 +290,7 @@ def opendesign_usage(**kwargs: Any) -> dict:
 
 
 api.register_provider({
-    "id": "opendesign", "integration_id": "opendesign", "url": CURRENT_URL, "read": _read_control,
+    "id": "opendesign", "url": CURRENT_URL, "read": _read_control,
     "registry_only": True,  # This local login has no implicit OpenCode active-credential reading.
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
     "parse": parse_opendesign, "render": render_opendesign,
@@ -298,9 +298,4 @@ api.register_provider({
     "cache": "opendesign-usage",
     "wake": {"what": "reread the saved Vela control login and retry read-only billing",
              "due": wake_due, "run": wake_run, "ttl": 60, "cooldown": 300},
-    "capabilities": {
-        "quota_kind": "both", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
-        "concurrency_limit": 50, "model_families": ["opendesign/"],
-    },
 })

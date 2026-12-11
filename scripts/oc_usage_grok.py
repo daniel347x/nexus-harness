@@ -366,7 +366,7 @@ def render_grok(reading: dict) -> list[str]:
 
 
 api.register_provider({
-    "id": "grok", "integration_id": "xai", "url": GROK_USAGE_URL,
+    "id": "grok", "url": GROK_USAGE_URL,
     "read": grok_usage,
     "headers": lambda token: {"Authorization": f"Bearer {token}", "X-XAI-Token-Auth": "xai-grok-cli",
                               "Accept": "application/json", "User-Agent": USER_AGENT},
@@ -375,9 +375,4 @@ api.register_provider({
     "cache": "grok-usage",
     "wake": {"what": "one tiny Grok call through OpenCode, which renews its own OAuth",
              "due": wake_due, "run": wake_run, "ttl": WAKE_TIMEOUT + 90, "cooldown": 900},
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "background", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["xai/"],
-    },
 })

@@ -137,7 +137,6 @@ def zai_usage(**kwargs: Any) -> dict:
 
 api.register_provider({
     "id": "zai",
-    "integration_id": "zai-coding-plan",
     "url": ZAI_USAGE_URL,
     "headers": lambda key: {"Authorization": key, "Accept": "application/json",
                             "Accept-Language": "en-US,en", "User-Agent": USER_AGENT},
@@ -145,9 +144,4 @@ api.register_provider({
     "render": render_zai,
     "source": "api/monitor/usage/quota/limit · OpenCode saved credential",
     "cache": "zai-usage",
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["zai-coding-plan/"],
-    },
 })

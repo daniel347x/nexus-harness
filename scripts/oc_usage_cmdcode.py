@@ -200,14 +200,9 @@ def cmdcode_usage(**kwargs: Any) -> dict:
 
 
 api.register_provider({
-    "id": "commandcode", "integration_id": "commandcode", "url": CREDITS_URL,
+    "id": "commandcode", "url": CREDITS_URL,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json",
                             "User-Agent": USER_AGENT},
     "fetch": _fetch_billing, "parse": parse_cmdcode, "render": render_cmdcode,
     "source": SOURCE, "cache": "cmdcode-usage",
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "stop",
-        "concurrency_limit": None, "model_families": ["commandcode/"],
-    },
 })

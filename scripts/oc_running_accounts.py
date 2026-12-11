@@ -8,14 +8,15 @@ Pool names are the seat allocator's vocabulary: `claude:<login>`, `chatgpt:<labe
   account, or an unavailable host, leaves the pool null.
 - ChatGPT (`openai` provider): a running session has no login of its own — it follows the active
   account at its next credential resolution — so its pool is the active account and the row is
-  marked `follows_active: true` (the registry's `running_account_semantics: follow_active`).
+  marked `follows_active: true` (the catalog's `running_account_semantics: follow_active`).
 - The single-account coding plans: the family comes from the session's model provider id, the
-  label from the subscriptions registry; `go` and `openrouter` are named bare, their account never
-  varying the pool.
+  label from the subscriptions registry; a pool whose account never varies is named bare
+  (`go`, `openrouter`), its account never changing the pool.
 
-Anything unmapped stays null; the envelope's notes say what was unknown and why. No model call and
-no credential read: the ChatGPT active label comes from OpenCode's public integration list, and the
-Claude new-work default from the local selector.
+Every provider fact here comes from `config/allocator-providers.json` through `allocator_providers`:
+no provider or family table lives in this module. Anything unmapped stays null; the envelope's
+notes say what was unknown and why. No model call and no credential read: the ChatGPT active label
+comes from OpenCode's public integration list, and the Claude new-work default from the local selector.
 """
 from __future__ import annotations
 
@@ -24,16 +25,18 @@ from pathlib import Path
 
 from usage_db_store import DEFAULT_DB
 
-# OpenCode model provider id → (pool name when the account never varies, registry provider whose
-# account label completes the pool name). A None registry provider means: the pool is the bare name.
-PROVIDER_POOLS = {
-    "kimi-code-plan-global": (None, "kimi"),
-    "zai-coding-plan": (None, "zai"),
-    "xai": (None, "grok"),
-    "openrouter": ("openrouter", None),
-    "opencode-go": ("go", None),
-}
 USAGE_FIELDS = "seat_role/agent/started_at/last_call_at/context_tokens"
+
+
+def _provider_row(call_provider: str | None) -> tuple[str | None, dict | None]:
+    """(meter id, provider row) for an OpenCode call provider, read from the one provider catalog."""
+    from allocator_providers import load_provider_data
+    if not call_provider:
+        return None, None
+    for meter_id, row in load_provider_data()["providers"].items():
+        if row.get("call_provider") == call_provider:
+            return meter_id, row
+    return None, None
 
 
 def claude_default_label() -> str | None:
@@ -59,13 +62,15 @@ def provider_of(session) -> str | None:
 
 
 def plan_labels(path=None) -> dict | None:
-    """{registry provider: account label} for the single-account plan families and enrolled Neon; None when unreadable."""
+    """{registry provider: account label} for the single-account and single-or-credential plan families and enrolled Neon; None when unreadable."""
     try:
+        from allocator_providers import load_provider_data
         from oc_subscriptions import load
         registry = load(path)
-    except Exception:  # noqa: BLE001 — an unreadable registry is unknown labels, never guessed ones
+        families = {meter_id for meter_id, row in load_provider_data()["providers"].items()
+                    if row["account_mode"] in ("single_account", "single_or_cred")}
+    except Exception:  # noqa: BLE001 — an unreadable registry or catalog is unknown labels, never guessed ones
         return None
-    families = {spec[1] for spec in PROVIDER_POOLS.values() if spec[1]}
     labels = {account.provider: account.label for account in registry.accounts
               if account.provider in families and account.enabled}
     neon_accounts = [a for a in registry.accounts
@@ -104,7 +109,7 @@ def claude_login(sid, records_lookup) -> str | None:
 #   id=oc-running-accounts@session_pool,
 #   slice_labels=opc-basic,opc-addressing,opc-provider-billing,
 #   kind=ast,
-#   comment=One session's pool and follows_active from evidence only across all three backends: Claude logins from the host record, Antigravity/Neon from configured neon plan_labels (else None, follows_active=False), ChatGPT from the live active account, and OpenCode plan families from model provider plus registry label.,
+#   comment=One session's pool and follows_active from evidence only across all three backends: Claude logins from the host record, Antigravity/Neon from configured neon plan_labels (else None, follows_active=False), ChatGPT from the live active account, and every OpenCode model provider resolved through its row in config/allocator-providers.json (keep_login, follow_active, credential-key and single-account semantics) with the label from the plan labels.,
 # ]
 def session_pool(session, records_lookup, chatgpt_active=None, plan_labels=None) -> tuple[str | None, bool]:
     """(pool, follows_active) for one session; unknown pools are (None, …), never a guess."""
@@ -123,14 +128,25 @@ def session_pool(session, records_lookup, chatgpt_active=None, plan_labels=None)
     if provider == "openai":
         label = chatgpt_active if isinstance(chatgpt_active, str) and chatgpt_active else None
         return (f"chatgpt:{label}" if label else None), True
-    family = PROVIDER_POOLS.get(provider)
-    if family is None:
+    meter_id, spec = _provider_row(provider)
+    if spec is None:
         return None, False
-    bare, plan = family
-    if bare:
-        return bare, False
-    label = (plan_labels or {}).get(plan)
-    return (f"{plan}:{label}" if label else None), False
+    semantics = (spec.get("capabilities") or {}).get("running_account_semantics")
+    family = spec.get("subscription_family")
+    if semantics == "keep_login":
+        return None, False
+    if semantics == "follow_active":
+        label = chatgpt_active if isinstance(chatgpt_active, str) and chatgpt_active else None
+        return (f"{family}:{label}" if label else None), True
+    mode = spec.get("account_mode")
+    if mode == "credential_key":
+        return family, False
+    label = plan_labels.get(meter_id) if isinstance(plan_labels, dict) else None
+    if mode == "single_or_cred":
+        return (f"{meter_id}:{label}" if label else family), False
+    if mode == "single_account":
+        return (f"{meter_id}:{label}" if label else None), False
+    return None, False
 
 
 def pool_map(sessions, records_lookup, chatgpt_active=None, plan_labels=None) -> dict:
