@@ -793,10 +793,11 @@ def registry_pointer(interface) -> str:
 #   id=oc-view@program_records,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (Room's complete tenure history when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal; any structural surprise is records: unknown, never a guess.,
+#   comment=The one records pointer line from a program root note (Program Interface §3): SkyView · newest registry row's Briefs (Room's complete tenure history when the caller passes the already-resolved interface) · the live StageConfiguration from Room's stage_config_handle (the historical seed kept distinct) · a quick root's job and quick_state from Room policy · seal, then the additive migrated-bookkeeping projections `history ‹dock›` and `report ‹ap›` when supplied; any structural surprise is records: unknown, never a guess.,
 # ]
 def program_records(note: str, interface: dict | None = None, *, program: str | None = None,
-                    policy_data: dict | None = None) -> str:
+                    policy_data: dict | None = None,
+                    history_dock: str | None = None, latest_report: str | None = None) -> str:
     """The pointer line from a program root note, from its two YAML blocks only.
 
     `seed.skyview.handle`, `seed.stage_configuration.handle` and `seal` are the Program Interface's own fields; the
@@ -805,12 +806,14 @@ def program_records(note: str, interface: dict | None = None, *, program: str | 
     is said to be one; a block that will not parse, or any other surprise, is `records: unknown`.
 
     ``interface`` is an already-resolved program_interface whose `sessions` come from Room's complete tenure
-    history (live and archived rows merged by Room): the async records probe passes it so a root whose newest row has
-    closed still names that row's Briefs, and this pure function never starts a read of its own. Without it the line is
-    the root's own rows, as before. ``policy_data`` is Room.policy's data envelope; when it is absent and ``program``
-    is given, Room is asked once. The live StageConfiguration comes from its stage_config_handle; only a note-only call
-    with neither program nor policy_data shows the root seed's pointer, and a differing historical seed stays named as
-    seed_sc."""
+    history (live and archived rows merged by the caller): the async records probe passes it so a root whose newest
+    row has closed still names that row's Briefs, and this pure function never starts a read of its own. Without it
+    the line is the root's own rows, as before. ``policy_data`` is Room.policy's data envelope; when it is absent and
+    ``program`` is given, Room is asked once. The live StageConfiguration comes from its stage_config_handle; only a
+    note-only call with neither program nor policy_data shows the root seed's pointer, and a differing historical
+    seed stays named as seed_sc. ``history_dock`` and ``latest_report`` are the migrated bookkeeping projections
+    (the bounded `📁 Conductor history` Dock and the newest tenure's Report); omitting both keeps the line
+    byte-identical to the pre-cutover output, and each supplied value adds its own part after `seal`."""
     try:
         if interface is None:
             status, block = extract_yaml_block_status(note or "", "program_interface")
@@ -854,6 +857,10 @@ def program_records(note: str, interface: dict | None = None, *, program: str | 
             parts.append("job " + (_record_handle(policy.get("job")) or "none"))
             parts.append("quick " + brief(state.get("state") or "unknown", 40))
         parts.append("seal " + (_record_handle(interface.get("seal")) or "none"))
+        if history_dock:
+            parts.append(f"history {history_dock}")
+        if latest_report:
+            parts.append(f"report {latest_report}")
         return "records: " + " · ".join(parts)
     except Exception:  # noqa: BLE001 — a surprising root must never break the list
         return RECORDS_UNKNOWN
@@ -936,7 +943,7 @@ def _all_room_tenures(program: str) -> list[dict]:
 #   id=oc-view@read_program_records,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Cache-only records pointers for program roots: oc_common.cached_note (node.scry depth 0) once per distinct root with no live read/render/metrics/browser; the program_interface block supplies the seed and Room.tenures supplies every Conductor row, so the newest Brief survives a closed newest row; bounded in roots, note bytes, total bytes and wall clock; every requested root comes back, unknown when unread, non-session fields only with a note when Room is unreadable.,
+#   comment=Cache-only records pointers for program roots: oc_common.cached_note (node.scry depth 0) once per distinct root with no live read/render/metrics/browser; the program_interface block supplies the seed and Room.tenures supplies every Conductor row, so the newest Brief survives a closed newest row; an unreadable Room is a visible no-rows line, never a silent gap; bounded in roots, note bytes, total bytes and wall clock; every requested root comes back, unknown when unread. One read-only Room (silently skipped with no store or before cutover) also adds the migrated history-Dock and newest-tenure Report projections to each line.,
 # ]
 async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
     """{root: records line} for cache-only root notes, plus honest notes; every requested root is present.
@@ -945,10 +952,37 @@ async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
     payload is a note the daemon already holds: no `node.read`, no subtree render, no Dock vocabulary, no size
     computation, no browser round trip. A root missing from the cache, a note over RECORDS_NOTE_BYTES, the total
     over RECORDS_TOTAL_BYTES, or the deadline leaves that root `records: unknown`; an unreadable Room is said out
-    loud and that root's line shows no Conductor rows, so a closed newest row's Briefs are never silently dropped."""
+    loud and that root's line shows no Conductor rows, never a silent gap, so a closed newest row's Briefs are
+    never silently dropped.
+
+    The migrated bookkeeping projections are one read-only `Room` over SQLite — the program's bounded
+    `📁 Conductor history` Dock and the newest tenure's Report — never a Workflowy call; no store or no cutover
+    simply leaves them out, so the line is the pre-cutover one."""
     wanted = record_handles(handles)[:RECORDS_LIMIT]
     result = {handle: RECORDS_UNKNOWN for handle in wanted}
     notes: list[str] = []
+    docks: dict[str, str] = {}
+    reports: dict[str, str] = {}
+    try:  # one read-only Room: the baton/tenure projections are absent, never an error, before cutover or without a store
+        from engine.room import Room
+        room = Room.open()
+        try:
+            for handle in wanted:
+                answer = room.program(handle, index_only=True)
+                data = answer.get("data") if isinstance(answer, dict) and answer.get("ok") else None
+                dock = data.get("conductor_history_dock") if isinstance(data, dict) else None
+                if dock:
+                    docks[handle] = str(dock)
+                page = room.tenures(handle, index_only=True)
+                items = page.get("items") if isinstance(page, dict) and page.get("ok") else None
+                report = next((str(item["report_ap"]) for item in items or ()
+                               if isinstance(item, dict) and item.get("report_ap")), None)
+                if report:
+                    reports[handle] = report
+        finally:
+            room.store.close()
+    except Exception:  # noqa: BLE001 — no store or no cutover is the normal pre-cutover state, never a failed probe
+        docks, reports = {}, {}
     from oc_common import cached_note
 
     async def read() -> None:
@@ -976,7 +1010,9 @@ async def read_program_records(handles) -> tuple[dict[str, str], list[str]]:
                         interface["sessions"] = []
                         notes.append("a program's Room tenures are unreadable "
                                      f"({str(error)[:120]}); its records line shows no Conductor rows")
-                result[handle] = program_records(note, interface=interface, program=handle)
+                result[handle] = program_records(note, interface=interface, program=handle,
+                                                 history_dock=docks.get(handle),
+                                                 latest_report=reports.get(handle))
 
     total = 0
     if wanted:
@@ -1148,7 +1184,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   role=load_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one program's registry and state/pointers without a modal push: Room.tenures supplies the complete Conductor registry (every cursor page), and an unreadable Room is a visible no-rows line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
+#   comment=Read one program's registry and state/pointers without a modal push: Room.tenures supplies the complete Conductor registry (every cursor page), and an unreadable Room is a visible no-rows line, never a silent gap; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback; a cut-over program shows the SQLite baton (version, history Dock, next step, open in-flight count, newest tenure Report) instead of the ⚙️ ConductorState mirror, degrading to the mirror when unmigrated or without a store.,
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
@@ -1244,11 +1280,39 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
                     info["state_lines"].append(f"  {k}: {str(v)[:width]}")
         try:
             kids = [] if quick else await wf.children(program)
+            baton, tenure_items = None, []
+            if not quick:
+                try:  # the cut-over SQLite baton is the authority; without it (or without a store) the mirror below is shown
+                    from engine.room import Room
+                    room = Room.open()
+                    try:
+                        answer = room.program(program, baton=True, index_only=True)
+                        data = answer.get("data") if isinstance(answer, dict) and answer.get("ok") else None
+                        baton = data.get("baton") if isinstance(data, dict) else None
+                        if baton is not None:
+                            page = room.tenures(program, index_only=True)
+                            tenure_items = (page.get("items") or []) if isinstance(page, dict) and page.get("ok") else []
+                    finally:
+                        room.store.close()
+                except Exception:  # noqa: BLE001 — no store, no cutover: degrade cleanly to the read-only mirror
+                    baton, tenure_items = None, []
             # MasterSpec §9.2: the root's state pointer, else the one child titled ⚙️ ConductorState ·
-            cs, _, _, cs_error = (None, None, None, None) if quick else state_node(
+            cs, _, _, cs_error = (None, None, None, None) if quick or baton is not None else state_node(
                 {"id": program, "note": root_note}, [{**k, "id": k.get("uuid"), "parent_id": program} for k in kids])
             cs_note = ""
-            if cs_error:
+            if baton is not None:
+                dock = baton.get("history_dock_ap")
+                info["state_lines"].append(f"ConductorState (SQLite baton v{baton.get('version')})"
+                                           + (f" · history {dock}" if dock else ""))
+                if baton.get("next_step"):
+                    info["state_lines"].append(f"  next step: {str(baton['next_step'])[:400]}")
+                open_in_flight = len((baton.get("items") or {}).get("in_flight") or ())
+                info["state_lines"].append(f"  in_flight: {open_in_flight} open")
+                latest = next((item.get("report_ap") for item in tenure_items
+                               if isinstance(item, dict) and item.get("report_ap")), None)
+                if latest:
+                    info["state_lines"].append(f"  report: {latest}")
+            elif cs_error:
                 info["state_lines"].append(f"ConductorState: {cs_error}")
             elif cs:
                 _, cs_note = await wf.read_note(cs["uuid"])
