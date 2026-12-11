@@ -138,19 +138,19 @@ BACKFILL = (
 def test_engine_once_typed_columns_and_backfill(tmp_path, monkeypatch):
     import engine.store as module
     complete = module.ENGINE_SCHEMA
-    assert len(complete) >= 6, "P1 must append ENGINE_SCHEMA Step 6"
+    assert len(complete) >= 7, "P1 must append ENGINE_SCHEMA Step 7"
     with monkeypatch.context() as patch:
-        patch.setattr(module, "ENGINE_SCHEMA", complete[:5])
+        patch.setattr(module, "ENGINE_SCHEMA", complete[:6])
         store = Store.open(tmp_path / "legacy.sqlite3")
     try:
         with store.write("engine") as tx:
             for key, intent, *_ in BACKFILL:
                 tx.execute("INSERT INTO engine_once(key,intent,intent_at) VALUES (?,?,?)",
                            (key, json.dumps(intent), T - 100))
-        store.schema("engine", complete[:6])
+        store.schema("engine", complete[:7])
         assert {"owner_module", "intent_kind", "target_key"} <= columns(store, "engine_once")
         assert not store.read("SELECT 1 FROM sqlite_master WHERE name='engine_once_require_typed'"), (
-            "Step 6 is transitional; enforcement belongs to Step 7")
+            "Step 7 is transitional; enforcement belongs to Step 8")
         for key, _, owner, kind, target in BACKFILL:
             r = one(store, "SELECT * FROM engine_once WHERE key=?", (key,))
             assert (r["owner_module"], r["intent_kind"], r["target_key"]) == (owner, kind, target)
