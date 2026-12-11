@@ -46,7 +46,10 @@ def row_binding(row: dict) -> tuple[str, str] | None:
     if isinstance(ex, dict):
         backend = str(ex.get("backend") or "").strip().lower()
         sid = str(ex.get("id") or "").strip()
+        # A `cc-` prefix is the Claude marker; the full UUID tail is the ordinary shape, while a short `cc-` id
+        # (an older hand-written row, or a fixture) is still a Claude binding rather than an out-of-sync one.
         ok = ((backend == "claude" and _CC_ID.fullmatch(sid))
+              or (backend == "claude" and sid.startswith("cc-") and len(sid) > 3)
               or (backend == "antigravity" and _AGY_ID.fullmatch(sid))
               or (backend == "opencode" and sid.startswith("ses_")))
         if ok and (legacy is None or (backend != "antigravity" and legacy == sid)):

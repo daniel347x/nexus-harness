@@ -428,10 +428,18 @@ _MIGRATION_INVALID_CODES = frozenset({"corrupt_conductor_state", "corrupt_journa
 
 
 def _command_verb(args):
-    """Whether this verb answers from an explicit writable store; every other verb stays a strict reader."""
-    if args.verb in ("close", "hold", "release-hold"):
+    """Only an explicit command selects a writable store; every question stays on Room's reader."""
+    if args.verb in ("close", "hold", "release-hold", "reopen", "decide", "hand-over"):
         return True
-    return args.verb == "bookkeeping" and getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
+    if args.verb == "seal":
+        return not getattr(args, "preview", False)
+    if args.verb == "prog":
+        return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
+    if args.verb == "bookkeeping":
+        return getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
+    action = getattr(args, "action_or_scope", None)
+    return args.verb == "tenure" and (action in ("bind", "end", "set-report")
+                                      or (action == "backfill" and bool(getattr(args, "apply", False))))
 
 
 def _reason_text(a):
@@ -828,17 +836,6 @@ def _prog_command(room, args, page):
     return room._answer(data=migrate.summarize_plan(migrate.plan_migration(room.store, settings)))
 
 
-def _command_verb(args):
-    """Only an explicit command selects a writable store; every question stays on Room's reader."""
-    if args.verb in ("close", "hold", "release-hold", "reopen", "decide", "hand-over"):
-        return True
-    if args.verb == "seal":
-        return not getattr(args, "preview", False)
-    if args.verb == "prog":
-        return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
-    action = getattr(args, "action_or_scope", None)
-    return args.verb == "tenure" and (action in ("bind", "end", "set-report")
-                                      or (action == "backfill" and bool(getattr(args, "apply", False))))
 
 
 def _mail_send(room, args):
@@ -1102,10 +1099,6 @@ def exit_code(answer, verb=None):
 
 
     code = (answer.get("error") or {}).get("code")
-    if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending"):
-        return 75
-    if code == "invalid_argument":
-        return 2
     if code in ("mail_not_live", "mark_migration_pending", "prog_migration_pending", "boom_migration_pending",
                 "bookkeeping_migration_pending"):
         return 75
@@ -1122,8 +1115,9 @@ def exit_code(answer, verb=None):
     if code in ("conflict", "not_found", "mark_parity_error"):
         return 1
     if code in ("unknown_coverage", "unauthorized", "stale_holder", "superseded_rev",
-                "unknown_authority", "conflict") or \
-            str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
+                "unknown_authority", "conflict") or (
+            verb != "program" and   # a program's projected lifecycle status is not a coverage failure
+            str((answer.get("data") or {}).get("status", "")).lower() == "unknown"):
         return 5
     if code == "copy_unavailable":
         return 5 if (answer.get("data") or {}).get("backend_unreachable") else 1

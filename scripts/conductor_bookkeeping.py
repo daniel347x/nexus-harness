@@ -3023,9 +3023,12 @@ def _is_history_row(row):
 
 
 def _engine_backed(runtime):
-    """Whether this runtime carries the engine store whose authority the saga enforces."""
+    """Whether this runtime carries the engine store whose authority the saga enforces.
+
+    A ``room`` alone is a read seam, not authority: W1-F3's offline fixtures carry a Room (kind and policy) with no
+    store, so counting it would force the cutover gate onto every legacy double. The store is the authority."""
     return bool(getattr(runtime, "engine_authority", False)) or any(
-        getattr(runtime, name, None) is not None for name in ("store", "bookkeeping", "room"))
+        getattr(runtime, name, None) is not None for name in ("store", "bookkeeping"))
 
 
 def _quick_root(note: str) -> tuple[dict, dict] | None:
@@ -3066,7 +3069,7 @@ async def _light_context(program, runtime):
         root = {**root, "name": root_name, "note": root_note}
         children = [row for row in nodes if (row.get("parent_id") or row.get("parent")) == root_id]
         quick = _quick_root(root_note)
-        state = state_adapter(root, nodes)
+        state = state_adapter(root, nodes, room=getattr(runtime, "room", None))
         policy = quick[0] if quick else _record(root_note, "policy")
         if not policy:
             handle = state["value"].get("stage_configuration")
@@ -3112,7 +3115,7 @@ async def _light_context(program, runtime):
                  "window": rendered[window_start:window_end], "window_start": window_start, "window_end": window_end,
                  "bytes": len(rendered.encode("utf-8")), "basis": "SQLite prog_conductor_state mirror UTF-8"}
     else:
-        state = state_adapter(root, children)
+        state = state_adapter(root, children, room=getattr(runtime, "room", None))
     # W1-F3 §6.1.4: Room is the one live policy authority. An authoritative answer is used exactly; an unreadable
     # one keeps the shallow quick/StageConfiguration fallback this O(1) startup read needs.
     policy = None

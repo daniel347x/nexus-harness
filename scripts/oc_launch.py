@@ -1275,10 +1275,15 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         # The one active-Conductor predicate (W1-F3 §6.2.2): retired tenures drain without blocking; an active or
         # unknown current holder refuses fail-closed. No backend-specific busy scan exists any more.
         def read_active_blocker() -> dict:
+            # W4-A made seats_tenures the one tenure authority: the indexed answer decides whenever it is definitive,
+            # and only an unknown index (no row, or silent coverage) falls back to the live registry read.
             from engine.room import Room
             room = Room.open()
             try:
-                return room.active_conductor_blocker(program, caller_session=me_id, fresh=True)
+                answer = room.active_conductor_blocker(program, caller_session=me_id, fresh=False, index_only=True)
+                if (answer.get("data") or {}).get("blocked") is None:
+                    answer = room.active_conductor_blocker(program, caller_session=me_id, fresh=True)
+                return answer
             finally:
                 room.store.close()
         try:
