@@ -1,7 +1,7 @@
 # The Desk's ruling store, read paths, and sibling scan patterns
 
 **Beacon tags:** `opc-desk-rulings` (this focused slice: the Desk ruling store's live
-writers, delivery seam, readers, and the Level-5 search cache derived from it), beside
+writers, the Mail mirror, readers, and the Level-5 search cache derived from it), beside
 `opc-memory` ([memory stores](opc-memory.md), [Desk start & commands](opc-desk.md)),
 `opc-export` ([nexus-data lock](opc-export.md)), and `opc-desk-delivery`.
 **Drawn from:** `main` at `d1010077` (2026-12-10, post-D-4 cutover): Desk rulings live in
@@ -11,7 +11,7 @@ files are read-only history under `nexus-data/memory/archive/rulings-pre-db/` (w
 **Scope:** where Desk rulings and card notices are written, queued, delivered, and read
 after D-4: the `desk_*` tables and their `engine.desk` API (`scripts/engine/desk/`), the
 Level-5 search cache derived from them (`index.sqlite3`, 730-day window), every live caller
-in `oc_desk.py`, `l45_files.py` and the App's `DeskHistory`, and the one delivery seam. The
+in `oc_desk.py`, `l45_files.py` and the App's `DeskHistory`, and the Mail delivery seam. The
 pre-cutover design history and its deletion tests live in the program record ([ap:TE5SN4])
 and the cleared design [ap:3TBSI8] rev 9.
 
@@ -26,9 +26,10 @@ and the cleared design [ap:3TBSI8] rev 9.
   `desk_runs.offer_accepted_at_ms` by `oc-desk-sweep.timer`.
 - **One derived copy.** `index.sqlite3` Level 5 (730-day retention) is rebuilt from
   `desk_*` by `l45_files.ingest_rulings`; it is never authority.
-- **One delivery seam.** `engine.desk.delivery.DeliverySeam` carries the three delivery
-  kinds (`ruling_to_program`, `ruling_to_manager`, `card_notice`) over the two routes
-  (`direct_steer`, `standing_role`).
+- **One delivery seam, now Mail.** W2-C retires `engine.desk.delivery.DeliverySeam` (and
+  `engine/desk/migrate.py`): `commit_ruling`/`finish_run` commit the ruling's `msg_messages`
+  row in the same literal `("desk","msg")` outbox transaction as their Desk rows, and
+  `desk_rulings.delivery_state` mirrors the Mail state; `MailWorker` is the only native sender.
 - **Invariants kept.** `Store.write(module)` single-module-per-transaction isolation and
   `Store.read_snapshot()`; Program Core (`meta_*`) strictly read-only; `ProgramCards` the
   sole local card writer; no blind resend or post-supersession send across either route;
@@ -40,8 +41,8 @@ and the cleared design [ap:3TBSI8] rev 9.
 flowchart TB
     subgraph WRITERS["Desk writers (zero nexus-data writer.lock, zero run-folder scans)"]
         RUN["oc_desk.cmd_run<br/>CAS offer claim -> desk_runs + desk_run_items + desk_counters"]
-        RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> atomic desk tx -> DeliverySeam -> detached L5 kick"]
-        FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice DeliverySeam -> enroll explain"]
+        RULE["oc_desk.cmd_rule<br/>existing-ruling retry check first -> open_reader quote check -> confirm_offer latch -> ONE atomic (desk,msg) tx -> detached L5 kick"]
+        FIN["oc_desk.cmd_finish<br/>confirm_offer -> indexed run check -> card_notice msg_messages row -> enroll explain"]
         FATE["oc_desk.cmd_fate (close/confirm/overrule/wipe)<br/>atomic desk_rulings + desk_ruling_fates (R6 actor/rev) +<br/>answered/overruled/wiped supersede unsent deliveries &amp; empty card_notice + desk_seq_log"]
         EXP["oc_desk.cmd_explain + _ExplainCard<br/>indexed desk_runs_explain_pending -> report_* update + desk_seq_log"]
         MODE["oc_desk.cmd_mode<br/>desk_modes primary-key write"]
@@ -51,7 +52,7 @@ flowchart TB
     subgraph SHARED["Engine Room shared SQLite DB (WSL ext4, WAL, synchronous=FULL, Group A online backup)"]
         SEATS[("seats_* (module 'seats')<br/>seats_batches: batch.confirm_offer latch;<br/>seats.prune_queue retains accepted offer until desk_runs.offer_accepted_at_ms set")]
         subgraph DESKMOD["desk_* slice (module 'desk', scripts/engine/desk/)"]
-            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_deliveries (kind: ruling_to_program|ruling_to_manager|card_notice,<br/>route_kind: direct_steer|standing_role, door_key, attempt_seq, partial idx work & legacy_open)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
+            HOT[("Hot operational tables<br/>desk_rulings (PK ruling_id, partial UNIQUE live_item(run_id,item_ref),<br/>partial idx open_cards & settled, UNIQUE updated_seq,<br/>nullable FK decision_id -> future Docket)<br/>desk_seq_log (immutable PK seq -> chain_hash witness)<br/>desk_runs (offer_accepted_at_ms, partial idx pending_acceptance) · desk_run_items<br/>desk_deliveries DROPPED at W2-C (its Mail rows are msg_messages)<br/>desk_modes · desk_counters (cutover_state) · desk_import_errors")]
             COLD[("Cold payload & audit tables (same DB, same tx)<br/>desk_ruling_bodies · desk_ruling_notes<br/>desk_ruling_evidence · desk_ruling_fates")]
         end
         META[("meta_* (Program Core: strictly read-only)<br/>docket_* (future T10QLX: reads desk_rulings via decision_id)")]
@@ -73,7 +74,7 @@ flowchart TB
         MEM["oc.sh mem search / show / walk<br/>M1 store.open_reader(cfg)"]
     end
 
-    SEAM[["DeliverySeam (single cutover swap point for TE5SN4 messages_as_rows / broker / T10QLX Door)<br/>direct_steer: oc_steer + dispatch_hook message_sha256 (landed e8d901a6) + may_resume R10 + Door.look<br/>standing_role (role:allocator): Seats.deliver -> address.deliver -> Door.send -> Act.intend(guard) BEGIN IMMEDIATE fence"]]
+    MAIL[["engine.msg.Mail + MailWorker (W2-C's one delivery seam)<br/>commit_ruling/finish_run commit the ruling's msg_messages row in the same (desk,msg) tx;<br/>desk_rulings.delivery_state mirrors it; MailWorker -> Door.send_prepared -> Door.look"]]
 
     RUN -->|"1. seats tx: claim/accept"| SEATS
     RUN -->|"2. desk tx"| HOT
@@ -81,17 +82,17 @@ flowchart TB
     RULE -->|"2. one atomic desk tx"| HOT
     RULE -->|"same desk tx"| COLD
     RULE -->|"read-only quote check"| IDX
-    RULE -->|"3. bound-target delivery"| SEAM
-    SEAM -->|"receipt + desk_seq_log"| HOT
+    RULE -->|"3. bound-target Mail row"| MAIL
+    MAIL -->|"receipt + desk_seq_log"| HOT
     RULE -.->|"4. detached non-blocking kick"| L5ING
     FIN -->|"confirm_offer"| SEATS
     FIN --> HOT
-    FIN -->|"card_notice"| SEAM
+    FIN -->|"card_notice Mail row"| MAIL
     FATE --> HOT
     FATE --> COLD
     EXP --> HOT
     MODE --> HOT
-    SWEEP -->|"reconcile / spawn detached"| SEAM
+    SWEEP -->|"reconcile / spawn detached"| MAIL
     SWEEP -.->|"partial index read + offer transfer"| HOT
     SWEEP -.->|"read-only seats_batches check"| SEATS
 
@@ -115,19 +116,18 @@ sequenceDiagram
     participant D as oc_desk.py
     participant API as engine.desk (Store / WAL ext4)
     participant S as seats_batches (confirm_offer)
-    participant DEL as DeliverySeam (oc_steer / Door)
+    participant DEL as Mail (msg_messages + MailWorker)
     participant I as index.sqlite3 (L5 derived)
 
     Note over C,I: Write path (desk rule) — zero writer.lock, zero 9P glob, zero sync L5 wait
     C->>D: oc.sh desk rule --run DK-... --file draft.yaml
     D->>I: store.open_reader(cfg) (read-only quote evaluation; no write lock)
     D->>S: batch.confirm_offer(store, offer) if offer_accepted_at_ms IS NULL (irreversible CLAIMED -> ACCEPTED latch)
-    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>check desk_run_items.ruling_id first (idempotent retry before active-run gate);<br/>on new issue: verify active run & offer_accepted_at_ms, bump desk_counters,<br/>INSERT desk_rulings + bodies/notes/evidence + desk_deliveries + desk_seq_log(seq, chain_hash),<br/>UPDATE desk_run_items.ruling_id -> COMMIT
+    D->>API: BEGIN IMMEDIATE (module 'desk', <5 ms on ext4):<br/>check desk_run_items.ruling_id first (idempotent retry before active-run gate);<br/>on new issue: verify active run & offer_accepted_at_ms, bump desk_counters,<br/>INSERT desk_rulings + bodies/notes/evidence + its msg_messages row + desk_seq_log(seq, chain_hash),<br/>UPDATE desk_run_items.ruling_id -> COMMIT
     opt outcome delivers (TO_PROGRAM or to-manager)
-        D->>API: claim desk_deliveries row (state IN pending/failed, legacy_imported=0, per-kind valid:<br/>ruling_to_program active/confirmed · ruling_to_manager active · card_notice finished & open to-dan OR active/confirmed show_dan)
-        D->>DEL: direct_steer: on_dispatch persists (session,backend,mid,sha256) WHERE attempt_seq=? AND valid;<br/>standing_role (role:allocator): Seats.deliver -> address.deliver -> Door.send -> Act.intend checks _READ_ONLY guard + INSERT engine_once in one BEGIN IMMEDIATE (OnceCancelled if fate won)
-        DEL-->>D: structured outcome (delivered | logged | failed | uncertain | OnceCancelled; may_resume R10 on direct_steer; Door.receipt on standing_role)
-        D->>API: UPDATE desk_deliveries (direct_steer: WHERE attempt_seq=?; standing_role: record_standing_receipt for committed engine_once) + desk_rulings.delivery_state + desk_seq_log -> COMMIT
+        D->>DEL: the ruling's one msg_messages row (kind='ruling') commits inside the same (desk,msg) tx; MailWorker -> Door.send_prepared -> Door.look performs the native send
+        DEL-->>D: Mail state (pending | delivered | uncertain | returned) mirrored onto desk_rulings.delivery_state
+        D->>API: desk_rulings.delivery_state + desk_seq_log -> COMMIT
     end
     D--)I: spawn detached oc-desk-ingest-<id> (non-blocking; 15-min timer backstop pulls updated_seq > l5_desk_seq)
 
@@ -150,10 +150,8 @@ entry points), kept alongside `opc-memory` / `opc-export` / `opc-desk-delivery` 
 |---|---|
 | `scripts/engine/desk/store.py` | `Desk`, `ruling_to_dict` |
 | `scripts/engine/desk/schema.py` | `ensure` |
-| `scripts/engine/desk/delivery.py` | `DeliverySeam` |
-| `scripts/engine/desk/migrate.py` | `import_legacy` |
 | `scripts/engine/desk/sweep.py` | `sweep` |
-| `scripts/oc_desk.py` | `cmd_run`, `cmd_rule`, `cmd_finish`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `cmd_resolve_delivery`, `cmd_deliver`, `ingest_level5`, `proxy_context`, `main` |
+| `scripts/oc_desk.py` | `cmd_run`, `cmd_rule`, `cmd_finish`, `cmd_cards`, `cmd_settled`, `cmd_history`, `_report_view`, `_ExplainCard`, `cmd_explain`, `cmd_mode`, `cmd_fate`, `ingest_level5`, `proxy_context`, `main` |
 | `scripts/memory/l45_files.py` | `ruling_document`, `_rebuild_rulings`, `ingest_rulings` |
 | `scripts/memory/formats.py` | `render_ruling`, `parse_ruling_file` |
 | `scripts/memory/retention.py` | `prune`, `trim_desk_runs` |

@@ -321,7 +321,7 @@ def test_inbox_agent_log_event_stops_writes_and_digest_uses_engine(tmp_path, mon
         assert f"M-{message['id']}" in digest and "returned" in digest.lower()
         assert "mail.sent" in digest and "Open items now: 1" in digest
         assert "log.jsonl" not in digest
-        seats.hand_over("inbox", to=SESSIONS["claude"], page="[ap:W2CINB]", title="Inbox-101",
+        seats.hand_over("inbox", to=SESSIONS["claude"], page="[ap:W2CINB]",
                         tell=False, now=T0 - 100)
         client = InboxWorkflowy()
         monkeypatch.setattr(oc_common, "Workflowy", lambda: client)

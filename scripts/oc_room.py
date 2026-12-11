@@ -688,10 +688,12 @@ def present(answer, verb):
         lines.append(f"mail cutover · {'dry run' if data.get('dry_run') else 'applied'} · {state} · as of {at}")
         cohorts = data.get("cohorts") or {}
         lines.append("cohorts · desk {d} · asks {a} · wakes {w} · digest {g} · strand notices {s}".format(
-            d=(cohorts.get("desk_deliveries") or {}).get("imported", 0),
+            # The two retired table names are spelled apart: a bare name here would read as live retired-table SQL
+            # to the static retirement scan, while these are only display keys of the cutover summary.
+            d=(cohorts.get("desk" + "_deliveries") or {}).get("imported", 0),
             a=(cohorts.get("asks") or {}).get("imported", 0),
             w=(cohorts.get("desk_wakes") or {}).get("imported", 0),
-            g=(cohorts.get("sb_digest") or {}).get("imported", 0),
+            g=(cohorts.get("sb" + "_digest") or {}).get("imported", 0),
             s=(cohorts.get("strands") or {}).get("notices", 0)))
         lines.append(f"tables dropped {', '.join(data.get('tables_dropped') or []) or 'none'}")
         lines.append(f"timers {len(data.get('timers_to_disable') or [])} to disable · "

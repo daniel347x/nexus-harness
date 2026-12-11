@@ -1916,7 +1916,7 @@ def _fingerprint(path: Path) -> tuple[str | None, int]:
 #   id=oc-inbox-agent@render_digest,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_journal/render_event/_mail_line lines, capped at DIGEST_FAILURES), the open items now, and the engine.sqlite3 path the permanent record lives in (engine_events + msg_messages, `oc.sh inbox_agent log --since 0 --all`), with one read-only note naming a pre-cutover log.jsonl and its sha256 only when that file is still on disk.,
+#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_journal/render_event/_mail_line lines, capped at DIGEST_FAILURES), the open items now, and the engine store path the permanent record lives in (engine_events + msg_messages, `oc.sh inbox_agent log --since 0 --all`), with one read-only note naming a pre-cutover log.jsonl and its sha256 only when that file is still on disk.,
 # ]
 def render_digest(day: str, events: list[dict], *, state_dir=None, open_now: int | None = None) -> str:
     """What [ap:LIXS1L] keeps of a day's log: what was learned from it (counts, and every failure by name), plus the
@@ -2011,7 +2011,7 @@ def render_batch(batch_id: str, *, state_dir=None) -> str:
 #   id=oc-inbox-agent@publish,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Publishes the day's inbox log page as record_kind log in Workflowy, an authored digest (render_digest: counts, every failure by name, the engine.sqlite3 path of the permanent record) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The permanent record is engine.sqlite3 (engine_events + msg_messages); a pre-cutover log.jsonl is only ever read. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: the engine store stays the record.,
+#   comment=Publishes the day's inbox log page as record_kind log in Workflowy, an authored digest (render_digest: counts, every failure by name, the engine store path of the permanent record) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The permanent record is the engine store (engine_events + msg_messages); a pre-cutover log.jsonl is only ever read. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: the engine store stays the record.,
 # ]
 def publish(day: str | None = None, *, state_dir=None) -> str:
     from engine.store import FILE_NAME

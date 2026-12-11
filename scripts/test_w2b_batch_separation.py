@@ -480,15 +480,13 @@ def test_witness7_a2_a3_keep_both_manager_no_bypass_and_w1f3_guard_tests():
 
 
 def test_witness7_a4_exact_door_and_seats_remainder_and_retained_non_message_action():
-    from engine.seats import address
-    assert callable(Seats.deliver) and callable(address.deliver), "A4 leaves both definitions for W2-C"
     sites = native_sites(SCRIPTS)
     doors = [(path, owner) for path, owner, kind, line in sites if kind == "Door.send"]
     assert sorted(doors) == [
-        ("engine/seats/address.py", "deliver"), ("engine/seats/address.py", "deliver"),
         ("engine/switchboard/actions.py", "wake"),
-    ], f"A4 allows only address.deliver's two sites and the retained actions.wake act: {sites}"
-    assert not [site for site in sites if site[2] == "Seats.deliver"], "A4 leaves Seats.deliver defined with zero callers"
+    ], f"W2-C retires address.deliver; only the retained actions.wake act may send: {sites}"
+    assert not [site for site in sites if site[2] == "Seats.deliver"], "Seats.deliver is deleted at W2-C"
+    assert not [site for site in sites if site[2] == "address.deliver"], "address.deliver is deleted at W2-C"
     action_bytes = (SCRIPTS / "engine" / "switchboard" / "actions.py").read_bytes()
     assert hashlib.sha256(action_bytes).hexdigest() == "ca82a43f805fde97a1c972e51044cf83e872befa4890af4780f5e65e398d98f5"
 

@@ -54,13 +54,16 @@ class Strand:
             for loss in losses:
                 status = "pending" if notice is not None else str(loss.get("status") or "found")
                 message_id = notice["id"] if notice is not None else loss.get("message")
+                cause = str(loss["cause"] or "restart")
+                if cause not in ("restart", "reload"):
+                    cause = "restart"   # strand_losses' closed vocabulary; the cutover normalizes the same way
                 tx.execute(
                     "INSERT INTO strand_losses(job, session, cause, lost_at, noted_at, status, message) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(job) DO UPDATE SET session=excluded.session, cause=excluded.cause, "
                     "lost_at=excluded.lost_at, noted_at=excluded.noted_at, status=excluded.status, "
                     "message=excluded.message",
-                    (loss["job"], session, loss["cause"], loss["lost_at"], loss["noted_at"], status, message_id),
+                    (loss["job"], session, cause, loss["lost_at"], loss["noted_at"], status, message_id),
                 )
             tx.event("strand.recorded", at=ts, session=session, subject=notice_key, module="strand",
                      count=len(losses), message=notice["id"] if notice is not None else None)
