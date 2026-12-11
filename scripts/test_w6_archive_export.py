@@ -280,7 +280,7 @@ def test_at_b01_fresh_archive_preserves_all_36_columns_and_adds_four_typed_colum
         assert set(TURN_COLUMNS) == _columns(db, "session_turns")
         assert set(history.ARCHIVE_ROLES) == set(ROLES)
         actors = tomllib.loads((ROOT / "config/actors.toml").read_text())["author_kinds"]
-        assert set(history.TURN_AUTHOR_KINDS) == set(actors) | {"assistant"}
+        assert set(history.TURN_AUTHOR_KINDS) == set(actors["values"]) | {"assistant"}
         indexes = {r[1] for r in db.execute("PRAGMA index_list(sessions)")}
         assert "sessions_manager_ord" in indexes
 
