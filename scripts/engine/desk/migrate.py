@@ -16,7 +16,7 @@ import uuid
 import yaml
 
 from .store import Desk, CutoverBlocked, PROTOCOL_VERSION, _insert, _json, _ms, _now
-from .delivery import delivery_alert, process_alive
+from .store import delivery_alert, process_alive
 
 DESK_KINDS = frozenset(("rule", "fate", "mode", "report", "receipts"))
 RULINGS = "memory/rulings"

@@ -17,7 +17,7 @@ from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendi
                          MarkNotFoundError, MarkParityError)
 from engine.alloc import ConflictError
 from engine.meta import calling_session
-from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, UnauthorizedAction
+from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, MailNotLive, UnauthorizedAction
 from engine.room import Room, _mail_summary, _parse_mail_id
 from engine.seats import Seats
 from engine.store import Store, StoreError
@@ -206,6 +206,10 @@ def parser():
     answer.add_argument("--sender-class", dest="sender_class")
     answer.add_argument("--author-kind", dest="author_kind")
     answer.add_argument("--key")
+    batch_p = verbs.add_parser("batch", parents=[common])
+    batch_p.add_argument("action", choices=("settle",))
+    batch_p.add_argument("--role", default="inbox")
+    batch_p.add_argument("--batch-id", dest="batch_id", default=None)
     return root
 
 
@@ -265,6 +269,8 @@ def dispatch(room, args):
         raise ValueError("--fresh is not supported for the read-only health query")
     if fresh and verb in _MAIL_VERBS:
         raise ValueError(f"--fresh is not supported for the {verb} mailbox verb")
+    if fresh and verb == "batch":
+        raise ValueError("--fresh is not supported for the batch settle command")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
     if verb == "marks":
@@ -370,6 +376,8 @@ def dispatch(room, args):
         return _mail_withdraw(room, a)
     if verb == "answer":
         return _mail_answer(room, a)
+    if verb == "batch":
+        return _batch_settle(room, a)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
 
@@ -393,6 +401,7 @@ def _mail_send(room, args):
     if args.get("follow_up_ap") and resume_grant == "none" and args["authority"] == "dan":
         resume_grant = "dan_follow_up"
     with _mailbox(room) as mail:
+        mail.require_live()
         row = mail.send(key=key, kind=args["kind"], sender=sender, sender_session=caller_sid, recipient=target,
                         body=body, authority=args["authority"], sender_actor=actor,
                         sender_class=args["sender_class"], author_kind=args["author_kind"], when=args.get("when"),
@@ -437,6 +446,41 @@ def _mail_answer(room, args):
                           sender_class=sender_class, author_kind=author_kind, sender_session=caller_sid,
                           disposition=args.get("decision"), key=args.get("key"))
     return room._answer(data=_mail_summary(row, now=float(room.clock())))
+
+
+def _batch_settle(room, args):
+    """Settle replied inbox batches through batch._settle with an injected Mail over one writable Store.
+
+    The mailbox is the one authority: ``Mail`` is bound to the same Meta and clock as the Room, its return mirror is
+    the batch module's own hook, and the seat role's queue is read on the same store, so every settlement's rows and
+    its messages commit in one place. ``--role`` names the role's queue (default ``inbox``); ``--batch-id`` settles
+    exactly one replied batch."""
+    from engine import desk as engine_desk
+    from engine.seats import batch as seats_batch, queue as seats_queue
+    role = args.get("role") or "inbox"
+    wanted = args.get("batch_id")
+    with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+        Mail.ensure(store)
+        seats = Seats(store)
+        mail = Mail(store, seats, meta=room.meta, clock=room.clock,
+                    desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                    return_mirror=getattr(seats_batch, "on_mail_returned", None))
+        mail.require_live()
+        seats.mail = mail
+        seats_queue.ensure(store)
+        doc = seats_queue.read(store, role)
+        replied = sorted(
+            (b for b in (doc.get("batches") or {}).values()
+             if b.get("state") == "replied" and (wanted is None or b.get("id") == wanted)),
+            key=lambda b: str(b.get("id") or ""),
+        )
+        settled = []
+        now = float(room.clock())
+        for b in replied:
+            said = seats_batch._settle(seats, role, b, now=now,
+                                       log=lambda *a, **kw: None, publisher=lambda: None)
+            settled.append({"batch_id": b["id"], "result": said})
+    return room._answer(data={"role": role, "count": len(settled), "settled": settled})
 
 
 def _mail_resolve(room, args):
@@ -734,6 +778,8 @@ def _view_cli(room, args):
 
 def exit_code(answer):
     code = (answer.get("error") or {}).get("code")
+    if code == "mail_not_live":
+        return 75
     if code == "invalid_argument":
         return 2
     if code == "mark_migration_pending":
@@ -772,6 +818,8 @@ def present(answer, verb):
                          f" · {(row.get('counts') or {}).get('active_sessions', 0)} active · as of {at}")
         if not answer["items"]:
             lines.append(f"no matching programs · as of {at}")
+    elif verb == "batch" and data:
+        lines.append(f"batch settle ({data.get('role') or 'inbox'}) · {data.get('count', 0)} settled · as of {at}")
     elif verb == "allocator" and data:
         if "dry_run" in data:
             lines.append(f"allocator import · {'dry run' if data['dry_run'] else 'applied'}"
@@ -948,7 +996,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
+#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock), and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -967,6 +1015,8 @@ def main(argv=None):
         answer = _failure("not_found", str(error))
     except MarkParityError as error:
         answer = _failure("mark_parity_error", str(error))
+    except MailNotLive as error:
+        answer = _failure("mail_not_live", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:

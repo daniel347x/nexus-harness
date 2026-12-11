@@ -1,10 +1,13 @@
 # The Desk: its start from the engine, its ruling, fate and finish paths
 
 **Beacon tags:** `opc-desk-delivery` (the engine's side: the inbox batch, its offer to the Desk, the keeper's pass),
-`opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store, and
-`opc-export` for the writer lock every Desk write takes a turn on ([diagram](opc-export.md)). The memory's stores:
-[opc-memory](opc-memory.md).
-**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed, before M1; live move via `oc.sh export relocate --apply`).
+`opc-memory` (the Desk's commands in `scripts/oc_desk.py`), with `opc-engine` for the keeper and its store,
+`opc-mail` for the mailbox every ruling is committed to, and `opc-export` for the writer lock every Desk write takes a
+turn on ([diagram](opc-export.md)). The memory's stores: [opc-memory](opc-memory.md).
+**Drawn from:** `main` after P4 S10 (S10.1–S10.6 landed, before M1; live move via `oc.sh export relocate --apply`),
+plus W2-B's Desk cutover: `Desk.commit_ruling`/`Desk.finish_run` write their Desk rows and the ruling's `msg_messages`
+row in ONE `("desk", "msg")` transaction, and every migrated sender stays fail-closed (`exit 75`) behind
+`msg_counters.cutover_state` until W2-C.
 This is the architecture as it is, faults included; it draws no planned fix.
 **Scope:** how a batch of inbox items reaches a Desk seat (the engine's Desk start), what the Desk's commands write
 and read (`desk rule`, `desk close` and the other fates, `desk finish`, `desk cards --open`, `desk resolve-delivery`),
@@ -123,6 +126,16 @@ carries no preamble: no command reads another run's folder or takes `writer.lock
 atomically to `requests/done/` once terminal (`done` or `failed`); `uncertain` deliveries remain in `active/` until
 reconciled via target-bound `engine.door` adapters (`look()` + UTF-8 `message_sha256`) or explicitly resolved through
 `oc.sh desk resolve-delivery`.
+
+**W2-B: the ruling's delivery is a mailbox row, not a seam.** `Desk.commit_ruling` and `Desk.finish_run` commit the
+Desk rows and the ruling's `msg_messages` row (`kind='ruling'`, `when='now'` by default, `--when idle` the explicit
+opt-in, `key='desk:…'`, `wake_landed=0`) in ONE atomic `("desk", "msg")` transaction, and the delivery state the Desk
+prints is read back from `engine.desk.{message_key, delivery_valid, project_delivery_state, mirror_mail}` (the
+`round(s*1000)` sequence witness and `desk_seq_log`, including `'held'` and `'returned'`). The retired owners are
+`DeliverySeam` and `engine/desk/delivery.py`, `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery` and the sweep's
+delivery loop; the offer-transfer, explain-run and abandoned-run sweep work stays, and `desk_deliveries` stays until
+W2-C drops it. A deferred Desk wake is now a row — `oc.sh desk wake --at <ISO-UTC>` sets `not_before` — never a
+`desk-wakes/*.sh` file.
 
 ## Where it is fragile today
 

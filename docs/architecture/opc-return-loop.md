@@ -154,12 +154,12 @@ Sources: `scripts/engine/switchboard/return_lanes.py:ReturnLanes.step,ReturnLane
 ```mermaid
 flowchart LR
     D["deliver(sb, program, text)"] --> M["the program's Meta view, fresh in a route child, the indexed view for the pass's own notices: acting_conductor"]
-    M -- "a live bound Conductor" --> P["_prepare_notice, then sb._wake through the Door with the digest attached"]
+    M -- "a live bound Conductor" --> P["_prepare_notice, then sb._wake commits ONE Mail row on the injected mailbox<br/>(zero engine.msg import here, Guard 2; the digest and the Door wake are retired)"]
     P --> R{"wake receipt"}
-    R -- "delivered or pending" --> OK["episode handled, receipt kept"]
+    R -- "committed or pending" --> OK["episode handled, receipt kept"]
     R -- "refused or unproved" --> HOLD["_retain_delivery: held on the watch with its evidence"]
     M -- "UNKNOWN" --> U["_hold: held on the watch, never a death or a resend"]
-    M -- "none live, or sealed" --> G["digest.add held=True: one keyed line for the successor"]
+    M -- "none live, or sealed" --> G["one keyed held line for the successor<br/>(sb_unsettled_episodes escalates at 600 s, +1800 s, +3600 s)"]
 ```
 
 The address is `conductor:[ap:P]`, resolved at the send from Program Core's
@@ -180,6 +180,15 @@ read inside the pass, held for nobody as one keyed line.
 
 Sources: `scripts/engine/switchboard/return_lanes.py:deliver,_notice_text,_record_notice,_held_notice,_prepare_notice,_hold,_retain_delivery,_finish_delivery,ReturnLanes._tell,ReturnLanes._not_started,ReturnLanes._scheduling_failed`;
 `scripts/engine/meta/rules.py:acting_conductor`.
+
+**W2-B: the wake is a mailbox row.** `sb._wake` no longer reaches the Door: it commits one `Mail.send` (`kind='wake'`,
+`when='now'`, one deterministic `sb:wake:…` key) on the mailbox injected into the `Switchboard` by the keeper — this
+package never imports `engine.msg` (Guard 2), and `oc_switchboard.py` injects the same builder for the boards it
+builds. A wake for a retired Conductor is addressed to its program; `Room.holds` cleanup in `owner_of`/`Watches.step`
+and `sb_unsettled_episodes` carry the durable idle-unsettled escalation (`QUIET_GRACE = 600 s`, a `+1800 s` Conductor
+notice in `("sb","msg")`, and a `+3600 s` or absent-holder Manager escalation; a positive settlement is never nudged).
+`oc.sh card wait` takes its three participants in one order: `ProgramCards._locked` (`flock`) FIRST, the SQLite
+`BEGIN IMMEDIATE` SECOND.
 
 ## The queue: quiet notes and the question's digest
 
@@ -213,6 +222,15 @@ every program. A question to an unadopted program's Conductor, or to an ordinary
 worker, carries no digest and goes exactly as before. Lines are taken only on a
 delivered or pending receipt; a refused or unknown send leaves them queued. There
 is no queue cap, age drain or count-based wake.
+
+**W2-B: the digest is retired; notes and questions are mailbox rows.** The diagram above is the U2 design and no longer
+writes: `digest.add` is a no-op returning `0` and `sb_digest` takes no new row (the table is read-safe and drops in
+W2-C), and the `Digest.attach`/`prepare`/`take` hooks the Door and `oc_steer` still inject mark nothing. `oc.sh steer
+--note` now composes once and commits `Mail.send(..., kind='note', when='with_next', about='note:[ap:…]')` behind
+`Mail.require_live()`, its record written through `meta_records`; `oc.sh ask` moved onto `Mail.send(..., kind='ask',
+when='now', --wait)` with its Q&A in `msg_records` (`qa`/`qa_pointer`/`asker_pointer`) and first-settlement-wins:
+whatever settles first — `Mail.answer(M)` or the asker's own-turn reply boundary — wins, and `state/asks/*.json` is
+gone with `ask_dir`/`ledger_save`.
 
 Sources: `scripts/engine/switchboard/return_lanes.py:ReturnLanes.note,ReturnLanes.prepare_message,ReturnLanes.take_message,_line_key,message_action`;
 `scripts/engine/switchboard/digest.py:Digest.prepare,Digest.take`;
@@ -280,3 +298,34 @@ settlement; the keeper's pass never runs the reconciler.
 Sources: `scripts/engine/switchboard/return_lanes.py:reconcile_warmth,_wait_claims,_warm`;
 `scripts/engine/switchboard/conductor_forks.py:ForkLane._phase_execute,ForkLane._settle_returns`;
 `scripts/oc_base_warm.py:retain_wait,release_wait,tick_one,INTERVAL`.
+
+## W2-B inbox batch reply separation & return mirror
+
+```mermaid
+flowchart LR
+    MGR["Manager Batch Reply<br/>room batch settle / batch._settle<br/>(atomic offer_wrapper.py exit.json)"]
+    TX_ENQ["ONE Store.write(('seats','msg')) tx<br/>OUTBOX_WRITES + injected mail.send(..., tx=tx)"]
+    SBR["seats_batch_replies<br/>(batch_id, item_id) + idx(message_id)<br/>reply_state='answered_enqueued'"]
+    ITEM_A["seats_items[n]<br/>state='answered' (exits queue.OPEN forever)"]
+    ITEM_U["seats_items[n] (unanswered, message_id IS NULL)<br/>unanswered_asked += 1 (held=0)<br/>cap MAX_UNANSWERED_REASKS=3 → stalled_unanswered<br/>(queue.RETAIN_UNTIL_CLEARED until dismiss/requeue)"]
+    MSG["msg_messages (M)<br/>key=batch:B:item:n:hash · program=[ap:P]<br/>(W2-A 30d body / 90d row retention)"]
+    MW["MailWorker + Mail.step (5 s)"]
+    LIVE["LIVE / SEND_BUSY retry<br/>or LANDED program→Conductor<br/>or pending(waiting_for='no_live_holder')"]
+    RET["Standalone NOT_LIVE → Mail.settle<br/>extra_modules=('seats',), mirror_fn=batch.on_mail_returned<br/>1 ('msg','seats') tx: returned + delivery_returned<br/>+ 1 notice (inline answer + room mail M --body within 30d)"]
+    MGR -->|"parsed answer line"| TX_ENQ
+    MGR -->|"genuinely no answer line"| ITEM_U
+    TX_ENQ --> SBR & ITEM_A & MSG
+    MSG --> MW
+    MW -->|"program-owned or live"| LIVE
+    MW -->|"standalone landed"| RET
+```
+
+A Manager's reply settles a batch: its answer line enqueues the reply once in the same `("seats","msg")` transaction
+that marks the item `answered` and records `seats_batch_replies`, while a reply with genuinely no answer line counts
+once against `MAX_UNANSWERED_REASKS` and then stalls for a human. A landed standalone worker's message returns to its
+sender through `Mail.settle` and `batch.on_mail_returned`, in one `("msg","seats")` transaction, with one notice.
+
+Sources: `scripts/engine/seats/batch.py` (`_settle`, `on_mail_returned`, `advance`), `scripts/engine/seats/queue.py`
+(`OPEN`, `RETAIN_UNTIL_CLEARED`), `scripts/engine/msg/worker.py` (`MailWorker.take`, `deliver`, `_dispose_unlive`),
+`scripts/engine/msg/store.py` (`Mail.settle`), `scripts/oc_inbox_agent.py` (`seats`, `dismiss`, `requeue`),
+`scripts/oc_room.py`.

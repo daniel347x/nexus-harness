@@ -4911,6 +4911,35 @@ def record_look(problem, now, *, hard_accounts=(), watch_accounts=(), allocator=
     return rows
 
 
+def _policy_fields(write, handle, change):
+    """The policy kwargs one delivered change implies; a run clears only the allocator's own pause."""
+    fields, seats = {}, {}
+    for roles, chosen in (change.get("seats") or {}).items():
+        rows = chosen if isinstance(chosen, list) else [chosen]
+        agent = next((str(row.get("agent")) for row in rows if isinstance(row, dict) and row.get("agent")), None)
+        if agent:
+            for role in (part.strip() for part in str(roles).split(",")):
+                if role:
+                    seats[role] = agent
+    if change.get("conductor"):
+        seats["conductor"] = str(change["conductor"])
+    current = None
+    if change.get("verb") != "pause":
+        from engine.alloc import read_policy
+        current = read_policy(write.store, handle)
+    if "lines" in change:
+        fields["lines_cap"] = int(change["lines"])
+    if seats:
+        fields["set_seats"] = seats
+    if change.get("verb") == "pause":
+        fields["state"] = "paused"
+    elif current is None or current.get("state", "active") == "active" or (
+            current.get("state") == "paused" and current.get("source") in ("allocator_loop", "allocator_seat")):
+        # A run clears only the allocator's own pause; Dan's, a Manager's or a seat's stands.
+        fields["state"] = "active"
+    return fields
+
+
 # @beacon[
 #   id=oc-allocator-loop@write_policy,
 #   slice_labels=opc-allocator,opc-engine,
@@ -4929,32 +4958,9 @@ def write_policy(handle, change, *, now=None, source="allocator_loop", updated_b
         canonical_program(handle)
     except ValueError:
         return None
-    fields, seats = {}, {}
-    for roles, chosen in (change.get("seats") or {}).items():
-        rows = chosen if isinstance(chosen, list) else [chosen]
-        agent = next((str(row.get("agent")) for row in rows if isinstance(row, dict) and row.get("agent")), None)
-        if agent:
-            for role in (part.strip() for part in str(roles).split(",")):
-                if role:
-                    seats[role] = agent
-    if change.get("conductor"):
-        seats["conductor"] = str(change["conductor"])
     with open_allocator(allocator) as write:
         try:
-            current = None
-            if change.get("verb") != "pause":
-                from engine.alloc import read_policy
-                current = read_policy(write.store, handle)
-            if "lines" in change:
-                fields["lines_cap"] = int(change["lines"])
-            if seats:
-                fields["set_seats"] = seats
-            if change.get("verb") == "pause":
-                fields["state"] = "paused"
-            elif current is None or current.get("state", "active") == "active" or (
-                    current.get("state") == "paused" and current.get("source") in ("allocator_loop", "allocator_seat")):
-                # A run clears only the allocator's own pause; Dan's, a Manager's or a seat's stands.
-                fields["state"] = "active"
+            fields = _policy_fields(write, handle, change)
             summary = change.get("line_summary")
             if not fields and not summary:
                 return None
@@ -4969,10 +4975,30 @@ def write_policy(handle, change, *, now=None, source="allocator_loop", updated_b
 
 
 # @beacon[
-#   id=oc-allocator-loop@perform_look,
-#   slice_labels=opc-allocator,opc-engine,
+#   id=oc-allocator-loop@write_policy_and_notify,
+#   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, record the look's closures through the Allocator, journal every decision with its timing and exposure, submit the actions (steers, recovered starts) and write each delivered policy change, annotate them, and write the look's state.json last. A refused closure write refuses the look before anything is sent.,
+#   comment=Commit one delivered allocator change's policy row and its Mail steer in ONE literal ("alloc", "msg") outbox transaction through Allocator.set_policy_and_notify, reusing write_policy's exact field extraction; StoreError propagates unwrapped so a rollback is observable and neither table keeps a partial write.,
+# ]
+def write_policy_and_notify(handle, change, *, message_body, message_key, now=None,
+                            source="allocator_loop", updated_by="allocator_loop", allocator=None):
+    """Persist one delivered change and enqueue its message atomically; → (policy row, message row)."""
+    from engine.alloc import canonical_program
+    canonical_program(handle)
+    with open_allocator(allocator) as write:
+        fields = _policy_fields(write, handle, change)
+        fields["line_summary"] = str(message_body)
+        return write.set_policy_and_notify(
+            handle, message_body=str(message_body), message_key=message_key, kind="steer", when="now",
+            source=source, updated_by=updated_by,
+            now=time.time() if now is None else now, **fields)
+
+
+# @beacon[
+#   id=oc-allocator-loop@perform_look,
+#   slice_labels=opc-allocator,opc-mail,opc-engine,
+#   kind=ast,
+#   comment=One look of the deterministic allocator loop (oc.sh allocator run, or its 15-minute user timer when installed): join the live reads, decide, record the look's closures through the Allocator, journal every decision with its timing and exposure, submit the remaining actions (recovered starts) and commit each acting steer's policy and Mail message in ONE literal ("alloc", "msg") outbox transaction through Allocator.set_policy_and_notify (no launcher subprocess; a rollback is observable), annotate them, and write the look's state.json last. A refused closure write refuses the look before anything is sent.,
 # ]
 def perform_look(windows, programs, prices, running, state, directory, now, *, counts=None, crash=None,
                  allocator=None):
@@ -5170,12 +5196,15 @@ def perform_look(windows, programs, prices, running, state, directory, now, *, c
                   "wait": ({**row["wait"], "account": row["wait"].get("account") or p["rule"].get("account")}
                            if row["wait"] else None),
                   "attempted": can_act(state, p)}
-        record_action(record, path, action, execute=action["attempted"])
-        if action["attempted"] and action.get("receipt", {}).get("delivery_state") != "not sent":
-            policy = write_policy(change["program"], {**change, "line_summary": row["steer"]}, now=now,
-                                  allocator=allocator)
-            if policy is not None:
-                action["policy"] = policy
+        if action["attempted"]:
+            policy, msg = write_policy_and_notify(
+                change["program"], {**change, "line_summary": row["steer"]},
+                message_body=row["steer"], message_key=f"alloc:look:{ident}", now=now, allocator=allocator)
+            action["receipt"] = {"delivery_state": "pending", "mail_id": f"M-{msg['id']}",
+                                 "message_id": msg["id"]}
+            action["policy"] = policy
+        record_action(record, path, action, execute=False)
+        if action["attempted"]:
             saved["previous_allocation"] = allocation_fields(p["current"])
             if saved.get("lines") != row["lines"]:
                 saved["credit_at_last_change"] = copy.deepcopy(saved.get("credit_hours", {}))

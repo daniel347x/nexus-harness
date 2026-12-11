@@ -150,6 +150,9 @@ _WRITES = {
     sqlite3.SQLITE_DROP_TRIGGER: (0, 1),   # a module drops only a trigger whose name and table carry its prefix
     sqlite3.SQLITE_ALTER_TABLE: (1,),
 }
+# Drops are never an ordinary write (the schema stays additive). Inside Store.schema() alone, a module may drop its
+# own prefixed tables and indexes: the one step that rebuilds a table it already owns (W2-B P2's desk_rulings).
+_SCHEMA_WRITES = {sqlite3.SQLITE_DROP_TABLE: (0,), sqlite3.SQLITE_DROP_INDEX: (0, 1)}
 
 
 class StoreError(Exception):
@@ -413,6 +416,7 @@ class Store:
         self._tx: Tx | None = None
         self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
+        self._in_schema: bool = False   # only Store.schema() may drop a module's own tables (_SCHEMA_WRITES)
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
@@ -467,6 +471,7 @@ class Store:
         db.row_factory = sqlite3.Row
         store._mode, store._denied, store._tx = _READ_ONLY, None, None
         store._read_tx = None
+        store._in_schema = False   # only Store.schema() sets it; a reader's writes are refused anyway
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
@@ -525,9 +530,13 @@ class Store:
             with self.write(module) as tx:
                 row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
                 version = row[0] if row else 0
-                for step in steps[version:]:
-                    for statement in ([step] if isinstance(step, str) else step):
-                        tx.execute(statement)
+                self._in_schema = True
+                try:
+                    for step in steps[version:]:
+                        for statement in ([step] if isinstance(step, str) else step):
+                            tx.execute(statement)
+                finally:
+                    self._in_schema = False
                 if version < wanted:
                     self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
                               "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
@@ -729,6 +738,8 @@ class Store:
         if mode is _READ_ONLY:
             return self._deny("a read never writes")
         names = _WRITES.get(action)
+        if names is None and getattr(self, "_in_schema", False):
+            names = _SCHEMA_WRITES.get(action)   # a schema step may drop only its own module's tables and indexes
         if names is None:
             return self._deny("only inserts, updates, deletes and additive DDL on the module's own tables")
         if db_name not in (None, "main"):

@@ -167,11 +167,27 @@ def wait_ready(probe=readiness, *, seconds=90, clock=time.monotonic, sleep=time.
     return None
 
 
+def _seats_with_mail():
+    """The live Seats carrying the mailbox a recovery's notices are committed on (W2-B P8): the keeper's own lazy
+    construction, with the Desk and Seats mirrors read at run time (A1). It never flips the cutover row, so every
+    migrated sender still fails closed (exit 75) until W2-C; without it a recovery that must tell the primary
+    raises ``RuntimeError("Seats.mail is not wired")`` on that failure path."""
+    from engine import desk as engine_desk
+    from engine.msg import Mail
+    from engine.seats import Seats, batch as seats_batch
+    s = Seats.open()
+    Mail.ensure(s.store)
+    s.mail = Mail(s.store, s, door=s.door,
+                  desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                  return_mirror=getattr(seats_batch, "on_mail_returned", None))
+    return s
+
+
 # @beacon[
 #   id=oc-standing@ensure,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=oc.sh standing ensure: one pass of the keeper's recovery step (engine.seats.recover.step_result), by hand or as the keeper's own detached recovery look ([ap:RKOXZ0]): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. It runs under the keeper's PassDeadline (its Workflowy and Claude host bounds), so a recovery that cannot reach Workflowy before writing anything waits for the next look exactly as in the keeper's pass, never read as a failed start. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. ensure_result returns the typed StepResult; ensure returns its lines.,
+#   comment=oc.sh standing ensure: one pass of the keeper's recovery step (engine.seats.recover.step_result), by hand or as the keeper's own detached recovery look ([ap:RKOXZ0]): a held role's holder proved gone or at its family's wall is handed over, at most once per role per 30 minutes; unknown liveness decides nothing; --dry-run says what it would do. It runs under the keeper's PassDeadline (its Workflowy and Claude host bounds), so a recovery that cannot reach Workflowy before writing anything waits for the next look exactly as in the keeper's pass, never read as a failed start. At boot (--wait-ready, start_after_reboot.sh) it first waits for OpenCode, the Claude host and a Workflowy tab. Its Seats carry the live mailbox (the keeper's lazy construction, mirrors by runtime getattr), so a recovery's notice is committed rather than raising; ensure_result returns the typed StepResult; ensure returns its lines.,
 # ]
 def ensure_result(dry_run: bool):
     """One recovery pass (§14.2) as a typed ``recover.StepResult``, under the keeper's own deadline (a
@@ -179,10 +195,10 @@ def ensure_result(dry_run: bool):
     "waits" (no attempt recorded, nobody told), as the keeper's pass reads it, since the keeper now runs this look in
     its own child."""
     from engine.keeper import WORKFLOWY_DEADLINE, WORKFLOWY_TOTAL
-    from engine.seats import Seats, recover
+    from engine.seats import recover
     from workflowy_invocation import PassDeadline, pass_deadline
     with pass_deadline(PassDeadline(WORKFLOWY_DEADLINE, total=WORKFLOWY_TOTAL)):
-        result = recover.step_result(Seats.open(), dry_run=dry_run)
+        result = recover.step_result(_seats_with_mail(), dry_run=dry_run)
     lines = result.lines or ["every held role's holder is alive: nothing to recover"]
     return recover.StepResult(lines=lines, failed=result.failed, outcomes=result.outcomes)
 

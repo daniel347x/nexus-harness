@@ -3,6 +3,9 @@
 What a caller learns:
 
 - ``Mail.ensure(store)``: apply the mailbox schema (module ``"msg"``); ``Mail(store, seats, …)``: the one mailbox.
+- ``Mail.cutover_status`` / ``is_live`` / ``require_live``: the mailbox authority's one counter row — every migrated
+  W2-B sender calls ``require_live`` and fails closed (``MailNotLive``, exit 75) until it reads exactly (1, 'live');
+  ``Mail.send`` itself stays open, so direct acceptance calls admit messages before the cutover.
 - ``Mail.send(…)``: validate the recipient and the closed envelope, then commit one ``msg_messages`` row, its
   ``msg_records`` anchors and a ``mail.sent`` event in one ``store.write("msg")`` — or in the caller's enclosing
   outbox transaction when ``tx`` is passed (the Strand's declared ``("strand", "msg")`` pair). A repeated ``key``
@@ -12,8 +15,10 @@ What a caller learns:
 - ``Mail.resolve_handover``: re-resolves the live holder INSIDE ``BEGIN IMMEDIATE`` and accepts ``handled``/``moot``
   only from that holder, or from ``caller_role == "manager"`` only when the same transaction positively proves the
   address unheld; never from a stale ``owner_session``/``owner_tenure`` column.
-- ``Mail.settle``: record one delivery outcome (and its attempt) atomically; an attached mirror runs inside the same
-  transaction, so its failure rolls the whole settlement back.
+- ``Mail.settle``: record one delivery outcome (and its attempt) atomically in one literal outbox declaration —
+  ``"msg"``, ``("msg", "seats")`` or ``("msg", "desk")``; any other ``extra_modules`` is refused before a transaction
+  opens, and an attached mirror (the Seats return mirror or the Desk's) runs inside the same transaction, so its
+  failure rolls the whole settlement back.
 - ``Mail.step(now)``: the keeper's bounded pass with ZERO native I/O — dead-custody classification, due pending
   selection and ``waiting_for`` maintenance, 15-minute overdue surfacing, the finite ``(cursor, H]`` handover wrap
   scan with definite carry and proved-unadmitted notice-only rearm, then detached worker launches only, each runtime
@@ -35,6 +40,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import time
+from types import SimpleNamespace
 from typing import Any, Iterator
 import uuid
 
@@ -57,6 +63,7 @@ from .vocab import (
     InvalidEnvelope,
     InvalidRecipient,
     InvalidTransition,
+    MailNotLive,
     UnauthorizedAction,
     _AP_RE,
     parse_recipient,
@@ -130,16 +137,51 @@ def ensure_seats_read_schemas(store: Store, seats) -> None:
 
 
 # @beacon[
+#   id=msg@adapt_desk_valid,
+#   slice_labels=opc-mail,opc-engine,
+#   kind=ast,
+#   comment=Adapt the Desk's transaction-first delivery_valid(tx, about) into Mail's one-argument predicate(msg) over a read-only tx shim on the same Store, or None when the Desk companion is absent (A1): Store.read re-enters the store's lock and never writes, so the check is legal outside a transaction and inside the BEGIN IMMEDIATE that stamps or withdraws a row.,
+# ]
+def adapt_desk_valid(store: Store, raw_fn):
+    """Wrap engine.desk.delivery_valid(tx, about) into Mail's 1-arg predicate(msg), returning None when absent (A1)."""
+    if raw_fn is None:
+        return None
+
+    class _ReadTx:
+        def execute(self, sql: str, args=()):
+            rows = store.read(sql, args)
+            return SimpleNamespace(fetchone=lambda: rows[0] if rows else None, fetchall=lambda: rows)
+
+    def _check(msg: Mapping[str, Any]) -> bool:
+        about = msg.get("about") or ""
+        return bool(raw_fn(_ReadTx(), about)) if about else True
+
+    return _check
+
+
+def _should_return_unlive(resolved: address.Resolved) -> bool:
+    """Whether a non-LIVE resolution ends the message now: a landed or sealed row, a programme no source has, or a
+    standalone session/socket that has ended or vanished. An existing programme with no live holder is never one."""
+    if resolved.status in (address.ResolveStatus.LANDED, address.ResolveStatus.SEALED,
+                           address.ResolveStatus.NO_ROW):
+        return True
+    if (resolved.status == address.ResolveStatus.NOT_LIVE
+            and resolved.kind in ("session", "socket") and resolved.program is None):
+        return True
+    return False
+
+
+# @beacon[
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement mirror, the bounded Mail.step keeper pass (dead custody, due pending, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
+#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
 
     def __init__(self, store: Store, seats=None, *, meta=None, door=None, clock=time.time, desk_valid=None,
-                 instruction_valid=None, desk_mirror=None, spawn=None):
+                 instruction_valid=None, desk_mirror=None, return_mirror=None, spawn=None):
         self.store = store
         self.seats = seats
         self.meta = meta
@@ -148,6 +190,7 @@ class Mail:
         self.desk_valid = desk_valid
         self.instruction_valid = instruction_valid
         self.desk_mirror = desk_mirror
+        self.return_mirror = return_mirror
         self.spawn = spawn
         # finite handover scan hint: (cursor, H] on ascending numeric message ids, reset on wrap/restart
         self._handover_cursor: int = 0
@@ -160,6 +203,33 @@ class Mail:
     def ensure(cls, store: Store) -> int:
         """Apply the mailbox schema (module ``"msg"``) and return its version."""
         return store.schema("msg", MSG_SCHEMA)
+
+    # ------------------------------------------------------------------ the cutover gate
+
+    def cutover_status(self) -> tuple[int, str]:
+        """The mailbox authority's ``(value, text_value)`` cutover row; a missing table or row reads pre-cutover."""
+        try:
+            rows = self.store.read("SELECT value, text_value FROM msg_counters WHERE key = 'cutover_state'")
+        except sqlite3.OperationalError:   # the mailbox schema is not admitted yet: never live
+            return (0, "pre_cutover")
+        if not rows:
+            return (0, "pre_cutover")
+        return (int(rows[0]["value"]), str(rows[0]["text_value"]))
+
+    def is_live(self) -> bool:
+        """Whether the mailbox authority is exactly ``(1, 'live')``: every migrated W2-B sender fails closed until then."""
+        return self.cutover_status() == (1, "live")
+
+    # @beacon[
+    #   id=msg@Mail.require_live,
+    #   slice_labels=opc-mail,opc-engine,
+    #   kind=ast,
+    #   comment=Refuse a migrated sender before any write unless cutover_state is exactly (1, 'live'); MailNotLive is a MailError, so a CLI caller exits 75 (EX_TEMPFAIL) and nothing is queued.,
+    # ]
+    def require_live(self) -> None:
+        """Raise ``MailNotLive`` unless the mailbox authority is exactly ``(1, 'live')``."""
+        if not self.is_live():
+            raise MailNotLive("Mail cutover_state is not live (temporary failure, exit 75)")
 
     # ------------------------------------------------------------------ transactions
 
@@ -439,19 +509,36 @@ class Mail:
     #   id=msg@Mail.settle,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Atomically record delivery settlement on msg_messages and carried with_next notes, optionally invoking a caller mirror inside a declared outbox transaction.,
+    #   comment=Atomically record one delivery outcome and its attempt in one literal outbox declaration: "msg", ("msg","seats") or ("msg","desk") is opened by an AST-literal three-way dispatch, every other extra_modules is refused with WriteRefused before any transaction, the row's why is recorded when given, and the declared mirror runs inside the same transaction so its failure rolls the whole settlement back.,
     # ]
     def settle(self, message_id: int, *, attempt_id: int | None, state: str, delivered_to: str | None = None,
                delivered_scope: str | None = None, delivered_tenure: int | None = None,
                native_message_id: str | None = None, consumed_state: str | None = None,
-               delivered_via: int | None = None, mirror_fn=None, extra_modules: tuple[str, ...] = ()) -> dict:
+               delivered_via: int | None = None, mirror_fn=None, extra_modules: tuple[str, ...] = (),
+               why: str | None = None) -> dict:
         """Record one delivery outcome and its attempt atomically; an attached mirror runs inside this transaction."""
         if state not in ("delivered", "withdrawn", "returned", "held", "uncertain", "pending"):
             raise InvalidEnvelope(f"settle state {state!r} is not a mailbox state")
-        if extra_modules:
-            raise WriteRefused("Mail.settle opens only literal 'msg' writes in W2-A; OUTBOX_WRITES allows only "
-                               "('strand', 'msg')")
-        with self.store.write("msg") as cur_tx:
+        extras = tuple(extra_modules)
+        if extras not in ((), ("seats",), ("desk",)):
+            raise WriteRefused(f"Mail.settle undeclared extra_modules {extra_modules!r}")
+
+        @contextmanager
+        def _open_tx():
+            """The one literal outbox declaration this settlement writes in (the code rule verifies each set)."""
+            if extras == ():
+                with self.store.write("msg") as tx:
+                    yield tx
+            elif extras == ("seats",):
+                with self.store.write(("msg", "seats")) as tx:
+                    yield tx
+            elif extras == ("desk",):
+                with self.store.write(("msg", "desk")) as tx:
+                    yield tx
+            else:   # refused above; kept so the declaration list stays closed
+                raise WriteRefused(f"Mail.settle undeclared extra_modules {extra_modules!r}")
+
+        with _open_tx() as cur_tx:
             msg = cur_tx.execute("SELECT * FROM msg_messages WHERE id = ?", (message_id,)).fetchone()
             if msg is None:
                 raise InvalidTransition(f"M-{message_id} does not exist")
@@ -464,6 +551,9 @@ class Mail:
                 if value is not None:
                     assignments.append(f"{column} = COALESCE(?, {column})")
                     args.append(value)
+            if why is not None:
+                assignments.append("why = ?")
+                args.append(why)
             if state == "delivered":
                 assignments.append("delivered_at = COALESCE(delivered_at, ?)")
                 args.append(ts)
@@ -495,9 +585,9 @@ class Mail:
                 )
                 found = cur_tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt_id,)).fetchone()
                 attempt_row = dict(found) if found is not None else None
-            mirror = mirror_fn or self.desk_mirror
+            mirror = mirror_fn if mirror_fn is not None else (self.desk_mirror if extras == ("desk",) else None)
             if mirror is not None:
-                mirror(cur_tx, updated_msg, attempt_row)
+                mirror(cur_tx, {**updated_msg, "updated_at": ts}, attempt_row)
             cur_tx.event("mail.delivered" if state == "delivered" else "mail.resolved", at=ts,
                          program=updated_msg["program"], session=delivered_to or updated_msg["delivered_to"],
                          subject=f"M-{message_id}", module="msg", state=state, attempt_id=attempt_id,
@@ -510,7 +600,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for and settle every return-bound pending row — landed, sealed, a programme no source has (NO_ROW), a standalone ended or vanished session/socket — through Mail.settle in its declared mirror transaction while an existing unheld programme waits as no_live_holder, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
@@ -567,24 +657,26 @@ class Mail:
             if resolved is None:
                 continue
             status = resolved.status
+            if _should_return_unlive(resolved):
+                current = self.store.read("SELECT state FROM msg_messages WHERE id = ?", (row["id"],))
+                if not current or current[0]["state"] != "pending":
+                    continue
+                why = resolved.reason or resolved.status.value
+                if str(row["key"]).startswith("desk:") and self.desk_mirror is not None:
+                    extra, mirror = ("desk",), self.desk_mirror
+                elif self.return_mirror is not None:
+                    extra, mirror = ("seats",), self.return_mirror
+                else:
+                    extra, mirror = (), None
+                self.settle(row["id"], attempt_id=None, state="returned",
+                            extra_modules=extra, mirror_fn=mirror, why=why)
+                continue
             if status == address.ResolveStatus.LIVE and resolved.session:
                 runtime = _runtime_of(resolved.session)
                 if runtime is not None:
                     deliverable_runtimes.add(runtime)
                 if row["waiting_for"] in ("no_live_holder", "unknown_coverage", "not_before"):
                     waiting_updates[int(row["id"])] = None
-                continue
-            if status == address.ResolveStatus.SEALED or getattr(status, "value", "") == "landed":
-                with self.store.write("msg") as tx:
-                    current = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
-                    if current is None or current["state"] != "pending":
-                        continue
-                    why = resolved.reason or getattr(status, "value", str(status))
-                    tx.execute(
-                        "UPDATE msg_messages SET state='returned', settled_at=?, why=?, waiting_for=NULL, "
-                        "version=version+1 WHERE id = ? AND state = 'pending'", (ts, why, row["id"]))
-                    tx.event("mail.returned", at=ts, program=current["program"], subject=f"M-{row['id']}",
-                             module="msg", why=why)
                 continue
             target = "no_live_holder" if status in (address.ResolveStatus.UNHELD, address.ResolveStatus.NOT_LIVE) \
                 else ("unknown_coverage" if status == address.ResolveStatus.UNKNOWN else None)
@@ -751,7 +843,7 @@ class Mail:
                     can_carry = False
             if can_carry:
                 about = message["about"] or ""
-                checker = self.desk_valid if about.startswith(("DR-", "desk:")) else (
+                checker = self.desk_valid if about.startswith(("DR-", "desk:", "run:")) else (
                     self.instruction_valid if about.startswith(("D-", "dk:")) else None)
                 allowed = True
                 if checker is not None:

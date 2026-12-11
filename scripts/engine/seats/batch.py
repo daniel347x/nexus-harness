@@ -12,45 +12,45 @@ Desk's first: the allocator's own notices, a program's questions):
 |            | role's ``nudge`` time, marked *not seen by the inbox*                              |             |
 | composed   | first offers it once to the Desk (``offer_to_desk``, spec [ap:UPUFQU] §8.10):     | sent        |
 |            | what the Desk accepts stays with it (item state ``desk``; all of it: ``desk``);   | (or desk)   |
-|            | then sends the rest to ``holder("primary")`` through the Door, key                |             |
-|            | ``batch:B0141``, never into a turn in progress (``when="idle"``; urgent: ``now``,  |             |
-|            | its at-once copy first, when it keeps an urgent item, and the Desk's offer after  |             |
-|            | the send);                                                                        |             |
-|            | a busy primary: again 30 s later (the clock's ``RETRY_AFTER``), each try one      |             |
-|            | Claude gate read                                                                  |             |
+|            | then enqueues the rest for ``role:primary`` in the Mail, key ``batch:B0141``,      |             |
+|            | never into a turn in progress (``when="idle"``; urgent: ``now``, its at-once      |             |
+|            | copy first, when it keeps an urgent item, and the Desk's offer after the send);   |             |
+|            | a busy primary is the Mail worker's own hold: the reply stays enqueued and is     |             |
+|            | delivered at the turn's end, never a second batch or a re-ask                    |             |
 | sent       | finishes an urgent batch's offer first (and its note, ``batch:B0141:desk``); then | replied     |
 |            | reads the primary's reply to it once, without waiting (oc_ask's answer window);   |             |
 |            | a reply with no answer line is asked about once (key ``batch:B0141:ask``)          |             |
 |            | no answer one window (``policy.window``) after the message it reads went out,     | unanswered  |
 |            | whatever the read said (``not yet``, ``attention``, ``unknown``): it expires, its | (none open: |
 |            | open items riding the next batch; with none open it is answered, nothing sent     | answered)   |
-| replied    | relays each answer line once (key ``batch:B0141:‹item›:‹digest›``): a role's       | answered    |
-|            | address through ``seats.deliver``, a program's through oc_steer (recorded); a     |             |
-|            | line held (a busy holder, a target still starting): again 30 s later, up to its   |             |
-|            | delivery window from the reply, then failed (its item rides the next batch)       |             |
+| replied    | settles each answer line once in ONE ``("seats", "msg")`` transaction: the Mail enqueue | answered    |
+|            | (key ``batch:B0141:‹item›:‹digest›``), its ``seats_batch_replies`` row and the item's   |             |
+|            | ``answered`` state commit together, or roll back together; a ``(noted)`` line settles   |             |
+|            | without a message, ``(hold)`` keeps the item and never counts an ask, and an item with   |             |
+|            | no line is an unanswered ask (a stall after ``MAX_UNANSWERED_REASKS``)                   |             |
 
-Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the Door's and
-the store's once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and
-``replied`` never send it again. A relay that went out counts as sent whatever became of its record (a failed record is
-record debt, kept visible); one that sent nothing frees its key, and one that met the keeper's Workflowy deadline or
-its Claude host bound (the pass's ``PassDeadline``) leaves the batch ``replied``, settled again next pass; one whose
-outcome is unknown keeps the exact message id it was handed over as, reconciled by that id and never sent again. A
-relay through oc_steer watches its delivery only briefly (``relay_send``'s ``--deliver-wait``, the Door's
-``STEER_WATCH``): still queued then is sent, with its receipt id. Every window the batch opens (items found waiting
-without one, carried over, or
-unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table sends at
-once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier batch's
-reply: it goes out beside it, and each batch out is read in turn. A ``replied`` batch is no longer with the primary:
-one whose relay line is held (a busy standing holder, or a Claude target still starting) is tried again on its own
-``RETRY_AFTER`` and holds no other batch back, and past its delivery window (``policy.window`` from its
-``replied_at``) the line fails and its item rides the next batch.
+Unanswered items ride the next batch; a batch interrupted anywhere resumes at its stored state, and the store's
+once-only keys make a crash between ``composed`` and ``sent`` send it once, and one between ``sent`` and ``replied``
+never send it again. The Mail owns delivery from the moment a reply is enqueued: an answer is settled
+(``seats_batch_replies``) as ``answered_enqueued`` in the same transaction as its ``msg_messages`` row, so a busy
+target, a landed program worker or an expensive native retry never re-asks the Manager (B0843/B0844). A delivery the
+Mail returns because its recipient can no longer take it is mirrored by ``on_mail_returned``: the same reply row flips
+to ``delivery_returned`` and one ``batch-delivery-returned:M-‹n›`` notice reaches the primary, answer kept inline, so
+nothing is lost and nothing is re-composed. A pre-W2-B open item (no ``unanswered_asked`` yet) is migrated before any
+settle: a saved answer in a legacy failed relay is enqueued once (``batch-migrate:…``), and otherwise its old failure
+count resets to 0 rather than being carried. Every window the batch opens (items found waiting without one, carried
+over, or unanswered) is the delivery table's (``policy.window``: 15 minutes, always); an urgent item is one the table
+sends at once (§17). One batch is out with the primary at a time, except that an urgent item never waits for an earlier
+batch's reply: it goes out beside it, and each batch out is read in turn. A ``replied`` batch is no longer with the
+primary: it settles on the next pass, and a line that cannot be given an address fails into an unanswered ask whose
+item rides the next batch.
 
 A sent batch is read until the primary answers it, but never past its reply window: the delivery table's window,
 counted from when the message its reply is read from went out (its follow-up once asked, else the Desk's note, else
 the batch itself: ``sent_at``; a legacy row without it, from ``created_at``). The first read past it that is not
 ``answered`` (``not yet``; ``attention``, such as a delivery into a busy turn that ended with no text; ``unknown``)
 expires the batch, so no reply window holds the queue: its items still open ride the next batch, asked about once
-more, under a new id and Door key (``unanswered``), and with none open (each settled, or the Desk's) it is
+more, under a new id and Mail key (``unanswered``), and with none open (each settled, or the Desk's) it is
 ``answered``, with nothing sent. Until then every read waits as it always has; a read that raises is an interrupted
 read, never an answer and never an expiry.
 
@@ -86,6 +86,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -98,17 +99,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 import uuid
 
 from published_source import stable_entry
-from workflowy_invocation import (ClaudeHostUnreachable, WorkflowyUnreachable, host_missed_since, missed_since,
-                                  pass_host_mark, pass_mark)
 
-from ..door import SEND_BUSY, SENDS_ENV
+from ..door import SENDS_ENV
 from ..store import STORE_DIR_ENV, Store
 from . import policy, queue
-from .address import Unheld, elsewhere
-from .clock import RETRY_AFTER
+from .address import elsewhere
 
 DESK = "desk"            # an item the Desk accepted, and a batch whose every item it accepted
 OFFERING = "offering"    # the batch's Desk record while its offer child runs (with token, dir, unit)
@@ -122,11 +121,11 @@ DESK_CLAIM = DESK_TIMEOUT + 60.0   # an offering row with no `started` (or legac
 OFFER_UNIT_PREFIX = "oc-desk-offer-"
 OFFERS_DIR_NAME = "desk-offers"
 ORPHAN_OFFER_AGE = 86400.0         # hourly housekeeping removes unnamed offer folders older than one day
+MAX_UNANSWERED_REASKS = 3          # W2-B P5: a genuinely unanswered item stalls after this many unanswered asks
 LAUNCHER = str(stable_entry("scripts/oc.sh", origin=__file__))
 WRAPPER = str(Path(__file__).resolve().with_name("offer_wrapper.py"))
 REPO = Path(__file__).resolve().parents[3]
 DESK_FIELDS = ("sender", "sender_kind", "program", "reply", "sid", "verb", "under", "summary", "recommends", "asked")
-DELIVERED = "the steer WAS delivered"   # oc_steer's words when a steer went out and only its --record capture failed
 TOKEN = "📥"
 ARROW = r"(?:→|->|⟶|=>)"
 TARGET = r"(?:(?:program|socket):)?\[ap:[A-Za-z0-9]+\]|session:\S+|(?:role:)?[a-z][a-z0-9_]*"
@@ -351,7 +350,7 @@ def parse_reply(text: str, batch_id: str, size: int) -> tuple[list[dict], list[s
 #   id=engine-seats@advance,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,
 #   kind=ast,
-#   comment=Advance the inbox batch state once per keeper pass or explicit tick: reconcile in-flight detached Desk offers first (batch.reconcile_offers), settle replied lines, offer and send composed work through the current primary (an offer child never blocks the pass), read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work. Busy sends, busy standing-role relays and relays to a Claude target still starting retry after 30 seconds; a held relay line never holds back the composed, urgent or read steps (a replied batch is no longer with the primary), and past its delivery window from the reply it fails and its item rides the next batch; unanswered work expires by the delivery window. Preserve Desk-first questions, urgent at-once copies, once-only relays and visible log-publication failures.,
+#   comment=Advance the inbox batch state once per keeper pass or explicit tick: migrate the pre-W2-B open cohort first (_migrate_open_cohort: a saved legacy relay answer is enqueued once under batch-migrate:…, else its old failure count resets to 0), then reconcile in-flight detached Desk offers (batch.reconcile_offers), settle replied lines atomically (the Mail enqueue, seats_batch_replies and the answered item in ONE ("seats","msg") write), offer and send composed work for role:primary through the injected Mail (an offer child never blocks the pass), read outstanding replies once, or compose due items. Each eligible outstanding native batch reads its exact receipt plus state until completed, then its stored turn reply, even with no other active work; a batch whose recorded message is a Mail row resolves (delivered_to, native_message_id, delivered_at) from msg_messages before the read, so the reply comes from the conversation that actually took it and never from an integer row id, while an undelivered one waits without reading or expiring. Busy sends are the Mail worker's own hold, never a Manager re-ask and never a second batch; a replied batch is no longer with the primary, and unanswered work expires by the delivery window into a counted unanswered ask (stalled at MAX_UNANSWERED_REASKS). Before the cutover the resident producers (_send, _desk_note, the follow-up ask, _carry_over, _stall_item) fail closed on MailNotLive with no Mail row and no seats_* write. Preserve Desk-first questions, urgent at-once copies, once-only Mail keys and visible log-publication failures.,
 # ]
 def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, force: bool = False,
             primary=None, reader=None, relay=None, log=None, publisher=None,
@@ -360,11 +359,13 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
     """One step. ``force``: compose now whatever the window (`tick --now`). The world, injectable for tests:
     ``primary() → Tenure | None`` (a fresh adoption of the current primary; default oc_managers.adopt_primary, else
     the last adopted tenure), ``reader(conversation, message_id) → (verdict, text)`` (one read, no waiting),
-    ``relay(**line) → (rc, output)`` (a program's line through oc_steer), ``log(event, **fields)``, ``publisher()``,
-    ``spawn(argv, **kw)`` (default ``oc_usage_wake._SPAWN``; off while ``OC_ENGINE_SENDS=off``), ``launcher``,
-    ``offers_dir``, ``alive``, ``stop_unit``, ``host_receipt``."""
+    ``relay(**line) → (rc, output)`` (accepted for P7's caller and unused: Seats no longer relays a line by hand),
+    ``log(event, **fields)``, ``publisher()``, ``spawn(argv, **kw)`` (default ``oc_usage_wake._SPAWN``; off while
+    ``OC_ENGINE_SENDS=off``), ``launcher``, ``offers_dir``, ``alive``, ``stop_unit``, ``host_receipt``."""
     now = time.time() if now is None else now
     log = log or _log
+    for line in _migrate_open_cohort(seats, role, now):
+        log("batch-migrated", said=line)
     reconciled = reconcile_offers(seats, role, now=now, log=log, alive=alive, stop_unit=stop_unit,
                                   host_receipt=host_receipt)
     doc = queue.read(seats.store, role)
@@ -380,9 +381,9 @@ def advance(seats, role: str = "inbox", duty=None, *, now: float | None = None, 
             return said
         return "; ".join(reconciled) if reconciled else None
 
-    for batch in (b for b in out if b["state"] == "replied"):   # a replied batch whose relay line is held (a busy
-        said = _settle(seats, role, batch, **world)              # holder, a target still starting) waits on its own
-        if said is not None:                                     # retry and holds nothing else back
+    for batch in (b for b in out if b["state"] == "replied"):   # a replied batch settles on its own pass and holds
+        said = _settle(seats, role, batch, **world)              # no other batch back
+        if said is not None:
             return combine(said)
     for batch in (b for b in out if b["state"] == "composed"):   # an offer running in a child (None) never blocks
         said = _send(seats, role, batch, **world)                # another composed urgent batch, reads, or compose
@@ -446,8 +447,9 @@ def _compose(seats, role, *, now, force, log) -> str | None:
 
 
 def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, offers_dir=None, **_) -> str | None:
-    if now < float(batch.get("retry_at") or 0):
-        return None   # refused a moment ago (the primary's turn in progress): tried again after RETRY_AFTER
+    mail = _live_mail(seats)   # W2-B WO-5: pre-cutover this returns before the offer, a Mail row or any seats_* write
+    if mail is None:
+        return f"{batch['id']} waits: Mail cutover_state is not live"
     offered = offer_to_desk(seats, role, batch, now=now, log=log, spawn=spawn, launcher=launcher,
                             offers_dir=offers_dir)
     if not isinstance(offered, dict):
@@ -466,24 +468,20 @@ def _send(seats, role, batch, *, now, primary, log, spawn=None, launcher=None, o
     key = f"batch:{batch['id']}"
     if elsewhere(seats.door, key, found.session) is not None:   # it reached an earlier primary before this batch could
         key = f"{key}@{found.number}"                            # say so: the primary now is sent its own copy
-    receipt = seats.door.send(found.session, batch["text"], key=key,
-                              label=batch.get("sender") or "Inbox", when="now" if batch.get("urgent") else "idle")
-    if receipt.state == "refused":
-        with queue.edit(seats.store, role) as doc:
-            doc["batches"][batch["id"]]["retry_at"] = now + RETRY_AFTER
-        if not batch.get("retry_at"):   # the first refusal is logged; its retries every 30 s are not
-            log("unsent", batch=batch["id"], why=receipt.detail[:300])
-        return f"{batch['id']} waits: {receipt.detail[:120]}"
+    message = mail.send(key=key, kind="batch", when="now" if batch.get("urgent") else "idle",
+                        sender="role:inbox", recipient="role:primary", program=None,
+                        body=batch["text"], authority="system", sender_actor="engine",
+                        sender_class="system", author_kind="system_notice", wake_landed=False)
     number = _number(found.title)
     with queue.edit(seats.store, role) as doc:
         doc["batches"][batch["id"]].update(state="sent", sent_at=now, conversation=found.session,
-                                           message_id=receipt.message_id, number=number,
-                                           receipt=receipt.state)
+                                           message_id=message["id"], number=number,
+                                           receipt=message["state"])
     log("batched", batch=batch["id"], items=batch["items"], urgent=batch.get("urgent"),
-        to=found.title, conversation=found.session, message_id=receipt.message_id, text=batch["text"],
+        to=found.title, conversation=found.session, message_id=message["id"], text=batch["text"],
         **({"desk": taken} if taken else {}),
         **({"desk_after": list(_held_refs(batch.get("desk") or {}))} if first else {}))
-    said = (f"{batch['id']} sent to {found.title} ({receipt.state})"
+    said = (f"{batch['id']} sent to {found.title} ({message['state']})"
             + (f"; {len(taken)} with the Desk" if taken else ""))
     if first:   # the copy is out: now start the offer in a detached child, never holding the pass
         after = offer_to_desk(seats, role, queue.read(seats.store, role)["batches"][batch["id"]], now=now, log=log,
@@ -679,27 +677,25 @@ def _owe_note(doc: dict, row: dict) -> None:
 
 def _desk_note(seats, role: str, batch: dict, *, now: float, log) -> str | None:
     """The message ``_owe_note`` wrote, sent once (key ``batch:B0141:desk``, at once) to the conversation the at-once
-    copy went to; the batch's reply is then read from it (``reply_to``) → what it did, or None when nothing is owed
-    or a refusal waits ``RETRY_AFTER``."""
+    copy went to; the batch's reply is then read from it (``reply_to``) → what it did, or None when nothing is owed."""
     bid = batch["id"]
     note = (batch.get("desk") or {}).get("note") or {}
-    if note.get("state") != "owed" or now < float(note.get("retry_at") or 0):
+    if note.get("state") != "owed":
         return None
-    receipt = seats.door.send(batch["conversation"], note["text"], key=f"batch:{bid}:desk",
-                              label=batch.get("sender") or "Inbox", when="now")
+    mail = _live_mail(seats)   # W2-B WO-5: no Mail row and no batch state pre-cutover
+    if mail is None:
+        return f"{bid}: waits: Mail cutover_state is not live"
+    message = mail.send(key=f"batch:{bid}:desk", kind="batch", when="now",
+                        sender="role:inbox", recipient=f"session:{batch['conversation']}",
+                        program=None, body=note["text"], authority="system",
+                        sender_actor="engine", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
     with queue.edit(seats.store, role) as doc:
         row = doc["batches"][bid]
-        if receipt.state == "refused":
-            row["desk"]["note"]["retry_at"] = now + RETRY_AFTER
-        else:
-            row["desk"]["note"].update(state="sent", at=now, message_id=receipt.message_id, receipt=receipt.state)
-            row["reply_to"] = receipt.message_id
-    if receipt.state == "refused":
-        if not note.get("retry_at"):   # the first refusal is logged; its retries every 30 s are not
-            log("unsent", batch=bid, why=receipt.detail[:300], note=True)
-        return f"{bid}: its note to the primary waits: {receipt.detail[:120]}"
-    log("desk-note", batch=bid, conversation=batch["conversation"], message_id=receipt.message_id, text=note["text"])
-    return f"{bid}: what the Desk did not take went to the primary ({receipt.state}); its reply is read from that"
+        row["desk"]["note"].update(state="sent", at=now, message_id=message["id"], receipt=message["state"])
+        row["reply_to"] = message["id"]
+    log("desk-note", batch=bid, conversation=batch["conversation"], message_id=message["id"], text=note["text"])
+    return f"{bid}: what the Desk did not take went to the primary ({message['state']}); its reply is read from that"
 
 
 def _held_refs(held: dict) -> dict:
@@ -1589,22 +1585,68 @@ def _tail(text, k: int = 300) -> str:
     return " ".join(str(text or "").split())[-k:]
 
 
+def _mail_row_id(mid) -> int | None:
+    """The ``msg_messages`` row id a batch recorded, or None: a Mail id is an integer (or its ``M-<n>`` word); any
+    other receipt is a legacy one and is read exactly as it always was."""
+    if isinstance(mid, bool):
+        return None
+    if isinstance(mid, int):
+        return mid
+    if isinstance(mid, str) and mid.startswith("M-") and mid[2:].isdigit():
+        return int(mid[2:])
+    return None
+
+
+def _mail_delivery(seats, mail_id: int) -> dict | None:
+    """What the mailbox recorded about one sent message's delivery (W2-B F2), read from the engine's own
+    ``msg_messages`` with ZERO ``engine.msg`` import: its state, ``delivered_to``, ``native_message_id``,
+    ``delivered_at`` and ``why`` — or None while the mailbox schema, or that row, is not there."""
+    if not seats.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+        return None
+    rows = seats.store.read("SELECT state, delivered_to, native_message_id, delivered_at, why FROM msg_messages "
+                            "WHERE id = ?", (mail_id,))
+    return dict(rows[0]) if rows else None
+
+
 def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
     """One read of a sent batch's reply, without waiting → what it did, or None while it waits. The reply is read from
     the last message the batch sent the primary: its follow-up once asked, else the Desk's note (``reply_to``), else
-    the batch. A verdict other than ``answered`` waits, as it always has, until the batch's reply window (the delivery
-    table's, ``policy.window``) has run from that message's send (``sent_at``; a legacy row without it, from
+    the batch. A Mail-backed message is resolved through what the mailbox recorded about its delivery (W2-B F2): once
+    delivered, the reply is read from the conversation that actually took it (``delivered_to``, a handover included)
+    with the exact native id (``native_message_id``), never the integer SQLite row id; an undelivered one waits with
+    no read and no expiry, and a withdrawn or returned one reads ``attention``. A verdict other than ``answered``
+    waits, as it always has, until the batch's reply window (the delivery table's, ``policy.window``) has run from that
+    message's send (``sent_at``; a delivered Mail row, from ``delivered_at``; a legacy row without either, from
     ``created_at``); the first such read past it expires the batch (``_carry_over``): its open items ride the next
     batch, or, none open, it is answered. A reader that raises is an interrupted read: never an answer, never an
     expiry."""
     asked = batch.get("asked_again") or {}
     mid = asked.get("message_id") or batch.get("reply_to") or batch.get("message_id")   # reply_to: the Desk's note
-    verdict, text = (reader or _reader)(batch.get("conversation"), mid)
+    conv, read_mid, delivered_since = batch.get("conversation"), mid, None
+    verdict = text = None
+    mail_id = _mail_row_id(mid)
+    if mail_id is not None:   # a Mail row id: what the mailbox recorded decides what, and whether, to read
+        row = _mail_delivery(seats, mail_id)
+        if row is not None:
+            if row["state"] == "delivered" and row.get("native_message_id"):
+                conv = row.get("delivered_to") or conv
+                read_mid = row["native_message_id"]
+                delivered_since = row.get("delivered_at")
+            elif reader is None:   # never hand wait_reply an integer id, and never expire against undelivered mail
+                if row["state"] not in ("withdrawn", "returned"):
+                    return None
+                why = f": {row['why']}" if row.get("why") else ""
+                verdict, text = "attention", f"batch message M-{mail_id} {row['state']}{why}"
+        elif reader is None:
+            return None
+    if verdict is None:   # a unit-test reader double is handed the batch's own conversation and id, as before
+        verdict, text = (reader or _reader)(conv, read_mid)
     if verdict != "answered":
         every = policy.window()
         note = (batch.get("desk") or {}).get("note") or {}
         went = asked.get("at") if asked.get("message_id") else note.get("at") if batch.get("reply_to") else None
-        since = float(went or batch.get("sent_at") or batch.get("created_at") or 0)   # a legacy row: when composed
+        since = float(delivered_since if delivered_since is not None
+                      else (went or batch.get("sent_at") or batch.get("created_at") or 0))   # a legacy row: as composed
         if now < since + every:
             return None if verdict == "not yet" else f"{batch['id']}: {verdict}: {text[:120]}"
         why = _tail(text, 300)
@@ -1630,16 +1672,19 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
             doc["batches"][batch["id"]].update(state="answered", answered_at=now, left=[])
         return f"{batch['id']}: nothing in it waits on the primary's answer: settled"
     if not asked:
+        mail = _live_mail(seats)   # W2-B WO-5: no follow-up Mail row and no batch state pre-cutover
+        if mail is None:
+            return f"{batch['id']}: waits: Mail cutover_state is not live"
         follow = (f"{TOKEN} {batch['id']}: your reply had no answer line for it. Answer each item on its own line: "
                   f"`{batch['id']}.N → TARGET: …` (with `(rules, under [ap:X])` or `(Dan rules)` after the target for "
                   f"a ruling), `{batch['id']}.N (noted)`, or `{batch['id']} (hold)`.")
-        receipt = seats.door.send(batch["conversation"], follow, key=f"batch:{batch['id']}:ask",
-                                  label=batch.get("sender") or "Inbox", when="idle")
-        if receipt.state == "refused":
-            return f"{batch['id']}: its follow-up waits ({receipt.detail[:100]})"
+        message = mail.send(key=f"batch:{batch['id']}:ask", kind="batch", when="idle",
+                            sender="role:inbox", recipient=f"session:{batch['conversation']}",
+                            program=None, body=follow, authority="system", sender_actor="engine",
+                            sender_class="system", author_kind="system_notice", wake_landed=False)
         with queue.edit(seats.store, role) as doc:
-            doc["batches"][batch["id"]]["asked_again"] = {"at": now, "message_id": receipt.message_id}
-        log("asked-again", batch=batch["id"], message_id=receipt.message_id)
+            doc["batches"][batch["id"]]["asked_again"] = {"at": now, "message_id": message["id"]}
+        log("asked-again", batch=batch["id"], message_id=message["id"])
         return f"{batch['id']}: no answer line; asked once"
     _carry_over(seats, role, batch, now=now)
     log("unanswered", batch=batch["id"])
@@ -1649,283 +1694,305 @@ def _read(seats, role, batch, *, now, reader, log, **_) -> str | None:
 def _carry_over(seats, role, batch, *, now, expired=None) -> list[int]:
     """The batch stops waiting for the primary's answer: its follow-up still had no answer line, or its reply window
     closed (``expired``: the verdict and words of the read that expired it, and its window, kept on the row). Each of
-    its items still open is asked about once more and rides the next batch, which composes it under a new id and Door
-    key in the window already open, else in one the delivery table's window from now: the batch ends ``unanswered``.
-    An expiry that finds none open (each settled, or the Desk's) ends it ``answered`` instead: nothing is owed, nothing
-    sent. One transaction → the items carried."""
-    with queue.edit(seats.store, role) as doc:
-        row = doc["batches"][batch["id"]]
-        carried = [n for n in batch["items"] if (doc["items"].get(str(n)) or {}).get("state") in queue.OPEN]
+    its items still open is recorded once as an ``unanswered`` batch reply and asked about once more, riding the next
+    batch under a new id and Mail key in the window already open, else in one the delivery table's window from now:
+    the batch ends ``unanswered``. At ``MAX_UNANSWERED_REASKS`` the item stalls instead (``stalled_unanswered``,
+    retained by ``queue.prune`` until cleared) and one ``inbox-stalled-unanswered`` notice reaches the Manager. An
+    expiry that finds none open (each settled, or the Desk's) ends it ``answered`` instead: nothing is owed, nothing
+    sent. ONE ``("seats", "msg")`` transaction (the Mail enqueue of a stall notice, the reply rows and the queue
+    document commit together) → the items carried."""
+    if _live_mail(seats) is None:   # W2-B WO-5: nothing carried, no reply row and no Mail row pre-cutover
+        return []
+    carried: list[int] = []
+    with seats.store.write(("seats", "msg")) as tx:
+        d = queue._load(lambda sql, args: tx.execute(sql, args).fetchall(), role)
+        before = copy.deepcopy(d)
+        row = d["batches"][batch["id"]]
+        open_ns = [n for n in batch["items"] if (d["items"].get(str(n)) or {}).get("state") in queue.OPEN]
         if expired is not None:
             row["expired"] = {**expired, "at": now}
-        if expired is not None and not carried:
+        if expired is not None and not open_ns:
             row.update(state="answered", answered_at=now, left=[])
         else:
             row.update(state="unanswered", answered_at=now)
-            for n in carried:
-                doc["items"][str(n)]["asked"] = int(doc["items"][str(n)].get("asked") or 0) + 1
-            if not doc.get("window"):
+            for n in open_ns:
+                item = d["items"][str(n)]
+                _reply_row(tx, batch["id"], n, "unanswered", now)
+                item["asked"] = int(item.get("asked") or 0) + 1
+                item["unanswered_asked"] = int(item.get("unanswered_asked") or 0) + 1
+                if item["unanswered_asked"] >= MAX_UNANSWERED_REASKS:
+                    _stall_item(seats, tx, n, item, now)
+                else:
+                    carried.append(n)
+            if carried and not d.get("window"):
                 every = policy.window()
-                doc["window"] = {"opened_at": now, "every": every, "why": f"{batch['id']} unanswered",
-                                 "due_at": now + every}
+                d["window"] = {"opened_at": now, "every": every, "why": f"{batch['id']} unanswered",
+                               "due_at": now + every}
+        queue._save(tx, role, before, d)
     return carried
 
 
-def _settle(seats, role, batch, *, now, relay, log, publisher, **_) -> str | None:
-    if now < float(batch.get("relay_retry_at") or 0):
-        return None   # a relay met a busy holder, or a target still starting, a moment ago: retry after RETRY_AFTER
+# @beacon[
+#   id=engine-seats@_settle,
+#   slice_labels=opc-engine,opc-mail,
+#   kind=ast,
+#   comment=Settle one replied batch in ONE ("seats","msg") transaction (W2-B P5): each answer line is enqueued in the injected Mail and recorded in seats_batch_replies as answered_enqueued with its item set answered, all committing or rolling back together; a (noted) line settles with no message, (hold) keeps the item without counting an ask, and a genuinely unanswered item is recorded, counted and stalls at MAX_UNANSWERED_REASKS with one inbox-stalled-unanswered notice; an item already settled (a migrated legacy answer, the Desk's) is never sent twice.,
+# ]
+def _settle(seats, role, batch, *, now, log, publisher, **_) -> str | None:
+    """Settle one replied batch in ONE ``("seats", "msg")`` transaction: each answer line is enqueued in the Mail
+    (key ``batch:B0141:item:N:‹digest›``), recorded in ``seats_batch_replies`` as ``answered_enqueued`` and its item
+    set ``answered``, all committing or rolling back together (a crash between the Mail send and the reply row leaves
+    no message, no reply and no item state). A ``(noted)`` line settles with no message, ``(hold)`` keeps its item in
+    the queue without ever counting a failed ask, and a genuinely unanswered item is recorded as ``unanswered``,
+    counted, and stalls at ``MAX_UNANSWERED_REASKS`` with one ``inbox-stalled-unanswered`` notice to the Manager.
+    An item already settled (a migrated legacy answer, the Desk's) is never sent a second time. → what it did."""
+    mail = _require_mail(seats)
+    mail.require_live()
     numbers = batch["items"]
-    doc = queue.read(seats.store, role)
-    items = {n: doc["items"].get(str(n)) or {} for n in numbers}
     lines = batch.get("lines") or []
     hold_all = any(line.get("settle") == "hold" and line.get("item") is None for line in lines)
-    via = batch.get("sender") or "Inbox"
-    sent, failed, noted, answered, busy_waits = [], [], [], set(), []
-    done = dict(batch.get("relays") or {})
-    for line in lines:
-        if line.get("settle"):
-            if line["item"] is not None and line["settle"] == "noted":
-                noted.append(numbers[line["item"] - 1])
-            continue
-        n = numbers[line["item"] - 1] if line["item"] else None
-        words = line["text"] + (f"\n\n{line['adds']}" if line.get("adds") else "")
-        key = f"{line['item'] or 0}:{hashlib.sha1(words.encode('utf-8')).hexdigest()[:12]}"
-        if key in done:
-            if n and done[key].get("rc") == 0:
-                answered.add(n)
-            continue
-        entry = _relay_one(seats, batch, line, items.get(n) or {}, key=f"batch:{batch['id']}:{key}", via=via,
-                           relay=relay)
-        if entry.get("sent") == "busy":
-            if now < _held_until(batch):
-                busy_waits.append((line["target"], entry.get("output") or "busy"))
+    noted_ns = {numbers[line["item"] - 1] for line in lines
+                if line.get("settle") == "noted" and line.get("item")}
+    held_ns = {numbers[line["item"] - 1] for line in lines
+               if line.get("settle") == "hold" and line.get("item")}
+    if hold_all:
+        held_ns = set(numbers)
+    sent, noted = 0, 0
+    left: list[int] = []
+    with seats.store.write(("seats", "msg")) as tx:
+        d = queue._load(lambda sql, args: tx.execute(sql, args).fetchall(), role)
+        before = copy.deepcopy(d)
+        for line in lines:
+            if line.get("settle") or not line.get("item"):
                 continue
-            # past its delivery window: the held line fails, and its item rides the next batch, as any failed line's does
-            entry = {**entry, "sent": "not sent", "rc": entry.get("rc") or 1,
-                     "output": f"held past its delivery window ({policy.window() / 60:g} min from the reply): "
-                               f"{entry.get('output') or 'busy'}"}
-        entry.update(item=n, at=now)
-        log("relayed", batch=batch["id"], **entry)
-        with queue.edit(seats.store, role) as d:
-            d["batches"][batch["id"]].setdefault("relays", {})[key] = entry
-        (sent if entry["rc"] == 0 else failed).append(entry)
-        if entry["rc"] == 0 and n:
-            answered.add(n)
-    if busy_waits:
-        with queue.edit(seats.store, role) as d:
-            d["batches"][batch["id"]]["relay_retry_at"] = now + RETRY_AFTER
-        if not batch.get("relay_retry_at"):
-            log("relay-waits", batch=batch["id"], target=busy_waits[0][0], why=busy_waits[0][1][:300])
-        return f"{batch['id']} relay waits: {busy_waits[0][0]} · {busy_waits[0][1][:120]}"
-    left = []
-    with queue.edit(seats.store, role) as d:
+            n = numbers[line["item"] - 1]
+            item = d["items"].get(str(n)) or {}
+            if item.get("state") not in queue.OPEN:
+                continue   # already settled (a migrated answer, the Desk's): never sent twice
+            recipient = _canonical_recipient(seats, line.get("target"), item)
+            if recipient is None:
+                continue   # no address for this line: it is counted as an unanswered ask below
+            words = line["text"] + (f"\n\n{line['adds']}" if line.get("adds") else "")
+            ans_kind = line.get("kind") or "writes"
+            digest = hashlib.sha256(words.encode("utf-8")).hexdigest()[:12]
+            message = mail.send(key=f"batch:{batch['id']}:item:{n}:{digest}",
+                                kind="ruling" if ans_kind in ("rules", "dan") else "relay", when="now",
+                                sender="role:primary", recipient=recipient, program=item.get("program"),
+                                body=words, authority="dan" if ans_kind == "dan" else "manager",
+                                sender_actor="manager", sender_class="standing_role",
+                                author_kind=_author_kind(ans_kind), delegation_ap=line.get("under"),
+                                wake_landed=False, no_redirect=False, tx=tx)
+            tx.execute("INSERT OR REPLACE INTO seats_batch_replies(batch_id, item_id, reply_state, message_id, "
+                       "answer_kind, settled_at) VALUES (?,?,?,?,?,?)",
+                       (batch["id"], n, "answered_enqueued", message["id"], ans_kind, now))
+            item.update(state="answered", batch=batch["id"], settled_at=now, message_id=message["id"])
+            sent += 1
         for n in numbers:
             item = d["items"].get(str(n))
             if not item or item.get("state") not in queue.OPEN:
                 continue
-            if n in answered:
-                item.update(state="relayed", batch=batch["id"], settled_at=now)
-            elif n in noted:
+            if n in noted_ns:
+                _reply_row(tx, batch["id"], n, "noted", now)
                 item.update(state="noted", batch=batch["id"], settled_at=now)
-            else:
-                item["asked"] = int(item.get("asked") or 0) + (0 if hold_all else 1)
+                noted += 1
+            elif n in held_ns:
+                _reply_row(tx, batch["id"], n, "held", now)
                 left.append(n)
-        d["batches"][batch["id"]].pop("relay_retry_at", None)
+            else:
+                _reply_row(tx, batch["id"], n, "unanswered", now)
+                item["unanswered_asked"] = int(item.get("unanswered_asked") or 0) + 1
+                if item["unanswered_asked"] >= MAX_UNANSWERED_REASKS:
+                    _stall_item(seats, tx, n, item, now)
+                else:
+                    left.append(n)
         d["batches"][batch["id"]].update(state="answered", answered_at=now, left=left)
         if left and not d.get("window"):
             every = policy.window()
             d["window"] = {"opened_at": now, "every": every, "why": f"carried over from {batch['id']}",
                            "due_at": now + every}
-    for n in noted:
+        queue._save(tx, role, before, d)
+    for n in sorted(noted_ns):
         log("noted", batch=batch["id"], n=n)
     # A refused or failed publish raises here: Seats' step report — the keeper's heartbeat, which `oc.sh engine
     # status` prints — carries it, never swallowed; log.jsonl stays the record.
     (publisher or _publish)()
-    unconfirmed = sum(1 for e in sent if e.get("sent") == "unknown")
-    debt = sum(1 for e in sent if e.get("record_debt"))
-    return (f"{batch['id']} settled: {len(sent)} sent, {len(noted)} noted, {len(failed)} failed, "
-            f"{len(left)} still open"
-            + (f", {unconfirmed} handed over unconfirmed (never resent)" if unconfirmed else "")
-            + (f", {debt} delivered with no record (record debt)" if debt else "")
+    return (f"{batch['id']} settled: {sent} answered, {noted} noted, {len(left)} still open"
             + (" (held by the primary)" if hold_all else ""))
 
 
-# @beacon[
-#   id=engine-seats@relay_one,
-#   slice_labels=opc-engine,opc-addressing,
-#   kind=ast,
-#   comment=Relays one Manager batch reply line once: standing role: addresses go through seats.deliver (Door), while program/socket/session targets preserve canonical socket: discriminators and fallback_program when calling oc_inbox_agent.relay_send.,
-# ]
-def _relay_one(seats, batch, line, item, *, key, via, relay) -> dict:
-    """One answer line to its target, once: a standing role's address through seats.deliver (the Door), anything
-    else (a program, a worker's socket) through oc_steer's relay, under the store's once-only key. A standing holder
-    the Door's receipt types busy (``code`` ``SEND_BUSY``, never the detail's words) is held, ``sent: "busy"``, and tried
-    again after RETRY_AFTER until its delivery window, as a target still starting is. The relay's own
-    receipt boundary says what became of it (``_sent``; oc_steer's dispatch and delivery hooks): sent counts as sent
-    whatever became of its record (a failed record is record debt, kept visible on the entry, never a reason to send
-    again); not sent frees the key (the item rides the next batch; one that met the keeper's Workflowy deadline raises
-    WorkflowyUnreachable, and one that met its Claude host bound ClaudeHostUnreachable, so the batch is settled again
-    next pass, the line sent then, once; that bound includes a resumed session's readiness watch that ran out, and a
-    steer or Send the host never got reads not sent, never unknown; a target still starting, a Claude session's
-    launching or initializing, is held like a busy holder, ``sent: "busy"``, and tried again after RETRY_AFTER until
-    its delivery window, ``_held_until``, has passed: then ``_settle`` fails it and its item rides the next batch);
-    unknown keeps the exact message id oc_steer bound
-    before its first write as the key's intent, which the keeper reconciles by that id (the Door's receipt): settled,
-    never sent again. The entry's ``sent`` says which."""
-    target = line["target"]
-    entry = {"target": target, "kind": line["kind"], "under": line.get("under"), "text": line["text"],
-             **({"adds": line["adds"]} if line.get("adds") else {})}
-    hosted = pass_host_mark()
-    resolved = seats.resolve(target)
-    if resolved.kind == "role":
-        import oc_steer
-        voice = oc_steer.voice(None, line["kind"] in ("dan", "rules"), batch.get("number"), line.get("under"),
-                               relay={"number": batch.get("number"), "via": via, "dan": line["kind"] == "dan",
-                                      "under": line.get("under")})
-        label = {k: voice.get(k) for k in ("sender", "under", "reply", "via")}
-        label.update(rules=line["kind"] in ("dan", "rules"), nnn=batch.get("number"), adds=line.get("adds"))
-        try:
-            got = seats.deliver(target, line["text"], label=label, key=key, sender=f"Manager-Session-"
-                                f"{batch.get('number')}", kind="relay")
-        except Unheld as why:
-            return {**entry, "rc": 1, "output": str(why)}
-        ok = got.state in ("delivered", "pending")
-        if got.state == "refused" and got.receipt.code == SEND_BUSY:   # the Door's typed busy holder: held
-            return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect,
-                    "sent": "busy", "output": got.receipt.detail}
-        if got.state == "refused" and host_missed_since(hosted):   # the Door freed its key: nothing went out
-            raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything was "
-                                        "sent: the batch settles next pass", what=f"relay to {target}")
-        if got.state == "refused" and _starting(got.receipt.detail):   # held as a busy holder is, nothing sent
-            return {**entry, "rc": 1, "to": got.session, "redirect": got.resolved.redirect, "sent": "busy",
-                    "output": f"still starting, held for a later pass ({got.receipt.detail})"}
-        return {**entry, "rc": 0 if ok else 1, "to": got.session, "redirect": got.resolved.redirect,
-                "sent": "sent" if ok else "not sent" if got.state == "refused" else "unknown",
-                **({} if ok else {"output": got.receipt.detail})}
-    spec = reply_spec(item) if item else {"target": None, "sid": None, "fallback_program": None}
-    spec_target = spec.get("target")
-    same_target = bool(
-        spec_target
-        and (spec_target == target
-             or (ap_core(spec_target) and ap_core(spec_target) == ap_core(target))
-             or (spec.get("fallback_program") and ap_core(spec["fallback_program"]) == ap_core(target)))
-    )
-    if same_target and spec_target and spec_target.startswith("socket:") and not target.startswith(("socket:", "program:", "session:", "role:")):
-        target = spec_target
-    sid = spec.get("sid") if same_target and not target.startswith("socket:") else None
-    relay_target = target
-    if relay is None and relay_target.startswith("session:") and spec.get("fallback_program") and sid:
-        # oc_inbox_agent.relay_send takes (target, sid); pairing program:[ap:P] + --sid S preserves fallback_program.
-        relay_target = f"program:{spec['fallback_program']}"
-    before = _relayed(seats, key)
-    if before is not None:   # an earlier attempt of this very line: what it came to, never a second send
-        return {**entry, "sid": sid, **before}
-    seen: dict = {}
-
-    def dispatched(info: dict) -> None:   # oc_steer binds the exact native message before its first possible write
-        seen["dispatched"] = info
-        with seats.store.once(key) as act:
-            act.intend({"session": info.get("conversation"), "backend": info.get("backend"),
-                        "message_id": info.get("message_id"), "target": target, "text": line["text"]})
-
-    mark = pass_mark()
-    rc, out = (relay or _relay)(target=relay_target, sid=sid, text=line["text"], kind=line["kind"],
-                                under=line.get("under"), number=batch.get("number"), via=via,
-                                adds=line.get("adds"), on_dispatch=dispatched,
-                                on_delivered=lambda info: seen.setdefault("delivered", info))
-    out = out or ""
-    sent = _sent(rc, out, seen)
-    native = {k: (seen.get("dispatched") or {}).get(k) for k in ("conversation", "message_id")}
-    with seats.store.once(key) as act:
-        if sent == "not sent":
-            if act.intent is not None and act.outcome is None:
-                act.release()   # bound, then refused before anything was written: nothing went out
-            if missed_since(mark):   # it met the keeper's Workflowy deadline: the batch settles again next pass
-                raise WorkflowyUnreachable(f"the relay to {target} could not reach Workflowy: the batch settles "
-                                           "next pass", what=f"relay to {target}")
-            if host_missed_since(hosted):   # it met the pass's Claude host bound (or its readiness watch): likewise
-                raise ClaudeHostUnreachable(f"the relay to {target} met the pass's Claude host bound before anything "
-                                            "was sent: the batch settles next pass", what=f"relay to {target}")
-            if _still_starting(out):   # its target is still starting: held as a busy holder is, never failed
-                return {**entry, "sid": sid, "rc": 1, "sent": "busy",
-                        "output": "still starting, held for a later pass (nothing sent)"}
-            return {**entry, "sid": sid, "rc": rc or 1, "sent": sent, "output": out[-1500:].strip()}
-        if act.intent is None:   # a relay that reported its send without binding its message id first
-            act.intend({"target": target, "text": line["text"]})
-        if sent == "sent" and act.outcome is None:
-            act.done("sent", {"rc": rc, "record": _record_handle(out) or ("failed" if rc else None), **native})
-    got = {**entry, "sid": sid, "rc": 0, "sent": sent, "record": _record_handle(out), **native}
-    if sent == "unknown":   # handed over and never confirmed: its intent keeps the exact id the keeper reconciles
-        got["output"] = (f"handed over as {native.get('message_id')} and never confirmed: reconciled by that id, "
-                         "never sent again")
-    elif rc:   # delivered, and only its record failed: record debt, kept visible, never a reason to send it again
-        got["record_debt"] = out[-600:].strip()
-    return got
+def _require_mail(seats):
+    """The injected Mail every migrated Seats sender uses; never an import of the mailbox in this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
 
 
-def _sent(rc: int, out: str, seen: dict) -> str:
-    """What became of one relay's send, read at oc_steer's own receipt boundary: ``sent`` (its delivery hook fired, it
-    exited 0, or it said the steer WAS delivered and only its record failed), ``not sent`` (it bound no message before
-    its first possible write, or said NOT SENT: nothing was handed over, a steer or Send the host never got
-    (``oc_claude.NotSent``) included) or ``unknown`` (it bound an exact message id, and neither a delivery nor a
-    refusal followed: possibly written)."""
-    if seen.get("delivered") or rc == 0 or DELIVERED in out:
-        return "sent"
-    if not seen.get("dispatched") or "NOT SENT" in out:
-        return "not sent"
-    return "unknown"
+def _live_mail(seats):
+    """The injected Mail once ``require_live()`` has passed, else ``None`` when the mailbox authority is not live yet
+    (``MailNotLive``, recognised by type name so this package never imports ``engine.msg``): the W2-B producers then
+    fail closed, writing neither a Mail row nor any ``seats_*`` state before the cutover."""
+    mail = _require_mail(seats)
+    try:
+        mail.require_live()
+    except Exception as error:  # noqa: BLE001 — the one fail-closed case is MailNotLive; anything else re-raises
+        if type(error).__name__ == "MailNotLive":
+            return None
+        raise
+    return mail
 
 
-def _held_until(batch: dict) -> float:
-    """Until when a replied batch's held relay line (a busy holder, a target still starting) may wait: its delivery
-    window, the delivery table's (``policy.window``, the batch's one window), counted from the reply it relays
-    (``replied_at``; a legacy row without it, from ``created_at``). Past it the line fails and its item rides the next
-    batch, so no held line waits for ever."""
-    return float(batch.get("replied_at") or batch.get("created_at") or 0) + policy.window()
-
-
-def _starting(detail: str | None) -> bool:
-    """A standing role's relay the Door refused because its Claude holder is still starting (oc_steer's gate, `wait`:
-    launching or initializing): nothing was sent, and the line waits like a busy holder's (``RETRY_AFTER``)."""
-    import oc_steer
-    return oc_steer.CLAUDE_STARTING in (detail or "")
-
-
-def _still_starting(out: str) -> bool:
-    """A program's relay that oc_steer did not send because its Claude target is still starting (its STILL_STARTING
-    line, printed only for that gate): the line waits like a busy holder's (``RETRY_AFTER``), never fails."""
-    import oc_steer
-    return oc_steer.STILL_STARTING in (out or "")
-
-
-def _relayed(seats, key: str) -> dict | None:
-    """What an earlier attempt of this line came to, from its once key, never sent again: sent (rc 0), unknown (its
-    exact message id is read through the Door's receipt first: delivered or pending now is sent; still unconfirmed
-    stays unknown, settled and never resent), or None when no attempt holds the key."""
-    with seats.store.once(key) as act:
-        intent, outcome, evidence = act.intent, act.outcome, act.evidence or {}
-    if intent is None:
+def _canonical_recipient(seats, target, item: dict) -> str | None:
+    """The Mail address for one answer line: the line's target, else the item's reply address, else its program.
+    Canonical prefixes are kept; a bare ``[ap:P]`` becomes ``program:[ap:P]`` and a bare declared role becomes
+    ``role:<name>`` (the mailbox's five canonical forms, never a bare AP or a short session id)."""
+    raw = str(target or "").strip()
+    if not raw:
+        raw = str(item.get("reply") or "").strip() or str(item.get("program") or "").strip()
+    if not raw:
         return None
-    if outcome is None and intent.get("message_id"):
-        seats.door.receipt(key)   # the session's own record of that exact id settles it, when it shows it
-        with seats.store.once(key) as act:
-            outcome, evidence = act.outcome, act.evidence or {}
-    if outcome in ("sent", "delivered", "pending"):
-        return {"rc": 0, "sent": "sent", "output": "relayed before", "record": evidence.get("record")}
-    return {"rc": 0, "sent": "unknown", "output": (
-        f"handed over as {intent['message_id']} and never confirmed: reconciled by that id, never sent again"
-        if intent.get("message_id") else "a relay of this line began and its outcome is unknown: never sent again")}
+    low = raw.lower()
+    if low == "manager" or low.startswith(("socket:", "program:", "session:", "role:")):
+        return raw
+    if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", raw):
+        return f"program:{raw}"
+    if raw in getattr(getattr(seats, "roles", None), "roles", {}):
+        return f"role:{raw}"
+    return raw
+
+
+def _author_kind(ans_kind: str) -> str:
+    """The closed ``config/actors.toml`` author kind for one answer kind (``writes`` / ``rules`` / ``dan``)."""
+    return {"dan": "dan", "rules": "relayed_dan"}.get(ans_kind, "agent_steer")
+
+
+def _reply_row(tx, batch_id: str, n: int, reply_state: str, now: float) -> None:
+    """Record one non-Message reply settlement (``noted``, ``held``, ``unanswered``) inside the caller's transaction."""
+    tx.execute("INSERT OR REPLACE INTO seats_batch_replies(batch_id, item_id, reply_state, message_id, answer_kind, "
+               "settled_at) VALUES (?,?,?,?,?,?)", (batch_id, n, reply_state, None, None, now))
+
+
+def _stalled_notice_body(n: int, item: dict) -> str:
+    """The Manager's one stall notice for item ``n``: the question inline (1000 chars, else a 400-char excerpt) and
+    the command that shows it."""
+    text = " ".join(str(item.get("text") or item.get("summary") or "").split())
+    shown = text if len(text) <= 1000 else text[:400] + "…"
+    asked = int(item.get("unanswered_asked") or 0)
+    return (f"Inbox item 📥{n} from {item.get('sender') or '?'} has gone unanswered {asked} times and is now "
+            f"STALLED: it stays in the inbox queue, never aged out, until it is dismissed or requeued.\n\n{shown}\n\n"
+            f"Show it: oc.sh inbox_agent show {n}. Dismiss it: oc.sh inbox_agent dismiss {n} --reason …; requeue it: "
+            f"oc.sh inbox_agent requeue {n}.")
+
+
+def _stall_item(seats, tx, n: int, item: dict, now: float) -> None:
+    """Stall one genuinely unanswered item inside the caller's ``("seats", "msg")`` transaction and enqueue its ONE
+    ``inbox-stalled-unanswered:<n>`` notice through the injected Mail."""
+    mail = _require_mail(seats)
+    mail.require_live()   # W2-B WO-5: a direct caller's transaction rolls back; nothing stalls pre-cutover
+    item.update(state="stalled_unanswered", stalled_at=now, cleared_at=None)
+    mail.send(key=f"inbox-stalled-unanswered:{n}", kind="notice", when="now",
+              sender="role:inbox", recipient="manager", program=item.get("program"),
+              body=_stalled_notice_body(n, item), authority="system", sender_actor="inbox",
+              sender_class="standing_role", author_kind="system_notice", wake_landed=False, tx=tx)
+
+
+def _migrate_open_cohort(seats, role: str, now: float) -> list[str]:
+    """Migrate the pre-W2-B open cohort once: an item from before this build carries no ``unanswered_asked``. A saved
+    Manager answer in a legacy failed relay entry (``batch.get("relays")``, ``sent != "sent"``) is enqueued once as
+    ``batch-migrate:<batch>:item:<n>:‹digest›`` and settles the item ``answered`` in one ``("seats", "msg")``
+    transaction; an item with no saved answer gets ``unanswered_asked = 0``, so its old ``asked`` count never stalls
+    it prematurely. → what it did."""
+    doc = queue.read(seats.store, role)
+    legacy = sorted(int(i["n"]) for i in (doc.get("items") or {}).values()
+                    if i.get("state") in queue.OPEN and "unanswered_asked" not in i)
+    if not legacy:
+        return []
+    batches = sorted((doc.get("batches") or {}).values(),
+                     key=lambda b: (b.get("created_at") or 0, str(b.get("id") or "")), reverse=True)
+    did: list[str] = []
+    for n in legacy:
+        found = None
+        for b in batches:
+            for entry in (b.get("relays") or {}).values():
+                if (isinstance(entry, dict) and entry.get("item") == n and str(entry.get("text") or "").strip()
+                        and entry.get("sent") != "sent"):
+                    found = (b, entry)
+                    break
+            if found is not None:
+                break
+        item = doc.get("items", {}).get(str(n)) or {}
+        recipient = _canonical_recipient(seats, (found[1].get("target") if found else None), item)
+        if found is None or recipient is None:
+            with queue.edit(seats.store, role) as d:
+                if (cur := (d.get("items") or {}).get(str(n))) is not None:
+                    cur["unanswered_asked"] = 0
+            did.append(f"📥{n}: legacy failure count reset to 0"
+                       + ("" if found is None else " (its saved answer has no address)"))
+            continue
+        b, entry = found
+        bid, text = b["id"], entry["text"]
+        kind = entry.get("kind") or "writes"
+        answer_kind = kind if kind in ("writes", "rules", "dan") else "writes"
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        mail = _require_mail(seats)
+        mail.require_live()
+        with seats.store.write(("seats", "msg")) as tx:
+            message = mail.send(key=f"batch-migrate:{bid}:item:{n}:{digest}",
+                                kind="ruling" if answer_kind in ("rules", "dan") else "relay", when="now",
+                                sender="role:primary", recipient=recipient, program=item.get("program"),
+                                body=text, authority="dan" if answer_kind == "dan" else "manager",
+                                sender_actor="manager", sender_class="standing_role",
+                                author_kind=_author_kind(answer_kind), wake_landed=False, no_redirect=False, tx=tx)
+            tx.execute("INSERT OR IGNORE INTO seats_batch_replies(batch_id, item_id, reply_state, message_id, "
+                       "answer_kind, settled_at) VALUES (?,?,?,?,?,?)",
+                       (bid, n, "answered_enqueued", message["id"], answer_kind, now))
+            d = queue._load(lambda sql, args: tx.execute(sql, args).fetchall(), role)
+            before = copy.deepcopy(d)
+            d["items"][str(n)].update(state="answered", batch=bid, settled_at=now, unanswered_asked=0,
+                                      message_id=message["id"])
+            queue._save(tx, role, before, d)
+        did.append(f"📥{n}: saved answer from {bid} enqueued as M-{message['id']}")
+    return did
+
+
+# @beacon[
+#   id=engine-seats@on_mail_returned,
+#   slice_labels=opc-mail,opc-engine,
+#   kind=ast,
+#   comment=The Seats return mirror P1 discovers by runtime getattr (Mail.settle's mirror_fn with extra_modules ("seats",), ZERO engine.msg import): inside the caller's open ("msg","seats") transaction it flips the batch reply row whose message_id is the returned message to delivery_returned and inserts ONE idempotent batch-delivery-returned:M-<id> notice to role:primary carrying the batch and item ids, the lost recipient, NOT_LIVE (and the Mail's why), the answer inline (1000 chars, else a 400-char excerpt) and the oc.sh room mail command; a message that is no batch reply changes nothing and a repeated return is a no-op.,
+# ]
+def on_mail_returned(tx, msg: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> None:
+    """Mail.settle's return mirror for one batch reply (P1's runtime getattr), inside the caller's transaction."""
+    rows = tx.execute("SELECT batch_id, item_id FROM seats_batch_replies WHERE message_id = ?", (msg["id"],)).fetchall()
+    if not rows:
+        return   # not a batch reply: nothing to mirror
+    tx.execute("UPDATE seats_batch_replies SET reply_state = 'delivery_returned' WHERE message_id = ?", (msg["id"],))
+    body = str(msg.get("body") or "")
+    shown = body if len(body) <= 1000 else body[:400] + "…"
+    why = _tail(msg.get("why"), 200)
+    for row in rows:
+        bid, item_id = row["batch_id"], int(row["item_id"])
+        notice_body = (f"Batch {bid} item {item_id}: the reply M-{msg['id']} could not be delivered — its recipient "
+                       f"{msg.get('recipient')} is NOT_LIVE{': ' + why if why else ''}. The Manager's answer is kept "
+                       f"here; re-send it with `oc.sh room mail M-{msg['id']} --body`.\n\n{shown}")
+        notice_key = f"batch-delivery-returned:{msg['id']}"
+        notice_sha = hashlib.sha256(notice_body.encode("utf-8")).hexdigest()
+        ts = float(msg.get("settled_at") or msg.get("updated_at") or time.time())
+        tx.execute(
+            'INSERT OR IGNORE INTO msg_messages('
+            'key, kind, sender, authority, sender_actor, sender_class, author_kind, '
+            'recipient, program, "when", body, body_sha, wake_landed, no_redirect, '
+            'state, created_at, due_at'
+            ") VALUES (?, 'notice', 'engine', 'system', 'engine', 'system', 'system_notice', "
+            "'role:primary', ?, 'now', ?, ?, 0, 0, 'pending', ?, ?)",
+            (notice_key, msg.get("program"), notice_body, notice_sha, ts, ts),
+        )
 
 
 # ---------------------------------------------------------------------------------------------- the world
 
 def _number(title: str | None) -> str | None:
     m = re.search(r"Manager-Session-(\d{3,4}(?:-[a-z])?)", str(title or ""))
-    return m.group(1) if m else None
-
-
-def _record_handle(output: str) -> str | None:
-    m = re.search(r"📨 recorded under .*? → (\[ap:[A-Z0-9]+\])", output or "")
     return m.group(1) if m else None
 
 
@@ -1938,10 +2005,6 @@ def _reader(conversation: str, message_id: str) -> tuple[str, str]:
     import oc_inbox_agent
     return oc_inbox_agent.wait_reply(conversation, message_id, deadline=time.monotonic())
 
-
-def _relay(**line) -> tuple[int, str]:
-    import oc_inbox_agent
-    return oc_inbox_agent.relay_send(**line)
 
 
 def _desk_off(spawn) -> bool:

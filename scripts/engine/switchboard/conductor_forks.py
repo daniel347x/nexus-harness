@@ -39,7 +39,7 @@ What a caller learns:
   its entry, every launched attempt with its paid-call join or gap, and the call-id union, on a base fallback too.
 
 What it keeps out: no private database, queue, poller, timer or starter. The store is the engine's (``sb_actions``
-evidence and the watch body), the queue is the one digest (``digest.add`` with a ``fork:ID:delta`` key), every wake is
+evidence and the watch body), the queue is the one mailbox (a ``with_next`` note with a ``fork:ID:delta`` key), every wake is
 U2's ``_resume_notice`` through the Door, every start is U1's executor, and the fork itself is P2's door. A model never
 chooses here: the fork reads and judges; this module carries its page.
 """
@@ -56,7 +56,7 @@ import uuid
 from pathlib import Path
 
 from ..store import Store
-from . import actions, digest, return_actions, watches
+from . import actions, digest, return_actions, return_lanes, watches
 
 KIND = "fork_return"
 WAKES = ("none", "halt", "manager", "dan", "unit", "wave")
@@ -1129,7 +1129,7 @@ class ForkLane:
         line = (f"Conductor fork page {control.get('page')} (action {row['id']}, attempt {control.get('attempt')}) "
                 f"handled {ids}: {control.get('decided')} U1 {ref.get('outcome')} under {ref.get('operation')}; "
                 f"started {', '.join(ev.get('started') or []) or 'nothing'}; wake {control.get('wake')}.")
-        return digest.add(self.store, row["program"], line, key=f"fork:{row['id']}:delta")
+        return return_lanes._queue_note(self.sb, row["program"], line, key=f"fork:{row['id']}:delta")
 
     def _phase_settle(self, row, act) -> tuple:
         """Release handling serialization after the page and its episodes settle, not after wake delivery."""

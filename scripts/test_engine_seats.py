@@ -262,6 +262,7 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     store = Store.open()
     backend = FakeBackend()
     s = Seats(store, door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
 
     archivist = s.roles.role("archivist")
     assert (archivist.how, archivist.title, archivist.grace) == ("held", "Archivist", 1800.0)
@@ -275,8 +276,8 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     assert s.holder("archivist") == second.tenure
     assert s.holds("archivist", A).refusal == "You are retired: Archivist-002 holds the archivist; end your turn."
     assert s.holder("inbox") is None   # the other roles are untouched by it
-    assert [m["session"] for m in backend.sent] == [A]   # the stand-down line, the one message a retired holder gets
-    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Archivist-002")
+    said, = told(s)                                      # the stand-down line: one committed Mail notice, never native
+    assert said[0] == f"session:{A}" and said[1].startswith("You are retired: Archivist-002")
 
     got = s.deliver("role:archivist", "Run one pass over the archive.", label="Seat allocator", key="arch:1")
     assert (got.state, got.session, got.resolved.redirect) == ("delivered", B, None)
@@ -284,7 +285,7 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     assert old_page.session == B and old_page.resolved.redirect.startswith(
         "[ap:ARCH01] is Archivist-001's page (handed over ") and old_page.resolved.redirect.endswith(
         "UTC); delivered to the archivist, Archivist-002.")
-    assert [m["session"] for m in backend.sent] == [A, B, B]
+    assert [m["session"] for m in backend.sent] == [B, B]       # the two role deliveries; the tell is a Mail row
 
     engine = SCRIPTS / "engine"
     assert [str(p) for p in engine.rglob("*.py") if "archivist" in p.read_text(encoding="utf-8").lower()] == []
@@ -298,9 +299,25 @@ class FakeBackend:
     def __init__(self, backend: str = "claude"):
         self.backend = backend
         self.ids = iter(range(1, 10_000))
-        self.sent: list[dict] = []
+        self.native: list[dict] = []     # what the Door actually sent on its own path
+        self.store = None                # a store makes .sent include the mailbox rows (W2-B)
         self.busy: set[str] = set()      # sessions mid-turn: an idle send to one is refused
         self.on_send = None
+
+    @property
+    def sent(self) -> list[dict]:
+        """What was sent, in the Door's old shape: the committed Mail rows first (when a store is attached), then
+        the native sends ``Seats.deliver``/``address.deliver`` still make. ``role:primary`` reads as the primary."""
+        rows = []
+        if self.store is not None:
+            for r in self.store.read("SELECT * FROM msg_messages ORDER BY id"):
+                recipient = str(r["recipient"])
+                who = recipient.removeprefix("session:")
+                rows.append({"id": r["id"], "session": who, "message": r["body"], "message_id": f"M-{r['id']}",
+                             "when": r["when"],
+                             "recipient": recipient, "kind": r["kind"], "state": r["state"],
+                             "author_kind": r["author_kind"], "delegation_ap": r["delegation_ap"]})
+        return rows + self.native
 
     def mint(self) -> str:
         return f"m{next(self.ids)}"
@@ -310,11 +327,11 @@ class FakeBackend:
             return Native("refused", "busy: its own turn is open")
         if self.on_send:
             self.on_send(session, message)
-        self.sent.append({"session": session, "message": message, "message_id": message_id, "when": when})
+        self.native.append({"session": session, "message": message, "message_id": message_id, "when": when})
         return Native("delivered", "fake delivered", message)
 
     def look(self, session, message_id):
-        hit = next((m for m in self.sent if m["message_id"] == message_id), None)
+        hit = next((m for m in self.native if m["message_id"] == message_id), None)
         return Native("delivered", "fake delivered", hit["message"]) if hit else None
 
 
@@ -348,10 +365,39 @@ class FakeStarter:
         return self.sessions.pop(0)
 
 
+def live_mail(store, s):
+    """The mailbox a Seats under test sends through (W2-B): a live cutover row, and the Desk and Seats mirrors read
+    at run time exactly as the keeper reads them (A1). Without it every migrated sender fails closed (exit 75) or
+    raises ``Seats.mail is not wired``."""
+    from engine import desk as engine_desk
+    from engine.msg import Mail
+    from engine.seats import batch as seats_batch
+    Mail.ensure(store)
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    mail = Mail(store, s, door=s.door,
+                desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                return_mirror=getattr(seats_batch, "on_mail_returned", None))
+    s.mail = mail
+    return mail
+
+
+def mails(s):
+    """Every message the migrated senders committed, oldest first (W2-B's replacement for ``backend.sent``)."""
+    return s.store.read("SELECT * FROM msg_messages ORDER BY id")
+
+
+def told(s):
+    """The committed notice bodies and their recipients, as the Door would have been handed them."""
+    return [(str(r["recipient"]), r["body"]) for r in mails(s) if r["kind"] == "notice"]
+
+
 def wired(roles=None) -> tuple[Seats, FakeBackend]:
     store = Store.memory()
     backend = FakeBackend()
-    return Seats(store, roles or load(), door=Door(store, {"claude": backend, "opencode": backend})), backend
+    s = Seats(store, roles or load(), door=Door(store, {"claude": backend, "opencode": backend}))
+    live_mail(store, s)
+    return s, backend
 
 
 def test_a_prepared_handover_picks_the_seat_writes_the_page_from_the_template_starts_it_and_tells_the_predecessor():
@@ -367,9 +413,9 @@ def test_a_prepared_handover_picks_the_seat_writes_the_page_from_the_template_st
                            "Your predecessor: Inbox-001 (page [ap:R4DHI2]).")
     assert page.endswith("## From your predecessor\n\nTwo items wait; B0141 is out.")
     assert s.holder("inbox").session == B and done.predecessor.session == A
-    assert [m["session"] for m in backend.sent] == [A]
-    assert backend.sent[0]["message"].startswith("Standing seats writes: You are retired: Inbox-002 holds the inbox. "
-                                                "End your turn.")
+    said, = told(s)
+    assert said[0] == f"session:{A}"
+    assert said[1].startswith("You are retired: Inbox-002 holds the inbox. End your turn.")
     assert s.holds("inbox", A).refusal == "You are retired: Inbox-002 holds the inbox; end your turn."
     named = s.hand_over("inbox", starter=FakeStarter(C), agent="quick-named-seat")
     assert (named.title, named.agent, named.pick) == ("Inbox-003", "quick-named-seat", "named")
@@ -380,7 +426,7 @@ def test_a_failed_start_changes_nothing_and_tells_no_one():
     s.hand_over("allocator", to=A, page="[ap:K6O3E8]")
     with pytest.raises(RuntimeError, match="nothing was registered"):
         s.hand_over("allocator", starter=FakeStarter(B, fail=True))
-    assert s.holder("allocator").session == A and backend.sent == []
+    assert s.holder("allocator").session == A and backend.sent == [] and mails(s) == []
 
 
 def test_a_handover_that_lost_a_race_names_the_session_it_started():
@@ -404,8 +450,8 @@ def test_a_stand_down_ends_the_tenure_tells_the_holder_and_the_role_reads_stoppe
     s.hand_over("allocator", to=A)
     ended = s.stand_down("allocator")
     assert (ended.ending, s.holder("allocator")) == ("stood_down", None)
-    assert backend.sent[-1]["message"].startswith("Standing seats writes: You are stood down: nobody holds the "
-                                                  "allocator now.")
+    said, = told(s)
+    assert said[1].startswith("You are stood down: nobody holds the allocator now.")
     plant_heartbeat(s.store, at=time.time())
     assert s.health("allocator").state == "stopped" and "stood down" in s.health("allocator").reason
     with pytest.raises(ValueError, match="nothing to stand down"):
@@ -427,7 +473,8 @@ def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_na
     assert s.resolve("[ap:K6O3E8]").redirect is None             # the holder's own page: no redirection line
     assert s.resolve("[ap:PROG01]").kind == "program"            # not a role's page: oc_steer relays it
     assert s.resolve("program:[ap:PROG01]").target == "[ap:PROG01]"
-    assert [m["session"] for m in backend.sent] == [A, B]        # A: only its stand-down line
+    assert [m["session"] for m in backend.sent] == [B]            # A's stand-down line is one Mail notice
+    assert [r[0] for r in told(s)] == [f"session:{A}"]
 
 
 def test_an_exact_antigravity_uuid_names_its_tenure_and_redirects_after_handover():
@@ -656,3 +703,73 @@ def test_a_mid_flight_handover_whose_successor_send_the_guard_cancels_names_the_
     assert s.door.receipt("race@2") is None              # the cancelled successor intent wrote no row
     again = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="again")
     assert (again.session, again.state) == (B, "delivered") and [m["session"] for m in backend.sent] == [A, B]
+
+
+# ------------------------------------------------------------------ W2-B Chain 1 · WO-5 across the resident producers
+
+def pre_cutover(store):
+    """The W2-C Step 4 restart window: the Mail is wired and the authority reads (0, 'pre_cutover')."""
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=0, text_value='pre_cutover' WHERE key='cutover_state'")
+
+
+def state_before(seats):
+    """Everything the pre-cutover producers must leave exactly as they found it."""
+    from engine.seats import health
+    health.coverage(seats.store)   # the coverage table is created on first use, so open it before the snapshot
+    doc = role_queue.read(seats.store, "inbox")
+    return {
+        "messages": [dict(r) for r in seats.store.read("SELECT * FROM msg_messages ORDER BY id")],
+        "duties": [dict(r) for r in seats.store.read("SELECT * FROM seats_duties ORDER BY role, duty")],
+        "coverage": [dict(r) for r in seats.store.read("SELECT * FROM seats_coverage ORDER BY role")],
+        "items": [dict(r) for r in seats.store.read("SELECT * FROM seats_items ORDER BY role, n")],
+        "queue": doc,
+        "replies": [dict(r) for r in seats.store.read("SELECT * FROM seats_batch_replies ORDER BY batch_id, item_id")],
+    }
+
+
+def test_wo5_clock_health_handover_recover_fail_closed_pre_cutover():
+    """W2-B WO-5 (F1's Seats half): before the cutover every resident producer — the clock's arrival retry and wake,
+    the coverage notice, a handover's tell, a recovery's now and later — calls require_live() first, so it writes no
+    Mail row and moves no duty, coverage, queue or item state, and Seats.step raises nothing into its report."""
+    from engine.seats import clock, handover, health, recover
+
+    T0 = 1_000_000.0
+    s, backend = wired()
+    s.hand_over("inbox", to=A, page="[ap:INBOXA]", tell=False, now=T0)
+    s.hand_over("primary", to=C, title="Manager-Session-341", ending="adopted", tell=False, now=T0)
+    s.hand_over("allocator", to=B, tell=False, now=T0)
+    pre_cutover(s.store)
+    retry = {"retry_at": T0, "body": "The item that hit a busy holder."}
+    n = role_queue.admit(s.store, "inbox", {"state": "new", "sender": "[ap:PROG01]", "text": "Finished.",
+                                            "summary": "Finished.", "unanswered_asked": 0,
+                                            "arrival_retry": retry}, now=T0)
+    held = role_queue.admit(s.store, "inbox", {"state": "held", "sender": "[ap:PROG02]", "text": "Two pages wait.",
+                                               "summary": "Two pages wait.", "unanswered_asked": 0}, now=T0)
+    with role_queue.edit(s.store, "inbox") as doc:
+        doc["window"] = {"opened_at": T0, "every": 900, "why": "test", "due_at": T0}
+    before = state_before(s)
+
+    assert clock.retry_arrivals(s, "inbox", now=T0 + 1) is None        # the arrival retry is untouched
+    assert clock._send(s, "inbox", "batch", s.holder("inbox"), "inbox:batch@x", "The batch is due.",
+                       now=T0 + 2, woken=True) == "inbox:batch: waits: Mail cutover_state is not live"
+    tenure = s.holder("inbox")
+    assert handover._tell(s, tenure, "You are retired. End your turn.", key="inbox:retired:1").startswith("not told:")
+    assert recover._now(s, "inbox", "It died.", tenure, "no heartbeat").startswith("not told:")
+    assert recover._later(s, "One line for the primary.", T0 + 3).startswith("not told:")
+    assert state_before(s) == before           # not one Mail row, duty, item or queue field moved
+    assert not [m for m in mails(s) if str(m["key"]).startswith("inbox:arrive:")]
+
+    did = health.coverage_step(s, now=T0 + 4)  # the revision is recorded and stays owed, the notice waits
+    assert did and "coverage revision" in did and "coverage notice" not in did
+    row, = s.store.read("SELECT * FROM seats_coverage WHERE role='watch'")
+    assert (row["owed"], row["told"], row["acknowledged_by"]) == (1, "{}", None)
+    assert mails(s) == []
+
+    plant_heartbeat(s.store, at=T0 + 60)       # the keeper's own pass: the wake and the batch are both due
+    clock.record_done(s.store, "allocator", "wake", next_at=T0 + 60, now=T0)
+    report = s.step(T0 + 61)
+    assert report["errors"] == []
+    assert mails(s) == []
+    assert any("waits: Mail cutover_state is not live" in line for line in report["did"])
+    assert role_queue.read(s.store, "inbox")["items"][str(n)]["arrival_retry"] == retry

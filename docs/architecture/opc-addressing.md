@@ -1,7 +1,7 @@
 # Addressing, 3-backend holder liveness, and launcher paths
 
 **Status:** Current architecture (promoted from `docs/architecture/opc-addressing-after.md` on final Unit U06 behavioral leg `U06-L3`; contract `UnitSpec · U06 addresses, never instances · rev 4 · LOCKED`, `[ap:C7MJ6Y]`, cleared by Takeoff Tower `[ap:Q6SMR7]` and Landing Tower `[ap:5LCTIQ]`).
-**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`, `opc-room-api`).
+**Beacon tag:** `opc-addressing` (with `opc-engine`, `opc-engage`, `opc-program-core`, `opc-seat-lifecycle`, `opc-desk-delivery`, `opc-runtime-code`, `opc-room-api`, `opc-mail`).
 **Explicit seam (outside U06, never duplicated):** deferred sends as durable rows, obligation carryover across seal/handover (Case 2 `FYTPUR → X0TAAY`), fenced late rulings/deploy versions, and Docket's 3-runtime coverage belong to Docket (`[ap:T10QLX]`, `[ap:3X5TLR]`). Docket calls this engine's unified resolver and Meta liveness layer; no third resolver exists.
 
 ---
@@ -33,10 +33,10 @@ flowchart TD
     end
 
     subgraph CALLERS["Every Caller Enters One Seam"]
-        STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True);<br/>revalidates after --queue wait before first native write; no --sid override remedies"]
-        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) + revalidates after --when-idle wait<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
-        DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch"]
-        SB["Switchboard._resolve + _wake + _deferred_wakes (index_only=True, SQLite only — zero hot-loop I/O)<br/>thin delegate to address.resolve; wake inserts keep immutable evidence.wake (text+prepared) across deferred->intended;<br/>ResolveStatus.UNKNOWN writes sb_actions state='deferred' (zero Door intent); step()._deferred_wakes drains<br/>state IN ('deferred','intended') with evidence.wake and zero engine_once row, using CAS wake_claim PID+ticks witness<br/>(return_actions._witness/claimant_alive) so live overlapping drains yield, dead crashes recover, and uncertain Door rows stay query-only"]
+        STEER["oc_steer.run (oc.sh steer)<br/>positional manager/role:primary/role:inbox -> run_manager (policy.py);<br/>non-Manager targets -> Seats.resolve(..., meta, fresh=True) then _enqueue_target.<br/>W2-B: every target commits ONE Mail row (Mail.send; when='now' default, --queue/--when idle = 'idle')<br/>behind Mail.require_live() (exit 75 before the cutover flip); ZERO native send, zero CLI queue loop"]
+        ASK["oc_ask.ask -> oc_ask.resolve (oc.sh ask)<br/>--wait-on bypasses resolve (exact receipt sid+mid);<br/>fresh ask uses Seats.resolve(..., meta, fresh=True) then Mail.send(kind='ask', when='now') behind require_live;<br/>answer is Mail.answer(M) or the own-turn boundary, first settlement wins, QA in msg_records;<br/>send_claude/send_agy/send_opencode, ask_dir and ledger_save are retired<br/>(Case 1 CLOSED: raw cc- or session:cc- of retired Allocator-127 redirects visibly)"]
+        DESK["oc_desk.target_of -> steer_argv<br/>accepts socket:[ap:S] and offered role:allocator; carries fallback_program<br/>NO --sid --force branch.<br/>W2-B: desk rule/finish commit their Desk rows + msg_messages (kind='ruling') in ONE ('desk','msg') tx;<br/>delivery reads engine.desk.{message_key,delivery_valid,project_delivery_state,mirror_mail};<br/>DeliverySeam, cmd_deliver and desk-wakes/*.sh retired (--when idle opt-in; oc.sh desk wake --at)"]
+        SB["Switchboard._resolve + an INJECTED mail.send wake (zero engine.msg import here, Guard 2) + Watches.step;<br/>_deferred_wakes and the Digest writes are retired; sb_unsettled_episodes carries a durable idle-unsettled<br/>escalation (QUIET_GRACE 600 s, +1800 s Conductor notice in ('sb','msg'), +3600 s or absent holder -> Manager)"]
         DOCK["Docket [ap:T10QLX] (EXTERNAL SEAM)<br/>owns durable deferred rows + seal/handover transfer (Case 2)<br/>calls Seats.resolve + Meta at execution time"]
         ROOM["Room.resolve / holder / program (W1-A branch)<br/>oc.sh room: read-only facade over existing owners<br/>uniform coverage, as_of and stale reasons; UNKNOWN exits 5"]
     end
@@ -47,7 +47,7 @@ flowchart TD
 
     subgraph DEL["Policy Gate & Once-Only Delivery"]
         POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only);<br/>Seats.deliver continues refusing literal manager"]
-        DOOR["engine/door.py (Door.send / receipt / settle)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery"]
+        DOOR["engine/door.py (Door.send / receipt / settle)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-B exact A4 remainder: address.deliver's two sends + the retained non-message actions.wake (actions.py:161),<br/>and Seats.deliver DEFINED with zero callers; deleting either is W2-C, not W2-B"]
     end
 
     M_LINE --> ASK
@@ -67,6 +67,29 @@ flowchart TD
     RES -->|"manager ingress"| POL --> DOOR
     RES -->|"role / program / socket / live session"| DOOR
 ```
+
+### W2-B batch reply separation & live-producer Mail cutover (fail-closed until W2-C)
+
+```mermaid
+flowchart LR
+    MGR["Manager Batch Reply<br/>room batch settle / batch._settle<br/>(atomic offer_wrapper.py exit.json)"]
+    TX_ENQ["ONE Store.write(('seats','msg')) tx<br/>OUTBOX_WRITES + injected mail.send(..., tx=tx)"]
+    SBR["seats_batch_replies<br/>(batch_id, item_id) + idx(message_id)<br/>reply_state='answered_enqueued'"]
+    ITEM_A["seats_items[n]<br/>state='answered' (exits queue.OPEN forever)"]
+    ITEM_U["seats_items[n] (unanswered, message_id IS NULL)<br/>unanswered_asked += 1 (held=0)<br/>cap MAX_UNANSWERED_REASKS=3 → stalled_unanswered<br/>(queue.RETAIN_UNTIL_CLEARED until dismiss/requeue)"]
+    MSG["msg_messages (M)<br/>key=batch:B:item:n:hash · program=[ap:P]<br/>(W2-A 30d body / 90d row retention)"]
+    MW["MailWorker + Mail.step (5 s)"]
+    LIVE["LIVE / SEND_BUSY retry<br/>or LANDED program→Conductor<br/>or pending(waiting_for='no_live_holder')"]
+    RET["Standalone NOT_LIVE → Mail.settle<br/>extra_modules=('seats',), mirror_fn=batch.on_mail_returned<br/>1 ('msg','seats') tx: returned + delivery_returned<br/>+ 1 notice (inline answer + room mail M --body within 30d)"]
+    MGR -->|"parsed answer line"| TX_ENQ
+    MGR -->|"genuinely no answer line"| ITEM_U
+    TX_ENQ --> SBR & ITEM_A & MSG
+    MSG --> MW
+    MW -->|"program-owned or live"| LIVE
+    MW -->|"standalone landed"| RET
+```
+
+Every live producer now commits one message row in the same transaction as its own state; `MailWorker` is the only native sender, and the cutover row `msg_counters.cutover_state` keeps every migrated sender fail-closed (`exit 75`) until W2-C flips it. A Manager's batch reply and its item's answer are separated: an answer line enqueues once (never a second batch), a genuinely answerless reply counts once toward `MAX_UNANSWERED_REASKS` and then stalls for a human.
 
 ---
 
@@ -194,6 +217,7 @@ flowchart LR
 | `oc_view_answer.read_conversation` hard `AnswerError("unavailable")` Antigravity stub & `oc_view_run._members_now` 2-backend split (U06-L5) | `oc_claude_view.agy_messages` (wrapping real errors) & 3-backend `oc_agy.select` + `_agy_card_status` |
 | 2-backend (`cc-` else OpenCode) message routing in `oc_claude_view.conversation`, `oc_view_story._native_messages` / `_round_lead_in`, `oc_view.history` / `run_selected` (`rc=0` on failed `--sid`), `oc_view_reports.report_messages`, `oc_peek._after_steer`, and `oc_search.messages` (U06-L5) | Shared `oc_agy` + `oc_claude_view` stored `events` v2 adapter (`antigravity:` History keying, lazy `tool_step`, honest non-zero `--sid` errors); `oc_common.resolve_session_id` refusal kept for OpenCode-only callers |
 | `oc_agy.info` silent `(SeatError, OSError)` swallow on `--tail > 0` (U06-L5) | `turn_reply` + backward-paged `events_tail_until` wake-up/fallback with explicit `(tail unavailable: <reason>)` |
+| W2-B's queue, ledger and delivery owners: `DeliverySeam` (+ `engine/desk/delivery.py`), `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery`, `oc_steer.claude_queue`/`agy_queue`/`dispatch_hook`/`resolve_conductor`, `oc_ask.ask_dir`/`ledger_save`/`send_claude`/`send_agy`/`send_opencode`/`busy_refusal`, `Switchboard._deferred_wakes`, the `Digest` writers, `oc_switchboard._claims_authority`, `doorbells/*.json`, `desk-wakes/*.sh`, `seats.batch._held_until`/`relay_retry_at`/`_relay_one`, `oc_inbox_agent.relay_send`, `oc_strands.Ledger`/`OpenCode.send` | one durable `msg_messages` row per send (`Mail.send` behind `Mail.require_live()`), `MailWorker` as the only native sender, `sb_watches` for doorbell waits and Switchboard wakes, `engine.desk.mirror_mail` + `batch.on_mail_returned` for the Desk and Seats mirrors, `msg_records` for a question's Q&A, and the 7-pair `OUTBOX_WRITES` outbox — all fail-closed behind `msg_counters.cutover_state` until W2-C |
 
 ---
 
@@ -250,7 +274,7 @@ flowchart LR
 | Surface | On `main` | Owner of what remains |
 | --- | --- | --- |
 | `engage`, NOW view, `view --running` | Meta's 3-backend reading (U06-L1 `31d91b4d`); Neon-only programs listed | none |
-| Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max` | none |
+| Sends and held sends across a handover | resolved at delivery; a hold re-resolves after every hold, and admits with no hold since its last resolution (Desk-408, U06-L2 `2db1fca7`; `agy_queue` reuses a still-fresh resolution since `5e7a6cd7`); a cross-backend handover re-enters with the remaining `--max`. **W2-B** retires both queue owners: a held send is one `Mail.send(when='idle')` row and `MailWorker` performs the native send and its retry, re-resolving the address at the send | none |
 | `peek`, `search`, boom message readers, telemetry context growth, `seat info` turns | **shipped 3-backend by U06-L5 (`7a2aa4b5`)** on stored host `events` v2 (`oc_agy` + `oc_claude_view`); `oc_common.resolve_session_id` intentionally keeps its OpenCode-only `agy-` safety refusal | none (shipped) |
 | A held send to a Neon holder in a background wait | qualified idle-turn waits admit through `may_send` with `NEON_BG_PROMPT_SUPPORTED = True`, consumed inputs and background work, even while an RPC keeps the episode open; wake/retry/readiness/currency still gate admission | current multi-RPC send path and CF-32 reply bounds; see `opc-session-lifecycle.md`, *Send admission* |
 | A completed model turn whose Stop hook was omitted | own turn stays running after planner completion / `PostInvocation`, so `may_send` refuses `own_turn`; a later final reply without Stop may mark unknown, never idle | `Runtime.hook` remains the only hook that sets own-turn idle; no secondary completion transition exists |
@@ -263,7 +287,7 @@ flowchart LR
 Sources: `scripts/engine/room.py`; `scripts/engine/meta/__init__.py`; `scripts/oc_meta.py`;
 `scripts/claude_headless/observer_recovery.py`; `scripts/claude_headless/conductor_notice.py`;
 `scripts/oc_engage.py:conductor_card,build_card`; `scripts/oc_view_now.py:window_inventory,program_sessions,agy_inventory,program_rows,newest_messages`;
-`scripts/oc_running.py:collect_running`; `scripts/oc_preflight.py`; `scripts/oc_steer.py:run,agy_queue,claude_queue`;
+`scripts/oc_running.py:collect_running`; `scripts/oc_preflight.py`; `scripts/oc_steer.py:run,run_manager,run_note,_enqueue_target` (`agy_queue`/`claude_queue` retired onto `Mail`/`MailWorker` by W2-B);
 `scripts/seat_turn.py:_room_turn,read_state,follow`; `scripts/oc_standing.py:read_session`;
 `scripts/oc_agy.py:events_tail_until,turn_reply,info`; `scripts/oc_claude_view.py:conversation,agy_messages`;
 `scripts/oc_common.py:resolve_session_id,children_of`; `scripts/oc_peek.py:select_sessions,_after_steer`;

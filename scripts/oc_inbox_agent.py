@@ -152,7 +152,19 @@ def seats():
     key = str(default_path())
     with _SEATS_LOCK:
         if key not in _SEATS:
-            _SEATS[key] = Seats.open()
+            s = Seats.open()
+            # W2-B P8: the shared Seats carries the live mailbox its migrated senders ask for (the batch duty this
+            # module ticks runs through batch.advance). Built lazily as the keeper builds it, with the Desk and Seats
+            # mirrors read at run time (A1), and never flipping the cutover row: every migrated sender still fails
+            # closed (exit 75) until W2-C.
+            from engine import desk as engine_desk
+            from engine.msg import Mail
+            from engine.seats import batch as seats_batch
+            Mail.ensure(s.store)
+            s.mail = Mail(s.store, s, door=s.door,
+                          desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                          return_mirror=getattr(seats_batch, "on_mail_returned", None))
+            _SEATS[key] = s
         return _SEATS[key]
 
 
@@ -761,6 +773,51 @@ def done(n: int, note: str | None = None, *, session: str | None = None, now: fl
 
 
 # @beacon[
+#   id=oc-inbox-agent@dismiss,
+#   slice_labels=opc-engine,opc-mail,
+#   kind=ast,
+#   comment=Close one inbox item for good with a non-empty reason: state dismissed, dismissed_reason kept, cleared_at and settled_at stamped together so the retention predicate sees a settled row and queue.prune may remove its body. A retired holder is refused; the reason is required before anything is written.,
+# ]
+def dismiss(n: int, reason: str, *, session: str | None = None, now: float | None = None,
+            state_dir=None) -> dict:
+    """Dismiss item N with a reason: it leaves every open view and the batch for good."""
+    reason = str(reason or "").strip()
+    if not reason:
+        raise ValueError("--reason must be non-empty")
+    now = time.time() if now is None else now
+    _guard(session)
+    with transaction(state_dir) as state:
+        item = _item(state, n)
+        item.update(state="dismissed", dismissed_reason=reason, cleared_at=now, settled_at=now)
+    log_event("dismissed", state_dir=state_dir, now=now, n=n, reason=reason)
+    return item
+
+
+# @beacon[
+#   id=oc-inbox-agent@requeue,
+#   slice_labels=opc-engine,opc-mail,
+#   kind=ast,
+#   comment=Return a dismissed or stalled item to held as a fresh queue entry: unanswered_asked back to 0, cleared_at and settled_at cleared, held_at reset, and dismissed_reason and stalled_at dropped, so the next unanswered replies are counted again from zero and the retention rule cannot take it.,
+# ]
+def requeue(n: int, *, session: str | None = None, now: float | None = None, state_dir=None) -> dict:
+    """Return item N to held with a clean unanswered count and no settled or cleared stamp."""
+    now = time.time() if now is None else now
+    _guard(session)
+    with transaction(state_dir) as state:
+        item = _item(state, n)
+        item.update(state="held", unanswered_asked=0, cleared_at=None, settled_at=None, held_at=now)
+        item.pop("dismissed_reason", None)
+        item.pop("stalled_at", None)
+    log_event("requeued", state_dir=state_dir, now=now, n=n)
+    return item
+
+
+def show(n: int, *, state_dir=None) -> dict:
+    """Item N whole, whatever its state: the read-only view ``dismiss`` and ``requeue`` act on."""
+    return _item(load(state_dir), n)
+
+
+# @beacon[
 #   id=oc-inbox-agent@reply,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
@@ -838,26 +895,6 @@ def wait_reply(conversation: str, message_id: str, *, deadline: float) -> tuple[
         return oc_ask.wait_claude(host, conversation, message_id, deadline=deadline, out=lambda *_: None)
     verdict, text, _ = oc_ask.wait_opencode(conversation, message_id, deadline=deadline, out=lambda *_: None)
     return verdict, text
-
-
-def relay_send(*, target: str, sid: str | None, text: str, kind: str, under: str | None, number: str, via: str,
-               state_dir=None, adds: str | None = None, on_dispatch=None, on_delivered=None) -> tuple[int, str]:
-    """One answer line to its program (or the asking worker), under the primary's own label: `Manager-Session-NNN
-    writes:` / `rules, under [ap:X]:` / `Dan rules:`, its tail naming the inbox (`via Inbox-NNN`). `adds` (a `Dan rules`
-    line's `(adds)` lines) goes below his words in the same message, labelled as the primary's own reading.
-    `on_dispatch` and `on_delivered` are oc_steer's exact-receipt hooks (the batch's: the message id bound before the
-    first possible write, then its delivery), so the caller tells sent, not sent and unknown apart without reading the
-    exit code, which a failed --record capture alone makes 1. The relay runs inside the keeper's pass, so it watches
-    a Claude target's delivery only as long as the Door does (``--deliver-wait`` ``ClaudeAdapter.STEER_WATCH``, not
-    oc_steer's 120 s): still queued then is sent with its receipt id, read later, never resent."""
-    from engine.door import ClaudeAdapter
-    argv = [target, "--record", "--file", str(_tmp(state_dir, "relay", text))] + (["--sid", sid] if sid else [])
-    argv += ["--deliver-wait", f"{ClaudeAdapter.STEER_WATCH:g}"]
-    argv += ["--asks"] if kind == "writes" else ["--rules"] + (["--under", under] if under else [])
-    if adds and kind == "dan":
-        argv += ["--adds-file", str(_tmp(state_dir, "adds", adds))]
-    return steer(argv, relay={"number": number, "via": via, "dan": kind == "dan", "under": under},
-                 on_dispatch=on_dispatch, on_delivered=on_delivered)
 
 
 def _session_of(session: str | None) -> str | None:
@@ -1338,14 +1375,22 @@ def ring(watch_entry: dict, ring_: dict, *, now: float | None = None, state_dir=
                     item.update(state=CLAIMED, claim=dict(late))
                     to = f"fork {late.get('fork')}'s doorbell"
         if facts["kind"] in NEEDS_LOOK and not at_once and on_duty == "inbox" and holder is not None:
-            from engine.seats.handover import STANDING_SENDER
+            from engine.msg import Mail
             with contextlib.suppress(Exception):   # the item is held either way; the batch carries it
-                seats().deliver("inbox", f"{TOKEN}{n} is a HALT ({summary[:200]}): apply the halt bar ([ap:Z08PJ3]). "
-                                         f"Clearly answered: `oc.sh inbox_agent rule {n} --file F`, F your ruling in "
-                                         "a file you wrote. Otherwise "
-                                         "leave it held: it rides the batch (the delivery table sends a HALT at once "
-                                         "only for a program Dan waits on or a critical one).",
-                                label=STANDING_SENDER, key=f"halt:{n}", sender="doorbell", kind="halt")
+                s = seats()
+                Mail.ensure(s.store)
+                mail = getattr(s, "mail", None) or Mail(s.store, s)
+                mail.require_live()
+                mail.send(
+                    key=f"halt:{n}", kind="notice", when="now",
+                    sender="engine", recipient="role:inbox", program=program,
+                    body=(f"{TOKEN}{n} is a HALT ({summary[:200]}): apply the halt bar ([ap:Z08PJ3]). "
+                          f"Clearly answered: `oc.sh inbox_agent rule {n} --file F`, F your ruling in "
+                          "a file you wrote. Otherwise leave it held: it rides the batch (the delivery "
+                          "table sends a HALT at once only for a program Dan waits on or a critical one)."),
+                    authority="system", sender_actor="engine", sender_class="system",
+                    author_kind="system_notice", policy_kinds=("halt",), wake_landed=False,
+                )
     finish = ring_.get("kind") == "result" or "result" in (ring_.get("changes") or [])
     if at_once and finish and program and policy.clear(seats().store, program, by=f"{TOKEN}{n}, its finish sent at once",
                                                        now=now):
@@ -2057,6 +2102,16 @@ def main(argv=None) -> int:
         replies.add_argument("n", type=int)
         prose_flag(replies, "--text", required=True, file_flags=("--text-file", "--file"), strip=False)
         replies.add_argument("--session")
+    dismiss_p = verbs.add_parser("dismiss", help="dismiss item N with a reason (clears retention)")
+    dismiss_p.add_argument("n", type=int)
+    prose_flag(dismiss_p, "--reason", required=True, file_flags=("--reason-file",))
+    dismiss_p.add_argument("--session")
+    requeue_p = verbs.add_parser("requeue", help="return item N to held with unanswered_asked=0 and cleared_at=None")
+    requeue_p.add_argument("n", type=int)
+    requeue_p.add_argument("--session")
+    show_p = verbs.add_parser("show", help="print item N's full text and state")
+    show_p.add_argument("n", type=int)
+    show_p.add_argument("--json", action="store_true")
     ticks = verbs.add_parser("tick", help="a by-hand pass of the batch duty (the keeper runs it every pass)")
     ticks.add_argument("--now", action="store_true", help="compose what waits now, as urgent")
     watches_p = verbs.add_parser("watch", help="register one program or session with the engine's watches (for the "
@@ -2149,6 +2204,29 @@ def main(argv=None) -> int:
                   f"{TOKEN}{args.n}: the {'ruling' if rules else 'reply'} was not sent (exit {rc}); the item stays "
                   "open.")
             return rc
+        if args.verb == "dismiss":
+            item = dismiss(args.n, args.reason, session=args.session)
+            print(f"{TOKEN}{args.n} dismissed · {item.get('dismissed_reason')}")
+            return 0
+        if args.verb == "requeue":
+            requeue(args.n, session=args.session)
+            print(f"{TOKEN}{args.n} held again · unanswered_asked=0")
+            return 0
+        if args.verb == "show":
+            item = show(args.n)
+            if args.json:
+                print(json.dumps(item, indent=1, ensure_ascii=False, default=str))
+            else:
+                print(f"{TOKEN}{args.n} · {item.get('state') or 'unknown'}"
+                      f" · asked {item.get('asked', 0)} · unanswered {item.get('unanswered_asked', 0)}")
+                if item.get("sender"):
+                    print(f"sender: {item['sender']} · reply: {item.get('reply') or '—'}")
+                if item.get("dismissed_reason"):
+                    print(f"dismissed: {item['dismissed_reason']}")
+                if item.get("text"):
+                    print("")
+                    print(item["text"])
+            return 0
         if args.verb == "tick":
             s = seats()                    # the Store transaction() opens the queue edit on, passed along to prune
             with transaction() as state:

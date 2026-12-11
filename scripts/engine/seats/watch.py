@@ -4,19 +4,18 @@ Every producer uses one key index in the role queue. Dispositions are this queue
 host. An indexed key stays admitted while disposed; only its producer clearing the cause removes the key.
 
 Rev 2.5 (DECISION [ap:GMDYNE]): a row's default is judged again from Meta's facts (``judge``, L4). ``owner`` hands an
-item to its session's nearest live owner (``owner_of``) through the classed ingress, never ``Seats.deliver``: oc_steer's
-program relay to a Conductor, ``oc_inbox_agent.alert`` to the Manager on duty or the Desk. The keeper's 24-hour step
-(``escalate``) goes to that owner, releases an orphaned hold itself, and an OpenCode item ends by OpenCode's own abort,
-the keeper's at its deadline (``final_abort``): every item ends.
+item to its session's nearest live owner (``owner_of``) through the classed ingress, never ``Seats.deliver``: one
+injected-Mail notice to a Conductor (W2-B P7), ``oc_inbox_agent.alert`` to the Manager on duty or the Desk. The keeper's
+24-hour step (``escalate``) goes to that owner, releases an orphaned hold itself, and an OpenCode item ends by OpenCode's
+own abort, the keeper's at its deadline (``final_abort``): every item ends.
 """
 from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
-import os
 import re
-import tempfile
 import time
 
 from session_card import decider
@@ -484,40 +483,46 @@ def _dan(seats, entry: dict):
     return _alert(entry, _item_words(entry))
 
 
-def _relay(program: str, text: str) -> bool:
-    """One card to a program's Conductor through oc_steer's program relay, in this process, under the engine's own
-    label (``Standing seats writes:``, stamped engine · script; never the caller's, never Dan's) → whether it was
-    handed over (sent, or bound and unconfirmed: never resent). False only when nothing went out."""
-    import oc_inbox_agent
-    from ..door import ClaudeAdapter
-    from .handover import STANDING_SENDER
-    seen: dict = {}
-    fd, path = tempfile.mkstemp(prefix="watch-owner-", suffix=".md")
+def _mail(seats):
+    """The injected Mail every migrated Seats sender uses; never a mailbox import inside this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
+
+
+def _relay(seats, program: str, text: str, *, key: str | None = None) -> bool:
+    """One card to a program's Conductor as its own mailbox notice → whether it was handed over. False only when the
+    mailbox refuses it (pre-cutover) or the doorbell is unwired: ``_owner`` then takes the classed alert ingress, so a
+    card is never dropped. The stable ``key`` makes a repeated card one message, never two."""
+    prog = (program or "").strip()
+    if prog.lower().startswith("program:"):
+        prog = prog.split(":", 1)[1].strip()
+    prog_ap = f"[ap:{prog[4:-1].upper()}]" if prog.lower().startswith("[ap:") and prog.endswith("]") else prog
+    msg_key = key or f"watch:owner:{prog_ap}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]}"
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        rc, _ = oc_inbox_agent.steer([program, "--asks", "--file", path, "--deliver-wait",
-                                      f"{ClaudeAdapter.STEER_WATCH:g}"], engine=STANDING_SENDER,
-                                     on_dispatch=lambda info: seen.setdefault("dispatched", info),
-                                     on_delivered=lambda info: seen.setdefault("delivered", info))
-    finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-    return rc == 0 or bool(seen)
+        mail = _mail(seats)
+        mail.require_live()
+        mail.send(key=msg_key, kind="notice", when="now",
+                  sender="role:watch", recipient=f"program:{prog_ap}", program=prog_ap, body=text,
+                  authority="system", sender_actor="watch", sender_class="standing_role",
+                  author_kind="system_notice", policy_kinds=("escalation",), wake_landed=False)
+        return True
+    except Exception:  # noqa: BLE001 — an unwired or pre-cutover mailbox hands the card to the alert ingress
+        return False
 
 
 # @beacon[
 #   id=engine-watch@_owner,
-#   slice_labels=opc-engine,opc-watch-items,
+#   slice_labels=opc-engine,opc-watch-items,opc-mail,
 #   kind=ast,
-#   comment=P3 rev 2.5 §4.6's delivery: a Conductor's card through oc_steer's program relay under the engine's own label; one no Conductor took passes to the next owner up, the Manager on duty; the Manager's and the Desk's through oc_inbox_agent.alert (kind watch-item, batch), never Seats.deliver. The card names the terminal act and part 2 §4.1's deadline. Returns the route taken.,
+#   comment=P3 rev 2.5 §4.6's delivery, W2-B P7: a Conductor's card is one injected-Mail notice to program:[ap:PROG] under a stable watch:item key; one the mailbox refuses (pre-cutover, unwired) passes to the next owner up, the Manager on duty; the Manager's and the Desk's through oc_inbox_agent.alert (kind watch-item, batch), never Seats.deliver. The card names the terminal act and part 2 §4.1's deadline. Returns the route taken.,
 # ]
-def _owner(entry: dict, route: dict, *, by: str) -> dict:
+def _owner(seats, entry: dict, route: dict, *, by: str) -> dict:
     """Hand the item to its owner → the route taken."""
     if route["to"] == "conductor":
-        if _relay(route["program"], _owner_words(entry, route, by=by)):
+        if _relay(seats, route["program"], _owner_words(entry, route, by=by),
+                  key=f"watch:item:{entry['n']}:{route['program']}"):
             return route
         route = {**route, "to": "manager", "session": None}   # no Conductor took it: the next owner up
     _alert(entry, _owner_words(entry, route, by=by))
@@ -588,7 +593,7 @@ def act(seats, n: int, *, session: str, how: str, at: float | None = None,
             _dan(seats, entry)
             how = "dan"
         else:
-            route = _owner(entry, route, by="the watch seat's disposition")
+            route = _owner(seats, entry, route, by="the watch seat's disposition")
     with seats.store.write("seats"):
         with queue.edit(seats.store, ROLE) as doc:
             current = doc["items"][str(n)]
@@ -632,7 +637,7 @@ def escalate(seats, *, at: float, failed: list | None = None) -> list[int]:
                     _dan(seats, entry)
                     path = "dan"
                 else:
-                    route = _owner(entry, route, by="the keeper's 24-hour rule")
+                    route = _owner(seats, entry, route, by="the keeper's 24-hour rule")
                     path = "owner"
             with seats.store.write("seats"):
                 if route is not None:

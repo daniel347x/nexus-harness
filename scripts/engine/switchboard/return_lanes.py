@@ -20,8 +20,9 @@ What a caller learns:
   snapshot taken through ``Digest.take`` on a delivered or pending receipt; nothing sent, no second formatter or taken
   writer). ``ReturnEffectError``: an incomplete (exit 3) or refused (exit 4) effect, its receipt for the sender.
 - Every U2 queue line (§6.8) — a completed rule, a fired action, a COMMITMENT outcome, a relay recovery pointer, a
-  held lane-2 notice, a note pointer — enters ``digest.add`` with a deterministic source key (``_line_key``): a
-  repeat of the same source returns the first line's id, kept on its receipt, never a second paid line.
+  held lane-2 notice, a note pointer — enters a real ``note``/``with_next`` Mail row (``_queue_note``) with a
+  deterministic source key (``_line_key``): a repeat of the same source returns the first message's id, kept on its
+  receipt, never a second paid line; ``digest.add`` stays a W2-C read-safe no-op.
 - The registered checks ``return_outcome_available``, ``return_rule_matches``, ``prepared_target_ready`` and
   ``return_clock_due`` — added to ``checks.CHECKS`` at import, before the rules file loads.
 - The watch rows: rule ``return_route``, owner ``conductor:[ap:P]``, one per target; the armed requests, the episode
@@ -73,6 +74,8 @@ LANE3_PROVIDER: str | None = "engine.switchboard.conductor_forks:ForkLane"
 # Test seams (production leaves every one None): the child builds its own board and readers; a test monkeypatches the
 # module attribute, never an environment variable or a production switch.
 BOARD = None            # store → the child's Switchboard (defaults: the live Seats and Meta on that store)
+MAIL_FOR = None         # (store, seats) → that board's Mail, injected by oc_switchboard: this package never imports
+                        # engine.msg (Guard 2), so a wake here is committed through the injected mailbox or not at all
 TURN_END = None         # session → a ``seat_turn.TurnEnd`` (defaults: ``seat_turn.turn_end``)
 NOTE_READER = None      # handle → the note text (defaults: the checks' reader)
 POLICY_READER = None    # program → the policy mapping (defaults: U1's own lookup, conductor_bookkeeping._context)
@@ -92,11 +95,47 @@ def _core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
+def _ap(value) -> str | None:
+    """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
+    core = _core(value)
+    return f"[ap:{core}]" if core else None
+
+
+# @beacon[
+#   id=engine-sb@return_queue_note,
+#   slice_labels=opc-engine,opc-addressing,
+#   kind=ast,
+#   comment=One U2 line queued for a program's Conductor as a real with_next Mail note (P4's digest replacement): a board's own Switchboard._queue_note when it has one, else the injected mailbox's own Mail.send for the SimpleNamespace boards — keyed deterministically when the caller gives no key, the message id returned (0 with no program or mailbox); a pre-cutover mailbox refuses loudly and nothing is queued.,
+# ]
+def _queue_note(sb, program: str | None, text: str, *, key: str | None = None, about: str | None = None,
+                held: bool = False, now: float | None = None, tx=None) -> int:
+    """One line for the program's next message: a durable ``note``/``with_next`` Mail row, never a digest row."""
+    own = getattr(sb, "_queue_note", None)
+    if callable(own):
+        return own(program, text, key=key, about=about, held=held, now=now, tx=tx)
+    prog = _ap(program)
+    mail = getattr(sb, "mail", None)
+    if not prog or mail is None:
+        return 0
+    mail.require_live()
+    at = time.time() if now is None else now
+    if key is None:
+        digest_hex = hashlib.sha256(f"{prog}:{text}:{int(at)}".encode("utf-8")).hexdigest()[:12]
+        key = f"sb:note:{_core(prog)}:{digest_hex}"
+    row = mail.send(
+        key=key, kind="note", when="with_next", sender="engine",
+        recipient=f"program:{prog}", program=prog, body=text, about=about,
+        authority="system", sender_actor="engine", sender_class="system",
+        author_kind="system_notice", wake_landed=False, tx=tx,
+    )
+    return int(row["id"])
+
+
 def _line_key(*parts) -> str:
     """One U2 queue line's deterministic source key (contract §5.2, §6.8): ``u2:`` and its source's own identity —
     a route child and its rule, a commitment and its outcome with its cause, a relay watch and its stop generation,
-    a notice's wake key, a program's note id. ``digest.add`` keeps the first write for a key; a repeat of the same
-    source returns that line's id and never a second paid line."""
+    a notice's wake key, a program's note id. The Mail keeps the first row for a key; a repeat of the same
+    source returns that message's id and never a second paid line."""
     return "u2:" + ":".join("-" if p is None else str(p) for p in parts)
 
 
@@ -274,14 +313,19 @@ def _matched_episode(store: Store, cid) -> dict | None:
 
 def _child_board(store: Store):
     """The action child's own board (its Meta, its Seats, its Door): ``BOARD`` (tests) replaces it. ``Switchboard``
-    is imported here: the package's own module is still loading when this module is imported."""
+    is imported here: the package's own module is still loading when this module is imported. ``MAIL_FOR`` (injected
+    by ``oc_switchboard``; this package never imports ``engine.msg``, Guard 2) gives it the mailbox its wakes are
+    committed on, so a lane-2 wake is queued instead of dropped."""
     if BOARD is not None:
         return BOARD(store)
     from ..meta import Meta
     from ..seats import Seats
     seats = Seats(store)
     from . import Switchboard
-    return Switchboard(store, seats, Meta(store, seats))
+    board = Switchboard(store, seats, Meta(store, seats))
+    if MAIL_FOR is not None:
+        board.mail = MAIL_FOR(store, seats)      # the setter propagates the one address to the watches
+    return board
 
 
 def _turn_end(session: str):
@@ -601,7 +645,7 @@ def _warm(sb, program, *, now=None) -> None:
 #   id=engine-sb@ReturnLanes,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction; each target (a job, a then.waits entry, or the worker a rule:ID start or PAGE produced, armed once that start is established on its native session) commits only the starts authored on its own return, $event_session bound to its session; each page rule's target page is planned at arming (its operation id, input digest and jobs stored); an authored after:{at} rule is stored once per rule as a waiting schedule item on its own arm's watch (a page that starts no worker arms a clock holder for it; a start's commitment armed with no after-session, never in the arm record's commitments map; suspended or held at its firing, confirm or resume fires it once under the same key). A start (matched or scheduled) or a scheduled PAGE suspended at its firing by a Manager's or Dan's word wakes its Conductor once through the qualified delivery (_tell, keyed by its commitment or item, state and cause), as the engine's own suspension does; while off its line is queued. A return_start commitment fires only from its matched rule (route_action) or, re-armed, after that match (rearmed) — never on a raw turn end. event() keeps a mirrored watch to its would-have record and records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters digest.add with its deterministic source key (_line_key), its id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
+#   comment=U2's return lanes on one board (contract YTGG90 §§5.1, 6.7, 6.8, 6.11): arm() and custody updates merge inside the existing short Store transaction; each target (a job, a then.waits entry, or the worker a rule:ID start or PAGE produced, armed once that start is established on its native session) commits only the starts authored on its own return, $event_session bound to its session; each page rule's target page is planned at arming (its operation id, input digest and jobs stored); an authored after:{at} rule is stored once per rule as a waiting schedule item on its own arm's watch (a page that starts no worker arms a clock holder for it; a start's commitment armed with no after-session, never in the arm record's commitments map; suspended or held at its firing, confirm or resume fires it once under the same key). A start (matched or scheduled) or a scheduled PAGE suspended at its firing by a Manager's or Dan's word wakes its Conductor once through the qualified delivery (_tell, keyed by its commitment or item, state and cause), as the engine's own suspension does; while off its line is queued. A return_start commitment fires only from its matched rule (route_action) or, re-armed, after that match (rearmed) — never on a raw turn end. event() keeps a mirrored watch to its would-have record and records a later armed completion beside a busy route or another candidate in the same return_episodes history; the child compares its witness before promotion. The existing pass dispatches retained claims, notices and due scheduled items through their original children, with no new queue or poller; an item that cannot run is one visible lane-2 notice. An arm racing closure joins a live watch or opens its successor; a watch holding a waiting item stays open. Every U2 queue line enters _queue_note with its deterministic source key (_line_key), its message id kept on the receipt. note, prepare_message and take_message are the message surface's verbs. Native and Workflowy I/O stay outside custody transactions.,
 # ]
 class ReturnLanes:
     """The return lanes on one board. ``world`` (tests) is the board's own: ``alive`` replaces a claimant-liveness
@@ -1021,7 +1065,7 @@ class ReturnLanes:
                                       if ev.get("why") else f" (its start's reply was lost; {adopted} on its socket "
                                                             "confirms the start)")
         chained = self._chained_arm(c, session, target, now=now)
-        with self.store.write("sb"):
+        with self.store.write(("sb", "msg")) as tx:
             current = commitments.get(self.store, c["id"])
             if not current or current["state"] != "armed":
                 return []
@@ -1040,10 +1084,10 @@ class ReturnLanes:
                 fields["return_arms"] = {**(w.get("return_arms") or {}), chained["key"]: chained["record"]}
             if fields:
                 w = watches.update(self.store, w["id"], **fields) or w
-            did = digest.add(self.store, c["program"], self.sb.rules.text(
+            did = _queue_note(self.sb, c["program"], self.sb.rules.text(
                 rule.text, time=time.strftime("%H:%M", time.gmtime(now)), author=c.get("author_socket")
                 or c.get("after"), target=target, agent=c.get("agent"), commitment=c["label"]) + how, now=now,
-                key=_line_key("commitment", c["id"], "started"))
+                key=_line_key("commitment", c["id"], "started"), tx=tx)
         said = [f"{c['label']}: started {target} on {c.get('agent')}; its return is watched by the return loop "
                 f"(digest {did})"]
         if chained is not None:                      # its own rules' starts, committed outside the custody write
@@ -1054,8 +1098,8 @@ class ReturnLanes:
                             f"({len(got['commitments'])} chained start(s))")
             except Exception as error:  # noqa: BLE001 — the arm stays; a matched rule with no commitment is lane 2
                 why = " ".join(str(error).split())[:200]
-                did = digest.add(self.store, c["program"],
-                                 f"{chained['key']}'s chained start could not be armed on {target}: {why}. Its rule "
+                did = _queue_note(self.sb, c["program"],
+                                  f"{chained['key']}'s chained start could not be armed on {target}: {why}. Its rule "
                                  "reaches you as an ordinary return.", now=now,
                                  key=_line_key("commitment", c["id"], "chain-unarmed"))
                 said.append(f"{chained['key']}: its chained start could not be armed ({why}; digest {did})")
@@ -1136,9 +1180,9 @@ class ReturnLanes:
                 said.append(f"{key}: armed on {session} ({len(got_then['commitments'])} chained start(s))")
             except Exception as error:  # noqa: BLE001 — the arm stays; a matched rule with no commitment is lane 2
                 why = " ".join(str(error).split())[:200]
-                did = digest.add(self.store, program, f"{key}'s chained start could not be armed on {session}: "
-                                 f"{why}. Its rule reaches you as an ordinary return.", now=now,
-                                 key=_line_key("page-chain", key, "unarmed"))
+                did = _queue_note(self.sb, program, f"{key}'s chained start could not be armed on {session}: "
+                                                   f"{why}. Its rule reaches you as an ordinary return.", now=now,
+                                  key=_line_key("page-chain", key, "unarmed"))
                 said.append(f"{key}: its chained start could not be armed ({why}; digest {did})")
         return said
 
@@ -1163,7 +1207,7 @@ class ReturnLanes:
                 return [f"{c['label']}: {state} ({reason}; digest {got['queued']})"]
             return [f"{c['label']}: {state} ({reason}); its notice held ({got.get('held')}; digest "
                     f"{got.get('digest_id')})"]
-        did = digest.add(self.store, c["program"], text, now=now, key=key)
+        did = _queue_note(self.sb, c["program"], text, now=now, key=key)
         return [f"{c['label']}: {state} ({reason}; digest {did})"]
 
     def _tell(self, program: str, text: str, *, event, rule: str, key: str, now: float) -> dict:
@@ -1174,11 +1218,11 @@ class ReturnLanes:
         the next message or the successor. Off, that keyed line is queued for the Conductor's next message and nobody
         is woken. → the delivery's receipt (``delivered``), ``held``/``refused`` with ``digest_id``, or ``queued``."""
         if not self.sb.live(program):            # off: its line waits for the next message instead
-            return {"queued": digest.add(self.store, program, text, now=now, key=key)}
+            return {"queued": _queue_note(self.sb, program, text, now=now, key=key)}
         got = deliver(self.sb, program, text, event=event, rule=rule, now=now, fresh=False, line_key=key)
         if "delivered" in got:
             return got
-        did = got.get("digest_id") or digest.add(self.store, program, text, held=True, now=now,
+        did = got.get("digest_id") or _queue_note(self.sb, program, text, held=True, now=now,
                                                   key=key)   # never a lost notice: the successor's first message
         return {**got, "digest_id": did}
 
@@ -1189,31 +1233,38 @@ class ReturnLanes:
     #   id=engine-sb@return_note,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=The record-only note (contract YTGG90 §6.7; oc.sh switchboard note): one attributed record AP in the program's record home (Working notes, else its root) under the note's stable invocation key, its conductor_note header and exact text read back, then one queue line through digest.add(key=u2:note:CORE:ID), then frozen through the write-once owner. A retry under the same note id adopts the line, or finds the record by its witness — never a second record or line. No native input, steer.arrived or suspension; an incomplete effect is the sender's receipt (exit 3), never a wake.,
+    #   comment=The record-only note (contract YTGG90 §6.7; oc.sh switchboard note): one attributed record AP in the program's record home (Working notes, else its root) under the note's stable invocation key, its conductor_note header and exact text read back, then one with_next Mail note (key=u2:note:CORE:ID, about=note:AP), then frozen through the write-once owner — the live mailbox is checked before any capture, so pre-cutover nothing is recorded. A retry under the same note id adopts the message row and record, or finds the record by its witness — never a second record or line. No native input, steer.arrived or suspension; an incomplete effect is the sender's receipt (exit 3), never a wake.,
     # ]
     def note(self, request: dict, *, by: str, now: float | None = None) -> dict:
-        """One record-only note (contract §6.7) → ``{note, digest_id, state, home, frozen}`` after both publication
-        and the queue receipt are known; ``state`` is ``recorded`` (captured now) or ``adopted`` (an earlier attempt
-        under the same note id). Raises ReturnRuleError for a malformed request (nothing written) and
+        """One record-only note (contract §6.7) → ``{note, digest_id, mail_id, state, home, frozen}`` after both
+        publication and the queue receipt are known; ``state`` is ``recorded`` (captured now) or ``adopted`` (an
+        earlier attempt under the same note id). Raises ReturnRuleError for a malformed request (nothing written) and
         ReturnEffectError for an incomplete effect (its receipt names the record and line that exist; repeating the
-        same note id reconciles them) or a definite refusal. Nothing here sends, steers, prompts, resumes or asks."""
+        same note id reconciles them) or a definite refusal. The injected mailbox is checked live BEFORE any Workflowy
+        capture or freeze, so a pre-cutover run records and queues nothing; nothing here sends, steers, prompts,
+        resumes or asks."""
         import asyncio
         now = time.time() if now is None else now
         note = _note_request(request)
         key = _line_key("note", note["core"], note["id"])
-        digest.ensure(self.store)
-        rows = self.store.read("SELECT * FROM sb_digest WHERE source_key=?", (key,))
-        if rows:                                   # recorded, read back and queued before: adopt both, finish freeze
-            line = dict(rows[0])
-            ap = _note_of_line(line["text"])
-            if ap is None:
-                raise ReturnEffectError(f"the queued line {line['id']} names no record; nothing was changed",
-                                        receipt={"note": None, "digest_id": line["id"]})
-            asyncio.run(_with_note_client(lambda wf: _freeze_note(wf, ap, note, key=key,
-                                                                  receipt={"note": ap, "digest_id": line["id"]})))
-            return {"note": ap, "digest_id": line["id"], "state": "adopted", "home": None, "frozen": True}
-        return asyncio.run(_with_note_client(lambda wf: _publish_note(self.store, wf, note, key=key, by=by,
-                                                                      now=now)))
+        mail = getattr(self.sb, "mail", None)
+        if mail is None:
+            raise ReturnEffectError("Switchboard mail is not wired", receipt={"note": None, "digest_id": None},
+                                    failed=True)
+        mail.require_live()
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+            rows = self.store.read("SELECT id, body FROM msg_messages WHERE key=?", (key,))
+            if rows:                               # recorded, read back and queued before: adopt both, finish freeze
+                line = dict(rows[0])
+                ap = _note_of_line(line["body"])
+                if ap is None:
+                    raise ReturnEffectError(f"the queued line {line['id']} names no record; nothing was changed",
+                                            receipt={"note": None, "digest_id": line["id"]})
+                asyncio.run(_with_note_client(lambda wf: _freeze_note(wf, ap, note, key=key,
+                                                                      receipt={"note": ap, "digest_id": line["id"]})))
+                return {"note": ap, "digest_id": line["id"], "mail_id": f"M-{line['id']}", "state": "adopted",
+                        "home": None, "frozen": True}
+        return asyncio.run(_with_note_client(lambda wf: _publish_note(self.sb, wf, note, key=key, by=by, now=now)))
 
     # @beacon[
     #   id=engine-sb@return_prepare_message,
@@ -1473,10 +1524,10 @@ class ReturnLanes:
             generation = str(state.get("ended") or state.get("stop_generation") or "unknown")
             if mark.get("relay_recovery") == generation:
                 return []                               # told once per stop generation
-            with self.store.write("sb"):                # the keyed line and its told-once mark commit together
-                did = digest.add(self.store, program, f"{series}'s owner is gone with no outcome; its recovery is "
-                                                      f"with its Conductor (the relay is not started again).",
-                                 now=now, key=_line_key("relay-recovery", w["id"], generation))
+            with self.store.write(("sb", "msg")) as tx:  # the keyed line and its told-once mark commit together
+                did = _queue_note(self.sb, program, f"{series}'s owner is gone with no outcome; its recovery is "
+                                                    f"with its Conductor (the relay is not started again).",
+                                  now=now, key=_line_key("relay-recovery", w["id"], generation), tx=tx)
                 watches.update(self.store, w["id"], mark={**mark, "relay_recovery": generation,
                                                           "relay_recovery_digest": did})
             return [f"{program}: {series}: its dead owner's recovery routed to its Conductor (digest {did})"]
@@ -1615,7 +1666,7 @@ class ReturnLanes:
                       line_key=line_key)
         did = None
         if "delivered" not in got:              # never a lost notice: the successor's first message carries it
-            did = got.get("digest_id") or digest.add(self.store, program, text, held=True, now=now, key=line_key)
+            did = got.get("digest_id") or _queue_note(self.sb, program, text, held=True, now=now, key=line_key)
         self._mark_scheduled(item, "failed", now=now, why=check, notice=got,
                              **({"digest_id": did} if did is not None else {}))
 
@@ -1687,16 +1738,16 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
         return _hold(sb, watch_id, "unknown", why, now=now, owner_row=owner_row)
     line_key = line_key or _notice_key(event, rule)
     if owner_row is None:
-        did = digest.add(sb.store, program, text, held=True, now=now, key=line_key)
+        did = _queue_note(sb, program, text, held=True, now=now, key=line_key)
     elif held is None:
-        # Digest.add and the local owner's exact row-id link share the existing short sb transaction.
+        # _queue_note and the local owner's exact row-id link share the existing short sb transaction.
         # No native or Workflowy read runs here, and neither formatting nor taken semantics has a second writer.
-        with sb.store.write("sb"):
+        with sb.store.write(("sb", "msg")) as tx:
             fresh = return_actions._row(sb.store, owner_row["id"], by_id=True) or owner_row
             held_notices = dict((fresh.get("evidence") or {}).get("held_notices") or {})
             key = actions.key_of("wake", event, rule=rule)
             if key not in held_notices:
-                held_notices[key] = digest.add(sb.store, program, text, held=True, now=now, key=line_key)
+                held_notices[key] = _queue_note(sb, program, text, held=True, now=now, key=line_key, tx=tx)
                 _update_evidence(sb.store, owner_row, held_notices=held_notices)
             did = held_notices[key]
     else:
@@ -1705,7 +1756,7 @@ def deliver(sb, program: str, text: str, *, watch_id: int | None = None, event=N
 
 
 def _held_notice(sb, row, program, *, event, rule):
-    """The exact held row this notice queued, including a later receipt by the existing Digest owner."""
+    """The exact held row this notice queued, including a later receipt by the existing Mail or Digest owner."""
     if row is None:
         return None
     fresh = return_actions._row(sb.store, row["id"], by_id=True) or row
@@ -1715,6 +1766,13 @@ def _held_notice(sb, row, program, *, event, rule):
     rid = ((fresh.get("evidence") or {}).get("held_notices") or {}).get(key)
     if rid is None:
         return None
+    if sb.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+        rows = sb.store.read("SELECT id, state, delivered_at FROM msg_messages WHERE id=?", (rid,))
+        if rows:
+            line = dict(rows[0])
+            if line.get("state") == "delivered":
+                return {"id": line["id"], "taken_key": f"M-{line['id']}", "taken_at": line.get("delivered_at")}
+            return {"id": line["id"], "taken_key": None, "taken_at": None}
     rows = sb.store.read("SELECT * FROM sb_digest WHERE id=?", (rid,))
     return dict(rows[0]) if rows else None
 
@@ -2472,7 +2530,7 @@ def _matched(sb, store: Store, row: dict, act, w: dict, episode: dict, label: st
                                        **_observe_patch(w, episode, "script", handled_at=now, now=now)})
         # the completed rule's line, keyed by this route and rule (contract §6.8), queued before the episode is
         # handled: a replay after a lost reply adopts it, and the close receipt keeps its id
-        did = digest.add(store, w.get("program"), line, now=now, key=_line_key("route", row["id"], "rule", rule_id))
+        did = _queue_note(sb, w.get("program"), line, now=now, key=_line_key("route", row["id"], "rule", rule_id))
         _finish_delivery(store, w, episode, now=now, handled_at=now)
         _close(store, row, act, "done", {"rule": rule_id, "action": kind, "digest_id": did}, now=now)
         return f"{label}:{rule_id}: recorded and queued (digest {did}), no gate and no new decision"
@@ -2553,7 +2611,7 @@ def _fire_action(sb, store: Store, row: dict, act, w: dict, episode: dict, kind:
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"),
                                    "awaits": {"action": fresh["id"] if fresh else None},
                                    **_observe_patch(w, episode, "script", now=now)})
-    did = digest.add(store, w.get("program"), line, now=now, key=_line_key("route", row["id"], "fired", kind))
+    did = _queue_note(sb, w.get("program"), line, now=now, key=_line_key("route", row["id"], "fired", kind))
     _finish_delivery(store, w, episode, now=now, state="fired", handled_at=now)
     _close(store, row, act, "done", {"fired": kind, "action_row": fresh["id"] if fresh else None,
                                      "digest_id": did}, now=now)
@@ -2567,8 +2625,8 @@ def _switched_off(sb, store: Store, row: dict, act, w: dict, episode: dict, kind
     switching on replays nothing. Armed commitments and scheduled items stay as they are."""
     now = time.time() if now is None else now
     program = w.get("program")
-    did = digest.add(store, program, f"{text} The Switchboard is off: nothing was started or woken.", now=now,
-                     key=_line_key("route", row["id"], "off", kind))
+    did = _queue_note(sb, program, f"{text} The Switchboard is off: nothing was started or woken.", now=now,
+                      key=_line_key("route", row["id"], "off", kind))
     actions.would(store, kind, event=row.get("event"), rule=f"off:{row.get('rule')}", program=program,
                   target=f"conductor:{program}", why="switched off", now=now)
     _save_episode(store, w["id"], {"route_action": episode.get("route_action"), "switched_off": True,
@@ -3617,9 +3675,9 @@ async def _find_note(wf, note: dict, homes) -> str | None:
     return ap
 
 
-async def _publish_note(store: Store, wf, note: dict, *, key: str, by: str, now: float) -> dict:
+async def _publish_note(sb, wf, note: dict, *, key: str, by: str, now: float) -> dict:
     """§6.7's record, line and freeze, in that order: the record found by its witness or captured under its stable
-    invocation key and read back; then its one keyed queue line; then the write-once freeze."""
+    invocation key and read back; then its one keyed with_next Mail line; then the write-once freeze."""
     parent, where = await _record_home(note["program"])
     receipt = {"note": None, "digest_id": None, "home": where}
     ap = await _find_note(wf, note, [parent, note["program"]])
@@ -3667,14 +3725,15 @@ async def _publish_note(store: Store, wf, note: dict, *, key: str, by: str, now:
             ap = _ap_of(name) or target
     receipt["note"] = ap
     try:
-        did = digest.add(store, note["program"], NOTE_LINE.format(sender=note["label"], note=ap), now=now, key=key)
+        did = _queue_note(sb, note["program"], NOTE_LINE.format(sender=note["label"], note=ap), about=f"note:{ap}",
+                          now=now, key=key)
     except Exception as error:  # noqa: BLE001 — the record stays; the same note id repairs the pending line
         raise ReturnEffectError(f"the record {ap} is published; its queue line is pending ({type(error).__name__}: "
                                 f"{' '.join(str(error).split())[:160]}) — repeat the same note id to queue it",
                                 receipt=receipt) from None
     receipt["digest_id"] = did
     await _freeze_note(wf, ap, note, key=key, receipt=receipt)
-    return {"note": ap, "digest_id": did, "state": state, "home": where, "frozen": True}
+    return {"note": ap, "digest_id": did, "mail_id": f"M-{did}", "state": state, "home": where, "frozen": True}
 
 
 async def _freeze_note(wf, ap: str, note: dict, *, key: str, receipt: dict) -> None:

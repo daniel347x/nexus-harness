@@ -1,4 +1,5 @@
-"""The mailbox's tables (W2-A §6.3 item 2): four message tables, their partial indexes and the custody-version column.
+"""The mailbox's tables (W2-A §6.3 item 2, W2-B §4.1): five message tables, their partial indexes, the
+custody-version column and the Mail authority's cutover counter.
 
 Every hot predicate is a column or a partial index here; no SQL JSON extraction is used anywhere in the mailbox.
 ``Mail.ensure(store)`` applies these additive steps as module ``"msg"``; a store that already holds them is left as
@@ -147,5 +148,16 @@ MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
         # that was touched (answered, withdrawn, resolved) between custody and its native input. Nullable: an attempt
         # recorded before this step carries NULL and is verified on its state and answer flag alone.
         """ALTER TABLE msg_attempts ADD COLUMN message_version INTEGER;""",
+    ),
+    (
+        # 6 · the Mail authority's cutover counter (W2-B §4.1): seeded pre-cutover; only W2-C flips it live
+        """CREATE TABLE IF NOT EXISTS msg_counters(
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL,
+    text_value TEXT,
+    updated_at REAL NOT NULL
+);""",
+        """INSERT OR IGNORE INTO msg_counters(key, value, text_value, updated_at)
+VALUES ('cutover_state', 0, 'pre_cutover', 0.0);""",
     ),
 )
