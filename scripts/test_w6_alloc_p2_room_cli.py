@@ -176,23 +176,27 @@ def test_ordinary_absence_is_successful_empty_not_coverage_failure(tmp_path, met
 
 
 def test_report_is_one_WAL_generation_under_interleaved_commit(tmp_path, monkeypatch):
+    import sqlite3
     from engine.room import Room
     from engine.store import Store
     path = tmp_path / "engine.sqlite3"
     with database(path) as (writer_store, _):
         queue(writer_store, note="Old generation")
         with Store.reader(path) as reader, Store.open(path) as other:
-            original = reader.read
             changed = []
-            def interleave(sql, args=()):
-                result = original(sql, args)
-                if not changed and "alloc_" in sql.lower() and "sqlite_master" not in sql.lower():
+            def interleave(cursor, values):
+                result = sqlite3.Row(cursor, values)
+                columns = {description[0] for description in cursor.description}
+                if not changed and columns & {"queue_key", "scope", "look_version", "budget_revision"}:
                     changed.append(True)
                     with other.write("alloc") as tx:
                         tx.execute("UPDATE alloc_queue SET note='New generation',version=version+1")
                         tx.execute("UPDATE alloc_look_state SET budget_revision=budget_revision+1 WHERE scope='*'")
                 return result
-            monkeypatch.setattr(reader, "read", interleave)
+            # SQLite calls the row factory after the read snapshot exists.
+            # This also covers direct reader-connection queries and a single
+            # joined query, without requiring Room's private query spelling.
+            reader.db.row_factory = interleave
             report = unwrap(need(Room.over(reader), "allocator_report")())
             assert changed, "The race hook must run, not merely check a sequential report"
             assert report["schema"] == "allocator_report/1"
@@ -486,7 +490,7 @@ def test_keeper_startup_alloc_step_retention_and_detached_reclaim(tmp_path, monk
         assert any(getattr(s, "name", getattr(s, "key", "")) == "alloc:retention" for s in keeper._hk_slots)
         queue(store)
         hold(store, release_kind="at", release_at=NOW)
-        need(keeper, "_alloc_step")(NOW)
+        call(keeper, "_alloc_step", now=NOW)
         assert rows(store, "alloc_holds")[0]["state"] == "released"
         # The source assertion complements runtime reconciliation: no file
         # unlinks in a pass, and reclaim is a detached launcher, not a wait.

@@ -500,7 +500,7 @@ def test_i_j_no_legacy_sidecars_and_cockpit_consumes_allocator_report(tmp_path, 
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "artifacts"))
     assert not hasattr(cockpit, "_attention") and not hasattr(cockpit, "_note_lines")
-    assert cockpit.main(["show"]) in (None, 0)
+    assert cockpit.main(["status"]) in (None, 0)
     assert seen and capsys.readouterr().out.strip()
 
 
