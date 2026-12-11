@@ -20,7 +20,7 @@ from conductor_fence import (MUTATING_VERBS, ConductorHoldUnknown, conductor_hol
                              require_conductor_hold, room_hold_refusal, workflowy_refusal)
 from engine.meta import _lifecycle, index, rules
 from engine.store import FILE_NAME, Store
-from fixtures.w1_fixtures import T0, make_card1
+from fixtures.w1_fixtures import T0, make_card1, put_tenures
 import oc_common
 
 P = "[ap:PROG01]"
@@ -52,7 +52,7 @@ def _plant(store, *, cards, programmes, tenures, silent=()):
         row.setdefault("archived", 0)
         row.setdefault("place", "UNPLACED")
         rows.append(_lifecycle(row, now=T0))
-    with store.write("meta") as tx:
+    with store.write(("meta", "seats")) as tx:
         index.put_sessions(tx, rows)
         for backend in ("claude", "opencode", "antigravity", "workflowy"):
             if backend in silent:
@@ -66,7 +66,8 @@ def _plant(store, *, cards, programmes, tenures, silent=()):
         for row in tenures:
             grouped.setdefault(row["program"], []).append(row)
         for programme, held in grouped.items():
-            index.put_tenures(tx, programme, held)
+            tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{programme}",))
+            put_tenures(tx, programme, held)
     with store.write("engine") as tx:
         tx.execute("INSERT OR REPLACE INTO engine_heartbeat(id, pass, started_at, ended_at) VALUES (1, 1, ?, ?)",
                    (T0, T0))
@@ -857,9 +858,10 @@ def test_wait_any_detects_real_mid_wait_retirement_on_each_backend(engine_dir, m
     def wait(sid, *args, superseded=None, **kwargs):
         assert superseded() is None
         with Store.open(engine_dir / FILE_NAME) as store:
-            with store.write("meta") as tx:
-                index.put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N},
-                                         {"number": 4, "session": W}])
+            with store.write("seats") as tx:
+                tx.execute("DELETE FROM seats_tenures WHERE scope=?", (f"program:{P}",))
+                put_tenures(tx, P, [{"number": 2, "session": C}, {"number": 3, "session": N},
+                                    {"number": 4, "session": W}])
         assert "Conductor -004" in superseded()
         return 9
 
