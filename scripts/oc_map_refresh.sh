@@ -22,8 +22,14 @@
 # Give the bash tool ~12 minutes so the script's own 10-minute cap fires first.
 set -euo pipefail
 _BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
-  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_map_refresh.sh -- "$@"
+OPC_PRELUDE_SCRIPT=scripts/oc_map_refresh.sh
+OPC_PRELUDE_REFRESH=0
+OPC_PRELUDE_SKIP=0
+if [ -f "$_BOUND_SCRIPTS/_published_source_prelude.sh" ]; then
+  source "$_BOUND_SCRIPTS/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$_BOUND_SCRIPTS/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 [ $# -ge 2 ] || { echo "usage: oc_map_refresh.sh \"<FOLDER uuid>\" --mode folder [--no-probe] [--expect-symbol NAME] [--timeout S] [--poll S] [--dry-run]" >&2; exit 2; }
 

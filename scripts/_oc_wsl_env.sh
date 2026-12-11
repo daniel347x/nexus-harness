@@ -51,20 +51,14 @@ export PY
 
 if [ "${_OC_KEEP_PWD:-0}" != "1" ]; then
   if [ -f "$_HERE/../.published-source.json" ]; then
-    if [ -x /usr/bin/python3 ]; then
-      _OC_CHECKOUT="$(/usr/bin/python3 -I - "$_HERE/../.published-source.json" <<'EOF'
-import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
-EOF
-)"
+    # One field, read with pure shell text matching: this selector runs before any interpreter is chosen, and
+    # validation belongs to the shared reader (published_source.py / --read-mode), not to this launcher probe.
+    _OC_CHECKOUT="$(sed -n 's/.*"checkout"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_HERE/../.published-source.json" 2>/dev/null | head -n 1)"
+    if [ -n "$_OC_CHECKOUT" ]; then
+      cd "$_OC_CHECKOUT"
     else
-      _OC_CHECKOUT="$("$PY" - "$_HERE/../.published-source.json" <<'EOF'
-import json, sys
-print(json.load(open(sys.argv[1], encoding="utf-8"))["checkout"])
-EOF
-)"
+      cd "$_HERE/.."
     fi
-    cd "$_OC_CHECKOUT"
   else
     cd "$_HERE/.."
   fi

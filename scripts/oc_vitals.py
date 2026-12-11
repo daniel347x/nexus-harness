@@ -39,6 +39,8 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from published_source import identity_from_file
+
 STARTED = time.time()
 SCHEMA = 1
 HERE = Path(__file__).resolve().parent
@@ -810,10 +812,7 @@ def housekeep(today, folder=None, retain=RETAIN_DAYS):
 
 
 def published_commit():
-    try:
-        return json.loads((HERE.parent / ".published-source.json").read_text(encoding="utf-8")).get("commit")
-    except (OSError, ValueError):
-        return None
+    return (identity_from_file(__file__) or {}).get("commit")
 
 
 # @beacon[

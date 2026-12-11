@@ -53,17 +53,19 @@
 
 set -u
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-if [ ! -f "$REPO/.published-source.json" ]; then
-  _ocu_refresh=1
-  for _ocu_a in "$@"; do
-    case "$_ocu_a" in
-      --check|-h|--help) _ocu_refresh=0; break ;;
-    esac
-  done
-  if [ "$_ocu_refresh" -eq 1 ]; then
-    exec /bin/bash "$REPO/scripts/source_entry.sh" --refresh scripts/oc_upgrade.sh -- "$@"
-  fi
-  exec /bin/bash "$REPO/scripts/source_entry.sh" scripts/oc_upgrade.sh -- "$@"
+OPC_PRELUDE_REFRESH=1
+OPC_PRELUDE_SKIP=0
+for _ocu_a in "$@"; do
+  case "$_ocu_a" in
+    --check|-h|--help) OPC_PRELUDE_SKIP=1; break ;;
+  esac
+done
+OPC_PRELUDE_SCRIPT=scripts/oc_upgrade.sh
+if [ -f "$REPO/scripts/_published_source_prelude.sh" ]; then
+  source "$REPO/scripts/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$REPO/scripts/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$REPO/scripts/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 BIN="$HOME/.opencode/bin/opencode"
 SRC_ROOT="$HOME/diagnostics/opencode-src"
