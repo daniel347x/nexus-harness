@@ -102,6 +102,7 @@ import time
 from typing import Any
 import uuid
 
+from manager_session_ids import format_short_stamp, import_historical_title
 from published_source import stable_entry
 
 from ..door import SENDS_ENV
@@ -1989,8 +1990,9 @@ def on_mail_returned(tx, msg: Mapping[str, Any], attempt: Mapping[str, Any] | No
 # ---------------------------------------------------------------------------------------------- the world
 
 def _number(title: str | None) -> str | None:
-    m = re.search(r"Manager-Session-(\d{3,4}(?:-[a-z])?)", str(title or ""))
-    return m.group(1) if m else None
+    """The Manager-Session stamp a title carries, through the P1 historical-title codec."""
+    msid = import_historical_title(title)
+    return format_short_stamp(msid) if msid is not None else None
 
 
 def _adopted_primary(seats):

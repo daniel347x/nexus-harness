@@ -4,6 +4,9 @@ from __future__ import annotations
 import hashlib
 import re
 
+from session_ids import backend_of as session_backend_of
+
+from ..seats.address import AddressKind, VIEW_ID_RE, parse_address
 from ..store import StoreError
 
 
@@ -39,16 +42,15 @@ class MarkParityError(MarkError):
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 SID_RE = rf"(?:cc-{UUID_RE}(?:/agent-[A-Za-z0-9_-]{{1,256}})?|agy-{UUID_RE}|ses_[A-Za-z0-9]{{4,64}})"
 PART_RE = r"[A-Za-z0-9_-]{1,256}"
-VIEW_ID_RE = r"vw_[0-9a-f]{8,37}"
 PROGRAM_CORE_RE = r"[A-Z0-9]{3,16}"
 MODEL_RE = r"[^\s\x00-\x1f\x7f-\x9f/]+/[^\s\x00-\x1f\x7f-\x9f]+"
 
 _PROGRAM = re.compile(rf"^program:\[ap:({PROGRAM_CORE_RE})\]$")
 _SESSION = re.compile(rf"^session:({SID_RE})$")
 _TURN = re.compile(rf"^turn:({SID_RE})@({PART_RE})(?:/({PART_RE}))?$")
-_VIEW = re.compile(rf"^view:({VIEW_ID_RE})$")
 _MODEL = re.compile(rf"^model:({MODEL_RE})$")
 _SID = re.compile(rf"^{SID_RE}$")
+_SUBJECT_KINDS = (AddressKind.PROGRAM, AddressKind.SESSION, AddressKind.TURN, AddressKind.VIEW)
 
 _NOTE_SUBJECT_PREFIX = {"turn": "turn:", "session": "session:", "view_saved": "view:",
                         "view_recent": "view:", "program": "program:"}
@@ -58,26 +60,32 @@ def _refuse(subject) -> MarkAddressError:
     return MarkAddressError(f"not a canonical mark subject (bare UUIDs are ambiguous): {subject!r}")
 
 
+def _is_view_subject(subject: str) -> bool:
+    """A canonical ``view:vw_…`` subject through the one view grammar in ``address.py``."""
+    return subject.startswith("view:") and VIEW_ID_RE.fullmatch(subject[len("view:"):]) is not None
+
+
 def backend_of_sid(sid: str) -> str:
     """The one backend a prefixed session id names: cc- → claude, agy- → antigravity, ses_ → opencode."""
-    if not isinstance(sid, str) or not _SID.fullmatch(sid):
-        raise _refuse(sid)
-    if sid.startswith("cc-"):
-        return "claude"
-    if sid.startswith("agy-"):
-        return "antigravity"
-    if sid.startswith("ses_"):
-        return "opencode"
-    raise _refuse(sid)
+    try:
+        return session_backend_of(sid)
+    except (TypeError, ValueError):
+        raise _refuse(sid) from None
 
 
 def validate_subject(subject: str) -> str:
     """Admit exactly program:[ap:CORE], session:<prefixed sid>, turn:<prefixed sid>@<msg>[/<call>],
     view:<view_id> or model:<provider>/<model>; anything else (a bare UUID included) is refused."""
     if isinstance(subject, str):
-        for pattern in (_PROGRAM, _SESSION, _TURN, _VIEW, _MODEL):
-            if pattern.fullmatch(subject):
-                return subject
+        if _MODEL.fullmatch(subject):
+            return subject
+        try:
+            parsed = parse_address(subject, allowed_kinds=_SUBJECT_KINDS, min_opencode_len=4)
+        except ValueError:
+            raise _refuse(subject) from None
+        if parsed.kind is AddressKind.PROGRAM and _PROGRAM.fullmatch(parsed.canonical) is None:
+            raise _refuse(subject)
+        return parsed.canonical
     raise _refuse(subject)
 
 
@@ -132,7 +140,7 @@ def to_wire(subject: str) -> str:
     if match:
         sid, message, call = match.group(1), match.group(2), match.group(3)
         return f"item:{backend_of_sid(sid)}:{sid}@{message}" + (f"/{call}" if call else "")
-    if _VIEW.fullmatch(subject) or _MODEL.fullmatch(subject):
+    if _is_view_subject(subject) or _MODEL.fullmatch(subject):
         return subject
     raise _refuse(subject)
 
