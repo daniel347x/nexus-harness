@@ -134,7 +134,7 @@ def _carry_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(cf, "outside_checkpoint", checkpoint)
     monkeypatch.setattr(cf.status, "sealed_now", sealed_now)
     monkeypatch.setattr(cf, "live_blockers", quiet)
-    monkeypatch.setattr(cf.status, "known_cores", lambda: {"W5AP01"})
+    monkeypatch.setattr(cf.status, "known_cores", lambda: {"W5AP01"}, raising=False)
     monkeypatch.setattr(cf, "red_flags", lambda plan: [])
     monkeypatch.setattr(cf, "seal_all_busy", lambda: [])
     monkeypatch.setattr(cf, "window_problem", lambda *args: None)
