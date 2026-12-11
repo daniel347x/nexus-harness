@@ -122,7 +122,11 @@ META_KINDS: tuple = ("seat.started", "seat.ended", "steer.arrived", "leg.changed
 # an action's outcome.
 SB_KINDS: tuple = ("socket.landed", "seat.halted", "seat.gone", "seat.failed", "seat.rested", "seat.stalled",
                    "seat.waiting", "timer.fired", "commitment.changed", "action.done")
-ALLOC_KINDS: tuple = ("alloc.policy_changed", "alloc.look_recorded")
+ALLOC_KINDS: tuple = ("alloc.policy_changed", "alloc.look_recorded", "alloc.queue_changed", "alloc.hold_changed",
+                      "alloc.spike_changed", "alloc.ladder_changed", "alloc.directive_committed",
+                      "alloc.actuation_recorded", "alloc.actuation_resolved", "alloc.look_checkpoint_committed",
+                      "alloc.price_run_recorded", "alloc.artifact_registered", "alloc.notice_recorded",
+                      "alloc.reconciled")
 # The mailbox's facts (W2-A §6.1): each written by the msg package alone, beside its own rows in one transaction.
 MSG_KINDS: tuple = ("mail.sent", "mail.delivered", "mail.withdrawn", "mail.returned", "mail.held",
                     "mail.resolved", "mail.answered", "mail.handover_opened", "mail.handover_resolved",
@@ -494,6 +498,17 @@ class Store:
             return None
         info = _classify_restore_marker(self.path.parent / RESTORE_MARKER_NAME)
         return None if info is None else info["state"]
+
+    def enable_foreign_keys(self) -> None:
+        """Enforce this connection's declared foreign keys (outside any transaction, where the pragma would no-op).
+
+        SQLite runs with foreign-key enforcement off by default; a module that declares references (the allocator's
+        actuation ledger does) calls this once before its schema step. The pragma is per connection, and setting it
+        inside an open transaction is silently ignored, so this is called on the writer path only, before any
+        ``BEGIN``. It writes no row.
+        """
+        with self._held():
+            self._run("PRAGMA foreign_keys=ON")
 
     def close(self) -> None:
         """Close the connection, from any thread; another thread's open transaction ends first."""
