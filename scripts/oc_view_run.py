@@ -365,8 +365,9 @@ _BOOM_REGISTERED_SOURCES = frozenset({"aliases", "programs"})
 def _ensure_program(cache, program):
     """Resolve the program or register it once (Boom.register_program); returns its display program string.
 
-    Only a `prog_boom_programs`/alias resolution counts as registered: a Meta-index-only program (`source`
-    "meta_programs") is registered here with zero Workflowy I/O, so its first request claims normally."""
+    Only a `prog_boom_programs`/alias resolution counts as registered: a program that exists only in the Meta
+    index (its resolved `source` names the Meta program table) is registered here with zero Workflowy I/O, so its
+    first request claims normally."""
     from engine.prog.boom import AliasConflictError, BoomNotMigrated
     meta = _program_meta(cache)
     if meta.get("program") and meta.get("source") in _BOOM_REGISTERED_SOURCES:
