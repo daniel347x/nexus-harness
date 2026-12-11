@@ -219,3 +219,64 @@ def test_wo5_verify_parity_rejects_state_drift_and_stray_or_mismatched_holder(tm
         parity = verify_parity(w.store, w.roles, w.meta, w.wf, plan=plan)
         assert parity["ok"] is False
         assert any("unexpected open holder" in item for item in parity["mismatches"]), parity["mismatches"]
+
+
+def test_backfill_ignores_unrelated_malformed_fence_and_refuses_corrupt_target_fence(tmp_path, monkeypatch):
+    """Keyed YAML extraction ignores unrelated malformed fences (e.g. archived quick_state) while failing closed
+    when the program_interface or conductor_sessions_archive fence itself is corrupt."""
+    malformed_extra = (
+        "\n```yaml\n"
+        "policy:\n"
+        "  profile: quick\n"
+        "quick_state:\n"
+        "  support:\n"
+        "    - {role: test-runner, state: done (verdict: needs a fix leg)}\n"
+        "```\n"
+    )
+
+    ok_dir = tmp_path / "unrelated_malformed"
+    ok_dir.mkdir()
+    with world(ok_dir, monkeypatch) as w:
+        w.session(C)
+        w.session(O)
+        w.wf.notes[ARCH_EARLIER] = legacy_archive_note([legacy_row(1, C, state="stopped", report=REPORT)]) + malformed_extra
+        w.wf.notes[P] = legacy_root_note([legacy_row(2, O, report="[ap:C10002]")], f'"{ARCH_EARLIER}"') + malformed_extra
+        w.wf.names[ARCH_EARLIER] = "Conductor sessions archive"
+        w.wf.allow_archive_reads = True
+
+        plan = plan_backfill(w.store, w.roles, w.meta, w.wf, programs=[P], config_path=ok_dir / "absent.json")
+        assert [(row["number"], row["session"]) for row in plan.rows] == [(1, C), (2, O)]
+        result = apply_backfill(w.store, w.roles, plan)
+        assert result.ok and result.inserted == 2
+        parity = verify_parity(w.store, w.roles, w.meta, w.wf, plan=plan)
+        assert parity == {"ok": True, "mismatches": [], "checked": 2}, parity
+
+    corrupt_root = tmp_path / "corrupt_interface"
+    corrupt_root.mkdir()
+    with world(corrupt_root, monkeypatch) as w:
+        w.wf.notes[P] = (
+            "```yaml\n"
+            "program_interface:\n"
+            "  sessions:\n"
+            "    - {number: 1, state: done (verdict: broken)}\n"
+            "```\n"
+        )
+        with pytest.raises(ValueError, match="corrupt program_interface YAML"):
+            plan_backfill(w.store, w.roles, w.meta, w.wf, programs=[P], config_path=corrupt_root / "absent.json")
+        assert w.store.read("SELECT COUNT(*) FROM seats_tenures")[0][0] == 0
+
+    corrupt_arch = tmp_path / "corrupt_archive"
+    corrupt_arch.mkdir()
+    with world(corrupt_arch, monkeypatch) as w:
+        w.session(O)
+        w.wf.notes[ARCH_EARLIER] = (
+            "```yaml\n"
+            "conductor_sessions_archive:\n"
+            "  sessions: [not closed\n"
+            "```\n"
+        )
+        w.wf.notes[P] = legacy_root_note([legacy_row(2, O, report="[ap:C10002]")], f'"{ARCH_EARLIER}"')
+        w.wf.allow_archive_reads = True
+        with pytest.raises(ValueError, match="corrupt sessions_archive YAML"):
+            plan_backfill(w.store, w.roles, w.meta, w.wf, programs=[P], config_path=corrupt_arch / "absent.json")
+        assert w.store.read("SELECT COUNT(*) FROM seats_tenures")[0][0] == 0

@@ -15,8 +15,9 @@ raises with a diagnostic naming the input, before any write. Historical rows are
 Program Core reads as live becomes the open tenure.
 
 Self-contained on purpose (Guard #2): the engine's Meta must be passed in as ``meta`` (``meta.program`` /
-``meta.session`` are called on it), never imported, and this module carries its own YAML/archive reader instead of the
-retired ``oc_registry`` readers.
+``meta.session`` are called on it), never imported, and this module reuses ``oc_view.extract_yaml_block_status``
+for keyed YAML block extraction while carrying its own ``sessions_archive`` chain reader instead of the retired
+``oc_registry`` readers.
 """
 from __future__ import annotations
 
@@ -28,13 +29,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-import yaml
-
 import oc_binding
 
 from . import tenures
 
-_FENCE = re.compile(r"```(?:yaml|yml)\s*\n(.*?)```", re.S)
 _AP = re.compile(r"\[ap:[A-Za-z0-9]{2,}\]", re.I)
 _SESSION = re.compile(
     r"\b(?:cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -151,28 +149,20 @@ def _scope_of(value) -> str:
 
 # ---------------------------------------------------------------------------------------------- YAML
 
-def _mappings(note, *, what: str, handle: str) -> list[dict]:
-    """Every YAML mapping a note carries: each fenced block it has, else the note itself; corrupt YAML is loud."""
-    docs, fenced = [], False
-    for body in _FENCE.findall(note or ""):
-        fenced = True
-        try:
-            docs.append(yaml.safe_load(body))
-        except yaml.YAMLError as error:
-            raise ValueError(f"corrupt {what} YAML in {handle}: {error}") from None
-    if not fenced:
-        try:
-            docs.append(yaml.safe_load(note or ""))
-        except yaml.YAMLError as error:
-            raise ValueError(f"corrupt {what} YAML in {handle}: {error}") from None
-    return [doc for doc in docs if isinstance(doc, dict)]
+def _yaml_block(note: str | None, *, key: str, what: str, handle: str) -> dict:
+    """Extract only the ``key`` YAML mapping via ``oc_view.extract_yaml_block_status``; missing or corrupt is loud."""
+    from oc_view import extract_yaml_block_status  # noqa: PLC0415 — reuse the CLI extractor without a load-time import
+
+    status, doc = extract_yaml_block_status(note or "", key)
+    if status == "unparseable":
+        raise ValueError(f"corrupt {what} YAML in {handle}: unparseable {key} block")
+    if status != "ok" or not isinstance(doc, dict) or not isinstance(doc.get(key), dict):
+        raise ValueError(f"corrupt {what} YAML in {handle}: no {key} mapping")
+    return doc[key]
 
 
 def _interface(note: str, handle: str) -> dict:
-    for doc in _mappings(note, what="program_interface", handle=handle):
-        if isinstance(doc.get("program_interface"), dict):
-            return doc["program_interface"]
-    raise ValueError(f"corrupt program_interface YAML in {handle}: no program_interface mapping")
+    return _yaml_block(note, key="program_interface", what="program_interface", handle=handle)
 
 
 def _normalize_pointer_text(raw: str) -> str:
@@ -212,21 +202,20 @@ def _decode_archive_pointer(value, *, where: str, allow_none: bool = True) -> st
 
 
 def _archive(note: str, handle: str) -> tuple[dict, list[str], list]:
-    for doc in _mappings(note, what="sessions_archive", handle=handle):
-        body = doc.get("conductor_sessions_archive")
-        if isinstance(body, dict) and isinstance(body.get("sessions"), list):
-            earlier = body.get("earlier")
-            where = f"sessions_archive.earlier in {handle}"
-            if earlier is None:
-                links = []
-            elif isinstance(earlier, (str, dict)):
-                links = [_decode_archive_pointer(earlier, where=where, allow_none=False)]
-            elif isinstance(earlier, list):
-                links = [_decode_archive_pointer(item, where=where, allow_none=False) for item in earlier]
-            else:
-                raise ValueError(f"corrupt sessions_archive.earlier in {handle}: malformed value {earlier!r}")
-            return body, links, body["sessions"]
-    raise ValueError(f"corrupt sessions_archive YAML in {handle}: no conductor_sessions_archive mapping with sessions")
+    body = _yaml_block(note, key="conductor_sessions_archive", what="sessions_archive", handle=handle)
+    if not isinstance(body.get("sessions"), list):
+        raise ValueError(f"corrupt sessions_archive YAML in {handle}: no conductor_sessions_archive mapping with sessions")
+    earlier = body.get("earlier")
+    where = f"sessions_archive.earlier in {handle}"
+    if earlier is None:
+        links = []
+    elif isinstance(earlier, (str, dict)):
+        links = [_decode_archive_pointer(earlier, where=where, allow_none=False)]
+    elif isinstance(earlier, list):
+        links = [_decode_archive_pointer(item, where=where, allow_none=False) for item in earlier]
+    else:
+        raise ValueError(f"corrupt sessions_archive.earlier in {handle}: malformed value {earlier!r}")
+    return body, links, body["sessions"]
 
 
 def _read_root(wf, handle: str) -> str:
