@@ -723,6 +723,9 @@ class ClaudeList:
         self._enrichment_retry_at: float = -math.inf   # one bounded refill retry a minute while that error stands
         self._room_observed_at: float | None = None    # the last successful Room observation behind the snapshot
         self._room_items: dict[str, dict] = {}  # follower-owned Room inventory and placement provenance
+        self._unknown_checked_at: dict[str, float] = {}  # last clean healthy probe of persistently-unknown rows
+        self._ledger_at: float = -math.inf
+        self._ledger_cache: dict | None = None
         self.health, self.health_at = {}, -math.inf
         self.loaded, self.programs, self.ids = set(), set(), set()
         self.dirty, self.one_rows = set(), {}
@@ -1564,7 +1567,17 @@ class ClaudeList:
     def _membership(self, views, touched, force, *, room_full_fill=False):
         """Close program and parent edges without caching failed Room reads as covered."""
         f, now = self.facade, self.clock()
-        pins, ledger = f.universe.membership(), f.universe.ledger()
+        pins = f.universe.membership()
+        default_ledger = (getattr(f.universe.ledger, '__module__', None) == 'oc_seal_ledger'
+                          and getattr(f.universe.ledger, '__name__', None) == 'read')
+        if (default_ledger and self._ledger_cache is not None
+                and not force and not room_full_fill and now - self._ledger_at < 10.0):
+            ledger = self._ledger_cache
+        else:
+            ledger = f.universe.ledger()
+            if default_ledger:
+                self._ledger_cache = ledger
+                self._ledger_at = now
         with f.universe.lock:
             other = f.universe._rows['opencode']
             idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
@@ -2084,7 +2097,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus bounded backend coverage; per-session events reconcile only their named session, program.changed refreshes running-program status via Room.programs(handles=...) without draining program sessions, structural program events (leg/tenure/conductor) apply drained p_items directly without per-session re-queries, and large session batches read via Room.sessions_by_id. Canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus O(1) backend coverage via Room.sessions(running=True, state='ended', limit=1) (zero tenure scans); per-session events reconcile only their named session, program.changed refreshes running-program status via Room.programs(handles=...) without draining program sessions, structural program events (leg/tenure/conductor) apply drained p_items directly without per-session re-queries, persistently-unknown rows on healthy coverage throttle redundant re-probes to 30 s while outages and coverage transitions probe immediately, and large session batches read via Room.sessions_by_id. Canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -2190,9 +2203,11 @@ class ClaudeList:
                                     break
                             if not refill:
                                 # Changes reports event-store coverage only. Feed silence has no per-session
-                                # event, so ask one bounded inventory page for current backend coverage too.
+                                # event, so ask Room.sessions(running=True, state='ended', limit=1): it returns
+                                # exact backend coverage immediately without scanning sessions or tenures.
+                                prev_room_error = self._room_error
                                 try:
-                                    coverage_answer = room.sessions(limit=1)
+                                    coverage_answer = room.sessions(running=True, state='ended', limit=1)
                                 except pane_room.ROOM_READ_ERRORS:
                                     coverage_answer = None
                                 coverage = (coverage_answer.get('coverage') or {}
@@ -2205,6 +2220,9 @@ class ClaudeList:
                                     self._room_error = None  # this lap's Room reads are clean: recover at once
                                 else:
                                     self._room_error = 'Room coverage read failed'
+                                    self._unknown_checked_at.clear()
+                                if changed_program_status:
+                                    self._ledger_at = -math.inf
                                 if self.minute != int(now // 60):
                                     # Once a minute, not every one-second lap. Refill laps skip this: _fill
                                     # has just drained the running programs, and this lap never does a second fill.
@@ -2225,7 +2243,7 @@ class ClaudeList:
                                                 prog_ans, None, 'Room programs drain failed')
                                 elif changed_program_status:
                                     # program.changed updates materialized summary status (running vs idle/sealed)
-                                    # without altering meta_sessions; update running-program cores directly via
+                                    # without altering indexed sessions; update running-program cores directly via
                                     # indexed Room.programs(handles=...) instead of draining program sessions.
                                     status_handles = sorted(changed_program_status)
                                     for start in range(0, len(status_handles), 200):
@@ -2256,13 +2274,19 @@ class ClaudeList:
                                             self._programs_error = _drain_reason(
                                                 prog_ans, None, 'Room programs read failed')
                                             break
+                                if prev_room_error is not None:
+                                    self._unknown_checked_at.clear()
                                 for sid, held in tuple(self.rows.items()):
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                     current = coverage.get(backend, 'unknown')
                                     unread = current not in ('ok', 'stale')
-                                    if (unread or current != self.room_coverage.get(backend)
-                                            or held.get('_room_state') == 'unknown'):
+                                    if unread or current != self.room_coverage.get(backend):
+                                        self._unknown_checked_at.pop(sid, None)
                                         changed_sessions.add(sid)
+                                    elif held.get('_room_state') == 'unknown':
+                                        checked_at = self._unknown_checked_at.get(sid)
+                                        if checked_at is None or now - checked_at >= 30.0:
+                                            changed_sessions.add(sid)
                                     if unread:
                                         item = {**self._room_items.get(sid, {}), 'id': sid,
                                                 'state': 'unknown', 'phase': 'unknown'}
@@ -2278,6 +2302,11 @@ class ClaudeList:
                                         for stale_key in ('assessment', 'turn_live', 'settled',
                                                           'process_kept'):
                                             item.pop(stale_key, None)
+                                        self._unknown_checked_at.pop(sid, None)
+                                    elif (item.get('state') or 'unknown') == 'unknown':
+                                        self._unknown_checked_at[sid] = now
+                                    else:
+                                        self._unknown_checked_at.pop(sid, None)
                                     self._apply_room_place(sid, item)
                                     merged = self._merge_room_host(item, self.rows.get(sid))
                                     self._hold([merged], touched)
@@ -2287,6 +2316,7 @@ class ClaudeList:
                                         self.manager_selection.discard(sid)
 
                                 def _drop_room_item(sid):
+                                    self._unknown_checked_at.pop(sid, None)
                                     self.rows.pop(sid, None)
                                     self._room_items.pop(sid, None)
                                     self.evidence.pop(sid, None)
@@ -2410,6 +2440,8 @@ class ClaudeList:
                         touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
                         self.names = dict(names)
                     if refill:
+                        self._unknown_checked_at.clear()
+                        self._ledger_at = -math.inf
                         if reset_store:
                             lap_feed['refill_claude_reset'] = True
                             lap_feed['refill_agy_reset'] = True

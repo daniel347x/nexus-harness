@@ -629,10 +629,13 @@ class PinsKind(LegacyKind):
     def read(self, shard, rev, *, uncached=False):
         """A matching rev is answered unchanged; a full read pairs the entries with the same snapshot's revision."""
         try:
-            shot = self.store.snapshot()
+            try:
+                shot = self.store.snapshot(rev=rev, uncached=uncached)
+            except TypeError:
+                shot = self.store.snapshot()
         except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
-        if not uncached and rev is not None and rev == shot['revision']:
+        if shot.get('unchanged') or (not uncached and rev is not None and rev == shot['revision']):
             return {'schemaVersion': 1, 'kind': self.name, 'revision': shot['revision'], 'unchanged': True}
         return self.envelope(shot['revision'], shot['pins'])
 
@@ -656,15 +659,19 @@ class StarsKind(PinsKind):
 
     @staticmethod
     def _require_migrated():
-        """Fail closed before the one-time import: stars are the one kind still behind SessionPins."""
-        from engine.mark import MarkStore
-        store = MarkStore.open()
-        try:
+        """Fail closed before the one-time import: read-only check over Store.reader(), never Store.open()."""
+        with mark_document.open_marks(read_only=True) as store:
             store.require_migrated()
-        finally:
-            store.close()
 
     def read(self, shard, rev, *, uncached=False):
+        if (not uncached and rev is not None and type(self.store) is SessionPins
+                and getattr(self.store, '_store', None) is None
+                and type(self.store).snapshot is SessionPins.snapshot):
+            with mark_document.open_marks(read_only=True) as store:
+                current = store.revision('stars')
+            if rev == current:
+                return {'schemaVersion': 1, 'kind': self.name, 'revision': current, 'unchanged': True}
+            return super().read(shard, rev, uncached=uncached)
         self._require_migrated()
         return super().read(shard, rev, uncached=uncached)
 
@@ -786,8 +793,11 @@ class ViewRootsKind(LegacyKind):
 
     def read(self, shard, rev, *, uncached=False):
         try:
-            revision, listed = self.store.read(shard, snapshot=True)
-            if not uncached and shard is None and rev is not None and rev == revision:
+            try:
+                revision, listed = self.store.read(shard, snapshot=True, rev=rev, uncached=uncached)
+            except TypeError:
+                revision, listed = self.store.read(shard, snapshot=True)
+            if listed is None or (not uncached and shard is None and rev is not None and rev == revision):
                 return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
             return self.envelope(revision, listed)
         except OSError as error:

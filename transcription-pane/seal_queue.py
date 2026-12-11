@@ -143,7 +143,7 @@ def _child(argv, deadline):
 #   id=opc-pane@SealQueue,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: a startup recovery deferred by pre-cutover ProgNotMigrated retries on the first post-migration run_one() tick before selecting queued work, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
+#   comment=The Manager App's one persisted queue for Seal, Unseal, Release, Revoke release and (U03) ⏸ Pause / ▶ Unpause, now stored in the engine's prog_records(kind='seal_request') and prog_meta('seal_queue_meta') through ProgRecords.queue_mutate (one SQLite transaction, zero queue file, zero flock, fail-closed ProgNotMigrated before records_migrated_at), and its one worker thread: idle recover() and _next() ticks inspect status() strictly through Store.reader() and only open Store.open()/BEGIN IMMEDIATE when a running recovery or due queued entry is present; a startup recovery deferred by pre-cutover ProgNotMigrated retries on the first post-migration run_one() tick before selecting queued work, then runs oc.sh seal, release or pause --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline. Release records Dan's press with its device and fixed reason; finished entries supply its Undo without a second store. Pause and Unpause take one program, never a batch, and run oc.sh pause CORE --by Dan (--undo to unpause), the pause record's one writer, whose reply carries the seal's classes. Account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, an entry running at a restart is looked at again, and queued_at stays monotonic so the persisted order is the press order. The child dies with the pane thread that started it (PR_SET_PDEATHSIG), so a killed pane leaves no orphan.,
 # ]
 class SealQueue:
     def __init__(self, *, store=None, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
@@ -290,6 +290,13 @@ class SealQueue:
 
     def recover(self):
         """At start: an entry the pane left running is looked at again, no sooner than RETRY_AFTER."""
+        if self._store is None:
+            # Read-only pre-check: avoid opening Store.open() / BEGIN IMMEDIATE when nothing was left running.
+            # ProgRecords.seal_queue_status still raises ProgNotMigrated on an unmigrated store.
+            snap = self.status()
+            if not any(e.get('state') == 'running' for e in snap['entries']):
+                self._recovered = True
+                return True
         def change(data):
             for e in data['entries']:
                 if e['state'] == 'running':
@@ -319,6 +326,15 @@ class SealQueue:
         return args
 
     def _next(self):
+        if self._store is None:
+            # Idle poll pre-check strictly on Store.reader(): never open Store.open() or BEGIN IMMEDIATE
+            # every 5 s while the queue is empty or paused.
+            snap = self.status()
+            if snap['paused']:
+                return None
+            now = self.clock()
+            if not any(e.get('state') == 'queued' and (e.get('not_before') or 0) <= now for e in snap['entries']):
+                return None
         def change(data):
             if data['paused']:
                 return None

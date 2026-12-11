@@ -26,10 +26,22 @@ class ReadFailure(Exception):
 
 
 @contextmanager
-def open_marks(clock=time.time):
-    """One lazily opened MarkStore for this call: OC_ENGINE_DIR is read here, never at import time."""
-    from engine.mark import MarkStore
-    marks = MarkStore.open(clock=clock)
+def open_marks(clock=time.time, *, read_only=False):
+    """One lazily opened MarkStore for this call: OC_ENGINE_DIR is read here, never at import time.
+
+    Read callers pass ``read_only=True`` to open SQLite strictly through ``Store.reader()`` (mode=ro, zero
+    PRAGMA/schema writes, zero WAL_WRITE_LOCK contention). Write callers keep ``MarkStore.open()``."""
+    from engine.mark import MarkMigrationPendingError, MarkStore
+    from engine.store import StoreError
+    if read_only:
+        try:
+            marks = MarkStore.reader(clock=clock)
+        except StoreError as error:
+            if 'no engine store at ' in str(error):
+                raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy') from None
+            raise
+    else:
+        marks = MarkStore.open(clock=clock)
     try:
         yield marks
     finally:
@@ -109,7 +121,7 @@ class MarkDocument:
 
     def read(self, rev=None):
         """The GET reply {schemaVersion, kind, revision, entries}; {…, unchanged: true} while `rev` still matches."""
-        with open_marks(self.clock) as marks:
+        with open_marks(self.clock, read_only=True) as marks:
             revision = self._revision(marks)
             if rev is not None and rev == revision:
                 return {'schemaVersion': SCHEMA, 'kind': self.kind, 'revision': revision, 'unchanged': True}
@@ -217,7 +229,7 @@ class MarkDocument:
         if self.kind != 'view-saved':
             raise ValueError(f'{self.kind} keeps no note versions')
         view_id = key[len('view:'):] if key.startswith('view:') else key
-        with open_marks(self.clock) as marks:
+        with open_marks(self.clock, read_only=True) as marks:
             return marks.note_versions('view_saved', view_id)
 
 

@@ -201,7 +201,7 @@ def _dump(value) -> str:
 #   id=opc-marks@MarkStore,
 #   slice_labels=opc-marks,opc-engine,
 #   kind=ast,
-#   comment=The sole writer for the mark_* tables: fail-closed migrated_at gate, CAS versions, keep/star invariants, atomic note parts and C8 note history, and opaque view upserts, every write inside one Store.write("mark") transaction with zero filesystem or network I/O.,
+#   comment=The sole owner for the mark_* tables: writer open() plus strict read-only reader() over Store.reader() (zero schema writes or WAL_WRITE_LOCK), fail-closed migrated_at gate, CAS versions, keep/star invariants, atomic note parts and C8 note history, list_notes(..., include_captured=False) for blob-free index scans, and opaque view upserts; every write runs inside one Store.write("mark") transaction with zero filesystem or network I/O.,
 # ]
 class MarkStore:
     """Marks, notes and views for every Engine Room caller, on the one engine store."""
@@ -209,6 +209,7 @@ class MarkStore:
     def __init__(self, store: Store, *, clock=time.time):
         self._store = store
         self._clock = clock
+        self._migrated_ts: float | None = None
 
     # ------------------------------------------------------------------ opening and the gate
 
@@ -222,6 +223,11 @@ class MarkStore:
             store.close()
             raise
         return cls(store, clock=clock)
+
+    @classmethod
+    def reader(cls, path=None, *, clock=time.time) -> "MarkStore":
+        """Open the existing store strictly read-only through Store.reader(), with zero PRAGMA or schema writes."""
+        return cls(Store.reader(path), clock=clock)
 
     def close(self) -> None:
         """Close the underlying engine store."""
@@ -240,9 +246,15 @@ class MarkStore:
 
     def require_migrated(self) -> float:
         """The recorded migrated_at, or MarkMigrationPendingError (every live path fails closed)."""
-        if not self._table_exists("mark_meta") or not self._migrated_value():
+        if self._migrated_ts is not None:
+            return self._migrated_ts
+        if not self._table_exists("mark_meta"):
             raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
-        return float(self._migrated_value())
+        raw = self._migrated_value()
+        if not raw:
+            raise MarkMigrationPendingError("mark migration pending; run oc.sh room mark import-legacy")
+        self._migrated_ts = float(raw)
+        return self._migrated_ts
 
     def admit_fresh(self, ts=None) -> float:
         """Admit a store with nothing to import: ensure the schema and record migrated_at.
@@ -794,8 +806,8 @@ class MarkStore:
         return self._note_row(rows[0], parts)
 
     def list_notes(self, subject_kind: str | None = None, *, include_deleted: bool = False,
-                   include_parts: bool = False) -> list[NoteRow]:
-        """Note rows by kind, live ones only unless include_deleted."""
+                   include_parts: bool = False, include_captured: bool = True) -> list[NoteRow]:
+        """Note rows by kind, live ones only unless include_deleted; omit captured blobs when include_captured=False."""
         self.require_migrated()
         where, args = [], []
         if subject_kind is not None:
@@ -803,7 +815,10 @@ class MarkStore:
             args.append(subject_kind)
         if not include_deleted:
             where.append("state='live'")
-        sql = "SELECT * FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
+        cols = ("*" if include_captured else
+                "id, subject, subject_kind, subject_id, text, NULL AS captured, captured_sha256, "
+                "created_at, updated_at, noted_at, state, version")
+        sql = f"SELECT {cols} FROM mark_notes" + (f" WHERE {' AND '.join(where)}" if where else "")
         rows = self._store.read(sql + " ORDER BY updated_at DESC, id", tuple(args))
         notes = []
         for row in rows:

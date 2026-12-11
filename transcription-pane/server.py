@@ -277,13 +277,10 @@ _view_roots = ViewRoots()  # View's recent roots (the outer history), one list f
 
 
 def _require_mark_migration():
-    """Fail closed until the one-time mark import has run: the App's mark stores now live in the engine."""
-    from engine.mark import MarkStore
-    store = MarkStore.open()
-    try:
+    """Fail closed until the one-time mark import has run: strictly read-only over Store.reader()."""
+    import mark_document
+    with mark_document.open_marks(read_only=True) as store:
         store.require_migrated()
-    finally:
-        store.close()
 
 
 def _view_root_metadata(factory):

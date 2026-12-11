@@ -153,7 +153,7 @@ class ItemStars:
 
     def _index(self, marks):
         """(active entries, retained entries) keyed by wire item key, notes included; only turn subjects."""
-        notes = {row.subject_id: row for row in marks.list_notes('turn')}
+        notes = {row.subject_id: row for row in marks.list_notes('turn', include_captured=False)}
         active, retained = {}, {}
         for row in marks.list_marks('star', subject_range=('turn:', 'turn;'), include_cleared=True):
             key = _wire(row.subject)
@@ -175,18 +175,18 @@ class ItemStars:
 
     def revision(self):
         """The list's change witness (stars and turn notes together); '0.0' before anything is written."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._revision(marks)
 
     def snapshot(self, *, uncached=False):
         """(revision, active stars, retained notes, retained noted entries) from one fresh read."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._snapshot(marks)
 
     def page(self, *, rev=None, after=None, limit=200, uncached=False):
         """One revisioned slice: active stars first, then noted retained entries. None for the entry maps
         means unchanged; `next_after` names the last key while more remain."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             revision = self._revision(marks)
             if not uncached and after is None and rev is not None and rev == revision:
                 return revision, None, None, None, None
@@ -200,24 +200,24 @@ class ItemStars:
         return revision, stars, {key: entry['note'] for key, entry in noted.items()}, noted, next_after
 
     def all(self):
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._index(marks)[0]
 
     def retained_notes(self):
         """{key: note} for the unstarred entries that carry a note, so a note outlives its star in the page."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return {key: entry['note'] for key, entry in self._index(marks)[1].items() if entry.get('note')}
 
     def retained_noted(self):
         """{key: entry} for the unstarred entries that carry a note, whole entries as `all()` answers active ones."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return {key: entry for key, entry in self._index(marks)[1].items() if entry.get('note')}
 
     def get(self, key):
         """(entry, 'active' | 'retained') or (None, None)."""
         subject = self._subject(key)
         note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             row = marks.get_mark(subject, 'star') or marks.get_mark(subject, 'star', include_cleared=True)
             note = marks.get_note('turn', note_id)
         if row is None:
@@ -231,7 +231,7 @@ class ItemStars:
         """
         subject = self._subject(key)
         note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             row = marks.get_mark(subject, 'star', include_cleared=True)
             note = marks.get_note('turn', note_id, include_deleted=True)
         if row is None:
@@ -345,7 +345,7 @@ class ItemStars:
     def note_versions(self, key):
         """This item's exact C8 versions from mark_history; no recovery folder."""
         note_id = self._note_id(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return marks.note_versions('turn', note_id)
 
 

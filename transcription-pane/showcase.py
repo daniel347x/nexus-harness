@@ -44,19 +44,22 @@ class Showcase:
 
     def get(self, key):
         subject = self._subject(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             row = marks.get_mark(subject, self.kind)
         return {'pinned_at': row.set_at} if row is not None else None
 
     def all(self):
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._entries(marks)
 
-    def snapshot(self):
+    def snapshot(self, *, rev=None, uncached=False):
         """Entries, state and the store's own revision captured in one read, as a marks GET needs."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
+            revision = marks.revision(self.rev_kind)
+            if not uncached and rev is not None and rev == revision:
+                return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
             return {'state': 'ok', 'pins': self._entries(marks), 'path': '', 'detail': '',
-                    'revision': marks.revision(self.rev_kind)}
+                    'revision': revision}
 
     def _set_change(self, key, pinned):
         """The per-key mutation behind set(): applies to the in-batch pins dict, holding no lock itself."""

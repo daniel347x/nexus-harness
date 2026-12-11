@@ -54,19 +54,22 @@ class SessionNotes:
 
     def get(self, key):
         native = self._native(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             row = marks.get_note('session', native)
         return self._entry(row) if row is not None and row.text else None
 
     def all(self):
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._entries(marks)
 
-    def snapshot(self):
+    def snapshot(self, *, rev=None, uncached=False):
         """Entries, state and the store's own revision captured in one read, as a marks GET needs."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
+            revision = marks.revision(self.rev_kind)
+            if not uncached and rev is not None and rev == revision:
+                return {'state': 'ok', 'pins': None, 'path': '', 'detail': '', 'revision': revision, 'unchanged': True}
             return {'state': 'ok', 'pins': self._entries(marks), 'path': '', 'detail': '',
-                    'revision': marks.revision(self.rev_kind)}
+                    'revision': revision}
 
     def set_note(self, key, text):
         """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
@@ -87,5 +90,5 @@ class SessionNotes:
     def note_versions(self, key):
         """This session's exact C8 versions from mark_history; no recovery files."""
         native = self._native(key)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return marks.note_versions('session', native)

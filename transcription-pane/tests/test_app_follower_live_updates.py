@@ -351,3 +351,234 @@ def test_snapshot_builder_idle_lap_skips_seal_sql_reads_and_rebuilds_on_seal_eve
         assert len(q_sealed_calls) == 1 and len(read_calls) == 1
     finally:
         builder.close()
+
+
+def test_read_only_mark_readers_and_item_stars_never_open_rw_or_scan_captured_blobs(room_app, monkeypatch):
+    """All read-only mark readers use Store.reader() (zero Store.open()), and ItemStars._index skips captured blobs."""
+    from bookmarks import Bookmarks
+    from claude_launch import SessionNames
+    from engine.store import Store
+    from item_stars import ItemStars
+    import mark_document
+    import marks as marks_mod
+    from oc_pins import SessionPins
+    from round_reads import RoundReads
+    from session_notes import SessionNotes
+    from showcase import Showcase
+    from view_roots import ViewRoots
+
+    rig = room_app
+    _migrate_rig(rig)
+    sid = execution("claude", 801)
+    item_key = f"item:claude:{sid}@msg_1"
+    # Seed one item star with a large captured body, plus one name/showcase/bookmark/note/read/view.
+    items = ItemStars(clock=lambda: T0)
+    items.star(item_key, lambda: ({"kind": "message", "role": "assistant", "time": T0, "excerpt": "hi"},
+                                  {"schemaVersion": 1, "key": item_key, "text": "X" * 50000}))
+    SessionNames().set(sid[3:], "Manager-Session-801", manager_session="801")
+    Showcase(clock=lambda: T0).set("program:PROG01", True)
+    Bookmarks(clock=lambda: T0).set("program:PROG01", True)
+    SessionNotes(clock=lambda: T0).save_note(f"session:claude:{sid}", {"text": "note", "base": ""})
+    RoundReads(clock=lambda: T0).write(f"claude:{sid}", {item_key: True})
+    ViewRoots(clock=lambda: T0).apply({"schemaVersion": 1, "op": "visit", "root_kind": "node",
+                                       "root_ref": "[ap:PROG01]", "render_spec": {"node": "[ap:PROG01]"}})
+
+    # Now forbid Store.open completely for every read-only operation.
+    def forbid_rw(*args, **kwargs):
+        raise AssertionError("read-only mark path must never call Store.open()")
+
+    monkeypatch.setattr(Store, "open", classmethod(forbid_rw))
+    list_notes_captured_flags = []
+    real_list_notes = MarkStore.list_notes
+
+    def spy_list_notes(self, *args, **kwargs):
+        list_notes_captured_flags.append(kwargs.get("include_captured", True))
+        return real_list_notes(self, *args, **kwargs)
+
+    monkeypatch.setattr(MarkStore, "list_notes", spy_list_notes)
+
+    assert SessionNames().all()[sid[3:]] == "Manager-Session-801"
+    assert "program:PROG01" in Showcase(clock=lambda: T0).all()
+    assert Showcase(clock=lambda: T0).snapshot(rev=Showcase(clock=lambda: T0).snapshot()["revision"])["unchanged"] is True
+    assert "program:PROG01" in Bookmarks(clock=lambda: T0).all()
+    assert SessionNotes(clock=lambda: T0).all()[f"session:claude:{sid}"]["note"] == "note"
+    assert RoundReads(clock=lambda: T0).read(f"claude:{sid}")["reads"][item_key]["read"] is True
+    rev_vr, listed_vr = ViewRoots(clock=lambda: T0).read(snapshot=True)
+    assert listed_vr["roots"] and ViewRoots(clock=lambda: T0).read(snapshot=True, rev=rev_vr) == (rev_vr, None)
+    assert mark_document.MarkDocument("model-choices", "model-choices", clock=lambda: T0).read()["kind"] == "model-choices"
+    stars_kind = marks_mod.StarsKind(SessionPins())
+    stars_reply = stars_kind.read(None, None)
+    assert stars_kind.read(None, stars_reply["revision"])["unchanged"] is True
+    rev_is, stars_map, _, _, _ = items.page()
+    assert item_key in stars_map
+    assert list_notes_captured_flags and list_notes_captured_flags[-1] is False
+    # Exact body() still returns the full captured payload read-only.
+    assert len(items.body(item_key)["text"]) == 50000
+
+
+def test_seal_queue_idle_recover_and_next_never_open_rw_store(room_app, monkeypatch):
+    """Idle SealQueue.recover() and _next()/run_one() stay strictly read-only on Store.reader()."""
+    from engine.store import Store
+
+    rig = room_app
+    _migrate_rig(rig)
+    queue = SealQueue(clock=lambda: T0)
+
+    def forbid_rw(*args, **kwargs):
+        raise AssertionError("idle SealQueue must never open Store.open() or BEGIN IMMEDIATE")
+
+    monkeypatch.setattr(Store, "open", classmethod(forbid_rw))
+    assert queue.recover() is True
+    assert queue._recovered is True
+    assert queue._next() is None
+    assert queue.run_one() is None
+
+
+def test_snapshot_builder_closes_room_after_each_lap_leaving_zero_engine_fds(room_app):
+    """SnapshotBuilder._programs closes its Room reader every lap so idle App holds zero engine.sqlite3 FDs."""
+    import glob
+    import os
+
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program("PROG01")
+    rig.writer.close()  # close the fixture's own writer so we measure only SnapshotBuilder's FDs
+
+    def open_engine_fds():
+        found = []
+        for link in glob.glob("/proc/self/fd/*"):
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if str(rig.path.name) in target and str(rig.path.parent) in target:
+                found.append(target)
+        return found
+
+    evidence = UniverseEvidence(settings=rig.settings, pins=rig.pins)
+    builder = pane_program_cards.SnapshotBuilder(rig.cards, rig.pins, evidence, interval=3600).start()
+    try:
+        builder.refresh(wait=True)
+        assert builder._room is None
+        assert open_engine_fds() == [], f"SnapshotBuilder left engine.sqlite3 FDs open at idle: {open_engine_fds()}"
+        builder.refresh(wait=True)
+        assert open_engine_fds() == []
+    finally:
+        builder.close()
+
+
+def test_claude_list_follow_uses_o1_coverage_and_throttles_persistent_unknown_rows(room_app, monkeypatch):
+    """Idle ClaudeList.follow avoids tenures_by_program on coverage checks and throttles persistent unknown rows."""
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program("BIGPRG")
+    ok_sid = execution("claude", 810)
+    unk_sid = execution("antigravity", 811)
+    rig.session(ok_sid, program="[ap:BIGPRG]", phase="done")
+    rig.session(unk_sid, program="[ap:BIGPRG]", phase="unknown")
+
+    facade, _ = rig.facade([claude_record(ok_sid, program="[ap:BIGPRG]")],
+                           [neon_record(unk_sid, program="[ap:BIGPRG]")])
+    follower = facade.claude_list
+    follower.follow()
+    assert follower.rows[unk_sid]["_room_state"] == "unknown"
+
+    tenure_scans = []
+    real_tenures = index.tenures_by_program
+    monkeypatch.setattr(index, "tenures_by_program",
+                        lambda *a, **kw: (tenure_scans.append(1), real_tenures(*a, **kw))[1])
+
+    # First idle lap probes the unknown row once and stamps _unknown_checked_at; coverage check does zero tenure scans.
+    rig.clear_calls()
+    tenure_scans.clear()
+    follower.follow()
+    assert len([a for a, kw, _ in rig.calls["session"] if a == (unk_sid,)]) == 1
+    assert any(kw.get("running") is True and kw.get("state") == "ended" and kw.get("limit") == 1
+               for _, kw, _ in rig.calls["sessions"])
+    assert tenure_scans == [], f"idle coverage check scanned tenures_by_program: {tenure_scans}"
+
+    # Next idle lap 1 s later must NOT re-probe the persistently-unknown row on healthy coverage.
+    rig.now += 1
+    rig.clear_calls()
+    tenure_scans.clear()
+    follower.follow()
+    assert rig.calls["session"] == [], f"persistently-unknown row re-probed every second: {rig.calls['session']}"
+    assert tenure_scans == []
+
+
+def test_opencode_follower_ignores_claude_seat_events_and_trims_large_activity_projections(room_app, monkeypatch):
+    """Claude/Neon seat.started/ended/leg/conductor events skip drains; >200-row activity trims historical idle projections."""
+    rig = room_app
+    _migrate_rig(rig)
+    rig.program("OCPRG1")
+    rig.program("CCONLY")
+    live_sid = execution("opencode", 820)
+    idle_sids = [execution("opencode", 821 + n) for n in range(210)]
+    cc_sid = execution("claude", 900)
+    agy_sid = execution("antigravity", 901)
+    rig.session(live_sid, program="[ap:OCPRG1]", phase="running")
+    for sid in idle_sids:
+        rig.session(sid, program="[ap:OCPRG1]", phase="done")
+    rig.session(cc_sid, program="[ap:CCONLY]", phase="running")
+    rig.session(agy_sid, program="[ap:CCONLY]", phase="running")
+
+    source = NativeSources([native_row(sid, core="OCPRG1") for sid in (live_sid, *idle_sids)], active=[live_sid])
+    reader = reader_for(rig, source)
+
+    drains = []
+    real_drain = pane_room.drain_sessions
+    monkeypatch.setattr(pane_room, "drain_sessions",
+                        lambda *a, **kw: (drains.append(dict(kw)), real_drain(*a, **kw))[1])
+
+    rig.clear_calls()
+    reader._follow_once()
+    assert len(drains) == 1
+    # Cold _read_snapshot must NOT call drain_program_sessions on Claude/Neon-only running program CCONLY.
+    assert not any(args == ("[ap:CCONLY]",) for args, _, _ in rig.calls["program"])
+
+    # Emit Claude/Neon seat.started, seat.ended, leg.changed, conductor.seated -> ZERO full drains.
+    with rig.writer.write("meta") as tx:
+        tx.event("seat.started", at=T0 + 5, program="[ap:CCONLY]", session=cc_sid)
+        tx.event("seat.ended", at=T0 + 5, program="[ap:CCONLY]", session=cc_sid)
+        tx.event("leg.changed", at=T0 + 5, program="[ap:CCONLY]", session=agy_sid)
+        tx.event("conductor.seated", at=T0 + 5, program="[ap:CCONLY]", session=agy_sid)
+    drains.clear()
+    reader._follow_once()
+    assert drains == [], f"Claude/Neon seat/leg/conductor events triggered full OpenCode drain: {drains}"
+
+    # Large inventory (>200 sessions): activity() projects live_sid and omits the 210 historical idle sessions.
+    act = reader.activity()
+    assert act["status"] == "complete"
+    assert live_sid in act["projections"] and act["projections"][live_sid]["phase"] == "running"
+    assert len(act["projections"]) < 20, f"activity projections not trimmed: {len(act['projections'])}"
+
+    # When live_sid finishes, it stays in recent_live so its idle transition still reaches the sidebar.
+    rig.session(live_sid, program="[ap:OCPRG1]", phase="done")
+    reader.request = NativeSources([native_row(sid, core="OCPRG1") for sid in (live_sid, *idle_sids)], active=[])
+    rig.now += 2
+    reader.activity()  # triggers synchronous _activity_refresh in test rig
+    act2 = reader.activity()
+    assert live_sid in act2["projections"] and act2["projections"][live_sid]["phase"] == "done"
+    assert act2["projections"][live_sid]["turn_live"] is False
+
+
+def test_program_cards_progress_avoids_n_plus_1_store_reader_opens(room_app, monkeypatch):
+    """pane_program_cards.progress opens at most one Store.reader() across many cores, not one per core."""
+    from engine.store import Store
+
+    rig = room_app
+    _migrate_rig(rig)
+    rig.cards.folder.mkdir(parents=True, exist_ok=True)
+    cores = [f"PRG00{i}" for i in range(6)]
+    for core in cores:
+        (rig.cards.folder / f"{core}.json").write_text(
+            f'{{"core": "{core}", "progress": {{"text": "line {core}"}}, "reports": {{"items": []}}}}',
+            encoding="utf-8",
+        )
+    opens = []
+    real_reader = Store.reader
+    monkeypatch.setattr(Store, "reader", classmethod(lambda cls, *a, **kw: (opens.append(1), real_reader(*a, **kw))[1]))
+
+    reply = pane_program_cards.progress(rig.cards, cores)
+    assert len(reply["progress"]) == 6
+    assert len(opens) <= 1, f"progress opened Store.reader() {len(opens)} times for 6 cores"

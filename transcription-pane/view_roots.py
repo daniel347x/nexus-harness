@@ -179,12 +179,14 @@ class ViewRoots:
             out['opened'] = opened
         return out
 
-    def read(self, key=None, *, snapshot=False):
+    def read(self, key=None, *, snapshot=False, rev=None, uncached=False):
         """The list; with a key, also that root's card as `opened`, changing nothing. Both ``vw_…`` and
         ``view:vw_…`` are accepted. snapshot pairs the list with its revision."""
         key = _bare_key(key) if key is not None else None
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             revision = self._revision(marks)
+            if snapshot and not uncached and key is None and rev is not None and rev == revision:
+                return revision, None
             out = self._listed(marks, key)
         return (revision, out) if snapshot else out
 
@@ -298,7 +300,7 @@ class ViewRoots:
         view_id = _bare_key(key)
         if not VIEW_ID.fullmatch(view_id):
             raise ValueError('a root key is required')
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return marks.note_versions('view_recent', view_id)
 
     # @beacon[
@@ -320,7 +322,7 @@ class ViewRoots:
         if len(set(normalized)) != len(normalized):
             raise ValueError(f'describe takes 1 to {DESCRIBE_MAX} distinct root keys')
         wanted = set(normalized)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             revision = self._revision(marks)
             out = self._listed(marks)
         for card in out['roots']:

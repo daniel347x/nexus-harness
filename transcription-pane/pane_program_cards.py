@@ -603,7 +603,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads (prog.sealed, prog.reopened, prog.seal_request_changed and prog.record_changed/prog.wait_changed advance their Room-event witnesses) and a changed program refreshes only its own handles. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS) that closes its Room reader at the end of every lap (zero idle FDs so SQLite POSIX pUnused drains and WAL checkpoints advance): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads (prog.sealed, prog.reopened, prog.seal_request_changed and prog.record_changed/prog.wait_changed advance their Room-event witnesses) and a changed program refreshes only its own handles, skipping full snapshot rebuilds when projected card fields did not move. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -708,23 +708,25 @@ class SnapshotBuilder:
                 self._room_generation += 1
             self._programs_cache = {}
             return MappingProxyType(self._programs_cache)
+        room = None
         try:
-            if self._room is None or self._room_store_id != cid:
+            if self._room_store_id != cid:
                 self._reset_room()
-                room = pane_room.open_room()
-                if room is None:
-                    self._programs_cache = {}
-                    self._room_generation += 1
-                    return MappingProxyType(self._programs_cache)
-                self._room, self._room_store_id = room, cid
+            room = pane_room.open_room()
+            if room is None:
+                self._reset_room()
+                self._programs_cache = {}
+                self._room_generation += 1
+                return MappingProxyType(self._programs_cache)
+            self._room_store_id = cid
             kinds = _program_card_event_kinds()
             if self._room_cursor is None or self._programs_cache is None:
                 # Anchor the cursor BEFORE the drain: an event committed during the drain is already
                 # reflected in the drained answer, and anything committed after the head is seen next lap.
-                head_ans = self._room.changes(since=0, limit=1, kinds=kinds)
+                head_ans = room.changes(since=0, limit=1, kinds=kinds)
                 if not isinstance(head_ans, dict) or not head_ans.get('ok'):
                     return self._fail_room()
-                raw = _drain_room_programs(self._room)
+                raw = _drain_room_programs(room)
                 if raw is None:
                     return self._fail_room()
                 self._programs_cache = {core: _freeze(value) for core, value in raw.items()}
@@ -737,12 +739,12 @@ class SnapshotBuilder:
                 return MappingProxyType(self._programs_cache)
             changed_handles: set[str] = set()
             while True:
-                ev_ans = self._room.changes(since=self._room_cursor, limit=200, kinds=kinds)
+                ev_ans = room.changes(since=self._room_cursor, limit=200, kinds=kinds)
                 if not isinstance(ev_ans, dict) or not ev_ans.get('ok'):
                     return self._fail_room()
                 data = ev_ans.get('data') or {}
                 if data.get('reset') or int(data['head']) < self._room_cursor:
-                    raw = _drain_room_programs(self._room)
+                    raw = _drain_room_programs(room)
                     if raw is None:
                         return self._fail_room()
                     self._programs_cache = {core: _freeze(value) for core, value in raw.items()}
@@ -778,7 +780,7 @@ class SnapshotBuilder:
                 return MappingProxyType(self._programs_cache)
             updated = dict(self._programs_cache)
             for chunk in _chunked(sorted(changed_handles), 200):
-                answer = self._room.programs(handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
+                answer = room.programs(handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
                 _raise_if_migration_pending(answer)
                 if not isinstance(answer, dict) or not answer.get('ok'):
                     return self._fail_room()
@@ -791,14 +793,17 @@ class SnapshotBuilder:
                         updated[core] = _freeze(_room_program_item(item))
                     else:
                         updated.pop(core, None)
-            self._programs_cache = updated
-            self._room_generation += 1
+            if updated != self._programs_cache:
+                self._programs_cache = updated
+                self._room_generation += 1
             return MappingProxyType(self._programs_cache)
         except ProgNotMigrated:
             self._reset_room()
             raise
         except pane_room.ROOM_READ_ERRORS:
             return self._fail_room()
+        finally:
+            pane_room.close_room(room)
 
     def _lap(self):
         """Run one lap: skip full reads and reprojection when every tracked mark and quiet deadline stands."""
@@ -1007,8 +1012,24 @@ class SnapshotBuilder:
 
 
 def progress(cards, cores):
-    """Read the listed programs' progress and report items together from the stat-keyed local store."""
+    """Read the listed programs' progress and report items together from the stat-keyed local store.
+
+    ``progress`` and ``reports`` live strictly in the stat-cached Workflowy card JSON (never in prog_records'
+    local-only keys), so a real ProgramCards skips N+1 Store.reader() opens per core after one migration check."""
     lines, reports = {}, {}
+    use_raw = (cores and _is_default_fn(getattr(type(cards), 'load', None), 'program_cards', 'ProgramCards.load')
+               and callable(getattr(cards, '_read_raw', None)))
+    if use_raw:
+        from program_cards import display_card
+        require_prog_migrated()
+        for core in cores:
+            raw = cards._read_raw(core)
+            card = display_card(raw) if raw is not None else None
+            if card and card.get('progress'):
+                lines[core] = card['progress']
+            if card and card.get('reports'):
+                reports[core] = card['reports']['items']
+        return {'schemaVersion': 1, 'as_of': time.time(), 'progress': lines, 'reports': reports}
     for core in cores:
         card = cards.load(core)
         if card and card.get('progress'):

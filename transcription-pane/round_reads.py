@@ -51,7 +51,7 @@ class RoundReads:
 
     def since(self):
         """The baseline mark_meta records, float seconds, or None when it is not known."""
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             value = marks.get_meta('round_reads_since')
         try:
             return float(value) if value not in (None, '') else None
@@ -61,7 +61,7 @@ class RoundReads:
     def revision(self, session):
         """The shard's own counter and the baseline's, as one change witness."""
         self.check_session(session)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             return self._revision(marks, session)
 
     def _reply(self, session, since, revision, reads):
@@ -72,7 +72,7 @@ class RoundReads:
         """The GET reply {schemaVersion, kind, session, since, revision, reads}; {…, unchanged: true} while
         `rev` still matches. An absent shard reads as empty."""
         self.check_session(session)
-        with mark_document.open_marks(self.clock) as marks:
+        with mark_document.open_marks(self.clock, read_only=True) as marks:
             revision = self._revision(marks, session)
             if rev is not None and rev == revision:
                 return {'schemaVersion': SCHEMA, 'kind': KIND, 'session': session, 'revision': revision,

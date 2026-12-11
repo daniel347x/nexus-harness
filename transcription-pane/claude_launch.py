@@ -98,6 +98,8 @@ class SessionNames:
         self.path = path          # accepted from callers that still pass a Library path; never read
         self.lock_path = lock_path
         self.lock = threading.Lock()
+        self._cache_key = None
+        self._cache_rows = None
 
     # ---- addresses (binding A2: prefixed storage, native bare-UUID readers)
 
@@ -148,8 +150,25 @@ class SessionNames:
         return None
 
     def _rows(self):
-        with mark_document.open_marks() as marks:
-            return marks.list_marks('name')
+        import pane_room
+        store_id = pane_room.store_identity()
+        with mark_document.open_marks(read_only=True) as marks:
+            rev = marks.revision('session-names')
+            key = (store_id, rev)
+            if store_id is not None:
+                with self.lock:
+                    if self._cache_key == key and self._cache_rows is not None:
+                        return self._cache_rows
+            rows = tuple(marks.list_marks('name'))
+        if store_id is not None:
+            with self.lock:
+                self._cache_key, self._cache_rows = key, rows
+        return rows
+
+    def _invalidate_cache(self):
+        with self.lock:
+            self._cache_key = None
+            self._cache_rows = None
 
     def _read(self):
         """Every remembered name, keyed by its native bare UUID (or its own ses_… id), for display readers."""
@@ -162,7 +181,7 @@ class SessionNames:
     def get(self, native_uuid):
         """The chosen display name for a session, or None; a display read never raises on an odd ident."""
         try:
-            with mark_document.open_marks() as marks:
+            with mark_document.open_marks(read_only=True) as marks:
                 row = self._read_row(marks, native_uuid)
         except ValueError:
             return None
@@ -173,7 +192,7 @@ class SessionNames:
 
     def manager_session(self, native_uuid):
         """Typed manager_session number stored for native_uuid, or None (never parsed from display name)."""
-        with mark_document.open_marks() as marks:
+        with mark_document.open_marks(read_only=True) as marks:
             row = self._read_row(marks, native_uuid)
         return str(row.meta['manager_session']) if row is not None and row.meta.get('manager_session') else None
 
@@ -203,6 +222,7 @@ class SessionNames:
                         if existing is not None and existing.meta.get('manager_session') else None)
             marks.set_mark(subject, 'name', value=name,
                            meta={'manager_session': kept} if kept else {}, preserve_set_at=False)
+        self._invalidate_cache()
         return name
 
     def set_manager_session(self, native_uuid, manager_session):
@@ -222,6 +242,7 @@ class SessionNames:
             else:
                 marks.set_mark(subject, 'name', value=kept_name,
                                meta={'manager_session': stamped}, preserve_set_at=False)
+        self._invalidate_cache()
         return stamped
 
     def forget(self, native_uuid):
@@ -235,6 +256,7 @@ class SessionNames:
                 marks.set_mark(subject, 'name', value='', meta={'manager_session': kept}, preserve_set_at=False)
             else:
                 marks.clear_mark(subject, 'name', retain=False)
+        self._invalidate_cache()
 
 
 FIRST_MESSAGE_LIMIT = 16 * 1024
