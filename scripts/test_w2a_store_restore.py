@@ -28,7 +28,7 @@ from engine.store import FILE_NAME, Store, StoreError, WriteRefused
 
 
 SCRIPTS = Path(__file__).resolve().parent
-MODULE_UNION = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand")
+MODULE_UNION = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog")
 MAIL_KINDS = (
     "mail.sent", "mail.delivered", "mail.withdrawn", "mail.returned", "mail.held",
     "mail.resolved", "mail.answered", "mail.handover_opened", "mail.handover_resolved",
