@@ -442,6 +442,24 @@ def neon_validation_closed() -> str | None:
     return f"Neon quota meter: {label} validation_required"
 
 
+def neon_gate_closed() -> str | None:
+    """Return a short reason when the local host reports the H2 Neon start gate closed, else None.
+
+    A fast non-blocking health read (`connect_wait=False`, 2 s deadline): an unreachable or older host
+    leaves the gate unknown (None), never blocking or refusing non-Neon selection."""
+    try:
+        from claude_headless.client import Client, SOCKET_PATH
+        socket_path = Path(os.environ.get("OC_CLAUDE_HOST_SOCKET") or SOCKET_PATH)
+        health = Client(socket_path).request("health", connect_wait=False, deadline=time.monotonic() + 2.0)
+        gate = ((health.get("lifecycle") or {}).get("neon") or {}).get("gate") if isinstance(health, dict) else None
+        if isinstance(gate, dict) and gate.get("state") == "closed":
+            reason = str(gate.get("reason") or "closed").strip()
+            return f"Neon start gate closed ({reason})"
+    except Exception:  # noqa: BLE001 — unreachable or older host does not block selection
+        return None
+    return None
+
+
 # @beacon[
 #   id=oc-seat-posture@closed_families,
 #   slice_labels=opc-allocator,opc-session-lifecycle,

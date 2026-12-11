@@ -1,7 +1,8 @@
 """Dan's temporary hard-coded exclusion: standing and background work never uses Neon.
 
 This is a launch policy, not the future standing-agent registry. It neither stops
-existing sessions nor changes ordinary program workers, Conductors or human
+existing sessions nor changes boom gatherers/answerers (protected by H2's Neon start
+gate and `neon_switch quiet`/`drain`), ordinary program workers, Conductors or human
 Manager conversations.
 """
 from __future__ import annotations
@@ -11,7 +12,7 @@ BACKGROUND_ROLES = frozenset({
     "inbox", "inbox agent", "allocator", "allocator agent", "watch", "desk", "proxy", "claim-writer", "desk-proxy",
     "engine-daily", "fleet-optimizer", "wall-clock optimizer", "wallclock optimizer", "fleet optimizer", "tower", "the tower",
     "test analyst", "test sidecar", "sidecar", "parallelization sidecar",
-    "boom gatherer", "boom answerer", "boom finder", "delete-reviewer",
+    "boom finder", "delete-reviewer",
     "background helper",
 })
 
@@ -47,14 +48,16 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
     if named in {value.replace("-", " ") for value in BACKGROUND_ROLES}:
         return named
     code = str(row or "").strip()
-    if code == "MGR_TOOL" or code.startswith("MGR_TOOL.") or code in {
+    if code == "MGR_TOOL" or (code.startswith("MGR_TOOL.") and code != "MGR_TOOL.boom") or code in {
         "ANALYST.wallclock", "ANALYST.tower", "ANALYST.test_analyst",
     }:
         return code
     if code in {"HELPER.Manager tools and relays", "HELPER.Analysts"}:
         return code
     source = str(launcher or "").strip()
-    if source.startswith(("oc_view.", "oc_optimizer.", "oc_standing.", "memory.")):
+    if source.startswith(("oc_optimizer.", "oc_standing.", "memory.")) or (
+        source.startswith("oc_view.") and source not in {"oc_view.research", "oc_view.answer"}
+    ):
         return source
     return None
 
@@ -63,7 +66,7 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
 #   id=background-seat-policy@check_launch,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Refuse Neon aliases and actual Antigravity models for existing standing and background role row or launcher stamps before any launch effects; independent of posture closures and editable ladders. Ordinary program workers Conductors and human Managers remain unchanged.,
+#   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps (inbox, allocator, watch, optimizer, Tower, Desk/memory, automatic Desk report, boom finder/helper, sealed writer) before any launch effects; independent of posture closures and editable ladders. Boom gatherers and boom answerers (MGR_TOOL.boom, oc_view.research, oc_view.answer), ordinary program workers, Conductors and human Managers are allowed on Neon.,
 # ]
 def check_launch(*, agent=None, model=None, standing_role=None, row=None, launcher=None, role=None) -> None:
     """Raise before starting Neon background work; no override or posture bypass."""

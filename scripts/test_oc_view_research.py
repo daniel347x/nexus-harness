@@ -1623,13 +1623,13 @@ def test_a_run_with_fixed_seat_choices_never_reads_live_posture(monkeypatch):
     assert run["seatChoices"] == {"gatherer": ["quick-grok47sub-xhigh"]}
 
 
-def test_neon_gatherer_is_refused_even_under_no_chinese_rule(tmp_path, monkeypatch):
+def test_neon_gatherer_runs_under_no_chinese_rule(tmp_path, monkeypatch):
     wf = FakeWF()
     run = run_record(tmp_path, target="[ap:SWSMP1]", noChinese=True, choices=("quick-neon-xhigh",))
     seats = FakeSeats(monkeypatch, wf, script=((0, "done"),), manifests=[usable_manifest(False, tmp_path)])
-    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
-        asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
-    assert seats.launches == [] and wf.captures == []
+    result = asyncio.run(research.gather_research(run, source_bundle(), wf=wf))
+    assert [launch["agent"] for launch in seats.launches] == ["quick-neon-xhigh"]
+    assert result["investigator"]["agent"] == "quick-neon-xhigh"
 
 
 def test_exit_unknown_from_collection_on_done_turn_settles_without_rearm_spin(tmp_path, monkeypatch):

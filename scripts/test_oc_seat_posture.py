@@ -469,7 +469,7 @@ def test_followup_step_down_company_facing_enforces_no_chinese_without_subblock(
 
 
 @pytest.mark.parametrize("ladder", [
-    "wallclock_optimizers", "inbox_agent", "allocator_agent", "boom_gatherers", "boom_answerers",
+    "wallclock_optimizers", "inbox_agent", "allocator_agent",
 ])
 def test_step_down_skips_neon_for_standing_and_background_ladders_even_when_named_first(agents, ladder):
     """Desk-399: a cached or edited ladder naming Neon first still yields the open non-Neon rung for refused roles,
@@ -486,7 +486,7 @@ def test_step_down_skips_neon_for_standing_and_background_ladders_even_when_name
 
 
 @pytest.mark.parametrize("ladder", [
-    "wallclock_optimizers", "inbox_agent", "allocator_agent", "boom_gatherers", "boom_answerers",
+    "wallclock_optimizers", "inbox_agent", "allocator_agent",
 ])
 def test_next_open_and_posture_lines_skip_neon_for_standing_and_background_ladders(agents, ladder):
     (agents / "quick-opus55-xhigh.md").write_text(f"---\nmodel: {OPUS}\n---\n", encoding="utf-8")
@@ -505,7 +505,7 @@ def test_next_open_and_posture_lines_skip_neon_for_standing_and_background_ladde
     assert f"no open seat found on the {ladder} ladder" in out_shut[1] and "neon-xhigh" not in out_shut[1]
 
 
-@pytest.mark.parametrize("ladder", ["implementers", "spec_authors", "deciding", "helpers"])
+@pytest.mark.parametrize("ladder", ["implementers", "spec_authors", "deciding", "helpers", "boom_gatherers", "boom_answerers"])
 def test_ordinary_worker_ladders_keep_neon_in_step_down_and_next_open(agents, ladder):
     (agents / "quick-opus55-xhigh.md").write_text(f"---\nmodel: {OPUS}\n---\n", encoding="utf-8")
     families = sp.call_families()

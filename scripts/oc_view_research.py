@@ -137,7 +137,7 @@ def run_no_chinese(run: dict) -> bool:
 #   id=oc-view-research@research_agent_choice,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve the non-Neon gatherer from explicit or environment choices then the boom_gatherers ladder (the crunch file's replacement while config/claude-crunch.json names one, else the seat ladders page) and posture. Neon overrides refuse and cached Neon rungs are filtered; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
+#   comment=Resolve the gatherer from explicit or environment choices then the boom_gatherers ladder (the crunch file's replacement while config/claude-crunch.json names one, else the seat ladders page) and posture. Neon is allowed while the H2 start gate is open and skipped when closed; standing accounts and questions share this choice while unreadable readings retain ladder order or the default.,
 # ]
 def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
     """Flag, environment, then the first open boom_gatherers rung; tools has the same ladder."""
@@ -148,14 +148,16 @@ def research_agent_choice(value=None, *, no_chinese=False, tools=False) -> str:
 #   id=oc-view-research@seat_choices,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One boom role's seat plan of up to two non-Neon seats: an explicit or environment agent is rung zero, then the role's ladder as the crunch file (config/claude-crunch.json) has replaced it, else as the seat ladders page reads, else its built-in default; walls and program rules skip rungs and DeepSeek pools go by room.,
+#   comment=One boom role's seat plan of up to two seats: an explicit or environment agent is rung zero, then the role's ladder as the crunch file (config/claude-crunch.json) has replaced it, else as the seat ladders page reads, else its built-in default; Neon is allowed for boom gatherer and answerer while the H2 start gate is open (skipped to the next open rung when closed) and remains forbidden for boom finder; walls and program rules skip rungs and DeepSeek pools go by room.,
 # ]
 def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[str]:
-    """Up to two non-Neon seats from the ladder; explicit and environment Neon overrides refuse. The ladder is the
-    crunch file's replacement for the role while config/claude-crunch.json names one, else the page's, else the
-    role's built-in default."""
-    from background_seat_policy import check_launch, is_neon
+    """Up to two distinct seats, chosen once from measured walls, the H2 Neon start gate and the named ladder.
+    The ladder is the crunch file's replacement for the role while config/claude-crunch.json names one, else the
+    page's, else the role's built-in default."""
+    from background_seat_policy import background_role, check_launch, is_neon
     name, _, env, default = BOOM_ROLES[role]
+    forbid_neon = bool(background_role(role=f"boom {role}"))
+    gate_closed = None if forbid_neon else posture.neon_gate_closed()
     if reading is None:
         bands, at, why = ({}, None, None) if posture.disabled() else posture.read_bands()
         ladders, source = ({}, "posture check off") if posture.disabled() else posture.read_ladders()
@@ -174,28 +176,35 @@ def seat_choices(role, value=None, *, no_chinese=False, reading=None) -> list[st
         agent = str(agent or "").strip()
         if agent and _registered_quick(agent):
             try:
-                check_launch(agent=agent, launcher=f"oc_view.{role}")
+                check_launch(agent=agent, role=f"boom {role}")
             except ValueError as error:
                 raise ResearchError(str(error)) from None
+            if gate_closed and is_neon(agent=agent):
+                print(f"⚠️ Explicit boom {role} {agent} skipped: {gate_closed}; using the next open rung.",
+                      file=sys.stderr)
+                break
             chosen.append(agent)
             if bands.get(posture.family_of(posture.model_of_agent(agent, agents), families)) == "wall":
                 print(f"⚠️ Explicit boom {role} {agent} reads wall; starting as asked.", file=sys.stderr)
             break
         if agent:
             print(f"⚠️ Boom {role} {agent!r} is not a registered quick agent; using the next default.", file=sys.stderr)
+    closed = frozenset({"neon"}) if gate_closed else frozenset()
     rungs = posture.helper_rungs(ladders, company_facing=no_chinese, ladder_name=name)
-    rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
-                                          model=posture.seat_model(r, agents))]
+    if forbid_neon:
+        rungs = [r for r in rungs if not is_neon(agent=r if r.startswith("quick-") else f"quick-{r}",
+                                              model=posture.seat_model(r, agents))]
     while len(chosen) < 2:
         remaining = [r for r in rungs if (r if r.startswith("quick-") else "quick-" + r) not in chosen]
         available = {name: {"preferred": remaining}}
         open_rungs = [r for r in remaining
-                      if (fam := posture.family_of(posture.seat_model(r, agents), families)) and bands.get(fam) != "wall"]
+                      if (fam := posture.family_of(posture.seat_model(r, agents), families))
+                      and fam not in closed and bands.get(fam) != "wall"]
         first_model = posture.seat_model(open_rungs[0], agents) if open_rungs else None
-        pick = posture.step_down("", (), available, families, company_facing=no_chinese, ladder_name=name,
+        pick = posture.step_down("", closed, available, families, company_facing=no_chinese, ladder_name=name,
                                  agents=agents,
                                  model=first_model if posture.family_of(first_model, families) in posture.DEEPSEEK_POOLS
-                                 else None, bands=bands)
+                                 else None, bands=bands, forbid_neon=forbid_neon)
         if not pick:
             break
         chosen.append(pick.agent)
@@ -261,12 +270,7 @@ def helper_agent_choice(value=None, *, no_chinese=False) -> str:
 
 
 def research_launch(agent: str) -> dict:
-    """Resolve the actual non-Neon boom model; old saved plans cannot restore a Neon fallback."""
-    from background_seat_policy import check_launch
-    try:
-        check_launch(agent=agent, launcher="oc_view.research")
-    except ValueError as error:
-        raise ResearchError(str(error)) from None
+    """Model and level from the native registry or agent file, as start_quick derives them; no second table."""
     native = oc_backend.native_quick_worker(agent)
     model = f"{native['backend']}/{native['model']}" if native else seat.agent_model(agent)
     variant = native["effort"] if native else seat.agent_variant(agent)
@@ -1409,7 +1413,7 @@ async def _settled(row, log, save, *, seconds=WAIT_SECONDS, rearm=True):
 #   id=oc-view-research@seat_lifecycle,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Silence and a live turn are recorded only; an unknown turn end is recorded until _settled's bound ends it as attention (turn end unknown); error words never choose an action.,
+#   comment=One lifecycle for every boom role: claim before start and adopt on restart; wait for a typed turn end then check the consumed deliverable. A typed pre-spawn neon_gate_closed refusal fails that rung immediately and moves to the next open rung without waiting or socket reconciliation. Use usable output including labelled attention or gone; nudge a clean missing deliverable once on the same seat with a socket-kind child when its backend supports follow-ups (else record the capability fact without creating a nudge socket and move on); otherwise move once to the next open rung. Silence and a live turn are recorded only; an unknown turn end is recorded until _settled's bound ends it as attention (turn end unknown); error words never choose an action.,
 # ]
 async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=None,
                          seconds=WAIT_SECONDS, rearm=True, start_only=False):
@@ -1464,6 +1468,9 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
                     row["session"] = await asyncio.to_thread(start, row, allocated)
                 except (SystemExit, Exception) as error:
                     row["reasons"].append(str(error) or type(error).__name__)
+                    if getattr(error, "code", None) == "neon_gate_closed" and not row["session"]:
+                        row.update(failed=True, end={"phase": "attention", "category": "neon_gate_closed"},
+                                   deliverableError=str(error) or "Neon start gate is closed.")
                     await save()
                     continue  # known session is waited; otherwise reconcile the socket before any fallback
                 await save()
@@ -1513,7 +1520,7 @@ async def seat_lifecycle(run, role, *, prepare, start, check, wf, log, progress=
 
 def _start_one(launch, *, socket, title, log_path, allocated, launcher="oc_view.research", default_row="MGR_TOOL.boom",
                attachment=None, target=None, socket_result=True, kind="boom"):
-    """One registered boom or finder start; saved launch dictionaries cannot bypass the shared role policy."""
+    """One registered boom or finder start; background_seat_policy still gates non-boom roles such as finder."""
     from background_seat_policy import check_launch
     try:
         check_launch(agent=launch["agent"], model=launch.get("model"), launcher=launcher, row=default_row)

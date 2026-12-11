@@ -8,10 +8,11 @@ import oc_seat
 
 @pytest.mark.parametrize("stamp", [
     {"standing_role": "inbox"}, {"standing_role": "allocator"}, {"standing_role": "watch"},
-    {"row": "MGR_TOOL.boom"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
+    {"row": "MGR_TOOL"}, {"row": "MGR_TOOL.finder"}, {"row": "MGR_TOOL.desk_report"}, {"row": "ANALYST.wallclock"},
     {"row": "ANALYST.tower"},
-    {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.answer"},
-    {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "background helper"},
+    {"launcher": "oc_optimizer.fleet"}, {"launcher": "oc_view.find"}, {"launcher": "oc_view.helper"},
+    {"launcher": "oc_view.sealed"},
+    {"launcher": "memory.claim-writer"}, {"role": "engine-daily"}, {"role": "boom finder"}, {"role": "background helper"},
 ])
 @pytest.mark.parametrize("choice", [
     {"agent": "quick-neon-xhigh"}, {"model": "antigravity/gemini-4-neon#xhigh"},
@@ -47,8 +48,14 @@ def test_every_non_neon_provider_remains_allowed(model):
 
 
 @pytest.mark.parametrize("alias", ["quick-neon-xhigh", "quick-neon-high"])
-def test_ordinary_neon_workers_conductors_and_human_managers_remain_allowed(alias):
-    for stamp in ({}, {"row": "IMPL.primary"}, {"standing_role": "conductor"}, {"standing_role": "primary"}):
+def test_ordinary_neon_workers_conductors_booms_and_human_managers_remain_allowed(alias):
+    for stamp in (
+        {}, {"row": "IMPL.primary"}, {"standing_role": "conductor"}, {"standing_role": "primary"},
+        {"row": "MGR_TOOL.boom"}, {"launcher": "oc_view.research"}, {"launcher": "oc_view.answer"},
+        {"row": "MGR_TOOL.boom", "launcher": "oc_view.research"},
+        {"row": "MGR_TOOL.boom", "launcher": "oc_view.answer"},
+        {"role": "boom gatherer"}, {"role": "boom answerer"},
+    ):
         policy.check_launch(agent=alias, **stamp)
 
 
@@ -81,19 +88,32 @@ def test_standing_adoption_and_explicit_override_refuse_before_page_or_commit():
 
 @pytest.mark.parametrize("role, environment", [
     ("gatherer", "OC_VIEW_RESEARCH_AGENT"), ("answerer", "OC_VIEW_ANSWER_AGENT"),
-    ("finder", "OC_VIEW_FIND_AGENT"),
 ])
-def test_boom_overrides_and_old_ladders_never_restore_neon(role, environment, monkeypatch):
+def test_boom_gatherer_and_answerer_allow_neon_overrides_and_ladder_rungs(role, environment, monkeypatch):
     import oc_view_research as research
-    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
-        research.seat_choices(role, "quick-neon-xhigh", reading=({}, {}))
+    import oc_view_answer as answering
+    assert research.seat_choices(role, "quick-neon-xhigh", reading=({}, {}))[0] == "quick-neon-xhigh"
     monkeypatch.setenv(environment, "quick-neon-xhigh")
-    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
-        research.seat_choices(role, reading=({}, {}))
+    assert research.seat_choices(role, reading=({}, {}))[0] == "quick-neon-xhigh"
     monkeypatch.delenv(environment)
     ladder = research.BOOM_ROLES[role][0]
     choices = research.seat_choices(role, reading=({}, {
-        ladder: {"preferred": ["neon-xhigh", "sol61-xhigh"], "last_resort": ["neon-xhigh"]}}))
+        ladder: {"preferred": ["neon-xhigh", "sol61-xhigh"]}}))
+    assert choices == ["quick-neon-xhigh", "quick-sol61-xhigh"]
+    if role == "answerer":
+        assert answering.answer_agent_choice("quick-neon-xhigh") == "quick-neon-xhigh"
+
+
+def test_boom_finder_overrides_and_helpers_ladder_still_exclude_neon(monkeypatch):
+    import oc_view_research as research
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.seat_choices("finder", "quick-neon-xhigh", reading=({}, {}))
+    monkeypatch.setenv("OC_VIEW_FIND_AGENT", "quick-neon-xhigh")
+    with pytest.raises(research.ResearchError, match="Neon is forbidden"):
+        research.seat_choices("finder", reading=({}, {}))
+    monkeypatch.delenv("OC_VIEW_FIND_AGENT")
+    choices = research.seat_choices("finder", reading=({}, {
+        "helpers": {"preferred": ["neon-xhigh", "sol61-xhigh"], "last_resort": ["neon-xhigh"]}}))
     assert choices == ["quick-sol61-xhigh"]
 
 

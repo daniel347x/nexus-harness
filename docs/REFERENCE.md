@@ -818,9 +818,12 @@ active owners and waits. The boom's seat sockets (the gatherer's and the answeri
 `🧾 Answer` nodes, older answer APs, marker APs and native History are not cache garbage.
 
 **Every boom seat's lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
-`boom_gatherers` (initially `grok47sub-xhigh`, then `glm54sub-max`; company-facing: Grok, then `haiku55-xhigh`),
-`boom_answerers` (Opus alone), and `helpers` for the finder. One posture reading skips walled families before any
-seat spends. An explicit agent or its environment twin is rung 0, even at a wall, with a warning. Unreadable
+`boom_gatherers` (`grok47sub-xhigh`, then `glm54sub-max`, the DeepSeek pools, and `neon-xhigh` as last resort;
+company-facing: Grok, then `haiku55-xhigh`, `neon-xhigh`, and `sol61-xhigh`),
+`boom_answerers` (`opus55-xhigh`, then `neon-xhigh`, then `sol61-xhigh`), and `helpers` for the finder.
+One posture reading skips walled families before any seat spends, and a closed H2 Neon start gate skips Neon boom
+rungs to the next open rung (never waiting or failing the boom). An explicit agent or its environment twin is rung 0,
+even at a wall, with a warning (an explicit Neon override still skips to the next open rung while the H2 gate is closed). Unreadable
 readings warn and use available ladder order or one built-in default. No open rung starts nothing.
 The answering rung is resolved before the gatherer and keeps its existing Max quota precheck.
 
@@ -2512,7 +2515,9 @@ cadence). Design [ap:G6ZET3], [ap:MYMMK5]; manual [ap:3XGMY1]; the Conductor's r
 Neon is never an optimizer, Tower or scheduled once-over seat, including explicit `--agent` overrides.
 `background_seat_policy` enforces Dan's standing/background exclusion independently of posture and editable or
 cached ladders. The same policy covers the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
-boom gatherer/answerer/finder and their helpers; other model families remain subject only to their existing rules.
+boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
+Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) are allowed on Neon again
+(Dan, 2026-12-11), counted by `oc.sh neon_switch quiet`/`drain` and skipped to the next open rung whenever the H2 start gate is closed.
 Retained background Neon executions cannot create a new resume/load generation. Ordinary program workers,
 Conductors and Dan's own Manager conversation are not banned.
 
