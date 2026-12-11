@@ -140,6 +140,12 @@ def hold_comments(fence: str | None) -> dict[str, str]:
     return found
 
 
+# @beacon[
+#   id=oc-posture@parse_queue,
+#   slice_labels=opc-allocator,
+#   kind=ast,
+#   comment=Reads Dan's status-page overlay (`allocator_queue/2`) into ranked entries — words, class, care, hold and its reason, release, held_at, unlined — plus `spikes`, reading past unknown fields and naming every malformed row; an unreadable fence is one warning and an empty overlay, never an error.,
+# ]
 def parse_queue(note: str) -> dict:
     """The status page (A4 §3, `allocator-queue/2`), tolerant: string or `hold: true # why`, `note`,
     `class: ordinary` (important), and `spikes:` in the same fence or a separate one."""

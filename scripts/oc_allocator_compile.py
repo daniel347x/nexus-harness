@@ -66,7 +66,7 @@ LANGUAGE = {
 #   id=oc-allocator-compile@DEMAND_LANGUAGE,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=The separate opt-in demand table owns fixed cadence meanings shape priors and constants; derived values are copied from A1's committed fourteen-day derivation and never recomputed at a look.,
+#   comment=The separate opt-in demand table owns fixed cadence meanings, shape priors and constants; its derived values are committed with the table and never recomputed at a look.,
 # ]
 DEMAND_LANGUAGE = {
     "words": {
