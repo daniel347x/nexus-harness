@@ -237,15 +237,18 @@ def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
     seed_l1(db)
     repo = fixture_repo(tmp_path)
     path = "memory/claims/memory.md"
-    topic = {"title": "Memory", "header": "> The claim writer's thread.", "claims": [claim_fixture()]}
+    earlier = claim_fixture(id="CLM-20261201-001", heading="An earlier claim.",
+                            state="superseded", supersedes=[], quotes=[])
+    topic = {"title": "Memory", "header": "> The claim writer's thread.",
+             "claims": [earlier, claim_fixture()]}
     commit(repo, {path: formats.render_topic_file(topic)})
     claims_path = tmp_path / "claims.sqlite3"
     with ClaimsStore(claims_path) as claims:
         claims.import_from_git(repo, tmp_path / "state")
     cfg = config(repo, claims_db_path=str(claims_path))
     result = l45.ingest_claims(args(db), cfg)
-    assert result["documents"] == 1
-    doc = db.execute("SELECT * FROM docs WHERE level=4").fetchone()
+    assert result["documents"] == 2
+    doc = db.execute("SELECT * FROM docs WHERE key=?", ("claim:CLM-20261202-001",)).fetchone()
     meta = json.loads(doc["meta_json"])
     assert doc["author"] == "claim-writer" and doc["adjudication_state"] == "active"
     assert meta["quotes"][0]["verified"] is True and not meta.get("unverified")
@@ -255,10 +258,13 @@ def test_claims_recheck_quotes_and_replace_declared_edges(tmp_path):
         claims.db.execute("UPDATE mem_claim_quotes SET quote_text=? WHERE claim_id=?",
                           ("Just bring an invented system live.", "CLM-20261202-001"))
         claims.db.execute("DELETE FROM mem_claim_supersedes")
-        claims.db.execute("UPDATE mem_claims SET updated_seq=2 WHERE claim_id=?", ("CLM-20261202-001",))
-        claims.db.execute("UPDATE mem_claims_meta SET seq=2")
+        next_seq = int(claims.meta()["seq"]) + 1
+        claims.db.execute("UPDATE mem_claims SET updated_seq=? WHERE claim_id=?",
+                          (next_seq, "CLM-20261202-001"))
+        claims.db.execute("UPDATE mem_claims_meta SET seq=?", (next_seq,))
     l45.ingest_claims(args(db), cfg)
-    meta = json.loads(db.execute("SELECT meta_json FROM docs WHERE level=4").fetchone()[0])
+    meta = json.loads(db.execute("SELECT meta_json FROM docs WHERE key=?",
+                                 ("claim:CLM-20261202-001",)).fetchone()[0])
     assert meta["unverified"] and not meta["quotes"][0]["verified"]
     assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 0
     assert db.execute("SELECT count(*) FROM edges WHERE rel='supersedes'").fetchone()[0] == 0
@@ -328,7 +334,7 @@ def test_independent_level_four_and_five_watermarks_do_not_skip_other_files(tmp_
     issue_ruling(desk)
     claim_path = "memory/claims/memory.md"
     commit(repo, {claim_path: formats.render_topic_file(
-        {"title": "Memory", "header": "", "claims": [claim_fixture()]})})
+        {"title": "Memory", "header": "", "claims": [claim_fixture(supersedes=[])]})})
     claims_path = tmp_path / "claims.sqlite3"
     with ClaimsStore(claims_path) as claims:
         claims.import_from_git(repo, tmp_path / "state")
