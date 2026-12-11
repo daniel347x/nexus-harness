@@ -197,7 +197,11 @@ def render_grill_note(note: Mapping[str, Any]) -> str:
 
 
 def parse_grill_note(line: str) -> dict:
-    """Read one §2.5 note; date_text is kept verbatim rather than guessed."""
+    """Read one §2.5 note from a historical ruling document; date_text is kept verbatim rather than guessed.
+
+    Historical-archive import only: no live Desk path parses Grill Me Markdown any more (the typed
+    ``desk_proxy_rounds``/``desk_proxy_answers`` rows are the record), and this reader is reached solely from
+    ``parse_ruling_file`` and historical archive tools. ``render_grill_note`` remains the one-way display writer."""
     match = re.fullmatch(r"(\d+)\. \[([^\]]+)\] (.*?) — (.*)", line)
     if not match:
         raise FormatError(f"cannot read grill note: {line}")
@@ -248,7 +252,7 @@ def render_ruling(ruling: Mapping[str, Any]) -> str:
 #   id=memory-formats@parse_ruling_file,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reads every ruling YAML field plus line-based grill notes preserving their basis question answer quotation pointer and date text.,
+#   comment=Reads every ruling YAML field plus line-based grill notes preserving their basis question answer quotation pointer and date text. This is the only live caller of the historical-archive grill-note reader; no live Desk command parses Grill Me Markdown any more.,
 # ]
 def parse_ruling_file(text: str) -> dict:
     """Return YAML fields plus title and structured notes from §2.5."""
