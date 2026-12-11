@@ -160,20 +160,18 @@ def test_a_pending_receipt_whose_owner_is_gone_ends_the_wait_instead_of_re_armin
     assert boom_watch(boom_note("tools"), lambda: pending)[0] == 2   # a live owner (or an injected reader) still waits
 
 
-def test_owner_gone_is_proved_under_the_program_lock_and_never_by_an_unreadable_receipt(tmp_path):
+def test_owner_gone_is_proved_by_the_witness_and_never_by_an_unreadable_receipt(monkeypatch):
     import os
     import oc_view_run as R
-    from oc_view_cache import Cache
-    cache = Cache("prog", root=tmp_path)
     alive = {"ownerPid": os.getpid(), "ownerStart": R.process_start(os.getpid())}
     receipt = {"runId": "b" * 32, "program": "prog", "state": "summarizing", "ownerPid": 2 ** 22 + 7, "ownerStart": "1"}
-    cache.save_run(receipt["runId"], receipt)
-    assert R.owner_gone(cache.load_run(receipt["runId"]), root=tmp_path) is True
-    assert R.owner_gone({**receipt, **alive}, root=tmp_path) is False             # a running owner
-    cache.save_run(receipt["runId"], {**receipt, **alive})                          # respawned under the lock meanwhile
-    assert R.owner_gone(receipt, root=tmp_path) is False
-    assert R.owner_gone({**receipt, "state": "failed"}, root=tmp_path) is False     # terminal
-    assert R.owner_gone({**receipt, "program": None}, root=tmp_path) is False       # unreadable is never proof
+    monkeypatch.setattr(R, "_run_get", lambda cache, run_id: receipt)
+    assert R.owner_gone(receipt, root=None) is True                                # its witness is dead
+    monkeypatch.setattr(R, "_run_get", lambda cache, run_id: {**receipt, **alive})
+    assert R.owner_gone({**receipt, **alive}, root=None) is False                  # a running owner
+    assert R.owner_gone(receipt, root=None) is False                               # respawned owner in the latest receipt
+    assert R.owner_gone({**receipt, "state": "failed"}, root=None) is False        # terminal
+    assert R.owner_gone({**receipt, "program": None}, root=None) is False          # unreadable is never proof
 
 
 def test_typed_boom_failed_unknown_and_ordinary_socket_fallthrough():
