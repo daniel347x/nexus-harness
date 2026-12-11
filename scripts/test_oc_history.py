@@ -224,8 +224,42 @@ def oc_info(sid=SID, **extra):
             'metadata': {'program': '[ap:ABC123]', 'kind': 'worker'}, **extra}
 
 
+def seed_mark_store(store=None, *, when=MS):
+    """This test's own migrated engine mark store (W5-A): the stars, keeps, names and notes every
+    History read now answers from. Fixture admission records migrated_at through the engine's own
+    test hook; production still admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    if store is not None:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+    with Store.open() as opened:
+        schema.ensure(opened)
+        return MarkStore(opened, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
+def unmigrate_mark_store():
+    """Drop the marker the one-time import records: every live mark path must fail closed."""
+    from engine.store import Store
+    with Store.open() as store:
+        with store.write('mark') as tx:
+            tx.execute("DELETE FROM mark_meta WHERE key='migrated_at'")
+
+
+def mark_snapshot():
+    """The exact mark rows a read-only plan must leave untouched (content, versions, history)."""
+    import sqlite3
+    from engine.store import default_path
+    with sqlite3.connect(default_path()) as db:
+        db.row_factory = sqlite3.Row
+        return {table: [dict(row) for row in db.execute(f'SELECT * FROM {table} ORDER BY rowid')]
+                for table in ('mark_marks', 'mark_tag_defs', 'mark_notes', 'mark_note_parts',
+                              'mark_views', 'mark_history')}
+
+
 @pytest.fixture
 def archive_env(tmp_path):
+    seed_mark_store()
     path = tmp_path / 'projects' / 'project' / (UUID + '.jsonl')
     jsonl(path, [record('user', 'prompt'), assistant('answer', [{'type': 'text', 'text': 'answer'}], effort='high')])
     info = oc_info()
@@ -991,12 +1025,12 @@ def test_h3_sweep_has_no_marks_result_or_retired_folder(archive_env, monkeypatch
     legacy.write_text('{"schemaVersion":1,"pins":{"program:OLD001":{"pinned_at":1}}}')
     pins = SessionPins()
     pins.set('program:APP001')
-    before = pins.path.read_bytes()
+    before = mark_snapshot()
     h.meta_set(e.con, 'seals_backfilled_at', MS)
     result = h.sweep(e.con, settings, sources=e.sources, telemetry=e.telemetry)
     assert 'marks' not in result
     assert not (Path(settings.library_dir) / 'marks').exists()
-    assert pins.path.read_bytes() == before
+    assert mark_snapshot() == before
 
 
 def test_rebuild_unit_newest_archived_image_across_months(archive_env):
@@ -1482,9 +1516,7 @@ def trim_env(archive_env, monkeypatch):
     e.wf = FakeWorkflowy({'ABC123': ('[ap:ABC123] PROGRAM: Fixture program', root_note('[ap:SEALED]')),
                          'SEALED': '```yaml\nprogram_seal:\n  state: sealed\n```'})
     e.host = FakeHost(e.sources)
-    e.pins = SessionPins()
-    e.pins.path.parent.mkdir(parents=True, exist_ok=True)
-    e.pins.path.write_text(json.dumps({'schemaVersion': 1, 'pins': {}, 'lineage': {'from': 'cutover', 'at': 0}}))
+    e.pins = SessionPins()   # the one engine mark store archive_env seeded and migrated
     e.plan = lambda **kw: t.plan(MS, con=e.con, sources=e.sources, host=e.host,
                                     workflowy_factory=lambda: e.wf, pins=e.pins, **kw)
     e.run = lambda **kw: t.run(e.con, sources=e.sources, host=e.host,
@@ -1497,43 +1529,40 @@ def trim_rows(plan):
         r['key']: r for r in plan['freestanding']}
 
 
-@pytest.mark.parametrize('state', ['absent', 'unreadable', 'unparseable', 'empty', 'non-object', 'no-lineage', 'ok'])
-def test_h1_star_standing_is_fail_closed_at_r4_and_reported_once(trim_env, monkeypatch, capsys, state):
+def test_h1_star_standing_holds_the_program_and_plans_report_the_engine_store(trim_env):
+    """A migrated empty star store plans everything; a star or Keep excludes its program; the plan
+    names the engine store it read, and planning never changes one mark row."""
+    from engine.store import default_path
     e = trim_env
-    if state == 'absent':
-        e.pins.path.unlink()
-    elif state in ('unparseable', 'empty', 'non-object'):
-        e.pins.path.write_bytes({'unparseable': b'{broken', 'empty': b'', 'non-object': b'[]'}[state])
-    elif state == 'no-lineage':
-        e.pins.path.write_text('{"schemaVersion":1,"pins":{}}')
-    elif state == 'unreadable':
-        read_text = Path.read_text
-
-        def denied(path, *args, **kwargs):
-            if path == e.pins.path:
-                raise PermissionError('star store read denied')
-            return read_text(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, 'read_text', denied)
+    before = mark_snapshot()
     plan = e.plan()
-    if state == 'ok':
-        assert set(plan['eligible']) == {CC, OC}
-        assert plan['stars'] == {'state': 'ok', 'path': str(e.pins.path)}
-        e.pins.set('program:ABC123')
-        e.pins.mark('program:ABC123', 'keep')
-        assert e.plan()['programs'][0]['exclusion']['blocked_by'] == 'program:ABC123'
-    else:
-        expected = state if state in ('absent', 'no-lineage') else 'unreadable'
-        assert plan['eligible'] == []
-        assert plan['stars'] == {'state': expected, 'path': str(e.pins.path)}
-        for item in trim_rows(plan).values():
-            assert item['rule'] == 'R4' and item['blocked_by'] == 'star-store'
-            assert item['reason'].startswith(f'★ store {expected}: {e.pins.path}')
-        h.print_trim_plan(plan)
-        assert sum(line.startswith('★ store ') for line in capsys.readouterr().out.splitlines()) == 1
+    assert set(plan['eligible']) == {CC, OC}
+    assert plan['stars'] == {'state': 'ok', 'path': str(default_path())}
+    e.pins.set('program:ABC123')
+    e.pins.mark('program:ABC123', 'keep')
+    before = mark_snapshot()
+    held, kept = e.plan(), e.plan()
+    assert held['programs'][0]['exclusion']['blocked_by'] == 'program:ABC123'
+    assert kept['programs'][0]['exclusion']['reason'] == 'program is kept'
+    assert mark_snapshot() == before
+
+
+def test_h1_star_standing_fails_closed_while_the_mark_store_is_unmigrated(trim_env, capsys):
+    """W5-A: no migrated mark store means no trim plan at all -- the same fail-closed refusal the
+    CLI maps to exit 75, never an empty star list that would trim everything."""
+    from engine.mark import MarkMigrationPendingError
+    e = trim_env
+    unmigrate_mark_store()
+    with pytest.raises(MarkMigrationPendingError):
+        e.plan()
+    with pytest.raises(MarkMigrationPendingError):
+        e.run()
+    assert not [line for line in capsys.readouterr().out.splitlines() if line.startswith('★ store ')]
 
 
 def test_h2_prune_rechecks_star_store_that_broke_after_planning(trim_env, monkeypatch):
+    """The per-key replan re-reads the star store: one that stops being readable after planning
+    deletes nothing and says why."""
     e = trim_env
     calls = fake_oc_delete(e, monkeypatch)
     write_plan = t._write_plan
@@ -1541,13 +1570,13 @@ def test_h2_prune_rechecks_star_store_that_broke_after_planning(trim_env, monkey
     def break_after_plan(plan, settings):
         assert set(plan['eligible']) == {CC, OC}
         result = write_plan(plan, settings)
-        e.pins.path.write_bytes(b'{broken after plan')
+        unmigrate_mark_store()
         return result
 
     monkeypatch.setattr(t, '_write_plan', break_after_plan)
     result = e.run()
     assert calls == [] and result['deleted'] == []
-    assert any('★ store unreadable' in item['reason'] for item in result['skipped'])
+    assert any('mark migration pending' in item['reason'] for item in result['skipped'])
     assert all(row['pruned_at'] is None for row in e.con.execute('SELECT pruned_at FROM sessions'))
 
 
@@ -1561,10 +1590,10 @@ def rebuilt_library_first_sweep(e, monkeypatch, *, stars_present):
     archive_and_export(e)
     settings = replace(h.oc_history_settings.load(), trim_enabled=True)
     if stars_present:
-        pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'))
-        pins.path.parent.mkdir(parents=True, exist_ok=True)
-        pins.path.write_text(json.dumps({'schemaVersion': 1, 'pins': {'program:ABC123': {'pinned_at': 1}},
-                                         'lineage': {'from': 'cutover', 'at': 1}}))
+        pins = SessionPins()
+        pins.set('program:ABC123')
+    else:
+        unmigrate_mark_store()
     h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
     ledger_path = Path(settings.mark_path('seals'))
     carried = ledger_path.read_bytes()
@@ -1597,20 +1626,26 @@ def rebuilt_library_first_sweep(e, monkeypatch, *, stars_present):
 
 
 def test_h4_rebuilt_archive_first_sweep_reads_carried_stars_and_ledger(archive_env, monkeypatch):
+    from engine.store import default_path
     result, calls, other, settings = rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=True)
     plan = result['trim']['plan']
     assert plan['eligible'] == [] and calls == []
-    assert plan['stars'] == {'state': 'ok', 'path': settings.mark_path('stars')}
+    assert plan['stars'] == {'state': 'ok', 'path': str(default_path().resolve())}
     assert all(item['rule'] == 'R2' for item in trim_rows(plan).values())
     assert plan['keep_rule_since'] == MS and all(group['eligible_at'] == MS + 7 * 86400000 for group in plan['programs'])
 
 
-def test_h5_rebuilt_archive_first_sweep_without_star_store_keeps_every_program(archive_env, monkeypatch):
-    result, calls, other, settings = rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=False)
-    plan = result['trim']['plan']
-    assert plan['eligible'] == [] and calls == []
-    assert plan['stars'] == {'state': 'absent', 'path': settings.mark_path('stars')}
-    assert all(item['rule'] == 'R2' for item in trim_rows(plan).values())  # the new activation grace is first
+def test_h5_rebuilt_archive_without_a_migrated_star_store_refuses_the_trim(archive_env, monkeypatch):
+    """A rebuilt archive whose mark store is not migrated: the first sweep still archives and
+    exports, then refuses the trim outright, so no program is trimmed on an unreadable star store."""
+    from engine.mark import MarkMigrationPendingError
+    with pytest.raises(MarkMigrationPendingError):
+        rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=False)
+    con = h.open_archive(h.oc_history_settings.load().archive_path, readonly=True)
+    try:
+        assert con.execute('SELECT count(*) FROM sessions WHERE pruned_at IS NOT NULL').fetchone()[0] == 0
+    finally:
+        con.close()
 
 
 @pytest.mark.parametrize('rule', ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'])
@@ -1701,17 +1736,11 @@ def test_trim_session_star_does_not_hold_program_or_change_marks(trim_env, monke
            'opencode-session': OC, 'opencode-child': 'opencode:' + child}[member]
     pin = 'session:' + key
     e.pins.restore({pin: {'pinned_at': 123.5, 'note': 'find this again'}})
-    settings = h.oc_history_settings.load()
-    marks = {e.pins.path, Path(settings.mark_path('bookmarks')), Path(settings.mark_path('session_notes')),
-             Path(settings.item_favorites_dir) / 'index.json'}
-    for path in marks - {e.pins.path}:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b'{"saved":"unchanged"}\n')
-    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks}
+    before = mark_snapshot()
     bodies = {key: body(e.con, key) for key in keys}
     plan = e.plan()
     assert set(plan['eligible']) == keys and plan['programs'][0]['exclusion'] is None
-    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks} == before
+    assert mark_snapshot() == before
     e.host.implemented = ['forget']
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
@@ -1728,12 +1757,17 @@ def test_trim_session_star_does_not_hold_program_or_change_marks(trim_env, monke
                 assert CC + '/agent-child' in manifest['witnesses']
     assert all(row['pruned_at'] is not None for row in e.con.execute('SELECT pruned_at FROM sessions'))
     assert {key: body(e.con, key) for key in keys} == bodies
-    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks} == before
-    assert e.pins.get(pin) == {'pinned_at': 123.5, 'note': 'find this again'}
+    assert mark_snapshot() == before
+    # The mark store keeps the pin's timestamp; unknown extra entry fields from the JSON store are
+    # not part of the W5-A row shape (the truncated trim leaves the star itself untouched).
+    assert e.pins.get(pin) == {'pinned_at': 123.5}
 
 
-@pytest.mark.parametrize('state', ['absent', 'no-lineage'])
-def test_trim_star_store_standing_holds_every_program_without_session_stars(trim_env, state):
+def test_trim_star_store_standing_holds_every_program_without_session_stars(trim_env):
+    """The plan's own R4 report still holds every program when a caller supplies a standing
+    document that says the star store cannot be read. The engine store cannot reach that state --
+    unmigrated, it fails closed instead (test_h1) -- so the report path is proven with the
+    read-only standing document history_trim's caller may still inject."""
     e = trim_env
     other = 'ses_other123456'
     e.sources.infos.append(oc_info(other, metadata={'program': '[ap:DEF456]', 'kind': 'worker'}))
@@ -1743,14 +1777,14 @@ def test_trim_star_store_standing_holds_every_program_without_session_stars(trim
     e.wf.notes['DEF456'] = ('[ap:DEF456] PROGRAM: Other program', root_note('[ap:SEALED]'))
     assert e.pins.all() == {}
     assert set(e.plan()['eligible']) == {CC, OC, 'opencode:' + other}
-    if state == 'absent':
-        e.pins.path.unlink()
-    else:
-        e.pins.path.write_text('{"schemaVersion":1,"pins":{}}')
-    plan = e.plan()
+    broken = SimpleNamespace(standing=lambda: {'state': 'unreadable', 'path': '/fixture/session-pins.json',
+                                               'pins': {}, 'detail': 'read denied'})
+    plan = t.plan(MS, con=e.con, sources=e.sources, host=e.host,
+                  workflowy_factory=lambda: e.wf, pins=broken)
     assert plan['eligible'] == [] and len(plan['programs']) == 2
-    assert plan['stars'] == {'state': state, 'path': str(e.pins.path)}
-    expected = {'rule': 'R4', 'reason': f'★ store {state}: {e.pins.path}', 'blocked_by': 'star-store'}
+    assert plan['stars'] == {'state': 'unreadable', 'path': '/fixture/session-pins.json'}
+    expected = {'rule': 'R4', 'reason': '★ store unreadable: /fixture/session-pins.json (read denied)',
+                'blocked_by': 'star-store'}
     assert all(group['exclusion'] == expected for group in plan['programs'])
     assert all({key: row[key] for key in expected} == expected for row in trim_rows(plan).values())
 
@@ -1775,7 +1809,7 @@ def test_trim_retained_program_star_does_not_hold_program(trim_env, clear):
         e.pins.remove_many(['program:ABC123'])
     else:
         e.pins.set('program:ABC123', False)
-    assert json.loads(e.pins.path.read_text())['retained']['program:ABC123']['mark'] == 'keep'
+    assert e.pins.retained()['program:ABC123']['mark'] == 'keep'
     plan = e.plan()
     assert set(plan['eligible']) == {CC, OC}
     assert plan['summary']['checks']['held_units'] == 0
@@ -1907,7 +1941,11 @@ def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkey
     monkeypatch.setattr(h, 'now_ms', lambda: MS)
     settings = h.oc_history_settings.load()
     before, changes = data_rows(e.con), e.con.total_changes
-    files = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in e.tmp.rglob('*') if p.is_file()}
+    from engine.store import default_path
+    store_folder = default_path().resolve().parent   # the engine mark store is not a History file
+    files = {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in e.tmp.rglob('*')
+             if p.is_file() and p.resolve().parent != store_folder}
+    marks = mark_snapshot()
     result = t.run(e.con, sources=e.sources, host=e.host, workflowy_factory=lambda: e.wf, pins=e.pins, dry_run=True)
     output = capsys.readouterr().out
     assert 'nothing deleted' in output and 'Fixture program' in output and 'Automatic trimming is OFF' in output
@@ -1918,7 +1956,9 @@ def test_prune_dry_run_prints_for_dan_and_only_writes_plan_json(trim_env, monkey
     assert Path(result['plan_path']).parent == Path(settings.archive_path).parent
     assert data_rows(e.con) == before and e.con.total_changes == changes
     assert all((Path(p).stat().st_mtime_ns, Path(p).read_bytes()) == old for p, old in files.items())
-    assert {str(p) for p in e.tmp.rglob('*') if p.is_file()} - set(files) == {result['plan_path']}
+    assert {str(p) for p in e.tmp.rglob('*')
+            if p.is_file() and p.resolve().parent != store_folder} - set(files) == {result['plan_path']}
+    assert mark_snapshot() == marks
     assert all(verb in ('health', 'state') for verb, _ in e.host.calls)
 
 
@@ -2028,14 +2068,14 @@ def test_prune_last_moment_session_star_does_not_hold_or_change_mark(trim_env, m
     def plan(*args, **kw):
         if kw.get('recheck_key') == OC and not marked:
             e.pins.set('session:' + OC)
-            marked.append(e.pins.path.read_bytes())
+            marked.append(mark_snapshot())
         return actual(*args, **kw)
 
     monkeypatch.setattr(t, 'plan', plan)
     calls = fake_oc_delete(e, monkeypatch)
     result = e.run()
     assert calls == [SID] and result['deleted'] == [OC] and not result['skipped'] and not result['failures']
-    assert marked == [e.pins.path.read_bytes()] and e.pins.get('session:' + OC) is not None
+    assert marked == [mark_snapshot()] and e.pins.get('session:' + OC) is not None
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is not None
     assert len(e.wf.calls) == 2
 
@@ -2085,14 +2125,14 @@ def test_prune_mid_run_session_star_does_not_hold_remaining_actions(trim_env, mo
     def after(sid):
         if sid == grandchild:
             e.pins.set('session:' + OC)
-            marked.append(e.pins.path.read_bytes())
+            marked.append(mark_snapshot())
 
     calls = fake_oc_delete(e, monkeypatch, after)
     result = e.run()
     assert calls == [grandchild, child, SID]
     assert set(result['deleted']) == {'opencode:' + sid for sid in calls}
     assert not result['skipped'] and not result['failures']
-    assert marked == [e.pins.path.read_bytes()] and e.pins.get('session:' + OC) is not None
+    assert marked == [mark_snapshot()] and e.pins.get('session:' + OC) is not None
 
 
 def test_prune_forget_absent_reports_waiting_without_other_host_verbs(trim_env, monkeypatch):

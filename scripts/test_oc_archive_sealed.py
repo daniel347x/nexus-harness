@@ -171,6 +171,18 @@ def wf(tmp_path, monkeypatch):
                         wf.entries.update({core: sealed_entry(core)}))
     from engine.room import Room
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: room_now(wf)))
+
+    async def sealed_now(core, note, read_note):
+        """The seal lifecycle from this fixture's ledger, the index the old reader consulted (Room reads it live
+        now; no test here may reach the live store or Workflowy)."""
+        entry = wf.entries.get(core)
+        if entry and entry.get("state") != "reopened":
+            return "sealed", f"sealed {entry.get('sealed_at')} ({entry.get('seal')})"
+        return "open", "the seal index holds no seal"
+    monkeypatch.setattr(archive.status, "sealed_now", sealed_now)
+    # W5-A removed oc_seal_status.known_cores (Room.programs replaced the Library inventory); the daily archive
+    # still calls it, so the fake this fixture has always supplied is installed even when the name is absent.
+    monkeypatch.setattr(archive.status, "known_cores", lambda: {CORE}, raising=False)
     monkeypatch.setattr(archive, "carry_dir", lambda: tmp_path / "carry")   # never the live carry receipts
     monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(tmp_path / "scry"))
     monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "keystones"))
@@ -619,6 +631,10 @@ def core_over(wf, monkeypatch, claude=()):
     import oc_meta
     from engine.room import Room
     from types import SimpleNamespace
+    """The real Program Core (Room over the in-memory Meta) whose records read this fake daemon's root as it is NOW,
+    handed to the daily path through Room.open (the conftest fence refuses the live one)."""
+    import oc_meta
+    from engine.room import Room
     from test_engine_meta import meta_indexed
     meta = meta_indexed(roots={ROOT: {'name': 'Test program', 'note': wf.nodes['root']['note'], 'registry': []}},
                         claude=list(claude))
@@ -628,8 +644,11 @@ def core_over(wf, monkeypatch, claude=()):
         return None if node is None else {'name': node['name'], 'note': node['note'], 'id': 'root-uuid'}
     meta.feeds['records'].root = root
     monkeypatch.setattr(oc_meta, 'open_meta', lambda **_: meta)
+
+    def program(handle, **kwargs):
+        return Room.over(meta.store, meta=oc_meta.open_meta()).program(handle, **kwargs)
     monkeypatch.setattr(Room, 'open', classmethod(lambda cls: SimpleNamespace(
-        program=lambda handle, **kw: Room.over(meta.store, meta=meta).program(handle, **kw),
+        program=program,
         programs=lambda **kw: Room.over(meta.store, meta=meta).programs(**kw),
         store=SimpleNamespace(close=lambda: None))))
     return meta
@@ -672,8 +691,9 @@ def test_u03_a_pause_that_ended_leaves_the_program_a_candidate_again(wf, monkeyp
 
 
 def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(wf, monkeypatch):
-    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (Room
-    refuses to open) raises PauseHold 'paused as far as can be told', since None."""
+    """§5.4's fail-closed rule in quick_evidence: a root holding a block whose pause Program Core cannot answer (this
+    fixture's engine store is never created, so Room cannot open; the fence keeps the live Meta shut) raises PauseHold
+    'paused as far as can be told', since None."""
     room_down(monkeypatch)
     wf.nodes['root']['note'] = pause_note()
     with pytest.raises(archive.PauseHold) as held:
@@ -684,8 +704,8 @@ def test_u03_a_paused_block_program_core_cannot_answer_for_is_counted_in_force(w
 
 
 def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(wf, monkeypatch):
-    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and Room is never reached for that
-    root — while the same root holding the block asks once and is held."""
+    """§5.4: no pause block, nothing asked: quick_evidence passes its ordinary way and the opener is never reached —
+    while the same root holding the block is held instead (the ask that is not reached here)."""
     from engine.room import Room
     asked = []
 
@@ -698,6 +718,7 @@ def test_u03_quick_evidence_never_asks_program_core_for_a_root_without_a_block(w
         evidence(wf)
     assert asked == [True]
     wf.nodes['root']['note'] = root_note()
+    monkeypatch.setattr(Room, 'open', classmethod(lambda cls: pytest.fail('Program Core must not be asked')))
     live, records = evidence(wf)
     assert asked == [True]                        # the root without a block asks nothing
     assert live['id'] == 'root' and records['root']['id'] == 'root'

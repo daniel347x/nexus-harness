@@ -1451,11 +1451,93 @@ def session_times(created_at, last_at, source_file):
             last_at if last_at is not None else 0)
 
 
+def _mark_page_rows(page):
+    """The rows of one Room mark page: Room answers `items=[...]` at the top level, `data` is null or carries the same list."""
+    holders = [page.get("data"), page] if isinstance(page, dict) else [page]
+    for holder in holders:
+        if isinstance(holder, list):
+            return holder
+        if isinstance(holder, dict):
+            for name in ("rows", "marks", "notes", "items", "results"):
+                if isinstance(holder.get(name), list):
+                    return holder[name]
+    return []
+
+
+def _page_more(page):
+    """Whether one Room mark page names another page after it."""
+    data = page.get("data") if isinstance(page, dict) else None
+    marker = page.get("has_more", page.get("more")) if isinstance(page, dict) else None
+    if marker is None and isinstance(data, dict):
+        marker = data.get("has_more", data.get("more"))
+    return bool(marker)
+
+
+def _page_cursor(page):
+    """The cursor one Room mark page names for the next page."""
+    data = page.get("data") if isinstance(page, dict) else None
+    for holder in (page, data):
+        if isinstance(holder, dict):
+            for name in ("next_cursor", "cursor"):
+                if holder.get(name) is not None:
+                    return holder[name]
+    return None
+
+
+def _raise_mark_page(page):
+    """Fail closed on one refused Room mark page; a pending migration keeps its own error."""
+    from engine.mark import MarkMigrationPendingError
+    error = page.get("error") if isinstance(page, dict) else None
+    code = error.get("code") if isinstance(error, dict) else error
+    message = error.get("message") if isinstance(error, dict) else page.get("message")
+    if code == "mark_migration_pending" or message == "mark_migration_pending":
+        raise MarkMigrationPendingError(message or "mark_migration_pending")
+    raise RuntimeError(message or code or "the mark store could not be read")
+
+
+# @beacon[
+#   id=opc-history@_room_names,
+#   slice_labels=opc-history,opc-host-callers,
+#   kind=ast,
+#   comment=The capture sweep's session display names read only through Room.marks(kind="name"), paged to the last page and keyed by native UUID (the cc-/agy- prefixes and the ses_ form resolved back to the id the callers hold) so names.get(native_uuid) keeps answering for Claude, Antigravity and OpenCode. A refused page raises MarkMigrationPendingError rather than an empty map.,
+# ]
+def _room_names():
+    """Active session display names by native UUID via Room.marks(kind='name') only."""
+    from engine.room import Room
+    room = Room.open()
+    try:
+        names = {}
+        cursor = None
+        while True:
+            page = room.marks(kind='name', limit=100, cursor=cursor)
+            if page.get('ok') is False or page.get('error'):
+                _raise_mark_page(page)
+            for row in _mark_page_rows(page):
+                subject, value = row.get('subject'), row.get('value')
+                if not isinstance(subject, str) or not isinstance(value, str) or not value:
+                    continue
+                if subject.startswith('session:cc-'):
+                    native = subject[len('session:cc-'):]
+                elif subject.startswith('session:agy-'):
+                    native = subject[len('session:agy-'):]
+                elif subject.startswith('session:ses_'):
+                    native = subject[len('session:'):]
+                else:
+                    continue
+                names[native.split('/agent-', 1)[0]] = value
+            if not _page_more(page):
+                break
+            cursor = _page_cursor(page)
+        return names
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=opc-history@archive,
 #   slice_labels=opc-history,opc-host-callers,
 #   kind=ast,
-#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting.,
+#   comment=Capture sweep seal and explicit archive runs census all runtimes through the source readers, with one 50-page Neon feed budget shared with the run's trim phase. Session display names come only from Room.marks(kind="name"), keyed by native UUID and failing closed pre-migration. Each feed page commits with its cursor; selected conversations use the existing reducer and idle cutoff. Publish sessions and units without replacing newer captures and defer publication-locked keys without waiting.,
 # ]
 def archive(con, selection, *, sources=None, telemetry=None, settings=None):
     """Archive selected Claude, OpenCode and committed Neon sources; defer only publication-locked keys."""
@@ -1524,8 +1606,7 @@ def archive(con, selection, *, sources=None, telemetry=None, settings=None):
         cores[native_row['key']] = native_row['program_core']
     ledger = oc_seal_ledger.read()
     cutoff = now_ms() - selection.idle * 3600000 if selection.idle is not None else None
-    from claude_launch import SessionNames
-    names = SessionNames().all()  # read only; never set/forget
+    names = _room_names()  # read only; never set/forget
     from claude_live import host_row_fields
     child_links = sources.child_links()
 

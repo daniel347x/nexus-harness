@@ -348,6 +348,16 @@
     if (short) parts.push(NOTE_WRITER_SHORT_REMINDER);
     return { system: fill((words.system ?? NOTE_WRITER_SYSTEM_PROMPT) + (words.addition || '') + (kind?.addition || '') + (view ? NOTE_WRITER_VIEW_ADDITION : '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
   }
+  // A typed WriterResult note_parts array: the three note kinds and the three authorship sources, each with exact text.
+  // Anything else (no field, an older server, an unknown kind) returns null, so the legacy parseBlocks path runs untouched.
+  const NOTE_PART_KINDS = ['dan', 'summary', 'overview'], NOTE_PART_SOURCES = ['human_typed', 'writer_structured', 'model_verified'];
+  function validNoteParts(raw) {
+    if (!Array.isArray(raw) || !raw.length) return null;
+    if (!raw.every(part => part && typeof part === 'object' && NOTE_PART_KINDS.includes(part.kind) &&
+      NOTE_PART_SOURCES.includes(part.authorship_source) && typeof part.text === 'string')) return null;
+    return raw.map(part => ({kind: part.kind, authorship_source: part.authorship_source, text: part.text,
+      source_refs: Array.isArray(part.source_refs) ? part.source_refs : []}));
+  }
   function parseBlocks(reply) {
     let text = String(reply ?? '').replace(/\r\n?/g, '\n');
     const mark = NOTE_WRITER_BLOCK_MARK, isMark = line => line.trim() === mark;
@@ -373,6 +383,52 @@
     }).filter(part => part.length);
   }
   function strictNoteParts(body) { const blocks = notePartBlocks(body); return blocks.length > 0 && blocks.every(part => !!notePartLabel(part[0])); }
+  // The typed parts of one strictly-labelled writer note, exactly covering its saved text: the checksum
+  // header, each label line and a --- separator are summary scaffolding; the block after **Dan's words:**
+  // is Dan's part, **Topic summary:** the summary and **Opening overview:** the overview. Null unless every
+  // block starts with a fixed label and the parts concatenate to the whole text byte for byte.
+  function strictParts(text) {
+    const value = String(text ?? '').replace(/\r\n?/g, '\n');
+    const lines = value.match(/[^\n]*\n|[^\n]+$/g) || [];
+    if (!lines.length) return null;
+    const spans = [];
+    const push = (kind, body) => { if (body) spans.push({kind, authorship_source: 'writer_structured', text: body, source_refs: []}); };
+    const flush = () => { if (body.length) { push(kind || 'summary', body.join('')); body = []; } };
+    const KINDS = ['dan', 'summary', 'overview'];
+    let start = 0, kind = null, body = [], fence = null;
+    if (NOTE_PARTS_HEADER.test(lines[0].replace(/\n$/, ''))) {
+      if (!lines[0].endsWith('\n')) return null;
+      spans.push({kind: 'summary', authorship_source: 'writer_structured', text: lines[0], source_refs: []});
+      start = 1;
+    }
+    for (let i = start; i < lines.length; i++) {
+      const line = lines[i], stripped = line.replace(/\n$/, '');
+      if (fence) {
+        body.push(line);
+        if (new RegExp('^ {0,3}' + fence.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '{' + fence.length + ',}[ \\t]*$').test(stripped)) fence = null;
+        continue;
+      }
+      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(stripped), label = NOTE_WRITER_LABEL_LINES.indexOf(stripped);
+      if (label >= 0) {
+        flush(); kind = KINDS[label];
+        spans.push({kind: 'summary', authorship_source: 'writer_structured', text: line, source_refs: []});
+      } else if (stripped.trim() === '---') {
+        flush(); kind = null;
+        spans.push({kind: 'summary', authorship_source: 'writer_structured', text: line, source_refs: []});
+      } else if (kind === null) {
+        if (stripped.trim()) return null;
+        spans.push({kind: 'summary', authorship_source: 'writer_structured', text: line, source_refs: []});
+      } else {
+        body.push(line);
+        if (opening) fence = opening[1];
+      }
+    }
+    flush();
+    if (spans.length < 2
+        || !spans.slice(1).some(span => span.text.trim() && !NOTE_WRITER_LABEL_LINES.includes(span.text.trim()))
+        || spans.map(span => span.text).join('') !== value) return null;
+    return spans;
+  }
   const notePartsHeader = hex => NOTE_PARTS_PREFIX + String(hex) + NOTE_PARTS_SUFFIX;
   function notePartsEnvelope(text) {
     const [first, ...rest] = String(text ?? '').replace(/\r\n?/g, '\n').split('\n'), match = first.match(NOTE_PARTS_HEADER);
@@ -431,7 +487,7 @@
   //   id=opc-pane@noteComposerPorts,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. The pill alone owns base Undo words and retained operation id. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver, distinguishes unreceived lost replies from decided refusals, and runs afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
+  //   comment=Register each note's context Refine final structure writer and Save ports on the page composer. The pill alone owns base Undo words and retained operation id; its meta also carries the writer's typed note_parts (or the ordinary strictly-labelled reply's typed parts over its sealed text) with the exact text they concatenate to, so Save submits structured parts (capture.parts) only while the words are still those bytes. Refine keeps its context cost and thinking feedback; the ordinary writer releases its provider screen hold before the picker. Save calls the existing saver, distinguishes unreceived lost replies from decided refusals, and runs afterSave only on acknowledgement. No local settlement journal recorder lane or idle structure pass.,
   // ]
   function register(open) {
     const c = composer();
@@ -478,8 +534,11 @@
       write: context => writeRequest(open, context),
       async send(context) {
         const p = c.state().pills[context.pill], meta = p?.meta || {};
+        // Typed WriterResult parts survive only while the words are exactly the bytes they joined to; any edit after
+        // the writer (or a legacy reply's cleared meta) falls back to the plain text save.
+        const parts = Array.isArray(meta.parts) && meta.parts.length && meta.partsText === context.text ? meta.parts : null;
         const capture = { text: context.text, key: open.key, editId: context.pill, operationId: context.sendId,
-          retry: meta.attemptedId === context.sendId, ...(typeof meta.base === 'string' ? { base: meta.base } : {}) };
+          retry: meta.attemptedId === context.sendId, ...(typeof meta.base === 'string' ? { base: meta.base } : {}), ...(parts ? { parts } : {}) };
         c.annotate(context.pill, { attemptedId: context.sendId });
         let result;
         try { result = await open.saver(context.text, capture); }
@@ -504,7 +563,7 @@
   async function writeRequest(open, context) {
     const settings = writerSettings(), started = Date.now(), mode = context.job.mode, label = writerLabel(settings);
     const release = holdAwake();
-    let blocks, kind, done;
+    let blocks, kind, done, joined = null, structured = null;
     try {
       let data = null, why = '';
       say(open, 'Claude is writing a ' + mode + ' note (' + label + ')… reading its conversation');
@@ -524,24 +583,41 @@
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
       const reply = await response.json().catch(() => null);
       if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || 'HTTP ' + response.status);
-      blocks = parseBlocks(reply.text);
-      if (!blocks.length) throw new Error('Claude answered with no text');
-      if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];
-      done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
+      structured = validNoteParts(reply.note_parts);
+      if (structured) {
+        // A typed WriterResult: the joined text is the note, exact concatenation, with the parts kept on the pill for
+        // Save. No <!-- app-note-parts:v1 --> header, no --- divider and no **Dan's words:** scaffolding is added.
+        joined = structured.map(part => part.text).join('');
+        composer().annotate(context.pill, {parts: structured, partsText: joined});
+        blocks = structured.map(part => part.text);
+        done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
+      } else {
+        // A legacy plain-text reply still parses and seals exactly as before; any older parts annotation is cleared.
+        composer().annotate(context.pill, {parts: null, partsText: null});
+        blocks = parseBlocks(reply.text);
+        if (!blocks.length) throw new Error('Claude answered with no text');
+        if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];
+        done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + Math.max(1, Math.round((Date.now() - started) / 1000)) + ' s (' + label + ', ' + said + ')';
+      }
       say(open, done + ': check the ones to keep, then OK.');
     } finally { release(); }
     const through = composer().state().pills[context.pill]?.work.find(j => j.id === context.job.id)?.through;
-    if (through) return writerNoteText(blocks, kind);
+    if (through) {
+      if (joined != null) return joined;
+      const text = await writerNoteText(blocks, kind), parts = strictParts(text);
+      if (parts) composer().annotate(context.pill, {parts, partsText: text});
+      return text;
+    }
     if (current?.boxId !== open.boxId) throw cancelled();
-    return pickBlocks(current, blocks, kind, context, done, mode);
+    return pickBlocks(current, blocks, kind, context, done, mode, structured);
   }
   // @beacon[
   //   id=opc-pane@noteEditorPicker,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The note writer picker awaits one immutable answer in the running core write job after its provider screen hold is released. OK returns checked sealed text and preserves the existing count and outcome feedback. Interactive Cancel Escape or Close synchronously cancels the core write job with words kept and no failed row mark. The picker stores no current text version or parked result.,
+  //   comment=The note writer picker awaits one immutable answer in the running core write job after its provider screen hold is released. OK returns checked sealed text and preserves the existing count and outcome feedback; a typed structured reply keeps the chosen parts' exact concatenation on the pill for Save, and an ordinary strictly-labelled reply annotates the same typed parts over its sealed text (no divider envelope either way). Interactive Cancel Escape or Close synchronously cancels the core write job with words kept and no failed row mark. The picker stores no current text version or parked result.,
   // ]
-  function pickBlocks(open, blocks, kind, context, heading, mode) {
+  function pickBlocks(open, blocks, kind, context, heading, mode, structured = null) {
     const signal = context.signal;
     return new Promise((resolve, reject) => {
       const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
@@ -566,16 +642,37 @@
       };
       const onAbort = () => dismiss(false);
       open.cancelPicker = () => dismiss(true);
-      open.acceptPicker = () => { void writerNoteText(blocks, kind).then(text => finish(text), error => finish(null, error)); };
+      const tell = chosen => {
+        const what = mode + ' block' + (blocks.length === 1 ? '' : 's');
+        if (open.picker === sheet && current === open) say(open, (chosen.length ? 'The note is now ' +
+          (chosen.length === blocks.length ? (blocks.length === 1 ? 'Claude’s ' + what : 'all ' + blocks.length + ' of Claude’s ' + what) : chosen.length + ' of Claude’s ' + blocks.length + ' ' + what)
+          : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
+      };
+      open.acceptPicker = () => {
+        if (structured) {
+          const text = structured.map(part => part.text).join('');
+          composer().annotate(context.pill, {parts: structured, partsText: text}); finish(text); return;
+        }
+        void writerNoteText(blocks, kind).then(text => {
+          const parts = strictParts(text);
+          if (parts) composer().annotate(context.pill, {parts, partsText: text});
+          finish(text);
+        }, error => finish(null, error));
+      };
       cancel.addEventListener('click', () => dismiss(true));
       ok.addEventListener('click', () => {
         const chosen = blocks.filter((_, i) => ticks[i].checked);
+        if (structured) {
+          // A structured reply keeps chosen parts as parts, and their exact concatenation as the text: no divider envelope.
+          const chosenParts = structured.filter((_, i) => ticks[i].checked), chosenText = chosenParts.map(part => part.text).join('');
+          composer().annotate(context.pill, {parts: chosenParts.length ? chosenParts : null, partsText: chosenParts.length ? chosenText : null});
+          tell(chosen); finish(chosenText);
+          return;
+        }
         void writerNoteText(chosen, kind).then(text => {
-          const what = mode + ' block' + (blocks.length === 1 ? '' : 's');
-          if (open.picker === sheet && current === open) say(open, (chosen.length ? 'The note is now ' +
-            (chosen.length === blocks.length ? (blocks.length === 1 ? 'Claude’s ' + what : 'all ' + blocks.length + ' of Claude’s ' + what) : chosen.length + ' of Claude’s ' + blocks.length + ' ' + what)
-            : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
-          finish(text);
+          const parts = strictParts(text);
+          if (parts) composer().annotate(context.pill, {parts, partsText: text});
+          tell(chosen); finish(text);
         }, error => finish(null, error));
       });
       const count = () => { ok.textContent = 'OK · ' + ticks.filter(t => t.checked).length + ' of ' + blocks.length; };
@@ -916,6 +1013,6 @@
     structureRequest: () => current?.lastStructureRequest ?? null, writeRequest: () => current?.lastWrite ?? null,
     blocks: parseBlocks,
     noteParts: Object.freeze({ labels: NOTE_WRITER_LABEL_LINES, strict: strictNoteParts, blocks: notePartBlocks, header: notePartsHeader,
-      envelope: notePartsEnvelope, digest: notePartsDigest, seal: sealNoteBody, join: writerNoteText }),
+      envelope: notePartsEnvelope, digest: notePartsDigest, seal: sealNoteBody, join: writerNoteText, parts: strictParts }),
   });
 })();

@@ -20,7 +20,23 @@ from claude_reader import ClaudeReader, ReaderError
 import server
 
 
+def seed_marks():
+    """A private migrated engine mark store for this test (W5-A): ItemStars now answers from it,
+    never from a Library JSON file. Standalone runs get their own folder, never the live one."""
+    import os, tempfile
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    if not os.environ.get('OC_ENGINE_DIR'):
+        os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
+    with Store.open() as store:
+        schema.ensure(store)
+        MarkStore(store).mark_migrated_for_test(ts=0)
+
+
 class SharedReadTests(unittest.TestCase):
+    def setUp(self):
+        seed_marks()
+
     def facade(self):
         host = seeded(SlowClock(), rows=4, per_call=0, batching=True)
         host.record['pending_escalations'] = []
@@ -182,6 +198,9 @@ class QueuedLock:
 
 
 class DisconnectedHistoryTests(unittest.TestCase):
+    def setUp(self):
+        seed_marks()
+
     def queued_disconnected(self, route):
         host = seeded(SlowClock(), rows=4, per_call=0, batching=True)
         reader = live.ClaudeFacade(ClaudeReader([]), CheckedClient(host))
@@ -434,10 +453,11 @@ class DepartedItemCommandTests(unittest.TestCase):
     def setUp(self):
         import tempfile
         from pathlib import Path
+        seed_marks()
         self.root = Path(tempfile.mkdtemp(prefix='cv150-'))
         self.addCleanup(lambda: __import__('shutil').rmtree(self.root, True))
         from item_stars import ItemStars
-        self.store = ItemStars(self.root / 'item-favorites', self.root / 'item-favorites.lock')
+        self.store = ItemStars()
         self.reads = []
 
         class Departed(server.Handler):
@@ -498,8 +518,7 @@ class DepartedItemCommandTests(unittest.TestCase):
         for backend, key, ref, attr, reader in cases:
             with self.subTest(backend=backend):
                 self.reads.clear()
-                self.store = __import__('item_stars', fromlist=['ItemStars']).ItemStars(
-                    self.root / backend / 'item-favorites', self.root / backend / 'lock')
+                self.store = __import__('item_stars', fromlist=['ItemStars']).ItemStars()
                 httpd = self.serve(**{attr: reader})
                 code, data = self.post_star(httpd, key, ref)
                 self.assertEqual(code, 200, data)

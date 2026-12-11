@@ -59,6 +59,17 @@ from test_oc_history import FakeSources, archive_and_export, fake_oc_delete, jso
 
 # --------------------------------------------------------------------------------------------- helpers
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the session and program stars the favorite checks
+    below now answer from. Fixture admission records migrated_at through the engine's own test hook;
+    production still admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
 def _write_frame(store: Store, sid: str, gen: int, frame: dict, *,
                  tagged: bool = True, stamp: float | None = None,
                  file_handle=None, offset_box: list[int] | None = None) -> str:
@@ -2280,10 +2291,11 @@ def test_collected_session_preserves_history_hierarchy_and_favorites(tmp_path, m
         assert msg_fav_key == f'item:{cc_key}@{msg_id}'
         assert tool_fav_key == f'item:{cc_key}@{msg_id}/{tool_id}'
 
-        pins = SessionPins(Path(settings.library_dir) / 'pins.json')
+        seed_mark_store()      # the pins now live in the engine mark store (W5-A); this test's store is migrated
+        pins = SessionPins()
         pins.restore({
-            sess_fav_key: {'pinned_at': 100.0, 'note': 'keep session favorite'},
-            prog_fav_key: {'pinned_at': 101.0, 'note': 'keep program favorite'},
+            sess_fav_key: {'pinned_at': 100.0, 'mark': 'keep'},
+            prog_fav_key: {'pinned_at': 101.0, 'mark': 'keep'},
         })
         item_fav_index = Path(settings.item_favorites_dir) / 'index.json'
         item_fav_index.parent.mkdir(parents=True, exist_ok=True)
@@ -2363,8 +2375,8 @@ def test_collected_session_preserves_history_hierarchy_and_favorites(tmp_path, m
             assert reinstated['program'] == f'[ap:{prog_id}]' and not reinstated.get('archived')
 
             # All four permanent favorite keys survive intact!
-            assert pins.get(sess_fav_key) == {'pinned_at': 100.0, 'note': 'keep session favorite'}
-            assert pins.get(prog_fav_key) == {'pinned_at': 101.0, 'note': 'keep program favorite'}
+            assert pins.get(sess_fav_key) == {'pinned_at': 100.0, 'mark': 'keep'}
+            assert pins.get(prog_fav_key) == {'pinned_at': 101.0, 'mark': 'keep'}
             assert item_fav_index.read_bytes() == fav_payload
             parsed_favs = json.loads(item_fav_index.read_text(encoding='utf-8'))['stars']
             assert msg_fav_key in parsed_favs and tool_fav_key in parsed_favs

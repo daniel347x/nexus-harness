@@ -463,7 +463,19 @@ def test_u03_pause_hold_reads_program_core_fresh_and_counts_no_answer_as_in_forc
                                                             'answer (RuntimeError')
 
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the session stars session_star_counts now answers
+    from. Fixture admission records migrated_at through the engine's own test hook; production still
+    admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
 def test_accepts_and_session_star_counts(monkeypatch):
+    seed_mark_store()                    # session_star_counts reads the engine mark store (W5-A)
     wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
     card = {'result': {'state': 'done', 'at': 1}, 'owed': {'items': []}}
     row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': card}, latest={}))[0]
@@ -479,8 +491,9 @@ def test_accepts_and_session_star_counts(monkeypatch):
     con.execute('CREATE TABLE sessions (key TEXT, program_core TEXT)')
     con.executemany('INSERT INTO sessions VALUES (?, ?)', (
         ('claude:cc-00000000-0000-0000-0000-000000000001', 'FULL01'),
-        ('claude:cc-00000000-0000-0000-0000-000000000002', 'FULL01'), ('opencode:ses_abc', 'OTHER1')))
+        ('claude:cc-00000000-0000-0000-0000-000000000002', 'FULL01'),
+        ('opencode:ses_0123456789abcdefghijklmnop', 'OTHER1')))   # a canonical mark subject: real ids are long
     monkeypatch.setattr(oc_history, 'open_archive', lambda path, readonly=False: con)
     SessionPins().set('session:claude:cc-00000000-0000-0000-0000-000000000001')
-    SessionPins().set('session:opencode:ses_abc')
+    SessionPins().set('session:opencode:ses_0123456789abcdefghijklmnop')
     assert st.session_star_counts(['FULL01']) == {'FULL01': 1}

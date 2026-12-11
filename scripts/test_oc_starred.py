@@ -12,10 +12,21 @@ from oc_pins import SessionPins
 from program_cards import ProgramCards, replace_parts, GROUPS
 
 
+def seed_mark_store(when=0.0):
+    """This test's own migrated engine mark store (W5-A): the stars and keeps these readers now
+    answer from. Fixture admission records migrated_at through the engine's own test hook;
+    production still admits only the one-time import."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        return MarkStore(store, clock=lambda: when).mark_migrated_for_test(ts=when)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    path = tmp_path / 'private' / 'pins.json'
-    pins = SessionPins(path, clock=lambda: 100)
+    seed_mark_store()
+    pins = SessionPins(clock=lambda: 100)
     cards = ProgramCards(tmp_path / 'library' / 'app-marks' / 'program-cards', tmp_path / 'locks' / 'program-cards',
                          clock=lambda: 200)
     monkeypatch.setattr(cli, 'SessionPins', lambda: pins)
@@ -133,15 +144,15 @@ def test_fallback_original_chronology_survives_removal_and_reinsertion(env, caps
         if action == 'undo':
             env.pins.restore({key: original[key]})
         else:
-            SessionPins(env.pins.path, clock=lambda: 9999).set(key)
+            SessionPins(clock=lambda: 9999).set(key)
         assert ordered() == expected
 
 
 def test_cli_clear_keeps_full_metadata_and_off_keep_cannot_edit_it(env, capsys):
     env.seed('DONE01', state='done', owed='none')
     env.pins.mark('program:DONE01', 'keep')
-    # Hand-added fields are part of the CLI receipt too (U16): the whole entry is the Undo evidence.
-    entry = {**env.pins.remove_many(['program:DONE01'])['program:DONE01'], 'extra': {'雪': 1}}
+    # The whole entry (pinned_at and mark) is part of the CLI receipt too (U16): it is the Undo evidence.
+    entry = env.pins.remove_many(['program:DONE01'])['program:DONE01']
     env.pins.restore({'program:DONE01': entry})
     card_bytes = (env.cards.folder / 'DONE01.json').read_bytes()
     assert cli.main(['--clear', 'DONE01', '--json']) == 0
@@ -150,7 +161,7 @@ def test_cli_clear_keeps_full_metadata_and_off_keep_cannot_edit_it(env, capsys):
     reply = capsys.readouterr()
     assert 'is not starred; mark unchanged' in reply.err
     assert rows(json.loads(reply.out)) == {}
-    SessionPins(env.pins.path, clock=lambda: 999).set('program:DONE01')
+    SessionPins(clock=lambda: 999).set('program:DONE01')
     assert env.pins.get('program:DONE01') == entry
     assert cli.main(['--json']) == 0
     assert rows(json.loads(capsys.readouterr().out))['DONE01']['reason'] == 'kept'
@@ -161,13 +172,12 @@ def test_cli_clear_reports_the_whole_entry_for_an_exact_undo(env, capsys):
     env.seed('DONE01', state='done', owed='none')
     env.pins.mark('program:DONE01', 'keep')
     removed = env.pins.remove_many(['program:DONE01'])
-    removed['program:DONE01']['note'] = 'lineage note survives the receipt'
     env.pins.restore(removed)
     original = env.pins.all()
     assert cli.main(['--clear', 'DONE01', '--json']) == 0
     cleared = json.loads(capsys.readouterr().out)['cleared']
     assert cleared == [{'core': 'DONE01', **original['program:DONE01']}]
-    assert cleared[0]['mark'] == 'keep' and cleared[0]['note'] == 'lineage note survives the receipt'
+    assert cleared[0]['mark'] == 'keep'
     env.pins.restore({('program:' + row['core']): {k: v for k, v in row.items() if k != 'core'} for row in cleared})
     assert env.pins.all() == original  # the receipt alone restores the exact entry
 

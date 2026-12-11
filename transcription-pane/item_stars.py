@@ -1,37 +1,21 @@
-"""☆ item favorites: one record per starred message or tool call, kept in the Manager Library on E:.
+"""☆ item favorites: one record per starred message or tool call, held in the engine store.
 
-    <library_dir>/item-favorites/index.json          {schemaVersion, stars: {key: entry}, retained: {key: entry}}
-    <library_dir>/item-favorites/bodies/<sha256(key)>.json   the saved copy, whole, as the readers returned it
-
-The folder comes from the one settings loader (`library_dir`); its item_favorites_lock
-stays in WSL lock_dir (only WSL processes write, and E: is DrvFs). Mutations fail on
-unreadable index bytes and preserve unparseable ones aside before starting empty.
-A list read pairs entries with the index revision under both locks: an absent index is
-empty, and an unreadable, unparseable, non-object, or non-object stars/retained index
-raises rather than reading as empty. Every write takes the lock, reads fresh, writes temp + fsync +
-atomic replace and reads the bytes back. Star is idempotent (an active key keeps its first evidence); unstar moves
-the entry to `retained` with its body, and starring again restores it exactly. A missing or
-hash-bad body is restored only from that file's own `.unreadable-*` copy when the copy's
-sha256 is the recorded one; otherwise it stays unavailable. No cap, expiry or confirmation; the
-store grows with the stars, never with the sessions. Unknown files in bodies/ (Syncthing) are never enumerated.
+Every active star is `mark_marks(kind='star')` under the canonical `turn:<prefixed sid>@<message>[/<call>]`
+subject, and the saved copy Dan reads back is `mark_notes(subject_kind='turn')`'s `captured` bytes with their
+`captured_sha256`; its note and parts are the same row and the same `mark_note_parts`. Unstar clears the star and
+retains the row, so the saved copy and the note survive; there is no `item-favorites/` folder, `bodies/` file or
+C8 recovery file.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fcntl
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
-import tempfile
-import threading
 import time
 
 import item_keys
 import item_reader
-import oc_history_settings
-import mark_files
+import mark_document
 import note_saves
 
 SCHEMA = 1
@@ -92,7 +76,7 @@ def live_snapshot(key, backend, address, read_page, read_snapshot):
 #   id=opc-pane@capture_item,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Thin adapter over item_reader.read_item: shapes the Library entry and body (message parts joined, a call's snapshot, oversize and preview labels unchanged). The ref is a hint. A key no reader holds fails the star; a neighbour is never saved.,
+#   comment=Thin adapter over item_reader.read_item: shapes the entry and body (message parts joined, a call's snapshot, oversize and preview labels unchanged). The ref is a hint. A key no reader holds fails the star; a neighbour is never saved.,
 # ]
 def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.time, candidates=None):
     """(entry fields, body) for one item. The span and any relocation belong to item_reader."""
@@ -129,359 +113,204 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one ☆ Library store under thread and WSL locks: unchanged paged reads compare the index revision before parsing or copying; full reads use that same cache and revision to copy at most 200 entries. A changed or uncached index is read strictly and malformed bytes remain unavailable rather than empty. Strict fresh mutations preserve damaged indexes and first saved bodies. A missing or hash-bad body is restored only from its hash-matched .unreadable copy. Active retained and combined-unstar note changes use C8 exact recovery before canonical publication; ordinary unstar retains the note and no recovery record authorizes replay.,
+#   comment=The one ☆ store over the engine's mark tables: stars are mark_marks(kind='star') on canonical turn subjects and the saved copy is mark_notes('turn').captured with its sha256, so body() verifies the exact captured bytes and never reads a bodies/ file; only turn: subjects are indexed, so program and session stars never appear in the item list. Star is idempotent, unstar retains the row whole, and re-star either restores a retained row inside the batch (captured body and note untouched) or captures once; a note save is one C8 mark transaction. Active stars and noted retained entries page on the store's own revision.,
 # ]
 class ItemStars:
-    """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
-    body: {file, sha256, bytes}[, note, noted]}; shared by every pane tab and device through the one server."""
+    """☆ stars over the one engine store: mark_marks('star') + mark_notes('turn', captured=…)."""
 
     def __init__(self, folder=None, lock_path=None, clock=time.time):
-        settings = oc_history_settings.load() if folder is None or lock_path is None else None
-        self.folder = Path(folder if folder is not None else settings.item_favorites_dir)
-        self.lock_path = Path(lock_path if lock_path is not None else settings.item_favorites_lock)
-        self.index_path = self.folder / 'index.json'
-        self.bodies = self.folder / 'bodies'
+        self.folder = folder      # accepted from callers that still pass the old Library folder; never read
+        self.lock_path = lock_path
         self.clock = clock
-        self.lock = threading.Lock()
-        self._cache, self._stamp = {'stars': {}, 'retained': {}}, None
-        self._page_revision, self._page_keys, self._page_positions = None, (), {}
+
+    # ---- addresses
+
+    @staticmethod
+    def _subject(key):
+        from engine.mark.addresses import to_canonical
+        item_keys.parse(key)
+        return to_canonical(key)
+
+    @staticmethod
+    def _note_id(key):
+        """A turn note's subject id: `<prefixed sid>@<message>[/<call>]`."""
+        item_keys.parse(key)
+        return key[len('item:'):].partition(':')[2]
+
+    @staticmethod
+    def _entry(row, note):
+        entry = dict(row.meta)
+        entry['pinned_at'] = row.set_at
+        if note is not None and note.text:
+            entry['note'] = note.text
+            entry['noted'] = note.noted_at or note.updated_at
+        return entry
+
+    @staticmethod
+    def _revision(marks):
+        """The list's own monotonic revision: a star write or a turn-note write moves it."""
+        return f"{marks.revision('item-favorites')}.{marks.revision('turn')}"
+
+    def _index(self, marks):
+        """(active entries, retained entries) keyed by wire item key, notes included; only turn subjects."""
+        notes = {row.subject_id: row for row in marks.list_notes('turn')}
+        active, retained = {}, {}
+        for row in marks.list_marks('star', subject_range=('turn:', 'turn;'), include_cleared=True):
+            key = _wire(row.subject)
+            entry = self._entry(row, notes.get(row.subject[len('turn:'):]))
+            if row.cleared_at is None:
+                active[key] = entry
+            else:
+                retained[key] = entry
+        return active, retained
+
+    def _snapshot(self, marks):
+        revision = self._revision(marks)
+        active, retained = self._index(marks)
+        notes = {key: entry['note'] for key, entry in retained.items() if entry.get('note')}
+        noted = {key: entry for key, entry in retained.items() if entry.get('note')}
+        return revision, active, notes, noted
 
     # ---- reading
-    def _read(self):
-        try:
-            stat = self.index_path.stat()
-        except OSError:
-            self._cache, self._stamp = {'stars': {}, 'retained': {}}, None
-            return self._cache
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if stamp != self._stamp:
-            state, data, _ = mark_files.read_document(self.index_path)
-            data = data if state == 'ok' and isinstance(data, dict) else {}
-            self._cache = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
-                                  if item_keys.valid(key) and isinstance(entry, dict)
-                                  and type(entry.get('pinned_at')) in (int, float)}
-                           for name in ('stars', 'retained')}
-            self._stamp = stamp
-        return self._cache
 
     def revision(self):
-        """The index file's own change witness (mtime + size); '0' while there is no index."""
-        try:
-            stat = self.index_path.stat()
-            return f'{stat.st_mtime_ns}-{stat.st_size}'
-        except OSError:
-            return '0'
+        """The list's change witness (stars and turn notes together); '0.0' before anything is written."""
+        with mark_document.open_marks(self.clock) as marks:
+            return self._revision(marks)
 
     def snapshot(self, *, uncached=False):
-        """(revision, stars, retained notes, retained noted entries) under both locks.
-
-        An absent index is honestly empty. Unreadable bytes, unparseable JSON, a non-object
-        root, or a non-object stars or retained section raise OSError and leave the last
-        cache untouched. Individually invalid entries keep today's filter. uncached drops
-        the stat cache before the read. A read never publishes.
-        """
-        with self.lock:
-            with self._sidecar():
-                if uncached:
-                    self._stamp = None
-                revision = self.revision()
-                index = self._classify_index()
-                again = self.revision()
-                if again != revision:
-                    revision, index = again, self._classify_index()
-                try:
-                    stat = self.index_path.stat()
-                    self._cache, self._stamp = index, (stat.st_mtime_ns, stat.st_size)
-                except OSError:
-                    self._cache, self._stamp = index, None
-                stars = {key: dict(entry) for key, entry in index['stars'].items()}
-                notes = {key: entry['note'] for key, entry in index['retained'].items()
-                         if isinstance(entry.get('note'), str) and entry['note']}
-                noted = {key: dict(entry) for key, entry in index['retained'].items()
-                         if isinstance(entry.get('note'), str) and entry['note']}
-                return revision, stars, notes, noted
+        """(revision, active stars, retained notes, retained noted entries) from one fresh read."""
+        with mark_document.open_marks(self.clock) as marks:
+            return self._snapshot(marks)
 
     def page(self, *, rev=None, after=None, limit=200, uncached=False):
-        """One revisioned slice of this store's own cache, under both existing locks.
-
-        None for the three entry maps means unchanged. Page keys preserve the existing
-        envelope's star order followed by noted retained entries. A moved revision starts
-        at page one; neither a page nor an unchanged read builds another document cache.
-        """
-        def witness():
-            try:
-                stat = self.index_path.stat()
-            except FileNotFoundError:
-                return '0', None
-            return f'{stat.st_mtime_ns}-{stat.st_size}', (stat.st_mtime_ns, stat.st_size)
-
-        with self.lock:
-            with self._sidecar():
-                revision, stamp = witness()
-                if not uncached and after is None and rev is not None and rev == revision:
-                    return revision, None, None, None, None
-                if uncached or self._page_revision != revision or self._stamp != stamp:
-                    if uncached:
-                        self._stamp = None
-                    index = self._classify_index()
-                    again, again_stamp = witness()
-                    if again != revision:
-                        revision, stamp, index = again, again_stamp, self._classify_index()
-                    self._cache, self._stamp = index, stamp
-                    self._page_revision = revision
-                    self._page_keys = (*index['stars'], *(key for key, entry in index['retained'].items()
-                        if key not in index['stars'] and isinstance(entry.get('note'), str) and entry['note']))
-                    self._page_positions = {key: n for n, key in enumerate(self._page_keys)}
-                start = self._page_positions.get(after, -1) + 1 if after is not None and rev == revision else 0
-                selected = self._page_keys[start:start + min(200, limit)]
-                stars = {key: dict(self._cache['stars'][key]) for key in selected if key in self._cache['stars']}
-                noted = {key: dict(self._cache['retained'][key]) for key in selected
-                         if key in self._cache['retained'] and isinstance(self._cache['retained'][key].get('note'), str)
-                         and self._cache['retained'][key]['note']}
-                notes = {key: entry['note'] for key, entry in noted.items()}
-                next_after = selected[-1] if selected and start + len(selected) < len(self._page_keys) else None
-                return revision, stars, notes, noted, next_after
-
-    def _classify_index(self):
-        """The filtered index, or OSError. Does not replace the cache."""
-        state, data, error = mark_files.read_document(self.index_path)
-        if state == 'absent':
-            return {'stars': {}, 'retained': {}}
-        if state != 'ok' or not isinstance(data, dict):
-            detail = str(error) if error else 'not a JSON object'
-            raise OSError(f'item favorites cannot be read: {detail}')
-        if not isinstance(data.get('stars', {}), dict) or not isinstance(data.get('retained', {}), dict):
-            raise OSError('item favorites cannot be read: stars or retained is not an object')
-        return {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
-                       if item_keys.valid(key) and isinstance(entry, dict)
-                       and type(entry.get('pinned_at')) in (int, float)}
-                for name in ('stars', 'retained')}
+        """One revisioned slice: active stars first, then noted retained entries. None for the entry maps
+        means unchanged; `next_after` names the last key while more remain."""
+        with mark_document.open_marks(self.clock) as marks:
+            revision = self._revision(marks)
+            if not uncached and after is None and rev is not None and rev == revision:
+                return revision, None, None, None, None
+            active, retained = self._index(marks)
+            keys = list(active) + [key for key, entry in retained.items() if entry.get('note')]
+            start = keys.index(after) + 1 if (after is not None and after in keys) else 0
+            selected = keys[start:start + min(200, limit)]
+            stars = {key: active[key] for key in selected if key in active}
+            noted = {key: retained[key] for key in selected if key in retained and retained[key].get('note')}
+            next_after = selected[-1] if selected and start + len(selected) < len(keys) else None
+        return revision, stars, {key: entry['note'] for key, entry in noted.items()}, noted, next_after
 
     def all(self):
-        with self.lock:
-            return {key: dict(entry) for key, entry in self._read()['stars'].items()}
+        with mark_document.open_marks(self.clock) as marks:
+            return self._index(marks)[0]
 
     def retained_notes(self):
-        """{key: note} for the unstarred (retained) entries that carry a note, so a note outlives its star in the page."""
-        with self.lock:
-            return {key: entry['note'] for key, entry in self._read()['retained'].items()
-                    if isinstance(entry.get('note'), str) and entry['note']}
+        """{key: note} for the unstarred entries that carry a note, so a note outlives its star in the page."""
+        with mark_document.open_marks(self.clock) as marks:
+            return {key: entry['note'] for key, entry in self._index(marks)[1].items() if entry.get('note')}
 
     def retained_noted(self):
-        """{key: entry} for the unstarred (retained) entries that carry a note, whole index entries as `all()` answers
-        active ones (the saved copy stays behind its own read), so the ★ list can keep listing a noted item."""
-        with self.lock:
-            return {key: dict(entry) for key, entry in self._read()['retained'].items()
-                    if isinstance(entry.get('note'), str) and entry['note']}
+        """{key: entry} for the unstarred entries that carry a note, whole entries as `all()` answers active ones."""
+        with mark_document.open_marks(self.clock) as marks:
+            return {key: entry for key, entry in self._index(marks)[1].items() if entry.get('note')}
 
     def get(self, key):
         """(entry, 'active' | 'retained') or (None, None)."""
-        with self.lock:
-            index = self._read()
-            for state, name in (('active', 'stars'), ('retained', 'retained')):
-                if key in index[name]:
-                    return dict(index[name][key]), state
-        return None, None
+        subject = self._subject(key)
+        note_id = self._note_id(key)
+        with mark_document.open_marks(self.clock) as marks:
+            row = marks.get_mark(subject, 'star') or marks.get_mark(subject, 'star', include_cleared=True)
+            note = marks.get_note('turn', note_id)
+        if row is None:
+            return None, None
+        return self._entry(row, note), ('active' if row.cleared_at is None else 'retained')
 
     def body(self, key):
-        """The saved copy of an active or retained star, checked against its recorded hash.
+        """The exact captured copy of an active or retained star, checked against its recorded hash.
 
-        A missing or hash-mismatched file is restored from that file's own verified
-        preservation when one copy hashes to the recorded sha256. Otherwise the saved
-        copy is unavailable. None only when the key was never saved.
+        None only when the key was never saved; a missing, hash-mismatched or unreadable capture is a 502.
         """
-        entry, _ = self.get(key)
-        if entry is None:
+        subject = self._subject(key)
+        note_id = self._note_id(key)
+        with mark_document.open_marks(self.clock) as marks:
+            row = marks.get_mark(subject, 'star', include_cleared=True)
+            note = marks.get_note('turn', note_id, include_deleted=True)
+        if row is None:
             return None
-        meta = entry.get('body') if isinstance(entry.get('body'), dict) else {}
-        recorded = meta.get('sha256')
-        name = meta.get('file')
-        if not isinstance(name, str) or '/' in name or '\\' in name or name.startswith('.'):
-            raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy has no file')
-        path = self.bodies / name
+        if note is None or note.captured is None:
+            raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy was not captured')
+        if (note.captured_sha256 is None
+                or hashlib.sha256(note.captured.encode('utf-8')).hexdigest() != note.captured_sha256):
+            raise CaptureError(502, 'read-failure', 'saved copy unavailable: it does not match its recorded hash')
         try:
-            raw = path.read_bytes()
-        except OSError:
-            raw, reason = None, 'saved copy unavailable: the file is missing'
-        else:
-            if isinstance(recorded, str) and hashlib.sha256(raw).hexdigest() == recorded:
-                return json.loads(raw)
-            raw, reason = None, 'saved copy unavailable: the file does not match its recorded hash'
-        if isinstance(recorded, str):
-            preserved = self._preserved_body(name, recorded)
-            if preserved is not None:
-                self.recover_body(path, preserved)
-                return json.loads(preserved)
-        raise CaptureError(502, 'read-failure', reason)
-
-    def _preserved_body(self, filename, recorded):
-        """Bytes of this body file's own .unreadable-* copy, only when they hash to recorded.
-
-        The prefix is preserve_unreadable's name for this file. Other names in bodies/
-        (Syncthing and the rest) are not candidates.
-        """
-        prefix = filename + '.unreadable-'
-        try:
-            names = os.listdir(self.bodies)
-        except FileNotFoundError:
-            return None
-        for name in names:
-            if not name.startswith(prefix):
-                continue
-            try:
-                data = (self.bodies / name).read_bytes()
-            except OSError:
-                continue
-            if hashlib.sha256(data).hexdigest() == recorded:
-                return data
-        return None
-
-    # @beacon[
-    #   id=opc-marks@ItemStars.recover_body,
-    #   slice_labels=opc-marks,opc-pane,
-    #   kind=ast,
-    #   comment=Restores one saved body from bytes that already match the entry's recorded sha256. Preserves a damaged canonical file first with the existing helper, then publishes those exact bytes under both locks. Does not change the index, the star, the note or pinned_at, and does not recapture.,
-    # ]
-    def recover_body(self, path, data):
-        """Publish hash-matched preserved bytes in place of a missing or damaged body file."""
-        with self.lock:
-            with self._sidecar():
-                if path.exists():
-                    mark_files.preserve_unreadable(path)
-                self._publish(path, data)
+            return json.loads(note.captured)
+        except ValueError:
+            raise CaptureError(502, 'read-failure', 'saved copy unavailable: the saved copy is not readable') from None
 
     # ---- writing
-    @contextmanager
-    def _sidecar(self):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
-
-    @staticmethod
-    def _publish(path, data):
-        """Temp in the same folder, fsync, atomic replace, then read the bytes back (E: mode bits are not asserted)."""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temp = tempfile.mkstemp(prefix='.' + path.stem + '-', suffix='.tmp', dir=str(path.parent))
-        try:
-            with os.fdopen(fd, 'wb') as target:
-                try:
-                    os.fchmod(target.fileno(), 0o600)
-                except OSError:
-                    pass
-                target.write(data)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temp, path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
-        if path.read_bytes() != data:
-            raise OSError(f'{path.name} did not read back as written')
-
-    def _change(self, change, *, reply=None, read_only=False):
-        """Both locks and a strict fresh index read; an optional reply captures the published snapshot inside them."""
-        with self.lock:
-            with self._sidecar():
-                self._stamp = None
-                state, data, error = mark_files.read_document(self.index_path)
-                if state == 'unreadable':
-                    raise error
-                if state != 'absent' and not (state == 'ok' and isinstance(data, dict)):
-                    if read_only:
-                        raise OSError('item notes cannot be read from a damaged index')
-                    mark_files.preserve_unreadable(self.index_path)
-                data = data if isinstance(data, dict) else {}
-                index = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
-                                if item_keys.valid(key) and isinstance(entry, dict)
-                                and type(entry.get('pinned_at')) in (int, float)}
-                         for name in ('stars', 'retained')}
-                result, changed = change(index)
-                if changed:
-                    data = json.dumps({'schemaVersion': SCHEMA, **index}, ensure_ascii=False, indent=1).encode('utf-8')
-                    self._publish(self.index_path, data)
-                    self._stamp = None
-                return reply(result, index) if reply is not None else result
-
-    def _preserve_different_body(self, path, data):
-        """Copy an existing body before replacement when its bytes differ.
-
-        Absent or identical: no copy. The caller holds both locks. A failed read or
-        copy raises and writes nothing, so the press publishes neither body nor index.
-        """
-        try:
-            existing = path.read_bytes()
-        except FileNotFoundError:
-            return
-        if existing != data:
-            mark_files.preserve_unreadable(path)
 
     def star(self, key, capture):
-        """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body) runs
-        only for a key the index does not hold, outside the lock. An existing body file with different bytes is
-        copied first; a failed copy fails the press without writing. The new body is published and read back
-        before the entry."""
-        item_keys.parse(key)
-        entry, state = self.get(key)
-        if state == 'active':
-            return entry, 'existing'
-        captured = capture() if state is None else None
-
-        def change(index):
-            if key in index['stars']:
-                return (dict(index['stars'][key]), 'existing'), False
-            if key in index['retained']:
-                index['stars'][key] = index['retained'].pop(key)  # the exact entry: time, body and note
-                return (dict(index['stars'][key]), 'restored'), True
-            if captured is None:
-                raise CaptureError(409, 'changed', 'this star changed while it was saved; tap ☆ again')
-            fields, body = captured
-            name = hashlib.sha256(key.encode('utf-8')).hexdigest() + '.json'
-            data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            path = self.bodies / name
-            self._preserve_different_body(path, data)
-            self._publish(path, data)
-            index['stars'][key] = {**fields, 'pinned_at': self.clock(),
-                                   'body': {'file': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}}
-            return (dict(index['stars'][key]), 'captured'), True
-
-        return self._change(change)
+        """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body)
+        runs only for a key the store does not hold, outside the write transaction."""
+        subject = self._subject(key)
+        note_id = self._note_id(key)
+        with mark_document.open_marks(self.clock) as marks:
+            active = marks.get_mark(subject, 'star')
+            if active is not None:
+                return self._entry(active, marks.get_note('turn', note_id)), 'existing'
+            retained = marks.get_mark(subject, 'star', include_cleared=True)
+            if retained is not None:
+                row = marks.set_mark(subject, 'star', preserve_set_at=True)
+                return self._entry(row, marks.get_note('turn', note_id)), 'restored'
+        fields, body_value = capture()
+        raw = json.dumps(body_value, ensure_ascii=False, separators=(',', ':'))
+        digest = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+        saved = {}
+        with mark_document.open_marks(self.clock) as marks:
+            def commit(store):
+                # A row another request wrote while this one captured is authoritative: a live star is
+                # that exact entry, and a retained row is restored whole, never re-captured.
+                existing_row = store.get_mark(subject, 'star', include_cleared=True)
+                if existing_row is not None:
+                    if existing_row.cleared_at is None:
+                        saved['row'], saved['how'] = existing_row, 'existing'
+                    else:
+                        saved['row'], saved['how'] = store.set_mark(subject, 'star', preserve_set_at=True), 'restored'
+                    saved['note'] = store.get_note('turn', note_id)
+                    return
+                saved['row'] = store.set_mark(subject, 'star', meta=dict(fields))
+                saved['note'], _outcome = store.put_note('turn', note_id, text='', captured=raw,
+                                                        captured_sha256=digest)
+                saved['how'] = 'captured'
+            marks.batch(commit)
+        return self._entry(saved['row'], saved.get('note')), saved['how']
 
     def unstar(self, key, *, delete_note=False, snapshot=False):
-        """Retain an active entry/body; optionally clear note/noted in this same change (also on retained entries).
-        Ordinary unstar keeps the note exactly. Combined deletion preserves its displaced note through C8 before
-        the same single index publication. snapshot answers that publication under the locks; bodies never change."""
-        item_keys.parse(key)
-        request = note_saves.request('item', key, {'note': ''}) if delete_note else None
-
-        def change(index):
-            entry = index['stars'].pop(key, None)
-            active = entry is not None
-            if not active:
-                entry = index['retained'].get(key)
-            if entry is None or (not active and not delete_note):
-                return (False, None), False
-            kept = dict(entry)
+        """Retain an active entry whole; optionally clear note/parts in this same change (also on a retained
+        entry). Ordinary unstar keeps the note exactly; the captured copy is never removed."""
+        subject = self._subject(key)
+        note_id = self._note_id(key)
+        with mark_document.open_marks(self.clock) as marks:
+            active = marks.get_mark(subject, 'star')
+            retained = None if active is not None else marks.get_mark(subject, 'star', include_cleared=True)
+            changed = False
+            if active is not None:
+                marks.clear_mark(subject, 'star', retain=True)
+                changed = True
+            elif retained is None:
+                return False
             result = None
             if delete_note:
-                result = note_saves.save(request, entry.get('note') or '', self.folder.parent / 'app-marks' / 'recovery')
-                kept.pop('note', None)
-                kept.pop('noted', None)
-            changed = active or kept != entry
-            if changed:
-                index['retained'][key] = kept
-            return (changed, result), changed
-
-        def reply(result, index):
-            changed, saved = result
-            return self._note_reply(index, key, saved) if snapshot else changed
-        return self._change(change, reply=reply)
+                note = marks.get_note('turn', note_id, include_deleted=True)
+                if note is not None and note.text:
+                    marks.delete_note('turn', note_id)
+                    result = {'outcome': 'applied', 'current': '', 'snapshotRevision': marks.revision('turn')}
+                    changed = True
+            if not snapshot:
+                return changed
+            revision, stars, notes, noted = self._snapshot(marks)
+        reply = {'schemaVersion': 1, 'key': key, 'entry': None, 'revision': revision,
+                 'stars': stars, 'retainedNotes': notes, 'retainedNoted': noted}
+        return note_saves.attach(reply, ({key: result} if result is not None else {}), revision)
 
     def note(self, key, note):
         """Compatible legacy delegate: normalized {note}, False for a key never saved; all saves use C8."""
@@ -493,45 +322,33 @@ class ItemStars:
             raise
         return True
 
-    def _note_reply(self, index, key, result):
-        """The note's compatible index envelope and C8 result from one locked snapshot."""
-        entry = index['stars'].get(key, index['retained'].get(key))
-        revision = note_saves.revision(self.index_path)
-        reply = {'schemaVersion': 1, 'key': key, 'entry': dict(entry) if entry else None, 'revision': revision,
-                 'stars': {k: dict(v) for k, v in index['stars'].items()},
-                 'retainedNotes': {k: v['note'] for k, v in index['retained'].items() if v.get('note')},
-                 'retainedNoted': {k: dict(v) for k, v in index['retained'].items() if v.get('note')}}
-        return note_saves.attach(reply, {key: result} if result is not None else {}, revision)
+    def _note_reply(self, marks, key, row, note, outcome):
+        revision, stars, notes, noted = self._snapshot(marks)
+        reply = {'schemaVersion': 1, 'key': key, 'entry': self._entry(row, note), 'revision': revision,
+                 'stars': stars, 'retainedNotes': notes, 'retainedNoted': noted}
+        return note_saves.attach(reply, {key: note_saves.map_outcome(outcome)}, revision)
 
     def save_note(self, key, payload):
-        """Field-only or legacy note save on the fresh active/retained entry; changes only note/noted."""
-        item_keys.parse(key)
+        """Field-only or legacy note save on the active or retained entry; changes only note/noted."""
+        subject = self._subject(key)
+        note_id = self._note_id(key)
         request = note_saves.request('item', key, payload, normalize=note_saves.normalized)
-
-        def change(index):
-            name = 'stars' if key in index['stars'] else 'retained' if key in index['retained'] else None
-            if name is None:
+        with mark_document.open_marks(self.clock) as marks:
+            row = marks.get_mark(subject, 'star', include_cleared=True)
+            if row is None:
                 raise CaptureError(404, 'missing', 'that item was never starred')
-            entry = index[name][key]
-            current = entry.get('note') or ''
-            result = note_saves.save(request, current, self.folder.parent / 'app-marks' / 'recovery')
-            if result['current'] == current:
-                return result, False
-            updated = dict(entry)
-            if result['current']:
-                updated['note'], updated['noted'] = result['current'], self.clock()
-            else:
-                updated.pop('note', None)
-                updated.pop('noted', None)
-            index[name][key] = updated
-            return result, True
-
-        return self._change(change, reply=lambda result, index: self._note_reply(index, key, result))
+            note, outcome = marks.put_note('turn', note_id, text=request.text, parts=request.parts,
+                                           base=None if request.base is note_saves.MISSING else request.base,
+                                           operation_id=request.operationId, retry=request.retry)
+            return self._note_reply(marks, key, row, note, outcome)
 
     def note_versions(self, key):
-        item_keys.parse(key)
-        def read(index):
-            entry = index['stars'].get(key, index['retained'].get(key))
-            return note_saves.versions(self.folder.parent / 'app-marks' / 'recovery', 'item', key,
-                                       (entry or {}).get('note') or '', note_saves.revision(self.index_path)), False
-        return self._change(read, read_only=True)
+        """This item's exact C8 versions from mark_history; no recovery folder."""
+        note_id = self._note_id(key)
+        with mark_document.open_marks(self.clock) as marks:
+            return marks.note_versions('turn', note_id)
+
+
+def _wire(subject):
+    from engine.mark.addresses import to_wire
+    return to_wire(subject)

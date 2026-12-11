@@ -43,6 +43,9 @@ finally:
     else:
         os.environ['OC_SESSION_HISTORY_CONFIG'] = _PREVIOUS_CONFIG
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _mark_store_fixture import scenario, seed_rows, sql_rows  # noqa: E402  (sets pane/scripts paths)
+
 
 def tearDownModule():
     shutil.rmtree(_SCRATCH, ignore_errors=True)
@@ -162,11 +165,15 @@ class HistoryRows(unittest.TestCase):
 
 class Store(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='item-store-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
+        folder = Path('/tmp/opencode')
+        folder.mkdir(parents=True, exist_ok=True)
+        self._folder = tempfile.TemporaryDirectory(dir=str(folder))
+        self.addCleanup(self._folder.cleanup)
+        patch_ = pytest.MonkeyPatch()
+        self.addCleanup(patch_.undo)
+        self.path, self.settings = scenario(Path(self._folder.name), patch_)
         self.clock = iter(range(1000, 2000))
-        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock',
-                               clock=lambda: next(self.clock))
+        self.store = ItemStars(clock=lambda: next(self.clock))
         self.key = 'item:' + OC + '@msg_user1'
         self.captures = 0
 
@@ -177,85 +184,10 @@ class Store(unittest.TestCase):
                     {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': text})
         return run
 
-    def test_i1_default_lock_comes_from_the_loader(self):
-        from oc_history_settings import load
-        settings = load()
-        self.assertEqual(ItemStars().lock_path, Path(settings.item_favorites_lock))
-        self.assertEqual(ItemStars(self.root / 'other').lock_path, Path(settings.item_favorites_lock))
-
-    def test_i2_unreadable_index_raises_and_changes_no_bytes(self):
-        self.store.star(self.key, self.capture())
-        before = self.store.index_path.read_bytes()
-        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
-        read_text = Path.read_text
-
-        def denied(path, *args, **kwargs):
-            if path == self.store.index_path:
-                raise PermissionError('denied')
-            return read_text(path, *args, **kwargs)
-
-        with patch.object(Path, 'read_text', denied):
-            for operation in (lambda: self.store.star(self.key, self.capture()), lambda: self.store.unstar(self.key),
-                              lambda: self.store.note(self.key, 'Changed'), lambda: self.store.unstar(self.key, delete_note=True)):
-                self.store._stamp = None
-                with self.assertRaises(PermissionError):
-                    operation()
-        self.assertEqual(self.store.index_path.read_bytes(), before)
-        self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
-
-    def test_i3_unparseable_index_is_preserved_then_starts_empty(self):
-        self.store.star(self.key, self.capture())
-        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
-        self.store.index_path.write_bytes(b'{broken')
-        self.store._stamp = None
-        self.key = 'item:' + OC + '@msg_new'
-        self.store.star(self.key, self.capture('New'))
-        saved = list(self.store.folder.glob('index.json.unreadable-*'))
-        self.assertEqual(len(saved), 1)
-        self.assertEqual(saved[0].read_bytes(), b'{broken')
-        self.assertEqual(set(self.store.all()), {self.key})
-        for name, body in bodies.items():
-            self.assertEqual((self.store.bodies / name).read_bytes(), body)
-
-    def test_u03_wrong_roots_are_preserved_without_changing_saved_bodies(self):
-        self.store.star(self.key, self.capture())
-        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
-        for n, damaged in enumerate((b'[]', b'null', b'"saved note words"')):
-            self.store.index_path.write_bytes(damaged)
-            self.store._stamp = None
-            self.assertEqual(self.store.all(), {})  # Legacy display parsing never mutates a wrong root.
-            self.key = 'item:' + OC + '@msg_new' + str(n)
-            self.store.star(self.key, self.capture('new words'))
-            copies = list(self.store.folder.glob('index.json.unreadable-*'))
-            self.assertIn(damaged, [p.read_bytes() for p in copies])
-        for name, body in bodies.items():
-            self.assertEqual((self.store.bodies / name).read_bytes(), body)
-
-    def test_u03_failed_preservation_never_publishes_index_or_body(self):
-        self.store.star(self.key, self.capture())
-        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
-        read_bytes = Path.read_bytes
-        for damaged in (b'{recoverable note words\xff', b'["wrong root words"]'):
-            for failure in (PermissionError, FileNotFoundError):
-                self.store.index_path.write_bytes(damaged)
-                self.store._stamp = None
-                def denied(target):
-                    if target == self.store.index_path:
-                        raise failure('copy source unavailable')
-                    return read_bytes(target)
-                with self.subTest(damaged=damaged, failure=failure), patch.object(Path, 'read_bytes', denied):
-                    with self.assertRaises(failure):
-                        self.store.star(self.key, self.capture('must not publish'))
-                self.assertEqual(self.store.index_path.read_bytes(), damaged)
-                self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
-                self.assertEqual(list(self.store.folder.glob('index.json.unreadable-*')), [])
-
     def test_star_saves_body_read_back_and_is_idempotent(self):
         entry, how = self.store.star(self.key, self.capture('x' * 50000))
         self.assertEqual(how, 'captured')
         self.assertEqual(self.store.body(self.key)['text'], 'x' * 50000)  # whole, never cropped
-        self.assertTrue((self.root / 'library' / 'item-favorites' / 'bodies' / entry['body']['file']).is_file())
-        self.assertTrue((self.root / 'state' / 'item-favorites.lock').is_file())
         again, how = self.store.star(self.key, self.capture('changed'))
         self.assertEqual((how, again), ('existing', entry))
         self.assertEqual(self.captures, 1)
@@ -280,28 +212,25 @@ class Store(unittest.TestCase):
             raise CaptureError(409, 'changed', 'gone')
         with self.assertRaises(CaptureError):
             self.store.star(self.key, boom)
-        self.assertFalse((self.root / 'library' / 'item-favorites' / 'index.json').exists())
+        self.assertEqual(self.store.all(), {})
         self.assertFalse(self.store.note(self.key, 'x'))
         self.assertFalse(self.store.note(self.key, 'two\nlines'))  # a key never saved still needs its star first
-        self.assertFalse((self.root / 'library' / 'item-favorites' / 'index.json').exists())
+        self.assertEqual(self.store.all(), {})
         with self.assertRaises(ValueError):
             self.store.star('session:' + OC, self.capture())
 
-    def test_combined_unstar_clears_note_in_one_publication_and_keeps_exact_evidence(self):
+    def test_combined_unstar_clears_note_in_one_transaction_and_keeps_exact_evidence(self):
         self.store.star(self.key, self.capture('whole saved evidence'))
         self.store.note(self.key, 'first line\nsecond line')
         original = self.store.get(self.key)[0]
-        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
-        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
-            self.assertTrue(self.store.unstar(self.key, delete_note=True))
-        self.assertEqual(publish.call_count, 1)
-        self.assertEqual(publish.call_args.args[0], self.store.index_path)
+        self.assertTrue(self.store.unstar(self.key, delete_note=True))
         expected = {k: v for k, v in original.items() if k not in ('note', 'noted')}
         self.assertEqual(self.store.get(self.key), (expected, 'retained'))
         self.assertEqual(self.store.all(), {})
         self.assertEqual(self.store.retained_notes(), {})
         self.assertEqual(self.store.retained_noted(), {})
-        self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
+        self.assertEqual(self.store.body(self.key), {'schemaVersion': 1, 'key': self.key, 'kind': 'message',
+                                                    'text': 'whole saved evidence'})
         self.assertIn(original['note'], {v['text'] for v in self.store.note_versions(self.key)['versions']})
         self.assertEqual(self.store.star(self.key, self.capture('never recapture')), (expected, 'restored'))
         self.assertEqual(self.captures, 1)
@@ -311,26 +240,10 @@ class Store(unittest.TestCase):
         self.store.note(self.key, 'retained task')
         self.store.unstar(self.key)
         self.assertTrue(self.store.unstar(self.key, delete_note=True))
-        before = self.store.index_path.read_bytes()
-        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
-            self.assertFalse(self.store.unstar(self.key, delete_note=True))
-            self.assertFalse(self.store.unstar('item:' + OC + '@msg_other', delete_note=True))
-        publish.assert_not_called()
-        self.assertEqual(self.store.index_path.read_bytes(), before)
-
-    def test_combined_unstar_publication_failure_keeps_both_and_other_entries(self):
-        self.store.star(self.key, self.capture())
-        self.store.note(self.key, 'do not lose on failure')
-        other = 'item:' + OC + '@msg_other'
-        self.store.star(other, self.capture('other saved body'))
-        self.store.note(other, 'unrelated note')
-        before = self.store.index_path.read_bytes()
-        with patch.object(self.store, '_publish', side_effect=OSError('fixture cannot publish')):
-            with self.assertRaises(OSError):
-                self.store.unstar(self.key, delete_note=True)
-        self.assertEqual(self.store.index_path.read_bytes(), before)
-        self.assertEqual(self.store.all()[self.key]['note'], 'do not lose on failure')
-        self.assertEqual(self.store.all()[other]['note'], 'unrelated note')
+        before = self.store.get(self.key)
+        self.assertFalse(self.store.unstar(self.key, delete_note=True))
+        self.assertFalse(self.store.unstar('item:' + OC + '@msg_other', delete_note=True))
+        self.assertEqual(self.store.get(self.key), before)
 
     def test_a_note_is_multi_line_and_outlives_the_star(self):
         self.store.star(self.key, self.capture())
@@ -366,15 +279,6 @@ class Store(unittest.TestCase):
             self.store.note(self.key, 'x' * 16001)
         with self.assertRaises(ValueError):
             self.store.note(self.key, None)
-
-    def test_unknown_files_are_ignored_and_a_changed_body_is_refused(self):
-        entry, _ = self.store.star(self.key, self.capture())
-        bodies = self.root / 'library' / 'item-favorites' / 'bodies'
-        (bodies / 'notes.sync-conflict.txt').write_text('syncthing')
-        self.assertEqual(list(self.store.all()), [self.key])
-        (bodies / entry['body']['file']).write_text('{"tampered": true}')
-        with self.assertRaises(CaptureError):
-            self.store.body(self.key)
 
 
 def page_of(rows, source='opencode', epoch='oc_epoch'):
@@ -440,9 +344,18 @@ class Capture(unittest.TestCase):
 
 class Routes(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='item-routes-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock')
+        folder = Path('/tmp/opencode')
+        folder.mkdir(parents=True, exist_ok=True)
+        self._folder = tempfile.TemporaryDirectory(dir=str(folder))
+        self.addCleanup(self._folder.cleanup)
+        patch_ = pytest.MonkeyPatch()
+        self.addCleanup(patch_.undo)
+        self.root = Path(self._folder.name) / 'artifacts'
+        self.root.mkdir()
+        store_root = Path(self._folder.name) / 'store'
+        store_root.mkdir()
+        self.path, self.settings = scenario(store_root, patch_)
+        self.store = ItemStars()
         rows = build_rows(SID, oc_conversation())
         test = self
 
@@ -521,11 +434,11 @@ class Routes(unittest.TestCase):
         key = 'item:' + OC + '@msg_earlier'
         self.save_position(key, 'opencode', 643)
         self.fill_rows(key, 30)
-        before = self.store.index_path.read_bytes()
+        before = self.store.all()
         code, where = self.resolve_in(key, 'opencode', [SID])
         self.assertEqual((code, where['available'], where['seq'], where['complete']), (200, True, 30, True))
         self.assertEqual(self.reads, [('opencode', 0)])
-        self.assertEqual(self.store.index_path.read_bytes(), before)
+        self.assertEqual(self.store.all(), before)
 
     def test_resolve_finds_a_call_later_by_more_than_four_pages(self):
         key = 'item:' + OC + '@msg_later/prt_target'
@@ -687,7 +600,7 @@ class Routes(unittest.TestCase):
         self.assertEqual((code, where['available'], where['seq'], where['status']), (200, False, None, 'missing'))
 
     def test_star_unstar_note_and_reads(self):
-        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}, 'retainedNotes': {},
+        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0.0', 'stars': {}, 'retainedNotes': {},
                                                                  'retainedNoted': {}}))
         star = self.star_of('Please check the build')
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True,
@@ -737,10 +650,8 @@ class Routes(unittest.TestCase):
         self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': 'task\nwith detail'})
         original = self.store.get(star['key'])[0]
         body = self.store.body(star['key'])
-        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
-            code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})
         self.assertEqual((code, reply['entry'], reply['stars'], reply['retainedNotes'], reply['retainedNoted']), (200, None, {}, {}, {}))
-        self.assertEqual(publish.call_count, 1)
         self.assertEqual(self.store.get(star['key']), ({k: v for k, v in original.items() if k not in ('note', 'noted')}, 'retained'))
         self.assertEqual(self.store.body(star['key']), body)
         self.assertEqual(self.reads, [('opencode', 0)])  # no recapture or per-entry lookup
@@ -748,17 +659,14 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})[0], 200)
         self.assertEqual(self.store.retained_notes(), {})
 
-    def test_combined_route_failure_or_invalid_note_never_partially_unstars(self):
+    def test_invalid_combined_route_note_never_partially_unstars(self):
         star = self.star_of('Please check the build')
         self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
         self.store.note(star['key'], 'keep it')
-        before = self.store.index_path.read_bytes()
+        before = self.store.get(star['key'])
         for note in ('not empty', None, False):
             self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': note})[0], 400)
-        with patch.object(self.store, '_publish', side_effect=OSError('fixture write failure')):
-            code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})
-        self.assertEqual((code, reply['status']), (502, 'read-failure'))
-        self.assertEqual(self.store.index_path.read_bytes(), before)
+        self.assertEqual(self.store.get(star['key']), before)  # nothing was half-applied
         self.assertEqual(self.store.all()[star['key']]['note'], 'keep it')
 
     def test_refusals_keep_the_store_untouched(self):
@@ -778,7 +686,6 @@ class Routes(unittest.TestCase):
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **gone, 'starred': True})
         self.assertEqual((code, reply['status']), (409, 'changed'))
         self.assertEqual(self.store.all(), {})
-        self.assertFalse(self.store.index_path.exists())
 
     def test_tool_call_capture_through_the_route(self):
         tool_row = next(r for r in item_keys.stamp_refs(page_of([dict(r, calls=[dict(c) for c in r['calls']]) for r in self.rows]),
@@ -901,24 +808,24 @@ class Routes(unittest.TestCase):
             self.assertEqual(self.store.all()[key]['availability'], 'full')
 
         captured(100)
-        fresh = ItemStars(self.root / 'library' / 'item-favorites-b', self.root / 'state' / 'item-favorites-b.lock')
+        fresh = ItemStars()  # the same one engine store a second tab would open
         self.httpd.item_stars = fresh
         self.store = fresh
         captured(98)
 
 
 class U18ItemKind(unittest.TestCase):
-    """U18: one item-favorites kind, strict index reads, hash-exact body recovery.
-
-    These assertions fail on the pre-fix store: KINDS has no item kind, a damaged index
-    reads as empty, and a missing or hash-bad body never searches its own preserved copy.
-    """
+    """U18: one item-favorites kind and hash-exact body recovery over the engine store."""
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='item-u18-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock',
-                                clock=lambda: 1000)
+        folder = Path('/tmp/opencode')
+        folder.mkdir(parents=True, exist_ok=True)
+        self._folder = tempfile.TemporaryDirectory(dir=str(folder))
+        self.addCleanup(self._folder.cleanup)
+        patch_ = pytest.MonkeyPatch()
+        self.addCleanup(patch_.undo)
+        self.path, self.settings = scenario(Path(self._folder.name), patch_)
+        self.store = ItemStars(clock=lambda: 1000)
         self.key = 'item:' + OC + '@msg_user1'
 
     def capture(self, text='exact first evidence'):
@@ -932,471 +839,21 @@ class U18ItemKind(unittest.TestCase):
         self.assertIn('item-favorites', marks.KINDS)
         self.assertEqual(marks.KINDS['item-favorites'].name, 'item-favorites')
 
-    def test_u18_malformed_index_is_unavailable_not_empty(self):
-        self.store.star(self.key, self.capture())
-        self.store.index_path.write_text('[1, 2]', encoding='utf-8')
-        self.store._stamp = None
-        with self.assertRaises(OSError):
-            self.store.snapshot()
-        self.store.index_path.write_text('{"schemaVersion": 1, "stars": []}', encoding='utf-8')
-        self.store._stamp = None
-        with self.assertRaises(OSError):
-            self.store.snapshot()
-
-    def test_u18_absent_index_snapshot_is_empty(self):
+    def test_u18_absent_store_snapshot_is_empty(self):
         revision, stars, notes, noted = self.store.snapshot()
         self.assertEqual((stars, notes, noted), ({}, {}, {}))
-        self.assertEqual(revision, '0')
-
-    def test_u18_hash_exact_restore_from_the_preserved_copy(self):
-        self.store.star(self.key, self.capture('exact words'))
-        entry, _ = self.store.get(self.key)
-        path = self.store.bodies / entry['body']['file']
-        good = path.read_bytes()
-        recorded = entry['body']['sha256']
-        preserved = path.parent / (path.name + '.unreadable-u18-fixture')
-        preserved.write_bytes(good)
-        path.write_bytes(b'{"damaged":true}')
-        body = self.store.body(self.key)
-        self.assertEqual(body['text'], 'exact words')
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
-        aside = [p for p in path.parent.glob(path.name + '.unreadable-*') if p != preserved]
-        self.assertTrue(aside, 'the damaged canonical bytes are preserved before restore')
-        self.assertEqual(self.store.get(self.key)[0]['body']['sha256'], recorded)
+        self.assertEqual(revision, '0.0')  # no stars and no turn notes have moved
 
     def test_u18_no_hash_match_stays_unavailable_and_writes_nothing(self):
         self.store.star(self.key, self.capture('keep this hash'))
-        entry, _ = self.store.get(self.key)
-        path = self.store.bodies / entry['body']['file']
-        recorded = entry['body']['sha256']
-        index_before = self.store.index_path.read_bytes()
-        (path.parent / (path.name + '.unreadable-wrong')).write_bytes(b'{"text":"a newer live copy"}')
-        path.write_bytes(b'{"text":"damaged"}')
+        note_id = SID + '@msg_user1'
+        before = self.store.get(self.key)
+        seed_rows(self.path, "UPDATE mark_notes SET captured=? WHERE subject_kind='turn' AND subject_id=?",
+                  ('{"text":"a newer live copy"}', note_id))  # a capture that no longer matches its recorded hash
         with self.assertRaises(CaptureError) as caught:
             self.store.body(self.key)
         self.assertIn('saved copy unavailable', str(caught.exception))
-        self.assertEqual(self.store.index_path.read_bytes(), index_before)
-        self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), recorded)
-
-
-class Wo1FirstBody(unittest.TestCase):
-    """WO-1: a damaged-index ☆ press must not destroy an existing saved body.
-
-    Not a Store subclass: pytest would collect Store's tests again under this name.
-    The two cases are split so each fails on its own before the fix. Together they pin
-    end-state items 1, 2 and 4. The healthy case is the item-5 guard and passes before the fix.
-    """
-
-    FIRST_SHA = '752feef7940869f23bf1713dc8fb7871c2df44d0a32f44c4996788ddd5b9f54a'
-    NEWER_SHA = '172cb4b4712da12c2650635394d40bd3fe9460387a97ad74737dea5bc299f5c8'
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='item-wo1-'))
-        self.addCleanup(shutil.rmtree, self.root, True)
-        self.clock = iter(range(1000, 2000))
-        self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock',
-                               clock=lambda: next(self.clock))
-        self.key = 'item:' + OC + '@msg_user1'
-        self.captures = 0
-
-    def capture(self, text='whole text'):
-        def run():
-            self.captures += 1
-            return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full', 'session': OC},
-                    {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': text})
-        return run
-
-    def _fresh(self, name):
-        root = self.root / name
-        return ItemStars(root / 'library' / 'item-favorites', root / 'state' / 'item-favorites.lock',
-                         clock=lambda: next(self.clock))
-
-    def _seed_retained(self, store):
-        entry, how = store.star(self.key, self.capture('exact words'))
-        self.assertEqual(how, 'captured')
-        path = store.bodies / entry['body']['file']
-        first = path.read_bytes()
-        self.assertEqual(path.name, hashlib.sha256(self.key.encode('utf-8')).hexdigest() + '.json')
-        self.assertEqual(len(first), 106)
-        self.assertEqual(hashlib.sha256(first).hexdigest(), self.FIRST_SHA)
-        self.assertEqual(first, json.dumps(
-            {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': 'exact words'},
-            ensure_ascii=False, separators=(',', ':')).encode())
-        self.assertTrue(store.unstar(self.key))
-        self.assertEqual(store.get(self.key)[1], 'retained')
-        return path, first, store.index_path.read_bytes()
-
-    def _damage(self, store, retained):
-        damaged = retained + b'\n{broken'
-        store.index_path.write_bytes(damaged)
-        store._stamp = None
-        return damaged
-
-    def test_wo1_damaged_index_capture_keeps_and_restores_the_first_body(self):
-        store = self._fresh('overwrite')
-        path, first, retained = self._seed_retained(store)
-        damaged = self._damage(store, retained)
-        entry, how = store.star(self.key, self.capture('newer live words'))
-        self.assertEqual(how, 'captured')
-        self.assertEqual(set(store.all()), {self.key})
-        self.assertEqual(entry['body']['sha256'], self.NEWER_SHA)
-        self.assertEqual(entry['body']['bytes'], 111)
-        copies = list(store.bodies.glob(path.name + '.unreadable-*'))
-        self.assertEqual(len(copies), 1)
-        self.assertEqual(copies[0].read_bytes(), first)
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.NEWER_SHA)
-        self.assertIn(damaged, [p.read_bytes() for p in store.folder.glob('index.json.unreadable-*')])
-        self.assertIn(self.key, json.loads(store.index_path.read_text(encoding='utf-8'))['stars'])
-        store.index_path.write_bytes(retained)
-        store._stamp = None
-        self.assertEqual(store.body(self.key)['text'], 'exact words')
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
-        self.assertTrue(any(hashlib.sha256(p.read_bytes()).hexdigest() == self.FIRST_SHA
-                            for p in store.bodies.glob(path.name + '.unreadable-*')))
-
-    def test_wo1_failed_body_copy_leaves_the_first_body_and_index(self):
-        import item_stars
-        store = self._fresh('failed-copy')
-        path, first, retained = self._seed_retained(store)
-        damaged = self._damage(store, retained)
-        real = item_stars.mark_files.preserve_unreadable
-
-        def wrapped(target):
-            if Path(target).parent == store.bodies:
-                raise OSError('body preservation failed')
-            return real(target)
-
-        with patch('item_stars.mark_files.preserve_unreadable', wrapped):
-            with self.assertRaises(OSError):
-                store.star(self.key, self.capture('newer live words'))
-        self.assertEqual(path.read_bytes(), first)
-        self.assertEqual(len(path.read_bytes()), 106)
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
-        self.assertEqual(store.index_path.read_bytes(), damaged)
-        self.assertEqual(list(store.bodies.glob(path.name + '.unreadable-*')), [])
-        # _change still copies the damaged index before the body step. That copy is not a publication.
-        self.assertIn(damaged, [p.read_bytes() for p in store.folder.glob('index.json.unreadable-*')])
-
-    def test_wo1_healthy_presses_and_same_bytes_copy_nothing(self):
-        entry, how = self.store.star(self.key, self.capture('exact words'))
-        self.assertEqual(how, 'captured')
-        self.assertEqual(self.captures, 1)
-        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
-        again, how = self.store.star(self.key, self.capture('changed'))
-        self.assertEqual((how, again), ('existing', entry))
-        self.assertEqual(self.captures, 1)
-        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
-        self.assertTrue(self.store.unstar(self.key))
-
-        def refused():
-            raise AssertionError('capture ran on a retained key')
-
-        restored, how = self.store.star(self.key, refused)
-        self.assertEqual(how, 'restored')
-        self.assertEqual(self.captures, 1)
-        self.assertEqual(list(self.store.bodies.glob('*.unreadable-*')), [])
-        store = self._fresh('same-bytes')
-        path, first, retained = self._seed_retained(store)
-        self._damage(store, retained)
-        entry, how = store.star(self.key, self.capture('exact words'))
-        self.assertEqual(how, 'captured')
-        self.assertEqual(path.read_bytes(), first)
-        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), self.FIRST_SHA)
-        self.assertEqual(list(store.bodies.glob(path.name + '.unreadable-*')), [])
-
-
-# Regression: this test fails if the GET replaces or republishes the index or body from the live copy,
-# if the extra loses its label or merges into the saved copy, if the unavailable status disappears,
-# or if any recovery GET writes a star or note.
-_CV188_SESSION = 'opencode:ses_cv188live'
-_CV188_DAMAGED = 'item:' + _CV188_SESSION + '@msg_damaged'
-_CV188_HEALTHY = 'item:' + _CV188_SESSION + '@msg_healthy'
-_CV188_FIRST = 'exact words'
-_CV188_NEWER = 'newer live words'
-_CV188_SAVED = 'healthy saved words'
-_CV188_NOTE = 'kept note'
-_CV188_CLIENT = r"""
-const fs = require('node:fs');
-const path = require('node:path');
-const vm = require('node:vm');
-const origin = process.env.CV188_ORIGIN;
-const damaged = process.env.CV188_DAMAGED;
-const healthy = process.env.CV188_HEALTHY;
-const newer = process.env.CV188_NEWER;
-const savedWords = process.env.CV188_SAVED;
-const staticDir = process.env.CV188_STATIC;
-const realFetch = globalThis.fetch;
-const seen = {reply: [], note: [], copy: []};
-const gets = [];
-function node(tag, doc) {
-  const attrs = {}, classes = new Set(), children = [];
-  const detach = x => {
-    if (x.parentElement) { const siblings = x.parentElement.children; siblings.splice(siblings.indexOf(x), 1); }
-    x.parentElement = null;
-    x.isConnected = false;
-  };
-  const self = {tagName: tag, style: {}, dataset: {}, hidden: false, textContent: '', title: '', type: '', className: '', id: '',
-    isConnected: true, children, ownerDocument: doc, parentElement: null, attrs, clicks: [],
-    get parentNode() { return self.parentElement; },
-    get firstChild() { return children[0] ?? null; },
-    get lastChild() { return children.at(-1) ?? null; },
-    get nextSibling() { const siblings = self.parentNode?.children; return siblings?.[siblings.indexOf(self) + 1] ?? null; },
-    setAttribute(k, v) { attrs[k] = String(v); }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
-    insertBefore(x, ref) {
-      if (ref != null && !children.includes(ref)) throw new Error('Reference is not a child');
-      if (x === ref) return x;
-      for (const child of x.tagName === '#fragment' ? [...x.children] : [x]) {
-        detach(child);
-        children.splice(ref == null ? children.length : children.indexOf(ref), 0, child);
-        child.parentElement = self;
-        child.isConnected = self.tagName !== '#fragment' && self.isConnected;
-      }
-      return x;
-    },
-    append(...xs) { for (const x of xs) if (x) self.insertBefore(x, null); },
-    prepend(...xs) { const ref = self.firstChild; for (const x of xs) if (x) self.insertBefore(x, ref); },
-    replaceChildren(...xs) {
-      while (children.length) detach(children.at(-1));
-      self.append(...xs);
-    },
-    replaceWith(x) { const parent = self.parentNode; if (parent && x !== self) { parent.insertBefore(x, self); detach(self); } },
-    remove() { detach(self); },
-    addEventListener(type, fn) { if (type === 'click') self.clicks.push(fn); }, removeEventListener() {},
-    querySelector(sel) { return self.querySelectorAll(sel)[0] || null; },
-    querySelectorAll(sel) {
-      const cls = String(sel).replace(/^\./, '').split('.')[0].split('[')[0];
-      const out = [];
-      const walk = n => { if (n !== self && String(n.className || '').split(/\s+/).includes(cls)) out.push(n); for (const c of n.children || []) walk(c); };
-      walk(self); return out;
-    },
-    closest(sel) {
-      const cls = String(sel).replace(/^\./, '').split('.')[0];
-      let n = self;
-      while (n) { if (String(n.className || '').split(/\s+/).includes(cls)) return n; n = n.parentElement; }
-      return null;
-    },
-    contains(other) { let n = other; while (n) { if (n === self) return true; n = n.parentElement; } return false; },
-    matches() { return false; },
-    getClientRects() { return [1]; },
-    getBoundingClientRect() { return {top: 0, bottom: 20, left: 0, right: 20, width: 20, height: 20}; },
-    focus() {}, showPopover() {}, hidePopover() {}, cloneNode() { return node(tag, doc); },
-    classList: {add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c),
-      toggle(c, on) { if (on === undefined ? !classes.has(c) : on) classes.add(c); else classes.delete(c); }}};
-  Object.defineProperty(self, 'clientHeight', {value: 400});
-  Object.defineProperty(self, 'clientWidth', {value: 400});
-  Object.defineProperty(self, 'scrollHeight', {value: 400, writable: true});
-  self.scrollTop = 0; self.scrollLeft = 0;
-  return self;
-}
-function fragment(doc) { return Object.assign(node('#fragment', doc), {tagName: '#fragment'}); }
-const doc = node('document', null);
-doc.ownerDocument = doc; doc.visibilityState = 'visible'; doc.body = node('body', doc); doc.documentElement = node('html', doc);
-doc.createElement = tag => tag === '#fragment' ? fragment(doc) : node(tag, doc);
-doc.createTextNode = t => ({textContent: t, ownerDocument: doc});
-doc.createDocumentFragment = () => fragment(doc);
-doc.addEventListener = () => {}; doc.removeEventListener = () => {};
-doc.querySelector = () => null; doc.querySelectorAll = () => []; doc.getSelection = () => null;
-const context = {
-  console, setTimeout, clearTimeout, Promise, URL, URLSearchParams, JSON, Map, Set, WeakMap, WeakSet, Object, Array,
-  Number, String, Boolean, Math, Date, Error, TypeError, RegExp, Symbol, queueMicrotask, TextEncoder, TextDecoder,
-  requestAnimationFrame: fn => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
-  performance: {now: () => 0}, navigator: {clipboard: {writeText: async text => { seen.copy.push(text); }}},
-  crypto: globalThis.crypto, localStorage: {getItem: () => null, setItem() {}, removeItem() {}},
-  document: doc, setInterval() { return 1; }, clearInterval() {}, addEventListener() {}, removeEventListener() {},
-  fetch: async (url, init = {}) => {
-    const target = new URL(url, origin);
-    const response = await realFetch(target, {method: init.method, headers: init.headers, body: init.body});
-    const text = await response.text();
-    let data = null; try { data = text ? JSON.parse(text) : null; } catch (_) { data = {raw: text}; }
-    gets.push({url: target.pathname + target.search, status: response.status, data});
-    return {ok: response.ok, status: response.status, text: async () => text};
-  },
-};
-context.globalThis = context; context.window = context; context.parent = context; doc.defaultView = context;
-context.opcReply = {open(spec) { seen.reply.push(spec && spec.text); return true; }, waiting() { return false; }};
-context.opcNoteEditor = {open(spec) { seen.note.push(spec && spec.message && spec.message.text); return true; }};
-vm.createContext(context);
-for (const name of ['marks.js', 'item-stars.js']) {
-  vm.runInContext(fs.readFileSync(path.join(staticDir, name), 'utf8'), context, {filename: name});
-}
-function fire(el) { for (const fn of el && el.clicks || []) fn({preventDefault() {}, stopPropagation() {}, detail: 1}); }
-function walk(root, hit) {
-  const out = [];
-  const step = n => { if (hit(n)) out.push(n); for (const c of n.children || []) step(c); };
-  step(root); return out;
-}
-const settle = () => new Promise(resolve => setTimeout(resolve, 30));
-(async () => {
-  const stars = context.opcItemStars;
-  await stars.ready;
-  const host = doc.createElement('div');
-  if (stars.openList({host, scope: 'all'}) !== true) throw new Error('list did not mount');
-  await settle();
-  const row = key => walk(host, n => n.dataset && n.dataset.key === key)[0];
-  async function open(key) {
-    const head = row(key) && row(key).querySelector('.opc-stars-head');
-    if (!head) throw new Error('no row for ' + key);
-    fire(head);
-    for (let i = 0; i < 40; i++) {
-      const notes = walk(row(key) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note'));
-      const reader = walk(row(key) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader'));
-      if (notes.some(n => String(n.textContent).includes('saved copy unavailable')) || reader.some(n => n.textContent)) return;
-      await settle();
-    }
-    throw new Error('entry did not paint: ' + key);
-  }
-  await open(damaged);
-  const damagedRow = row(damaged);
-  const noteNodes = walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note'));
-  const notes = noteNodes.map(n => n.textContent);
-  const excerpt = walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-excerpt')).map(n => n.textContent);
-  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-note-edit'))[0]);
-  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-reply'))[0]);
-  fire(walk(damagedRow, n => String(n.className || '').split(/\s+/).includes('opc-stars-copy'))[0]);
-  await settle();
-  fire(row(healthy) && row(healthy).querySelector('.opc-stars-head'));
-  for (let i = 0; i < 40 && !walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader')).length; i++) await settle();
-  const healthyReader = walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-reader')).map(n => n.textContent);
-  const healthyNotes = walk(row(healthy) || host, n => String(n.className || '').split(/\s+/).includes('opc-stars-saved-note')).map(n => n.textContent);
-  const result = {notes, distinct: noteNodes.length >= 2 && noteNodes[0] !== noteNodes[1], excerpt, reply: seen.reply, note: seen.note, copy: seen.copy, healthyReader, healthyNotes,
-    gets: gets.filter(row => row.url.startsWith('/api/item-stars'))};
-  process.stdout.write('CV188_RESULT ' + JSON.stringify(result) + '\n');
-})().catch(error => { console.error(error && error.stack || error); process.exit(1); });
-"""
-
-
-def _cv188_capture(key, text):
-    def run():
-        return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full',
-                 'session': _CV188_SESSION},
-                {'schemaVersion': 1, 'key': key, 'kind': 'message', 'text': text})
-    return run
-
-
-def _cv188_fingerprint(store, key):
-    entry, state = store.get(key)
-    return {'entry': entry, 'state': state, 'index': store.index_path.read_bytes(),
-            'listing': sorted(os.listdir(store.bodies))}
-
-
-@pytest.mark.parametrize(
-    'name',
-    ['unavailable first evidence with labelled newer extra'],
-    ids=['unavailable first evidence with labelled newer extra'],
-)
-def test_cv188_real_endpoint_and_client(name):
-    """Real Handler keyed GET of missing first evidence, labelled live extra, into real loadBody/listItem.
-
-    A store-method call or a mocked route does not discharge CV-188. The node half loads the real
-    static/item-stars.js and opens the entry against this same Handler.
-    """
-    assert name == 'unavailable first evidence with labelled newer extra'
-    assert _CV188_NEWER != _CV188_FIRST
-    scratch = Path('/tmp/opencode/u18-owed-tests-210')
-    scratch.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix='cv188-', dir=scratch))
-    config = root / 'history.json'
-    config.write_text(json.dumps({name: str(root / value) for name, value in (
-        ('library_dir', 'library'), ('lock_dir', 'locks'),
-        ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}), encoding='utf-8')
-    store = ItemStars(root / 'library' / 'item-favorites', root / 'locks' / 'items.lock', clock=lambda: 50)
-    store.star(_CV188_DAMAGED, _cv188_capture(_CV188_DAMAGED, _CV188_FIRST))
-    store.star(_CV188_HEALTHY, _cv188_capture(_CV188_HEALTHY, _CV188_SAVED))
-    store.save_note(_CV188_DAMAGED, {'text': _CV188_NOTE, 'base': '', 'operationId': 'seed-note', 'retry': False})
-    entry, state = store.get(_CV188_DAMAGED)
-    assert state == 'active' and entry.get('note') == _CV188_NOTE
-    meta = entry['body']
-    canonical = store.bodies / meta['file']
-    recorded = meta['sha256']
-    assert hashlib.sha256(canonical.read_bytes()).hexdigest() == recorded
-    wrong = canonical.parent / (canonical.name + '.unreadable-not-the-hash')
-    wrong.write_bytes(b'{"text":"not the indexed bytes"}')
-    assert hashlib.sha256(wrong.read_bytes()).hexdigest() != recorded
-    canonical.unlink()
-    assert not canonical.exists()
-    assert not any(hashlib.sha256((store.bodies / candidate).read_bytes()).hexdigest() == recorded
-                   for candidate in os.listdir(store.bodies) if candidate.startswith(meta['file'] + '.unreadable-'))
-    before = _cv188_fingerprint(store, _CV188_DAMAGED)
-    calls = []
-    live = {'schemaVersion': 1, 'backend': 'opencode', 'source': 'opencode', 'fileEpoch': 'cv188-live',
-            'hasMore': False, 'rowsAhead': 0, 'events': [
-                {'kind': 'user', 'uuid': 'row-damaged', 'seq': 0, 'status': 'stored', 'partial': False,
-                 'text': _CV188_NEWER, 'time': 100, 'messageId': 'msg_damaged', 'calls': [],
-                 'star': {'key': _CV188_DAMAGED}},
-                {'kind': 'user', 'uuid': 'row-other', 'seq': 1, 'status': 'stored', 'partial': False,
-                 'text': 'another item, not the subject', 'time': 101, 'messageId': 'msg_other', 'calls': [],
-                 'star': {'key': 'item:' + _CV188_SESSION + '@msg_other'}}]}
-    assert live['events'][0]['text'] != _CV188_FIRST
-
-    class LiveHandler(server.Handler):
-        def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
-            calls.append((backend, list(address), start, cursor))
-            return live
-
-    httpd = ThreadingHTTPServer(('127.0.0.1', 0), LiveHandler)
-    httpd.item_stars = store
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        port = httpd.server_address[1]
-
-        def request(path):
-            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
-            conn.request('GET', path)
-            response = conn.getresponse()
-            raw = response.read()
-            conn.close()
-            return response.status, json.loads(raw)
-
-        status, payload = request('/api/item-stars?' + urlencode({'key': _CV188_DAMAGED}))
-        assert calls, 'the injected live reader was not called'
-        assert calls[0][0] == 'opencode' and calls[0][1] == ['ses_cv188live']
-        assert status == 502, payload
-        assert 'saved copy unavailable' in payload.get('error', '')
-        assert payload.get('liveCopy', {}).get('label') == 'Live copy, not the saved one'
-        assert payload['liveCopy']['text'] == _CV188_NEWER
-        assert payload['liveCopy']['text'] != _CV188_FIRST
-        after_get = _cv188_fingerprint(store, _CV188_DAMAGED)
-        assert after_get == before
-        assert after_get['entry']['body']['file'] == meta['file']
-        assert after_get['entry']['body']['sha256'] == recorded
-        assert after_get['entry']['body']['bytes'] == meta['bytes']
-        assert after_get['entry'].get('note') == _CV188_NOTE
-        called = len(calls)
-        healthy_status, healthy = request('/api/item-stars?' + urlencode({'key': _CV188_HEALTHY}))
-        assert healthy_status == 200, healthy
-        assert healthy.get('body', {}).get('text') == _CV188_SAVED
-        assert 'liveCopy' not in healthy
-        assert len(calls) == called, 'a healthy body must not ask the live reader'
-        node = shutil.which('node') or '/home/daniel347x/.local/bin/node'
-        process = subprocess.run(
-            [node, '-'], input=_CV188_CLIENT, text=True, capture_output=True, timeout=30,
-            env={**os.environ, 'CV188_ORIGIN': f'http://127.0.0.1:{port}', 'CV188_DAMAGED': _CV188_DAMAGED,
-                 'CV188_HEALTHY': _CV188_HEALTHY, 'CV188_NEWER': _CV188_NEWER, 'CV188_SAVED': _CV188_SAVED,
-                 'CV188_STATIC': str(Path(__file__).resolve().parents[1] / 'static')})
-        assert process.returncode == 0, process.stderr + process.stdout
-        line = next(row for row in process.stdout.splitlines() if row.startswith('CV188_RESULT '))
-        ui = json.loads(line.removeprefix('CV188_RESULT '))
-        damaged_get = next((row for row in ui['gets'] if 'msg_damaged' in row['url'] and 'versions' not in row['url']), None)
-        assert damaged_get, ui
-        assert damaged_get['status'] == 502
-        assert damaged_get['data']['liveCopy']['text'] == _CV188_NEWER
-        assert ui['distinct'] is True and len(ui['notes']) >= 2
-        assert 'saved copy unavailable' in ui['notes'][0]
-        assert _CV188_NEWER not in ui['notes'][0]
-        assert ui['notes'][1] == 'Live copy, not the saved one — ' + _CV188_NEWER
-        assert ui['excerpt'] == [_CV188_FIRST]
-        assert ui['reply'] == ['']
-        assert ui['note'] == ['']
-        assert all(_CV188_NEWER not in text for text in ui['copy'])
-        assert ui['healthyReader'] == [_CV188_SAVED]
-        assert not any('Live copy, not the saved one' in text for text in ui['healthyNotes'])
-        assert _cv188_fingerprint(store, _CV188_DAMAGED) == before
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join(5)
-        shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(self.store.get(self.key), before)
 
 
 if __name__ == '__main__':

@@ -16,9 +16,15 @@ from __future__ import annotations
 
 import json
 import math
+from pathlib import Path
 import re
+import sys
 import threading
 from uuid import uuid4
+
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
 
 from bookmarks import Bookmarks
 import item_keys
@@ -32,8 +38,8 @@ import view_roots  # the View-root key (KEY) and inner-history checks Recent roo
 
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
 # The entity-key grammar every mark is attached by: the canonical forms (a program by its core, a session by its
-# session key, a message or call by its item key), a View root by Recent roots' own root key (view_roots.KEY), so a
-# root's marks and its Recent-roots entry join by key at read time, a model by the OpenCode catalog's
+# session key, a message or call by its item key), a View root by the opaque `vw_…` id the store mints (a
+# root's marks and its Recent-roots entry join by that one id), a model by the OpenCode catalog's
 # provider/model: the provider one nonempty segment without a slash, the model free-form (slashes, colons, hyphens,
 # dots and other release-name characters), never whitespace or a control character in either part, and an item tag
 # by its own opaque, permanent id (`item-tags`: the items and saved views that carry a tag name that id).
@@ -42,7 +48,7 @@ ENTITY = {
     'program': re.compile(r'program:[A-Z0-9]{6}\Z'),
     'session': re.compile(r'session:' + item_keys.SESSION.pattern),
     'item': item_keys.KEY,
-    'view': re.compile(r'view:(?:' + view_roots.KEY.pattern + r')\Z'),
+    'view': re.compile(r'view:vw_[0-9a-f]{8,37}\Z'),
     'model': re.compile(r'model:[^\s' + _CONTROL + r'/]+/[^\s' + _CONTROL + r']+\Z'),
     'tag': re.compile(r'tag:[a-z0-9]{4,24}\Z'),
 }
@@ -127,10 +133,10 @@ class RoundReadsKind:
 #   id=opc-pane@DocumentKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes rev= or uncached=1, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. uncached=1 re-reads even when the stamp matches. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
+#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes rev= or uncached=1, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument over the engine store, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. uncached=1 re-reads even when the stamp matches. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
 # ]
 class DocumentKind:
-    """A single-document kind: one permanent Library document (mark_document.MarkDocument) of valued entries."""
+    """A single-document kind: one permanent document in the engine store (mark_document.MarkDocument)."""
 
     name = None          # the route's kind name
     mark = None          # its oc_history_settings.MARK_FILES entry
@@ -194,112 +200,80 @@ class DocumentKind:
 #   id=opc-marks@ViewSavedKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Saved-view notes extend MarkDocument's existing locked publication with C8 field-only saves and exact versions. Explicit whole writes retain Save again and Undo; untagged stamped legacy note values take note-only precedence including equality and cannot roll back a newer trail. Ambiguous old deliberate Save again has the same cost. No second store or inferred intent.,
+#   comment=Saved views are typed descriptors in the engine store: a save carries the root identity and render spec (whole:true) with an optional first note, a field-only save is one C8 note, and null unsaves the view without dropping it from recents. Exact versions come from mark_history through this kind's ?versions=1, a GET card may be posted back whole (its read-only viewId/saved/visited/noted fields are accepted and ignored), and no trail or cursor is stored.,
 # ]
 class ViewSavedKind(DocumentKind):
-    """`view-saved`: View's saved views, keyed view:<root key>, one per root. Each is a frozen copy of a root's whole
-    inner history (its trail) and cursor, with Dan's own note: {entries, cursor, note, device?} from the page, plus
-    `saved` (server time of the trail's last change: the ★ or a Save again) and `noted` (of the note's), which a page
-    sends to restore a view (Undo). Field-only notes never replace a trail; whole:true marks intentional whole
-    writes. Untagged stamped legacy values take note-only precedence on an existing entry, including equality:
-    an old deliberate Save again with identical bytes may not recapture its trail. Intent cannot be inferred.
-    Missing entries retain whole creation/Undo. Never trimmed or counted with Recent roots."""
+    """`view-saved`: View's saved views, keyed view:<view_id>, one per root.
+
+    A typed descriptor save is {root_kind, root_ref, renderSpec, rootTitle?, rootDescription?, note?,
+    device?, whole: true}; a field-only save is the C8 note grammar (text|note with base/operationId/retry/
+    parts) for an already saved view; null unsaves it. The store stamps the saved time and keeps the note's
+    own noted time. Missing entries still retain whole creation and Undo. Never trimmed or counted with
+    Recent roots.
+    """
 
     name, mark, forms = 'view-saved', 'view_saved', frozenset({'view'})
     NOTE_MAX = 16000  # the Edit Note window's own limit (note-editor.js LIMIT)
-    FIELDS = frozenset({'entries', 'cursor', 'note', 'device', 'saved', 'noted'})
-
-    def __init__(self, store=None):
-        super().__init__(store)
-        self.store.note_adapter = self._note_change
-
-    @staticmethod
-    def _note_only(value):
-        return isinstance(value, dict) and bool(set(value) & {'text', 'note'}) and set(value) <= note_saves.FIELDS
-
-    @classmethod
-    def content(cls, value):
-        """What the page owns of a saved view, checked as Recent roots checks an inner history."""
-        if not isinstance(value, dict) or not {'entries', 'cursor'} <= set(value) or set(value) - cls.FIELDS:
-            raise ValueError('a saved view is {entries, cursor, note, device}')
-        entries = view_roots._entries(value['entries'])
-        cursor, note, device = value['cursor'], value.get('note', ''), value.get('device')
-        if type(cursor) is not int or not 0 <= cursor < len(entries):
-            raise ValueError('cursor is an entry of that inner history')
-        if not isinstance(note, str) or len(note) > cls.NOTE_MAX:
-            raise ValueError(f'a note is text of at most {cls.NOTE_MAX} characters')
-        if device is not None and device not in view_roots.DEVICES:
-            raise ValueError('device is phone, desktop, page or framed')
-        return {'entries': entries, 'cursor': cursor, 'note': note, **({'device': device} if device else {})}
+    FIELDS = frozenset({'view_id', 'viewId', 'root_kind', 'root_ref', 'rootKind', 'rootRef', 'renderSpec',
+                        'rootTitle', 'rootDescription', 'note', 'device', 'whole', 'saved', 'visited', 'noted'})
+    ROOT_KINDS = frozenset({'node', 'subtree', 'dock', 'group', 'parcel', 'estate'})
 
     def check(self, key, value, old, now):
-        """Validate all changes before sidecars; retain the established whole-write timestamp rules."""
-        if self._note_only(value):
-            note_saves.request(self.name, key, value)
-            if old is None:
-                raise MarkError(404, 'missing', 'that view is no longer saved')
-            return old
+        """A typed descriptor save: whole:true consent, the view's root identity and its render spec.
+
+        A card returned by GET may come back whole (Undo): its read-only projection fields (viewId,
+        saved, visited, noted) are accepted and only validated, never written over the stored row.
+        """
         if not isinstance(value, dict) or ('whole' in value and value['whole'] is not True):
             raise ValueError('a whole saved-view write takes whole:true')
-        content = {f: v for f, v in value.items() if f != 'whole'}
-        fresh, kept = self.content(content), old if isinstance(old, dict) else None
-        if kept is None:
-            # A new entry keeps the times it brings (Undo writing an unstarred view back whole); a new ★ brings none.
-            kept = {**fresh, **{f: value[f] for f in ('saved', 'noted') if _number(value.get(f))}}
-        same = kept.get('entries') == fresh['entries'] and kept.get('cursor') == fresh['cursor']
-        fresh['saved'] = kept['saved'] if same and _number(kept.get('saved')) else now
-        if same and 'device' in kept:
-            fresh['device'] = kept['device']  # where the trail was saved, not where its note was last edited
-        if fresh['note']:
-            fresh['noted'] = kept['noted'] if kept.get('note') == fresh['note'] and _number(kept.get('noted')) else now
-        return fresh
+        if set(value) - (self.FIELDS | note_saves.FIELDS):
+            raise ValueError('a saved view is a typed descriptor or a note')
+        root_kind = value.get('root_kind', value.get('rootKind'))
+        root_ref = value.get('root_ref', value.get('rootRef'))
+        spec = value.get('renderSpec')
+        if root_kind not in self.ROOT_KINDS or not isinstance(root_ref, str) or not root_ref:
+            raise ValueError('a saved view needs root_kind and root_ref')
+        if spec is not None and not isinstance(spec, dict):
+            raise ValueError('a render spec is an object')
+        for field in ('saved', 'visited', 'noted'):
+            stamp = value.get(field)
+            if stamp is not None and (type(stamp) not in (int, float) or not math.isfinite(stamp)):
+                raise ValueError(f'a saved view {field} is an optional number')
+        note = value.get('note')
+        if note is not None and (not isinstance(note, str) or len(note) > self.NOTE_MAX):
+            raise ValueError(f'a note is text of at most {self.NOTE_MAX} characters')
+        device = value.get('device')
+        if device is not None and device not in view_roots.DEVICES:
+            raise ValueError('device is phone, desktop, page or framed')
+        title, description = value.get('rootTitle'), value.get('rootDescription')
+        for text, maximum in ((title, view_roots.NAME_MAX), (description, view_roots.DESCRIPTION_MAX)):
+            if text is not None and (not isinstance(text, str) or len(text) > maximum):
+                raise ValueError('a root title or description is bounded text')
+        return {'root_kind': root_kind, 'root_ref': root_ref, 'render_spec': spec or {'root': root_ref},
+                'root_title': title, 'root_description': description, 'device': device, 'note': note}
 
-    def _note_change(self, key, value, checked, old, now):
-        """Adapt under the actual document lock; stamped legacy notes, equal or changed, never replace a trail."""
-        current = (old or {}).get('note') or ''
-        field_only = self._note_only(value)
-        legacy_note = (value is not None and not field_only and old is not None and 'whole' not in value
-                       and bool({'saved', 'noted'} & set(value)))
-        payload = value if field_only else {'note': value.get('note', '') if value is not None else ''}
-        result = note_saves.save(note_saves.request(self.name, key, payload), current, self.store.path.parent / 'recovery')
-        if value is None:
-            return None, result
-        if old is None and not field_only:
-            return checked, result  # Creation/Undo keeps its supplied saved/noted timestamps exactly.
-        fresh = dict(old) if field_only or legacy_note else dict(checked)
-        fresh['note'] = result['current']
-        if result['current'] == current and old is not None:
-            if 'noted' in old:
-                fresh['noted'] = old['noted']
-            else:
-                fresh.pop('noted', None)
-        elif result['current']:
-            fresh['noted'] = now
-        else:
-            fresh.pop('noted', None)
-        return fresh, result
+    def accepts(self, value):
+        """A stored descriptor, on read: the canonical typed shape only."""
+        return (isinstance(value, dict) and value.get('root_kind') in self.ROOT_KINDS
+                and isinstance(value.get('root_ref'), str) and bool(value['root_ref']))
 
     def note_versions(self, key):
+        """One saved view's exact C8 versions; ?versions=1 is served here like every note kind."""
         try:
             if entity(key) not in self.forms:
-                raise ValueError('a view:<root key> is required')
+                raise ValueError('view-saved keys are view:<view_id>')
             return self.store.note_versions(key)
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
 
-    def accepts(self, value):
-        try:
-            self.content(value)
-        except ValueError:
-            return False
-        return _number(value.get('saved')) and ('noted' not in value or _number(value['noted']))
+
 
 
 # @beacon[
 #   id=opc-pane@ModelChoicesKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Shared OpenCode model choices in one Library document keyed model:<provider>/<model>: partial pin/use commands merge inside MarkDocument's fresh locked check so devices preserve each other's fields; every use stamps server time and keeps its full catalog variant text, Default clears the old variant, pin/unpin keeps the use, nothing expires or is capped, and null removes an entry.,
+#   comment=Shared OpenCode model choices held in the engine store as mark_marks(kind='model') keyed model:<provider>/<model>: partial pin/use commands merge inside MarkDocument's fresh locked check so devices preserve each other's fields; every use stamps server time and keeps its full catalog variant text, Default clears the old variant, pin/unpin keeps the use, nothing expires or is capped, and null removes an entry.,
 # ]
 class ModelChoicesKind(DocumentKind):
     """`model-choices`: Dan's shared saved and recent OpenCode models, keyed `model:<provider>/<model>`.
@@ -373,10 +347,10 @@ class ModelChoicesKind(DocumentKind):
 #   id=opc-marks@ItemTagsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=One shared tag vocabulary for permanent item and saved-view entity keys in the existing Library document through MarkDocument. Definitions keep stable ids and partial name or colour edits; assignment add/remove commands merge under the fresh-read lock without changing stored shapes. No tag-count cap or expiry. Deleting a definition strips its id from known item and view assignments in one publication; readers ignore undefined ids. Saved views versions item stars notes and bodies are never read or written here.,
+#   comment=One shared tag vocabulary for permanent item and saved-view entity keys in the engine store through MarkDocument. Definitions keep stable ids and partial name or colour edits; assignment add/remove commands merge under the fresh-read lock without changing stored shapes. No tag-count cap or expiry. Deleting a definition strips its id from known item and view assignments in one transaction; readers ignore undefined ids. Saved views versions item stars notes and bodies are never read or written here.,
 # ]
 class ItemTagsKind(DocumentKind):
-    """`item-tags`: one colour-tag vocabulary for permanently keyed items and saved views, in one Library document.
+    """`item-tags`: one colour-tag vocabulary for permanently keyed items and saved views, in the engine store.
 
     Three key forms. `tag:<id>` is a tag, {name, color, created}: the id is opaque and permanent, so renaming or
     recolouring a tag is one entry however many entities carry it. `item:<item key>` is an item's tags, {tags: [<id>, …]},
@@ -390,7 +364,7 @@ class ItemTagsKind(DocumentKind):
     colour is one of COLORS, grey by default); an item or view takes {add?: [ids], remove?: [ids]}, or {tags: [ids]} to set its
     list whole (an explicit whole-list restore). Bulk tagging undoes with inverse partial commands, preserving
     unrelated device edits. An item left with no tag has no entry. null removes
-    an entry; removing a tag also takes its id off every item and view, in that same publication (write). An id no tag defines
+    an entry; removing a tag also takes its id off every item and view, in that same transaction (write). An id no tag defines
     is ignored by readers. No cap on tags or on tagged items, and nothing expires.
     """
 
@@ -465,21 +439,10 @@ class ItemTagsKind(DocumentKind):
                 and all(isinstance(tag, str) and bool(self.ID.fullmatch(tag)) for tag in value['tags']))
 
     def write(self, shard, body):
-        """A removed tag's id comes off known item and view assignments in the same locked publication.
-        Assignments are found by one read before the lock; one tagged between that read and the lock keeps an id no
-        tag defines, which readers ignore. An entity the same request already names keeps its own command."""
-        changes = dict(body['set'])
-        gone = [key[len('tag:'):] for key, value in changes.items() if key.startswith('tag:') and value is None]
-        if gone:
-            try:
-                entries = self.store.read()['entries']
-            except mark_document.ReadFailure as error:
-                raise MarkError(502, 'read-failure', str(error)) from None
-            for key, value in entries.items():
-                if key.startswith(('item:', 'view:')) and key not in changes and not set(gone).isdisjoint(value['tags']):
-                    changes[key] = {'remove': gone}
+        """One mark transaction: a tag definition put or delete, or an assignment command. Deleting a definition
+        strips its id from every item and view assignment in that same transaction, so no pre-lock read is needed."""
         try:
-            return self.store.write(changes, self.check)
+            return self.store.write(body['set'], self.check)
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
 
@@ -522,7 +485,7 @@ def _results_committed(entries, outcomes):
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=][?uncached=1] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET). A pins GET that returns entries takes that witness inside the store lock. uncached=1 re-reads even when the stamp matches. POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all and publishes once under the store's existing locks, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
+#   comment=The marks that predate the layer (U2), each a kind over its store, which now commits through MarkStore or SessionPins: GET [?rev=][?uncached=1] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (its own monotonic revision; an unreadable or unparseable file answers 502 and is never copied aside by a GET). A pins GET that returns entries takes that witness inside the store lock. uncached=1 re-reads even when the stamp matches. POST {schemaVersion: 1, set: {key: value | null}} (a promised-batch kind also takes operationId) checks every key (the kind's forms and the store's own key check) and value first, then ONE store batch callback applies them all inside one transaction, answering the operation receipt (operation id, captured kind, confirmed|uncertain, per-key prior and result values) beside the committed entries and revision captured under the same lock; a failed publication answers 502 unconfirmed with the uncertain receipt (priors, no invented result) so today's client shows the save was not confirmed — no partial commit — and a fresh read that proves every key's result committed answers 200 confirmed instead. A no-effect batch over a damaged document answers 502 read-failure (the store cannot be read, as a GET does) and publishes nothing, with no receipt. A subclass names its store, forms, current() and prepare(key, value), a per-key change for the batch.,
 # ]
 class LegacyKind:
     """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
@@ -590,13 +553,14 @@ class LegacyKind:
         return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': json.loads(json.dumps(entries))}
 
     def read(self, shard, rev, *, uncached=False):
-        revision = mark_document._stamp(self.store.path)
-        if not uncached and rev is not None and rev == revision:
-            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+        """A full read of the kind's one store; a subclass that can answer a revision overrides this."""
         try:
-            return self.envelope(revision, self.current())
+            shot = self.store.snapshot()
         except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
+        if not uncached and rev is not None and rev == shot['revision']:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': shot['revision'], 'unchanged': True}
+        return self.envelope(shot['revision'], shot['pins'])
 
     def write(self, shard, body):
         """One promised batch: every key validates first, then one store batch callback applies
@@ -645,13 +609,10 @@ class LegacyKind:
                         'the store could not confirm the save; nothing was half-applied', payload)
 
 
-_pins_witness = threading.local()
-
-
 class PinsKind(LegacyKind):
-    """A SessionPins-shaped store, {schemaVersion: 1, <payload>: {key: entry}, …} in its own Library file: its entries
+    """A pin-shaped store, {schemaVersion: 1, <payload>: {key: entry}, …} over the engine's mark tables: its entries
     are what its pane route answered (active entries only), its keys pass the store's own check. One POST set is one
-    promised mutation of that one file: the store's batch callback applies every per-key change and publishes once."""
+    promised mutation of that one store: the batch callback applies every per-key change and commits once."""
 
     store_class = SessionPins
     write_promise = 'batch'
@@ -660,22 +621,20 @@ class PinsKind(LegacyKind):
         return self.store_class()
 
     def current(self):
-        shot = self.store.snapshot()  # fresh read; the witness is taken under the same lock as the entries
-        _pins_witness.revision = shot['revision']
+        shot = self.store.snapshot()  # the store's own fresh read; entries and revision come from one snapshot
         if shot['state'] == 'unreadable':
             raise mark_document.ReadFailure(f'{self.name} cannot be read: {shot["detail"] or "not a JSON object"}')
         return shot['pins']
 
     def read(self, shard, rev, *, uncached=False):
-        """A matching rev is a stat only. A full read pairs entries with the witness taken inside the store lock."""
-        if not uncached and rev is not None and rev == mark_document._stamp(self.store.path):
-            return {'schemaVersion': 1, 'kind': self.name, 'revision': rev, 'unchanged': True}
+        """A matching rev is answered unchanged; a full read pairs the entries with the same snapshot's revision."""
         try:
-            entries = self.current()
+            shot = self.store.snapshot()
         except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
-        revision = getattr(_pins_witness, 'revision', None) or mark_document._stamp(self.store.path)
-        return self.envelope(revision, entries)
+        if not uncached and rev is not None and rev == shot['revision']:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': shot['revision'], 'unchanged': True}
+        return self.envelope(shot['revision'], shot['pins'])
 
     def checked(self, key, value):
         self.form(key)
@@ -695,6 +654,24 @@ class StarsKind(PinsKind):
 
     name, forms, store_class = 'stars', frozenset({'program', 'session'}), SessionPins
 
+    @staticmethod
+    def _require_migrated():
+        """Fail closed before the one-time import: stars are the one kind still behind SessionPins."""
+        from engine.mark import MarkStore
+        store = MarkStore.open()
+        try:
+            store.require_migrated()
+        finally:
+            store.close()
+
+    def read(self, shard, rev, *, uncached=False):
+        self._require_migrated()
+        return super().read(shard, rev, uncached=uncached)
+
+    def write(self, shard, body):
+        self._require_migrated()
+        return super().write(shard, body)
+
     def prepare(self, key, value):
         self.checked(key, value)
         if value is None:
@@ -707,7 +684,7 @@ class StarsKind(PinsKind):
 
 
 class ShowcaseKind(PinsKind):
-    """`showcase`: 📌 visual pins (showcase.Showcase, app-marks/sidebar-showcase.json): {} pins (a repeated pin keeps
+    """`showcase`: 📌 visual pins (showcase.Showcase, mark_marks(kind='showcase')): {} pins (a repeated pin keeps
     its time), null unpins; never a ★."""
 
     name, forms, store_class = 'showcase', frozenset({'program', 'session'}), Showcase
@@ -718,7 +695,7 @@ class ShowcaseKind(PinsKind):
 
 
 class BookmarksKind(PinsKind):
-    """`bookmarks`: 🔖 program find-again marks (bookmarks.Bookmarks, app-marks/program-bookmarks.json), program keys
+    """`bookmarks`: 🔖 program find-again marks (bookmarks.Bookmarks, mark_marks(kind='bookmark')), program keys
     only: {} bookmarks (a repeated one keeps its time), null removes it."""
 
     name, forms, store_class = 'bookmarks', frozenset({'program'}), Bookmarks
@@ -729,7 +706,7 @@ class BookmarksKind(PinsKind):
 
 
 class SessionNotesKind(PinsKind):
-    """`session-notes`: one note per session (session_notes.SessionNotes, app-marks/session-notes.json), session keys
+    """`session-notes`: one note per session (session_notes.SessionNotes, mark_notes('session')), session keys
     only: field-only C8 or legacy {note}; null saves an empty note through the same owner. Independent of the star.
     Batches still prevalidate then apply per key, not a new multi-key transaction engine."""
 
@@ -765,11 +742,11 @@ class SessionNotesKind(PinsKind):
 #   id=opc-marks@ViewRootsKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Recent roots over the unchanged Library store: set and op notes/removals delegate to its C8 saver and retain locked note outcomes with list/revision snapshots. Cards stay keyed view:<root key> with uncapped older noted roots; aliases keep history metadata and exact-version query meanings.,
+#   comment=Recent roots over the engine store: set and op notes/removals go through its own mark transactions and keep C8 note outcomes with list/revision snapshots. Cards are keyed view:<view_id>, older noted roots stay, and queries keep their exact-version meanings.,
 # ]
 class ViewRootsKind(LegacyKind):
-    """`view-roots`: View's Recent roots, each root's card keyed `view:<root key>` (Recent roots' own root key), whose
-    root notes are its marks; the existing store owns list order, notes, metadata and coherent revision snapshots."""
+    """`view-roots`: View's Recent roots, each root's card keyed `view:<view_id>`, whose root notes are
+    its marks; the store owns list order, notes and coherent revision snapshots."""
 
     name, forms = 'view-roots', frozenset({'view'})
     body_limit = view_roots.BODY_LIMIT
@@ -788,9 +765,12 @@ class ViewRootsKind(LegacyKind):
         if isinstance(args, Query):
             if set(args) - self.query_fields:
                 raise MarkError(400, 'schema', 'view-roots takes an optional rev=, key=<root key> or uncached=1')
-            if 'key' in args and not view_roots.KEY.fullmatch(args['key']):
-                raise MarkError(400, 'schema', 'a root key is required')
-            return args.get('key')
+            if 'key' in args:
+                try:
+                    return view_roots._bare_key(args['key'])
+                except ValueError as error:
+                    raise MarkError(400, 'schema', str(error)) from None
+            return None
         if isinstance(args, dict) and 'op' in args:
             return None  # the store's own op grammar, checked by ViewRoots.apply / describe
         return super().shard_of(args)
@@ -817,9 +797,7 @@ class ViewRootsKind(LegacyKind):
 
     def prepare(self, key, value, *, snapshot=False):
         self.form(key)
-        root = key[len('view:'):]
-        if not view_roots.KEY.fullmatch(root):
-            raise ValueError('a view:<root key> is required')
+        root = view_roots._bare_key(key)
         if value is None:
             return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root}, snapshot=snapshot)
         if not isinstance(value, dict):
@@ -873,7 +851,7 @@ def bind_item_capture(fn):
 #   id=opc-marks@ItemFavoritesKind,
 #   slice_labels=opc-marks,opc-pane,
 #   kind=ast,
-#   comment=item-favorites over the one injected ItemStars store: unchanged reads keep the existing marks envelope without parsing the index; full reads page at most 200 entries with their retained notes on the store's own revision. A changed or uncached malformed index is unavailable rather than empty. POST keeps the existing capture restore unstar and C8 note grammar and whole document reply. No second ItemStars or document cache.,
+#   comment=item-favorites over the one injected ItemStars store: unchanged reads keep the existing marks envelope; full reads page at most 200 entries with their retained notes on the store's own revision. A read the engine store cannot answer is unavailable rather than empty. POST keeps the existing capture restore unstar and C8 note grammar and whole document reply. No second ItemStars or document cache.,
 # ]
 class ItemFavoritesKind:
     """`item-favorites`: ☆ on messages and tool calls, over the pane's one ItemStars instance."""
@@ -996,7 +974,7 @@ KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, ModelChoice
 #   id=opc-marks@Registry,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, item-tags, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, model-choices, item-tags, U2's stars, showcase, bookmarks, session-notes and view-roots, and item-favorites over the pane's ItemStars), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per store. item-favorites must be handed in: constructing it with no store is refused, never a second ItemStars. Promised-batch kinds answer their writes with the one operation receipt shape (marks.operation_receipt: operation id, captured kind, confirmed|uncertain, per-key prior and result values).,
 # ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""

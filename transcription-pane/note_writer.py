@@ -243,6 +243,33 @@ def _unsealed(init, *, annual_auth=None, monthly_identity=None):
 
 
 # @beacon[
+#   id=note-writer@_parse_writer_result,
+#   slice_labels=opc-pane,opc-boom,
+#   kind=ast,
+#   comment=Recognizes one typed WriterResult in a reply's text: schema_version 1 with a valid note_parts list (kind, authorship_source, text, source_refs). Returns only the typed fields, or None for ordinary prose, so the writer's own text and route evidence stay exactly as they were.,
+# ]
+def _parse_writer_result(text):
+    """The typed fields of one WriterResult reply, or None; never rewrites the reply's own text."""
+    try:
+        parsed = json.loads(text.strip())
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get('schema_version') != 1 or type(parsed.get('schema_version')) is not int:
+        return None
+    parts = parsed.get('note_parts')
+    if not isinstance(parts, list) or not parts or not all(
+            isinstance(part, dict)
+            and part.get('kind') in ('dan', 'summary', 'overview')
+            and part.get('authorship_source') in ('human_typed', 'writer_structured', 'model_verified')
+            and isinstance(part.get('text'), str)
+            and isinstance(part.get('source_refs'), list)
+            for part in parts):
+        return None
+    return {name: parsed[name] for name in ('schema_version', 'outcome', 'reply_blocks', 'note_parts',
+                                            'feedback', 'omissions', 'diagnostics') if name in parsed}
+
+
+# @beacon[
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
@@ -388,22 +415,26 @@ def write(system, user, model, effort, *, gone=None, limit=TIME_LIMIT, cli=None,
         raise WriterError(502, 'claude', 'Claude answered with no text')
     usage = result.get('usage') if isinstance(result.get('usage'), dict) else {}
     actual_model = init.get('model')
-    return {'text': text, 'model': actual_model if isinstance(actual_model, str) and MODEL.fullmatch(actual_model) else model,
-            'effort': effort, 'account': account.get('label'),
-            'seconds': round(clock() - started, 1),
-            'durationMs': result['duration_ms'] if type(result.get('duration_ms')) is int else None,
-            'usage': {key: usage[key] if type(usage.get(key)) is int else None
-                      for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
-                                  'cache_creation_input_tokens')},
-            'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
-                      'mcpServers': len(init.get('mcp_servers') or [])}}
+    reply = {'text': text, 'model': actual_model if isinstance(actual_model, str) and MODEL.fullmatch(actual_model) else model,
+             'effort': effort, 'account': account.get('label'),
+             'seconds': round(clock() - started, 1),
+             'durationMs': result['duration_ms'] if type(result.get('duration_ms')) is int else None,
+             'usage': {key: usage[key] if type(usage.get(key)) is int else None
+                       for key in ('input_tokens', 'output_tokens', 'cache_read_input_tokens',
+                                   'cache_creation_input_tokens')},
+             'route': {'apiKeySource': init['apiKeySource'], 'tools': len(init.get('tools') or []),
+                       'mcpServers': len(init.get('mcp_servers') or [])}}
+    typed = _parse_writer_result(text)
+    if typed is not None:  # Additive only: the reply's own text and route evidence stay intact.
+        reply.update(typed)
+    return reply
 
 
 # @beacon[
 #   id=note-writer@_write_opencode,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable.,
+#   comment=Use public stateless generation on the exact model and effort; only a matching pre-generation ModelNotFoundError can wait for the base-config catalog and replay once within the original budget. Preserve typed upstream errors; never replay provider or ambiguous failures. Usage and native cancellation receipts remain unavailable, and a typed WriterResult reply keeps its note_parts beside the unchanged text.,
 # ]
 def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
     """One stateless call, plus one catalog-confirmed cold-model replay; no session or agent turn."""
@@ -468,9 +499,13 @@ def _write_opencode(system, user, model, effort, *, gone, limit, clock, route):
                    and row.get('enabled') is True for row in catalog):
                 break
             time.sleep(min(0.25, max(0, deadline - clock())))
-    return {'text': text, 'model': model, 'effort': effort, 'account': None,
-            'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
-            'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',
-                      'stateless': True, 'tools': 0, 'mcpServers': 0, 'system': 'combined prompt',
-                      'modelEvidence': 'requested', 'usageAvailable': False,
-                      'cancellation': 'no native cancellation receipt; server completion after disconnect is unknown'}}
+    reply = {'text': text, 'model': model, 'effort': effort, 'account': None,
+             'seconds': round(clock() - started, 1), 'durationMs': None, 'usage': {},
+             'route': {'backend': 'opencode', 'operation': 'experimental.generate.text',
+                       'stateless': True, 'tools': 0, 'mcpServers': 0, 'system': 'combined prompt',
+                       'modelEvidence': 'requested', 'usageAvailable': False,
+                       'cancellation': 'no native cancellation receipt; server completion after disconnect is unknown'}}
+    typed = _parse_writer_result(text)
+    if typed is not None:  # Additive only: the reply's own text and route evidence stay intact.
+        reply.update(typed)
+    return reply

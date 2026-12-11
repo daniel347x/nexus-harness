@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""oc.sh room: read-only questions and explicit allocator set/import and close/hold commands with one complete JSON envelope."""
+"""oc.sh room: read-only questions and mark/note/view reads, explicit allocator set/import and close/hold commands, and explicit mark writes with one complete JSON envelope."""
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -12,6 +13,8 @@ import sys
 import time
 import uuid
 
+from engine.mark import (MarkAddressError, MarkConflictError, MarkMigrationPendingError,
+                         MarkNotFoundError, MarkParityError)
 from engine.alloc import ConflictError
 from engine.meta import calling_session
 from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, UnauthorizedAction
@@ -34,7 +37,8 @@ def parser():
     root = _Parser(description=__doc__, parents=[common])
     verbs = root.add_subparsers(dest="verb", required=True, parser_class=_Parser)
     for name in ("me", "resolve", "program", "holder", "tenures", "session", "sessions", "socket", "turns", "changes",
-                 "programs", "holds", "health", "allocator", "policy", "close", "closes", "hold", "release-hold"):
+                 "programs", "holds", "health", "allocator", "policy", "close", "closes", "hold", "release-hold",
+                 "marks", "notes", "views", "mark", "note", "view"):
         p = verbs.add_parser(name, parents=[common])
         if name in ("resolve", "program", "holder", "tenures", "session", "socket", "turns", "holds",
                     "close", "hold", "release-hold"):
@@ -110,6 +114,49 @@ def parser():
         if name == "changes":
             p.add_argument("--since", type=int, default=0)
             p.add_argument("--kinds", nargs="*")
+        if name == "marks":
+            p.add_argument("--kind")
+            p.add_argument("--subject")
+            p.add_argument("--subject-prefix")
+            p.add_argument("--include-cleared", action="store_true")
+            p.add_argument("--include-tag-defs", action="store_true")
+        if name == "notes":
+            p.add_argument("subject", nargs="?")
+            p.add_argument("--kind")
+            p.add_argument("--state", choices=("live", "deleted", "all"), default="live")
+            p.add_argument("--parts", action="store_true")
+            p.add_argument("--body", action="store_true")
+        if name == "views":
+            p.add_argument("--saved", action="store_true")
+            p.add_argument("--recent", action="store_true")
+        if name == "mark":
+            p.add_argument("action", choices=("set", "clear", "import-legacy", "parity"))
+            p.add_argument("subject", nargs="?")
+            p.add_argument("--kind")
+            p.add_argument("--value", default="")
+            p.add_argument("--expect-version", type=int)
+            p.add_argument("--library-dir")
+            p.add_argument("--lock-dir")
+            p.add_argument("--dry-run", action="store_true")
+            p.add_argument("--archive-legacy", action="store_true")
+        if name == "note":
+            p.add_argument("action", choices=("put", "delete"))
+            p.add_argument("subject")
+            p.add_argument("--kind", required=True)
+            p.add_argument("--file")
+            p.add_argument("--parts-file")
+            p.add_argument("--expect-version", type=int)
+        if name == "view":
+            p.add_argument("action", choices=("save", "forget"))
+            p.add_argument("view_id", nargs="?")
+            p.add_argument("--view-id", dest="view_id_flag")
+            p.add_argument("--root-kind")
+            p.add_argument("--root-ref")
+            p.add_argument("--spec-file")
+            p.add_argument("--title")
+            p.add_argument("--description")
+            p.add_argument("--remove-recent", action="store_true")
+            p.add_argument("--expect-version", type=int)
     mail = verbs.add_parser("mail", parents=[common])
     mail.add_argument("sub", nargs="?")
     mail.add_argument("target", nargs="?")
@@ -220,6 +267,21 @@ def dispatch(room, args):
         raise ValueError(f"--fresh is not supported for the {verb} mailbox verb")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
+    if verb == "marks":
+        return room.marks(kind=a.get("kind"), subject=a.get("subject"),
+                          subject_prefix=a.get("subject_prefix"),
+                          include_cleared=a["include_cleared"],
+                          include_tag_defs=a["include_tag_defs"], **page)
+    if verb == "notes":
+        return _notes_page(room, a, page)
+    if verb == "views":
+        return room.views(saved=True if a["saved"] else None, recent=a["recent"], **page)
+    if verb == "mark":
+        return _mark_cli(room, a)
+    if verb == "note":
+        return _note_cli(room, a)
+    if verb == "view":
+        return _view_cli(room, a)
     if verb == "allocator":
         if fresh:
             raise ValueError("allocator reads are index-only")
@@ -511,12 +573,173 @@ def _policy_set(room, args):
 
     asyncio.run(adopt())
     return room.policy(program)
+def _notes_page(room, args, page):
+    """The notes list; --body attaches each listed note's captured body through the single-note read."""
+    answer = room.notes(subject=args.get("subject"), subject_kind=args.get("kind"),
+                        state=args["state"], include_parts=args["parts"], **page)
+    if args["body"] and answer.get("ok"):
+        for item in answer.get("items") or ():
+            single = room.note(item["subject_kind"], item["subject_id"], include_parts=False,
+                               include_captured=True)
+            if single.get("ok") and single.get("data") is not None:
+                item["captured"] = single["data"].get("captured")
+    return answer
+
+
+def _subject_id(subject, kind):
+    """One note subject with its canonical prefix stripped, so the store keeps the bare id."""
+    prefix = {"turn": "turn:", "session": "session:", "view_saved": "view:",
+              "view_recent": "view:", "program": "program:"}.get(kind)
+    if prefix is None:
+        raise ValueError(f"not a note subject kind: {kind!r}")
+    return subject[len(prefix):] if subject.startswith(prefix) else subject
+
+
+def _read_parts(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("--parts-file is a JSON array of note parts")
+    return data
+
+
+def _mark_data(row):
+    if row is None:
+        return None
+    return {"id": row.id, "subject": row.subject, "kind": row.kind, "value": row.value,
+            "meta": row.meta, "set_at": row.set_at, "cleared_at": row.cleared_at,
+            "version": row.version}
+
+
+def _note_data(row):
+    if row is None:
+        return None
+    return {"id": row.id, "subject": row.subject, "subject_kind": row.subject_kind,
+            "subject_id": row.subject_id, "text": row.text, "captured_sha256": row.captured_sha256,
+            "created_at": row.created_at, "updated_at": row.updated_at, "noted_at": row.noted_at,
+            "state": row.state, "version": row.version,
+            "parts": [{"seq": part.seq, "kind": part.kind,
+                       "authorship_source": part.authorship_source, "text": part.text,
+                       "source_refs": part.source_refs} for part in row.parts]}
+
+
+def _view_data(row):
+    if row is None:
+        return None
+    return {"view_id": row.view_id, "root_kind": row.root_kind, "root_ref": row.root_ref,
+            "render_spec": row.render_spec, "root_title": row.root_title,
+            "root_description": row.root_description, "saved": row.saved, "saved_at": row.saved_at,
+            "saved_device": row.saved_device, "last_opened_at": row.last_opened_at,
+            "last_device": row.last_device, "created_at": row.created_at,
+            "updated_at": row.updated_at, "cleared_at": row.cleared_at, "version": row.version}
+
+
+def _mark_cli(room, args):
+    """mark set|clear|import-legacy|parity: read-only parity, explicit writable writes."""
+    from engine.mark import MarkStore
+    action = args["action"]
+    if action == "parity":
+        from engine.mark import migrate
+        report = migrate.verify_parity(room.store, library_dir=args.get("library_dir"))
+        if report.ok:
+            return room._answer(data={"ok": True, "mismatches": [], "counts": report.counts},
+                                coverage={"store": "ok"})
+        return room._answer(data={"ok": False, "mismatches": list(report.mismatches),
+                                  "counts": report.counts}, coverage={"store": "ok"},
+                            error=("mark_parity_error",
+                                   f"parity mismatch: {'; '.join(report.mismatches[:5])}"))
+    if action == "import-legacy":
+        from engine.mark import migrate
+        dry_run = args["dry_run"]
+        with (nullcontext(room.store) if dry_run else Store.open(room.store.path)) as store:
+            summary = migrate.import_legacy(store, library_dir=args.get("library_dir"),
+                                            lock_dir=args.get("lock_dir"), dry_run=dry_run)
+            data = dict(asdict(summary))
+            if args["archive_legacy"] and not dry_run:
+                data["archive"] = migrate.archive_legacy(store, library_dir=args.get("library_dir"))
+        return room._answer(data=data, coverage={"store": "ok"})
+    subject, kind = args.get("subject"), args.get("kind")
+    if not subject:
+        raise ValueError(f"mark {action} needs a subject")
+    if not kind:
+        raise ValueError(f"mark {action} needs --kind")
+    with Store.open(room.store.path) as store:
+        marks = MarkStore(store)
+        if action == "set":
+            row = marks.set_mark(subject, kind, value=args["value"],
+                                 expected_version=args.get("expect_version"))
+        else:
+            row = marks.clear_mark(subject, kind, value=args["value"],
+                                   expected_version=args.get("expect_version"))
+    return room._answer(data=_mark_data(row), coverage={"store": "ok"})
+
+
+def _note_cli(room, args):
+    """note put|delete: an explicit writable note write with the prefix stripped from the subject."""
+    from engine.mark import MarkStore
+    action, kind = args["action"], args["kind"]
+    subject_id = _subject_id(args["subject"], kind)
+    if action == "put":
+        if args.get("parts_file"):
+            parts = _read_parts(args["parts_file"])
+            text = "".join(part.get("text") or "" for part in parts if isinstance(part, dict))
+        else:
+            source = args.get("file")
+            if not source:
+                raise ValueError("note put needs --file or --parts-file")
+            text, parts = Path(source).read_text(encoding="utf-8"), None
+        with Store.open(room.store.path) as store:
+            note, outcome = MarkStore(store).put_note(kind, subject_id, text=text, parts=parts,
+                                                      expected_version=args.get("expect_version"))
+        return room._answer(data={**_note_data(note), "outcome": outcome.outcome},
+                            coverage={"store": "ok"})
+    with Store.open(room.store.path) as store:
+        note = MarkStore(store).delete_note(kind, subject_id,
+                                            expected_version=args.get("expect_version"))
+    if note is None:
+        raise MarkNotFoundError(f"no note for {kind}:{subject_id}")
+    return room._answer(data=_note_data(note), coverage={"store": "ok"})
+
+
+def _view_cli(room, args):
+    """view save|forget: an explicit writable view write."""
+    from engine.mark import MarkStore
+    action = args["action"]
+    view_id = args.get("view_id_flag") or args.get("view_id")
+    if action == "save":
+        spec = None
+        if args.get("spec_file"):
+            spec = json.loads(Path(args["spec_file"]).read_text(encoding="utf-8"))
+            if not isinstance(spec, dict):
+                raise ValueError("--spec-file is a JSON object")
+        if view_id is None and not (args.get("root_kind") and args.get("root_ref")):
+            raise ValueError("view save needs --view-id or --root-kind and --root-ref")
+        if view_id is None and spec is None:
+            raise ValueError("saving a new view needs --spec-file")
+        with Store.open(room.store.path) as store:
+            row = MarkStore(store).save_view(view_id=view_id, root_kind=args.get("root_kind"),
+                                             root_ref=args.get("root_ref"), render_spec=spec,
+                                             root_title=args.get("title"),
+                                             root_description=args.get("description"),
+                                             expected_version=args.get("expect_version"))
+        return room._answer(data=_view_data(row), coverage={"store": "ok"})
+    if not view_id:
+        raise ValueError("view forget needs a view id")
+    with Store.open(room.store.path) as store:
+        row = MarkStore(store).forget_view(view_id, remove_recent=args["remove_recent"],
+                                           expected_version=args.get("expect_version"))
+    if row is None:
+        raise MarkNotFoundError(f"no view {view_id}")
+    return room._answer(data=_view_data(row), coverage={"store": "ok"})
 
 
 def exit_code(answer):
     code = (answer.get("error") or {}).get("code")
     if code == "invalid_argument":
         return 2
+    if code == "mark_migration_pending":
+        return 75
+    if code in ("conflict", "not_found", "mark_parity_error"):
+        return 1
     if code in ("unknown_coverage", "unauthorized") or \
             str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
@@ -589,6 +812,39 @@ def present(answer, verb):
         lines.append(f"close stuck · {len(closes.get('close_stuck') or [])}"
                      f" · release stuck · {len(closes.get('release_stuck') or [])}"
                      f" · host durability · {(closes.get('host_durability') or {}).get('status', 'unknown')}")
+    elif verb == "marks" and answer.get("items") is not None:
+        for row in answer["items"]:
+            state = f"cleared {_at(row['cleared_at'])}" if row.get("cleared_at") else "active"
+            lines.append(f"{row['subject']} · {row['kind']}"
+                         + (f" · {row['value']}" if row.get("value") else "")
+                         + f" · {state} · v{row['version']}")
+        if not answer["items"]:
+            lines.append(f"no matching marks · as of {at}")
+        if data.get("tag_defs"):
+            lines.append("tag definitions · " + ", ".join(
+                f"{tag['tag_id']} {tag['name']} ({tag['color']})" for tag in data["tag_defs"]))
+    elif verb == "notes" and answer.get("items") is not None:
+        for row in answer["items"]:
+            text = " ".join((row.get("text") or "").split())[:100]
+            lines.append(f"{row['subject_kind']}:{row['subject_id']} · {row['state']}"
+                         f" · v{row['version']} · {text or '—'}")
+            if row.get("captured") is not None:
+                lines.append(f"captured · {len(row['captured'])} chars")
+        if not answer["items"]:
+            lines.append(f"no matching notes · as of {at}")
+    elif verb == "views" and answer.get("items") is not None:
+        for row in answer["items"]:
+            state = "saved" if row["saved"] else "recent"
+            opened = f" · opened {_at(row['last_opened_at'])}" if row.get("last_opened_at") else ""
+            lines.append(f"{row['view_id']} · {row['root_kind']}:{row['root_ref']} · {state}{opened}")
+        if not answer["items"]:
+            lines.append(f"no matching views · as of {at}")
+    elif verb in ("mark", "note", "view") and data:
+        identity = data.get("subject") or data.get("view_id") or "—"
+        detail = data.get("kind") or data.get("subject_kind") or data.get("root_ref") or ""
+        state = ("cleared" if data.get("cleared_at") else "active") if verb == "mark" else (
+            data.get("state") or ("saved" if data.get("saved") else "ok"))
+        lines.append(f"{identity} · {detail} · {state}" if detail else f"{identity} · {state}")
     elif holder is not None:
         number = holder.get("number")
         name = f"Conductor -{number:03d}" if number is not None and (
@@ -647,7 +903,7 @@ def present(answer, verb):
     if verb == "changes" and data:
         lines.append(f"changes · head {data.get('head')} · reset {str(data.get('reset')).lower()} · as of {at}")
     for row in answer.get("items") or ():
-        if verb == "programs":   # its rows are presented whole, never as session rows
+        if verb in ("programs", "marks", "notes", "views"):   # their rows are presented whole above
             continue
         if verb == "closes":
             lines.append(f"session:{row['session_id']} · generation {row['generation']} · {row['mode']}"
@@ -692,7 +948,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions (mark, note and view reads included), mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), explicit allocator set/import and close/hold/release-hold commands, and explicit mark/note/view writes with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, health keeps honest unknown or degraded state, and a pending mark migration exits 75.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -703,6 +959,14 @@ def main(argv=None):
         verb, as_json = args.verb, getattr(args, "json", False)
         room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
         answer = dispatch(room, args)
+    except MarkMigrationPendingError as error:
+        answer = _failure("mark_migration_pending", str(error))
+    except MarkConflictError as error:
+        answer = _failure("conflict", str(error))
+    except MarkNotFoundError as error:
+        answer = _failure("not_found", str(error))
+    except MarkParityError as error:
+        answer = _failure("mark_parity_error", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:

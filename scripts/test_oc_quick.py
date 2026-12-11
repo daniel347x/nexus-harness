@@ -38,7 +38,6 @@ import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
 import oc_view  # noqa: E402
 from oc_pins import SessionPins
-import mark_files
 import build_manager_quick_agent as manager_quick  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
@@ -47,12 +46,16 @@ AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild 
 
 @pytest.fixture(autouse=True)
 def isolated_pins(tmp_path, monkeypatch):
-    """Every CLI test uses a temporary store, never Dan's real favorites."""
-    path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
+    """Every CLI test uses a temporary migrated store, never Dan's real favorites."""
+    from engine.mark import MarkStore, schema
+    from engine.store import Store
+    with Store.open() as store:
+        schema.ensure(store)
+        MarkStore(store, clock=lambda: 0.0).mark_migrated_for_test(ts=0.0)
     config = tmp_path / 'history-settings.json'
     config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    return SessionPins(path)
+    return SessionPins()
 
 
 def note(**over) -> str:
@@ -1471,7 +1474,7 @@ class QuickMcpWait(unittest.TestCase):
 
 
 @pytest.mark.parametrize('route', oc_quick.ROUTES)
-@pytest.mark.parametrize('mode', ['real', 'dry', 'unwritable'])
+@pytest.mark.parametrize('mode', ['real', 'dry'])
 def test_every_quick_route_leaves_new_programs_unstarred(
         tmp_path, monkeypatch, capsys, isolated_pins, route, mode):
     """Use the real create_home; only Workflowy/backend boundaries are fake.
@@ -1555,19 +1558,15 @@ def test_every_quick_route_leaves_new_programs_unstarred(
     monkeypatch.setattr(oc_seat, 'start_quick', worker)
     monkeypatch.setattr(oc_seat, 'start_quick_fork', worker)
     monkeypatch.setattr(oc_quick.subprocess, 'run', conductor)
-    if mode == 'unwritable':
-        def fail_replace(*args):
-            raise PermissionError('store is read-only')
-        monkeypatch.setattr(mark_files.os, 'replace', fail_replace)
     assert oc_quick.main() == 0
     out = capsys.readouterr().out
     if mode == 'dry':
         assert '★ would star' not in out
-        assert events == [] and not pins.path.exists() and not pins.path.parent.exists()
+        assert events == [] and pins.all() == {}
     else:
         assert events == ['root', 'ap', 'job'] + ([] if route == 'scouted' else ['worker']) + ['root_note', 'card', 'conductor']
         assert '★ starred' not in out and 'was not starred' not in out
-        assert pins.all() == {} and not pins.path.exists()
+        assert pins.all() == {}
 
 
 if __name__ == "__main__":

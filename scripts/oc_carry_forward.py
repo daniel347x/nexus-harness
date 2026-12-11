@@ -217,6 +217,10 @@ class Block:
     """The export's records of --from, indexed: parents, children, sizes, session Docks and roots."""
 
     def __init__(self, records, from_id):
+        # The export reader answers a mapping (sealed.records_of); a plain list of records is
+        # indexed here too, so one entry point serves both shapes.
+        if not isinstance(records, dict):
+            records = {row['id']: row for row in records}
         self.records, self.from_id = records, from_id
         self.children = defaultdict(list)
         for ident, row in records.items():
@@ -350,14 +354,16 @@ class Planner:
         note = status.unescape(row.get("note"))
         parsed = status.parse_root(note)
         card = self.cards.get(core)
+        # Dan's Keep holds a program: it moves forward even with its seal in force (A3/§6.3).
+        kept = (self.marks.get(f"program:{core}") or {}).get("mark") == "keep"
         if core in self.sealed_cores:
-            return "archive", ["sealed"]
+            return ("forward", ["a Keep mark"]) if kept else ("archive", ["sealed"])
         try:
             state, why = await status.sealed_now(core, note, self.wf.read_note)
         except Exception as error:  # noqa: BLE001
             return "forward", [f"unsure: its seal could not be read ({sealed.error_line(error)[:160]})"]
         if state == "sealed":
-            return "archive", [f"sealed ({why})"]
+            return ("forward", ["a Keep mark"]) if kept else ("archive", [f"sealed ({why})"])
         if state == "unknown":
             return "forward", [f"unsure: {why}"]
         # Dan's pause (U03 §6.5): never archived as finished; like a Keep it moves forward. A root holding a pause block
@@ -936,11 +942,96 @@ async def archive_states(wf):
 
 # ----------------------------------------------------------------------------- the run
 
+def _mark_page_rows(page):
+    """The rows of one Room mark page: Room answers `items=[...]` at the top level, `data` is null or carries the same list."""
+    holders = [page.get("data"), page] if isinstance(page, dict) else [page]
+    for holder in holders:
+        if isinstance(holder, list):
+            return holder
+        if isinstance(holder, dict):
+            for name in ("rows", "marks", "notes", "items", "results"):
+                if isinstance(holder.get(name), list):
+                    return holder[name]
+    return []
+
+
+def _page_more(page):
+    """Whether one Room mark page names another page after it."""
+    data = page.get("data") if isinstance(page, dict) else None
+    marker = page.get("has_more", page.get("more")) if isinstance(page, dict) else None
+    if marker is None and isinstance(data, dict):
+        marker = data.get("has_more", data.get("more"))
+    return bool(marker)
+
+
+def _page_cursor(page):
+    """The cursor one Room mark page names for the next page."""
+    data = page.get("data") if isinstance(page, dict) else None
+    for holder in (page, data):
+        if isinstance(holder, dict):
+            for name in ("next_cursor", "cursor"):
+                if holder.get(name) is not None:
+                    return holder[name]
+    return None
+
+
+def _raise_mark_page(page):
+    """Fail closed on one refused Room mark page; a pending migration keeps its own error."""
+    from engine.mark import MarkMigrationPendingError
+    error = page.get("error") if isinstance(page, dict) else None
+    code = error.get("code") if isinstance(error, dict) else error
+    message = error.get("message") if isinstance(error, dict) else page.get("message")
+    if code == "mark_migration_pending" or message == "mark_migration_pending":
+        raise MarkMigrationPendingError(message or "mark_migration_pending")
+    raise RuntimeError(message or code or "the mark store could not be read")
+
+
+# @beacon[
+#   id=oc-carry-forward@_room_marks,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=The carry planner's active Keep/star document read only through Room.marks, paged to the last page and converted to wire keys (program:CORE, session:<backend>:<sid>). A refused page raises MarkMigrationPendingError instead of an empty or JSON result, so an unmigrated store refuses the run rather than moving programs it cannot see.,
+# ]
+def _room_marks():
+    """The active star/Keep document via Room.marks only; an unmigrated store fails closed."""
+    from engine.mark import addresses
+    from engine.room import Room
+    room = Room.open()
+    try:
+        pinned, kept = {}, set()
+        for kind in ('star', 'keep'):
+            cursor = None
+            while True:
+                page = room.marks(kind=kind, limit=100, cursor=cursor)
+                if page.get('ok') is False or page.get('error'):
+                    _raise_mark_page(page)
+                for row in _mark_page_rows(page):
+                    subject = row.get('subject')
+                    if not isinstance(subject, str):
+                        continue
+                    if kind == 'keep':
+                        kept.add(subject)
+                    elif subject.startswith(('program:', 'session:')):
+                        pinned[addresses.to_wire(subject)] = {'pinned_at': row.get('set_at')}
+                if not _page_more(page):
+                    break
+                cursor = _page_cursor(page)
+        for subject in kept:
+            if not subject.startswith(('program:', 'session:')):
+                continue
+            wire = addresses.to_wire(subject)
+            if wire in pinned:
+                pinned[wire]['mark'] = 'keep'
+        return pinned
+    finally:
+        room.store.close()
+
+
 # @beacon[
 #   id=oc-carry-forward@carry,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run.,
+#   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run. The plan's active stars and Keeps come only from Room.marks and fail closed pre-migration.,
 # ]
 async def carry(args, wf, started, report, out=print):
     """The whole run, filling `report` as it goes (so a stop keeps every confirmed move); raises Stop for a plain
@@ -1012,14 +1103,13 @@ async def carry(args, wf, started, report, out=print):
 
     known = (await status.program_cores()) | set(ledger.read())
     roots_cores = {sealed.core_of(block.records[i]) for i in find_roots(block, known)} - {None}
-    from oc_pins import SessionPins
     from program_cards import ProgramCards
     residue = (await wf.read_note(RESIDUE))[1]
     board = (await wf.read_note(settings.seal_board))[1]
     planner = Planner(wf, block, primary=number, to_id=primary, forward=args.forward or (),
                       checkpoint_outside=await outside_checkpoint(wf, from_id), residue=residue, board=board,
                       known=known, sealed_cores=set(ledger.read()), cards=ProgramCards().all(sorted(roots_cores)),
-                      marks=SessionPins().all(), live_check=lambda core, note: live_blockers(wf, core, note))
+                      marks=_room_marks(), live_check=lambda core, note: live_blockers(wf, core, note))
     plan = report["plan"] = await planner.plan()
     plan["red_flags"] = red_flags(plan)
     span = report["span"] =(f"Manager Sessions {plan['from']['sessions'][0]}–{plan['from']['sessions'][1]}"

@@ -150,13 +150,20 @@ def test_m3_retained_keep_and_unknown_entry_fields_are_exact(env):
 
 
 def test_m4_library_removal_after_run_one_is_not_resurrected(env):
+    """The JSON cut-over is a one-time import now: clearing a pin in the live engine store after
+    run one stays cleared through a second run, and only the retired document keeps the entry."""
+    from test_oc_history import seed_mark_store
     source(env, 'stars', {'schemaVersion': 1, 'pins': {KEY: {'pinned_at': 1, 'mark': 'keep'}}})
     assert run(env, no_lineage=True) == 0
-    pins = SessionPins(env.settings.mark_path('stars'), env.settings.mark_lock('stars'))
+    seed_mark_store()
+    pins = SessionPins()
+    pins.set(KEY)
+    pins.mark(KEY, 'keep')
     pins.set(KEY, False)
     assert run(env) == 0
     assert pins.all() == {}
-    assert read(env, 'stars')['retained'] == {KEY: {'pinned_at': 1, 'mark': 'keep'}}
+    # Retention is the cleared program row in the mark store, never a section of the JSON document.
+    assert pins.retained()[KEY]['mark'] == 'keep'
     assert row(env, 'stars')['conflicts'] == []
 
 
