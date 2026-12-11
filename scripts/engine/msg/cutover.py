@@ -15,9 +15,12 @@ What a caller learns:
   complete live state, and a retry never duplicates a row or re-sends a message.
 - ``cutover_status(store)`` — the read-only answer to "where is the cutover now".
 - ``_ONE_TIME_W2_WITNESS_ONLY`` — the private, one-time table of kernel identities this single WSL cutover may set
-  aside when a secondary process field is unreadable. It is deliberately NOT exported, never shared with
-  ``claude_headless/census.py`` and never a generic exemption: every descendant is inspected on its own, and any
-  interpreter, shell or runtime is always unknown.
+  aside when a secondary process field is unreadable: the host user's systemd manager and its ``(sd-pam)`` helper,
+  root/kernel OS daemons, the four byte-exact Ubuntu ``/system.slice`` OS daemons, the host user's own
+  ``/bin/login -f`` session wrapper, and the exact root ``oc-tripwire.service`` watch. It is deliberately NOT
+  exported, never shared with ``claude_headless/census.py`` and never a generic exemption: every descendant is
+  inspected on its own, a root shell in ``user-0.slice`` never matches, and any generic interpreter, shell or
+  runtime is always unknown.
 
 The process reading keeps the literal process-root path at module level and every function takes the directory it
 reads, so no function both names the process root and parses a private stat line.
@@ -80,13 +83,40 @@ _TIMER_UNIT_RE = re.compile(
 WAKE_LANDED_ZERO_KINDS = frozenset({"ruling", "answer", "notice"})
 
 # This one-time WSL cutover's private witness table: identities a first/secondary field cannot prove by reading.
-# W1 is the WSL user manager, W2 its (sd-pam) helper, W3 a root/kernel OS daemon. Nothing here is a generic
-# exemption, and no descendant or interpreter is ever set aside by a parent's name.
+# W1 is the WSL user manager, W2 its (sd-pam) helper, W3 a root/kernel OS daemon, W3b the four byte-exact Ubuntu
+# /system.slice OS daemons, W4 the host user's own WSL login wrapper, and W5 the exact root oc-tripwire watch that
+# must survive the cutover. Nothing here is a generic exemption: every pair, path and cgroup is byte-exact, no
+# descendant ever inherits a parent's witness, user-0.slice root shells never match, and no interpreter is ever set
+# aside except the exact oc-tripwire tuple.
 _ONE_TIME_W2_WITNESS_ONLY = (
     {"rule": "w1_wsl_user_systemd", "comm": "systemd", "ppid": 1,
      "argv": ("/usr/lib/systemd/systemd", "--user")},
     {"rule": "w2_wsl_sd_pam", "comm": "(sd-pam)", "parent_rule": "w1_wsl_user_systemd"},
     {"rule": "w3_root_or_kernel_daemon", "kernel_ppid": (0, 2)},
+    # W3b: the Ubuntu /system.slice OS daemons whose secondary /proc fields return EACCES to the host uid. Only
+    # these four (comm, argv[0]) pairs, only system-UID daemons (0 < uid < 1000), only a /system.slice/<svc>.service
+    # cgroup, never an interpreter and never any Engine Room runtime tree.
+    {"rule": "w3b_ubuntu_system_slice_daemon", "ppid": 1, "uid_below": 1000,
+     "cgroup": r"^/system\.slice/[A-Za-z0-9:_.@-]+\.service$",
+     "outside_cgroups": ("user.slice", "oc-", "wsl-backup-", "opencode", "claude", "agy"),
+     "pairs": (("systemd-resolve", "/usr/lib/systemd/systemd-resolved"),
+               ("systemd-timesyn", "/usr/lib/systemd/systemd-timesyncd"),
+               ("dbus-daemon", "@dbus-daemon"),
+               ("dbus-daemon", "/usr/bin/dbus-daemon"),
+               ("rsyslogd", "/usr/sbin/rsyslogd"))},
+    # W4: the WSL2 login wrapper of the host user's own session (uid 0, ppid 2, byte-exact argv) in that user's
+    # session scope. A root shell in user-0.slice never matches, and no child of the wrapper inherits its witness.
+    {"rule": "w4_wsl_user_login_wrapper", "uid": 0, "ppid": 2, "comm": "login",
+     "argv": ("/bin/login", "-f"),
+     "cgroup": r"^/user\.slice/user-(\d+)\.slice/session-[^/]+\.scope$"},
+    # W5: the root oc-tripwire watch that stays running through the cutover (Choice A). One exact interpreter
+    # tuple, one script path under a 40-hex commits directory, and its own "watch" argument; never a descendant,
+    # never a generic python3 and never any other oc-* unit.
+    {"rule": "w5_oc_tripwire_watch", "uid": 0, "ppid": 1,
+     "cgroup": "/system.slice/oc-tripwire.service",
+     "argv_prefix": ("/usr/bin/python3", "-I"),
+     "script": r"^/usr/local/lib/oc-tripwire/commits/[0-9a-f]{40}/oc_tripwire\.py$",
+     "contains": "watch"},
 )
 
 _MESSAGE_COLUMNS = (
@@ -293,6 +323,61 @@ def _match_w3(record: Mapping[str, Any]) -> bool:
     return Path(str(record.get("comm") or "")).name not in INTERPRETERS
 
 
+def _witness_rule(name: str) -> Mapping[str, Any]:
+    """One entry of the private one-time table; a name it does not carry is a programming error, never a witness."""
+    for entry in _ONE_TIME_W2_WITNESS_ONLY:
+        if entry.get("rule") == name:
+            return entry
+    raise KeyError(f"not a private W2-C witness rule: {name!r}")
+
+
+def _match_w3b(record: Mapping[str, Any]) -> bool:
+    """One byte-exact Ubuntu ``/system.slice`` OS daemon: system UID, ppid 1, an exact (comm, argv[0]) pair."""
+    rule = _witness_rule("w3b_ubuntu_system_slice_daemon")
+    uid = record.get("uid")
+    if not (isinstance(uid, int) and 0 < uid < int(rule["uid_below"])):
+        return False
+    if record.get("ppid") != rule["ppid"]:
+        return False
+    cgroup = str(record.get("cgroup") or "")
+    if re.match(rule["cgroup"], cgroup) is None or not _outside_cgroup(cgroup, rule["outside_cgroups"]):
+        return False
+    comm = Path(str(record.get("comm") or "")).name
+    if comm in INTERPRETERS:
+        return False
+    argv = list(record.get("argv") or ())
+    return bool(argv) and (comm, str(argv[0])) in rule["pairs"]
+
+
+def _match_w4(record: Mapping[str, Any], host_uid: int) -> bool:
+    """The host user's own WSL login wrapper: uid 0, ppid 2, byte-exact argv, and that user's session scope only."""
+    rule = _witness_rule("w4_wsl_user_login_wrapper")
+    if record.get("uid") != rule["uid"] or record.get("ppid") != rule["ppid"]:
+        return False
+    if str(record.get("comm") or "") != rule["comm"]:
+        return False
+    if list(record.get("argv") or ()) != list(rule["argv"]):
+        return False
+    match = re.match(rule["cgroup"], str(record.get("cgroup") or ""))
+    return match is not None and int(match.group(1)) == int(host_uid)
+
+
+def _match_w5(record: Mapping[str, Any]) -> bool:
+    """The exact root ``oc-tripwire.service`` watch tuple: uid 0, ppid 1, its unit cgroup, its own script, watch."""
+    rule = _witness_rule("w5_oc_tripwire_watch")
+    if record.get("uid") != rule["uid"] or record.get("ppid") != rule["ppid"]:
+        return False
+    if str(record.get("cgroup") or "") != rule["cgroup"]:
+        return False
+    argv = [str(token) for token in record.get("argv") or ()]
+    prefix = [str(token) for token in rule["argv_prefix"]]
+    if len(argv) < len(prefix) + 1 or argv[:len(prefix)] != prefix:
+        return False
+    if re.fullmatch(rule["script"], argv[len(prefix)]) is None:
+        return False
+    return rule["contains"] in argv
+
+
 def _scan_processes(proc_root: Path, host_uid: int, *, target_commit: str | None = None,
                     residents: Mapping[str, Any] | None = None,
                     resident_blockers: Sequence[Mapping[str, Any]] = ()) -> tuple[list[dict], list[dict], list[dict]]:
@@ -353,6 +438,12 @@ def _scan_processes(proc_root: Path, host_uid: int, *, target_commit: str | None
             witnessed.append(_witness_row(record, "w2_wsl_sd_pam"))
         elif _match_w3(record):
             witnessed.append(_witness_row(record, "w3_root_or_kernel_daemon"))
+        elif _match_w3b(record):
+            witnessed.append(_witness_row(record, "w3b_ubuntu_system_slice_daemon"))
+        elif _match_w4(record, host_uid):
+            witnessed.append(_witness_row(record, "w4_wsl_user_login_wrapper"))
+        elif _match_w5(record):
+            witnessed.append(_witness_row(record, "w5_oc_tripwire_watch"))
         else:
             unknown.append({"pid": record["pid"], "unreadable_fields": sorted(record["unreadable_fields"]),
                             "reason": "unreadable_secondary"})
@@ -418,6 +509,54 @@ def _parse_on_calendar(value: Any) -> float | None:
     return float(moment.timestamp()) - offset_hours * 3600.0
 
 
+_TIMER_WEEKDAYS = frozenset({"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"})
+_TIMER_DATE_TOKEN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TIMER_TIME_TOKEN = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d+)?$")
+_TIMER_ZONE_TOKEN = re.compile(r"^(?:[A-Z]{2,6}|[+-]\d{2}:?\d{2})$")
+_TIMER_DURATION_TOKEN = re.compile(r"^\d+(?:\.\d+)?[A-Za-zµ]+$")
+_TIMER_CALENDAR_NEXT_RE = re.compile(r"next_elapse=([^;}]+)")
+
+
+def _timer_stamp(tokens: Sequence[str], start: int) -> tuple[str | None, int]:
+    """One ``NEXT``/``LAST``-style timestamp at ``start`` (weekday, date, time and zone), or ``(None, start)``."""
+    if (start + 2 < len(tokens) and tokens[start] in _TIMER_WEEKDAYS
+            and _TIMER_DATE_TOKEN.match(tokens[start + 1]) and _TIMER_TIME_TOKEN.match(tokens[start + 2])):
+        end = start + 3
+        if end < len(tokens) and _TIMER_ZONE_TOKEN.match(tokens[end]):
+            end += 1
+        return " ".join(tokens[start:end]), end
+    return None, start
+
+
+def _timer_columns(before: str) -> tuple[str, str, str, str]:
+    """The ``NEXT``, ``LEFT``, ``LAST`` and ``PASSED`` columns of one ``list-timers`` row.
+
+    The columns are read as real timestamp and duration tokens, so both the column-padded output and the single-space
+    form parse exactly and no ``LEFT``/``LAST``/``PASSED`` text can ever be fused into ``NEXT``."""
+    tokens = before.split()
+    if not tokens:
+        return "", "", "", ""
+
+    def field_at(position: int, *, duration: bool) -> tuple[str, int]:
+        stamp, following = _timer_stamp(tokens, position)
+        if stamp is not None:
+            return stamp, following
+        if position >= len(tokens):
+            return "", position
+        if duration:
+            end = position
+            while end < len(tokens) and _TIMER_DURATION_TOKEN.match(tokens[end]):
+                end += 1
+            if end > position:
+                return " ".join(tokens[position:end]), end
+        return tokens[position], position + 1
+
+    next_text, index = field_at(0, duration=False)
+    left_text, index = field_at(index, duration=True)
+    last_text, index = field_at(index, duration=False)
+    return next_text, left_text, last_text, " ".join(tokens[index:])
+
+
 def _parse_timer_lines(text: str) -> list[dict]:
     """One row per desk wake or Engine send-driver timer, with the real ``NEXT``/``LAST`` deadlines list-timers prints."""
     timers: list[dict] = []
@@ -425,13 +564,10 @@ def _parse_timer_lines(text: str) -> list[dict]:
         match = _TIMER_UNIT_RE.search(line)
         if match is None:
             continue
-        before = line[:match.start()].strip()
-        columns = re.split(r"\s{2,}", before) if before else []
-        next_text = columns[0].strip() if columns else ""
-        last_text = columns[2].strip() if len(columns) >= 3 else ""
+        next_text, _left_text, last_text, _passed_text = _timer_columns(line[:match.start()])
         scheduled = bool(next_text) and "n/a" not in next_text.lower() and next_text != "-"
         timers.append({"unit": match.group(1), "active": "active" if scheduled else "inactive", "sub": "",
-                       "next_elapse": _parse_on_calendar(next_text),
+                       "next_elapse": _parse_on_calendar(next_text) if scheduled else None,
                        "on_calendar": next_text if scheduled else None,
                        "last_elapse": _parse_on_calendar(last_text)})
     return timers
@@ -450,14 +586,20 @@ def _on_calendar_from_unit(unit_path: Path) -> str | None:
 
 
 def _unix_seconds(value: Any) -> float | None:
-    """One ``systemctl show --timestamp=unix`` value as an epoch second (seconds or microseconds)."""
-    raw = str(value or "").strip().lstrip("@")
-    if not raw or not raw.replace(".", "", 1).isdigit():
+    """One ``systemctl show`` timestamp as an epoch second.
+
+    Accepts a numeric epoch or microsecond count, an ``@<epoch>`` value, and the systemd 255 human-date strings
+    (``Fri 2026-12-11 04:30:00 EST``) that ``--timestamp=unix`` still emits for real-time properties."""
+    raw = str(value or "").strip()
+    if not raw:
         return None
-    number = float(raw)
-    if not math.isfinite(number) or number <= 0:
-        return None
-    return number / 1_000_000.0 if number > 1e12 else number
+    numeric = raw.lstrip("@")
+    if numeric and numeric.replace(".", "", 1).isdigit():
+        number = float(numeric)
+        if not math.isfinite(number) or number <= 0:
+            return None
+        return number / 1_000_000.0 if number > 1e12 else number
+    return _parse_on_calendar(raw)
 
 
 def _user_scope_env() -> dict:
@@ -498,6 +640,12 @@ def _merge_user_wake_units(timers: Sequence[Mapping[str, Any]], user_unit_dir: P
         record["active"] = seen.get("ActiveState") or record.get("active")
         record["sub"] = seen.get("SubState") or record.get("sub")
         next_elapse = _unix_seconds(seen.get("NextElapseUSecRealtime"))
+        if next_elapse is None:
+            # systemd 255 leaves NextElapseUSecRealtime empty on some real-time timers and still reports the next
+            # elapse in TimersCalendar; its value is an @epoch or a human date, never a guess.
+            calendar = _TIMER_CALENDAR_NEXT_RE.search(str(seen.get("TimersCalendar") or ""))
+            if calendar is not None:
+                next_elapse = _unix_seconds(calendar.group(1))
         last_elapse = _unix_seconds(seen.get("LastTriggerUSec"))
         if next_elapse is not None:
             record["next_elapse"] = next_elapse
@@ -532,16 +680,25 @@ def _is_send_driver(unit: str) -> bool:
 
 
 def _is_armed_wake_timer(timer: Mapping[str, Any]) -> bool:
-    """Whether one timer is a still-armed desk wake: active with a real deadline, or enabled and never fired."""
+    """Whether one timer is a still-armed desk wake.
+
+    An elapsed one-shot is never armed, even while ``ActiveState`` says ``active`` and its unit file still carries
+    an ``OnCalendar=``; neither is a timer that already fired without a next elapse. A waiting timer with a real
+    upcoming deadline is armed, and so is a paused-but-enabled one-shot that has never fired."""
     unit = str(timer.get("unit") or "")
     if not (unit.startswith("desk-wake-") and unit.endswith(".timer")):
         return False
+    if str(timer.get("sub") or "").strip().lower() == "elapsed":
+        return False
+    next_elapse = timer.get("next_elapse")
     last_elapse = timer.get("last_elapse")
     fired = last_elapse is not None and str(last_elapse).strip().lower() not in ("", "0", "0.0", "n/a", "-")
-    if str(timer.get("active") or "") in ("active", "waiting") and (
-            timer.get("next_elapse") is not None or bool(timer.get("on_calendar"))):
+    if fired and next_elapse is None:
+        return False
+    active = str(timer.get("active") or "")
+    if active in ("active", "waiting") and next_elapse is not None:
         return True
-    return timer.get("enabled") is True and not fired
+    return active == "inactive" and timer.get("enabled") is True and not fired
 
 
 def _scan_units(unit_reader) -> tuple[list[str], list[dict], list[dict]]:
@@ -642,8 +799,41 @@ def _page_room_query(fetch_fn, query_name: str) -> tuple[list[dict], list[dict]]
     return items, blockers
 
 
+def _row_archived(card: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether one feed row is archived: its own flag, an inner card wrapper's, or the real ``card/1``'s marker."""
+    card1 = card.get("card1")
+    return bool(row.get("archived") or card.get("archived")
+                or (isinstance(card1, Mapping) and card1.get("archived")))
+
+
+def _inventory_session_state(card: Mapping[str, Any], row: Mapping[str, Any]) -> str | None:
+    """One feed row's canonical lifecycle: ``engine.meta.rules.session_state`` over its real ``card/1``.
+
+    Real ``HostClaude``/``HostAntigravity`` ``changes`` rows carry their card/1 under the row's own ``card1`` key and
+    that card has no ``lifecycle`` key; the canonical truth table reads it exactly. A synthetic row that carries no
+    usable card keeps its own explicit ``state``/``lifecycle.state`` fallback. None means no lifecycle claim."""
+    card1 = card.get("card1")
+    archived = _row_archived(card, row)
+    if isinstance(card1, Mapping):
+        from ..meta.rules import session_state
+
+        canonical, _reason = session_state(dict(card1), archived=archived)
+        if canonical is not None:
+            return str(canonical)
+        lifecycle = card1.get("lifecycle")
+        if isinstance(lifecycle, Mapping) and lifecycle.get("state") == "ended":
+            return "ended"
+    if row.get("state") == "ended":
+        return "ended"
+    return None
+
+
 def _default_runtime_inventories(store) -> dict[str, dict]:
-    """The three native runtime inventories from the established read-only adapters; a failure is ``ok: False``."""
+    """The three native runtime inventories from the established read-only adapters; a failure is ``ok: False``.
+
+    Each row's lifecycle comes from the canonical ``engine.meta.rules.session_state`` truth table over its real
+    ``card/1``: ``ended`` (including an unarchived ``launch_failed`` Claude row) and archived rows are excluded from
+    both lists, ``closed`` stays resumable and ``open`` stays live."""
     from ..meta.feeds import FeedUnsupported, HostAntigravity, HostClaude, ServerOpenCode
 
     def failure(error: Exception) -> dict:
@@ -666,9 +856,8 @@ def _default_runtime_inventories(store) -> dict[str, dict]:
                 sid = row.get("execution_id") or row.get("id") or card.get("id")
                 if not (isinstance(sid, str) and sid):
                     continue
-                lifecycle = ((card.get("card1") or {}).get("lifecycle") or {})
-                if (row.get("archived") or card.get("archived") or lifecycle.get("state") == "ended"
-                        or row.get("state") == "ended"):
+                state = _inventory_session_state(card, row)
+                if _row_archived(card, row) or state == "ended":
                     continue
                 entry = {"session": sid, "id": sid}
                 generation = row.get("generation") if row.get("generation") is not None else card.get("generation")
@@ -677,7 +866,10 @@ def _default_runtime_inventories(store) -> dict[str, dict]:
                     entry["generation"] = generation
                 if input_id is not None:
                     entry["input_id"] = input_id
-                if row.get("resident") == 1 or row.get("owner") != "gone":
+                if state == "closed":
+                    resumable.setdefault(sid, entry)
+                elif (state in ("open", "starting") or row.get("resident") == 1
+                      or row.get("owner") != "gone"):
                     live.setdefault(sid, entry)
                 else:
                     resumable.setdefault(sid, entry)
@@ -728,8 +920,8 @@ def _default_runtime_inventories(store) -> dict[str, dict]:
                 sid = row.get("execution_id") or row.get("id") or card.get("id")
                 if not (isinstance(sid, str) and sid):
                     continue
-                lifecycle = ((card.get("card1") or {}).get("lifecycle") or {})
-                if row.get("archived") or lifecycle.get("state") == "ended" or row.get("state") == "ended":
+                state = _inventory_session_state(card, row)
+                if _row_archived(card, row) or state == "ended":
                     continue
                 entry = {"session": sid, "id": sid}
                 generation = row.get("generation") if row.get("generation") is not None else card.get("generation")
@@ -738,8 +930,7 @@ def _default_runtime_inventories(store) -> dict[str, dict]:
                     entry["generation"] = generation
                 if input_id is not None:
                     entry["input_id"] = input_id
-                dormant = (row.get("state") == "closed" or row.get("owner") == "gone"
-                           or lifecycle.get("state") == "closed")
+                dormant = (state == "closed" or row.get("state") == "closed" or row.get("owner") == "gone")
                 (resumable if dormant else live).setdefault(sid, entry)
             version = page.get("version", page.get("since"))
             if not page.get("has_more"):
@@ -1045,7 +1236,7 @@ def _pending_blockers(store) -> list[dict]:
 #   id=msg@run_cutover_census,
 #   slice_labels=opc-mail,opc-data-map,
 #   kind=ast,
-#   comment=Read-only W2-C closed census: zero descriptor-table reads, primary process identity only (an unreadable primary field blocks), a private one-time WSL witness table for the two systemd identities and root/kernel daemons (never a descendant or an interpreter), both systemd scopes with an active Engine send-driver timer or service blocking, Program Core paged in full (sessions and programs, dormant closed callers included, degraded coverage or an unreadable page blocking) plus the default read-only three-runtime inventories and caller witnesses that must carry any generation/input_id the inventory supplies, resident loaded-source attestation including the attested replacement keeper at or beyond the target commit and every installed oc-mail unit's ExecStart launcher, and the pending non-sb engine_once gate, all bound into one deterministic sha256 so the flip names the exact snapshot it closed.,
+#   comment=Read-only W2-C closed census: zero descriptor-table reads, primary process identity only (an unreadable primary field blocks), a private one-time WSL witness table (the host user's systemd manager and its sd-pam helper, root/kernel OS daemons, the four byte-exact Ubuntu /system.slice daemons, the host user's own /bin/login -f wrapper in its session scope, and the exact root oc-tripwire watch; never a descendant, a user-0.slice root shell, or any generic interpreter), both systemd scopes with an active Engine send-driver timer or service blocking, Program Core paged in full (sessions and programs, dormant closed callers included, degraded coverage or an unreadable page blocking) plus the default read-only three-runtime inventories whose rows read canonical session_state over their real card/1 and caller witnesses that must carry any generation/input_id the inventory supplies, resident loaded-source attestation including the attested replacement keeper at or beyond the target commit and every installed oc-mail unit's ExecStart launcher, and the pending non-sb engine_once gate, all bound into one deterministic sha256 so the flip names the exact snapshot it closed.,
 # ]
 def run_cutover_census(store, *, state_dir: Path | None = None, proc_root: Path | None = None,
                        target_commit: str | None = None, caller_witnesses: Mapping[str, Any] | None = None,
