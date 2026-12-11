@@ -58,6 +58,8 @@ def test_row_binding_rejects_legacy_agy_and_malformed_antigravity_rows_as_invali
     binding = B.row_binding(row)
     assert binding is not None and binding[0] == "invalid", (row, binding)
     assert B.row_backend(row) == "invalid"
+    assert B.row_session_id(row) is None
+    assert not B.is_reservation({**row, "state": "registered"})
 
 
 def test_a_bare_uuid_or_malformed_legacy_id_is_invalid_not_opencode():
@@ -67,5 +69,3 @@ def test_a_bare_uuid_or_malformed_legacy_id_is_invalid_not_opencode():
     assert B.row_binding({"opencode_session_id": "cc-not-a-uuid"}) == ("invalid", "cc-not-a-uuid")
     assert B.row_backend({"opencode_session_id": bare}) == "invalid"
     assert B.row_session_id({"opencode_session_id": bare}) is None
-    assert B.row_session_id(row) is None
-    assert not B.is_reservation({**row, "state": "registered"})

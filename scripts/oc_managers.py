@@ -365,7 +365,8 @@ def _ap(handle) -> str | None:
     text = str(handle or "").strip()
     lowered = text.lower()
     if lowered.startswith("[ap:") or lowered.startswith("ap:"):
-        return anchor_ids.canonical_ap(text)
+        core = anchor_ids.ap_core(text)
+        return anchor_ids.canonical_ap(text) if core is not None and len(core) >= 4 else None
     if len(text) >= 4 and text.isascii() and text.isalnum() and text == text.upper():
         return anchor_ids.canonical_ap(text)
     return None

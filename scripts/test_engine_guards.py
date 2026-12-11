@@ -2535,22 +2535,6 @@ def _h19_regex_literals(tree, constants=None):
             yield arg, pattern
 
 
-def _h19_module_assignment_owner(tree) -> dict[int, str]:
-    """node id -> the module-level constant one node is part of (a regex literal's constant name)."""
-    owners: dict[int, str] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names = [node.target.id]
-        else:
-            names = []
-        if names:
-            for child in ast.walk(node.value):
-                owners[id(child)] = names[0]
-    return owners
-
-
 def _h19_module_assignments(tree):
     """(node, target name) for every module-level constant assignment."""
     for node in tree.body:
