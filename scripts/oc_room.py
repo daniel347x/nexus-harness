@@ -470,6 +470,9 @@ def _mail_cutover(room, args, verb):
         return room._answer(data=cutover.cutover_status(room.store))
     if verb == "mail-import-cutover" and args.get("dry_run") and args.get("apply"):
         raise ValueError("pass at most one of --dry-run or --apply")
+    if (verb == "mail-import-cutover" and bool(args.get("apply"))
+            and not str(args.get("target_commit") or "").strip()):
+        raise CutoverBlocked("--target-commit is required with --apply")
     kwargs = {}
     if args.get("target_commit"):
         kwargs["target_commit"] = args["target_commit"]
@@ -851,7 +854,7 @@ def _failure(code, message):
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import and close/hold/release-hold commands, with the same nine-key envelope. Only explicit command paths open writable stores, and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. The narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve) and room batch settle (every replied batch through batch._settle with one injected Mail over this Room's own writable store), plus explicit allocator set/import and close/hold/release-hold commands, with the same nine-key envelope. Only explicit command paths open writable stores, and every mailbox write is fail-closed on Mail.require_live: mail_not_live exits 75 with nothing queued. The narrow W2-C cutover commands (mail-census, mail-import-cutover dry-run by default with --apply the only writable path, mail-cutover-status) reach engine.msg.cutover through its module attributes, print a compact 3-8 line summary (full payload with --out/--json) and exit 4 on cutover_blocked, with --apply refused without a named --target-commit. Allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""

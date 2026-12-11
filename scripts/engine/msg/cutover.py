@@ -27,11 +27,14 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -61,6 +64,18 @@ SEND_DRIVER_UNITS = frozenset({
     "oc-engine-check.service", "oc-engine-daily.service",
 })
 SEND_DRIVER_PREFIXES = ("oc-desk-deliver-", "oc-desk-offer-", "desk-wake-")
+# The six Engine timers that drive sends: an active one is a live sender even before its service starts.
+SEND_DRIVER_TIMERS = frozenset({
+    "oc-desk-sweep.timer", "oc-strands.timer", "oc-optimizer.timer", "oc-archive-daily.timer",
+    "oc-engine-check.timer", "oc-engine-daily.timer",
+})
+REQUIRED_RUNTIMES = ("claude", "opencode", "antigravity")
+REQUIRED_MAIL_SERVICES = ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service")
+SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
+_TZ_OFFSET_HOURS = {"UTC": 0, "GMT": 0, "EST": -5, "EDT": -4, "CST": -6, "CDT": -5,
+                    "MST": -7, "MDT": -6, "PST": -8, "PDT": -7}
+_TIMER_UNIT_RE = re.compile(
+    "(" + "|".join([r"desk-wake-\S+\.timer", *[re.escape(name) for name in sorted(SEND_DRIVER_TIMERS)]]) + ")")
 # The ruled message kinds whose wake_landed must stay zero (msg_messages' own CHECK).
 WAKE_LANDED_ZERO_KINDS = frozenset({"ruling", "answer", "notice"})
 
@@ -278,8 +293,13 @@ def _match_w3(record: Mapping[str, Any]) -> bool:
     return Path(str(record.get("comm") or "")).name not in INTERPRETERS
 
 
-def _scan_processes(proc_root: Path, host_uid: int) -> tuple[list[dict], list[dict], list[dict]]:
-    """Walk the numeric entries once; blocking, unreachable and privately witnessed processes."""
+def _scan_processes(proc_root: Path, host_uid: int, *, target_commit: str | None = None,
+                    residents: Mapping[str, Any] | None = None,
+                    resident_blockers: Sequence[Mapping[str, Any]] = ()) -> tuple[list[dict], list[dict], list[dict]]:
+    """Walk the numeric entries once; blocking, unreachable and privately witnessed processes.
+
+    One attested replacement keeper (``oc-engine.service`` resident at or beyond ``target_commit``) is not a blocker;
+    every other sender, including an older or non-resident ``oc_engine.py``, still is."""
     blocking: list[dict] = []
     unknown: list[dict] = []
     witnessed: list[dict] = []
@@ -302,14 +322,18 @@ def _scan_processes(proc_root: Path, host_uid: int) -> tuple[list[dict], list[di
         if record.get("state") in DEAD_STATES and record.get("threads") == 1:
             continue
         if _sender_match(record):
-            blocking.append({
-                "pid": pid,
-                "comm": record.get("comm"),
-                "cmdline": list(record.get("argv") or ()),
-                "exe": record.get("exe"),
-                "reason": "sender_capable",
-            })
-            continue
+            attested = _is_attested_replacement_keeper(
+                record, target_commit=target_commit, residents=residents or {},
+                resident_blockers=resident_blockers)
+            if not attested:
+                blocking.append({
+                    "pid": pid,
+                    "comm": record.get("comm"),
+                    "cmdline": list(record.get("argv") or ()),
+                    "exe": record.get("exe"),
+                    "reason": "sender_capable",
+                })
+                continue
         if record["primary_unreadable"]:
             unknown.append({"pid": pid, "unreadable_fields": sorted(record["primary_unreadable"]),
                             "reason": "unreadable_primary"})
@@ -348,34 +372,159 @@ def _parse_unit_lines(text: str) -> list[dict]:
     return units
 
 
+def _parse_on_calendar(value: Any) -> float | None:
+    """One ``OnCalendar``/``NextElapseUSecRealtime`` value as an epoch second, or None when it is not a deadline."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if math.isfinite(number) and number > 0 else None
+    text_value = str(value).strip()
+    if not text_value or text_value.lower() in ("n/a", "-", "none"):
+        return None
+    if text_value.startswith("@") or re.fullmatch(r"\d+(?:\.\d+)?", text_value):
+        try:
+            number = float(text_value.lstrip("@"))
+        except ValueError:
+            return None
+        return number if math.isfinite(number) and number > 0 else None
+    parts = text_value.split()
+    if len(parts) > 1 and parts[0].rstrip(",").lower() in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
+        parts = parts[1:]
+    text_value = " ".join(parts)
+    if re.match(r"^\d{4}-\d{2}-\d{2}T", text_value):
+        text_value = text_value.replace("T", " ", 1)
+    offset_hours = 0.0
+    if text_value.endswith("Z"):
+        text_value = text_value[:-1].strip()
+    else:
+        explicit = re.search(r"([+-])(\d{2}):?(\d{2})$", text_value)
+        if explicit is not None:
+            sign = 1.0 if explicit.group(1) == "+" else -1.0
+            offset_hours = sign * (int(explicit.group(2)) + int(explicit.group(3)) / 60.0)
+            text_value = text_value[:explicit.start()].strip()
+    named = re.search(r"\b(UTC|GMT|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\b", text_value)
+    if named is not None:
+        offset_hours = float(_TZ_OFFSET_HOURS[named.group(1)])
+        text_value = (text_value[:named.start()] + text_value[named.end():]).strip()
+    match = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$", text_value)
+    if match is None:
+        return None
+    try:
+        moment = datetime(*(int(part) for part in match.group(1, 2, 3, 4, 5)),
+                          int(match.group(6) or 0), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return float(moment.timestamp()) - offset_hours * 3600.0
+
+
 def _parse_timer_lines(text: str) -> list[dict]:
+    """One row per desk wake or Engine send-driver timer, with the real ``NEXT``/``LAST`` deadlines list-timers prints."""
     timers: list[dict] = []
     for line in text.splitlines():
-        match = re.search(r"(desk-wake-\S+\.timer)", line)
+        match = _TIMER_UNIT_RE.search(line)
         if match is None:
             continue
         before = line[:match.start()].strip()
-        next_text = re.split(r"\s{2,}", before)[0] if before else ""
-        armed = bool(next_text) and "n/a" not in next_text.lower()
-        timers.append({"unit": match.group(1), "active": "active" if armed else "inactive", "sub": "",
-                       "next_elapse": None, "on_calendar": next_text or None})
+        columns = re.split(r"\s{2,}", before) if before else []
+        next_text = columns[0].strip() if columns else ""
+        last_text = columns[2].strip() if len(columns) >= 3 else ""
+        scheduled = bool(next_text) and "n/a" not in next_text.lower() and next_text != "-"
+        timers.append({"unit": match.group(1), "active": "active" if scheduled else "inactive", "sub": "",
+                       "next_elapse": _parse_on_calendar(next_text),
+                       "on_calendar": next_text if scheduled else None,
+                       "last_elapse": _parse_on_calendar(last_text)})
     return timers
 
 
-def _default_unit_reader(scope: str = "system") -> dict:
+def _on_calendar_from_unit(unit_path: Path) -> str | None:
+    """The literal ``OnCalendar=`` value of one unit file, or None when the file has none."""
+    try:
+        text_value = Path(unit_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text_value.splitlines():
+        if line.strip().startswith("OnCalendar="):
+            return line.split("=", 1)[1].strip() or None
+    return None
+
+
+def _unix_seconds(value: Any) -> float | None:
+    """One ``systemctl show --timestamp=unix`` value as an epoch second (seconds or microseconds)."""
+    raw = str(value or "").strip().lstrip("@")
+    if not raw or not raw.replace(".", "", 1).isdigit():
+        return None
+    number = float(raw)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number / 1_000_000.0 if number > 1e12 else number
+
+
+def _user_scope_env() -> dict:
+    """The environment a user unit's reading needs: ``systemctl --user`` finds its manager at XDG_RUNTIME_DIR."""
+    return {**os.environ, "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}
+
+
+def _user_unit_paths(user_unit_dir: Path | None) -> Path:
+    return Path(user_unit_dir) if user_unit_dir is not None else (Path.home() / ".config/systemd/user")
+
+
+def _merge_user_wake_units(timers: Sequence[Mapping[str, Any]], user_unit_dir: Path | None, env: dict) -> list[dict]:
+    """Add every desk-wake unit file the user manager can see, and merge in its real state, enabled flag and deadline."""
+    merged = {str(timer.get("unit") or ""): dict(timer) for timer in timers}
+    directory = _user_unit_paths(user_unit_dir)
+    try:
+        names = sorted(path.name for path in directory.glob("desk-wake-*.timer") if path.is_file())
+    except OSError:
+        names = []
+    for name in names:
+        unit_path = directory / name
+        record = merged.setdefault(name, {"unit": name, "active": "inactive", "sub": "", "next_elapse": None,
+                                          "on_calendar": None, "last_elapse": None})
+        record["unit_file"] = str(unit_path)
+        if record.get("on_calendar") is None:
+            record["on_calendar"] = _on_calendar_from_unit(unit_path)
+        try:
+            done = subprocess.run(
+                ["systemctl", "--user", "show", name, "--timestamp=unix", "--property="
+                 "NextElapseUSecRealtime,LastTriggerUSec,UnitFileState,ActiveState,SubState,TimersCalendar"],
+                capture_output=True, text=True, timeout=20, env=env)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if done.returncode != 0:
+            continue
+        seen = dict(line.split("=", 1) for line in done.stdout.splitlines() if "=" in line)
+        record["enabled"] = seen.get("UnitFileState") == "enabled"
+        record["active"] = seen.get("ActiveState") or record.get("active")
+        record["sub"] = seen.get("SubState") or record.get("sub")
+        next_elapse = _unix_seconds(seen.get("NextElapseUSecRealtime"))
+        last_elapse = _unix_seconds(seen.get("LastTriggerUSec"))
+        if next_elapse is not None:
+            record["next_elapse"] = next_elapse
+        if last_elapse is not None:
+            record["last_elapse"] = last_elapse
+    return list(merged.values())
+
+
+def _default_unit_reader(scope: str = "system", *, user_unit_dir: Path | None = None) -> dict:
     """Read one systemd scope's units and timers; any failure is an honest ``ok: False``."""
-    flag = ["--user"] if scope in ("user", "--user") else []
+    user = scope in ("user", "--user")
+    flag = ["--user"] if user else []
+    env = _user_scope_env() if user else None
     try:
         units = subprocess.run(["systemctl", *flag, "list-units", "--all", "--no-legend", "--plain"],
-                               capture_output=True, text=True, timeout=20)
+                               capture_output=True, text=True, timeout=20, env=env)
         timers = subprocess.run(["systemctl", *flag, "list-timers", "--all", "--no-legend", "--plain"],
-                                capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, timeout=20, env=env)
     except (OSError, subprocess.SubprocessError) as error:
         return {"ok": False, "units": [], "timers": [], "error": f"{type(error).__name__}: {error}"}
     if units.returncode != 0 or timers.returncode != 0:
         detail = (units.stderr or timers.stderr or "").strip()[:300]
         return {"ok": False, "units": [], "timers": [], "error": detail or "systemctl failed"}
-    return {"ok": True, "units": _parse_unit_lines(units.stdout), "timers": _parse_timer_lines(timers.stdout)}
+    parsed_timers = _parse_timer_lines(timers.stdout)
+    if user:
+        parsed_timers = _merge_user_wake_units(parsed_timers, user_unit_dir, env)
+    return {"ok": True, "units": _parse_unit_lines(units.stdout), "timers": parsed_timers}
 
 
 def _is_send_driver(unit: str) -> bool:
@@ -383,13 +532,16 @@ def _is_send_driver(unit: str) -> bool:
 
 
 def _is_armed_wake_timer(timer: Mapping[str, Any]) -> bool:
+    """Whether one timer is a still-armed desk wake: active with a real deadline, or enabled and never fired."""
     unit = str(timer.get("unit") or "")
     if not (unit.startswith("desk-wake-") and unit.endswith(".timer")):
         return False
-    active = str(timer.get("active") or "")
-    if active not in ("active", "waiting") and timer.get("enabled") is not True:
-        return False
-    return bool(timer.get("next_elapse") or timer.get("on_calendar"))
+    last_elapse = timer.get("last_elapse")
+    fired = last_elapse is not None and str(last_elapse).strip().lower() not in ("", "0", "0.0", "n/a", "-")
+    if str(timer.get("active") or "") in ("active", "waiting") and (
+            timer.get("next_elapse") is not None or bool(timer.get("on_calendar"))):
+        return True
+    return timer.get("enabled") is True and not fired
 
 
 def _scan_units(unit_reader) -> tuple[list[str], list[dict], list[dict]]:
@@ -410,13 +562,22 @@ def _scan_units(unit_reader) -> tuple[list[str], list[dict], list[dict]]:
             if not isinstance(unit, Mapping):
                 continue
             name = str(unit.get("unit") or "")
-            if not name or name.endswith(".timer"):
+            if not name or (name.startswith("desk-wake-") and name.endswith(".timer")):
                 continue
             if (str(unit.get("active") or "") in ("active", "activating", "reloading")
-                    and _is_send_driver(name) and unit.get("paused") is not True):
+                    and (_is_send_driver(name) or name in SEND_DRIVER_TIMERS)
+                    and unit.get("paused") is not True and name not in blocking):
                 blocking.append(name)
         for timer in observation.get("timers") or []:
-            if isinstance(timer, Mapping) and _is_armed_wake_timer(timer):
+            if not isinstance(timer, Mapping):
+                continue
+            name = str(timer.get("unit") or "")
+            if (name in SEND_DRIVER_TIMERS
+                    and str(timer.get("active") or "") in ("active", "activating", "reloading", "waiting")
+                    and timer.get("paused") is not True):
+                if name not in blocking:
+                    blocking.append(name)
+            elif _is_armed_wake_timer(timer):
                 timers_armed.append(dict(timer))
     return blocking, timers_armed, blockers
 
@@ -448,22 +609,202 @@ def _canonical_launcher() -> str:
                                              origin=Path(__file__).resolve().parents[2] / "oc_room.py"))
 
 
+def _page_room_query(fetch_fn, query_name: str) -> tuple[list[dict], list[dict]]:
+    """Every page of one Program Core query, plus a blocker for each doubt the pages themselves report."""
+    items: list[dict] = []
+    blockers: list[dict] = []
+    cursor = None
+    seen: set[str] = set()
+    while True:
+        page = fetch_fn(limit=1000, cursor=cursor)
+        if not isinstance(page, Mapping) or page.get("ok") is not True or page.get("error"):
+            blockers.append({"kind": "program_core_unreadable", "query": query_name,
+                             "error": page.get("error") if isinstance(page, Mapping) else "malformed page"})
+            break
+        coverage = page.get("coverage")
+        if isinstance(coverage, Mapping):
+            for source, raw_state in coverage.items():
+                state = raw_state.get("state") if isinstance(raw_state, Mapping) else raw_state
+                if (source in ("store", "index", "claude", "opencode", "antigravity") and state != "ok") or (
+                        str(state) in ("silent", "absent", "error", "restore_pending", "restore_marker_corrupt")):
+                    blockers.append({"kind": "program_core_unreadable", "query": query_name,
+                                     "source": str(source), "state": str(state)})
+        items.extend(item for item in (page.get("items") or []) if isinstance(item, Mapping))
+        if not page.get("has_more"):
+            break
+        nxt = page.get("next_cursor")
+        if not nxt or str(nxt) in seen:
+            blockers.append({"kind": "program_core_unreadable", "query": query_name,
+                             "error": "pagination cursor stalled"})
+            break
+        seen.add(str(nxt))
+        cursor = nxt
+    return items, blockers
+
+
+def _default_runtime_inventories(store) -> dict[str, dict]:
+    """The three native runtime inventories from the established read-only adapters; a failure is ``ok: False``."""
+    from ..meta.feeds import FeedUnsupported, HostAntigravity, HostClaude, ServerOpenCode
+
+    def failure(error: Exception) -> dict:
+        return {"ok": False, "live": [], "resumable": [], "error": f"{type(error).__name__}: {error}"}
+
+    inventories: dict[str, dict] = {}
+    try:
+        feed = HostClaude()
+        live: dict[str, dict] = {}
+        resumable: dict[str, dict] = {}
+        since, seen_versions = 0, set()
+        while True:
+            page = feed.changes(since, 200)
+            if not isinstance(page, Mapping):
+                raise ValueError("malformed Claude changes page")
+            for row in page.get("rows") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                card = row.get("card") if isinstance(row.get("card"), Mapping) else row
+                sid = row.get("execution_id") or row.get("id") or card.get("id")
+                if not (isinstance(sid, str) and sid):
+                    continue
+                lifecycle = ((card.get("card1") or {}).get("lifecycle") or {})
+                if (row.get("archived") or card.get("archived") or lifecycle.get("state") == "ended"
+                        or row.get("state") == "ended"):
+                    continue
+                entry = {"session": sid, "id": sid}
+                generation = row.get("generation") if row.get("generation") is not None else card.get("generation")
+                input_id = row.get("last_input_uuid") or card.get("last_input_uuid")
+                if generation is not None:
+                    entry["generation"] = generation
+                if input_id is not None:
+                    entry["input_id"] = input_id
+                if row.get("resident") == 1 or row.get("owner") != "gone":
+                    live.setdefault(sid, entry)
+                else:
+                    resumable.setdefault(sid, entry)
+            version = page.get("version", page.get("since"))
+            if not page.get("has_more"):
+                break
+            if version is None or version in seen_versions:
+                raise ValueError("a Claude changes page reports more rows but no advancing version")
+            seen_versions.add(version)
+            since = int(version)
+        inventories["claude"] = {"ok": True, "live": list(live.values()), "resumable": list(resumable.values())}
+    except Exception as error:  # noqa: BLE001 — an unread runtime inventory is never an empty one
+        inventories["claude"] = failure(error)
+    try:
+        feed_opencode = ServerOpenCode()
+        active = set(feed_opencode.active())
+        live, resumable = [], []
+        token, seen_tokens = None, set()
+        while True:
+            chunk, nxt = feed_opencode.page(token)
+            for item in chunk or []:
+                if not isinstance(item, Mapping):
+                    continue
+                sid = item.get("id")
+                if not (isinstance(sid, str) and sid) or item.get("archived") or item.get("deleted"):
+                    continue
+                entry = {"session": sid, "id": sid, "state": "open" if sid in active else "closed"}
+                (live if sid in active else resumable).append(entry)
+            if not nxt or nxt in seen_tokens:
+                break
+            seen_tokens.add(nxt)
+            token = nxt
+        inventories["opencode"] = {"ok": True, "live": live, "resumable": resumable}
+    except Exception as error:  # noqa: BLE001 — an unread runtime inventory is never an empty one
+        inventories["opencode"] = failure(error)
+    try:
+        feed_antigravity = HostAntigravity()
+        live, resumable = {}, {}
+        since, seen_versions = 0, set()
+        while True:
+            page = feed_antigravity.changes(since, 200)
+            if not isinstance(page, Mapping):
+                raise ValueError("malformed Antigravity changes page")
+            for row in page.get("rows") or []:
+                if not isinstance(row, Mapping):
+                    continue
+                card = row.get("card") if isinstance(row.get("card"), Mapping) else row
+                sid = row.get("execution_id") or row.get("id") or card.get("id")
+                if not (isinstance(sid, str) and sid):
+                    continue
+                lifecycle = ((card.get("card1") or {}).get("lifecycle") or {})
+                if row.get("archived") or lifecycle.get("state") == "ended" or row.get("state") == "ended":
+                    continue
+                entry = {"session": sid, "id": sid}
+                generation = row.get("generation") if row.get("generation") is not None else card.get("generation")
+                input_id = row.get("last_input_uuid") or row.get("input_id") or card.get("last_input_uuid")
+                if generation is not None:
+                    entry["generation"] = generation
+                if input_id is not None:
+                    entry["input_id"] = input_id
+                dormant = (row.get("state") == "closed" or row.get("owner") == "gone"
+                           or lifecycle.get("state") == "closed")
+                (resumable if dormant else live).setdefault(sid, entry)
+            version = page.get("version", page.get("since"))
+            if not page.get("has_more"):
+                break
+            if version is None or version in seen_versions:
+                raise ValueError("an Antigravity changes page reports more rows but no advancing version")
+            seen_versions.add(version)
+            since = int(version)
+        inventories["antigravity"] = {"ok": True, "live": list(live.values()),
+                                      "resumable": list(resumable.values())}
+    except FeedUnsupported as error:
+        inventories["antigravity"] = failure(error)
+    except Exception as error:  # noqa: BLE001 — an unread runtime inventory is never an empty one
+        inventories["antigravity"] = failure(error)
+    return inventories
+
+
 def _reconcile_callers(store, *, target_commit: str | None, caller_witnesses: Mapping[str, Any] | None,
-                       runtime_inventories: Mapping[str, Any] | None) -> tuple[list[dict], dict]:
+                       runtime_inventories: Mapping[str, Any] | None,
+                       clock=time.time) -> tuple[list[dict], dict]:
     from ..room import Room
 
     blockers: list[dict] = []
-    room = Room.over(store)
-    sessions = room.sessions(limit=1000)
-    room.programs(limit=1000)
-    inventories = runtime_inventories if isinstance(runtime_inventories, Mapping) else {}
+    room = Room.over(store, clock=clock)
+    session_items, session_blockers = _page_room_query(room.sessions, "sessions")
+    program_items, program_blockers = _page_room_query(room.programs, "programs")
+    blockers.extend(session_blockers)
+    blockers.extend(program_blockers)
+    core_sessions: set[str] = set()
+    for item in session_items:
+        sid = item.get("id") or item.get("session")
+        if isinstance(sid, str) and sid and str(item.get("state") or "") != "ended":
+            core_sessions.add(sid)
+    for program in program_items:
+        holder = program.get("holder") if isinstance(program.get("holder"), Mapping) else {}
+        held_by = holder.get("session")
+        if isinstance(held_by, str) and held_by and str(holder.get("state") or "") != "ended":
+            core_sessions.add(held_by)
+        for sid in program.get("active_sessions") or []:
+            if isinstance(sid, str) and sid:
+                core_sessions.add(sid)
+        for leg in program.get("open_legs") or []:
+            leg_session = leg.get("session") if isinstance(leg, Mapping) else None
+            if isinstance(leg_session, str) and leg_session and str(leg.get("state") or "") != "ended":
+                core_sessions.add(leg_session)
+    for row in room._standing():
+        sid = row.get("session") if isinstance(row, Mapping) else None
+        if isinstance(sid, str) and sid and row.get("ended_at") is None:
+            core_sessions.add(sid)
+    inventories: Any = _default_runtime_inventories(store) if runtime_inventories is None else runtime_inventories
+    if not isinstance(inventories, Mapping):
+        blockers.append({"kind": "runtime_inventory_missing", "runtime": "all"})
+        inventories = {}
+    for runtime in REQUIRED_RUNTIMES:
+        if runtime not in inventories:
+            blockers.append({"kind": "runtime_inventory_missing", "runtime": runtime})
+        elif not isinstance(inventories[runtime], Mapping) or inventories[runtime].get("ok") is not True:
+            blockers.append({"kind": "runtime_unreadable", "runtime": runtime})
     entries: dict[str, dict] = {}
     for runtime, inventory in inventories.items():
-        if not isinstance(inventory, Mapping):
+        if str(runtime) not in REQUIRED_RUNTIMES and (
+                not isinstance(inventory, Mapping) or inventory.get("ok") is not True):
             blockers.append({"kind": "runtime_unreadable", "runtime": str(runtime)})
             continue
-        if inventory.get("ok") is False:
-            blockers.append({"kind": "runtime_unreadable", "runtime": str(runtime)})
+        if not isinstance(inventory, Mapping) or inventory.get("ok") is not True:
             continue
         for kind in ("live", "resumable"):
             for entry in inventory.get(kind) or []:
@@ -472,16 +813,7 @@ def _reconcile_callers(store, *, target_commit: str | None, caller_witnesses: Ma
                 sid = entry.get("session") or entry.get("id")
                 if isinstance(sid, str) and sid:
                     entries.setdefault(sid, {**dict(entry), "runtime": str(runtime), "inventory_kind": kind})
-    live_sessions = set()
-    for item in (sessions.get("items") if isinstance(sessions, Mapping) else None) or []:
-        if not isinstance(item, Mapping):
-            continue
-        sid = item.get("id") or item.get("session")
-        if not (isinstance(sid, str) and sid):
-            continue
-        if str(item.get("state") or "") in ("open", "starting", "live", "running"):
-            live_sessions.add(sid)
-    caller_ids = sorted(set(entries) | live_sessions)
+    caller_ids = sorted(set(entries) | core_sessions)
     canonical = _canonical_launcher()
     witnesses = caller_witnesses if isinstance(caller_witnesses, Mapping) else {}
     untransitioned: list[dict] = []
@@ -503,8 +835,11 @@ def _witness_problem(witness, canonical: str, entry: Mapping[str, Any] | None) -
     if entry is not None:
         for field in ("generation", "input_id"):
             expected, actual = entry.get(field), witness.get(field)
-            if expected is not None and actual is not None and str(expected) != str(actual):
-                return f"{field} does not match the runtime inventory"
+            if expected is not None:
+                if actual is None or (isinstance(actual, str) and not actual.strip()):
+                    return f"{field} is missing from caller witness"
+                if str(expected) != str(actual):
+                    return f"{field} does not match the runtime inventory"
         children = entry.get("children") or []
         if children:
             quiescent = witness.get("quiescent_at", -1)
@@ -523,6 +858,71 @@ def _is_ancestor(commit: str, loaded: str) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
+
+
+def _is_attested_replacement_keeper(record: Mapping[str, Any], *, target_commit: str | None,
+                                    residents: Mapping[str, Any],
+                                    resident_blockers: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether one sender process is the attested ``oc-engine.service`` keeper at or beyond ``target_commit``.
+
+    It must be the ``oc_engine.py`` keeper and nothing else sender-shaped, either from a runtime-store path at or
+    beyond the target commit or, when its argv carries no commit, the very process the resident record names. An older
+    commit, an unattested process, or a blocked resident never qualifies."""
+    if not (isinstance(target_commit, str) and target_commit.strip()):
+        return False
+    if "oc-engine.service" in {str(blocker.get("resident") or "") for blocker in resident_blockers}:
+        return False
+    resident = residents.get("oc-engine.service")
+    if not isinstance(resident, Mapping):
+        return False
+    pieces = [str(value) for value in (record.get("argv") or ())]
+    pieces.append(str(record.get("comm") or ""))
+    pieces.append(str(record.get("exe") or ""))
+    pieces.append(str(record.get("maps") or ""))
+    joined = "\n".join(pieces)
+    if "oc_engine.py" not in joined:
+        return False
+    for marker in SENDER_MARKERS:
+        if marker in ("oc_engine.py", "oc.sh"):
+            continue
+        if marker in joined:
+            return False
+    import published_source
+
+    cmd_commit = published_source.commit_from_cmdline(record.get("argv") or ())
+    if cmd_commit:
+        return str(cmd_commit) == str(target_commit) or _is_ancestor(str(target_commit), str(cmd_commit))
+    res_pid = resident.get("main_pid") if resident.get("main_pid") is not None else resident.get("pid")
+    try:
+        if res_pid is None or int(res_pid) != int(record.get("pid", -1)):
+            return False
+        if (resident.get("start_ticks") is not None
+                and int(resident["start_ticks"]) != int(record.get("start_ticks", -1))):
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _exec_start_launcher(unit_path: Path) -> str | None:
+    """The launcher token of one installed unit's ``ExecStart=`` line, or None when it has no canonical launcher."""
+    try:
+        text_value = Path(unit_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text_value.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("ExecStart="):
+            continue
+        try:
+            tokens = shlex.split(stripped.split("=", 1)[1])
+        except ValueError:
+            return None
+        for token in tokens:
+            if token.endswith("/scripts/oc.sh") or token == "scripts/oc.sh":
+                return token
+        return None
+    return None
 
 
 def _attest_residents(resident_reader, target_commit: str | None) -> tuple[dict, list[dict]]:
@@ -545,26 +945,22 @@ def _attest_residents(resident_reader, target_commit: str | None) -> tuple[dict,
             if str(loaded) != str(target_commit) and not _is_ancestor(str(target_commit), str(loaded)):
                 blockers.append({"kind": "resident_behind_commit", "resident": name,
                                  "loaded": str(loaded), "target": str(target_commit)})
-    for name, record in residents.items():
-        if not (str(name).startswith("oc-mail-") and str(name).endswith(".service")):
-            continue
-        if not isinstance(record, Mapping):
-            blockers.append({"kind": "mail_service_unattested", "resident": name})
-            continue
-        if record.get("installed") is not True:
+    for name in REQUIRED_MAIL_SERVICES:
+        record = residents.get(name)
+        if not isinstance(record, Mapping) or record.get("installed") is not True:
             blockers.append({"kind": "mail_service_missing", "resident": name})
             continue
         launcher = record.get("launcher")
-        if launcher is not None and str(launcher) != canonical:
-            blockers.append({"kind": "mail_service_launcher", "resident": name})
+        if not (isinstance(launcher, str) and launcher.strip()) or str(launcher) != canonical:
+            blockers.append({"kind": "mail_service_launcher", "resident": name, "launcher": launcher})
     return residents, blockers
 
 
-def _default_resident_reader(store) -> dict[str, dict]:
+def _default_resident_reader(store, *, systemd_unit_dir: Path | None = None) -> dict[str, dict]:
     """Best-effort read-only loaded-source records for the resident Python senders; absence blocks when a target is set."""
     residents: dict[str, dict] = {}
     try:
-        rows = store.read("SELECT steps FROM engine_heartbeat WHERE id = 1")
+        rows = store.read("SELECT pid, steps FROM engine_heartbeat WHERE id = 1")
     except sqlite3.OperationalError:
         rows = []
     if rows:
@@ -574,7 +970,17 @@ def _default_resident_reader(store) -> dict[str, dict]:
             steps = {}
         source = steps.get("source") if isinstance(steps, Mapping) else None
         commit = source.get("commit") if isinstance(source, Mapping) else None
-        residents["oc-engine.service"] = {"loaded_commit": commit, "commit": commit, "installed": True}
+        record: dict[str, Any] = {"loaded_commit": commit, "commit": commit, "installed": True}
+        main_pid = rows[0]["pid"]
+        try:
+            from oc_engine import unit_state
+            main_pid = unit_state("oc-engine.service").get("main_pid") or main_pid
+        except Exception:  # noqa: BLE001 — an unreadable unit is absent, never guessed
+            pass
+        if main_pid is not None:
+            record["main_pid"] = int(main_pid)
+            record["pid"] = int(main_pid)
+        residents["oc-engine.service"] = record
     try:
         from claude_headless.client import Client, SOCKET_PATH
         sock = Path(os.environ.get("OC_CLAUDE_HOST_SOCKET", SOCKET_PATH))
@@ -595,10 +1001,20 @@ def _default_resident_reader(store) -> dict[str, dict]:
         source = payload.get("companion_source") if isinstance(payload.get("companion_source"), Mapping) else {}
         commit = source.get("commit")
         residents["manager_app"] = {"loaded_commit": commit, "commit": commit, "installed": True}
-    template_dir = REPO_ROOT / "scripts" / "systemd"
-    for runtime in ("claude", "opencode", "antigravity"):
-        name = f"oc-mail-{runtime}.service"
-        residents[name] = {"installed": (template_dir / name).is_file()}
+    unit_dir = Path(systemd_unit_dir) if systemd_unit_dir is not None else SYSTEMD_UNIT_DIR
+    for name in REQUIRED_MAIL_SERVICES:
+        unit_path = unit_dir / name
+        file_present = unit_path.is_file()
+        installed = file_present
+        if systemd_unit_dir is None:
+            try:
+                from oc_engine import unit_state
+                installed = bool(file_present and unit_state(name).get("installed") is True)
+            except Exception:  # noqa: BLE001 — an unread unit state is never an installed one
+                installed = file_present
+        residents[name] = {"installed": bool(installed),
+                           "launcher": _exec_start_launcher(unit_path) if file_present else None,
+                           "unit_path": str(unit_path)}
     return residents
 
 
@@ -629,7 +1045,7 @@ def _pending_blockers(store) -> list[dict]:
 #   id=msg@run_cutover_census,
 #   slice_labels=opc-mail,opc-data-map,
 #   kind=ast,
-#   comment=Read-only W2-C closed census: zero descriptor-table reads, primary process identity only (an unreadable primary field blocks), a private one-time WSL witness table for the two systemd identities and root/kernel daemons (never a descendant or an interpreter), both systemd scopes, Program Core plus the three runtime inventories and caller witnesses, resident loaded-source attestation, and the pending non-sb engine_once gate, all bound into one deterministic sha256 so the flip names the exact snapshot it closed.,
+#   comment=Read-only W2-C closed census: zero descriptor-table reads, primary process identity only (an unreadable primary field blocks), a private one-time WSL witness table for the two systemd identities and root/kernel daemons (never a descendant or an interpreter), both systemd scopes with an active Engine send-driver timer or service blocking, Program Core paged in full (sessions and programs, dormant closed callers included, degraded coverage or an unreadable page blocking) plus the default read-only three-runtime inventories and caller witnesses that must carry any generation/input_id the inventory supplies, resident loaded-source attestation including the attested replacement keeper at or beyond the target commit and every installed oc-mail unit's ExecStart launcher, and the pending non-sb engine_once gate, all bound into one deterministic sha256 so the flip names the exact snapshot it closed.,
 # ]
 def run_cutover_census(store, *, state_dir: Path | None = None, proc_root: Path | None = None,
                        target_commit: str | None = None, caller_witnesses: Mapping[str, Any] | None = None,
@@ -638,15 +1054,17 @@ def run_cutover_census(store, *, state_dir: Path | None = None, proc_root: Path 
     """Read-only closed census of every pre-cutover sender, unit, caller, resident and pending intent."""
     captured_at = float(clock())
     root = Path(proc_root) if proc_root is not None else DEFAULT_PROC_ROOT
-    proc_blocking, proc_unknown, proc_witnessed = _scan_processes(root, os.getuid())
     unit_reader_fn = unit_reader if unit_reader is not None else _default_unit_reader
     units_blocking, timers_armed, unit_blockers = _scan_units(unit_reader_fn)
     residents, resident_blockers = _attest_residents(
         resident_reader if resident_reader is not None else (lambda: _default_resident_reader(store)),
         target_commit)
+    proc_blocking, proc_unknown, proc_witnessed = _scan_processes(
+        root, os.getuid(), target_commit=target_commit, residents=residents,
+        resident_blockers=resident_blockers)
     callers_untransitioned, caller_blockers = _reconcile_callers(
         store, target_commit=target_commit, caller_witnesses=caller_witnesses,
-        runtime_inventories=runtime_inventories)
+        runtime_inventories=runtime_inventories, clock=clock)
     engine_once_blocking = _pending_blockers(store)
     blockers = [*unit_blockers, *resident_blockers, *caller_blockers]
     ok = not (blockers or proc_blocking or proc_unknown or units_blocking or callers_untransitioned
@@ -764,6 +1182,14 @@ def _read_ledger(strands_dir: Path) -> dict | None:
     for job, entry in entries.items():
         if not isinstance(entry, dict):
             raise CutoverBlocked(f"malformed strands ledger: {path}: entry {job} is not an object")
+        session = entry.get("session")
+        if not (isinstance(session, str) and session):
+            raise CutoverBlocked(f"strands ledger entry {job} has no session")
+        try:
+            _seconds(entry.get("at"))
+            _seconds(entry.get("noted"))
+        except (TypeError, ValueError):
+            raise CutoverBlocked(f"strands ledger entry {job} has no usable at/noted clock") from None
         wake = entry.get("wake")
         wake_object = wakes.get(wake) if isinstance(wake, str) else None
         pending = entry.get("status") in ("found", "pending") or (
@@ -777,6 +1203,29 @@ def _read_ledger(strands_dir: Path) -> dict | None:
         if not str(wake_object.get("text") or ""):
             raise CutoverBlocked(f"strands ledger wake {wake} for entry {job} has no text")
     return {"path": path, "entries": entries, "wakes": wakes}
+
+
+def _validate_cohort_inputs(ask_entries: Sequence[dict], desk_wakes_dir: Path, armed: Sequence[dict],
+                            *, user_unit_dir: Path | None = None) -> list[dict]:
+    """Validate every open ask and still-armed wake read-only before the first write; returns the resolved wakes."""
+    for item in ask_entries:
+        path, entry = item["path"], item["entry"]
+        mid, sid = entry.get("mid"), entry.get("sid")
+        if _ask_answered(entry) or not (isinstance(mid, str) and mid and isinstance(sid, str) and sid):
+            continue
+        if entry.get("sent_at") is not None:
+            try:
+                number = float(entry["sent_at"])
+            except (TypeError, ValueError):
+                raise CutoverBlocked(f"ask {path} carries no usable sent_at") from None
+            if isinstance(entry["sent_at"], bool) or not math.isfinite(number):
+                raise CutoverBlocked(f"ask {path} carries no usable sent_at")
+        else:
+            try:
+                path.stat().st_mtime
+            except OSError:
+                raise CutoverBlocked(f"ask {path} carries no usable sent_at") from None
+    return [_resolve_wake_entry(timer, desk_wakes_dir, user_unit_dir=user_unit_dir) for timer in armed]
 
 
 # ---------------------------------------------------------------------------- cohort reads and inserts
@@ -796,13 +1245,19 @@ def _insert_message(tx, values: dict) -> tuple[sqlite3.Row, bool]:
 
 
 def _insert_attempt(tx, message_id: int, *, native_message_id: str, session: str, adapter: str,
-                    write_started_at: float | None, taken_at: float, body_sha: str) -> dict | None:
+                    write_started_at: float | None, taken_at: float, body_sha: str,
+                    next_look_at: float | None = None, unknown_since: float | None = None) -> dict | None:
+    look_at = float(next_look_at) if next_look_at is not None else float(taken_at)
+    unk_since = float(unknown_since) if unknown_since is not None else float(
+        write_started_at if write_started_at is not None else taken_at)
     tx.execute(
         "INSERT INTO msg_attempts(message, n, state, requested_by, worker_boot_id, worker_pid, "
         "worker_start_ticks, worker_unit, taken_at, session, adapter, native_message_id, body_sha, "
-        "write_started_at) VALUES (?,1,'uncertain','cutover','legacy',0,0,'cutover',?,?,?,?,?,?) "
+        "write_started_at, next_look_at, unknown_since) "
+        "VALUES (?,1,'uncertain','cutover','legacy',0,0,'cutover',?,?,?,?,?,?,?,?) "
         "ON CONFLICT(message, n) DO NOTHING",
-        (message_id, taken_at, session, adapter, native_message_id, body_sha, write_started_at))
+        (message_id, taken_at, session, adapter, native_message_id, body_sha, write_started_at,
+         look_at, unk_since))
     found = tx.execute("SELECT * FROM msg_attempts WHERE message = ? AND n = 1", (message_id,)).fetchone()
     return dict(found) if found is not None else None
 
@@ -821,8 +1276,12 @@ def _adapter_of(session: str | None, backend: str | None = None) -> str:
 
 
 def _seconds(value) -> float:
-    """A ledger clock in integer milliseconds or plain seconds, as seconds."""
+    """A ledger clock in integer milliseconds or plain seconds, as finite seconds."""
+    if value is None or isinstance(value, bool):
+        raise ValueError("no usable clock")
     number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("no usable clock")
     return number / 1000.0 if number > 1e11 else number
 
 
@@ -901,6 +1360,34 @@ def _group_uncertain(group: Sequence[tuple[str, dict, dict]]) -> bool:
     return any(entry.get("status") == "pending" for _, entry, _ in group) or bool(wake_object.get("sent"))
 
 
+def _merge_sent_metadata(tx, ruling_id: str, voice_label: Any, receipt_text: Any) -> None:
+    """Preserve a delivery's voice label and receipt in ``desk_ruling_bodies.extra_json['sent']`` for ``Desk._hydrate``."""
+    if voice_label is None and receipt_text is None:
+        return
+    found = tx.execute("SELECT extra_json FROM desk_ruling_bodies WHERE ruling_id = ?", (ruling_id,)).fetchone()
+    if found is None:
+        return
+    try:
+        extra = json.loads(found["extra_json"] or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
+    sent = extra.get("sent") if isinstance(extra.get("sent"), dict) else {}
+    changed = False
+    if voice_label is not None and sent.get("label") is None:
+        sent["label"] = str(voice_label)
+        changed = True
+    if receipt_text is not None and sent.get("receipt") is None:
+        sent["receipt"] = str(receipt_text)
+        changed = True
+    if not changed:
+        return
+    extra["sent"] = sent
+    tx.execute("UPDATE desk_ruling_bodies SET extra_json = ? WHERE ruling_id = ?",
+               (json.dumps(extra, sort_keys=True, separators=(",", ":")), ruling_id))
+
+
 def _import_desk_deliveries(store, clock: float) -> dict:
     """Cohort 1: every Desk delivery into msg_messages, its attempt and the desk_rulings mirror."""
     from ..desk import delivery_valid, message_key, mirror_mail, project_delivery_state
@@ -920,8 +1407,8 @@ def _import_desk_deliveries(store, clock: float) -> dict:
             state = str(row["state"])
             legacy_imported = int(row["legacy_imported"] or 0)
             created_at = float(row["created_at_ms"]) / 1000.0
-            settled_at = (float(row["settled_at_ms"]) / 1000.0
-                          if row["settled_at_ms"] is not None else None)
+            settled_ms = row["settled_at_ms"] if row["settled_at_ms"] is not None else row["updated_at_ms"]
+            settled_at = float(settled_ms) / 1000.0 if settled_ms is not None else None
             dispatched_message_id = row["dispatched_message_id"]
             dispatched_session = row["dispatched_session"]
             write_started = (float(row["dispatched_at_ms"] or row["updated_at_ms"]) / 1000.0
@@ -987,7 +1474,8 @@ def _import_desk_deliveries(store, clock: float) -> dict:
                     session=str(dispatched_session or ""), adapter=_adapter_of(dispatched_session,
                                                                                row["dispatched_backend"]),
                     write_started_at=write_started, taken_at=write_started or created_at,
-                    body_sha=values["body_sha"])
+                    body_sha=values["body_sha"], next_look_at=clock,
+                    unknown_since=write_started if write_started is not None else created_at)
                 if attempt_row is not None:
                     attempts += 1
             if ruling_id is not None:
@@ -997,6 +1485,7 @@ def _import_desk_deliveries(store, clock: float) -> dict:
                 if current is not None and (inserted or current["delivery_state"] != projected):
                     mirror_mail(tx, message, attempt_row)
                     mirrored += 1
+                _merge_sent_metadata(tx, str(ruling_id), row["voice_label"], row["receipt_text"])
     return {"imported": imported, "mirrored": mirrored, "attempts": attempts}
 
 
@@ -1053,34 +1542,135 @@ def _program_from_text(text: str) -> str | None:
     return match.group(0) if match else None
 
 
-def _import_desk_wakes(store, desk_wakes_dir: Path, armed: Sequence[dict], clock: float) -> tuple[dict, list[str]]:
+_WAKE_FLAGS_WITHOUT_VALUE = frozenset({"--queue", "--asks", "--record", "--rules"})
+_WAKE_FLAGS_WITH_VALUE = frozenset({"--file", "--under", "--desk", "--max", "--sender", "--program"})
+_WAKE_SEPARATORS = frozenset({"&&", "||", ";", "|"})
+
+
+def _normalize_wake_target(token: str) -> tuple[str, str | None]:
+    """One ``steer``/``send`` target token as ``(recipient, program handle)``."""
+    text_value = str(token).strip().strip("\"'")
+    if re.fullmatch(r"\[ap:[A-Z0-9]{4,}\]", text_value):
+        return f"program:{text_value}", text_value
+    if text_value.startswith("program:"):
+        return text_value, _program_from_text(text_value)
+    return text_value, None
+
+
+def _wake_target_from_script(script_text: str) -> tuple[str, str | None] | None:
+    """The target a desk wake's executable ``steer``/``send`` line names, never prose from a ``#`` comment."""
+    for line in (script_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            tokens = stripped.split()
+        for index, token in enumerate(tokens):
+            if token == "send":
+                for position in range(index + 1, len(tokens)):
+                    candidate = tokens[position]
+                    if candidate in _WAKE_SEPARATORS:
+                        break
+                    if candidate == "--to" and position + 1 < len(tokens):
+                        return _normalize_wake_target(tokens[position + 1])
+                continue
+            if token != "steer":
+                continue
+            position = index + 1
+            while position < len(tokens):
+                candidate = tokens[position]
+                if candidate in _WAKE_SEPARATORS:
+                    break
+                if candidate in _WAKE_FLAGS_WITHOUT_VALUE:
+                    position += 1
+                    continue
+                if candidate in _WAKE_FLAGS_WITH_VALUE:
+                    position += 2
+                    continue
+                if candidate.startswith("-"):
+                    position += 1
+                    continue
+                return _normalize_wake_target(candidate)
+    return None
+
+
+def _resolve_wake_entry(timer: Mapping[str, Any], desk_wakes_dir: Path, *,
+                        user_unit_dir: Path | None = None) -> dict:
+    """One armed desk wake resolved to its real target and deadline, or a loud refusal (the clock is never one)."""
+    unit = str(timer.get("unit") or "")
+    stem = _wake_stem(timer)
+    if not stem:
+        raise CutoverBlocked(f"armed desk wake {unit or '?'} has no unit stem")
+    body_path = desk_wakes_dir / f"{stem}.txt"
+    script_path = Path(str(timer.get("script") or (desk_wakes_dir / f"{stem}.sh")))
+    script_text = ""
+    if script_path.exists():
+        try:
+            script_text = script_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            script_text = ""
+    body = None
+    if body_path.exists():
+        try:
+            body = body_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            body = None
+    if not body:
+        body = script_text or f"desk-wake {stem}"
+    recipient = program = None
+    resolved_target = _wake_target_from_script(script_text)
+    if resolved_target is not None:
+        recipient, program = resolved_target
+    if recipient is None:
+        named = timer.get("program") or timer.get("recipient")
+        if isinstance(named, str) and named.strip():
+            recipient, program = _normalize_wake_target(named)
+    if recipient is None:
+        core = re.match(r"^([A-Z0-9]{6})(?:-|$)", stem)
+        if core is not None:
+            recipient, program = f"program:[ap:{core.group(1)}]", f"[ap:{core.group(1)}]"
+    if recipient is None:
+        ap = _program_from_text(body)
+        if ap is not None:
+            recipient, program = f"program:{ap}", ap
+    if recipient is None:
+        raise CutoverBlocked(f"armed desk wake {unit} has no resolvable target")
+    deadline = _parse_on_calendar(timer.get("next_elapse"))
+    if deadline is None:
+        deadline = _parse_on_calendar(timer.get("on_calendar"))
+    if deadline is None:
+        unit_path = Path(str(timer["unit_file"])) if timer.get("unit_file") else (
+            _user_unit_paths(user_unit_dir) / unit)
+        deadline = _parse_on_calendar(_on_calendar_from_unit(unit_path))
+    if deadline is None:
+        raise CutoverBlocked(f"armed desk wake {unit} has no parseable schedule")
+    return {"unit": unit, "stem": stem, "script": str(script_path), "body": body,
+            "body_sha": _sha256_text(body), "recipient": recipient, "program": program,
+            "deadline": float(deadline)}
+
+
+def _import_desk_wakes(store, desk_wakes_dir: Path, armed: Sequence[dict], clock: float,
+                       *, wakes: Sequence[Mapping[str, Any]] | None = None) -> tuple[dict, list[str]]:
     """Cohort 3: still-armed desk wakes into pending wake messages; armed units recorded, nothing disabled here."""
-    imported = 0
+    specs = list(wakes) if wakes is not None else [
+        _resolve_wake_entry(timer, desk_wakes_dir) for timer in armed]
     elapsed = _elapsed_wakes(desk_wakes_dir, list(armed))
     units = [str(timer.get("unit")) for timer in armed if timer.get("unit")]
+    imported = 0
     with store.write("msg") as tx:
-        for timer in armed:
-            unit = str(timer.get("unit") or "")
-            stem = _wake_stem(timer)
+        for spec in specs:
+            stem = str(spec.get("stem") or "")
             if not stem:
                 continue
-            body_path = desk_wakes_dir / f"{stem}.txt"
-            script_path = Path(str(timer.get("script") or (desk_wakes_dir / f"{stem}.sh")))
-            body = None
-            if body_path.exists():
-                body = body_path.read_text(encoding="utf-8", errors="replace")
-            elif script_path.exists():
-                body = script_path.read_text(encoding="utf-8", errors="replace")
-            if not body:
-                body = f"desk-wake {stem}"
-            program = timer.get("program") or _program_from_text(body)
-            not_before = float(timer["next_elapse"]) if timer.get("next_elapse") else clock
+            not_before = float(spec["deadline"])
             values = {
                 "key": f"legacy:desk-wake:{stem}", "kind": "wake", "when": "now", "state": "pending",
                 "legacy": 0, "not_before": not_before, "due_at": not_before,
-                "recipient": f"program:{program}", "program": program, "sender": "desk",
+                "recipient": spec["recipient"], "program": spec["program"], "sender": "desk",
                 "authority": "desk", "sender_actor": "desk", "sender_class": "system",
-                "author_kind": "system_notice", "body": body, "body_sha": _sha256_text(body),
+                "author_kind": "system_notice", "body": spec["body"], "body_sha": spec["body_sha"],
                 "created_at": clock,
             }
             _, inserted = _insert_message(tx, values)
@@ -1176,7 +1766,8 @@ def _import_strands(store, ledger: Mapping[str, Any], clock: float, warnings: li
                 noted = _seconds(group[0][1].get("noted"))
                 if _insert_attempt(tx, int(message_row["id"]), native_message_id=wake_id, session=session,
                                    adapter="opencode", write_started_at=noted, taken_at=noted,
-                                   body_sha=values["body_sha"]) is not None:
+                                   body_sha=values["body_sha"], next_look_at=clock,
+                                   unknown_since=noted) is not None:
                     attempts += 1
         for job, entry in entries.items():
             wake_object = wakes.get(entry.get("wake"))
@@ -1241,17 +1832,53 @@ def _desk_cutover_state(store) -> tuple[int, str] | None:
     return _counter_pair(store, "desk_counters", "cutover_state")
 
 
+_CENSUS_BLOCKER_LISTS = ("blockers", "proc_blocking", "proc_unknown", "units_blocking",
+                         "callers_untransitioned", "engine_once_blocking")
+
+
+def _report_field(report, name):
+    if isinstance(report, Mapping):
+        return report.get(name)
+    return getattr(report, name, None)
+
+
+def _validate_closed_report(report) -> None:
+    """One supplied census report: closed, hashed, and empty in every list of doubt."""
+    if _report_field(report, "ok") is not True:
+        raise CutoverBlocked("the supplied cutover census is not closed: resolve every blocker and re-run it")
+    census_sha = _report_field(report, "census_sha256")
+    if not (isinstance(census_sha, str) and census_sha):
+        raise CutoverBlocked("the supplied cutover census carries no census_sha256")
+    for name in _CENSUS_BLOCKER_LISTS:
+        if _report_field(report, name):
+            raise CutoverBlocked(f"the supplied cutover census still carries {name}: re-run it under the lock")
+
+
 def _enforce_gates(store, *, state_dir, proc_root, target_commit, census_report, caller_witnesses,
                    opencode_proof, guard_receipt, unit_reader, resident_reader, runtime_inventories,
                    clock) -> tuple[str, float | None]:
     """Every pre-flip gate, read-only; raises CutoverBlocked before anything is written."""
+    if not (isinstance(target_commit, str) and target_commit.strip()):
+        raise CutoverBlocked("target_commit is required for mail-import-cutover --apply")
     desk_state = _desk_cutover_state(store)
     if desk_state != (1, "live"):
         raise CutoverBlocked(f"desk_counters.cutover_state is {desk_state or 'missing'}, not (1, 'live')")
     if not (isinstance(opencode_proof, Mapping) and opencode_proof.get("passed") is True):
         raise CutoverBlocked("the deployed OpenCode once-per-id proof receipt is missing or not passed")
+    version = opencode_proof.get("deployed_version") or opencode_proof.get("version")
+    if not (isinstance(version, str) and version.strip()):
+        raise CutoverBlocked("the OpenCode once-per-id proof names no deployed version")
+    captured = opencode_proof.get("captured_at") if opencode_proof.get("captured_at") is not None \
+        else opencode_proof.get("timestamp")
+    if captured is None or (isinstance(captured, str) and not captured.strip()):
+        raise CutoverBlocked("the OpenCode once-per-id proof carries no captured_at")
+    receipt = opencode_proof.get("receipt")
+    if not (isinstance(receipt, str) and receipt.strip()):
+        raise CutoverBlocked("the OpenCode once-per-id proof carries no receipt")
     if not (isinstance(guard_receipt, Mapping) and guard_receipt.get("passed") is True):
         raise CutoverBlocked("the static guard receipt is missing or not passed")
+    if census_report is not None:
+        _validate_closed_report(census_report)
     if census_report is None:
         report = run_cutover_census(store, state_dir=state_dir, proc_root=proc_root,
                                     target_commit=target_commit, caller_witnesses=caller_witnesses,
@@ -1316,7 +1943,7 @@ def _retire_ledger(paths: Mapping[str, Path], warnings: list[str]) -> list[str]:
 #   id=msg@import_and_flip,
 #   slice_labels=opc-mail,opc-data-map,
 #   kind=ast,
-#   comment=The one-time W2-C importer and flip: read-only gates first (Desk live, OpenCode proof, guard receipt, closed census, pending engine_once), then the strand→inbox→SQLite lock order, the five idempotent legacy cohorts (desk deliveries with the exact state/legacy/why mapping and the Desk mirror, open asks with records and no Workflowy I/O, still-armed wakes recorded but never disabled before the commit, untaken digest lines, the live {version, entries, wakes} Strand ledger in ms→s), one atomic trusted drop of the three retired tables with cutover_state=(1,'live'), and only after that commit the desk-wake timer disablement and the ledger retirement.,
+#   comment=The one-time W2-C importer and flip: every input validated read-only before the first write (ledger session/at/noted, open-ask sent_at, armed wake target and real schedule) and every pre-flip gate enforced (target commit named, Desk live, OpenCode proof with its deployed version/captured_at/receipt, guard receipt, closed census with an empty list of doubt, pending engine_once), then the strand→inbox→SQLite lock order, a fresh live census under those locks whose sha256 the flip binds to, the five idempotent legacy cohorts (desk deliveries with the exact state/legacy/why mapping, the Desk mirror, the updated_at settlement fallback and the preserved voice label and receipt in the ruling's extra_json, open asks with records and no Workflowy I/O, still-armed wakes at their real deadline with the steer target read from their own script and never disabled before the commit, untaken digest lines, the live {version, entries, wakes} Strand ledger in ms→s with every uncertain attempt scheduled for look-only recovery), one atomic trusted drop of the three retired tables with cutover_state=(1,'live'), and only after that commit the desk-wake timer disablement and the ledger retirement.,
 # ]
 def import_and_flip(store, *, dry_run: bool = True, state_dir: Path | None = None,
                     ask_dir: Path | None = None, strands_dir: Path | None = None,
@@ -1360,8 +1987,16 @@ def import_and_flip(store, *, dry_run: bool = True, state_dir: Path | None = Non
         census_report=census_report, caller_witnesses=caller_witnesses, opencode_proof=opencode_proof,
         guard_receipt=guard_receipt, unit_reader=unit_reader, resident_reader=resident_reader,
         runtime_inventories=runtime_inventories, clock=clock)
+    wake_specs = _validate_cohort_inputs(ask_entries, paths["desk_wakes_dir"], armed)
     with _cutover_locks(paths):
         from ..desk import schema as desk_schema
+        live_report = run_cutover_census(
+            store, state_dir=state_dir, proc_root=proc_root, target_commit=target_commit,
+            caller_witnesses=caller_witnesses, unit_reader=unit_reader, resident_reader=resident_reader,
+            runtime_inventories=runtime_inventories, clock=clock)
+        if not live_report.ok:
+            raise CutoverBlocked("live cutover census under lock is not closed; reopen census")
+        census_sha = live_report.census_sha256
         desk_schema.ensure(store)
         with store.write("msg") as tx:
             tx.execute("INSERT INTO msg_counters(key, value, text_value, updated_at) VALUES "
@@ -1371,7 +2006,8 @@ def import_and_flip(store, *, dry_run: bool = True, state_dir: Path | None = Non
         cohorts: dict[str, dict] = {}
         cohorts["desk_deliveries"] = _import_desk_deliveries(store, now)
         cohorts["asks"] = _import_asks(store, ask_entries)
-        cohorts["desk_wakes"], wake_units = _import_desk_wakes(store, paths["desk_wakes_dir"], armed, now)
+        cohorts["desk_wakes"], wake_units = _import_desk_wakes(
+            store, paths["desk_wakes_dir"], armed, now, wakes=wake_specs)
         timers_to_disable = wake_units or timers_to_disable
         cohorts["sb_digest"] = _import_sb_digest(store, now)
         if ledger is None:

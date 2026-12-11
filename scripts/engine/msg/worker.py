@@ -28,6 +28,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import sqlite3
 import time
 from typing import Any, Iterator
 
@@ -112,11 +113,28 @@ def _next_backoff_s(attempt: Mapping[str, Any], now: float) -> float:
     return LOOK_BACKOFF_S[-1]
 
 
+def _tx_cutover_in_progress(tx: Tx) -> bool:
+    """Whether a W2-C cutover import is in progress, read inside the caller's own transaction."""
+    try:
+        rows = tx.execute(
+            "SELECT key, value, text_value FROM msg_counters WHERE key IN ('cutover_state', 'cutover_phase')"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return False
+    by_key = {str(row["key"]): (int(row["value"]), str(row["text_value"] or "")) for row in rows}
+    if by_key.get("cutover_state") == (1, "live"):
+        return False
+    phase = by_key.get("cutover_phase")
+    if phase is None:
+        return False
+    return phase[0] not in (0, 4) or phase[1] not in ("pre_cutover", "live")
+
+
 # @beacon[
 #   id=msg@MailWorker,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, a scheduled wait's wake fenced by the program's card flock taken before the write mark and re-read under it (a cleared wait is withdrawn unstamped), the write mark in a fresh BEGIN IMMEDIATE that re-resolves the live holder and re-verifies every precondition including the custodied message version and an ask's unanswered state, typed busy/refusal settlement with per-(session, when) busy-skip, keyset-paged due rows so foreign, unheld or busy rows never hide a deliverable one, every Desk row's withdrawal, delivery, uncertainty and consumption change mirrored in the same literal ("msg","desk") outcome transaction, and look-only uncertainty recovery that re-takes an OpenCode id only where the backend proves once-per-id, in one transaction with its fresh write mark already stamped; its constructor applies the Seats read-path schemas outside every transaction first, so the write mark and the retake resolve the holder inside BEGIN IMMEDIATE without a widening seats write.,
+#   comment=One runtime's delivery worker: bounded take/deliver/look over the mailbox, custody before any native call, any closed-holder resume strictly before the accepted write mark, a scheduled wait's wake fenced by the program's card flock taken before the write mark and re-read under it (a cleared wait is withdrawn unstamped), the write mark in a fresh BEGIN IMMEDIATE that re-resolves the live holder and re-verifies every precondition including the custodied message version and an ask's unanswered state, typed busy/refusal settlement with per-(session, when) busy-skip, keyset-paged due rows so foreign, unheld or busy rows never hide a deliverable one, every Desk row's withdrawal, delivery, uncertainty and consumption change mirrored in the same literal ("msg","desk") outcome transaction, and look-only uncertainty recovery that re-takes an OpenCode id only where the backend proves once-per-id, in one transaction with its fresh write mark already stamped, every entry point fenced with zero mutations and zero native calls while a W2-C cutover import is in progress, and a pre-populated msg_messages.native_message_id reused by the first take rather than reminted; its constructor applies the Seats read-path schemas outside every transaction first, so the write mark and the retake resolve the holder inside BEGIN IMMEDIATE without a widening seats write.,
 # ]
 class MailWorker:
     """Drain one runtime's mailbox: eligible takes, accepted write marks, prepared sends and look-only recovery."""
@@ -265,7 +283,7 @@ class MailWorker:
     #   id=msg@MailWorker.take,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Commit custody for one eligible pending row: keyset-page the due rows in bounded batches so unheld, busy or other-runtime rows never hide a deliverable one, resolve and pin each first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before, compose the exact body, mint the native id and CAS pending->delivering plus one sending attempt with write_started_at NULL and the taken message version recorded.,
+    #   comment=Commit custody for one eligible pending row: keyset-page the due rows in bounded batches so unheld, busy or other-runtime rows never hide a deliverable one, resolve and pin each first, skip non-LIVE rows into their typed waiting states (LANDED/SEALED return to sender), then in one BEGIN IMMEDIATE re-read message and version, assert at most one sending attempt for the session, re-check not_before, compose the exact body, reuse a pre-populated msg_messages.native_message_id on the first take (else mint one), and CAS pending->delivering plus one sending attempt with write_started_at NULL and the taken message version recorded; a cutover import in progress returns None before any write, outside and inside BEGIN IMMEDIATE.,
     # ]
     def take(self, now: float | None = None, busy_skip: set[tuple[str, str]] | None = None,
              *, seen: set[int] | None = None) -> dict | None:
@@ -275,6 +293,8 @@ class MailWorker:
         exhausted, or ``TAKE_PAGES`` pages were examined; ``seen`` (one ``run_once`` pass's examined set) keeps a row
         that was already skipped in this pass from being resolved again."""
         ts = float(self.clock()) if now is None else float(now)
+        if self.mail.cutover_in_progress():
+            return None
         skip = busy_skip if busy_skip is not None else self._busy_skip
         examined = seen if seen is not None else set()
         after: tuple[int, float, int] | None = None
@@ -310,6 +330,8 @@ class MailWorker:
                 target_leg = resolved.leg_id
                 scope, tenure = _delivered_scope_and_tenure(resolved, self.mail.meta)
                 with self.store.write("msg") as tx:
+                    if _tx_cutover_in_progress(tx):
+                        return None
                     cur = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (row["id"],)).fetchone()
                     if cur is None or cur["state"] != "pending" or cur["version"] != row["version"]:
                         continue
@@ -325,10 +347,14 @@ class MailWorker:
                         continue
                     composed_body, body_sha, carried_note_ids = self._compose_body(
                         tx, dict(cur), resolved, redirect_header if is_redirect else None, ts)
-                    native_id = self.door.mint_id(target_session)
                     next_n = int(tx.execute(
                         "SELECT COALESCE(MAX(n), 0) + 1 FROM msg_attempts WHERE message = ?",
                         (cur["id"],)).fetchone()[0])
+                    pinned_id = cur["native_message_id"]
+                    if next_n == 1 and isinstance(pinned_id, str) and pinned_id.strip():
+                        native_id = pinned_id
+                    else:
+                        native_id = self.door.mint_id(target_session)
                     changed = tx.execute(
                         "UPDATE msg_messages SET state = 'delivering', waiting_for = NULL, version = version + 1 "
                         "WHERE id = ? AND state = 'pending' AND version = ?",
@@ -470,12 +496,14 @@ class MailWorker:
     #   id=msg@MailWorker.deliver,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-resolves the live holder INSIDE it — so a handover committed just before it abandons with zero sends — and re-verifies witness, message delivering state, the custodied message version, an ask's unanswered state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip (a same-id retake instead stays look-only uncertain), an invalid Desk identity withdraws and mirrors, and anything else becomes look-only uncertain with its Desk mirror in that same transaction.,
+    #   comment=Deliver one custodied attempt: any closed-holder resume runs first with zero transaction held and write_started_at still NULL; a scheduled wait's wake then takes the program's card flock, re-reads its JSON under it and withdraws a cleared wait with the mark never stamped; a fresh BEGIN IMMEDIATE re-resolves the live holder INSIDE it — so a handover committed just before it abandons with zero sends — and re-verifies witness, message delivering state, the custodied message version, an ask's unanswered state, not_before, holder/tenure/(target_session, target_leg)/intended_* and the redirect hold before CAS-stamping write_started_at, and only then does Door.send_prepared run outside every transaction and every flock; failure abandons the unsent attempt, admission records delivered (a Desk row mirroring in the same literal ("msg","desk") transaction), a typed refusal returns the row to pending with the busy-skip (a same-id retake instead stays look-only uncertain), an invalid Desk identity withdraws and mirrors, and anything else becomes look-only uncertain with its Desk mirror in that same transaction, while a cutover import in progress is fenced with zero sends both before the resume and inside Step B before the write mark is stamped.,
     # ]
     def deliver(self, attempt_row: Mapping[str, Any], now: float | None = None, *,
                 busy_skip: set[tuple[str, str]] | None = None) -> dict:
         """Deliver one attempt: pre-mark resume, accepted write mark, prepared send, outcome CAS."""
         ts = float(self.clock()) if now is None else float(now)
+        if self.mail.cutover_in_progress():
+            return {"outcome": "fenced", "reason": "cutover_in_progress"}
         skip = busy_skip if busy_skip is not None else self._busy_skip
         attempt_rows = self.store.read("SELECT * FROM msg_attempts WHERE id = ?", (attempt_row["id"],))
         msg_rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (attempt_row["message"],))
@@ -545,6 +573,8 @@ class MailWorker:
 
         use_desk = self.mail.desk_mirror is not None and str(msg["key"]).startswith("desk:")
         with _wait_fence() as wait_still_active, self._outcome_tx(use_desk) as tx:
+            if _tx_cutover_in_progress(tx):
+                return {"outcome": "fenced", "reason": "cutover_in_progress"}
             cur_a = tx.execute("SELECT * FROM msg_attempts WHERE id = ?", (attempt["id"],)).fetchone()
             cur_m = tx.execute("SELECT * FROM msg_messages WHERE id = ?", (msg["id"],)).fetchone()
             if (cur_a is None or cur_a["state"] != "sending"
@@ -767,11 +797,13 @@ class MailWorker:
     #   id=msg@MailWorker.look,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended, a Desk row mirroring both its first delivery and any later consumption change in the same literal ("msg","desk") transaction; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, re-verifying the live holder, tenure and leg INSIDE one BEGIN IMMEDIATE and stamping the fresh write mark in that same transaction; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end.,
+    #   comment=Read the native record of one exact message id outside every transaction: a found admission settles the message and clears the look on consumed or ended, a Desk row mirroring both its first delivery and any later consumption change in the same literal ("msg","desk") transaction; an absent record re-takes the SAME id only on an OpenCode backend that proves once-per-id, with legacy 0, re-verifying the live holder, tenure and leg INSIDE one BEGIN IMMEDIATE and stamping the fresh write mark in that same transaction; Claude and Neon stay look-only under the backoff schedule, with one idempotent unresolved-uncertainty notice after a day or on end, and a cutover import in progress fenced with zero native reads or writes.,
     # ]
     def look(self, attempt_row: Mapping[str, Any], now: float | None = None) -> dict:
         """Reconcile one attempt's native record; never resend Claude/Neon on absent evidence."""
         ts = float(self.clock()) if now is None else float(now)
+        if self.mail.cutover_in_progress():
+            return {"outcome": "fenced", "reason": "cutover_in_progress"}
         attempt_rows = self.store.read("SELECT * FROM msg_attempts WHERE id = ?", (attempt_row["id"],))
         msg_rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (attempt_row["message"],))
         if not attempt_rows or not msg_rows:
@@ -922,6 +954,9 @@ class MailWorker:
     def run_once(self, now: float | None = None) -> dict:
         """One bounded pass: due looks, then eligible takes/deliveries sharing one busy-skip set."""
         ts = float(self.clock()) if now is None else float(now)
+        if self.mail.cutover_in_progress():
+            return {"runtime": self.runtime, "looked": 0, "taken": 0, "delivered": 0, "refused": 0,
+                    "uncertain": 0, "abandoned": 0, "fenced": "cutover_in_progress"}
         busy_skip: set[tuple[str, str]] = set()
         looked = 0
         for row in self.store.read(
