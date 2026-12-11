@@ -197,7 +197,7 @@ class _PieceSlot:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-host-callers,opc-desk-delivery,opc-mail,
 #   kind=ast,
-#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, and the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only). Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Expose both capture-context legs without a lock.,
+#   comment=Run serial passes on a five-second target cadence: check the process-loaded delivery table, settle retained Switchboard sb: intents only (the Door message seam and its digest hook are retired at W2-C), ingest four Meta feeds, admit holds, advance durable closes, Switchboard, standing duties, the durable mailbox (Mail.step: bounded index reads, ZERO native I/O, detached runtime worker launches only), and the allocator's quiet-system reconcile (Allocator.reconcile_step from local SQLite only, right after Mail). Compose the mailbox with its Desk delivery-validity predicate and its Desk and Seats mirrors through runtime getattr (A1) and inject it into Seats and the Switchboard. Inject Door and the real Room authority envelope into Close; native transports run off-pass and only terminating generations hold slots. Standing coverage uses index-only holder liveness. Recovery and seat starts stay detached, as do Desk offers reconciled by batch.reconcile_offers. Retention and hourly pieces run round-robin with bounded indexed deletes, stepped Meta writes, and stepped mail:retention. Heartbeats retain errors until settled. Workflowy and Claude host calls keep separate PassDeadline legs and waiting budgets. Expose both capture-context legs without a lock.,
 # ]
 class Keeper:
     """One keeper over one store. ``world`` (tests) passes each step its doubles: ``ready() → None | why``,
@@ -210,6 +210,11 @@ class Keeper:
         self.deadline = float(deadline)
         self.workflowy_total = float(workflowy_total)
         self.store = store
+        if isinstance(store, Store) and not getattr(store, "read_only", False):
+            # Writer-only initialization: the 17 alloc_* tables exist before the keeper's first pass reads them;
+            # on an existing W1-F2 database imported_w6_at stays NULL until the one-time import commits.
+            from .alloc import Allocator
+            Allocator(store).ensure_schema()
         self.seats = seats if seats is not None else Seats(store)
         self.world = dict(world or {})
         # Meta reads the Switchboard's watches only through these two, so it never names an sb_* table (§9).
@@ -289,6 +294,7 @@ class Keeper:
                                                                 recover_=recover and not detached,
                                                                 world=seats_world))
             self._step(report, "mail", lambda: self._mail_step(now))
+            self._step(report, "alloc", lambda: self._alloc_step(now))
             if not self.ready and self.waiting:
                 report["steps"].setdefault("recovery", []).append(f"recovery waits: {self.waiting}")
             if self._housekeeping_due(now):
@@ -414,6 +420,52 @@ class Keeper:
             did.append("launched " + ", ".join(str(r) for r in launched))
         return {"did": did, "errors": []}
 
+    # @beacon[
+    #   id=engine@Keeper._alloc_step,
+    #   slice_labels=opc-engine,opc-allocator,
+    #   kind=ast,
+    #   comment=One allocator reconcile inside a keeper pass: read only local indexed SQLite (sealed programs from meta_programs, card resumes when a local card table exists, mailbox states for pending steer messages), hand them to Allocator.reconcile_step, and return no line when all four counts are zero so a quiet pass keeps its exact step list. Zero Workflowy HTTP, zero subprocesses.,
+    # ]
+    def _alloc_step(self, now: float) -> list:
+        """Advance the allocator's quiet-system states from local SQLite only; [] when nothing moved."""
+        from .alloc import Allocator
+        sealed = set()
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_programs'"):
+            try:
+                for row in self.store.read("SELECT core FROM meta_programs WHERE status='sealed'"):
+                    core = str(row["core"] or "").strip()
+                    if core:
+                        sealed.add(core if core.upper().startswith("[AP:") else f"[ap:{core.upper()}]")
+            except Exception:  # noqa: BLE001 — an unreadable index means no program is called sealed here
+                sealed = set()
+        resumes = {}
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta_cards'"):
+            try:
+                for row in self.store.read("SELECT program, MAX(resumed_at) AS resumed_at FROM meta_cards "
+                                           "WHERE resumed_at IS NOT NULL GROUP BY program"):
+                    if row["program"]:
+                        resumes[row["program"]] = row["resumed_at"]
+            except Exception:  # noqa: BLE001 — no readable resume stamps: resume holds wait for the next pass
+                resumes = {}
+        mail_states = {}
+        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'") and \
+                self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alloc_actuations'"):
+            try:
+                ids = [row["message_id"] for row in self.store.read(
+                    "SELECT DISTINCT message_id FROM alloc_actuations WHERE message_id IS NOT NULL")]
+                if ids:
+                    marks = ",".join("?" for _ in ids)
+                    for row in self.store.read(f"SELECT id, state FROM msg_messages WHERE id IN ({marks})",
+                                               tuple(ids)):
+                        mail_states[int(row["id"])] = row["state"]
+            except Exception:  # noqa: BLE001 — mail states are re-read next pass
+                mail_states = {}
+        summary = Allocator(self.store).reconcile_step(now, sealed_programs=sealed, card_resumes=resumes,
+                                                       mail_states=mail_states)
+        if not any(summary.values()):
+            return []
+        return [f"{key.replace('_', ' ')} {count}" for key, count in summary.items() if count]
+
     def _is_ready(self, now: float) -> bool:
         """Before the first recovery: OpenCode, the Claude host and a Workflowy tab answer (asked every 30 s)."""
         if self.ready:
@@ -506,6 +558,7 @@ class Keeper:
                            f"journal event(s) older than {JOURNAL_DAYS} days"),
             _RetentionSlot("mail:retention", lambda now, after: self.mail.prune_step(now, after),
                            "settled mail message(s)"),
+            _RetentionSlot("alloc:retention", lambda now, after: self._alloc_prune(now, after), "allocator"),
         ]
         for role in self.seats.queue_roles():
             slots.append(_PieceSlot(f"seats:queue:{role}", lambda now, r=role: self.seats.prune_queue(r, now)))
@@ -520,6 +573,26 @@ class Keeper:
 
     def _housekeeping_due(self, now: float) -> bool:
         return any(slot.ready(now) for slot in self._hk_slots)
+
+    def _alloc_prune(self, now: float, after=None):
+        """One allocator retention step; eligible artifact files are reclaimed by ONE detached launcher, never here."""
+        from .alloc import Allocator
+        result = Allocator(self.store).prune_step(now, after=after, limit=50)
+        try:
+            eligible = self.store.read("SELECT 1 FROM alloc_artifacts WHERE reclaim_eligible=1 LIMIT 1")
+        except Exception:  # noqa: BLE001 — the prune itself already reported; eligibility is a courtesy trigger
+            eligible = []
+        if eligible:
+            try:
+                from published_source import stable_entry
+                launcher = stable_entry("scripts/oc.sh", origin=__file__)
+                subprocess.Popen(["/bin/bash", str(launcher), "room", "allocator", "reclaim-artifacts",
+                                  "--limit", "32", "--budget-s", "10"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except Exception:  # noqa: BLE001 — a launcher that will not start never fails the retention step
+                pass
+        return result
 
     def _prune_recoveries_step(self, now: float, after=None) -> RetentionStep:
         return self.seats.prune_recoveries_step(now, after=after)
@@ -554,7 +627,7 @@ class Keeper:
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each of the four retention tables (seats_recoveries, meta_sessions, engine_once, engine_events) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each retention table (seats_recoveries, meta_sessions, engine_once, engine_events, mail:retention and alloc:retention) deletes a bounded set, sleeping an hour after a zero-delete cycle; alloc:retention is pure SQLite and only marks artifact rows, then starts at most ONE detached `oc.sh room allocator reclaim-artifacts` child (start_new_session=True) when any is reclaim-eligible, never unlinking in the pass. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, and stepped Meta kinds-and-carriers each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""

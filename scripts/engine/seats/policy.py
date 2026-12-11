@@ -18,8 +18,8 @@ What a caller learns:
   addressed to Dan (``for-dan``) or an RTM halt (``rtm-halt``); None for free text, which the inbox's disposition
   classes (``hold``, ``urgent``, ``done``) with the program's class.
 - ``window()``: the batch window, in seconds.
-- ``program_class(program, *, store)``: ``waited on`` (the Manager's mark), else ``critical`` (its status-page entry,
-  [ap:153CP4]), else None.
+- ``program_class(program, *, store)``: ``waited on`` (the Manager's mark), else ``critical`` (its typed allocator
+  queue entry, read through ``Room.allocator_queue``), else None.
 - The mark: ``wait_on(store, program, by=)``, ``clear(store, program, by=)``, ``waits(store)``, ``waited_on``; a
   finish the ring sends at once clears it (``oc_inbox_agent.ring``).
 - ``render()``: the table in words, as the inbox's job page carries it (``oc.sh standing delivery``).
@@ -27,8 +27,8 @@ What a caller learns:
 What it hides: the file and its checks (an unknown key, kind, sender, program class or class refuses to load, loudly),
 read once per process (the code that parses the table is the code that runs it: a changed table takes effect when the
 process that reads it starts, the keeper at its restart, a command at once), the first-match order, how a program's
-class is read (the mark in ``seats_waits``; the status page through ``oc_posture.parse_queue``, read at most every five
-minutes per process, and never under test), and the allocator's headline grammar.
+class is read (the mark in ``seats_waits``; the typed allocator queue through ``Room.allocator_queue`` over read-only
+SQLite, read at most every five minutes per process, and never under test), and the allocator's headline grammar.
 """
 from __future__ import annotations
 
@@ -279,10 +279,16 @@ def program_class(program: str | None, *, store=None) -> str | None:
 _CRITICAL: dict = {"at": None, "cores": None}
 
 
+# @beacon[
+#   id=engine-seats@critical_programs,
+#   slice_labels=opc-engine,opc-allocator,
+#   kind=ast,
+#   comment=The AP cores of the typed allocator queue's critical entries, read through Room.allocator_queue over one read-only SQLite snapshot at most every five minutes per process; any unreadable or unimported allocator storage means nobody is critical until the next read (their messages ride the batch, never silence) or under test (OC_STATUS_PAGE=off). Zero Workflowy HTTP.,
+# ]
 def critical_programs(*, now: float | None = None) -> frozenset[str] | None:
-    """The AP cores of the status page's ``class: critical`` entries ([ap:153CP4], read by oc_posture's one parser), at
-    most every five minutes per process; None when the page cannot be read (no program is then critical: its messages
-    ride the batch, never silence) or under test (``OC_STATUS_PAGE=off``)."""
+    """The AP cores of the allocator queue's ``class: critical`` entries through read-only SQLite, at most every five
+    minutes per process; None when storage cannot be read (no program is then critical: its messages ride the batch,
+    never silence) or under test (``OC_STATUS_PAGE=off``)."""
     if os.environ.get(STATUS_PAGE_ENV) == "off":
         return None
     now = time.time() if now is None else now
@@ -290,11 +296,16 @@ def critical_programs(*, now: float | None = None) -> frozenset[str] | None:
     if last is not None and now - last < (CRITICAL_TTL if _CRITICAL["cores"] is not None else CRITICAL_RETRY):
         return _CRITICAL["cores"]
     try:
-        import asyncio
-        import oc_posture
-        note = asyncio.run(asyncio.wait_for(oc_posture._read_page(oc_posture.QUEUE_PAGE), 30))
-        cores = frozenset(c for e in oc_posture.parse_queue(note)["entries"]
-                          if e.get("class") == CRITICAL and (c := _core(e.get("program"))))
+        from engine.room import Room
+        room = Room.open()
+        try:
+            answer = room.allocator_queue(class_name=CRITICAL)
+        finally:
+            room.store.close()
+        if not answer.get("ok") or answer.get("error"):
+            raise RuntimeError((answer.get("error") or {}).get("message") or "unknown coverage")
+        cores = frozenset(core for row in answer.get("items") or ()
+                          if (core := _core(row.get("program"))))
     except Exception:  # noqa: BLE001 — unreadable: nobody is critical until the next read
         cores = None
     _CRITICAL.update(at=now, cores=cores)

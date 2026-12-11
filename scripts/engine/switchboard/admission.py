@@ -1,37 +1,27 @@
-"""Commitment admission through the existing queue, bands and SQLite-backed allocator policy.
+"""Commitment admission through the typed allocator queue, holds, ladders and SQLite-backed policy.
 
-The shared posture reader supplies closures and typed line policy without a Workflowy closure read.
-Unknown authority fails; helper rung selection remains with step_down and actual execution with observe.
+The queue, the active hold and the ladder roles come from read-only ``Room.allocator_*`` snapshots; closures and the
+program's typed line cap keep coming from the shared posture reader. Unknown authority fails; helper rung selection
+remains with step_down and actual execution with observe. ``read_bands`` and ``_running`` stay exactly as they were:
+they are this unit's honest external observations, not allocator storage.
 """
 from __future__ import annotations
 
-READ_SECONDS = 20.0   # one Workflowy read outside a keeper pass (the status page, the program's root); inside one the
-                      # pass's own deadline bounds it, never this shorter one (the keeper's is 25 s)
-
-
-def _note(handle: str) -> str:
-    """One note (the status page; the program's root, for its policy): bounded by READ_SECONDS outside a keeper pass;
-    inside one, the same read under the pass's own deadline, because
-    READ_SECONDS is shorter than the pass's and would turn a Workflowy that does not answer into a doubt that fails the
-    commitment, where the pass decides nothing."""
-    from oc_common import Workflowy, run_bounded
-    from workflowy_invocation import current_pass_deadline
-
-    async def read():
-        async with Workflowy(lightweight=True) as wf:
-            return (await wf.read_note(handle))[1]
-    if current_pass_deadline() is None:
-        return run_bounded(read, READ_SECONDS)
-    import asyncio
-    return asyncio.run(read())
-
 
 def _lines(program: str, closure) -> tuple[int, list]:
-    """Typed Room policy decides the cap; the ladder supplies only role words, not program authority."""
+    """Typed Room policy decides the cap; the resolved ladder supplies only role words, not program authority."""
     from oc_allocator_compile import LANGUAGE
-    from oc_seat_posture import read_ladders
-    ladders, _ = read_ladders()
-    roles = [r for r, ladder in ((ladders or {}).get("roles") or {}).items() if ladder == "implementers"]
+    from engine.room import Room
+    room = Room.open()
+    try:
+        answer = room.allocator_ladders(overlay_scope=None, resolved=True)
+    finally:
+        room.store.close()
+    if not answer.get("ok") or answer.get("error"):
+        raise RuntimeError("the allocator ladders are unreadable: "
+                           + str((answer.get("error") or {}).get("message") or "unknown coverage"))
+    roles = [role for role, ladder in ((answer.get("data") or {}).get("roles") or {}).items()
+             if ladder == "implementers"]
     return (closure.lines_cap if closure.lines_cap is not None else LANGUAGE["defaults"]["max_lines"]), roles
 
 
@@ -53,26 +43,45 @@ def _running(program: str, roles: list) -> int:
     return int((counting["programs"].get(program) or {}).get("observed_lines") or 0)
 
 
+def _queue_and_hold(program: str) -> tuple[dict | None, dict | None]:
+    """The program's queue entry and its first active hold, from one read-only Room over the live store."""
+    from engine.alloc import canonical_program
+    from engine.room import Room
+    key = canonical_program(program)
+    room = Room.open()
+    try:
+        queue = room.allocator_queue(program=key)
+        holds = room.allocator_holds(program=key, active_only=True)
+    finally:
+        room.store.close()
+    if not queue.get("ok") or queue.get("error"):
+        raise RuntimeError((queue.get("error") or {}).get("message") or "unknown coverage")
+    if not holds.get("ok") or holds.get("error"):
+        raise RuntimeError((holds.get("error") or {}).get("message") or "unknown coverage")
+    entry = next((row for row in queue.get("items") or () if row.get("program") == key), None)
+    hold = (holds.get("items") or [None])[0]
+    return entry, hold
+
+
 # @beacon[
 #   id=engine-sb@admission,
-#   slice_labels=opc-engine,
+#   slice_labels=opc-engine,opc-allocator,
 #   kind=ast,
-#   comment=Read commitment admission through SQLite-backed closure and line policy plus existing queue and band readers. Unknown authority fails without a keeper Workflowy closure read; helper selection still delegates to the launcher's shared step_down.,
+#   comment=Read commitment admission through SQLite-backed closure and line policy plus the typed allocator queue, active holds and resolved ladders from read-only Room snapshots. Unknown authority fails without a keeper Workflowy read; helper selection still delegates to the launcher's shared step_down, and read_bands/_running stay unchanged external observations.,
 # ]
 def read(commitment: dict) -> tuple[bool, str]:
     """(ok, what it read) for one commitment (its ``program`` and ``agent``); any unreadable fact fails, named, the
     program's recorded allocator line included. A helper commitment reads the same by-room or closed-family rung its
     start will choose, naming a move; an explicit --model is not an ordinary by-room request."""
     program, agent = commitment.get("program"), commitment.get("agent")
-    from oc_posture import QUEUE_PAGE, parse_queue
     from oc_seat_posture import DEEPSEEK_POOLS, call_families, closed_families, family_of, read_bands, seat_model
     from oc_view_research import company_facing
     try:
-        entry = next((e for e in parse_queue(_note(QUEUE_PAGE))["entries"] if e["program"] == program), None)
+        entry, hold = _queue_and_hold(program)
     except Exception as error:  # noqa: BLE001 — doubt fails
-        return False, f"the allocator's status page could not be read ({' '.join(str(error).split())[:120]})"
-    if entry and entry.get("held"):
-        return False, f"the allocator holds {program}: {entry.get('hold') or 'no reason written'}"
+        return False, f"the allocator's queue could not be read ({' '.join(str(error).split())[:120]})"
+    if hold:
+        return False, f"the allocator holds {program}: {hold.get('reason_text') or 'no reason written'}"
     try:
         closure = closed_families(program)
     except Exception as error:
@@ -103,7 +112,8 @@ def read(commitment: dict) -> tuple[bool, str]:
         try:
             rung = _step_down(agent, model, closure.families, program, bands=bands)
         except Exception as error:  # noqa: BLE001 — doubt fails
-            return False, f"{named or agent}, and the helpers ladder could not be read ({' '.join(str(error).split())[:120]})"
+            return False, (f"{named or agent}, and the helpers ladder could not be read "
+                           f"({' '.join(str(error).split())[:120]})")
         if rung is None:
             return False, f"{named or agent}, and no rung of the helpers ladder is on an open family: no helper seat to start"
         if rung.agent != agent:
@@ -135,12 +145,21 @@ def _helper(commitment: dict) -> bool:
 
 
 def _step_down(agent: str | None, model: str | None, closed: set, program: str | None, *, bands=None):
-    """The launcher's shared helper rung with the admission's one band reading and the company-facing ladder.
+    """The launcher's shared helper rung with the admission's one band reading and the resolved global ladders.
     None when no rung is open; raises when the ladder cannot be read."""
-    from oc_seat_posture import call_families, read_ladders, step_down
+    from oc_seat_posture import call_families, step_down
     from oc_view_research import company_facing
-    ladders, source = read_ladders()
-    if not ladders:
-        raise RuntimeError(f"{source} is unreadable")
-    return step_down(agent or "", closed, ladders, call_families(), model=model,
-                     company_facing=company_facing(program), bands=bands)
+    from engine.room import Room
+    room = Room.open()
+    try:
+        answer = room.allocator_ladders(overlay_scope=None, resolved=True)
+    finally:
+        room.store.close()
+    if not answer.get("ok") or answer.get("error"):
+        raise RuntimeError("the allocator ladders are unreadable")
+    data = answer.get("data") or {}
+    if not data.get("ladders"):
+        raise RuntimeError("the allocator ladders are unreadable")
+    return step_down(agent or "", closed, data["ladders"], call_families(), model=model,
+                     company_facing=company_facing(program), bands=bands,
+                     cash_routes=frozenset(data.get("cash_routes") or ()))

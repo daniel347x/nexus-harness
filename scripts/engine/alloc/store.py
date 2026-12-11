@@ -1401,6 +1401,12 @@ class Allocator:
             for cell in cells or ():
                 data = cell.to_row() if isinstance(cell, PriceCell) else dict(cell)
                 data.setdefault("run_id", run_id)
+                if not data.get("cell_id"):
+                    # A supplied cell may omit its opaque id; derive the same deterministic SHA-256 prefix over its
+                    # natural key that §6.1 names, so every stored cell is identifiable and lossless.
+                    natural = [run_id, data.get("program"), data.get("ladder"), data.get("role"),
+                               data.get("agent"), data.get("account"), data.get("window_id")]
+                    data["cell_id"] = hashlib.sha256(_dump(natural).encode("utf-8")).hexdigest()[:32]
                 _insert_row(tx, "alloc_price_cells", data)
             tx.event("alloc.price_run_recorded", at=at, subject=run_id, module="alloc")
         return run

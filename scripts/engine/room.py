@@ -10,7 +10,9 @@ import copy
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import wraps
+import hashlib
 import json
+from pathlib import Path
 import sqlite3
 import time
 
@@ -729,6 +731,335 @@ class Room:
                                   stale=[f"allocator: {error}"], error=("unknown_coverage", str(error)))
             answer["ok"] = False
             return answer
+
+    # ------------------------------------------------------------------ allocator extended reads
+
+    def _allocator_extended(self) -> None:
+        """Admit the 15-table generation inside the caller's own snapshot; a doubt is a typed failure, never an empty read."""
+        from .alloc import CoverageError, present_extended
+        if not present_extended(self.store):
+            raise CoverageError("allocator extended tables are not present")
+        rows = self.store.read("SELECT imported_w6_at FROM alloc_look_state WHERE scope='*'")
+        if not rows or rows[0]["imported_w6_at"] is None:
+            raise CoverageError("w6_cutover_import_required")
+
+    @staticmethod
+    def _alloc_json(row) -> dict:
+        """One raw row with its bounded whole-row JSON columns decoded in Python; zero SQL JSON selection."""
+        from .alloc import CoverageError
+        data = dict(row)
+        for key in ("start_cmd_json", "window_ledger_json", "demand_exposure_json", "roles_json",
+                    "acting_on_json", "spend_seen_json", "login_stands_json", "closed_families_json",
+                    "credit_at_change_json", "line_credit_at_change_json", "detail_json"):
+            if isinstance(data.get(key), str):
+                try:
+                    data[key.removesuffix("_json")] = json.loads(data[key])
+                except (TypeError, ValueError) as error:
+                    raise CoverageError(f"invalid allocator row: {key}: {error}") from error
+        return data
+
+    @staticmethod
+    def _where(parts) -> tuple[str, tuple]:
+        """Assemble WHERE clauses: a None value omits its clause, a False value adds a bare predicate with no argument."""
+        clauses, args = [], []
+        for clause, value, *extra in parts:
+            if value is None:
+                continue
+            clauses.append(clause)
+            if value is not False:
+                args.append(value)
+                args.extend(extra)
+        return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(args)
+
+    # @beacon[
+    #   id=engine-room@allocator_queue,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Read the typed program queue from one read-only WAL snapshot: filters by canonical program and exact class, hides removed rows unless asked, orders by sort_order then queue_key, and decodes the bounded JSON ledgers in Python. Extended storage absent or not yet imported fails closed with CoverageError; an ordinary empty queue is a successful empty answer.,
+    # ]
+    def allocator_queue(self, *, program: str | None = None, class_name: str | None = None,
+                        include_removed: bool = False) -> dict:
+        """List the typed queue; a missing row and an empty table are ordinary successes, never coverage failures."""
+        from .alloc import canonical_program
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((
+                ("program=?", canonical_program(program) if program is not None else None),
+                ("state!='removed'", False if not include_removed else None),
+                ("class=?", str(class_name) if class_name is not None else None),
+            ))
+            rows = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_queue" + where + " ORDER BY sort_order, queue_key", args)]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    # @beacon[
+    #   id=engine-room@allocator_holds,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Read program holds from one read-only WAL snapshot, enriched in the same snapshot with each hold's normalized [ap:CORE] blockers; active holds only unless asked. Absent extended storage fails closed, an empty hold set is a successful empty answer.,
+    # ]
+    def allocator_holds(self, *, program: str | None = None, active_only: bool = True) -> dict:
+        """List holds with their normalized blockers, all inside one snapshot."""
+        from .alloc import canonical_program
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((
+                ("program=?", canonical_program(program) if program is not None else None),
+                ("state='active'", False if not active_only else None),
+            ))
+            rows = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_holds" + where + " ORDER BY held_at DESC, hold_id", args)]
+            blockers: dict[str, list[str]] = {}
+            for row in self.store.read("SELECT hold_id, blocker_program FROM alloc_hold_blockers"):
+                blockers.setdefault(row["hold_id"], []).append(row["blocker_program"])
+        rows = [{**row, "blockers": blockers.get(row["hold_id"], [])} for row in rows]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    def allocator_spikes(self, *, active_only: bool = False, family: str | None = None) -> dict:
+        """List spikes with their explicit programs and families; an empty family set means every family."""
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((("state IN ('pending','late','started')", False if active_only else None),))
+            spikes = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_spikes" + where + " ORDER BY starts_at, spike_id", args)]
+            programs: dict[str, list[str]] = {}
+            families: dict[str, list[str]] = {}
+            for row in self.store.read("SELECT spike_id, program FROM alloc_spike_programs"):
+                programs.setdefault(row["spike_id"], []).append(row["program"])
+            for row in self.store.read("SELECT spike_id, family FROM alloc_spike_families"):
+                families.setdefault(row["spike_id"], []).append(row["family"])
+        rows = [{**spike, "programs": programs.get(spike["spike_id"], []),
+                 "families": families.get(spike["spike_id"], [])} for spike in spikes]
+        if family is not None:
+            rows = [spike for spike in rows if not spike["families"] or family in spike["families"]]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    # @beacon[
+    #   id=engine-room@allocator_ladders,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Read ladders from one read-only WAL snapshot: raw scoped ladders with their ordered rungs, or the resolved caller-scoped view per §6.2 #4 — overlay_scope None composes program over global only and never applies boom, a crunch overlay replaces only preferred/acceptable/last_resort while preserving company_facing, roles, no_chinese and cash routes, and effective cash excludes cash_route_ok rungs only while the global dollar budget is closed.,
+    # ]
+    def allocator_ladders(self, *, program: str | None = None, overlay_scope: str | None = None,
+                         resolved: bool = False) -> dict:
+        """Raw or resolved ladders; resolution never applies an overlay the caller did not name."""
+        from .alloc import canonical_program
+        prog = canonical_program(program) if program is not None else None
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            ladders = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_ladders ORDER BY ladder_id")]
+            rungs = [dict(r) for r in self.store.read(
+                "SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal")]
+            budget_rows = self.store.read("SELECT openrouter_dollars_a_day FROM alloc_look_state WHERE scope='*'")
+        if not resolved:
+            selected = [row for row in ladders if prog is None or (
+                row["scope_kind"] == "program" and row["scope_key"] == prog)]
+            ids = {row["ladder_id"] for row in selected}
+            items = [{**row, "rungs": [rung for rung in rungs if rung["ladder_id"] == row["ladder_id"]]}
+                     for row in selected]
+            return self._answer(items=items, data={"count": len(items), "items": items}, coverage={"allocator": "ok"})
+        budget = budget_rows[0]["openrouter_dollars_a_day"] if budget_rows else None
+        cash_open = budget is None or (isinstance(budget, (int, float)) and not isinstance(budget, bool)
+                                       and budget > 0)
+        tiers = ("preferred", "acceptable", "last_resort", "company_facing")
+        empty = {"preferred": [], "acceptable": [], "last_resort": [], "company_facing": []}
+        views: dict[str, dict] = {}
+        cash_routes: set[str] = set()
+        for scope in (("global", "*"), ("crunch_overlay", overlay_scope), ("program", prog)):
+            kind, key = scope
+            if key is None:
+                continue
+            for row in ladders:
+                if row["scope_kind"] != kind or row["scope_key"] != key or not row["enabled"]:
+                    continue
+                name = row["ladder_name"]
+                entry = views.setdefault(name, {"ladder_name": name, "roles": [], "no_chinese": 0,
+                                                **{tier: [] for tier in tiers}})
+                found = {tier: [] for tier in tiers}
+                for rung in rungs:
+                    if rung["ladder_id"] != row["ladder_id"]:
+                        continue
+                    if rung["cash_route_ok"] and not cash_open:
+                        continue
+                    if rung["cash_route_ok"]:
+                        cash_routes.add(rung["agent"])
+                    found.setdefault(rung["tier"], []).append(rung["agent"])
+                if kind == "crunch_overlay":
+                    for tier in ("preferred", "acceptable", "last_resort"):
+                        entry[tier] = found[tier]
+                    if found["company_facing"]:
+                        entry["company_facing"] = found["company_facing"]
+                else:
+                    entry.update({"roles": list(row.get("roles") or []),
+                                  "no_chinese": int(row["no_chinese"]), **found})
+        roles: dict[str, str] = {}
+        for name, entry in views.items():
+            for role in entry["roles"]:
+                roles.setdefault(role, name)
+        items = list(views.values())
+        return self._answer(items=items, data={"ladders": views, "roles": roles, "items": items,
+                                                "no_chinese": int(any(entry["no_chinese"]
+                                                                      for entry in views.values())),
+                                                "cash_routes": sorted(cash_routes)},
+                            coverage={"allocator": "ok"})
+
+    def allocator_directives(self, *, program: str | None = None, look_id: str | None = None,
+                             disposition: str | None = None, limit: int = 20) -> dict:
+        """List directive revisions with their normalized seat rungs, newest first."""
+        from .alloc import canonical_program
+        _limit(limit)
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((
+                ("program=?", canonical_program(program) if program is not None else None),
+                ("look_id=?", look_id), ("disposition=?", disposition),
+            ))
+            rows = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_directives" + where + " ORDER BY created_at DESC LIMIT ?",
+                (*args, limit))]
+            seats: dict[str, list[dict]] = {}
+            for row in self.store.read("SELECT * FROM alloc_directive_seats "
+                                       "ORDER BY directive_id, rank_order"):
+                seats.setdefault(row["directive_id"], []).append(dict(row))
+        rows = [{**row, "seats": seats.get(row["directive_id"], [])} for row in rows]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    def allocator_actuations(self, *, program: str | None = None, directive_id: str | None = None,
+                             kind: str | None = None, limit: int = 20) -> dict:
+        """List actuations newest first; a program matches its subject or the root a start produced."""
+        from .alloc import canonical_program
+        _limit(limit)
+        where, args = [], []
+        if program is not None:
+            key = canonical_program(program)
+            where.append("(subject=? OR started_root=?)")
+            args.extend((key, key))
+        if directive_id is not None:
+            where.append("directive_id=?")
+            args.append(directive_id)
+        if kind is not None:
+            where.append("kind=?")
+            args.append(kind)
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            rows = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_actuations" + (" WHERE " + " AND ".join(where) if where else "")
+                + " ORDER BY at DESC, actuation_id LIMIT ?", (*args, limit))]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    def allocator_loop_state(self) -> dict:
+        """Read the global loop/checkpoint state plus every program's ledger from one snapshot."""
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            look_rows = self.store.read("SELECT * FROM alloc_look_state WHERE scope='*'")
+            queue = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_queue ORDER BY sort_order, queue_key")]
+        look = self._alloc_json(look_rows[0]) if look_rows else None
+        programs = {row["program"] or row["queue_key"]: {
+            "queue_key": row["queue_key"], "program": row["program"], "state": row["state"],
+            "version": row["version"], "pinned_until": row["pinned_until"],
+            "pinned_directive_id": row["pinned_directive_id"], "start_attempted": row["start_attempted"],
+            "started_root": row["started_root"], "window_ledger": row.get("window_ledger", {}),
+            "demand_exposure": row.get("demand_exposure", []),
+        } for row in queue}
+        return self._answer(data={"look": look, "programs": programs}, coverage={"allocator": "ok"})
+
+    def allocator_price_runs(self, *, program: str | None = None, run_id: str | None = None,
+                             include_cells: bool = False, limit: int = 20) -> dict:
+        """List price runs with their typed cells when asked; every column of a cell is carried."""
+        from .alloc import canonical_program
+        _limit(limit)
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((
+                ("program=?", canonical_program(program) if program is not None else None),
+                ("run_id=?", run_id),
+            ))
+            runs = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_price_runs" + where + " ORDER BY created_at DESC LIMIT ?",
+                (*args, limit))]
+            cells: dict[str, list[dict]] = {}
+            if include_cells:
+                for row in self.store.read("SELECT * FROM alloc_price_cells ORDER BY run_id, cell_id"):
+                    cells.setdefault(row["run_id"], []).append(dict(row))
+        if include_cells:
+            runs = [{**run, "cells": cells.get(run["run_id"], [])} for run in runs]
+        return self._answer(items=runs, data={"count": len(runs), "items": runs}, coverage={"allocator": "ok"})
+
+    def allocator_artifacts(self, *, look_id: str | None = None, artifact_kind: str | None = None,
+                            limit: int = 20) -> dict:
+        """List artifacts; every row's file is present and its SHA-256 equal, or the read fails closed."""
+        from .alloc import CoverageError
+        _limit(limit)
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((("look_id=?", look_id), ("artifact_kind=?", artifact_kind)))
+            rows = [dict(r) for r in self.store.read(
+                "SELECT * FROM alloc_artifacts" + where + " ORDER BY created_at DESC LIMIT ?",
+                (*args, limit))]
+        for row in rows:
+            path = Path(row["path"])
+            try:
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError as error:
+                raise CoverageError(f"artifact integrity failed for {row['artifact_id']}: {error}") from error
+            if digest != row["sha256"]:
+                raise CoverageError(f"artifact integrity failed for {row['artifact_id']}: sha256 mismatch")
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    def allocator_notices(self, *, scope: str | None = None, state: str | None = None,
+                          limit: int = 50) -> dict:
+        """List typed notices newest-seen first."""
+        _limit(limit)
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            where, args = self._where((("scope=?", scope), ("state=?", state)))
+            rows = [self._alloc_json(r) for r in self.store.read(
+                "SELECT * FROM alloc_notices" + where + " ORDER BY last_seen_at DESC, notice_id LIMIT ?",
+                (*args, limit))]
+        return self._answer(items=rows, data={"count": len(rows), "items": rows}, coverage={"allocator": "ok"})
+
+    # @beacon[
+    #   id=engine-room@allocator_report,
+    #   slice_labels=opc-room-api,opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Build the typed allocator_report/1 cockpit envelope from exactly one read-only WAL snapshot: look state, every queue row, holds with blockers, program policies, spikes with programs and families, ladders with rungs, notices and artifacts, plus the generation map (look_version, ladders_revision, budget_revision, queue_versions, hold_versions, policy_versions). The snapshot is bound by its first read, so an interleaved commit yields one whole generation, never a mix.,
+    # ]
+    def allocator_report(self, *, look_id: str | None = None) -> dict:
+        """One generation, one snapshot, one typed envelope."""
+        from .alloc import render
+        with self.store.read_snapshot():
+            self._allocator_extended()
+            look_rows = self.store.read("SELECT * FROM alloc_look_state WHERE scope='*'")
+            snapshot = {
+                "as_of": float(self.clock()),
+                "look": self._alloc_json(look_rows[0]) if look_rows else None,
+                "queue": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_queue ORDER BY sort_order, queue_key")],
+                "holds": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_holds ORDER BY held_at DESC, hold_id")],
+                "blockers": [dict(r) for r in self.store.read(
+                    "SELECT hold_id, blocker_program FROM alloc_hold_blockers")],
+                "policies": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_program_policy ORDER BY program")],
+                "spikes": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_spikes ORDER BY starts_at, spike_id")],
+                "spike_programs": [dict(r) for r in self.store.read(
+                    "SELECT spike_id, program FROM alloc_spike_programs")],
+                "spike_families": [dict(r) for r in self.store.read(
+                    "SELECT spike_id, family FROM alloc_spike_families")],
+                "ladders": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_ladders ORDER BY ladder_id")],
+                "rungs": [dict(r) for r in self.store.read(
+                    "SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal")],
+                "notices": [self._alloc_json(r) for r in self.store.read(
+                    "SELECT * FROM alloc_notices ORDER BY last_seen_at DESC, notice_id")],
+                "artifacts": [dict(r) for r in self.store.read(
+                    "SELECT * FROM alloc_artifacts ORDER BY created_at DESC, artifact_id")],
+            }
+        return self._answer(data=render.build_report(snapshot, look_id=look_id),
+                            coverage={"allocator": "ok"})
 
     # @beacon[
     #   id=engine-room@Room.programs,
