@@ -827,6 +827,36 @@ def test_display18_price_rows_round_and_name_zero_windows_without_losing_unknown
     assert tag == before
 
 
+def saved_look(tmp_path, look, *, problem_artifact=False):
+    """Register one committed look (and optionally its problem input) in the engine store."""
+    import hashlib
+
+    from engine.alloc import Allocator
+    from engine.store import Store
+
+    engine = tmp_path / "engine"
+    engine.mkdir(exist_ok=True)
+    path = tmp_path / "look.json"
+    path.write_text(json.dumps(look))
+    with Store.open(engine / "engine.sqlite3") as store:
+        writer = Allocator(store)
+        writer.ensure_schema()
+        writer.register_artifact(artifact_id="look_record:look-1", look_id="look-1",
+                                 artifact_kind="look_record", path=str(path),
+                                 sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                                 size_bytes=path.stat().st_size)
+        if problem_artifact:
+            side = tmp_path / "look-problem.json"
+            side.write_text(json.dumps(look.get("problem") or {}))
+            writer.register_artifact(artifact_id="problem_input:look-1", look_id="look-1",
+                                     artifact_kind="problem_input", path=str(side),
+                                     sha256=hashlib.sha256(side.read_bytes()).hexdigest(),
+                                     size_bytes=side.stat().st_size)
+        with store.write("alloc") as tx:
+            tx.execute("UPDATE alloc_look_state SET last_look_id='look-1' WHERE scope='*'")
+    return engine
+
+
 @pytest.mark.parametrize("source", ["inline", "sidecar"])
 def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, tmp_path, monkeypatch, capsys, source):
     import oc_allocator_cockpit as cockpit
@@ -840,9 +870,10 @@ def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, 
     look = {"allocation": {"look": context["now"], "mode": "dry_run", "programs": [row]},
             "problem": {"programs": [recorded]}, "evaluator_context": context}
     if source == "sidecar":
-        (tmp_path / "look.problem.json").write_text(json.dumps(look.pop("problem")))
-    (tmp_path / "look.json").write_text(json.dumps(look))
-    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "look.json"}))
+        look.pop("problem")
+    engine = saved_look(tmp_path, look, problem_artifact=(source == "sidecar"))
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
+    written = tmp_path / "look.json"
     before = copy.deepcopy(look)
     expected = cockpit._plan(row, recorded)
     calls = []
@@ -861,7 +892,7 @@ def test_display18_price_uses_the_shared_recorded_plan_not_first_seats(context, 
     text = capsys.readouterr().out
     assert "plan: as running at " + cockpit._when(context["now"]) in text
     assert "dry-run proposal" in text
-    assert json.loads((tmp_path / "look.json").read_text()) == before
+    assert json.loads(written.read_text()) == before
 
 
 def test_display18_price_labels_the_default_without_recorded_seats(context, tmp_path, monkeypatch, capsys):
@@ -881,11 +912,11 @@ def test_price_main_answers_help():
 
 def test_saved_context_comes_from_the_look_record(plan, context, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     assert price.main(["--program", "[ap:P]"]) == 2
     assert "No saved evaluator look" in capsys.readouterr().err
-    (tmp_path / "looks").mkdir()
-    (tmp_path / "looks/look.json").write_text(json.dumps({"evaluator_context": context}))
-    (tmp_path / "state.json").write_text(json.dumps({"last_allocation": "looks/look.json"}))
+    engine = saved_look(tmp_path, {"evaluator_context": context})
+    monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
     assert price.main(["--program", "[ap:P]", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["schema"] == "allocator-price-tag/1"
     assert not (tmp_path / "context.json").exists()
@@ -914,8 +945,8 @@ def test_ruling2_canonical_fable_allowance_matches_prices_and_kernel(scope):
                           "window": allowance["id"], "mean": .1, "p90": .1, "seat_hours": 100,
                           "label": "measured"} for s in seats]}
     ratios = price.option_ratios(program, context)["prices"]
-    assert ratios[seats[0]["seat"] + "|implementers"][allowance["id"]]["mean"] == 0
-    assert ratios[seats[1]["seat"] + "|implementers"][allowance["id"]]["mean"] == .1
+    assert ratios[(seats[0]["seat"], "implementers")][allowance["id"]]["mean"] == 0
+    assert ratios[(seats[1]["seat"], "implementers")][allowance["id"]]["mean"] == .1
     profiles = {allowance["id"]: [{"start": 0, "end": 3600, "mean": .1, "p90": .1}]}
     opus = {"lines": 1, "seats": {"implementers": seats[0]}, "logins": {"claude": "third"}}
     fable = {**opus, "seats": {"implementers": seats[1]}}

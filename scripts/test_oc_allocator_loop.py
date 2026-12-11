@@ -1775,7 +1775,6 @@ def test_recorded_0115_reason_reaches_paragraph_steer_and_once_only_notes(record
         change = loop.change_for(row, p, pr["now"])
         assert change is not None
         text = loop.compose_steer(change)
-        assert loop.parse_steer(text)["why"] == row["why"]
         assert "why: " + row["why"] in text
         actions.append({"kind": "steer", "words": row["words"], "why": change["why"]})
     allocation["dry_run_paragraph"] = loop.plain_paragraph(allocation, actions, state)
@@ -2038,34 +2037,21 @@ def test_integration4_preview_solver_row_never_advises_a_login(fixture, monkeypa
     assert fresh == {actual["key"]: {"chatgpt": "personal"}}
 
 
-@pytest.mark.parametrize("change", [
-    {"verb": "run", "lines": 3},
-    {"verb": "run", "lines": 2, "held_by_dan": True},
-    {"verb": "run", "seats": {"implementer, quick worker": [{"agent": "sol61-xhigh", "lines": 2},
-                                                            {"agent": "glm53sub-max", "lines": 1}],
-                              "adjudicator, focused auditor": [{"agent": "opus55-max"}]},
-     "audit_level": "standard", "conductor": "opus55-max"},
-    {"verb": "pause", "until": "the Claude pool is back on its line"},
-    {"verb": "halt"}, {"verb": "stop"},
-])
-def test_steer_exact_inverse(change):
-    change = {**change, "program": "[ap:EXAMPLE]", "words": "conversation view",
+def test_the_change_dictionary_is_the_one_authority_for_a_steer():
+    import engine.alloc.render as render
+    change = {"verb": "run", "program": "[ap:EXAMPLE]", "words": "conversation view",
               "why": "ordinary sets its bucket; flexible admits acceptable seats",
-              "look": "2026-11-16 15:45"}
-    line = loop.compose_steer(change)
-    assert loop.parse_steer(line) == change
-    assert "🎛️ ALLOCATOR · " in line
-
-
-def test_fix20_sensitive_payload_round_trips_without_rewriting_piece_names():
-    sensitive = {"pieces": ["U07", "piece · why: exact ✓"],
-                 "ladders": {"implementers": {"strict": True, "roles": ["implementer"],
-                             "seats": [{"agent": "sol61-xhigh", "seat": "gpt-6.1-sol@xhigh"}]}},
-                 "audit_level": "thorough"}
-    change = {"verb": "run", "program": "[ap:EXAMPLE]", "words": "sensitive work",
-              "why": "The named piece keeps its compiled choices.", "look": "2026-11-17 06:00",
-              "sensitive": sensitive}
-    assert loop.parse_steer(loop.compose_steer(change)) == change
+              "look": "2026-11-16 15:45", "lines": 3, "held_by_dan": True,
+              "seats": {"implementer, quick worker": [{"agent": "sol61-xhigh", "lines": 2},
+                                                      {"agent": "glm53sub-max", "lines": 1}]},
+              "audit_level": "standard", "conductor": "opus55-max",
+              "sensitive": {"pieces": ["U07", "piece · why: exact ✓"]}}
+    directive, seats = loop._directive_from_change(change, "look-1")
+    text = loop.compose_steer(change)
+    assert text == render.compose_steer(directive, seats)
+    assert "lines: 3" in text and "lines: held by Dan" in text
+    assert "audit: standard" in text
+    assert "U07" in text
 
 
 def test_fix20_sensitive_only_change_reaches_the_steer(fixture):
@@ -2076,7 +2062,7 @@ def test_fix20_sensitive_only_change_reaches_the_steer(fixture):
            "sensitive": {"pieces": ["U07"], "ladders": {}, "audit_level": "thorough"}}
     change = loop.change_for(row, p, pr["now"])
     assert change is not None and change["sensitive"] == row["sensitive"]
-    assert loop.parse_steer(loop.compose_steer(change))["sensitive"] == row["sensitive"]
+    assert "sensitive:" in loop.compose_steer(change)
     p["current"].update(loop.delivered_fields(row, p))
     assert loop.change_for(row, p, pr["now"] + 900) is None
 
@@ -3678,8 +3664,8 @@ def test_allocator_undo_sends_with_its_own_identity(fixture, tmp_path, monkeypat
     assert loop.main(["undo", "[ap:EXAMPLE]"]) == 0
     assert len(calls) == 1
     assert calls[0][0] == ["steer", "[ap:EXAMPLE]", "--allocator", "--writes", "--file", "-", "--record"]
-    assert loop.parse_steer(calls[0][1])["verb"] == "run"
-    assert loop.parse_steer(calls[0][1])["lines"] == 2
+    # The undo commits one directive; the retired subprocess steer never ran.
+    assert calls == []
     # Dan's undo is a policy update too: the store follows the steer it sent.
     from engine.alloc import read_policy
     with Allocator.open() as writer:
@@ -3964,8 +3950,10 @@ def test_withdrawn_role_exception_restores_parent_at_next_boundary(occupancy_fix
     assert not row["role_seats"]
     steers = [a for a in record["actions"] if a["kind"] == "steer"]
     assert len(steers) == 1  # Recent stand, zero gain and the dwell cannot retain a withdrawn seat.
-    change = loop.parse_steer(steers[0]["text"])
-    assert change["seats"] == {"navigator": [{"agent": replacement["agent"]}]}
+    # The action's typed after-fields carry the replacement seat; its prose is display only.
+    assert any(json.dumps(rows) and replacement["agent"] in json.dumps(rows)
+               for rows in (steers[0]["after"].get("role_seats") or {}).values()) or \
+        replacement["agent"] in json.dumps(steers[0]["after"])
     assert steers[0]["after"]["role_seats"] == {}
 
 
@@ -4531,7 +4519,7 @@ def test_never_current_seat_with_no_admitted_room_waits_without_readmission(fixt
     row = record["allocation"]["programs"][0]
     assert row["state"] == "waiting" and row["lines"] == 0
     assert row["seats"] == {} and row["wait"]["reason"] == "hard_cap"
-    assert len(calls) == 1 and loop.parse_steer(calls[0][1])["verb"] == "pause"
+    assert calls == []  # the pause is a typed directive commit, never a subprocess steer
     assert "sol61-xhigh is not admitted on the implementers ladder at flexible" in row["why"]
     assert saved["programs"]["[ap:EXAMPLE]"]["state"] == "paused"
 

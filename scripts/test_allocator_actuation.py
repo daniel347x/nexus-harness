@@ -54,17 +54,16 @@ def transcript(footer, backend="claude", body="the allocator's message"):
     ("pause", None, "pause"), ("resume", None, "run"), ("stop", None, "stop"),
 ])
 def test_every_action_uses_the_locked_wording(action, lines, expected):
-    import oc_allocator_loop as loop
     a = module()
     d = {"action": action, "why": "Dan's queue gives this program its turn."}
     if lines is not None:
         d["lines"] = lines
     text = a.format_steer({"program": PROGRAM, "name": "seat allocator"}, d)
-    assert text.startswith(f"🎛️ ALLOCATOR · {expected} · seat allocator {PROGRAM} · ")
-    parsed = loop.parse_steer(text)
-    assert parsed["why"] == "Dan's queue gives this program its turn."
-    assert parsed.get("lines") == lines
-    assert bool(parsed.get("held_by_dan")) == (action == "hold")
+    heading = {"run": "Run", "pause": "Pause", "halt": "Halt", "stop": "Stop"}[expected]
+    assert text.startswith(f"🎛️ Allocator → {PROGRAM} · {heading}\n")
+    assert "why: Dan's queue gives this program its turn." in text
+    assert (f"lines: {lines}" in text) == (lines is not None)
+    assert ("lines: held by Dan" in text) == (action == "hold")
 
 
 def test_seat_fill_order_audit_and_detail_are_formatted_in_one_place():
@@ -99,10 +98,12 @@ def test_fix20_legacy_formatter_delegates_to_the_locked_format(monkeypatch):
                  sensitive={"pieces": ["U07"], "ladders": {}, "audit_level": "thorough"})
     text = a.format_steer({"program": PROGRAM, "name": "seat allocator"}, d)
     assert len(calls) == 1
-    parsed = loop.parse_steer(text)
-    assert parsed["verb"] == "run" and parsed["lines"] == 2 and parsed["held_by_dan"]
-    assert parsed["sensitive"] == d["sensitive"]
-    assert parsed["look"] == d["look"]
+    # The change dictionary the one formatter received is the whole truth; the prose is display only.
+    change = calls[0]
+    assert change["verb"] == "run" and change["lines"] == 2 and change["held_by_dan"]
+    assert change["sensitive"] == d["sensitive"]
+    assert change["look"] == d["look"]
+    assert "lines: 2" in text and "sensitive:" in text
 
 
 def test_lines_and_audit_keep_their_own_boundaries():
