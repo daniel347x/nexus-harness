@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import builtins
 import copy
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
@@ -129,9 +130,10 @@ def seed_catalog(path):
                                 hashlib.sha256(b"A pending message before restore").hexdigest(),
                                 "pending", AT.timestamp(), AT.timestamp()))
         else:
-            with sqlite3.connect(target) as db:
+            with closing(sqlite3.connect(target)) as db:
                 db.execute("CREATE TABLE payload(body TEXT)")
                 db.execute("INSERT INTO payload VALUES ('Snapshot truth')")
+                db.commit()
     return cat
 
 
@@ -160,6 +162,12 @@ class NoEngine(importlib.abc.MetaPathFinder):
             attempts.append(fullname)
             raise ImportError("The control plane is deliberately offline")
 sys.meta_path.insert(0, NoEngine())
+try:
+    import engine
+except ImportError:
+    pass
+else:
+    raise AssertionError("The isolated import blocker must reject the real engine package")
 from backup import catalog, engine, health, vault
 import oc_backup
 cfg, operation = Path(sys.argv[2]), sys.argv[3]
@@ -208,6 +216,7 @@ elif operation == "kill at linking":
     vault.restore_in_place(cat, "N", sys.argv[4], systemd_port=Inactive(), now=at)
     raise AssertionError("The production linking durability boundary was not reached")
 assert not any(name == "engine" or name.startswith("engine.") for name in sys.modules)
+assert not Path(os.environ["OC_ENGINE_DIR"]).exists()
 '''
 
 
@@ -225,6 +234,7 @@ def isolated_child(config, operation, output):
                           capture_output=True, text=True, env=environment, cwd=config.parent)
 
 
+@pytest.mark.exclusive
 def test_offline_production_backup_cli_verify_status_and_all_in_place_groups(tmp_path):
     from engine.store import Store, _classify_restore_marker
     config = catalog_fixture(tmp_path)

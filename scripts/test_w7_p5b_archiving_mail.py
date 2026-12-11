@@ -718,7 +718,11 @@ def test_sealed_batch_queries_room_keep_marks_before_any_automatic_seal(tmp_path
         monkeypatch.setattr(sealed.cut.oc_history_settings, "load", lambda: SimpleNamespace(
             library_dir=str(tmp_path), seals_dock="fixture seals"))
         monkeypatch.setattr(sealed.ledger, "read", lambda: {})
+        monkeypatch.setattr(sealed.ProgramCards, "__init__", lambda *args, **kwargs: None)
         monkeypatch.setattr(sealed.ProgramCards, "all", lambda *args: {})
+        if hasattr(sealed, "SessionPins"):
+            monkeypatch.setattr(sealed, "SessionPins", lambda *args, **kwargs: pytest.fail(
+                "sealed archiving must query Room.marks, not the retired SessionPins reader"))
         monkeypatch.setattr(sealed, "carry_moves", lambda: {})
         async def read_root(*args, **kwargs):
             return {"id": "root", "name": PROGRAM + " Program", "note": root_note(), "error": None, "archived": False}
