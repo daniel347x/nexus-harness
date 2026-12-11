@@ -449,6 +449,8 @@ def _command_verb(args):
         return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
     if args.verb == "bookkeeping":
         return getattr(args, "bk_verb", None) in _WRITABLE_BOOKKEEPING
+    if args.verb == "mail-import-cutover":
+        return bool(getattr(args, "apply", False))
     action = getattr(args, "action_or_scope", None)
     return args.verb == "tenure" and (action in ("bind", "end", "set-report")
                                       or (action == "backfill" and bool(getattr(args, "apply", False))))
@@ -848,21 +850,6 @@ def _prog_command(room, args, page):
         prog.ensure(room.store)
         return room._answer(data=migrate.apply_migration(room.store, settings))
     return room._answer(data=migrate.summarize_plan(migrate.plan_migration(room.store, settings)))
-
-
-def _command_verb(args):
-    """Only an explicit command selects a writable store; every question stays on Room's reader."""
-    if args.verb in ("close", "hold", "release-hold", "reopen", "decide", "hand-over"):
-        return True
-    if args.verb == "seal":
-        return not getattr(args, "preview", False)
-    if args.verb == "prog":
-        return getattr(args, "sub", None) == "migrate" and bool(getattr(args, "apply", False))
-    if args.verb == "mail-import-cutover":
-        return bool(getattr(args, "apply", False))
-    action = getattr(args, "action_or_scope", None)
-    return args.verb == "tenure" and (action in ("bind", "end", "set-report")
-                                      or (action == "backfill" and bool(getattr(args, "apply", False))))
 
 
 def _mail_send(room, args):
