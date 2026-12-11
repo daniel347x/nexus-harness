@@ -17,6 +17,13 @@ What a caller learns:
   resend (falsy: nothing sent, the receipt pending, the intent kept for query-only reconciliation).
 - ``door.receipt(key)`` → the key's ``Receipt`` (reconciled with the session's own record when the act had no final
   outcome), or ``None`` when nothing was ever intended under it.
+- ``door.send_prepared(session, body, *, message_id, when, stamp=None, mail_meta=None, resume=False)`` → a ``Native``:
+  the strictly additive delivery seam for a body a caller has already composed (Mail composes the exact body and the
+  ``with_next`` notes before its ``body_sha`` and write mark). It writes no ``engine_once`` row and runs no ``attach``
+  hook, ``door.mint_id(session)`` chooses the native id it is sent under, ``door.once_per_id(session)`` says whether the
+  backend admits that same id once, and ``door.look(session, message_id)`` is the read-only query of that id's record —
+  admission is ``state``, model consumption is ``Native.consumed_state`` (``consumed`` / ``not_consumed`` / ``unknown``),
+  never the same question.
 
 A receipt's ``state``:
   delivered  the session has the message.
@@ -43,6 +50,7 @@ from dataclasses import dataclass
 import io
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Mapping, Protocol
 import uuid
@@ -94,6 +102,7 @@ def calling_ancestry(pid=None):
             break
     return tuple(result)
 SEND_BUSY = "send_busy"   # a refusal's typed code: the holder is busy, nothing was sent (the host's own SendBusy code)
+RESUME_FAILED = "resume_failed"   # a refusal's typed code: a closed execution could not be resumed, nothing was sent
 
 
 @dataclass(frozen=True)
@@ -112,11 +121,17 @@ class Receipt:
 class Native:
     """What an adapter saw of one message id on its backend: a state of ``STATES`` and, when readable, the body the
     backend holds for that id (compared with the intent's; a different body is never acknowledged). ``code`` types a
-    refusal the adapter classified (``SEND_BUSY``), carried onto the Door's receipt."""
+    refusal the adapter classified (``SEND_BUSY``, ``RESUME_FAILED``), carried onto the Door's receipt.
+    ``consumed_state`` is the separate model-consumption question a prepared delivery asks (``consumed`` only on
+    positive model output, ``not_consumed`` on proved zero-output failure, ``unknown`` when nothing proves either;
+    ``None`` on a plain send, whose admission state is all it reports). ``evidence`` is the read-only witness behind a
+    consumption verdict (for the OpenCode HTTP 400 case, the assistant step's error)."""
     state: str
     detail: str
     text: str | None = None
     code: str | None = None
+    consumed_state: str | None = None
+    evidence: Mapping[str, Any] | None = None
 
 
 class Adapter(Protocol):
@@ -132,12 +147,18 @@ class Adapter(Protocol):
     def look(self, session: str, message_id: str) -> Native | None:
         """The backend's record of ``message_id`` (``None``: no trace of it). Raises when it cannot be read."""
 
+    def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
+                      mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
+        """Send an already composed body under ``message_id`` without a keyed intent or hook: no ``engine_once`` row,
+        no recomposition. ``resume`` admits a closed execution's frontend first; ``mail_meta`` rides the backend's
+        receipt beside the send stamp."""
+
 
 # @beacon[
 #   id=engine@Door,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. A caller's read-only guard decides under the writer lock whether the first intent may be written (a refusal raises OnceCancelled with zero rows) and, on a retry the session holds no trace of, whether it may resend (a refusal sends nothing, releases nothing and leaves the receipt pending for query-only reconciliation). Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence. Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
+#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. A caller's read-only guard decides under the writer lock whether the first intent may be written (a refusal raises OnceCancelled with zero rows) and, on a retry the session holds no trace of, whether it may resend (a refusal sends nothing, releases nothing and leaves the receipt pending for query-only reconciliation). Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence. Strictly additive prepared delivery sits beside the keyed send: send_prepared sends a caller-composed body under a caller-chosen native id with zero engine_once rows and zero hook runs, mint_id chooses that id, once_per_id reports whether the backend admits the same id once, and look queries the id's record — admission state and consumed_state answer separately, so admission is never read as model consumption. Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
 # ]
 class Door:
     """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy. The keyed send and lifecycle transport owner; adapters translate evidence, never close policy."""
@@ -409,6 +430,40 @@ class Door:
                 return None
         return receipt
 
+    # ------------------------------------------------------------------ prepared delivery
+
+    def mint_id(self, session: str) -> str:
+        """A fresh native message id for ``session``, chosen before a prepared send."""
+        return self._adapter(session).mint()
+
+    def once_per_id(self, session: str) -> bool:
+        """Whether this backend admits one native id once, so the same id may be re-taken after an unknown outcome."""
+        return bool(getattr(self._adapter(session), "once_per_id", False))
+
+    def look(self, session: str, message_id: str) -> Native | None:
+        """Read-only: the backend's record of ``message_id`` (``None``: no trace of it). Never sends anything."""
+        return self._adapter(session).look(session, message_id)
+
+    # @beacon[
+    #   id=engine@Door.send_prepared,
+    #   slice_labels=opc-engine,opc-host-callers,opc-mail,
+    #   kind=ast,
+    #   comment=Send an already composed body under a caller-chosen native id without keyed intent or hook: no engine_once row, no recomposition, no attach digest, so Mail's own body_sha and write mark stay the only write authority. Validates its declared required arguments before any adapter or I/O is touched and delegates the whole backend question to the runtime adapter with mail_meta and resume carried through.,
+    # ]
+    def send_prepared(self, session: str, body: str, *, message_id: str, when: str,
+                      stamp: dict | None = None, mail_meta: Mapping[str, Any] | None = None,
+                      resume: bool = False) -> Native:
+        """Send ``body`` under ``message_id`` exactly as composed: nothing is added, nothing is recorded here."""
+        if when not in WHEN:
+            raise ValueError(f"when is one of {WHEN}, not {when!r}")
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("a prepared message requires non-empty body")
+        if not isinstance(message_id, str) or not message_id.strip():
+            raise ValueError("a prepared message requires non-empty message_id")
+        adapter = self._adapter(session)
+        return adapter.send_prepared(session, body, message_id=message_id, when=when, stamp=stamp,
+                                     mail_meta=mail_meta, resume=resume)
+
     # ------------------------------------------------------------------ hidden
 
     def _allowed(self, guard) -> bool:
@@ -523,6 +578,8 @@ def _stamp(message: str, who: dict) -> dict | None:
 class _Off:
     """The adapter of a Door whose live sends are off (``OC_ENGINE_SENDS=off``): every send is refused, unsent."""
 
+    once_per_id = False
+
     def __init__(self, backend: str):
         self.backend = backend
 
@@ -530,6 +587,10 @@ class _Off:
         return str(uuid.uuid4())
 
     def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
+        return Native("refused", f"live sends are off ({SENDS_ENV}=off): nothing was sent to {session}")
+
+    def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
+                      mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
         return Native("refused", f"live sends are off ({SENDS_ENV}=off): nothing was sent to {session}")
 
     def look(self, session: str, message_id: str) -> Native | None:
@@ -546,6 +607,7 @@ class ClaudeAdapter:
     refusal whose own code is busy (``_busy``), or an idle send meeting an open turn; the gate's other ``wait`` reasons
     (starting, closing, a recovery or settings readback in progress) are not."""
     backend = "claude"
+    once_per_id = False   # the host binds its own UUID to one input and never takes a second under it
     STEER_WATCH = 5.0   # seconds a send's acknowledgement is watched before it is reported pending (observation only;
     #                     S-0's point 8b: a keeper pass never waits oc_claude.deliver's 120 s; the receipt reads it later)
     #                     Inside a keeper pass it also bounds a resume's readiness watch (oc_claude.pass_ready_budget).
@@ -600,6 +662,67 @@ class ClaudeAdapter:
                                                         code=_busy(error))
         return _claude_native(receipt)
 
+    # @beacon[
+    #   id=engine@ClaudeAdapter.send_prepared,
+    #   slice_labels=opc-engine,opc-claude-seats,opc-host-callers,
+    #   kind=ast,
+    #   comment=Send one already composed body to an exact Claude session through the host's own send or steer RPC, carrying the prepared message id, send stamp and validated mail_meta directly so the receipt keeps mail metadata outside the eight-key stamp. Gate first (never a write), resume the same execution only when the caller granted it, and treat a lost or unknown reply as look-only. Keeps the legacy keyed send untouched.,
+    # ]
+    def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
+                      mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
+        """Admit one exact prepared input; a closed execution is resumed only under ``resume=True``. The RPC is
+        called directly, so ``mail_meta`` reaches the host untouched by the send owner's older signatures."""
+        import oc_backend
+        import oc_claude
+        import oc_steer
+        out = io.StringIO()
+        try:   # everything before the Send only reads: a failure here means nothing was sent
+            host = oc_claude.connect(require_seats=False, wait=False)
+            record = host.call("state", execution_id=session, wait=False)
+            verdict, reason = oc_steer.claude_gate(
+                record, oc_steer.claude_recovery(host, session, record, wait=False),
+                steers=oc_claude.host_steers(host), records_escalations=oc_claude.host_records_escalations(host),
+                manager=True, stuck=oc_claude.undelivered(host, session, record, wait=False))
+        except Exception as error:  # noqa: BLE001
+            return Native("refused", f"the Claude host could not be read before the send: {_one_line(error)}")
+        if verdict in ("refuse", "wait"):
+            return Native("refused", f"{verdict}: {reason}")
+        if verdict == "steer" and when == "idle":
+            return Native("refused", f"busy ({reason}): never sent into a turn in progress", code=SEND_BUSY)
+        if verdict == "resume":
+            if not resume:
+                return Native("refused", f"closed ({reason}): resume=False", code=RESUME_FAILED)
+            try:
+                host.call("resume", execution_id=session)
+                record = oc_claude.wait_ready(host, session, out=out.write,
+                                              budget=oc_claude.pass_ready_budget(self.STEER_WATCH))
+            except oc_backend.SeatBusy as busy:
+                return Native("refused", f"busy ({busy.reason or 'busy'}): nothing was delivered", code=SEND_BUSY)
+            except oc_backend.SeatError as error:
+                return Native("refused", f"resume failed: {_one_line(error)}", code=RESUME_FAILED)
+        method = "steer" if verdict == "steer" else "send"
+        params = {"execution_id": session, "generation": record["generation"], "mid": message_id,
+                  "submitted": message, "original": message, "wait": True}
+        if stamp is not None and oc_claude.host_send_stamps(host):
+            params["stamp"] = stamp
+        if method == "send" and when == "idle" and oc_claude.host_sends_only_if_idle(host):
+            params["only_if_idle"] = True
+        if mail_meta is not None:
+            params["mail_meta"] = dict(mail_meta)
+        try:
+            receipt = host.call(method, **params)
+        except oc_backend.SeatBusy as busy:
+            return Native("refused", f"busy ({busy.reason or 'busy'}): nothing was delivered", code=SEND_BUSY)
+        except oc_backend.SeatError as error:
+            if error.lost or error.exit_code == oc_backend.EXIT_UNKNOWN:
+                seen = _quietly(self.look, session, message_id)
+                if isinstance(seen, Native):
+                    return seen
+                return Native("uncertain", f"native input outcome unknown ({_one_line(error)}); query only, "
+                                           "never replayed", consumed_state="unknown")
+            return Native("refused", f"the host refused it: {_one_line(error)}", code=_busy(error))
+        return _claude_native(receipt)
+
     def look(self, session: str, message_id: str) -> Native | None:
         import oc_claude
         host = oc_claude.connect(require_seats=False, wait=False)
@@ -615,16 +738,19 @@ def _busy(error: BaseException) -> str | None:
 
 
 def _claude_native(receipt: dict) -> Native:
-    """A host receipt read the way the host's own notices read theirs (watch_coordination's reconcile)."""
+    """A host receipt read the way the host's own notices read theirs (watch_coordination's reconcile). Admission and
+    consumption stay separate: only a started, completed or delivered receipt proves the model took the input."""
     released = any(receipt.get(k) for k in ("superseded_by_recovery", "released_by_reconnect",
                                              "released_by_operator", "released_as_stale"))
     text = receipt.get("submitted") if isinstance(receipt.get("submitted"), str) else None
     if any(receipt.get(k) for k in ("acknowledged", "delivered", "started", "completed")):
-        return Native("delivered", "Claude received it", text)
+        consumed = "consumed" if any(receipt.get(k) for k in ("completed", "started", "delivered")) else "unknown"
+        return Native("delivered", "Claude received it", text, consumed_state=consumed)
     if released or receipt.get("status") in ("uncertain", "cancelled", "withheld"):
         return Native("uncertain", f"the host cannot confirm delivery ({receipt.get('status') or 'released'}); "
-                                   "never replayed", text)
-    return Native("pending", "accepted and durable on the host, not yet acknowledged by Claude", text)
+                                   "never replayed", text, consumed_state="unknown")
+    return Native("pending", "accepted and durable on the host, not yet acknowledged by Claude", text,
+                  consumed_state="not_consumed")
 
 
 def _is_prewrite_refused_agy_receipt(receipt: dict | None) -> bool:
@@ -640,11 +766,12 @@ def _is_prewrite_refused_agy_receipt(receipt: dict | None) -> bool:
 #   id=engine@AgyAdapter,
 #   slice_labels=opc-engine,opc-manager,opc-claude-seats,opc-host-callers,
 #   kind=ast,
-#   comment=Deliver native Manager and standing-role inputs through exact receipt lookup and idle admission with typed busy refusals and no uncertain replay. Forward generation-keyed close admission through the same frozen host RPC as Claude without adding a lifecycle policy.,
+#   comment=Keep legacy keyed sends idle-only; prepared when=now admits active mid-turn inputs while when=idle preserves idle-only admission, exact receipts and typed pre-input busy refusals. Closed prepared frontends resume only on the caller's grant through oc_agy.resume_frontend with reopen=False; mail_meta stays separate on the native receipt. Lifecycle forwarding and look-only uncertain outcomes remain unchanged.,
 # ]
 class AgyAdapter:
-    """Native delivery through oc_agy and the existing steer helpers, always only_if_idle, even for `now`."""
+    """Native delivery: legacy send stays idle-only; prepared now inputs admit active mid-turn delivery."""
     backend = "antigravity"
+    once_per_id = False   # a native input is bound to one UUID; a second under it is never taken
 
     def close_session(self, sid, *, timeout=10.0, **params):
         return _host_lifecycle("close_session", execution_id=sid, timeout=timeout, **params)
@@ -687,6 +814,87 @@ class AgyAdapter:
             return Native("refused", f"the native host refused it: {_one_line(error)}", code=_busy(error))
         return _agy_native(receipt, session, message_id)
 
+    # @beacon[
+    #   id=engine@AgyAdapter.send_prepared,
+    #   slice_labels=opc-engine,opc-claude-seats,opc-neon-host,opc-mail,
+    #   kind=ast,
+    #   comment=Deliver one prepared body to an exact Neon execution: exact receipt first, closed frontend resume only with reopen=False, idle-only when=idle or active mid-turn when=now through the shared card gate, then deliver with the matching only_if_idle and mail_meta. A lost or unknown reply remains look-only, never a replay; legacy keyed sends stay idle-only.,
+    # ]
+    def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
+                      mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
+        """Admit prepared now inputs mid-turn or idle inputs at their gate; resume a closed execution only if granted."""
+        import oc_agy
+        import oc_backend
+        import oc_steer
+        idle_only = when == "idle"
+        try:
+            host = oc_agy.connect(wait=False)
+            old = oc_agy.call(host, "receipt", execution_id=session, message_uuid=message_id)
+            if old is not None and not _is_prewrite_refused_agy_receipt(old):
+                return _agy_native(old, session, message_id)
+            record = oc_agy.state(host, session)
+            if record is None:
+                return Native("refused", "no native execution: nothing sent")
+            if record.get("owner") in ("gone", "collected") or record.get("state") == "closed":
+                if not resume:
+                    return Native("refused", "closed native execution: resume=False", code=RESUME_FAILED)
+                resumed = oc_agy.resume_frontend(session, host=host, reopen=False)
+                if not resumed.get("ok"):
+                    return Native("refused", f"resume failed: {resumed.get('detail')}", code=RESUME_FAILED)
+                try:
+                    record = oc_agy.wait_ready(host, session)
+                except oc_backend.SeatError as error:
+                    return Native("refused", f"resume failed: {_one_line(error)}", code=RESUME_FAILED)
+            if idle_only:
+                verdict, reason = oc_steer.agy_gate(record, manager=True)
+                if verdict == "wait":
+                    return Native("refused", f"busy: {reason}", code=SEND_BUSY)
+                if verdict == "refuse":
+                    return Native("refused", f"refuse: {reason}")
+            else:
+                from claude_headless import antigravity
+                owner, state = record.get("owner"), record.get("state")
+                if owner != "owned":
+                    return Native("refused", f"native owner is {owner or 'unavailable'}")
+                if record.get("durability") != "verified":
+                    return Native("refused", "native logging durability is not verified")
+                if record.get("start_failure") or state in ("launch_failed", "launch_blocked", "closing failed start"):
+                    return Native("refused", f"its launch did not complete ({state or 'start_failure'})")
+                if state in ("closing", "closed"):
+                    return Native("refused", f"not_ready: native frontend is {state}")
+                choices = record.get("choices")
+                if (state in ("launching", "initializing", "registered", "starting") or record.get("ready") is False
+                        or record.get("setup_complete") is False
+                        or (isinstance(choices, dict) and choices.get("verified") is False)):
+                    return Native("refused", "not_ready: native frontend is not ready yet", code=SEND_BUSY)
+                if state != "ready":
+                    return Native("refused", f"state {state}, owner {owner}")
+                blocker = antigravity.idle_blocker(record, include_tasks=False, only_if_idle=False)
+                if blocker is not None:
+                    code, detail = blocker
+                    if code in ("own_turn", "pending_input", "wake_due", "retry", "bg_rpc_open",
+                                "episode_open", "not_ready", "closing"):
+                        return Native("refused", f"busy ({code}): {detail}", code=SEND_BUSY)
+                    return Native("refused", f"refuse ({code}): {detail}")
+        except Exception as error:  # noqa: BLE001 — no Send was attempted
+            return Native("refused", f"the Antigravity host could not be read before the send: {_one_line(error)}")
+        try:
+            receipt = oc_agy.deliver(host, session, record["generation"], message, message_id, stamp=stamp,
+                                     only_if_idle=idle_only,
+                                     mail_meta=dict(mail_meta) if mail_meta is not None else None)
+        except oc_backend.SeatBusy as busy:
+            reason = busy.reason or (busy.extra or {}).get("reason") or "busy"
+            return Native("refused", f"busy ({reason}): nothing was delivered", code=SEND_BUSY)
+        except oc_backend.SeatError as error:
+            seen = _quietly(self.look, session, message_id)
+            if isinstance(seen, Native):
+                return seen
+            if error.lost or error.exit_code == oc_backend.EXIT_UNKNOWN or isinstance(seen, str):
+                return Native("uncertain", f"native input outcome unknown ({_one_line(error)}); query only, "
+                                           "never replayed", consumed_state="unknown")
+            return Native("refused", f"the native host refused it: {_one_line(error)}", code=_busy(error))
+        return _agy_native(receipt, session, message_id)
+
     def look(self, session: str, message_id: str) -> Native | None:
         """Query this exact receipt across native resume; its original generation remains the witness."""
         import oc_agy
@@ -697,29 +905,37 @@ class AgyAdapter:
 
 
 def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
-    """Translate exact native consumption evidence, retaining submitted bytes for the Door's comparison."""
+    """Translate exact native consumption evidence, retaining submitted bytes for the Door's comparison. Admission
+    (``pending``/``delivered``) and native consumption (``consumed_state``) stay separate questions."""
     import oc_agy
     if (not isinstance(receipt, dict) or receipt.get("execution_id") != session
             or receipt.get("message_uuid") != message_id):
-        return Native("uncertain", "the native receipt names a different execution or message UUID; never replayed")
+        return Native("uncertain", "the native receipt names a different execution or message UUID; never replayed",
+                      consumed_state="unknown")
     text = receipt.get("submitted") if isinstance(receipt.get("submitted"), str) else None
     state = oc_agy.receipt_state(receipt)
     if text is None or receipt.get("original") != text:
         return Native("uncertain", "the native receipt has a different body or lacks exact input bytes; never acknowledged",
-                      text)
+                      text, consumed_state="unknown")
     if state in ("completed", "consumed"):
-        return Native("delivered", f"Antigravity {state} this input", text)
+        return Native("delivered", f"Antigravity {state} this input", text, consumed_state="consumed")
     if state == "consumption_unknown" or state in ("uncertain", "cancelled", "withheld"):
-        return Native("uncertain", f"native consumption is {state}; query only, never replayed", text)
+        return Native("uncertain", f"native consumption is {state}; query only, never replayed", text,
+                      consumed_state="unknown")
     if state in ("accepted", "admitted"):
-        return Native("pending", f"native receipt {state}: accepted input is not yet consumed", text)
-    return Native("uncertain", f"native receipt state {state} does not prove admission or consumption; never replayed", text)
+        return Native("pending", f"native receipt {state}: accepted input is not yet consumed", text,
+                      consumed_state="not_consumed")
+    return Native("uncertain", f"native receipt state {state} does not prove admission or consumption; never replayed",
+                  text, consumed_state="unknown")
 
 
 class OpenCodeAdapter:
     """OpenCode: ``oc_client.oc_prompt`` with the Door's pre-chosen ``msg_`` id and the send stamp in its metadata
-    (``steer`` for now, ``queue`` for idle), then ``oc_client.prompt_evidence`` by that exact id."""
+    (``steer`` for now, ``queue`` for idle), then ``oc_client.prompt_evidence`` by that exact id. ``look`` keeps
+    admission (inbox pending · history delivered) apart from model consumption, and never calls a history-present input
+    consumed on a zero-output HTTP 400 step or without positive output on a following assistant step."""
     backend = "opencode"
+    once_per_id = True   # OpenCode admits one msg_ id once: the same id may be re-taken after an unknown outcome
 
     def mint(self) -> str:
         import time
@@ -740,14 +956,101 @@ class OpenCodeAdapter:
                                        "never replayed")
         return seen
 
+    # @beacon[
+    #   id=engine@OpenCodeAdapter.send_prepared,
+    #   slice_labels=opc-engine,opc-opencode-sessions,opc-mail,
+    #   kind=ast,
+    #   comment=Queue one prepared body as a steer under the caller-chosen msg_ id and return the exact evidence read back. An idle-class prepared send checks the active-turn registry strictly before any input and refuses typed SEND_BUSY, so it never uses the legacy queue; stamp and mail_meta ride the prompt metadata. Never recomposes, never writes engine_once.,
+    # ]
+    def send_prepared(self, session: str, message: str, *, message_id: str, when: str, stamp: dict | None = None,
+                      mail_meta: Mapping[str, Any] | None = None, resume: bool = False) -> Native:
+        """Strictly pre-input idle check, then one steer-class prompt under ``message_id``; never the legacy queue."""
+        import oc_client
+        if when == "idle":
+            ok, active = oc_client.oc_status()
+            if not ok or session in active:
+                return Native("refused", "busy: idle send waits for turn boundary", code=SEND_BUSY)
+        meta = {}
+        if stamp:
+            meta["stamp"] = stamp
+        if mail_meta is not None:
+            meta["mail_meta"] = dict(mail_meta)
+        code, item = oc_client.oc_prompt(session, message, delivery="steer", id=message_id,
+                                         metadata=meta or None)
+        if 400 <= code < 500:
+            return Native("refused", f"OpenCode refused the prompt ({code}: {str(item)[:200]})")
+        if code != 200:
+            raise RuntimeError(f"OpenCode answered {code} to the prompt: {str(item)[:200]}")
+        seen = self.look(session, message_id)
+        if seen is None:
+            return Native("uncertain", "admitted, and absent from the session's inbox and history: effects unknown, "
+                                       "never replayed", consumed_state="unknown")
+        return seen
+
+    # @beacon[
+    #   id=engine@OpenCodeAdapter.look,
+    #   slice_labels=opc-engine,opc-opencode-sessions,opc-mail,
+    #   kind=ast,
+    #   comment=Read one exact msg_ id's admission (inbox pending · history delivered · missing) and, separately, whether the model consumed it: positive model output on a following assistant step before the next user input is consumed; an immediate zero-output provider.invalid-request / HTTP 400 step is not_consumed with its error as evidence, never consumed; an absent, unreadable or ambiguous following step (an ended session alone included) is unknown. Read-only: never sends, never fabricates consumption.,
+    # ]
     def look(self, session: str, message_id: str) -> Native | None:
-        from oc_client import prompt_evidence
-        state, item = prompt_evidence(session, message_id)
+        """Query the exact id; admission is the state, model consumption its own ``consumed_state`` verdict."""
+        import oc_client
+        state, item = oc_client.prompt_evidence(session, message_id)
         if state == "missing":
             return None
-        if state == "delivered":
-            return Native("delivered", "in the session's history", _opencode_text(item))
-        return Native("pending", "in the session's inbox, taken at its next step boundary", _opencode_text(item))
+        text = _opencode_text(item)
+        if state == "pending":
+            return Native("pending", "in the session's inbox", text, consumed_state="not_consumed")
+        if state != "delivered":
+            return Native("uncertain", f"unrecognised admission state {state!r}; never acknowledged", text,
+                          consumed_state="unknown")
+        try:   # the ordered history is where a following model step can be read
+            rows = oc_client.oc_messages(session)
+        except Exception:  # noqa: BLE001 — an unread history proves nothing about consumption
+            return Native("delivered", "in session history; history unreadable, consumption unproved", text,
+                          consumed_state="unknown")
+        index = None
+        if isinstance(rows, list):
+            index = next((i for i, row in enumerate(rows)
+                          if isinstance(row, dict) and row.get("id") == message_id), None)
+        if index is None:
+            return Native("delivered", "in session history; consumption unproved", text, consumed_state="unknown")
+        assistants = []
+        for row in rows[index + 1:]:
+            if not isinstance(row, dict):
+                continue
+            if oc_client.msg_type(row) == "user":
+                break
+            if oc_client.msg_type(row) == "assistant":
+                assistants.append(row)
+        if any(_has_model_output(row) for row in assistants):
+            return Native("delivered", "consumed by model step", text, consumed_state="consumed")
+        if assistants:
+            first = assistants[0]
+            raw = first.get("error")
+            error = oc_client.msg_error(first)
+            searchable = " ".join(part for part in [
+                error,
+                str(raw.get("name") or "") if isinstance(raw, dict) else "",
+                str(raw.get("code") or "") if isinstance(raw, dict) else "",
+                str(raw.get("status") or "") if isinstance(raw, dict) else "",
+            ] if part)
+            if (re.search(r"provider\.invalid-request|\bhttp\s*400\b", searchable, re.IGNORECASE)
+                    or (isinstance(raw, dict) and raw.get("status") == 400)):
+                return Native("delivered", "history-present user input failed zero-output HTTP 400; not consumed",
+                              text, consumed_state="not_consumed",
+                              evidence={"error": (error or str(raw))[:300]})
+        # No following step, an ambiguous failure, or an ended session: nothing proves either answer.
+        return Native("delivered", "in session history; consumption unproved", text, consumed_state="unknown")
+
+
+def _has_model_output(message: dict) -> bool:
+    """Positive model processing: readable text or reasoning, a tool call, or output/reasoning tokens (never admission)."""
+    import oc_client
+    tokens = oc_client.msg_tokens(message)
+    return bool(oc_client.msg_text(message).strip()) or bool(oc_client.msg_reasoning(message).strip()) \
+        or bool(oc_client.msg_tools(message)) or tokens["output"] > 0 or tokens["reasoning"] > 0
 
 
 def _opencode_text(item: dict | None) -> str | None:

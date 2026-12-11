@@ -88,6 +88,68 @@ def _uncursor(kind, value):
         raise ValueError("invalid cursor for this question") from None
 
 
+_OVERDUE_NOW_S = 900.0
+_OVERDUE_SENDERS = frozenset({"manager", "role:primary", "role:inbox", "dan"})
+
+
+def _parse_mail_id(value: int | str) -> int:
+    """``M-<n>`` in any case, ``<n>`` or a positive ``int`` → the message id; anything else is a bad ask."""
+    if isinstance(value, bool):
+        raise ValueError("expected message id M-‹n› or positive integer")
+    if isinstance(value, int):
+        mid = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if text[:2].lower() == "m-" and text[2:].isdigit():
+            mid = int(text[2:])
+        elif text.isdigit():
+            mid = int(text)
+        else:
+            raise ValueError("expected message id M-‹n› or positive integer")
+    else:
+        raise ValueError("expected message id M-‹n› or positive integer")
+    if mid < 1:
+        raise ValueError("expected message id M-‹n› or positive integer")
+    return mid
+
+
+def _mail_summary(row, *, now: float, include_body: bool = False) -> dict:
+    """The narrow mailbox row every mailbox question answers with: envelope facts, age and the overdue flag.
+
+    ``body`` is added only when the caller asked for bodies, so a listing never leaks a message's text.
+    """
+    base_ts = max(float(row["created_at"]), float(row["not_before"])) if row["not_before"] is not None \
+        else float(row["created_at"])
+    age_s = max(0.0, float(now) - base_ts)
+    overdue = bool(row["state"] == "pending" and row["when"] == "now" and row["sender"] in _OVERDUE_SENDERS
+                   and age_s > _OVERDUE_NOW_S)
+    data = {"id": int(row["id"]), "mail_id": f"M-{row['id']}", "key": row["key"], "kind": row["kind"],
+            "sender": row["sender"], "sender_session": row["sender_session"], "authority": row["authority"],
+            "sender_actor": row["sender_actor"], "sender_class": row["sender_class"],
+            "author_kind": row["author_kind"], "recipient": row["recipient"], "program": row["program"],
+            "when": row["when"], "not_before": row["not_before"], "reply_to": row["reply_to"],
+            "repeats": row["repeats"], "about": row["about"], "about_rev": row["about_rev"],
+            "state": row["state"], "version": row["version"], "created_at": row["created_at"],
+            "due_at": row["due_at"], "delivered_at": row["delivered_at"], "settled_at": row["settled_at"],
+            "delivered_to": row["delivered_to"], "delivered_scope": row["delivered_scope"],
+            "delivered_tenure": row["delivered_tenure"], "native_message_id": row["native_message_id"],
+            "consumed_state": row["consumed_state"], "consumed_at": row["consumed_at"],
+            "answered_by": row["answered_by"], "answered_at": row["answered_at"],
+            "waiting_for": row["waiting_for"], "why": row["why"], "age_s": round(age_s, 3),
+            "overdue": overdue}
+    if include_body is True:
+        data["body"] = row["body"]
+    return data
+
+
+def _attempt_summary(row, *, include_body: bool = False) -> dict:
+    """One delivery attempt: its composed body only when the caller asked for bodies."""
+    data = dict(row)
+    if include_body is not True:
+        data.pop("composed_body", None)
+    return data
+
+
 def _session_data(view):
     assessment = view.assessment or {}
     work, lifecycle = assessment.get("work") or {}, assessment.get("lifecycle") or {}
@@ -167,9 +229,9 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
 
 # @beacon[
 #   id=engine-room@Room,
-#   slice_labels=opc-room-api,opc-engine,opc-data-questions,
+#   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence and Store.reader never migrates.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, and the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write; only Room.program adds messages_waiting and inherited_reviews.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -281,7 +343,17 @@ class Room:
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
         cov, reasons = {"store": "ok"}, list(stale)
+        # Fail-closed restore honesty (W2-A §6.7, I4): a marker still on disk means the facts being read may have been
+        # taken across a Group N restore boundary. Reading it is read-only; nothing here consumes or quarantines it.
+        marker_state = self.store.restore_marker_state()
+        if marker_state is not None:
+            cov["store"] = marker_state
+            reasons.append(f"store: {marker_state}")
+            if error is None:
+                error = ("unknown_coverage", f"store: {marker_state}")
         for source, entry in raw.items():
+            if source == "store" and marker_state is not None:
+                continue
             state = coverage_state(entry) if isinstance(entry, dict) else str(entry)
             cov[source] = state or "unknown"
             if state in ("silent", "stale", "not_indexed", "not_offered", "unknown", "unnoted", "absent") or (
@@ -312,6 +384,10 @@ class Room:
         if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)):
             return []
         return [dict(r) for r in self.store.read(f"SELECT * FROM {table}" + (" WHERE " + where if where else ""), args)]
+
+    def _has_table(self, name: str) -> bool:
+        """Whether an established table exists, without any admission step: the probe the mailbox questions use."""
+        return bool(self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
 
     def _standing_holder(self, role):
         """Read the open standing declaration, honoring elected fallbacks without Seats.ensure."""
@@ -388,6 +464,7 @@ class Room:
             data = {"address": address, "canonical": f"role:{role}", "kind": "role", "status": status,
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
+                    "leg_id": None,
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
                     "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
                     f"nobody holds the {role}", "state_at": view.state_at if view else None,
@@ -417,7 +494,8 @@ class Room:
         data = {"address": address, "canonical": resolved.canonical, "kind": resolved.kind,
                 "status": resolved.status.value, "session": resolved.session, "state": state or "unknown",
                 "phase": phase or "unknown", "role": resolved.role, "program": resolved.program,
-                "socket": resolved.socket, "redirect": resolved.redirect, "reason": resolved.reason,
+                "socket": resolved.socket, "leg_id": resolved.leg_id,
+                "redirect": resolved.redirect, "reason": resolved.reason,
                 "state_at": resolved.holder_state_at, "state_source": resolved.holder_state_source,
                 "end_reason": resolved.end_reason}
         if resolved.holder:
@@ -451,6 +529,33 @@ class Room:
         allocator = self.allocator(p)
         data.update(allocator=allocator["data"] if allocator["ok"] and not allocator["error"] else None,
                     work_facts=view.work_facts, clock_passes=view.clock_passes, records=view.records)
+        # Additive mailbox projections (W2-A §6.7): only this detail answer carries them (Room.programs() rows keep
+        # their exact key set), and they are read-only counts plus the overdue ids a Manager acts on.
+        messages_waiting = {"count": 0, "overdue": 0, "overdue_ids": []}
+        inherited_reviews = {"open": 0}
+        if self._has_table("msg_messages"):
+            now = float(self.clock())
+            pending_rows = self.store.read(
+                'SELECT id, "when", sender, created_at, not_before FROM msg_messages '
+                "WHERE program = ? AND state IN ('pending', 'delivering', 'uncertain', 'held') ORDER BY id",
+                (p,),
+            )
+            overdue_ids = []
+            for r in pending_rows:
+                base_ts = max(float(r["created_at"]), float(r["not_before"])) if r["not_before"] is not None \
+                    else float(r["created_at"])
+                if r["when"] == "now" and r["sender"] in _OVERDUE_SENDERS and (now - base_ts) > _OVERDUE_NOW_S:
+                    overdue_ids.append(f"M-{r['id']}")
+            messages_waiting = {"count": len(pending_rows), "overdue": len(overdue_ids),
+                                "overdue_ids": overdue_ids[:20]}
+            if self._has_table("msg_handover_obligations"):
+                open_n = int(self.store.read(
+                    "SELECT COUNT(*) FROM msg_handover_obligations o JOIN msg_messages m ON m.id = o.message "
+                    "WHERE m.program = ? AND o.state = 'open'",
+                    (p,),
+                )[0][0])
+                inherited_reviews = {"open": open_n}
+        data.update(messages_waiting=messages_waiting, inherited_reviews=inherited_reviews)
         items, more, next_cursor, session_stale = None, False, None, []
         if data["allocator"] is None:
             session_stale.append("allocator: " + (allocator.get("error") or {}).get("message", "unknown coverage"))
@@ -1240,3 +1345,149 @@ class Room:
             "the keeper has recorded no heartbeat yet" if at is None else f"the keeper heartbeat is {age:.0f} s old")
         return self._answer(data={"present": bool(rows), "last_at": at, "age_s": age, "state": state,
                                   "stale": state != "ok", "why": why}, coverage={"store": "ok"})
+    # ------------------------------------------------------------------ mailbox (W2-A §6.7: read-only, narrow, paged)
+
+    @_query
+    def mail_pending(self, *, to: str | None = None, program: str | None = None, sender: str | None = None,
+                     limit: int = 20, cursor: str | None = None) -> dict:
+        """Messages still waiting for delivery, oldest due first, 20 per page, bodies never included."""
+        _limit(limit)
+        after = _uncursor("mail_pending", cursor)
+        if after is not None and not (
+                isinstance(after, list) and len(after) == 2 and isinstance(after[0], (int, float))
+                and not isinstance(after[0], bool) and isinstance(after[1], int) and not isinstance(after[1], bool)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("msg_messages"):
+            return self._answer(data={"count": 0, "overdue": 0}, items=[], more=False, cursor=None)
+        where = ["state IN ('pending', 'delivering', 'uncertain', 'held')"]
+        args: list = []
+        if to is not None:
+            where.append("recipient = ?")
+            args.append(to)
+        if program is not None:
+            where.append("program = ?")
+            args.append(_handle(program))
+        if sender is not None:
+            where.append("sender = ?")
+            args.append(sender)
+        if after is not None:
+            where.append("(due_at > ? OR (due_at = ? AND id > ?))")
+            args.extend([float(after[0]), float(after[0]), int(after[1])])
+        rows = self.store.read("SELECT * FROM msg_messages WHERE " + " AND ".join(where)
+                               + " ORDER BY due_at ASC, id ASC LIMIT ?", (*args, limit + 1))
+        more = len(rows) > limit
+        page = rows[:limit]
+        now = float(self.clock())
+        items = [_mail_summary(r, now=now, include_body=False) for r in page]
+        next_cursor = _cursor("mail_pending", [page[-1]["due_at"], int(page[-1]["id"])]) if more else None
+        return self._answer(data={"count": len(items), "overdue": sum(1 for item in items if item["overdue"])},
+                            items=items, more=more, cursor=next_cursor)
+
+    @_query
+    def mail_get(self, message_id: int | str, *, body: bool = False) -> dict:
+        """One message's envelope, its record anchors and attempts, and its body only when asked for it."""
+        mid = _parse_mail_id(message_id)
+        if not self._has_table("msg_messages"):
+            return self._answer(error=("not_found", f"no message M-{mid}"))
+        rows = self.store.read("SELECT * FROM msg_messages WHERE id = ?", (mid,))
+        if not rows:
+            return self._answer(error=("not_found", f"no message M-{mid}"))
+        data = _mail_summary(rows[0], now=float(self.clock()), include_body=bool(body))
+        data["records"] = ([dict(r) for r in self.store.read(
+            "SELECT * FROM msg_records WHERE message_id = ? ORDER BY role, parent_uuid", (mid,))]
+            if self._has_table("msg_records") else [])
+        data["attempts"] = ([_attempt_summary(a, include_body=bool(body)) for a in self.store.read(
+            "SELECT * FROM msg_attempts WHERE message = ? ORDER BY n", (mid,))]
+            if self._has_table("msg_attempts") else [])
+        obligation = (self.store.read("SELECT * FROM msg_handover_obligations WHERE message = ?", (mid,))
+                      if self._has_table("msg_handover_obligations") else [])
+        data["handover_obligation"] = dict(obligation[0]) if obligation else None
+        return self._answer(data=data)
+
+    @_query
+    def mail_by_record(self, record_ap: str, *, limit: int = 20, cursor: str | None = None) -> dict:
+        """Every message anchored to one Workflowy record, oldest first, 20 per page."""
+        _limit(limit)
+        ap = _handle(record_ap)
+        after = _uncursor("mail_by_record", cursor)
+        if after is not None and (not isinstance(after, int) or isinstance(after, bool)):
+            raise ValueError("invalid cursor for this question")
+        if not (self._has_table("msg_messages") and self._has_table("msg_records")):
+            return self._answer(data={"record_ap": ap}, items=[], more=False, cursor=None)
+        sql = ("SELECT DISTINCT m.* FROM msg_messages m JOIN msg_records r ON r.message_id = m.id "
+               "WHERE r.node_ap = ?")
+        args: list = [ap]
+        if after is not None:
+            sql += " AND m.id > ?"
+            args.append(after)
+        rows = self.store.read(sql + " ORDER BY m.id ASC LIMIT ?", (*args, limit + 1))
+        more = len(rows) > limit
+        page = rows[:limit]
+        now = float(self.clock())
+        items = [_mail_summary(r, now=now, include_body=False) for r in page]
+        next_cursor = _cursor("mail_by_record", int(page[-1]["id"])) if more else None
+        return self._answer(data={"record_ap": ap}, items=items, more=more, cursor=next_cursor)
+
+    @_query
+    def mail_asks(self, *, open_only: bool = True, program: str | None = None, limit: int = 20,
+                  cursor: str | None = None) -> dict:
+        """Asks, open (delivered and unanswered) by default, oldest first, 20 per page."""
+        _limit(limit)
+        after = _uncursor("mail_asks", cursor)
+        if after is not None and (not isinstance(after, int) or isinstance(after, bool)):
+            raise ValueError("invalid cursor for this question")
+        if not self._has_table("msg_messages"):
+            return self._answer(data={"open_only": bool(open_only)}, items=[], more=False, cursor=None)
+        where, args = ["kind = 'ask'"], []
+        if open_only:
+            where.append("state = 'delivered' AND answered_by IS NULL")
+        if program:
+            where.append("program = ?")
+            args.append(_handle(program))
+        if after is not None:
+            where.append("id > ?")
+            args.append(after)
+        rows = self.store.read("SELECT * FROM msg_messages WHERE " + " AND ".join(where)
+                               + " ORDER BY id ASC LIMIT ?", (*args, limit + 1))
+        more = len(rows) > limit
+        page = rows[:limit]
+        now = float(self.clock())
+        items = [_mail_summary(r, now=now, include_body=False) for r in page]
+        next_cursor = _cursor("mail_asks", int(page[-1]["id"])) if more else None
+        return self._answer(data={"open_only": bool(open_only)}, items=items, more=more, cursor=next_cursor)
+
+    @_query
+    def mail_inherited(self, *, open_only: bool = True, to: str | None = None, program: str | None = None,
+                       limit: int = 20, cursor: str | None = None) -> dict:
+        """Accepted-but-unconsumed handover reviews, 20 per page, never a message body."""
+        _limit(limit)
+        after = _uncursor("mail_inherited", cursor)
+        if after is not None and (not isinstance(after, int) or isinstance(after, bool)):
+            raise ValueError("invalid cursor for this question")
+        if not (self._has_table("msg_handover_obligations") and self._has_table("msg_messages")):
+            return self._answer(data={"open_only": bool(open_only)}, items=[], more=False, cursor=None)
+        sql = ("SELECT o.*, m.kind, m.sender, m.recipient, m.program, m.state AS message_state, "
+               "m.consumed_state, m.delivered_to, m.native_message_id "
+               "FROM msg_handover_obligations o JOIN msg_messages m ON m.id = o.message WHERE 1=1")
+        args: list = []
+        if open_only:
+            sql += " AND o.state = 'open'"
+        if to:
+            sql += " AND (o.scope = ? OR o.owner_scope = ? OR o.owner_session = ?)"
+            args.extend([to, to, to])
+        if program:
+            sql += " AND m.program = ?"
+            args.append(_handle(program))
+        if after is not None:
+            sql += " AND o.message > ?"
+            args.append(after)
+        rows = self.store.read(sql + " ORDER BY o.message ASC LIMIT ?", (*args, limit + 1))
+        more = len(rows) > limit
+        page = rows[:limit]
+        items = [{key: r[key] for key in ("message", "scope", "owner_scope", "owner_tenure", "owner_session",
+                                          "notice", "state", "opened_at", "resolved_at", "resolved_by",
+                                          "resolution", "evidence", "kind", "sender", "recipient", "program",
+                                          "message_state", "consumed_state", "delivered_to", "native_message_id")}
+                 | {"mail_id": f"M-{r['message']}"} for r in page]
+        next_cursor = _cursor("mail_inherited", int(page[-1]["message"])) if more else None
+        return self._answer(data={"open_only": bool(open_only)}, items=items, more=more, cursor=next_cursor)

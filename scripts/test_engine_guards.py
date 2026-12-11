@@ -39,6 +39,10 @@ W1-F1 (spec [ap:N1Y42G] §9.2.7) adds one:
 W1-F2.Join activates the same source-of-truth rules over production files repository-wide:
 literal live-phase copies, non-live-to-settled formatting and direct zombie-blind process witnesses.
 Every new scanner is first exercised against a planted violation; inherited hits remain real failures.
+
+W2-A P1 ([ap:Z6W2VV] §6.1) adds the mailbox and Strand boundaries: each package owns its code, a declared
+multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` pair ``("strand", "msg")``,
+Seats imports neither ``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``.
 """
 from __future__ import annotations
 
@@ -55,7 +59,11 @@ from engine.store import Store, StoreError, WriteRefused
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
-OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc"}  # engine/<package>/ → the module its code writes as
+OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
+          "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
+# W2-A P1's closed cross-module outbox allowlist: the Strand's own loss record with its notice, and no other pair.
+# Later units add their own pair when they land; nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg")})
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -145,19 +153,66 @@ def python_files(root: Path):
 
 # ------------------------------------------------------------------ the three guards, each over a tree
 
+def _is_store_receiver(expr: ast.AST) -> bool:
+    """``store``, ``the_store``, ``self.store``, ``seats.store`` …: a receiver whose ``write`` is the Store's own."""
+    return ((isinstance(expr, ast.Name) and (expr.id == "store" or expr.id.endswith("_store")))
+            or (isinstance(expr, ast.Attribute) and (expr.attr == "store" or expr.attr.endswith("_store"))))
+
+
 def foreign_writes(engine: Path) -> list[str]:
-    """Engine code opening ``write("X")`` or ``schema("X…")`` as a module other than its own."""
+    """Engine code opening ``write(...)`` or ``schema("X…")`` as a module other than its own.
+
+    A ``write`` declaration is the module name (``store.write("seats")``), a literal tuple/list/set
+    (``store.write(("strand", "msg"))``), or the ``module=`` keyword; a declared set must include the caller
+    package's own module and may cross into another module only through ``OUTBOX_WRITES``. Anything dynamic
+    (a name, a call, a non-string member) is a violation: the allowlist can never be validated from it."""
     found = []
     for path in python_files(engine):
         parts = path.relative_to(engine).parts
         own = "engine" if len(parts) == 1 else OWNERS.get(parts[0], parts[0])
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr in ("write", "schema") and node.args
-                    and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
-                module = node.args[0].value.split(".")[0]
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            if node.func.attr == "schema":
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    module = node.args[0].value.split(".")[0]
+                    if module != own:
+                        found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes as {module!r}")
+                continue
+            if node.func.attr != "write" or not _is_store_receiver(node.func.value):
+                continue   # os.write, fh.write, clock.write, mirror.write, Store's own self.write(module) …
+            if len(node.args) == 1 and not node.keywords:
+                arg = node.args[0]
+            elif not node.args and len(node.keywords) == 1 and node.keywords[0].arg == "module":
+                arg = node.keywords[0].value
+            else:
+                found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes with non-literal "
+                             "module declaration")
+                continue
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                module = arg.value.split(".")[0]
                 if module != own:
                     found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes as {module!r}")
+                continue
+            if isinstance(arg, (ast.Tuple, ast.List, ast.Set)):
+                if not arg.elts:
+                    found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes with empty "
+                                 "module declaration")
+                elif any(not (isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value)
+                         for elt in arg.elts):
+                    found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes with non-literal "
+                                 "module declaration")
+                else:
+                    declared = frozenset(elt.value for elt in arg.elts)
+                    if own not in declared:
+                        found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes without its own "
+                                     f"module ({sorted(declared)})")
+                    elif any((own, extra) not in OUTBOX_WRITES for extra in (declared - {own})):
+                        found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes undeclared "
+                                     f"outbox set {sorted(declared)!r}")
+                continue
+            found.append(f"{path.relative_to(engine)}:{node.lineno} {own} code writes with non-literal "
+                         "module declaration")
     return found
 
 
@@ -165,9 +220,10 @@ SEATS_META_SEAMS = frozenset({"address.py"})   # U06-L2 address resolver imports
 
 
 def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
-    """Seats' code importing ``engine.meta``, ``engine.switchboard`` or ``engine.desk``, absolutely or relatively;
-    Meta is permitted only in the exact files ``SEATS_META_SEAMS`` names (address.py, the read-only address
-    resolver); the Switchboard and the Desk are nowhere."""
+    """Seats' code importing ``engine.meta``, ``engine.switchboard``, ``engine.desk``, ``engine.msg`` or
+    ``engine.strand``, absolutely or relatively; Meta is permitted only in the exact files ``SEATS_META_SEAMS``
+    names (address.py, the read-only address resolver); the Switchboard, the Desk, the mailbox and the Strand are
+    nowhere (the mailbox reaches Seats only through the Store and the injected Door)."""
     found = []
     for path in python_files(engine / "seats"):
         package = ["engine", *path.relative_to(engine).parts[:-1]]
@@ -181,8 +237,8 @@ def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
                 names = [base] + [f"{base}.{alias.name}" for alias in node.names]
             else:
                 continue
-            banned = (("engine.switchboard", "engine.desk") if rel in SEATS_META_SEAMS
-                      else ("engine.meta", "engine.switchboard", "engine.desk"))
+            banned = (("engine.switchboard", "engine.desk", "engine.msg", "engine.strand") if rel in SEATS_META_SEAMS
+                      else ("engine.meta", "engine.switchboard", "engine.desk", "engine.msg", "engine.strand"))
             if any(n == m or n.startswith(m + ".") for n in names for m in banned):
                 found.append(f"{path.relative_to(engine)}:{node.lineno} imports {', '.join(names)}")
     return found
@@ -1416,3 +1472,51 @@ def test_w1f3_single_carrier_app_switchboard_meta_and_prompt_drift_allowlist(tmp
     assert w1f3_switchboard_context(scripts) == ["checks.py:2 calls context_report",
                                                  "checks.py:3 reads facts.get('context')"]
     assert w1f3_switchboard_context(SCRIPTS) == []
+# ------------------------------------------------------------------ W2-A P1 ([ap:Z6W2VV] §6.1): the mailbox and Strand boundaries
+
+def msg_and_strand_json_extract(engine: Path) -> list[str]:
+    """``scripts/engine/msg/`` and ``scripts/engine/strand/`` never use SQL ``json_extract`` predicates or indexes."""
+    found = []
+    for package in ("msg", "strand"):
+        folder = engine / package
+        if not folder.exists():
+            continue
+        for path in python_files(folder):
+            rel = path.relative_to(engine).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if "json_extract" in line.lower():
+                    found.append(f"{rel}:{lineno} uses json_extract")
+    return sorted(found)
+
+
+def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
+    """The mailbox and the Strand keep their hot predicates in columns, never in SQL ``json_extract``."""
+    sample = tmp_path / "engine"
+    assert msg_and_strand_json_extract(sample) == []
+    for package in ("msg", "strand"):
+        target = sample / package / "planted.py"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("SQL = \"SELECT * FROM t WHERE json_extract(body, '$.x') = 1\"\n", encoding="utf-8")
+    assert msg_and_strand_json_extract(sample) == [
+        "msg/planted.py:1 uses json_extract",
+        "strand/planted.py:1 uses json_extract",
+    ]
+    assert msg_and_strand_json_extract(ENGINE) == []   # the repository as it is
+
+
+def test_w2a_closed_outbox_owners_and_allowlist():
+    """§6.1: the mailbox and the Strand own their code, and ("strand", "msg") is W2-A's only cross-module pair."""
+    assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
+    assert OUTBOX_WRITES == frozenset({("strand", "msg")})
+
+
+@pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",
+                                  "from engine import strand", "from ..msg import Mail", "from ..strand import Strand"])
+def test_w2a_seats_never_imports_the_mailbox_or_the_strand(tmp_path, line):
+    """Guard 2 over the two new packages: Seats reaches them through the Store and the injected Door, never an import."""
+    engine = tmp_path / "engine"
+    seats = engine / "seats"
+    seats.mkdir(parents=True)
+    (seats / "planted.py").write_text(f"{line}\n", encoding="utf-8")
+    found = seats_imports_meta_or_switchboard(engine)
+    assert found and all(item.startswith("seats/planted.py:1 ") for item in found)

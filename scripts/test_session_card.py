@@ -662,8 +662,11 @@ def test_may_send_codes(changes, code, resume):
 
 
 def test_may_send_without_only_if_idle_admits_a_busy_turn():
-    busy = neon_card(turn={'state': 'in_progress'}, work={'pending_inputs': 1, 'wake': 'pending', 'retry': True})
+    busy = neon_card(turn={'state': 'in_progress'})
     assert sc.may_send(busy, only_if_idle=False) == {'ok': True, 'code': None, 'resume': False}
+    for work, code in (({'pending_inputs': 1}, 'pending_input'),
+                       ({'wake': 'pending'}, 'wake_due'), ({'retry': True}, 'retry')):
+        assert sc.may_send(neon_card(turn={'state': 'in_progress'}, work=work), only_if_idle=False)['code'] == code
     assert sc.may_send(neon_card(process={'state': 'starting'}), only_if_idle=False)['code'] == 'not_ready'
 
 

@@ -101,7 +101,7 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     assert ".claude/.credentials.json" in grp_a.library["omit"]
     assert "*.lock" in grp_a.effective_excludes
 
-    # Group N: 15m+daily SQLite engine.sqlite3 with W2-A in_place_enabled=False gate.
+    # Group N: 15m+daily SQLite engine.sqlite3 with W2-A in_place_enabled=True (P2 config flip).
     grp_n = cat.groups["N"]
     assert grp_n.kind == "sqlite"
     assert grp_n.tiers == ("15m", "daily")
@@ -111,7 +111,7 @@ def test_real_config_v2_schema_and_groups(tmp_path):
     assert grp_n.folder == "engine"
     assert grp_n.sources == (".local/state/opencode-companion/engine/engine.sqlite3",)
     assert grp_n.required == (".local/state/opencode-companion/engine/engine.sqlite3",)
-    assert grp_n.restore["in_place_enabled"] is False
+    assert grp_n.restore["in_place_enabled"] is True
     assert grp_n.restore["units"] == ["oc-engine.service"]
     assert grp_n.restore["restore_marker"] == ".local/state/opencode-companion/engine/restore-marker.json"
 

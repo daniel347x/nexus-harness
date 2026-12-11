@@ -1,0 +1,49 @@
+"""The runtime mail worker CLI (W2-A §6.6 item 3): ``oc.sh mail_worker --runtime ‹runtime›``.
+
+One bounded MailWorker pass over the engine store: the mailbox schema is ensured, the Door, Seats, Meta and Mail are
+wired through their existing constructors, and the worker drains due looks then eligible takes for one runtime.
+``--json`` prints the pass summary as one object; otherwise one human-readable line.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+
+from engine import meta as engine_meta
+from engine.door import Door
+from engine.msg import Mail, MailWorker
+from engine.seats import Seats
+from engine.store import Store
+
+
+# @beacon[
+#   id=oc-mail-worker@main,
+#   slice_labels=opc-mail,opc-engine,
+#   kind=ast,
+#   comment=The one-shot runtime worker entry point: Store.open() with the mailbox schema ensured, the real Door/Seats/Meta/Mail wired, one bounded MailWorker.run_once pass and a JSON or one-line summary; used by oc-mail-<runtime>.service and oc.sh mail_worker.,
+# ]
+def main(argv=None) -> int:
+    """Run one mail worker pass for ``--runtime``; print its summary and exit 0."""
+    parser = argparse.ArgumentParser(prog="oc_mail_worker", description="Run one Engine Room mail worker pass.")
+    parser.add_argument("--runtime", choices=("claude", "opencode", "antigravity"), required=True)
+    parser.add_argument("--json", action="store_true", help="print the pass summary as JSON")
+    args = parser.parse_args(argv)
+    with Store.open() as store:
+        Mail.ensure(store)
+        door = Door(store)
+        seats = Seats(store, door=door)
+        meta_reader = engine_meta.Meta(store)
+        mail = Mail(store, seats, meta=meta_reader, door=door)
+        worker = MailWorker(store, args.runtime, door=door, mail=mail)
+        summary = worker.run_once()
+    if args.json:
+        print(json.dumps(summary, sort_keys=True))
+    else:
+        print(f"mail_worker {summary['runtime']}: looked {summary['looked']}, taken {summary['taken']}, "
+              f"delivered {summary['delivered']}, refused {summary['refused']}, "
+              f"uncertain {summary['uncertain']}, abandoned {summary['abandoned']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

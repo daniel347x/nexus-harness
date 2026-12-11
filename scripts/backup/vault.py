@@ -203,6 +203,14 @@ def write_json_new(path: Path | str, data: Any) -> None:
         os.fsync(handle.fileno())
 
 
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def write_json_atomic(path: Path | str, data: Any, *, mode: int | None = None) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -212,6 +220,8 @@ def write_json_atomic(path: Path | str, data: Any, *, mode: int | None = None) -
     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, open_mode)
     try:
         os.write(fd, raw)
+        if mode is not None:
+            os.fchmod(fd, mode)
         os.fsync(fd)
     except Exception:
         with contextlib.suppress(OSError):
@@ -1783,7 +1793,7 @@ def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any =
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, moves old database and -wal/-shm/-journal aside under unique dated names, hard-links the verified staged copy in, runs post-link quick_check, and then atomically writes Group N's L1 restore-marker.json (0600).,
+#   comment=In-place database restore for B, D, E, F, and N: gates Group N on restore.in_place_enabled (refusing w2a_reader_not_landed while false), refuses while owner_running, selects only a clean receipt (status ok, no missing_required, holder included), runs pre-link quick_check, and for Group N fsyncs restore-marker.json (0600, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1859,6 +1869,26 @@ def restore_in_place(
         os.chmod(staged, mode)
         refuse_if_running()
         target.parent.mkdir(parents=True, exist_ok=True)
+        # Write-before-link (W2-A §5.8): a durable phase="linking" marker must be on disk BEFORE the old
+        # database is moved aside and BEFORE os.link, so a crash between the link and the post-link
+        # quick_check still leaves Store.open() a marker that holds the restored messages.
+        marker_rel = rules.get("restore_marker")
+        marker_path: Path | None = None
+        marker_payload: dict[str, Any] | None = None
+        if isinstance(marker_rel, str) and marker_rel.strip():
+            marker_path = Path(marker_rel) if os.path.isabs(marker_rel) else (cat.home / marker_rel)
+            marker_payload = {
+                "schema_version": 1,
+                "group": group,
+                "snapshot": snapshot,
+                "restored_at": iso(restored_dt),
+                "engine_db": str(target),
+                "moved_aside": {},
+                "consumed_at": None,
+                "phase": "linking",
+            }
+            write_json_atomic(marker_path, marker_payload, mode=0o600)
+            _fsync_dir(marker_path.parent)
         for suffix, new_path in aside.items():
             current = Path(f"{target}{suffix}")
             if os.path.lexists(current):
@@ -1881,23 +1911,17 @@ def restore_in_place(
 
     with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(target))}?mode=ro", uri=True)) as db:
         out["quick_check_in_place"] = db.execute("PRAGMA quick_check").fetchone()[0]
+
+    # Strictly after the post-link quick_check: advance the SAME L1 marker (0600) atomically to
+    # phase="linked" with the final moved_aside record. group|snapshot|restored_at|engine_db stay
+    # byte-identical, so receipt_id is invariant across the linking and linked phases.
+    if marker_path is not None and marker_payload is not None:
+        linked_payload = {**marker_payload, "moved_aside": moved_aside_marker, "phase": "linked"}
+        write_json_atomic(marker_path, linked_payload, mode=0o600)
+        _fsync_dir(marker_path.parent)
+        out["restore_marker"] = str(marker_path)
+
     out["beside"] = [f"{target.name}{s}" for s in SQLITE_SIDECARS if os.path.lexists(f"{target}{s}")]
     out["start_again"] = rules.get("start") or f"start {stop.split(' (')[0]} again"
-
-    # Write L1 restore marker atomically (0600) when configured (Group N, §5.8).
-    marker_rel = rules.get("restore_marker")
-    if isinstance(marker_rel, str) and marker_rel.strip():
-        marker_path = Path(marker_rel) if os.path.isabs(marker_rel) else (cat.home / marker_rel)
-        marker_payload = {
-            "schema_version": 1,
-            "group": group,
-            "snapshot": snapshot,
-            "restored_at": iso(restored_dt),
-            "engine_db": str(target),
-            "moved_aside": moved_aside_marker,
-            "consumed_at": None,
-        }
-        write_json_atomic(marker_path, marker_payload, mode=0o600)
-        out["restore_marker"] = str(marker_path)
 
     return out

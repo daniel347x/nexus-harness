@@ -311,13 +311,26 @@ class Delivery:
     def put(self, result):
         self.store.agy_put('result', self.sid, result, result['result_id'])
 
+    # @beacon[
+    #   id=opc-neon-host@Delivery.is_current_turn,
+    #   slice_labels=opc-neon-host,opc-session-lifecycle,
+    #   kind=ast,
+    #   comment=Keep required reads from every input in the continuous running turn current across mid-turn steers, with scalar-input and preserved-start-step fallbacks for older records.,
+    # ]
     def is_current_turn(self, result):
-        """Judge required delivery and observation for the current input's turn; earlier turns remain visible history."""
+        """Judge required delivery for the current continuous turn; earlier turns remain visible history."""
+        current_inputs = self.record.get('current_turn_inputs')
         current = self.record.get('last_input_uuid')
-        if not current:
+        if isinstance(current_inputs, list) and current_inputs:
+            active_ids = {mid for mid in current_inputs if isinstance(mid, str) and mid}
+            if isinstance(current, str) and current:
+                active_ids.add(current)
+        elif isinstance(current, str) and current:
+            active_ids = {current}
+        else:
             return True
         if result.get('input_uuid'):
-            return result['input_uuid'] == current
+            return result['input_uuid'] in active_ids
         before = self.record.get('current_turn_before_step')
         if type(before) is int and before >= 0 and type(result.get('native_step_index')) is int:
             return result['native_step_index'] > before
@@ -555,10 +568,10 @@ class Delivery:
     #   id=opc-neon-host@Delivery.prepare,
     #   slice_labels=opc-neon-host,
     #   kind=ast,
-    #   comment=At a continuous PreInvocation boundary commit one ordered batch of retained result ranges rendered at each result's committed frame_version (defaulting legacy results to 1) from its committed manifest before returning injectSteps; late results and pending frontiers stay queued, and prepared output is not native acceptance.,
+    #   comment=At PreInvocation verify continuous native step ranges across accounted same-epoch USER_EXPLICIT and GENERIC MODEL interleavings, refusing unaccounted gaps before any chunk injection; commit ordered retained ranges at their pinned frame version and manifest before returning injectSteps; late results and pending frontiers stay queued, and preparation is not native acceptance.,
     # ]
     def prepare(self, payload, callback_id, *, continuity, watermark):
-        """Commit a version/manifest-pinned batch; malformed results stay explicitly incomplete."""
+        """Verify interleaved step continuity and commit a version/manifest-pinned batch, never injecting across gaps."""
         existing = self.store.agy_get('batch', self.sid, callback_id)
         if existing:
             return existing['response']
@@ -587,12 +600,54 @@ class Delivery:
                               continuity.get('reason', 'source unavailable'))
                 self.put(result)
             return {}
-        if 'last_step' in continuity and continuity['last_step'] != after:
-            for result in eligible:
-                result.update(state='unknown', residency='unknown',
-                              reason='PreInvocation step watermark does not match the continuous native prefix')
-                self.put(result)
-            return {}
+        if type(continuity.get('last_step')) is int:
+            from . import agy_context
+            prefix_step = continuity['last_step']
+            current_epoch = self.record.get('context_epoch', 0)
+            include_prior = type(continuity.get('attached_from_generation')) is int
+            attach_step = (continuity.get('attached_prior_last_step')
+                           if type(continuity.get('attached_prior_last_step')) is int else None)
+
+            def _accounted_interleaved(entries, expected_start, expected_end):
+                """Require every intervening step to be present, in this epoch and of an accounted mid-turn kind."""
+                normalized = [entry.get('normalized') or {} for entry in entries]
+                return (
+                    [row.get('step_index') for row in normalized] == list(range(expected_start, expected_end + 1))
+                    and all(entry.get('context_epoch') == current_epoch for entry in entries)
+                    and all((row.get('type'), row.get('source')) in (
+                        ('USER_INPUT', 'USER_EXPLICIT'), ('GENERIC', 'MODEL')) for row in normalized)
+                )
+
+            reason = None
+            if prefix_step > after:
+                intervening = agy_context.native_entries_range(
+                    self.store, self.record, start_step=after + 1, end_step=prefix_step,
+                    include_prior_generations=include_prior, attach_prior_last_step=attach_step)
+                if not _accounted_interleaved(intervening, after + 1, prefix_step):
+                    reason = 'PreInvocation step watermark disagrees with unaccounted native steps beyond it'
+            elif prefix_step < after:
+                refreshed = {}
+                if any(payload.get(key) for key in ('conversationId', 'transcriptPath', 'artifactDirectoryPath')):
+                    refreshed = agy_context.Transcript(self.store, self.record).observe(payload)
+                if (refreshed.get('ok') is True and type(refreshed.get('last_step')) is int
+                        and refreshed['last_step'] >= after
+                        and refreshed.get('context_epoch', self.record.get('context_epoch', 0)) == current_epoch):
+                    intervening = agy_context.native_entries_range(
+                        self.store, self.record, start_step=prefix_step + 1, end_step=refreshed['last_step'],
+                        include_prior_generations=include_prior, attach_prior_last_step=attach_step)
+                    if _accounted_interleaved(intervening, prefix_step + 1, refreshed['last_step']):
+                        continuity = refreshed
+                    else:
+                        reason = ('PreInvocation step watermark advances past the continuous native prefix '
+                                  'with unaccounted missing steps')
+                else:
+                    reason = ('PreInvocation step watermark advances past the continuous native prefix '
+                              'with unaccounted missing steps')
+            if reason is not None:
+                for result in eligible:
+                    result.update(state='unknown', residency='unknown', reason=reason)
+                    self.put(result)
+                return {}
         from .agy_result_codec import render_chunks
         messages = []
         for result in eligible:

@@ -65,6 +65,7 @@ class ResolveStatus(str, Enum):
     NO_ROW = "no_row"
     UNKNOWN = "unknown"
     CONFLICT = "conflict"
+    LANDED = "landed"
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ class Resolved:
     holder_state_at: float | None = None
     holder_state_source: dict | None = None
     end_reason: str | None = None
+    leg_id: str | None = None
 
     @property
     def redirect(self) -> str | None:
@@ -155,10 +157,11 @@ def tenure_of(store, handle: str) -> Tenure | None:
 #   id=engine-seats@address_resolve,
 #   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance. Closed holders stay LIVE and resumable, ended newest holders never revive predecessors, silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None.,
+#   comment=Sole unified resolver across all 7 address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None) and 3-way socket deliverability: an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor. Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
 # ]
 def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
-            inbox_health: str | None = None, fallback_program: str | None = None) -> Resolved:
+            inbox_health: str | None = None, fallback_program: str | None = None,
+            wake_landed: bool = False, no_redirect: bool = False) -> Resolved:
     """Resolve an address to its current holder, lifecycle provenance and typed status; LIVE includes resumable closed.
 
     ``fresh`` and ``index_only`` are mutually exclusive and forwarded to Meta (when supplied). Without ``meta``,
@@ -235,12 +238,14 @@ def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: 
     # Step 5: socket:[ap:S]
     if low.startswith(SOCKET_PREFIX):
         return _resolve_socket(text, text[len(SOCKET_PREFIX):].strip(), meta, fresh=fresh, index_only=index_only,
-                               fallback_program=fb_prog)
+                               fallback_program=fb_prog, wake_landed=wake_landed, no_redirect=no_redirect)
     # Step 6: session:<id> or bare cc-/ses_/agy- (not in seats_tenures)
     if explicit_session or _SESSION.match(text) or text.startswith(("cc-", "ses_", "agy-")):
-        return _resolve_session(text, stripped, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog)
+        return _resolve_session(text, stripped, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog,
+                                wake_landed=wake_landed, no_redirect=no_redirect)
     # Step 7: bare [ap:X] (not in seats_tenures)
-    return _resolve_bare_ap(text, text, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog)
+    return _resolve_bare_ap(text, text, meta, fresh=fresh, index_only=index_only, fallback_program=fb_prog,
+                            wake_landed=wake_landed, no_redirect=no_redirect)
 
 
 # @beacon[
@@ -431,8 +436,39 @@ def _holder_fields(holder) -> dict:
             "end_reason": get("end_reason")}
 
 
+def _leg_id(view) -> str | None:
+    """A view's canonical leg identity: ``‹line›:‹leg›``, a bare ``‹leg›`` when it names no line, else None."""
+    if view is None:
+        return None
+    leg = getattr(view, "leg", None)
+    if leg is None:
+        return None
+    line = getattr(view, "line", None)
+    return f"{line}:{leg}" if line else str(leg)
+
+
+def _socket_open_leg(sv, newest=None) -> bool | None:
+    """Whether the socket still carries an open leg: explicit fixtures first, then the real status vocabulary.
+
+    A landed leg (``done``/``partial``/``landed``/``failed``/``superseded``) is never woken; ``running``/``dispatched``
+    is open. Unknown statuses fall back to the landing marks and default open, preserving unindexed-leg LIVE reads."""
+    if hasattr(sv, "open_leg"):
+        return sv.open_leg
+    if newest is not None and hasattr(newest, "open_leg"):
+        return newest.open_leg
+    status = str(getattr(sv, "status", "") or "").lower()
+    if status in ("done", "partial", "landed", "failed", "superseded"):
+        return False
+    if status in ("running", "dispatched"):
+        return True
+    if getattr(sv, "landed", None) is not None or getattr(sv, "result", None):
+        return False
+    return True
+
+
 def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool,
-                    fallback_program: str | None = None, source_sid: str | None = None) -> Resolved:
+                    fallback_program: str | None = None, source_sid: str | None = None,
+                    wake_landed: bool = False, no_redirect: bool = False) -> Resolved:
     from ..meta import NoSuchSocket
     from ..meta.rules import backend_of, program_handle
     from ..meta.views import BACKENDS, UNKNOWN, format_coverage, is_not_offered, is_silent
@@ -466,6 +502,7 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
     if agy_present and is_not_offered(cov.get("antigravity")) and "antigravity" not in silent_backends:
         silent_backends.append("antigravity")
     owner_prog = sv.program or fallback_program
+    sock_leg = _leg_id(sv)
     if silent_backends:
         detail = ", ".join(f"{b}: {format_coverage(cov.get(b))}" for b in silent_backends)
         return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
@@ -480,12 +517,33 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
             return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
                             canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
                             reason=f"newest session {newest.id} on socket:{S} has UNKNOWN state")
-        if newest_state != "ended":
+        open_leg = _socket_open_leg(sv, newest)
+        if open_leg is None:
+            return Resolved(text, "socket", target=S, status=ResolveStatus.UNKNOWN, session=None,
+                            canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
+                            reason=f"socket:{S} open_leg is UNKNOWN",
+                            leg_id=sock_leg if sock_leg is not None else _leg_id(newest))
+        if open_leg and newest_state != "ended":
             note = (f"{text} on socket:{S} was superseded by newer session {newest.id}; routed to {newest.id}."
                     if source_sid and newest.id != source_sid else None)
             return Resolved(text, "socket", target=S, status=ResolveStatus.LIVE, session=newest.id,
                             canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
-                            reason="", redirect_note=note, **_holder_fields(newest))
+                            reason="", redirect_note=note,
+                            leg_id=sock_leg if sock_leg is not None else _leg_id(newest),
+                            **_holder_fields(newest))
+        if not open_leg:
+            land_why = f"socket:{S} has landed ({newest.id})"
+            if owner_prog and not no_redirect:
+                return _resolve_program(
+                    text, owner_prog, meta, fresh=fresh, index_only=index_only,
+                    redirect_fmt=lambda n: (f"socket:{S} has landed ({newest.id}); "
+                                            f"routed to {owner_prog}'s current Conductor (-{n:03d})."),
+                    fallback_why=land_why,
+                )
+            return Resolved(text, "socket", target=S, status=ResolveStatus.LANDED, session=None,
+                            canonical=f"{SOCKET_PREFIX}{S}", socket=S, program=owner_prog,
+                            reason=land_why, leg_id=sock_leg if sock_leg is not None else _leg_id(newest),
+                            **_holder_fields(newest))
         why = f"newest session {newest.id} is ended"
     else:
         why = "no sessions on socket"
@@ -503,7 +561,8 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
 
 
 def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool,
-                     fallback_program: str | None = None) -> Resolved:
+                     fallback_program: str | None = None,
+                     wake_landed: bool = False, no_redirect: bool = False) -> Resolved:
     from ..meta import NoSuchProgram, NoSuchSession
     from ..meta.rules import ConductorStatus, acting_conductor, backend_of
     from ..meta.views import UNKNOWN, format_coverage, is_silent, source_silent
@@ -533,7 +592,8 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
     # Socket-bound worker -> delegate immediately to Step 5
     if view.socket:
         return _resolve_socket(text, view.socket, meta, fresh=fresh, index_only=index_only,
-                               fallback_program=view.program or fallback_program, source_sid=sid)
+                               fallback_program=view.program or fallback_program, source_sid=sid,
+                               wake_landed=wake_landed, no_redirect=no_redirect)
     owner_prog = view.program or fallback_program
     st_val = (getattr(view, "lifecycle_state") if hasattr(view, "lifecycle_state") else
               str(getattr(view.state, "value", view.state) or ""))
@@ -590,7 +650,8 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
                 fallback_why=f"{text} has ended",
             )
         return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
-                        canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog, **_holder_fields(view))
+                        canonical=f"{SESSION_PREFIX}{sid}", program=owner_prog, leg_id=_leg_id(view),
+                        **_holder_fields(view))
     # Standalone socketless session (no socket and no owning program)
     if not st_val or st_val == UNKNOWN:
         return Resolved(text, "session", target=sid, status=ResolveStatus.UNKNOWN, session=None,
@@ -599,11 +660,12 @@ def _resolve_session(text: str, sid: str, meta, *, fresh: bool, index_only: bool
         return Resolved(text, "session", target=sid, status=ResolveStatus.NOT_LIVE, session=None,
                         canonical=f"{SESSION_PREFIX}{sid}", reason=f"{sid} has ended", **_holder_fields(view))
     return Resolved(text, "session", target=sid, status=ResolveStatus.LIVE, session=sid,
-                    canonical=f"{SESSION_PREFIX}{sid}", **_holder_fields(view))
+                    canonical=f"{SESSION_PREFIX}{sid}", leg_id=_leg_id(view), **_holder_fields(view))
 
 
 def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: bool,
-                     fallback_program: str | None = None) -> Resolved:
+                     fallback_program: str | None = None,
+                     wake_landed: bool = False, no_redirect: bool = False) -> Resolved:
     from ..meta import NoSuchProgram
     from ..meta.rules import program_handle
     from ..meta.views import coverage_state, is_silent
@@ -611,7 +673,8 @@ def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: b
     try:
         pview = meta.program(X, fresh=fresh, index_only=index_only)
     except NoSuchProgram:
-        return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program)
+        return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program,
+                               wake_landed=wake_landed, no_redirect=no_redirect)
     except Exception as err:  # noqa: BLE001
         return Resolved(text, "program", target=X, status=ResolveStatus.UNKNOWN, session=None,
                         canonical=f"{PROGRAM_PREFIX}{X}", program=X,
@@ -619,7 +682,9 @@ def _resolve_bare_ap(text: str, handle: str, meta, *, fresh: bool, index_only: b
     cov = pview.coverage or {}
     if index_only and coverage_state(cov.get("index")) == "not_indexed" and not (pview.lifecycle or {}).get("sealed"):
         # On an index-only program miss, check the indexed socket before reporting UNKNOWN.
-        return _resolve_socket(text, X, meta, fresh=False, index_only=True, fallback_program=fallback_program)
+        return _resolve_socket(text, X, meta, fresh=False, index_only=True, fallback_program=fallback_program,
+                               wake_landed=wake_landed, no_redirect=no_redirect)
     if _is_program_view(pview) or is_silent(cov.get("workflowy")):
         return _resolve_program(text, X, meta, fresh=fresh, index_only=index_only, pview=pview)
-    return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program)
+    return _resolve_socket(text, X, meta, fresh=fresh, index_only=index_only, fallback_program=fallback_program,
+                           wake_landed=wake_landed, no_redirect=no_redirect)

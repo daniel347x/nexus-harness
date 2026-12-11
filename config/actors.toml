@@ -1,0 +1,28 @@
+# The mailbox's closed vocabulary (W2-A §6.3 item 1). Loaded once by scripts/engine/msg/vocab.py; never edited at
+# runtime and never a shadow store. Actor tokens are atomic sender identities, not addresses.
+
+[authorities]
+order = ["dan", "manager", "desk", "conductor", "worker", "system"]
+
+[actors]
+values = [
+    "dan", "manager", "primary", "inbox", "desk", "watch", "allocator",
+    "conductor", "worker", "helper", "engine", "switchboard", "strand",
+    "archive", "system",
+]
+
+[sender_classes]
+values = ["human", "standing_role", "conductor", "worker", "desk", "system"]
+
+[author_kinds]
+values = [
+    "dan", "relayed_dan", "agent_steer", "desk_ruling", "inbox_batch",
+    "system_notice", "opener", "diagnostic", "interrupt", "recovery",
+    "manager_coordination", "unknown_legacy",
+]
+
+[policy_kinds]
+values = [
+    "steer", "ruling", "directive", "halt", "resume", "escalation",
+    "handover", "offer", "notice", "reminder", "wake", "note", "ask", "answer",
+]

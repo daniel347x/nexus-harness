@@ -204,6 +204,36 @@ def validate_stamp(stamp):
     return clean
 
 
+def validate_mail_meta(mail_meta):
+    """None → None; a well-formed mail metadata block → a clean copy; anything else → {'invalid': reason}. Never
+    raises, and never a refusal: an invalid block is kept as {'invalid': reason} on the receipt and the Send goes ahead.
+
+    The block is structured mail identity ({mail_id, mail_kind, author_kind, sender_addr}) and lives in its own receipt
+    field, so ``validate_stamp``'s eight-key scalar cap is untouched."""
+    if mail_meta is None:
+        return None
+    from collections.abc import Mapping
+    if not isinstance(mail_meta, Mapping):
+        return {'invalid': 'mail_meta must be an object'}
+    keys = {'mail_id', 'mail_kind', 'author_kind', 'sender_addr'}
+    try:
+        if set(mail_meta.keys()) != keys:
+            return {'invalid': 'mail_meta takes exactly mail_id, mail_kind, author_kind and sender_addr'}
+    except TypeError:
+        return {'invalid': 'mail_meta keys must be hashable'}
+    if type(mail_meta['mail_id']) is not int:
+        return {'invalid': 'mail_meta mail_id must be an integer'}
+    clean = {'mail_id': mail_meta['mail_id']}
+    for key in ('mail_kind', 'author_kind', 'sender_addr'):
+        value = mail_meta[key]
+        if not isinstance(value, str):
+            return {'invalid': f'mail_meta {key} must be a string'}
+        if not 0 < len(value) <= 2000:
+            return {'invalid': f'mail_meta {key} must be a nonempty string of at most 2000 characters'}
+        clean[key] = value
+    return clean
+
+
 def released_receipt(receipt):
     """An unfinished input that no longer gates Send: a recovery continue superseded it, a
     reconnect proved its process gone (a new process can never answer it), or an operator released
@@ -2525,10 +2555,10 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Delegates only_if_idle admission to session_card.may_send over claude_card (N1); steer path unchanged. Journals one user line per caller UUID under command_lock and group sync barrier, keeping strictly pre-input SendBusy and exact duplicate idempotence.,
+    #   comment=Delegates only_if_idle admission to session_card.may_send over claude_card (N1); steer path unchanged. Journals one user line per caller UUID under command_lock and group sync barrier, keeping strictly pre-input SendBusy and exact duplicate idempotence. An additive validated mail_meta rides its own receipt fields (mail, author_kind) outside validate_stamp's eight-key cap, and never changes admission or refusal.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False, admission_check=None, stamp=None,
-                   only_if_idle=False, reply=None):
+                   only_if_idle=False, reply=None, mail_meta=None):
         mid = native_id(mid)
         if not isinstance(submitted, str) or not submitted or not isinstance(original, str):
             raise ValueError('nonempty submitted and exact original text required')
@@ -2537,6 +2567,7 @@ class NativeSession:
         if only_if_idle and steer:
             raise ValueError('only_if_idle is a Send that waits for no turn, never a steer')
         stamp = validate_stamp(stamp)
+        mail_meta = validate_mail_meta(mail_meta)
         async with self.command_lock:
             previous = self.store.get('receipts', self.sid, mid)
             if previous:
@@ -2644,6 +2675,12 @@ class NativeSession:
                     # What kind of message this is (a launch, a follow-up, a steer, a recovery …) and who sent it, as its
                     # sender stamped it: never read from the wording. `kind` above stays the native steer method's.
                     receipt['stamp'] = stamp
+                if mail_meta is not None:
+                    # Structured mail identity ({mail_id, mail_kind, author_kind, sender_addr}) in its own field, so the
+                    # stamp's eight-key scalar cap never has to carry it.
+                    receipt['mail'] = mail_meta
+                    if isinstance(mail_meta.get('author_kind'), str):
+                        receipt['author_kind'] = mail_meta['author_kind']
                 if self.record.get('pending_escalations'):
                     # An escalation is addressed to whoever writes next: Dan for a Manager, the owning
                     # Conductor (or the Manager) for a seat. Their message is the disposition, so open

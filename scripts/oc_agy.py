@@ -7,6 +7,7 @@ possible Send or supervises a process.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import time
@@ -203,10 +204,11 @@ class McpPreloadFailed(SeatError):
 #   id=oc-agy@deliver,
 #   slice_labels=opc-claude-seats,opc-neon-host,
 #   kind=ast,
-#   comment=Submit one recorded input UUID through the existing host ABI with optional only_if_idle SendBusy gating and per-input result_boundary; after a possible write query that exact receipt and never repeat Send.,
+#   comment=Submit one recorded input UUID through the existing host ABI with optional only_if_idle SendBusy gating and per-input result_boundary; after a possible write query that exact receipt and never repeat Send. An additive mail_meta rides the send payload verbatim for the host to keep on its receipt.,
 # ]
 def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp=None, *,
-            only_if_idle: bool = False, result_boundary: dict | None = None) -> dict:
+            only_if_idle: bool = False, result_boundary: dict | None = None,
+            mail_meta: dict | None = None) -> dict:
     """Durable admission is not native consumption; a lost reply is receipt-only recovery."""
     extra = {}
     if stamp is not None:
@@ -215,6 +217,8 @@ def deliver(host, eid: str, generation: int, text: str, message_uuid: str, stamp
         extra["only_if_idle"] = True
     if result_boundary is not None:
         extra["result_boundary"] = result_boundary
+    if mail_meta is not None:
+        extra["mail_meta"] = dict(mail_meta)
     try:
         receipt = call(host, "send", execution_id=eid, generation=generation, message_uuid=message_uuid,
                        original=text, submitted=text, **extra)
@@ -481,6 +485,54 @@ def resume(host, eid: str, *, model: str | None = None, effort: str | None = Non
     if not isinstance(record, dict) or record.get("execution_id") != eid:
         raise SeatError(f"❓ {eid}: host resume returned an unmatched identity", EXIT_UNKNOWN)
     return record
+
+
+# @beacon[
+#   id=oc-agy@resume_frontend,
+#   slice_labels=opc-claude-seats,opc-neon-host,
+#   kind=ast,
+#   comment=Resume a collected or closed Neon execution's frontend in place for automatic delivery, always with reopen=False on the wire and never the operator's reopen hatch: exact agy id, host resume capability, and the retained-record policy are checked first, and every refusal is a typed resume_failed dict (never a raised policy of its own) so a worker records the failure instead of retrying a send.,
+# ]
+def resume_frontend(execution_id: str, *, host=None, reopen: bool = False) -> dict:
+    """Attach a new frontend generation to a collected/closed execution, typed: never reopens an operator close.
+
+    → ``{ok, code, execution_id, generation, detail}``. ``reopen`` is hard-enforced False (Dan's own escape hatch is
+    ``oc.sh agy resume`` with its decider), and the RPC is asked with an explicit ``reopen=False``, so an automatic
+    caller can never ask the host for a reopen."""
+    refusal = {"ok": False, "code": "resume_failed", "execution_id": str(execution_id),
+               "generation": None, "detail": None}
+    if reopen is not False:
+        return {**refusal, "detail": "reopen=True is forbidden on automatic resume_frontend"}
+    eid = exact_id(execution_id)
+    if eid is None:
+        return {**refusal, "detail": "exact agy-‹uuid› execution_id required"}
+    try:
+        conn = host if host is not None else connect(wait=False)
+    except (SeatError, OSError) as error:
+        return {**refusal, "execution_id": eid, "detail": str(error)}
+    record = None
+    try:
+        if not supports_resume(conn):
+            return {**refusal, "execution_id": eid,
+                    "detail": "the running host does not expose native Antigravity resume (antigravity_native_resume)"}
+        record = state(conn, eid)
+        if (record is None or record.get("forgotten") or record.get("operator_force_closed")
+                or record.get("state") == "ended" or record.get("lifecycle_state") == "ended"):
+            return {**refusal, "execution_id": eid,
+                    "detail": "the execution is gone, forgotten, operator-closed or ended: resume it by hand"}
+        from background_seat_policy import check_record
+        try:
+            check_record(record)
+        except ValueError as error:
+            return {**refusal, "execution_id": eid, "generation": record.get("generation"), "detail": str(error)}
+        resumed = call(conn, "resume", execution_id=eid, reopen=False)
+    except (SeatError, OSError, ValueError) as error:
+        return {**refusal, "execution_id": eid, "generation": (record or {}).get("generation")
+                if isinstance(record, dict) else None, "detail": str(error)}
+    if not isinstance(resumed, dict) or resumed.get("execution_id") != eid:
+        return {**refusal, "execution_id": eid, "detail": "host resume returned an unmatched identity"}
+    return {"ok": True, "code": None, "execution_id": eid, "generation": resumed.get("generation"),
+            "detail": "frontend resumed"}
 
 
 # @beacon[
@@ -1464,3 +1516,35 @@ def deferred(handle: str, operation: str, *, out=print) -> int:
         f"The existing id {handle}, socket Result and host evidence are retained. Nothing was replaced, replayed "
         f"or sent to another backend; inspect `{HINT} info {handle}`.")
     return EXIT_ERROR
+
+
+# @beacon[
+#   id=oc-agy@main,
+#   slice_labels=opc-claude-seats,opc-neon-host,
+#   kind=ast,
+#   comment=The `oc.sh agy` command line: one verb per library entry, so the CLI never carries a second implementation. resume-frontend calls resume_frontend with its typed dict result, prints it as JSON on --json or as one status line, and exits 1 on any refusal.,
+# ]
+def main(argv=None) -> int:
+    """``oc.sh agy ‹verb› …``: the library entry behind each command, and its typed result."""
+    parser = argparse.ArgumentParser(prog="oc.sh agy", description="Antigravity native seat commands")
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    resume = verbs.add_parser("resume-frontend",
+                              help="resume a closed execution's frontend in place (reopen is never requested)")
+    resume.add_argument("execution_id")
+    resume.add_argument("--json", action="store_true", help="print the typed result as JSON")
+    args = parser.parse_args(argv)
+    if args.verb == "resume-frontend":
+        result = resume_frontend(args.execution_id, reopen=False)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif result.get("ok"):
+            print(f"✅ {result['execution_id']}: frontend resumed (generation {result.get('generation')})")
+        else:
+            print(f"❌ {result['execution_id']}: resume_failed: {result.get('detail')}; nothing was sent")
+        return 0 if result.get("ok") else 1
+    parser.error(f"unknown verb {args.verb!r}")
+    return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

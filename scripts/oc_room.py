@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import time
+import uuid
 
-from engine.room import Room
 from engine.alloc import ConflictError
-from engine.store import StoreError
+from engine.meta import calling_session
+from engine.msg import InvalidEnvelope, InvalidRecipient, InvalidTransition, Mail, UnauthorizedAction
+from engine.room import Room, _mail_summary, _parse_mail_id
+from engine.seats import Seats
+from engine.store import Store, StoreError
 
 
 class _Parser(argparse.ArgumentParser):
@@ -57,6 +61,9 @@ def parser():
             p.add_argument("--expiry", type=float)
         if name == "resolve":
             p.add_argument("--fallback-program")
+            p.add_argument("--as", dest="as_state", choices=("admitted", "not_admitted", "withdrawn", "send"))
+            p.add_argument("--why-file", dest="why_file")
+            p.add_argument("--by")
         if name == "program":
             p.add_argument("--sessions", action="store_true")
             p.add_argument("--include-history", action="store_true")
@@ -103,7 +110,100 @@ def parser():
         if name == "changes":
             p.add_argument("--since", type=int, default=0)
             p.add_argument("--kinds", nargs="*")
+    mail = verbs.add_parser("mail", parents=[common])
+    mail.add_argument("sub", nargs="?")
+    mail.add_argument("target", nargs="?")
+    mail.add_argument("--to")
+    mail.add_argument("--program")
+    mail.add_argument("--from", dest="sender")
+    mail.add_argument("--open", action="store_true")
+    mail.add_argument("--all", action="store_true")
+    mail.add_argument("--body", action="store_true")
+    mail.add_argument("--record-ap", dest="record_ap")
+    mail.add_argument("--as", dest="as_resolution", choices=("handled", "moot"))
+    mail.add_argument("--evidence-file", dest="evidence_file")
+    send = verbs.add_parser("send", parents=[common])
+    send.add_argument("--to", required=True)
+    send.add_argument("--kind", required=True)
+    send.add_argument("--when", choices=("now", "idle", "with_next"), default=None)
+    send.add_argument("--at", type=float, dest="not_before")
+    send.add_argument("--key")
+    send.add_argument("--program")
+    send.add_argument("--about")
+    send.add_argument("--about-rev", type=int, dest="about_rev")
+    send.add_argument("--authority", default="manager")
+    send.add_argument("--actor", default="manager")
+    send.add_argument("--sender-class", default="standing_role", dest="sender_class")
+    send.add_argument("--author-kind", default="agent_steer", dest="author_kind")
+    send.add_argument("--sender")
+    send.add_argument("--policy-kind", action="append", default=[], dest="policy_kind")
+    send.add_argument("--delegation-ap", dest="delegation_ap")
+    send.add_argument("--follow-up", dest="follow_up_ap")
+    send.add_argument("--resume-grant", default="none", dest="resume_grant")
+    send.add_argument("--wake-landed", action="store_true", dest="wake_landed")
+    send.add_argument("--no-redirect", action="store_true", dest="no_redirect")
+    send.add_argument("--intended-session", dest="intended_session")
+    send.add_argument("--intended-leg", dest="intended_leg")
+    send.add_argument("--file", required=True)
+    send.add_argument("--wait", action="store_true")
+    withdraw = verbs.add_parser("withdraw", parents=[common])
+    withdraw.add_argument("target")
+    withdraw.add_argument("--why-file", required=True, dest="why_file")
+    withdraw.add_argument("--by")
+    answer = verbs.add_parser("answer", parents=[common])
+    answer.add_argument("target")
+    answer.add_argument("--decision", choices=("take", "decline"), default=None)
+    answer.add_argument("--file", required=True)
+    answer.add_argument("--authority")
+    answer.add_argument("--actor")
+    answer.add_argument("--sender-class", dest="sender_class")
+    answer.add_argument("--author-kind", dest="author_kind")
+    answer.add_argument("--key")
     return root
+
+
+_MAIL_VERBS = ("mail", "send", "withdraw", "answer")
+# Rendering only: a ``resolve`` may answer a mailbox message, so its data renders as mail; an ordinary address
+# resolution carries no mail fields and renders as an address regardless.
+_MAIL_RENDER_VERBS = (*_MAIL_VERBS, "resolve")
+
+
+def _read_text_arg(path_str):
+    """One body or reason: the exact file's text, or standard input when the argument is ``-``."""
+    return sys.stdin.read() if path_str == "-" else Path(path_str).read_text(encoding="utf-8")
+
+
+def _caller_identity(room):
+    """The calling session and the standing role it holds now (primary and inbox read as ``manager``)."""
+    sid = calling_session()
+    if sid:
+        held = next((row for row in room._standing(session=sid) if row["ended_at"] is None), None)
+        if held is not None:
+            if held["role"] in ("primary", "inbox"):
+                return sid, "manager"
+            return sid, held["role"]
+    return sid, None
+
+
+@contextmanager
+def _mailbox(room):
+    """The writable store this Room was read through, with one Mail bound to the same Meta and clock."""
+    with (Store.open(room.store.path) if room.store.path is not None else nullcontext(room.store)) as store:
+        Mail.ensure(store)
+        yield Mail(store, Seats(store), meta=room.meta, clock=room.clock)
+
+
+def _mail_line(row):
+    """One message as a single readable line: id, kind, state and recipient, flagged when overdue."""
+    overdue = " · overdue" if row.get("overdue") else ""
+    return (f"{row.get('mail_id') or 'M-?'} · {row.get('kind') or '?'} · {row.get('state') or '?'}"
+            f" · {row.get('recipient') or '?'}{overdue}")
+
+
+def _is_mail_data(data):
+    """Whether one answer's data is a mailbox answer: a message, a count, a record lookup or a handover review."""
+    return (any(key in data for key in ("mail_id", "count", "record_ap", "open_only"))
+            or data.get("message") is not None)
 
 
 def dispatch(room, args):
@@ -116,6 +216,8 @@ def dispatch(room, args):
         raise ValueError(f"--fresh is not supported for the index-only {verb} query")
     if fresh and verb == "health":
         raise ValueError("--fresh is not supported for the read-only health query")
+    if fresh and verb in _MAIL_VERBS:
+        raise ValueError(f"--fresh is not supported for the {verb} mailbox verb")
     modes = {"fresh": fresh, "index_only": indexed}
     page = {"limit": a.get("limit", 100 if verb == "changes" else 20), "cursor": a.get("cursor")}
     if verb == "allocator":
@@ -157,6 +259,14 @@ def dispatch(room, args):
     if verb == "health":
         return room.health()
     if verb == "resolve":
+        if a.get("as_state") is not None:
+            if fresh:
+                raise ValueError("--fresh is not supported for the resolve mailbox verb")
+            return _mail_resolve(room, a)
+        if a.get("why_file") is not None or a.get("by") is not None:
+            if fresh:
+                raise ValueError("--fresh is not supported for the resolve mailbox verb")
+            raise ValueError("resolving a message needs --as admitted|not_admitted|withdrawn|send")
         return room.resolve(a["target"], fallback_program=a["fallback_program"], **modes)
     if verb == "program":
         return room.program(a["target"], sessions=a["sessions"], running=a["running"], state=a["state"],
@@ -176,8 +286,122 @@ def dispatch(room, args):
     if verb == "turns":
         return room.turns(a["target"], **{k: a[k] for k in (
             "last", "around", "grep", "body", "include_tool_bodies", "tool_name_filter", "original")}, **page)
+    if verb == "mail":
+        if a.get("record_ap"):
+            return room.mail_by_record(a["record_ap"], **page)
+        sub = a.get("sub")
+        if sub == "pending":
+            return room.mail_pending(to=a.get("to"), program=a.get("program"), sender=a.get("sender"), **page)
+        if sub == "asks":
+            return room.mail_asks(open_only=not a.get("all", False), program=a.get("program"), **page)
+        if sub == "inherited":
+            return room.mail_inherited(open_only=not a.get("all", False), to=a.get("to"),
+                                       program=a.get("program"), **page)
+        if sub == "resolve-handover":
+            return _mail_resolve_handover(room, a)
+        if sub:
+            return room.mail_get(sub, body=bool(a.get("body")))
+        raise ValueError("expected mail pending|asks|inherited|M-<n>|--record-ap|resolve-handover")
+    if verb == "send":
+        return _mail_send(room, a)
+    if verb == "withdraw":
+        return _mail_withdraw(room, a)
+    if verb == "answer":
+        return _mail_answer(room, a)
     return room.changes(since=int(page["cursor"]) if page["cursor"] is not None else a["since"],
                         limit=page["limit"], kinds=tuple(a["kinds"]) if a["kinds"] is not None else None)
+
+
+def _mail_send(room, args):
+    """Bind the CLI's flags to one Mail.send on this store, then answer with the committed row."""
+    body = _read_text_arg(args["file"])
+    key = args.get("key") or f"cli:{uuid.uuid4()}"
+    caller_sid, _role = _caller_identity(room)
+    target = args["to"]
+    actor = args["actor"]
+    sender = args.get("sender") or (
+        actor if actor in ("manager", "dan", "engine", "desk") else (
+            f"role:{actor}" if actor in ("primary", "inbox", "allocator", "watch") else actor))
+    program = args.get("program")
+    if program is None and str(target).strip().lower().startswith("program:"):
+        core = str(target).strip().split(":", 1)[1].strip()
+        # The envelope grammar accepts only the lower-case '[ap:' prefix: the core is upper-cased, never the prefix.
+        program = f"[ap:{core[4:-1].upper()}]" if core.lower().startswith("[ap:") and core.endswith("]") else core
+    resume_grant = args.get("resume_grant") or "none"
+    if args.get("follow_up_ap") and resume_grant == "none" and args["authority"] == "dan":
+        resume_grant = "dan_follow_up"
+    with _mailbox(room) as mail:
+        row = mail.send(key=key, kind=args["kind"], sender=sender, sender_session=caller_sid, recipient=target,
+                        body=body, authority=args["authority"], sender_actor=actor,
+                        sender_class=args["sender_class"], author_kind=args["author_kind"], when=args.get("when"),
+                        program=program, not_before=args.get("not_before"), about=args.get("about"),
+                        about_rev=args.get("about_rev"), policy_kinds=tuple(args.get("policy_kind") or ()),
+                        delegation_ap=args.get("delegation_ap"), resume_grant=resume_grant,
+                        follow_up_ap=args.get("follow_up_ap"), wake_landed=bool(args.get("wake_landed")),
+                        no_redirect=bool(args.get("no_redirect")), intended_session=args.get("intended_session"),
+                        intended_leg=args.get("intended_leg"))
+        data = _mail_summary(row, now=float(room.clock()))
+        if args.get("wait"):   # the message is committed already: a bounded pass only names what picked it up
+            try:
+                data = {**data, "wait": mail.step(float(room.clock()))}
+            except Exception as error:  # noqa: BLE001 — a failed courtesy pass never fails a committed send
+                data = {**data, "wait": {"errors": [f"{type(error).__name__}: {error}"]}}
+    return room._answer(data=data)
+
+
+def _mail_withdraw(room, args):
+    """Withdraw one message, by the caller's role when --by is not given."""
+    mid = _parse_mail_id(args["target"])
+    why = _read_text_arg(args["why_file"]).strip()
+    caller_sid, caller_role = _caller_identity(room)
+    by = args.get("by") or caller_role or caller_sid or "manager"
+    with _mailbox(room) as mail:
+        row = mail.withdraw(mid, by=by, why=why)
+    return room._answer(data=_mail_summary(row, now=float(room.clock())))
+
+
+def _mail_answer(room, args):
+    """Answer one ask, with the caller's identity as the sender unless the flags say otherwise."""
+    mid = _parse_mail_id(args["target"])
+    body = _read_text_arg(args["file"])
+    caller_sid, caller_role = _caller_identity(room)
+    sender = caller_role or (f"session:{caller_sid}" if caller_sid else "manager")
+    authority = args.get("authority") or ("manager" if caller_role == "manager" else "worker")
+    actor = args.get("actor") or (caller_role or "worker")
+    sender_class = args.get("sender_class") or ("standing_role" if caller_role else "worker")
+    author_kind = args.get("author_kind") or "agent_steer"
+    with _mailbox(room) as mail:
+        row = mail.answer(mid, body=body, sender=sender, authority=authority, sender_actor=actor,
+                          sender_class=sender_class, author_kind=author_kind, sender_session=caller_sid,
+                          disposition=args.get("decision"), key=args.get("key"))
+    return room._answer(data=_mail_summary(row, now=float(room.clock())))
+
+
+def _mail_resolve(room, args):
+    """Resolve one held or uncertain message (``room resolve M-<n> --as … --why-file F``)."""
+    mid = _parse_mail_id(args["target"])
+    if args.get("why_file") is None:
+        raise ValueError("resolving a message needs --why-file F")
+    why = _read_text_arg(args["why_file"]).strip()
+    caller_sid, caller_role = _caller_identity(room)
+    by = args.get("by") or caller_role or caller_sid or "manager"
+    with _mailbox(room) as mail:
+        row = mail.resolve(mid, as_state=args["as_state"], by=by, why=why)
+    return room._answer(data=_mail_summary(row, now=float(room.clock())))
+
+
+def _mail_resolve_handover(room, args):
+    """Resolve one open handover review from the live qualified holder (or a proved-unheld Manager)."""
+    target, resolution, evidence_file = args.get("target"), args.get("as_resolution"), args.get("evidence_file")
+    if not (target and resolution and evidence_file):
+        raise ValueError("mail resolve-handover needs M-<n>, --as handled|moot and --evidence-file F")
+    mid = _parse_mail_id(target)
+    evidence = _read_text_arg(evidence_file).strip()
+    caller_sid, caller_role = _caller_identity(room)
+    with _mailbox(room) as mail:
+        obligation = mail.resolve_handover(mid, resolution=resolution, caller_session=caller_sid,
+                                           caller_role=caller_role, evidence=evidence)
+    return room._answer(data=obligation)
 
 
 def _allocator_set(room, args):
@@ -293,7 +517,8 @@ def exit_code(answer):
     code = (answer.get("error") or {}).get("code")
     if code == "invalid_argument":
         return 2
-    if code == "unknown_coverage" or str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
+    if code in ("unknown_coverage", "unauthorized") or \
+            str((answer.get("data") or {}).get("status", "")).lower() == "unknown":
         return 5
     if code == "copy_unavailable":
         return 5 if (answer.get("data") or {}).get("backend_unreachable") else 1
@@ -372,6 +597,25 @@ def present(answer, verb):
         lines.append(f"holder session:{holder.get('session') or 'none'} · {name} · {_state(holder)} · as of {at}")
         if holder.get("unknown_reason"):
             lines.append(f"unknown_reason={holder['unknown_reason']}")
+    elif data and verb in _MAIL_RENDER_VERBS and _is_mail_data(data):
+        if data.get("mail_id"):
+            lines.append(_mail_line(data))
+            if data.get("body") is not None:
+                lines.append(data["body"])
+            wait = data.get("wait")
+            if isinstance(wait, dict):
+                for runtime in wait.get("launched") or ():
+                    lines.append(f"mailbox pass · launched {runtime}")
+                lines.extend(str(error) for error in (wait.get("errors") or ()))
+        elif "count" in data:
+            lines.append(f"{data['count']} waiting · {data['overdue']} overdue · as of {at}")
+        elif "record_ap" in data:
+            lines.append(f"record {data['record_ap']} · as of {at}")
+        elif "open_only" in data:
+            lines.append(f"{'open only' if data['open_only'] else 'all'} · as of {at}")
+        elif data.get("message") is not None:
+            lines.append(f"M-{data['message']} handover · {data.get('state') or '?'}"
+                         f" · {data.get('resolution') or 'unresolved'} · as of {at}")
     elif data and verb not in ("socket", "turns", "changes"):
         identity = data.get("canonical") or data.get("address") or (
             f"session:{data.get('id') or data.get('session')}" if data.get("id") or data.get("session") else verb)
@@ -410,6 +654,9 @@ def present(answer, verb):
                          f" · {row['state']} · outstanding {row['release_outstanding']}"
                          f" · {row.get('last_error') or 'no error'} · as of {at}")
             continue
+        if verb in _MAIL_RENDER_VERBS:
+            lines.append(_mail_line(row))
+            continue
         if verb == "turns":
             lines.append(f"{row['address']} · {row['role']} · {row['preview']}")
             if "text" in row:
@@ -443,9 +690,9 @@ def _failure(code, message):
 
 # @beacon[
 #   id=oc-room@main,
-#   slice_labels=opc-room-api,opc-basic,
+#   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Route read-only Room questions and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores; allocator unknown coverage exits 5 with no YAML fallback, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
+#   comment=Route read-only Room questions, mailbox verbs (mail pending|asks|inherited|M-‹n›|--record-ap|resolve-handover, send, withdraw, answer, resolve), and explicit allocator set/import and close/hold/release-hold commands with the same nine-key envelope. Only explicit command paths open writable stores (mailbox writers bind one writable store to this Room's own Meta and clock); allocator unknown coverage exits 5 with no YAML fallback, typed mailbox errors keep exit codes (2 invalid_argument, 5 unauthorized) ahead of the generic store clause, holds exit 0 on definitive refusal, closes and release-stuck inventories stay indexed reads, and health keeps honest unknown or degraded state.,
 # ]
 def main(argv=None):
     """Select a reader or explicit command store, dispatch once and retain the uniform envelope."""
@@ -456,9 +703,11 @@ def main(argv=None):
         verb, as_json = args.verb, getattr(args, "json", False)
         room = Room.open_commands() if verb in ("close", "hold", "release-hold") else Room.open()
         answer = dispatch(room, args)
-    except ValueError as error:
+    except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
-    except ConflictError as error:
+    except UnauthorizedAction as error:
+        answer = _failure("unauthorized", str(error))
+    except (ConflictError, InvalidTransition) as error:
         answer = _failure("conflict", str(error))
     except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
         answer = _failure("unknown_coverage", str(error))

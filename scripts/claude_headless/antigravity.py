@@ -659,15 +659,28 @@ def host_id(value):
     return sid
 
 
+# @beacon[
+#   id=opc-neon-host@_is_current_turn_result,
+#   slice_labels=opc-neon-host,opc-session-lifecycle,
+#   kind=ast,
+#   comment=Scope delivery attention to every input in the continuous running turn and its preserved starting step; inherited unresolved reads remain current and earlier turns remain visible history.,
+# ]
 def _is_current_turn_result(record, result):
-    """Per-turn delivery scope matching Delivery.is_current_turn: earlier turns remain visible history."""
+    """Continuous-turn delivery scope matching Delivery.is_current_turn; earlier turns remain visible history."""
     if result.get('inherited_unresolved'):
         return True
+    current_inputs = record.get('current_turn_inputs')
     current = record.get('last_input_uuid')
-    if not current:
+    if isinstance(current_inputs, list) and current_inputs:
+        active_ids = {mid for mid in current_inputs if isinstance(mid, str) and mid}
+        if isinstance(current, str) and current:
+            active_ids.add(current)
+    elif isinstance(current, str) and current:
+        active_ids = {current}
+    else:
         return True
     if result.get('input_uuid'):
-        return result['input_uuid'] == current
+        return result['input_uuid'] in active_ids
     before = record.get('current_turn_before_step')
     if type(before) is int and before >= 0 and type(result.get('native_step_index')) is int:
         return result['native_step_index'] > before
@@ -948,10 +961,10 @@ def _sync_active_mirrors(record):
 #   id=opc@agy_idle_blocker,
 #   slice_labels=opc-claude-seats,opc-seat-lifecycle,opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Delegate to card/1 predicates (session_card.may_send for Send admission; session_card.may_close mode='operator' when include_tasks=True) over card_writer.neon_card so session_card.py remains the sole gate authority (N1); strips only stored_state's redundant pending_message_uuids mirror of pending_inputs when H4.1 unconsumed_inputs is present so client-side state checks match the host's card/1 while pre-H4 records still fail closed.,
+#   comment=Delegate to card/1 predicates over card_writer.neon_card with idle-only Send admission by default and only_if_idle=False waiving only the active turn; preserve may_close for include_tasks=True, Send wake_pending=None normalization and stored_state pending_message_uuids mirror dedup when H4.1 unconsumed_inputs is present.,
 # ]
-def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt_supported=None):
-    """Delegate to card/1's one send/close gate (session_card.may_send / may_close, N1)."""
+def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt_supported=None, only_if_idle=True):
+    """Delegate to card/1's one send/close gate, forwarding only_if_idle solely for Send admission."""
     from session_card import may_close, may_send
     from .card_writer import neon_card
     raw = record if isinstance(record, dict) else {}
@@ -972,7 +985,7 @@ def idle_blocker(record, *, include_tasks=False, process_exited=False, bg_prompt
             mid for mid in projected['pending_message_uuids'] if mid not in pending_set]
     card = neon_card(projected, source={})
     gate = (may_close(card, mode='operator') if include_tasks
-            else may_send(card, only_if_idle=True, bg_prompt_supported=bg_prompt_supported))
+            else may_send(card, only_if_idle=only_if_idle, bg_prompt_supported=bg_prompt_supported))
     return None if gate['ok'] else (gate['code'], _IDLE_BLOCKER_DETAIL.get(gate['code'], gate['code']))
 
 
@@ -2551,12 +2564,12 @@ class Native:
     #   id=opc-manager@Native.send,
     #   slice_labels=opc-manager,opc-claude-seats,opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Linearize only_if_idle admission through a single synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write; reconcile the transcript before capturing native_before_step on parked-wait sends (Condition 4a) so turn_reply(mid_1) never reads empty; maintain unconsumed_inputs and active_responses; preserve running tasks on concurrent prompts; strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback; stamp the receipt's generation context epoch beside its accepted clock.,
+    #   comment=Admit active mid-turn inputs when only_if_idle=False and no input is unconsumed; retain typed pre-input pending_input and all named active/parked-wait boundaries, continuous-turn input membership and the original turn step, validated mail_meta separate from stamp, multi-RPC tasks and Condition 4a transcript reconcile; idle-only sends linearize through a single synchronous pre_write_gate in Native.writer after the final durable() with zero awaits before stdin.write, maintain unconsumed_inputs and active_responses, preserve running tasks on concurrent prompts, and keep strictly pre-input SendBusy with exact duplicate re-admission after not-admitted rollback; stamp the receipt's generation context epoch beside its accepted clock.,
     # ]
     async def send(self, generation, message_uuid, original, submitted, stamp=None,
-                   only_if_idle=False, result_boundary=None):
-        """Durably admit exact input once; return its receipt before any claim of native consumption."""
-        from .host import SendBusy, validate_stamp
+                   only_if_idle=False, result_boundary=None, mail_meta=None):
+        """Durably admit exact input once, joining active turns without hiding their reads; persist validated mail."""
+        from .host import SendBusy, validate_mail_meta, validate_stamp
         import session_card
         if type(generation) is not int or generation != self.record['generation']:
             raise ValueError('Antigravity generation does not match')
@@ -2567,6 +2580,7 @@ class Native:
         if type(only_if_idle) is not bool:
             raise ValueError('only_if_idle must be a boolean')
         boundary = _validate_result_boundary(result_boundary, self.record['execution_id'], message_uuid)
+        validated_mail = validate_mail_meta(mail_meta)
         async with self.command_lock:
             previous = self.store.agy_get('receipt', self.sid, message_uuid)
             if previous:
@@ -2607,16 +2621,30 @@ class Native:
                 unconsumed = (raw_unc if isinstance(raw_unc, list)
                               else (self.record.get('pending_inputs') or []))
                 if unconsumed:
-                    raise RuntimeError('another exact input is unresolved; inspect its receipt')
+                    raise SendBusy('pending_input', _IDLE_BLOCKER_DETAIL['pending_input'])
                 active = _ensure_active_responses(self.record)
                 if active:
-                    if self.record.get('own_turn') != 'idle':
-                        raise RuntimeError('another exact input is unresolved; inspect its receipt')
-                    if not session_card.NEON_BG_PROMPT_SUPPORTED:
-                        code = 'bg_rpc_open' if has_background_work(self.record) else 'episode_open'
-                        raise SendBusy(code, _IDLE_BLOCKER_DETAIL[code])
-                    if not has_background_work(self.record):
-                        raise SendBusy('episode_open', _IDLE_BLOCKER_DETAIL['episode_open'])
+                    own_turn = self.record.get('own_turn')
+                    if own_turn == 'running':
+                        if not self.ready.is_set():
+                            raise SendBusy('not_ready', _IDLE_BLOCKER_DETAIL['not_ready'])
+                        if not self.tasks or self.tasks[0].done():
+                            code = ('gone' if self.record.get('owner') == 'gone'
+                                    or (self.process is not None and self.process.returncode is not None)
+                                    else 'not_ready')
+                            raise SendBusy(code, _IDLE_BLOCKER_DETAIL[code])
+                    elif own_turn == 'idle':
+                        if not session_card.NEON_BG_PROMPT_SUPPORTED:
+                            code = 'bg_rpc_open' if has_background_work(self.record) else 'episode_open'
+                            raise SendBusy(code, _IDLE_BLOCKER_DETAIL[code])
+                        if not has_background_work(self.record):
+                            raise SendBusy('episode_open', _IDLE_BLOCKER_DETAIL['episode_open'])
+                    else:
+                        raise SendBusy('unknown', _IDLE_BLOCKER_DETAIL['unknown'])
+                    if self.record.get('wake_pending') is True:
+                        raise SendBusy('wake_due', _IDLE_BLOCKER_DETAIL['wake_due'])
+                    if self.record.get('native_retry_active'):
+                        raise SendBusy('retry', _IDLE_BLOCKER_DETAIL['retry'])
             if boundary is None:
                 raw_label = (self.record.get('labels') or {}).get('result_boundary')
                 if isinstance(raw_label, str):
@@ -2646,6 +2674,10 @@ class Native:
                        'completed': False, 'status': 'accepted', 'accepted_at': time.time(),
                        'context_epoch': self.record.get('context_epoch', 0),
                        'native_before_step': before_step}
+            if validated_mail is not None:
+                receipt['mail'] = validated_mail
+                if isinstance(validated_mail.get('author_kind'), str):
+                    receipt['author_kind'] = validated_mail['author_kind']
             if only_if_idle:
                 receipt['only_if_idle'] = True
             if boundary is not None:
@@ -2714,6 +2746,7 @@ class Native:
                     self.record.update(
                         last_input_uuid=message_uuid,
                         last_input_at=rec['accepted_at'],
+                        current_turn_inputs=[message_uuid],
                         current_turn_before_step=before_step,
                         own_turn='running',
                         turned_generation=generation,
@@ -2758,10 +2791,22 @@ class Native:
                             else list(self.record.get('pending_inputs') or ()))
                 if message_uuid not in unc_list:
                     unc_list.append(message_uuid)
+                joining_active_turn = self.record.get('own_turn') == 'running'
+                if joining_active_turn:
+                    turn_inputs = list(self.record.get('current_turn_inputs') or ())
+                    if (not turn_inputs and isinstance(self.record.get('last_input_uuid'), str)
+                            and self.record['last_input_uuid']):
+                        turn_inputs.append(self.record['last_input_uuid'])
+                    if message_uuid not in turn_inputs:
+                        turn_inputs.append(message_uuid)
+                else:
+                    turn_inputs = [message_uuid]
+                if not joining_active_turn or type(self.record.get('current_turn_before_step')) is not int:
+                    self.record['current_turn_before_step'] = before_step
                 self.record.update(pending_inputs=pending_list, unconsumed_inputs=unc_list,
                                    last_input_uuid=message_uuid,
                                    last_input_at=receipt['accepted_at'],
-                                   current_turn_before_step=before_step)
+                                   current_turn_inputs=turn_inputs)
                 self.native_boundary()
                 self.save()
             await self.durable()  # ... and no prompt frame is written before the round that covers it
@@ -2794,9 +2839,10 @@ class Native:
     #   id=opc-neon-host@Native.prompt,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Deliver a launch/pre-ready prompt after ready.wait() with generation, owner and closing checks; register multi-RPC active_responses and preserve running tasks; the extra active-RPC refusal applies only when NEON_BG_PROMPT_SUPPORTED is false, not the current True default.,
+    #   comment=Deliver a launch/pre-ready or active mid-turn prompt after ready.wait() with generation, owner and closing checks; register multi-RPC active_responses and preserve running tasks; a never-written abort removes the input from continuous-turn membership; the extra active-RPC refusal applies only when NEON_BG_PROMPT_SUPPORTED is false.,
     # ]
     async def prompt(self, mid):
+        """Write one admitted prompt without clobbering sibling RPCs; remove never-written turn membership."""
         import session_card
         await self.ready.wait()
         receipt = self.store.agy_get('receipt', self.sid, mid)
@@ -2827,6 +2873,8 @@ class Native:
                 self.record['pending_inputs'] = [x for x in (self.record.get('pending_inputs') or ()) if x != mid]
                 if isinstance(self.record.get('unconsumed_inputs'), list):
                     self.record['unconsumed_inputs'] = [x for x in self.record['unconsumed_inputs'] if x != mid]
+                if isinstance(self.record.get('current_turn_inputs'), list):
+                    self.record['current_turn_inputs'] = [x for x in self.record['current_turn_inputs'] if x != mid]
                 self.save()
             return
         receipt.update(admitted=True, status='admitted')
@@ -2877,10 +2925,10 @@ class Native:
     #   id=opc-neon-host@Native.prompt_response,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry from active_responses and refresh C18 scalar mirrors, validate hooks against that RPC's own hook_baseline (a superseded early end_turn while active_responses is non-empty never ends the turn, poisons hook_coverage or sets own_turn unknown), update final_response monotonically by seq, latch terminal_error on non-positive reply (recording interrupted without a missing-Stop protocol defect during an admitted close) without clobbering siblings or running tasks, and reconcile delivery and receipts.,
+    #   comment=Correlate an ACP prompt reply by (generation, rpc_id), pop only that entry and refresh C18 mirrors; a superseded early end_turn with sibling RPCs still open preserves the continuous running turn and observed hook coverage; validate each RPC's hook baseline, update final_response monotonically by seq, retain close interruption handling and reconcile delivery and receipts without clobbering siblings or running tasks.,
     # ]
     def prompt_response(self, identity, frame, cursor):
-        """Commit a correlated prompt response, including after the awaiting observer left."""
+        """Commit one correlated response; a superseded positive reply cannot complete a still-running sibling turn."""
         generation = self.record['generation']
         active = _ensure_active_responses(self.record)
         entry = active.get(identity)

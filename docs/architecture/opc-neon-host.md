@@ -148,7 +148,7 @@ in [the existing lifecycle diagram](opc-seat-lifecycle.md), not a second oracle 
 | Gone owner | `Native.exited` or `Runtime.reconstruct`, plus `owner_evidence` | Positive frontend process absence and an unheld matching owner lock are distinct from the label `gone`. |
 | Lifecycle phase | `antigravity.work_status` → `card_writer.neon_card` → `session_card.phase`; `_phase_with_flags` is deleted | A settled turn can be done with an owned, still-live frontend. An unsettled gone owner is attention, never running history. |
 | Socket writer exclusion | `oc_agy.socket_occupied`, separate from lifecycle | Parked background work remains occupied; a done phase or collected Result alone proves no writer release. |
-| Send admission | `antigravity.idle_blocker` → `session_card.may_send`, rechecked in `Native.writer` before input | `NEON_BG_PROMPT_SUPPORTED = True`: qualified idle-turn waits with consumed inputs and background work admit even with an open RPC; wake/retry/readiness/currency still gate admission. |
+| Send admission | `antigravity.idle_blocker` → `session_card.may_send`, rechecked in `Native.writer` before input | `NEON_BG_PROMPT_SUPPORTED = True`: qualified idle-turn waits with consumed inputs and background work admit even with an open RPC; wake/retry/readiness/currency still gate admission. Under Branch A, a prepared `when='now'` send passes `only_if_idle=False`, which waives only `own_turn` in `may_send` (an active mid-turn `session/prompt` is admitted) while every other guard, and the `only_if_idle=True` legacy behaviour, stay intact. |
 | Socket Result collected | `oc_agy.collection` after phase done, required delivery and an execution/input-attributed Result or PARTIAL | This is report collection, **not process collection**. It sends no close. |
 
 ```mermaid
@@ -158,7 +158,7 @@ flowchart LR
     Facts["neon_card maps own_turn to turn.state;<br/>active RPCs or pending inputs keep episode open"]
     Phase["Lifecycle: work_status -> session_card.phase"]
     Occupied["Writer exclusion: oc_agy.socket_occupied"]
-    Send["Send admission: idle_blocker -> may_send;<br/>True default admits qualified parked waits via multi-RPC"]
+    Send["Send admission: idle_blocker -> may_send;<br/>True default admits qualified parked waits via multi-RPC;<br/>only_if_idle=False (when=now) also admits an active mid-turn input"]
     Stop --> Facts
     Missing --> Facts
     Facts --> Phase
@@ -169,9 +169,17 @@ flowchart LR
 A parked wait can be lifecycle `waiting`, writer-occupied and send-admissible at once.
 The omitted-Stop defect is different: no transcript or `PostInvocation` path changes a
 running own turn to idle. While no final response corrects its hook coverage to unknown,
-it stays `running` and `may_send` refuses `own_turn`. No secondary end-of-turn transition
-is implemented. `Native.prompt_response` correlates and retires RPCs; CF-32 bounds replies
-at a qualified consumed-input Stop without forging wire completion.
+it stays `running` and `may_send` refuses `own_turn` for an idle-class send. No secondary
+end-of-turn transition is implemented. `Native.prompt_response` correlates and retires RPCs;
+CF-32 bounds replies at a qualified consumed-input Stop without forging wire completion.
+**Branch A — active mid-turn admission (`W2-A`):** a prepared `when='now'` send runs with
+`only_if_idle=False`, so `may_send` waives only `own_turn` and every other guard (and the
+`only_if_idle=True` legacy path) is unchanged; `Native.send`/`prompt_response` admit the
+concurrent mid-turn `session/prompt` while a superseded early `end_turn` on an older RPC never
+clears `own_turn='running'`. `agy_delivery` verifies continuity by committed step range and
+scopes `is_current_turn` to the continuous turn, so a > 6 KB `injectSteps` chunk survives an
+interleaved mid-turn `userMessage` step. A closed frontend resumes only through
+`oc.sh agy resume-frontend` with hard `reopen=False`, returning typed `resume_failed`.
 
 ### Native schedule accounting (P2 H2.2)
 

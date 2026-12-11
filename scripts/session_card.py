@@ -905,7 +905,7 @@ def phase_reasons(card):
 #   id=opc@session_card.may_send,
 #   slice_labels=opc-session-lifecycle,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole strictly pre-input only_if_idle Send gate for Claude and Neon; the True default admits qualified consumed-input parked background waits; active turns refuse own_turn and work-free open episodes refuse episode_open; bg_rpc_open requires explicit bg_prompt_supported=False; forgotten and operator_force_closed still refuse.,
+#   comment=Sole strictly pre-input Send gate for Claude and Neon; only_if_idle=False waives only own_turn on alive processes while every other admission boundary remains active; the True default preserves idle-only and qualified consumed-input parked background waits; bg_rpc_open requires explicit bg_prompt_supported=False.,
 # ]
 def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
     """``{ok, code, resume}``: sole ``only_if_idle`` Send admission predicate over ``card/1`` for Claude and Neon
@@ -914,7 +914,8 @@ def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
     ``resume`` is true when the next input resumes a new generation of a closed session. Every refusal is strictly
     pre-input (zero bytes written to the runtime before refusal). Background tasks admit a Send when ``turn.state``
     is ``idle`` and no earlier input is unconsumed (directly on Claude/OpenCode and on Neon under M9-A; under M9-B
-    Neon refuses open background-wait RPCs truthfully as ``bg_rpc_open``)."""
+    Neon refuses open background-wait RPCs truthfully as ``bg_rpc_open``). ``only_if_idle=False`` waives only
+    the active-turn rule on an alive process; all other admission boundaries still apply."""
     if bg_prompt_supported is None:
         bg_prompt_supported = NEON_BG_PROMPT_SUPPORTED
 
@@ -941,43 +942,42 @@ def may_send(card, *, only_if_idle=True, bg_prompt_supported=None):
         return {'ok': True, 'code': None, 'resume': True}
     if process in ('starting', 'draining', 'unknown') or _get(card, 'process', 'ready') is not True:
         return no('not_ready')
-    if only_if_idle:
-        turn_state = _get(card, 'turn', 'state')
-        episode = card.get('episode') if isinstance(card.get('episode'), dict) else {}
-        episode_state = episode.get('state')
-        work = card.get('work') if isinstance(card.get('work'), dict) else {}
-        pending = _count(work.get('pending_inputs'))
-        raw_unconsumed = work.get('unconsumed_inputs') if 'unconsumed_inputs' in work else None
-        unconsumed = (_count(raw_unconsumed)
-                      if type(raw_unconsumed) is int and raw_unconsumed >= 0 else pending)
-        # Rule 5: active model turn only.
-        if turn_state == 'in_progress':
-            return no('own_turn')
-        # Rule 5a: unknown turn state.
-        if turn_state == 'unknown':
-            return no('unknown')
-        # Rule 5b: idle turn with an open episode.
-        if turn_state == 'idle' and episode_state == 'open':
-            if unconsumed > 0 or episode.get('consumed') is False:
-                return no('pending_input')
-            if _count(work.get('running')) > 0 or work.get('native_idle') is False:
-                if card.get('runtime') == 'neon' and not bg_prompt_supported:
-                    return no('bg_rpc_open')
-                # Admitted past rules 5b and 6; rules 7 (wake_due), 8 (retry), and 9 (wake unknown) still apply.
-            else:
-                return no('episode_open')
-        # Rule 6: unconsumed inputs, or non-open episode with pending inputs.
-        if unconsumed > 0 or (episode_state != 'open' and pending > 0):
+    turn_state = _get(card, 'turn', 'state')
+    episode = card.get('episode') if isinstance(card.get('episode'), dict) else {}
+    episode_state = episode.get('state')
+    work = card.get('work') if isinstance(card.get('work'), dict) else {}
+    pending = _count(work.get('pending_inputs'))
+    raw_unconsumed = work.get('unconsumed_inputs') if 'unconsumed_inputs' in work else None
+    unconsumed = (_count(raw_unconsumed)
+                  if type(raw_unconsumed) is int and raw_unconsumed >= 0 else pending)
+    # Rule 5: active model turn only (waived by only_if_idle=False when process is alive).
+    if turn_state == 'in_progress' and (only_if_idle or process != 'alive'):
+        return no('own_turn')
+    # Rule 5a: unknown turn state.
+    if turn_state == 'unknown':
+        return no('unknown')
+    # Rule 5b: idle turn with an open episode.
+    if turn_state == 'idle' and episode_state == 'open':
+        if unconsumed > 0 or episode.get('consumed') is False:
             return no('pending_input')
-        # Rule 7: due wake-up turn.
-        if work.get('wake') == 'pending':
-            return no('wake_due')
-        # Rule 8: unsettled native retry.
-        if work.get('retry'):
-            return no('retry')
-        # Rule 9: unknown wake state.
-        if work.get('wake') == 'unknown':
-            return no('unknown')
+        if _count(work.get('running')) > 0 or work.get('native_idle') is False:
+            if card.get('runtime') == 'neon' and not bg_prompt_supported:
+                return no('bg_rpc_open')
+            # Admitted past rules 5b and 6; rules 7 (wake_due), 8 (retry), and 9 (wake unknown) still apply.
+        else:
+            return no('episode_open')
+    # Rule 6: unconsumed inputs, or non-open episode with pending inputs.
+    if unconsumed > 0 or (episode_state != 'open' and pending > 0):
+        return no('pending_input')
+    # Rule 7: due wake-up turn.
+    if work.get('wake') == 'pending':
+        return no('wake_due')
+    # Rule 8: unsettled native retry.
+    if work.get('retry'):
+        return no('retry')
+    # Rule 9: unknown wake state.
+    if work.get('wake') == 'unknown':
+        return no('unknown')
     return {'ok': True, 'code': None, 'resume': False}
 
 
