@@ -169,11 +169,6 @@ def promoted_folder(folder: str) -> str:
     return "/".join(parts[:3] + parts[4:])
 
 
-def is_quick_folder(folder: str) -> bool:
-    parts = folder.split("/")
-    return len(parts) == 5 and parts[0] == "programs" and parts[3] == "quick"
-
-
 def dock_folder(core: str, name: str) -> str:
     """docks/‹AP›--‹name›: a Dock is a standing thing, so no date folder."""
     return f"docks/{core}--{slug(plain_title(name), DOCK_CUT) or 'dock'}"
@@ -234,6 +229,7 @@ class Node:
     modified: float
     completed: bool
     children: list["Node"] = field(default_factory=list)
+    record_kind: str | None = None
 
     @property
     def title(self) -> str:
@@ -249,7 +245,8 @@ def build_tree(records: list[dict], root_id: str) -> tuple[Node, dict[str, Node]
             parent_id=row.get("parent_id") or row.get("parentId"), priority=int(row.get("priority") or 0),
             created=float(row.get("createdAt") or row.get("created") or 0),
             modified=float(row.get("modifiedAt") or row.get("modified") or 0),
-            completed=bool(row.get("completed") or row.get("completedAt") or row.get("cp")))
+            completed=bool(row.get("completed") or row.get("completedAt") or row.get("cp")),
+            record_kind=row.get("record_kind"))
     if root_id not in nodes:
         raise ValueError(f"the records do not hold the root {root_id}")
     for node in nodes.values():

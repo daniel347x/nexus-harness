@@ -339,7 +339,8 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     assert out.commits == 2 and "/quick/" not in out.folder
     move = repo.git("log", "--format=%H", f"{head}..HEAD").split()[-1]
     status = repo.git("show", "--format=", "--name-status", "-M", move).split("\n")
-    assert status and all(line.startswith("R100") for line in status if line)
+    assert status and all(line.startswith("R100") for line in status if line and "manifest.json" not in line)
+    assert {line.split("\t")[-1] for line in status if "manifest.json" in line} == {"manifest.json", out.folder + "/manifest.json"}
     assert "Moved-From: " + first.folder in repo.git("log", "-1", "--format=%B", move)
 
 
@@ -620,8 +621,9 @@ def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkey
     sha = ex.commit_artifact(path, title="The design:\n edge cases", reason="oc.sh html land")
     assert sha == repo.head() and commits(repo) == before + 1
     rel = str(path.relative_to(repo.path))
-    assert sorted(repo.git("show", "--format=", "--name-only", sha).split()) == [f"{rel}/index.html",
-                                                                                f"{rel}/pictures/map.svg"]
+    expected = [f"{rel}/index.html", f"{rel}/pictures/map.svg", "manifest.json",
+                rel.split("/artifacts/", 1)[0] + "/manifest.json"]
+    assert sorted(repo.git("show", "--format=", "--name-only", sha).split()) == sorted(expected)
     message = repo.head_message()
     assert message.startswith("RPT001 · HTML report · The design: edge cases\n\n")
     assert f"a  {rel}/index.html" in message and "Reason: oc.sh html land" in message
@@ -710,7 +712,7 @@ def test_a_tagged_dock_is_kept_under_docks_by_the_same_file_rule(world):
     outcomes = run(ex.now(dock, "the first now"))
     assert [o.folder for o in outcomes] == ["docks/DOCKAA--research-notes-demo"]
     files = repo.ls_files("docks")
-    assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md"]            # a book; no card for a Dock
+    assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md", "docks/DOCKAA--research-notes-demo/manifest.json"]
     assert L.parse_header((repo.path / files[0]).read_text(encoding="utf-8"))["program"] == "DOCKAA"
     assert ex.units()[dock].kind == "dock"
 
