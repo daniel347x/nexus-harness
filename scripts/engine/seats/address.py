@@ -277,7 +277,7 @@ def tenure_of(store, handle: str) -> Tenure | None:
 #   id=engine-seats@address_resolve,
 #   slice_labels=opc-engine,opc-addressing,opc-data-questions,
 #   kind=ast,
-#   comment=Sole unified resolver across the engine's address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None), a closed ResolveStatus and, on every non-LIVE branch, one closed RESOLVE_REASON_CODES code (reason stays the human line); 3-way socket deliverability: an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor; a socket naming conflicting programs is CONFLICT from the structured code conflicting_programs (never English prose; one temporary pre-P5 bridge for legacy string SocketView.problems). Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
+#   comment=Sole unified resolver across the engine's address forms, with additive holder lifecycle phase and provenance, canonical Resolved.leg_id ("line:leg" / "leg" / None), a closed ResolveStatus and, on every non-LIVE branch, one closed RESOLVE_REASON_CODES code (reason stays the human line); 3-way socket deliverability: an open leg stays LIVE and resumable, a landed leg (open_leg False) redirects an owned socket to its program's open Conductor or is LANDED for a standalone/no-redirect socket and is never woken, and an ended newest holder never revives a predecessor; a socket naming conflicting programs is CONFLICT from the structured code conflicting_programs (never English prose). Silent coverage is UNKNOWN, and socket or retired Conductor redirects retain canonical addresses. Default UNRESOLVED; LIVE iff session is not None; LANDED always carries session=None.,
 # ]
 def resolve(seats, address: str, *, meta=None, fresh: bool = False, index_only: bool = False,
             inbox_health: str | None = None, fallback_program: str | None = None,
@@ -550,8 +550,7 @@ def _resolve_socket(text: str, sock: str, meta, *, fresh: bool, index_only: bool
         conflict = (str(detail.get("message") or detail) if isinstance(detail, Mapping)
                     else str(detail if detail is not None else conflicting.get("code")))
     else:
-        # temporary pre-P5 bridge for legacy string SocketView.problems; removed in P5
-        conflict = next((p for p in problems if isinstance(p, str) and p), None)
+        conflict = None
     if conflict is not None:
         return Resolved(text, "socket", target=S, status=ResolveStatus.CONFLICT, session=None,
                         canonical=f"{SOCKET_PREFIX}{S}", socket=S, reason=conflict,

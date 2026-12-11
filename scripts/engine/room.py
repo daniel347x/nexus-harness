@@ -15,6 +15,7 @@ import sqlite3
 import time
 
 import session_card
+import session_ids
 from .meta import Meta, NoSuchProgram, NoSuchSession, NoSuchSocket, calling_session, index, rules
 from .meta import closes as close_state
 from .meta.holds import decider as make_decider, is_decider
@@ -26,6 +27,21 @@ from .seats.health import LATE_AFTER, STALE_AFTER
 from .seats.roles import ADDRESS_RULES, ELECT_FALLBACK
 from .seats.tenures import Hold, Tenure
 from .store import Store, StoreError
+
+
+# H19 P5: Room's closed machine vocabularies. An error code, a hold refusal and a policy error are one of these
+# codes on every failure path; the answer's display prose is never the machine identity.
+ROOM_ERROR_CODES: tuple[str, ...] = (
+    "invalid_argument", "not_found", "unknown_coverage", "copy_unavailable", "operation_failed",
+    "mark_migration_pending", "mail_not_live", "conflict", "unauthorized", "invalid_transition",
+)
+HOLD_REFUSAL_CODES: tuple[str, ...] = (
+    "unknown_coverage", "sealed", "retired", "not_live", "unheld", "not_holder",
+)
+POLICY_ERROR_CODES: tuple[str, ...] = (
+    "not_indexed", "workflowy_unreadable", "stage_config_missing", "stage_config_unparseable",
+    "root_policy_unparseable", "stale_workflowy_unreadable",
+)
 
 
 def _query(method):
@@ -69,10 +85,16 @@ def _handle(value):
 
 
 def _sid(value):
+    """One prefixed runtime session id (H19 P5): the shared codec canonicalizes a real id; a synthetic prefixed
+    fixture id it refuses is kept, while a bare UUID or an unknown prefix is refused."""
     text = str(value or "").removeprefix("session:")
-    if not text.startswith(("cc-", "ses_", "agy-")) or text in ("cc-", "ses_", "agy-"):
-        raise ValueError("expected a prefixed session ID")
-    return text
+    try:
+        return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
+    except ValueError:
+        if not any(text.startswith(prefix) and len(text) > len(prefix)
+                   for prefix in session_ids.PREFIX_TO_BACKEND):
+            raise ValueError("expected a prefixed session ID") from None
+        return text
 
 
 def _cursor(kind, value):
@@ -231,6 +253,7 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
             "superseded_root_policy_present": bool(record.get("superseded_root_policy")),
             "policy_revision": record.get("policy_revision"), "policy_as_of": record.get("policy_as_of"),
             "policy_coverage": record.get("policy_coverage"), "policy_last_error": error,
+            "policy_error_code": (cov if (cov := record.get("policy_coverage")) in POLICY_ERROR_CODES else None),
             "observation": {"status": status, "as_of": record.get("policy_as_of"), "coverage": coverage}}
 
 
@@ -238,7 +261,7 @@ def _policy_data(program: str, record: dict, *, status: str, coverage: dict) -> 
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-engine,opc-data-questions,opc-mail,
 #   kind=ast,
-#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id, and Store.reader never migrates. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting and inherited_reviews. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists.,
+#   comment=Canonical read-only Room questions over Meta facts, SQLite allocator policy and declaration-driven authority plus explicit writable close and hold commands. Program detail and listings share lifecycle pause revision and execution projections with accepted work and clock passes; listing_revision is the O(1) witness App followers gate drains on; health joins queue readings with close and release evidence, Room.resolve exposes canonical leg_id and the resolver's reason_code, and Store.reader never migrates. H19 P5: every failure carries one closed code from ROOM_ERROR_CODES (an unregistered error code is refused), Room.holds answers a closed refusal_code from HOLD_REFUSAL_CODES, and Room.policy exposes policy_error_code from POLICY_ERROR_CODES. Every answer degrades fail-closed with coverage['store'] = restore_pending | restore_marker_corrupt while a Group N restore marker is unconsumed, the mailbox questions (mail_pending, mail_get, mail_by_record, mail_asks, mail_inherited) are narrow, cursor-paged reads that never write, and only Room.program adds messages_waiting and inherited_reviews. Mark, note and view rows answer read-only under the same envelope, narrow by default with keyset cursors and captured bodies omitted from lists.,
 # ]
 class Room:
     """One answer shape; queries never write, and command verbs explicitly open a writable store."""
@@ -330,7 +353,8 @@ class Room:
             answer = command.door.hold_session(sid, ref=ref, hold_class=hold_class, expiry=expiry, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="hold", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     # @beacon[
     #   id=engine-room@Room.release_hold,
@@ -345,7 +369,8 @@ class Room:
             answer = command.door.release_session_hold(sid, ref=ref, decider=told)
             command.meta.record_hold_command(sid, ref=ref, action="release", answer=answer, decider=told)
             return command._answer(data=answer, error=None if answer.get("ok", True) else
-                                   (answer.get("code") or "operation_failed", str(answer.get("error"))))
+                                   (answer.get("code") if answer.get("code") in ROOM_ERROR_CODES
+                                    else "operation_failed", str(answer.get("error"))))
 
     def _answer(self, *, data=None, items=None, coverage=None, stale=(), more=False, cursor=None, error=None):
         raw = self.meta._coverage() if coverage is None else coverage
@@ -367,6 +392,8 @@ class Room:
                     isinstance(entry, dict) and entry.get("incomplete")):
                 reasons.append(f"{source}: {format_coverage(entry)}")
         code, message = error if error else (None, None)
+        if code is not None and code not in ROOM_ERROR_CODES:
+            raise ValueError(f"unregistered Room error code: {code!r}")
         return {"ok": code in (None, "unknown_coverage"), "as_of": float(self.clock()), "coverage": cov,
                 "stale": list(dict.fromkeys(reasons)), "data": data, "items": items, "has_more": bool(more),
                 "next_cursor": cursor, "error": {"code": code, "message": message} if code else None}
@@ -472,6 +499,7 @@ class Room:
                     "session": held["session"] if held else None, "state": state or "unknown",
                     "phase": ph or "unknown", "role": role, "program": None, "socket": None,
                     "leg_id": None,
+                    "reason_code": "holder_unknown" if status == "unknown" else None if held else "unheld",
                     "redirect": f"{address} → role:{role}" if low == "manager" else None,
                     "reason": "holder lifecycle is unknown" if status == "unknown" else "" if held else
                     f"nobody holds the {role}", "state_at": view.state_at if view else None,
@@ -502,6 +530,7 @@ class Room:
                 "status": resolved.status.value, "session": resolved.session, "state": state or "unknown",
                 "phase": phase or "unknown", "role": resolved.role, "program": resolved.program,
                 "socket": resolved.socket, "leg_id": resolved.leg_id,
+                "reason_code": resolved.reason_code,
                 "redirect": resolved.redirect, "reason": resolved.reason,
                 "state_at": resolved.holder_state_at, "state_source": resolved.holder_state_source,
                 "end_reason": resolved.end_reason}
@@ -1050,7 +1079,8 @@ class Room:
             raise ValueError("session is required when this process names no calling session")
         sid = _sid(caller)
         data = {"ok": None, "scope": "", "role": role, "session": sid, "holder_session": None,
-                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None}
+                "holder_number": None, "ended_reason": None, "coverage": {}, "refusal": None,
+                "refusal_code": None}
         coverage = {"store": "silent"}
         try:
             coverage = self.meta._coverage()
@@ -1072,6 +1102,15 @@ class Room:
                             ended_reason=None if hold.ok else (mine.get("ending") if mine else
                                                                "not_holder" if current else "unheld"),
                             refusal=hold.refusal)
+                if hold.ok:
+                    data["refusal_code"] = None
+                elif mine is not None and current is not None and (
+                        mine.get("session") != current.get("session") or mine.get("ending")):
+                    data["refusal_code"] = "retired"
+                elif current is not None:
+                    data["refusal_code"] = "not_holder"
+                else:
+                    data["refusal_code"] = "unheld"
             else:
                 if role != "conductor":
                     raise ValueError("program scopes check the conductor role")
@@ -1087,20 +1126,22 @@ class Room:
                     return self._holds_unknown(data, coverage, reading.why)
                 data.update(holder_session=holder.get("session") if holder else None, holder_number=number)
                 if reading.status == rules.ConductorStatus.SEALED:
-                    data.update(ok=False, ended_reason="sealed", refusal=f"Program {p} is sealed; end your turn.")
+                    data.update(ok=False, ended_reason="sealed", refusal_code="sealed",
+                                refusal=f"Program {p} is sealed; end your turn.")
                 elif holder and holder.get("session") == sid:
                     data["ok"] = True
                 elif holder and any(t.get("session") == sid and int(t.get("number") or 0) < int(number or 0)
                                     for t in view.tenures):
-                    data.update(ok=False, ended_reason="handed_over",
+                    data.update(ok=False, ended_reason="handed_over", refusal_code="retired",
                                 refusal=f"You are retired: Conductor -{number:03d} holds {p}; end your turn.")
                 elif reading.status == rules.ConductorStatus.NOT_LIVE:
-                    data.update(ok=False, ended_reason="not_live",
+                    data.update(ok=False, ended_reason="not_live", refusal_code="not_live",
                                 refusal=f"Conductor authority is not live for {p} ({reading.why}); nothing changed.")
                 elif reading.status == rules.ConductorStatus.NO_ROW:
-                    data.update(ok=False, ended_reason="unheld", refusal=f"No Conductor holds {p}; nothing changed.")
+                    data.update(ok=False, ended_reason="unheld", refusal_code="unheld",
+                                refusal=f"No Conductor holds {p}; nothing changed.")
                 else:
-                    data.update(ok=False, ended_reason="not_holder",
+                    data.update(ok=False, ended_reason="not_holder", refusal_code="not_holder",
                                 refusal=f"You do not hold Conductor for {p} (Conductor -{number:03d} holds {p}); nothing changed.")
             answer = self._answer(data=data, coverage=coverage)
             data["coverage"] = dict(answer["coverage"])
@@ -1109,7 +1150,8 @@ class Room:
             return self._holds_unknown(data, {"store": "silent"}, str(error))
 
     def _holds_unknown(self, data, coverage, why):
-        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None)
+        data.update(ok=None, holder_session=None, holder_number=None, ended_reason=None,
+                    refusal_code="unknown_coverage")
         data["refusal"] = data["refusal"] or f"holder authority unknown: {why}"
         answer = self._answer(data=data, coverage=coverage, stale=[why], error=("unknown_coverage", why))
         data["coverage"] = dict(answer["coverage"])

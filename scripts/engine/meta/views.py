@@ -11,11 +11,35 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import json
 from typing import Any
 
 UNKNOWN = "UNKNOWN"
 INCOMPLETE = "backfill incomplete"   # display prefix for an OpenCode coverage reading whose backfill has not finished
 BACKENDS = ("claude", "opencode", "antigravity")
+# H19 P5: Meta's closed machine vocabularies. A session's end, and a view's problem, is one of these codes; the
+# English sentence beside it is display text and never a decision.
+END_REASONS: tuple[str, ...] = (
+    "fresh_socket_gone", "force_closed", "trimmed", "forgotten", "archived", "launch_failed", "no_native_id",
+)
+PROBLEM_CODES: tuple[str, ...] = (
+    "conflicting_programs", "invalid_socket_handle", "invalid_program_handle", "duplicate_session_id",
+    "missing_card", "card_unreadable", "registry_mismatch", "stale_source", "unknown_backend",
+)
+
+
+def problem_obj(code: str, detail: Any = None) -> dict[str, Any]:
+    """One closed structured problem: ``{code, detail}`` and nothing else (H19 P5).
+
+    ``code`` is one of ``PROBLEM_CODES`` (``ValueError`` otherwise); ``detail`` is an optional JSON value, held to a
+    finite ``json.dumps`` (``TypeError``/``ValueError`` from an unserializable or NaN detail). A view's English problem
+    sentence lives in ``detail['message']``; it is display text, never the machine identity.
+    """
+    if not isinstance(code, str) or code not in PROBLEM_CODES:
+        raise ValueError(f"unknown problem code: {code!r}")
+    if detail is not None:
+        json.dumps(detail, allow_nan=False)
+    return {"code": code, "detail": detail}
 
 
 def _iso_utc(ts: Any) -> str:

@@ -1331,8 +1331,9 @@ class Native:
             self.record['settled_since'] = None
         from session_card import decider
         for item in self.record.get('items') or []:
-            reason = item.get('reason', '')
-            if item.get('disposed') is None and (reason == 'self_started_turn' or reason.startswith('stalled:')):
+            reason = item.get('reason')
+            code = reason.get('code') if isinstance(reason, dict) else None
+            if item.get('disposed') is None and code in ('self_started_turn', 'stalled'):
                 item['disposed'] = {'by': decider('collector', 'cause_gone', attested=True),
                                     'how': 'cause_gone', 'at': self.record['boundary_at']['at']}
         return True

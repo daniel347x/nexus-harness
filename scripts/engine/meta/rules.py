@@ -35,11 +35,11 @@ stays re-exported for the Claude host, which imports the name, and ``oc_running`
 (``brief``, ``metadata``, ``program_handle`` …) to their callers. M1a Leg 2 replaced the moved ``newest_live_row`` by
 ``conductor_now`` (R9): Meta's answer, ``acting_conductor`` and ``current_conductor`` all decide through it.
 
-Imports: the standard library, ``oc_binding`` and ``session_card`` (both stdlib only, import-free) at the top;
-``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can re-export
-from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only inside
-``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here writes,
-sends, starts or stops anything (spec §9).
+Imports: the standard library, ``oc_binding``, ``session_card`` and ``session_ids`` (all stdlib only, import-free) at
+the top; ``oc_common`` and ``oc_running`` only inside the two functions that read through them, so the old modules can
+re-export from here without an import cycle; PyYAML only inside ``pause_record``; ``program_cards``' stamp parser only
+inside ``_quick_updated`` (quick_state's ``updated`` read as the card writer reads it, never a copy). Nothing here
+writes, sends, starts or stops anything (spec §9).
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ from typing import Mapping
 
 from oc_binding import row_binding, row_session_id
 import session_card
+import session_ids
 import session_kinds
 from session_kinds import has_trait
 from .views import UNKNOWN, format_coverage, is_silent
@@ -638,9 +639,16 @@ def card_session(card: dict) -> dict:
 
 def backend_of(session: str | None) -> str:
     """The backend a session id names: ``cc-…`` is Claude Code, ``agy-…`` Antigravity (the host's native seats, Neon
-    Piece 1), every other id OpenCode."""
+    Piece 1), every other id OpenCode. H19 P5: the shared runtime-id codec decides first; only a synthetic prefixed
+    fixture id the codec refuses (it is not a canonical UUID or ``ses_`` token) falls back to its closed prefix."""
     text = str(session or "")
-    return "claude" if text.startswith("cc-") else "antigravity" if text.startswith("agy-") else "opencode"
+    known = session_ids.backend_of_or_none(text)
+    if known is not None:
+        return known
+    for prefix, backend in session_ids.PREFIX_TO_BACKEND.items():
+        if text.startswith(prefix):
+            return backend
+    return "opencode"
 
 
 # @beacon[
