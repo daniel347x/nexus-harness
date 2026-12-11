@@ -66,7 +66,8 @@ end claims that stop (claim): ring writes it `claimed` (never batched), the door
 prints it with the fork's report, and the stop is settled done only on a Manager-side receipt, that call's own notice
 in the Manager's conversation (settle_claims, oc_call_receipt); a claimant gone first, or a notice that cannot reach
 the Manager, leaves the stop to the batch. The queue (with the published log pages, as findings) and the watches live
-in the engine's store; the history in log.jsonl and the store's journal. Design: [ap:4URETJ]; build [ap:257TAC]; the
+in the engine's store; the history in the engine's journal (engine_events) and, read-only when it exists, a
+pre-cutover inbox-agent/log.jsonl. Design: [ap:4URETJ]; build [ap:257TAC]; the
 standing seats core [ap:D0GOY0].
 """
 from __future__ import annotations
@@ -74,13 +75,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import fcntl
 import hashlib
 import io
 import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -111,7 +112,7 @@ QUEUE_KEYS = ("items", "batches", "next_item", "next_batch", "findings", "window
 PUBLISHED = "📜 "                   # a findings key `📜 YYYY-MM-DD`: that day's published log pages {page: handle}
 FAILED_EVENTS = ("unanswered", "unsent", "asked-again", "primary-unread", "conductor.gone",
                  "seat.halted", "seat.gone", "seat.failed", "seat.stalled")   # log lines that name a failure
-DIGEST_FAILURES = 30               # failure lines the day's digest page carries; the rest stay in log.jsonl
+DIGEST_FAILURES = 30               # failure lines the day's digest page carries; the rest stay in the journal
 
 from engine.seats.batch import ARROW, REPLY_LINE, ap_core, compose_batch, parse_reply  # noqa: E402 — the batch's formats
 from engine.seats.batch import _desk_first  # noqa: E402 — the batch's one rule for what the Desk is offered first
@@ -209,20 +210,34 @@ def transaction(state_dir=None):
             doc[k] = state.get(k) if k != "window" else (state.get("window") or None)
 
 
-# @beacon[
-#   id=oc-inbox-agent@log_event,
-#   slice_labels=opc-data-map,
-#   kind=ast,
-#   comment=Append one permanent JSONL event record to ~/.local/state/opencode-companion/inbox-agent/log.jsonl (never rewritten) capturing each inbox arrival and disposition.,
-# ]
+def _write_inbox_event(store, entry: dict) -> None:
+    """One inbox event into the engine's journal (engine_events), whole, as the row's own writer.
+
+    The journal's closed kind list (engine.store.EVENT_KINDS) has no inbox kind yet, and the prefix rule lets one
+    module write engine_events: "engine" — so the row is written as that module, its kind prefixed ``inbox.`` and the
+    entry itself in its body, and ``read_log`` projects it back to exactly the entry it was given.
+    """
+    event = str(entry.get("event") or "?")
+    with store.write("engine") as tx:
+        tx.execute(
+            "INSERT INTO engine_events(at, kind, module, program, session, subject, body) VALUES (?,?,?,?,?,?,?)",
+            (float(entry.get("at") or 0), f"inbox.{event}", "engine",
+             entry.get("program"), entry.get("session") or entry.get("to") or entry.get("target"),
+             str(entry.get("batch") or entry.get("n") or event),
+             json.dumps({"entry": entry}, ensure_ascii=False, sort_keys=True)),
+        )
+
+
 def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
-    """Append one history line to log.jsonl (never rewritten): what came in, what became of it, what went out."""
+    """Record one inbox event in the engine's journal (engine_events): what came in, what became of it, what went out.
+
+    No file is ever created, opened, locked or appended to; a store that is not built yet loses the line, never the
+    inbox's behavior."""
     entry = {"at": time.time() if now is None else now, "event": event, **fields}
-    d = _dir(state_dir)
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / "log.jsonl", "a", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        fh.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+    try:
+        _write_inbox_event(seats().store, entry)
+    except Exception:  # noqa: BLE001 — a store not yet built has no journal; no file is touched either way
+        pass
     return entry
 
 
@@ -230,39 +245,73 @@ def log_event(event: str, *, state_dir=None, now=None, **fields) -> dict:
 #   id=oc-inbox-agent@read_log,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The inbox's raw history, read together (spec §26.3): log.jsonl (every item, hold, batch composed, sent, answered and relayed, kept for good) and the store's journal (engine_events), merged by time; journal=False reads log.jsonl alone. `oc.sh inbox_agent log` filters and caps it via render_log (default --since 6h --limit 50, dropping RECORD_ONLY and return_clock heartbeats; -v adds low-level engine journal lines); `--batch B0141` prints one batch whole.,
+#   comment=The inbox's raw history, read together (spec §26.3): the engine's journal (engine_events) — the inbox's own events, and every engine journal row when journal=True — plus the live Mail returns (msg_messages), merged by time; journal=False reads the inbox's own events alone, never the engine's journal. A pre-cutover inbox-agent/log.jsonl, when it is already on disk, is read read-only and is never created, rewritten or appended to. `oc.sh inbox_agent log` filters and caps it via render_log (default --since 6h --limit 50, dropping RECORD_ONLY and return_clock heartbeats; -v adds low-level engine journal lines); `--batch B0141` prints one batch whole.,
 # ]
 def read_log(state_dir=None, since: float | None = None, *, journal: bool = True) -> list[dict]:
+    """The inbox's history: its own events from the engine's journal, the engine's journal rows when ``journal``, and
+    the live Mail returns; a pre-cutover ``log.jsonl`` already on disk is read read-only and never created."""
     out = []
-    try:
-        lines = (_dir(state_dir) / "log.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
+    path = _dir(state_dir) / "log.jsonl"
+    if path.is_file():   # read-only history: a file that is already there, never one this code makes
         try:
-            entry = json.loads(line)
-        except ValueError:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict) and (since is None or (entry.get("at") or 0) >= since):
+                out.append(entry)
+    try:
+        rows = seats().store.events(since=since)
+    except Exception:  # noqa: BLE001 — a store not yet built has no journal; the historical file still reads
+        rows = []
+    mail_facts: set = set()   # (subject, state) and (subject, kind) the journal already carries for a Mail message
+    for e in rows:
+        kind = str(e.get("kind") or "")
+        if kind.startswith("inbox."):
+            entry = e.get("entry")
+            if isinstance(entry, dict):
+                out.append({**entry, "at": entry.get("at") or e.get("at"), "event": kind[6:]})
             continue
-        if isinstance(entry, dict) and (since is None or (entry.get("at") or 0) >= since):
-            out.append(entry)
+        subject, state = e.get("subject"), e.get("state")
+        if isinstance(subject, str) and subject.startswith("M-"):
+            mail_facts.add((subject, state if isinstance(state, str) else ""))
+            mail_facts.add((subject, kind))
+        if journal:
+            out.append({**{k: v for k, v in e.items() if k not in ("kind", "session", "subject", "id")},
+                        "event": kind, "target": e.get("session"), "key": e.get("subject"), "journal": True})
     if journal:
         try:
-            rows = seats().store.events(since=since)
-        except Exception:  # noqa: BLE001 — a store not yet built has no journal; log.jsonl still reads
-            rows = []
-        for e in rows:
-            out.append({**{k: v for k, v in e.items() if k not in ("kind", "session", "subject", "id")},
-                        "event": e["kind"], "target": e.get("session"), "key": e.get("subject"), "journal": True})
-        out.sort(key=lambda e: e.get("at") or 0)
+            store = seats().store
+        except Exception:  # noqa: BLE001 — a store not yet built has no mailbox tables to merge
+            store = None
+        if store is not None:
+            try:
+                names = {row["name"] for row in store.read("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "msg_messages" in names:
+                    sql = ("SELECT id, key, kind, state, program, recipient, delivered_to, created_at, settled_at, why "
+                           "FROM msg_messages WHERE state IN ('returned', 'uncertain', 'held')")
+                    args: tuple = ()
+                    if since is not None:
+                        sql += " AND COALESCE(settled_at, created_at) >= ?"
+                        args = (since,)
+                    for row in store.read(sql + " ORDER BY id", args):
+                        mid, state = int(row["id"]), str(row["state"] or "")
+                        key = f"M-{mid}"
+                        if (key, state) in mail_facts or (key, f"mail.{state}") in mail_facts:
+                            continue   # the journal already tells this message's story
+                        why = " ".join(str(row["why"] or "").split())
+                        out.append({"at": row["settled_at"] or row["created_at"], "event": f"mail.{state}", "key": key,
+                                    "target": row["delivered_to"] or row["recipient"], "program": row["program"],
+                                    "summary": f"{key} ({row['kind']}) {state}" + (f": {why}" if why else ""),
+                                    "journal": True})
+            except Exception:  # noqa: BLE001 — a store without the mailbox tables has no live Mail rows to merge
+                pass
+    out.sort(key=lambda e: e.get("at") or 0)
     return out
-
-
-def _tmp(state_dir, stem: str, text: str) -> Path:
-    d = _dir(state_dir) / "tmp"
-    d.mkdir(parents=True, exist_ok=True)
-    path = d / f"{stem}-{os.getpid()}-{int(time.time() * 1000)}.md"
-    path.write_text(text, encoding="utf-8")
-    return path
 
 
 # ----------------------------------------------------------------------------- who it is, and whether it covers
@@ -836,8 +885,10 @@ def reply(n: int, text: str, *, rules: bool = False, session: str | None = None,
     import oc_steer
     verb = ["--rules", "--under", oc_steer.INBOX_PERMISSION] if rules else ["--asks"]
     target = ["--manager", program] if program in seats().roles.roles else [program]   # a role: its holder now
-    argv = target + verb + ["--record", "--file", str(_tmp(state_dir, "rule" if rules else "reply", text))] \
-        + (["--sid", sid] if sid else [])
+    with tempfile.NamedTemporaryFile("w", suffix=".md", prefix=f"{'rule' if rules else 'reply'}-", delete=False,
+                                     encoding="utf-8") as scratch:
+        scratch.write(text)
+    argv = target + verb + ["--record", "--file", scratch.name] + (["--sid", sid] if sid else [])
     rc, out = (send or steer)(argv)
     with transaction(state_dir) as state:
         item = _item(state, n)
@@ -1830,12 +1881,26 @@ def render_log(
 
 
 def _failed(e: dict) -> bool:
-    """One event that names a failure: a nonzero exit (a relay or a ruling that failed) or one of FAILED_EVENTS."""
-    return e.get("rc") not in (None, 0) or e.get("event") in FAILED_EVENTS
+    """One event that names a failure: a nonzero exit (a relay or a ruling that failed), one of FAILED_EVENTS, or a
+    Mail message that came back returned or uncertain."""
+    if e.get("rc") not in (None, 0) or e.get("event") in FAILED_EVENTS:
+        return True
+    ev, state = str(e.get("event") or ""), str(e.get("state") or "")
+    return ev in ("mail.returned", "mail.uncertain") or (
+        ev in ("mail.resolved", "mail.delivered") and state in ("returned", "uncertain"))
+
+
+def _mail_line(e: dict) -> str:
+    """One Mail event as a digest line: the message's key (M-3), its kind and state, and the summary that carries its
+    reason — a returned or uncertain message is read by name, never as a count alone."""
+    key, kind, state = str(e.get("key") or "?"), str(e.get("event") or "?"), str(e.get("state") or "")
+    head = f"{key} {kind}" + (f" · {state}" if state else "")
+    summary = " ".join(str(e.get("summary") or "").split())
+    return f"{hhmm(e.get('at') or 0)} {head}" + (f" · {summary}" if summary and summary not in head else "")
 
 
 def _fingerprint(path: Path) -> tuple[str | None, int]:
-    """A file's sha256 hex digest and its size, streamed in chunks (log.jsonl is only ever appended to)."""
+    """A file's sha256 hex digest and its size, streamed in chunks (a pre-cutover log.jsonl is only ever read)."""
     try:
         summed, size = hashlib.sha256(), 0
         with open(path, "rb") as fh:
@@ -1851,19 +1916,20 @@ def _fingerprint(path: Path) -> tuple[str | None, int]:
 #   id=oc-inbox-agent@render_digest,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_journal/render_event lines, capped at DIGEST_FAILURES), the open items now, and log.jsonl's path, sha256 fingerprint, size and last event. The full history stays on disk; `oc.sh inbox_agent log --since 0 --all` reads it whole.,
+#   comment=The day's published log page body (publish): the authored digest [ap:LIXS1L] writes to Workflowy instead of the copied history — the day's event counts, every failure by name (render_journal/render_event/_mail_line lines, capped at DIGEST_FAILURES), the open items now, and the engine.sqlite3 path the permanent record lives in (engine_events + msg_messages, `oc.sh inbox_agent log --since 0 --all`), with one read-only note naming a pre-cutover log.jsonl and its sha256 only when that file is still on disk.,
 # ]
 def render_digest(day: str, events: list[dict], *, state_dir=None, open_now: int | None = None) -> str:
     """What [ap:LIXS1L] keeps of a day's log: what was learned from it (counts, and every failure by name), plus the
-    path and fingerprint of the log.jsonl the full history stays in. The whole day remains one
-    ``oc.sh inbox_agent log --since 0 --all`` away; ``--batch B0141`` prints one batch whole."""
+    engine store the permanent record lives in. The whole day remains one ``oc.sh inbox_agent log --since 0 --all``
+    away; ``--batch B0141`` prints one batch whole."""
     counts: dict[str, int] = {}
     for e in events:
         kind = str(e.get("event") or "?")
         counts[kind] = counts.get(kind, 0) + 1
     what = " · ".join(f"{kind} {n}" for kind, n in counts.items()) or "no events yet"
     lines = [f"## {day} (UTC) · {len(events)} event{'' if len(events) == 1 else 's'}", "", what, ""]
-    failures = [line for line in ((render_journal(e) if e.get("journal") else render_event(e))
+    failures = [line for line in ((_mail_line(e) if str(e.get("event") or "").startswith("mail.")
+                                   else render_journal(e) if e.get("journal") else render_event(e))
                                   for e in events if _failed(e)) if line]
     lines.append(f"Failures ({len(failures)}):" if failures else "Failures: none.")
     lines += [f"- {line}" for line in failures[:DIGEST_FAILURES]]
@@ -1871,21 +1937,48 @@ def render_digest(day: str, events: list[dict], *, state_dir=None, open_now: int
         lines.append(f"- …and {len(failures) - DIGEST_FAILURES} more, in the log")
     if open_now is not None:
         lines += ["", f"Open items now: {open_now} (`oc.sh inbox_agent queue` lists them)."]
-    path = _dir(state_dir) / "log.jsonl"
-    sha, size = _fingerprint(path)
-    lines += ["", f"log.jsonl: {path}",
-              (f"sha256 {sha} · {size:,} bytes" if sha else "(no log.jsonl yet: this day lives in the journal alone)")
-              + (f" · last event {hhmm(events[-1]['at'])} UTC" if events else "")]
+    from engine.store import FILE_NAME
+    try:
+        store_path = seats().store.path
+    except Exception:  # noqa: BLE001 — a store not yet built still names the authority the record belongs in
+        store_path = None
+    last_part = f" · last event {hhmm(events[-1]['at'])} UTC" if events else ""
+    lines += ["", f"{FILE_NAME}: {store_path} · engine_events + msg_messages · "
+                  f"`oc.sh inbox_agent log --since 0 --all`{last_part}"]
+    hist = _dir(state_dir) / "log.jsonl"
+    if hist.is_file():   # read-only history: named only when it is already there
+        sha, size = _fingerprint(hist)
+        if sha:
+            lines.append(f"pre-cutover log.jsonl (read-only history): {hist} · sha256 {sha} · {size:,} bytes")
     return "\n".join(lines)
 
 
+def _batch_replies(batch_id: str) -> list[dict]:
+    """The live answers W2-B's seats_batch_replies records for one batch, each with its Mail message's body and state
+    (msg_messages); [] when the store, or either joined table, is not there."""
+    try:
+        store = seats().store
+        names = {row["name"] for row in store.read("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"seats_batch_replies", "msg_messages"} <= names:
+            return []
+        rows = store.read(
+            "SELECT r.item_id, r.reply_state, r.answer_kind, r.message_id, r.settled_at, m.body, m.state AS mail_state "
+            "FROM seats_batch_replies r LEFT JOIN msg_messages m ON m.id = r.message_id "
+            "WHERE r.batch_id = ? ORDER BY r.item_id", (batch_id,))
+        return [{k: row[k] for k in row.keys()} for row in rows]
+    except Exception:  # noqa: BLE001 — a store without the joined tables has no live replies to show
+        return []
+
+
 def render_batch(batch_id: str, *, state_dir=None) -> str:
-    """One batch whole, from the store (its row, while housekeeping keeps it) and log.jsonl (its events, kept for
-    good): its text, when it was composed, sent (to whom) and answered, the reply's lines and every relay."""
+    """One batch whole, from the store (its row, while housekeeping keeps it) and the journal (its events, and a
+    pre-cutover log.jsonl read-only): its text, when it was composed, sent (to whom) and answered, the reply's lines,
+    every relay, and the live Mail answers W2-B's seats_batch_replies records for it."""
     batch_id = batch_id.strip().upper()
     row = (load(state_dir).get("batches") or {}).get(batch_id) or {}
     events = [e for e in read_log(state_dir, journal=False) if e.get("batch") == batch_id]
-    if not row and not events:
+    replies = _batch_replies(batch_id)
+    if not row and not events and not replies:
         return f"No batch {batch_id} in the store or the log."
     sent = next((e for e in events if e.get("event") == "batched"), {})
     answered = next((e for e in events if e.get("event") == "answered"), {})
@@ -1902,6 +1995,15 @@ def render_batch(batch_id: str, *, state_dir=None) -> str:
     relays = [e for e in events if e.get("event") in ("relayed", "noted", "asked-again", "unanswered", "unsent")]
     if relays:
         lines += ["", "What became of it:"] + [render_event(e) for e in relays]
+    if replies:
+        lines += ["", "Live Mail replies:"]
+        for r in replies:
+            bits = [f"item {r['item_id']}", str(r.get("reply_state") or "?"), f"answer {r.get('answer_kind') or '?'}"]
+            if r.get("message_id") is not None:
+                bits.append(f"M-{r['message_id']}" + (f" · {r['mail_state']}" if r.get("mail_state") else ""))
+            lines.append(" · ".join(bits))
+            if r.get("body"):
+                lines += ["", str(r["body"])]
     return "\n".join(lines)
 
 
@@ -1909,22 +2011,24 @@ def render_batch(batch_id: str, *, state_dir=None) -> str:
 #   id=oc-inbox-agent@publish,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Publishes the day's inbox log page as record_kind log in Workflowy, an authored digest (render_digest: counts, every failure by name, log.jsonl's path and fingerprint) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The full history stays on disk. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: log.jsonl stays the record.,
+#   comment=Publishes the day's inbox log page as record_kind log in Workflowy, an authored digest (render_digest: counts, every failure by name, the engine.sqlite3 path of the permanent record) — `📜 Inbox log · YYYY-MM-DD`, a child of the current inbox session's page, created once and rewritten after each batch, so Dan can read it in the Manager App's View. The permanent record is engine.sqlite3 (engine_events + msg_messages); a pre-cutover log.jsonl is only ever read. A refused or failed publish raises with its reason (engine.seats.batch._settle lets it reach the keeper's heartbeat; the manual command exits 2), so the Workflowy copy never goes silently stale: the engine store stays the record.,
 # ]
 def publish(day: str | None = None, *, state_dir=None) -> str:
+    from engine.store import FILE_NAME
     state = load(state_dir)
     holder = seats().holder(ROLE)
     page = holder.page if holder else None
     if not page:
-        raise RuntimeError("not published: the inbox has no session page to publish under; log.jsonl stays the record")
+        raise RuntimeError(f"not published: the inbox has no session page to publish under; {FILE_NAME} "
+                           "(engine_events + msg_messages) stays the record")
     day = day or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
     events = [e for e in read_log(state_dir, since=start)
               if (e.get("at") or 0) < start + 86400
               and not (e.get("journal") and (e.get("event") in RECORD_ONLY or _is_heartbeat(e)))]
-    body = ("*Written by `oc.sh inbox_agent log --publish` after each batch: the day's digest — what came in, what "
-            "went out, what failed. The full history stays in log.jsonl (path and fingerprint below); "
-            "`oc.sh inbox_agent log --since 0 --all` reads it whole.*\n\n"
+    body = (f"*Written by `oc.sh inbox_agent log --publish` after each batch: the day's digest — what came in, what "
+            f"went out, what failed. The permanent record lives in {FILE_NAME} (engine_events + msg_messages); "
+            f"`oc.sh inbox_agent log --since 0 --all` reads it whole.*\n\n"
             + render_digest(day, events, state_dir=state_dir, open_now=len(open_items(state))) + "\n")
     from oc_common import Workflowy, note_json, find_yaml_key
 
@@ -1951,7 +2055,8 @@ def publish(day: str | None = None, *, state_dir=None) -> str:
 
     handle, why = asyncio.run(asyncio.wait_for(write(), 60))
     if not handle:   # a refused or failed publish is never swallowed: the heartbeat carries it (batch._settle)
-        raise RuntimeError(f"not published: {why or 'Workflowy refused'}; log.jsonl stays the record")
+        raise RuntimeError(f"not published: {why or 'Workflowy refused'}; {FILE_NAME} "
+                           "(engine_events + msg_messages) stays the record")
     with transaction(state_dir) as st:   # the day's page, remembered as the role's once-per-key memory (pruned with the findings)
         seen = st.setdefault("findings", {}).setdefault(PUBLISHED + day, {"at": time.time(), "state": "published",
                                                                          "pages": {}})
@@ -1960,8 +2065,8 @@ def publish(day: str | None = None, *, state_dir=None) -> str:
 
 
 def prune(state: dict, now: float, *, store=None) -> None:
-    """Settled items, finished batches and old findings older than KEEP_DAYS leave the role's queue (log.jsonl and the
-    journal keep them): the queue's own rule (engine.seats.queue.prune), which the keeper's housekeeping runs too; the
+    """Settled items, finished batches and old findings older than KEEP_DAYS leave the role's queue (the journal keeps
+    them): the queue's own rule (engine.seats.queue.prune), which the keeper's housekeeping runs too; the
     watches are the Switchboard's housekeeping. ``store`` is the one whose ``queue.edit`` holds ``state``: its reads
     keep a batch the Desk may still take."""
     from engine.seats import queue
