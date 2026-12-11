@@ -23,6 +23,7 @@ TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
 DOCK_TAGS = ("#wfy-ns", "#mealplan-docks")
 WORKING = "📁 Working notes"
+CONDUCTOR_HISTORY = "📁 Conductor history"
 
 
 class InventoryIncomplete(ValueError):
@@ -33,6 +34,19 @@ def title(row):
     """Ordinary title, without its AP-ID or trailing tags."""
     text = row.get("title") or row.get("name") or ""
     return re.sub(r"\s+#[\w-]+", "", re.sub(r"^\[ap:[^\]]+\]\s*", "", text)).strip()
+
+
+def is_conductor_history(row, root_id):
+    """W4-D Inv. 8: a root child titled exactly `📁 Conductor history`, or that plus ` · ‹program›`.
+
+    Placement only (connective, the Conductor-history lane), never closure. Near misses
+    (`📁 Conductor history ·`, a bare ` ·`, a deeper node) do not match.
+    """
+    if not isinstance(row, dict) or root_id is None or row.get("parent_id") != root_id:
+        return False
+    text = title(row)
+    return text == CONDUCTOR_HISTORY or (
+        text.startswith(CONDUCTOR_HISTORY + " · ") and bool(text[len(CONDUCTOR_HISTORY) + 3:].strip()))
 
 
 # @beacon[

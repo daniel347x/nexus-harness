@@ -1,4 +1,5 @@
 """P1 canonical inventory fixtures; exact text is selected, not model summarized."""
+import asyncio
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -673,6 +674,41 @@ def test_minimal_startup_and_lane2_backstop(monkeypatch, tmp_path, capsys):
     assert bad.value.code == 2
     capsys.readouterr()
     assert called == []
+
+
+# ---------------------------------------------------------------- W4-D P5: the live pointer adapter reads O(1)
+
+def test_program_pointers_use_the_light_context(monkeypatch):
+    """The startup pointer adapter reads U1's O(1) ``_light_context``; the retired whole-tree ``_context`` is never
+    called, and the returned pointer dict keeps every key ``startup_material`` binds."""
+    from types import SimpleNamespace
+
+    async def light(program, runtime):
+        assert program == "[ap:PROG]" and runtime.engine_authority is True
+        return {"program": program, "root": {"name": "A program root", "note": ""},
+                "state": {"handle": "[ap:STATE]",
+                          "value": {"stage_configuration": "[ap:POLICY]", "last_decision": ["[ap:DECIDED]"]}},
+                "policy": {"decision": ["[ap:ACCEPTED]"], "purpose": ["[ap:PURPOSE]"]},
+                "registry": [{"briefs": ["[ap:BRIEF1]"]}], "tree": {}, "root_children": []}
+
+    async def retired(*_args, **_kwargs):
+        raise AssertionError("program_pointers used the retired whole-tree context")
+
+    import conductor_bookkeeping
+    monkeypatch.setattr(conductor_bookkeeping, "_light_context", light)
+    monkeypatch.setattr(conductor_bookkeeping, "_context", retired)
+    monkeypatch.setattr(conductor_bookkeeping, "BookkeepingRuntime", lambda wf: SimpleNamespace(wf=wf))
+
+    pointers = asyncio.run(conductor_loads.program_pointers("[ap:PROG]", object()))
+    assert pointers == {
+        "program": "[ap:PROG]", "program_root": "[ap:PROG]",
+        "policy_source": "[ap:POLICY]", "state_source": "[ap:STATE]",
+        "policy": {"decision": ["[ap:ACCEPTED]"], "purpose": ["[ap:PURPOSE]"]},
+        "semantic_state": {"stage_configuration": "[ap:POLICY]", "last_decision": ["[ap:DECIDED]"]},
+        "registry_row": {"briefs": ["[ap:BRIEF1]"]},
+        "purpose_sources": ["[ap:PURPOSE]"],
+        "decision_inputs": {"last_decision": ["[ap:DECIDED]"], "policy": ["[ap:ACCEPTED]"]},
+    }
 
 
 # ---------------------------------------------------------------- U3 P3's half of the packet row ([ap:1AJIEE] §6.4)

@@ -116,6 +116,7 @@ HOUSEKEEPING_EVERY = 3600.0
 READ = object()           # Keeper(boot_at=READ): this machine's boot time (None: no reboot re-wake, for tests)
 LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "oc.sh")   # the recovery look's child
 RECOVERY_LOOK = "recovery-look"   # its process witness (.json) and its output (.log), beside the store
+BOOKKEEPING_RECLAIM = "bookkeeping-reclaim"   # the detached journal-reclaim child's witness and log, beside the store
 
 
 def boot_time() -> float | None:
@@ -308,6 +309,7 @@ class Keeper:
         self._hk_cursor = 0
         self.pass_started_at, self.step_now = None, None   # what a capture of this keeper reads (capture_context)
         self.recovery = self._look_witness()   # a recovery look an earlier keeper left running is read, never doubled
+        self.bookkeeping_reclaim = self._bookkeeping_reclaim_witness()   # its child is read, never doubled
 
     # ------------------------------------------------------------------ the interface
 
@@ -685,6 +687,12 @@ class Keeper:
                            "settled mail message(s)"),
             _RetentionSlot("prog:boom_runs", lambda now, after: self.boom.prune_runs_step(now, after=after),
                            "old boom run row(s) older than 30 days"),
+            _RetentionSlot("prog:bookkeeping_items",
+                           lambda now, after: self._prune_bookkeeping_items_step(now, after),
+                           "settled/retired conductor item(s) older than 90 days"),
+            _RetentionSlot("prog:bookkeeping_journals",
+                           lambda now, after: self._prune_bookkeeping_journals_step(now, after),
+                           "pruned operation journal row(s) older than 90 days"),
         ]
         for role in self.seats.queue_roles():
             slots.append(_PieceSlot(f"seats:queue:{role}", lambda now, r=role: self.seats.prune_queue(r, now)))
@@ -730,11 +738,74 @@ class Keeper:
                 delete_limit=delete_limit, examine_limit=examine_limit,
             )
 
+    def _prune_bookkeeping_items_step(self, now: float, after=None) -> RetentionStep:
+        """One SQLite-only step over ``prog_conductor_items``: settled/retired rows older than 90 days; open never."""
+        from .prog.bookkeeping import Bookkeeping
+        return Bookkeeping(self.store).prune_items_step(now, after=after)
+
+    def _prune_bookkeeping_journals_step(self, now: float, after=None) -> RetentionStep:
+        """One SQLite-only step over ``prog_operation_journals``, then at most one detached reclaim child.
+
+        The step queues terminal directories older than 30 days and deletes terminal rows older than 90 days whose
+        directory is already gone; the disk deletion itself waits for ``oc.sh room bookkeeping reclaim``. Nothing here
+        takes ``fcntl.flock``, ``os.unlink`` or ``shutil.rmtree``, so a slow disk never stalls a keeper pass."""
+        from .prog.bookkeeping import Bookkeeping
+        bookkeeping = Bookkeeping(self.store)
+        step = bookkeeping.prune_journals_step(now, after=after)
+        if Bookkeeping.reclaim_pending(self.store) and getattr(self.store, "path", None) is not None:
+            self._maybe_spawn_bookkeeping_reclaim(now)
+        return step
+
+    def _bookkeeping_reclaim_paths(self) -> tuple[Path, Path]:
+        folder = Path(Path(self.store.path).parent)
+        return (folder / f"{BOOKKEEPING_RECLAIM}.json", folder / f"{BOOKKEEPING_RECLAIM}.log")
+
+    def _bookkeeping_reclaim_witness(self) -> dict | None:
+        """The reclaim child's process witness, as the keeper that spawned it wrote it beside the store."""
+        if getattr(self.store, "path", None) is None:
+            return None
+        try:
+            path = Path(Path(self.store.path).parent) / f"{BOOKKEEPING_RECLAIM}.json"
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def _bookkeeping_reclaim_alive(self) -> bool:
+        """Whether an earlier reclaim child still runs, by its in-memory handle or its recorded witness."""
+        claim = self.bookkeeping_reclaim
+        if claim is None:
+            return False
+        proc = claim.get("proc")
+        if proc is not None:
+            return proc.poll() is None
+        return return_actions.claimant_alive(claim) is True
+
+    def _maybe_spawn_bookkeeping_reclaim(self, now: float) -> None:
+        """Start at most ONE detached ``oc.sh room bookkeeping reclaim`` child; never wait on it, never delete here.
+
+        The child opens this same store through ``OC_ENGINE_DIR`` and deletes inside its own budget; the witness beside
+        the store (pid, start tick, boot id) is what keeps a restarted keeper from starting a second one."""
+        if self._bookkeeping_reclaim_alive():
+            return
+        witness, log = self._bookkeeping_reclaim_paths()
+        launcher = self.world.get("bookkeeping_launcher") or LAUNCHER
+        with log.open("wb", buffering=0) as out:
+            proc = subprocess.Popen(
+                ["bash", launcher, "room", "bookkeeping", "reclaim", "--limit", "32", "--budget-s", "10"],
+                stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True,
+                env={**os.environ, STORE_DIR_ENV: str(witness.parent)})
+        claim = {**(return_actions._witness(proc.pid) or {"pid": proc.pid, "start": None}), "at": now,
+                 "log": str(log)}
+        part = witness.with_name(witness.name + ".tmp")
+        part.write_text(json.dumps(claim))
+        os.replace(part, witness)
+        self.bookkeeping_reclaim = {**claim, "proc": proc}
+
     # @beacon[
     #   id=engine@Keeper._housekeeping,
     #   slice_labels=opc-engine,opc-stores,
     #   kind=ast,
-    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each stepped retention table (the seats delivery/recovery tables, the engine once/event journal tables, the mail message table, prog_boom_runs and the Mark rows' own history) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, stepped Meta kinds-and-carriers, and the SQLite-only prog:boom_blobs sweep each run in their own pass; errors stay on the heartbeat.,
+    #   comment=Stepped engine retention and isolated hourly pieces: runs at most one retention step or one hourly piece per keeper pass in round-robin. Each stepped retention table (the seats delivery/recovery tables, the engine once/event journal tables, the mail message table, prog_boom_runs, the SQLite-only prog:bookkeeping_items/journals slots and the Mark rows' own history) deletes at most 500 rows from at most 2,000 bare-index (age, rowid) entries per BEGIN IMMEDIATE transaction with eligibility checked inside the transaction, sleeping an hour after a zero-delete cycle. The two bookkeeping slots are strictly SQLite-only (< 5 ms, no flock/unlink/rmtree): the journals slot queues terminal directories older than 30 days and starts at most ONE detached oc.sh room bookkeeping reclaim child (witnessed beside the store, never waited on). Role queue/policy/offer pruning, Switchboard.housekeeping, Meta._history_facts, stepped Meta kinds-and-carriers, and the SQLite-only prog:boom_blobs sweep each run in their own pass; errors stay on the heartbeat.,
     # ]
     def _housekeeping(self, now: float) -> dict:
         """Run the next ready retention step or hourly piece (at most one per pass); errors stay on the heartbeat."""

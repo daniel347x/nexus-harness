@@ -1330,3 +1330,113 @@ def test_c1_f3_projection_filtered_keyset_pages_are_exact(state, monkeypatch):
         cursor = page["next_cursor"]
     assert found == expected and len(found) == len(set(found))
     assert states and all(s == (("closed", "ended") if state == "ended" else "closed") for s in states)
+
+
+# ------------------------------------------------------------------ W4-D P3: read-only bookkeeping projections & CLI surface
+
+
+def _bookkeeping_world(*, migrated=True, history="[ap:HIST01]"):
+    """A meta store admitted for ``prog.bookkeeping``, one program state row and one open Conductor tenure."""
+    from engine.prog.bookkeeping import Bookkeeping
+
+    store = make_meta_store(
+        sessions=[make_card1(N, phase="done", program=P, role="conductor", lifetime_class="conductor")],
+        programs=[{"handle": P, "name": "Bookkeeping", "kind": "full"}],
+    )
+    Bookkeeping.ensure(store)
+    if migrated:
+        Bookkeeping(store).mark_migrated(at=T0)
+    with store.write("prog") as tx:
+        tx.execute(
+            "INSERT INTO prog_conductor_state(program, state_handle, history_dock_ap, next_step, version, updated_at,"
+            " handoff_active, handoff_successor_n) VALUES (?,?,?,?,?,?,?,?)",
+            (P, "[ap:STATE01]", history, "Collect the worker.", 1, T0, 0, None),
+        )
+    with store.write("seats") as tx:
+        tx.execute(
+            "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, state, started_at,"
+            " source, version, briefs_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"program:{P}", "conductor", 3, "", "Conductor -003", N, "antigravity", "open", T0, "launch", 1, "[]"),
+        )
+    return store
+
+
+def _bind_successor(store, number, session):
+    """Bind one more Conductor tenure and index its live session, as oc_launch would."""
+    with store.write("seats") as tx:
+        tx.execute("UPDATE seats_tenures SET state='ended' WHERE scope=? AND role='conductor' AND state='open'",
+                   (f"program:{P}",))
+        tx.execute(
+            "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, state, started_at,"
+            " source, version, briefs_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (f"program:{P}", "conductor", number, "", f"Conductor -{number:03d}", session, "claude", "open", T0,
+             "launch", 1, "[]"),
+        )
+    with store.write("meta") as tx:
+        card = make_card1(session, phase="running", program=P, role="conductor", lifetime_class="conductor")
+        index.put_sessions(tx, [{"id": session, "backend": "claude", "program": P, "role": "conductor",
+                                 "state": "open", "created": T0, "recency": T0, "facts": {"card1": card}}])
+
+
+def test_room_bookkeeping_history_dock_and_baton_fail_closed_before_migration(tmp_path):
+    """Plain program reads stay clean pre-cutover; baton and journals fail closed at 75 without one write."""
+    from engine.room import Room
+    from oc_room import exit_code
+
+    store = _bookkeeping_world(migrated=False)
+    path = store.backup(tmp_path / "room_bookkeeping.db")
+    statements = []
+    with Store.reader(path) as reader:
+        reader.db.set_trace_callback(statements.append)
+        room = Room.over(reader, meta=Meta(reader, feeds={}, clock=lambda: T0), clock=lambda: T0)
+        plain = room.program(P, index_only=True)
+        assert plain["ok"] and plain["data"]["conductor_history_dock"] is None
+        refused = room.program(P, baton=True, index_only=True)
+        assert not refused["ok"] and refused["error"]["code"] == "prog_migration_pending"
+        assert refused["coverage"]["prog"] == "migration_pending" and exit_code(refused) == 75
+        journals = room.bookkeeping_journals(P)
+        assert not journals["ok"] and journals["error"]["code"] == "prog_migration_pending"
+        assert exit_code(journals) == 75
+    assert not any(s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "BEGIN"))
+                   for s in statements)
+
+
+def test_room_bookkeeping_baton_projects_history_dock_and_handoff_stuck():
+    """Post-cutover the baton projects the pinned history Dock and a stuck baton until the live successor binds."""
+    store = _bookkeeping_world()
+    with store.write("prog") as tx:
+        tx.execute("UPDATE prog_conductor_state SET handoff_active=1, handoff_successor_n=4 WHERE program=?", (P,))
+    room = room_over(store)
+    assert room.program(P, index_only=True)["data"]["conductor_history_dock"] == "[ap:HIST01]"
+    answer = room.program(P, baton=True, index_only=True)
+    baton = answer["data"]["baton"]
+    assert answer["ok"] and baton["handoff_successor_n"] == 4
+    assert baton["handoff_stuck"] is True    # the open tenure is -003, not the named successor -004
+    assert set(baton["items"]) == {"in_flight", "wait", "scope_entry", "unreviewed_arrival"}
+    _bind_successor(store, 4, "cc-successor-4")
+    assert room.program(P, baton=True, index_only=True)["data"]["baton"]["handoff_stuck"] is False
+
+
+def test_room_bookkeeping_journals_keyset_pagination():
+    """The journals page is the nine-key envelope, 20 by default, newest first, with an opaque keyset cursor."""
+    import hashlib
+    from engine.prog.bookkeeping import Bookkeeping
+
+    store = _bookkeeping_world()
+    bookkeeping = Bookkeeping(store, clock=lambda: T0)
+    for n in range(23):
+        digest = hashlib.sha256(f"page {n}".encode()).hexdigest()
+        bookkeeping.record_journal(
+            journal_key=f"PROG:{digest}", program=P, operation_id=f"page {n}", kind="step",
+            instruction_ref=None, input_sha256=digest, input_bytes=10, outcome="failed",
+            journal_path=f"/fixture/{digest}/journal.json", summary={"operation": n},
+            started_at=T0, finished_at=T0, now=T0,
+        )
+    room = room_over(store)
+    first = room.bookkeeping_journals(P, outcome="failed", limit=20)
+    assert set(first) == {"ok", "as_of", "coverage", "stale", "data", "items", "has_more", "next_cursor", "error"}
+    assert first["ok"] and len(first["items"]) == 20 and first["has_more"] and first["next_cursor"]
+    second = room.bookkeeping_journals(P, outcome="failed", limit=20, cursor=first["next_cursor"])
+    keys = [row["journal_key"] for row in first["items"] + second["items"]]
+    assert len(keys) == len(set(keys)) == 23 and not second["has_more"] and second["next_cursor"] is None
+    assert keys == sorted(keys, reverse=True)

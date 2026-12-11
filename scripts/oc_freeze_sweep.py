@@ -280,7 +280,7 @@ def s4_record(row, gate):
 #   id=oc-freeze-sweep@close_evidence,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=The sweep's reader of finished records (the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; newest real Result/PARTIAL/Continuation headings decide S3, never title status words; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, an unfinished own record or a newest PARTIAL/Continuation, never inside a closure that already covers them); root report and seal blocks; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
+#   comment=The sweep's reader of finished records (the cut reads none of it, A-2): accepted FINALs in the gate_record, consolidation and bare layouts (a DRAFT payload only with its matching explicit acceptance at the same revision) close their scope; newest real Result/PARTIAL/Continuation headings decide S3, never title status words; root audit Docks with one settled verdict child; completed decisions, settled verdicts and handoffs anywhere (never a typed Result or Consolidation, an unfinished own record or a newest PARTIAL/Continuation, never inside a closure that already covers them); root report and seal blocks, plus a conductor_report block directly beneath the connective Conductor-history Dock; then write-once records at any depth (prog-steer/prog-closed, finished Navigator sockets). Rules S1-S5 (matches) read it.,
 # ]
 def close_evidence(rows, index, members, root_id=None, warnings=None):
     """Record-role evidence, never node-title or written-date proof (the one title shape is CF-19's DECISION).
@@ -380,14 +380,19 @@ def close_evidence(rows, index, members, root_id=None, warnings=None):
         kind = s4_record(row, gate)
         if kind and not covered(row):
             closures[identifier] = evidence(identifier, kind)
-    for row in rows:  # the root's own report and seal blocks, as before
+    for row in rows:  # the root's own report and seal blocks; a Report beneath the connective history Dock too, as before
         identifier = row["id"]
-        if root_id is None or row.get("parent_id") != root_id or identifier in closures or row.get("is_dock"):
+        if root_id is None or identifier in closures or row.get("is_dock"):
             continue
         if root_id in final_scopes:  # root children are already FINAL-covered
             continue
-        kind = next((key for key in ("conductor_report", "program_seal") if own_record(row.get("note"), key) is not None),
-                    None)
+        at_root = row.get("parent_id") == root_id
+        kind = None
+        if own_record(row.get("note"), "conductor_report") is not None and (
+                at_root or oc_freeze.is_conductor_history(by_id.get(row.get("parent_id")), root_id)):
+            kind = "conductor_report"
+        elif at_root and own_record(row.get("note"), "program_seal") is not None:
+            kind = "program_seal"
         if kind:
             closures[identifier] = evidence(identifier, kind)
     for row in rows:

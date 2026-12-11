@@ -71,6 +71,7 @@ flowchart LR
         SUMS[("engine.sqlite3 meta_program_summaries + engine_events kind_id<br/>(meta/ owner; per-program listing summaries with semantic<br/>coverage_fingerprint and dual next_transition_at; the change feed)")]
         CARDS[("Library app-marks/program-cards/CORE.json<br/>(rebuildable Workflowy card cache only;<br/>zero local sections)")]
         PROGDB[("engine.sqlite3 prog_records + prog_meta (truth):<br/>6 lean kinds · CAS version · zero json_extract ·<br/>records_migrated_at cutover gate · seal_queue_meta")]
+        BKDB[("engine.sqlite3 SCHEMA prog.bookkeeping (W4-D truth):<br/>prog_bookkeeping_meta (migrated_at gate, exit 75) ·<br/>prog_conductor_state · prog_conductor_items ·<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
         ND[("nexus-data Git programs/ (readable copy)")]
         ALLOC[("engine.sqlite3 alloc_program_policy + alloc_look_state<br/>truth for live policy and look closures; Allocator sole writer")]
         ROOM["Room.program: work_facts + clock_passes + allocator<br/>Room.allocator: SQLite union and exact provenance"]
@@ -348,6 +349,32 @@ flowchart LR
     ST -. "one-way mirror repair (Keeper)" .-> MIR
 ```
 
+### W4-D: `prog.bookkeeping` is the Conductor state authority (Component After-Diagram)
+
+`engine.sqlite3`'s `prog.bookkeeping` schema (`SCHEMA_NAME = "prog.bookkeeping"`, `OWNERS["prog"] = "prog"`) is the
+sole operational authority for a program Conductor's baton and operation ledger after `migrated_at`; the Workflowy
+`⚙️ ConductorState`, the `#pinned` `📁 Conductor history` Dock and the `Handoff facts` header are one-way projections.
+
+```mermaid
+flowchart LR
+    BK[("engine.sqlite3 SCHEMA prog.bookkeeping<br/>prog_bookkeeping_meta · prog_conductor_state · prog_conductor_items<br/>prog_operation_journals · prog_bookkeeping_reclaim")]
+    LC["_light_context (root depth 1) · scope_inventory (named scopes only)<br/>0 history_dock_ap children read"]
+    SAGA["OperationJournal saga<br/>conductor-bookkeeping/&lt;core&gt;/&lt;digest&gt;/<br/>Phase 0 → 2 (one SQLite commit) → 4"]
+    WF["One-way Workflowy projection<br/>⚙️ ConductorState &lt;= 8 KiB · 📁 Conductor history Dock (#pinned, connective)<br/>Conductor log · / Report · NNN / run · (&lt;= 2 KiB) · Handoff facts &lt;= 512 B"]
+    REC["Keeper SQLite-only &lt; 5 ms retention →<br/>detached oc.sh room bookkeeping reclaim (30d terminal journal_dir, 90d rows)"]
+    TEN["seats_tenures.report_ap + version CAS (W4-A)"]
+    BK --> LC --> SAGA --> BK
+    TEN --> LC
+    SAGA -->|"Phase 3 keyed"| WF
+    BK --> REC
+```
+
+`prog_bookkeeping_meta.migrated_at` gates every writer and every `--baton` read with exit `75`
+(`bookkeeping_migration_pending`); `Bookkeeping.on_program_seal` runs inside `ProgRecords.seal`'s atomic
+`("prog","seats","msg","dk")` transaction and is installed as a default seal hook by `engine.prog`.
+
+## 3. Where a message waits until it is delivered
+
 ## 3. Where a message waits until it is delivered: the W2-C Mail authority
 
 After the W2-C flip (`msg_counters.cutover_state = (1,'live')`) every producer commits one `msg_messages` row and only
@@ -463,6 +490,8 @@ flowchart LR
 | Policy | `engine.sqlite3` `alloc_program_policy`, `alloc_look_state` | one program policy / global or program look | truth after explicit legacy cutover | `Allocator` only; Room reads without migration |
 | Optimizer | `optimizer/programs/<CORE>.json` `wallclock-state/2` | clock start/done, assessed work snapshot, skip, releases and bounded Tower history | local cadence state, never work identity | `oc_optimizer.mutate_state`, per-program flock and pass-session CAS |
 | Programs | `engine/engine.sqlite3` `prog_records`, `prog_meta` | one program record (wait, milestone, stop, resume), one program's seal-ledger row, or one SealQueue entry / the cutover gate and queue counters | truth (6 lean kinds, CAS `version`, zero `json_extract`; `program-seals.jsonl` and `seal-queue.json` retired) | `ProgRecords` (sole `prog_*` writer); read by `ProgramCards`, `oc_seal_ledger`, `SealQueue`, `Room.seal*` and the pane witnesses |
+| Programs | `engine/engine.sqlite3` `prog_bookkeeping_meta`, `prog_conductor_state`, `prog_conductor_items`, `prog_operation_journals`, `prog_bookkeeping_reclaim` (`SCHEMA_NAME = "prog.bookkeeping"`) | one program's cutover gate / Conductor baton / tracked item / operation journal row / queued terminal journal directory | truth for Conductor state and operation journals after cutover (90-day item and row retention; open items are never pruned) | `engine.prog.bookkeeping.Bookkeeping` (sole writer; `Bookkeeping.on_program_seal` runs inside `ProgRecords.seal`'s atomic transaction); the `Keeper` SQLite-only slots start at most one detached `oc.sh room bookkeeping reclaim` per store |
+| Programs | `engine/engine.sqlite3` plus Workflowy: `⚙️ ConductorState` (`<= 8 KiB`), `#pinned` `📁 Conductor history` Dock (`Conductor log ·` / `Conductor Report · NNN` / `Conductor run ·`, `<= 2 KiB` receipts), `Handoff facts` (`<= 512 B`) | one program's one-way human projections | mirror / projection only (SQLite is the authority once `migrated_at` is set) | `Bookkeeping.render_conductor_state` and the Phase-3 keyed projection; `render_handoff_facts`; the Dock is `#pinned` and connective, its frozen children archive individually |
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json` | one card copy | rebuildable Workflowy card cache only (zero local sections) | `ProgramCards.write` / `sync` |
 
 | Booms | `engine.sqlite3` `prog_boom_programs`, `prog_boom_aliases`, `prog_boom_accounts` | one Boom program identity / alias / standing or question account | truth | `Boom.register_program` / `Boom.publish_account` (sole writer; read via read-only `Room.boom`) |

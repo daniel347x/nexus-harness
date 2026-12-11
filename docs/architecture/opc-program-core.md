@@ -160,7 +160,7 @@ K1 projects the full `operator_force_closed` latch onto `card/1`: Send refuses w
 | Lifetime class and accounting owner | `session_kinds` registry resolved by `vocab` at every managed start | `vocab.class_of`, `metadata_of`, `SessionView.lifetime_class`, `Meta.claims`; usage readers consume birth attribution | Typed birth facts | Intended lifetime and accounting attribution; unstamped class reads `unknown` |
 | Numbered Conductor binding | `tenures.bind` into `seats_tenures`; the root's `program_interface.sessions` is only the bounded one-way human mirror | `Room.tenures`, `conductor_now` | Typed row (`scope`, `role`, `number`, `sub_ordinal`, `version`) plus a raw mirror row | Which session holds a tenure; `state='open'` is the authority and `closed` is not native death |
 | Archived Conductor rows | `tenures_backfill` (one-time, idempotent) into `seats_tenures`; frozen pre-cutover archive parts stay history | `Room.tenures` | Typed rows; frozen YAML/Dock parts | Historical identity; the backfill is parity-checked and never revives a retired holder |
-| Canonical ConductorState | Root `program_interface.state`, else exact direct-child title | `oc_registry.state_record`, bookkeeping and legacy readers | Typed pointer; title fallback; parsed YAML | Which authored state page to read |
+| Canonical ConductorState | `engine.sqlite3` `prog_conductor_state` after cutover (W4-D); the root `program_interface.state` pointer and the rendered `⚙️ ConductorState` note are the `<= 8 KiB` one-way human mirror; pre-cutover, the root pointer else the exact direct-child title | `Bookkeeping.get_state` / `render_conductor_state`, `oc_registry.state_record` for legacy readers | Typed SQLite row plus a rendered YAML mirror | The current authored Conductor state; the mirror is never authority once `migrated_at` is set, and every writer fails closed (exit `75`) before it |
 | `in_flight` socket, `session_id`, status | Conductor or bookkeeping state phases | `project_state`, start reconciliation; legacy steer placement | Structured authored YAML; steer uses regex and agent matching | Assignment and accepted start evidence, not present runtime activity |
 | `DISPATCHED`, `RESULT`, `PARTIAL` in a title | Socket author and result author | Historical kind classifier and bookkeeping row classifier | Anchored text fallback | Legacy artifact classification; not Meta's landing test |
 | `## Result`, `## PARTIAL`, `## Continuation` | Worker note write | `read_landing`, `leg_status`, `socket_marks`, socket doorbells | Literal headings outside fences | A current report marker; no content completeness, success or runtime ownership proof |
@@ -191,6 +191,61 @@ Sources: `scripts/oc_binding.py:row_binding`;
 `scripts/conductor_bookkeeping.py:state_adapter,project_state,_record_start_id,_Tree.record_row`;
 `scripts/oc_steer.py:find_worker_socket`; `scripts/oc_landing.py:read_landing`;
 `scripts/session_card.py:assess,effective_phase,lifecycle_state,collection_bound`.
+
+## Conductor bookkeeping, O(1) reads & bounded Conductor history Dock (W4-D)
+
+W4-D moves a program Conductor's operational authority into `engine.sqlite3`. The `prog.bookkeeping` schema
+(`SCHEMA_NAME = "prog.bookkeeping"`, `OWNERS["prog"] = "prog"`, `scripts/engine/prog/bookkeeping.py`) is the sole
+authority for the baton and the operation ledger: `prog_conductor_state` (baton, `history_dock_ap`,
+`last_rendered_sha256`, `handoff_active`), `prog_conductor_items` (in-flight, wait, scope entry, unreviewed
+arrival), `prog_operation_journals` (the per-operation Phase-2 commit ledger, `A → B` safe), `prog_bookkeeping_meta`
+(`migrated_at`, the exit-`75` gate every writer and `--baton` read fails closed on) and `prog_bookkeeping_reclaim`
+(terminal journal directories queued for the detached reclaim child). Workflowy becomes a one-way human projection:
+the `⚙️ ConductorState` note (`<= 8 KiB`, rendered monotonically from SQLite), the `#pinned` `📁 Conductor history`
+Dock (`#wfy-ns--local` + connective) holding `Conductor log ·` / `Conductor Report · NNN` / `Conductor run ·`
+nodes and the `<= 2 KiB` receipts, and the pointer-only `Handoff facts` (`<= 512 B`). `_light_context` reads the
+root once at depth 1 and never a history-Dock child; the retired uncapped `BookkeepingRuntime.inventory` is
+deleted, `BookkeepingRuntime.scope_inventory` reads only the named active scopes, and `Keeper` retention is strictly
+SQLite-only (`< 5 ms`), with every journal-directory deletion left to a detached `oc.sh room bookkeeping reclaim`.
+
+```mermaid
+flowchart LR
+    subgraph READ["O(1) Startup & Scoped Read (uncapped inventory DELETED)"]
+        LC["_light_context (SQLite + root depth=1)<br/>0 history_dock_ap children read"]
+        SI["BookkeepingRuntime.scope_inventory<br/>active scope only (excludes history_dock_ap & frozen siblings)"]
+    end
+    subgraph SAGA["OperationJournal Saga (conductor-bookkeeping/&lt;core&gt;/&lt;digest&gt;/)"]
+        OJ["input.json + journal.json + execution.lock<br/>Phase 0 init → keyed effects → Phase 4 completed"]
+    end
+    subgraph SQL["engine.sqlite3 (scripts/engine/prog/ · SCHEMA prog.bookkeeping)"]
+        META_G["prog_bookkeeping_meta<br/>migrated_at (exit 75 all 4 writers; flock + busy-Conductor +<br/>final live node.read SHA-256/version direct-MCP fence)"]
+        PCS["prog_conductor_state<br/>#pinned history_dock_ap · last_rendered_sha256 · next_step · handoff_active (4 exits)<br/>(zero active_scopes_json/unhandled_returns_json/last_operation_key)"]
+        PCI["prog_conductor_items<br/>in_flight · wait · scope_entry · unreviewed_arrival<br/>90d settled/retired prune (open never pruned)"]
+        POJ["prog_operation_journals<br/>journal_key PK · phase2_committed_at + phase2_state_version (Cohort A backfilled, A→B safe)<br/>outcome (in_progress|completed|failed|unknown|abandoned)"]
+        PBR["prog_bookkeeping_reclaim<br/>30d terminal journal_dir → detached oc.sh room bookkeeping reclaim"]
+        TEN["seats_tenures.report_ap + version CAS (W4-A)<br/>sole (program, N)→Report link"]
+    end
+    subgraph WF["One-Way Workflowy Projection (O(1) Root)"]
+        CS["⚙️ ConductorState (&lt;=8 KiB, monotonic current version)"]
+        HD["📁 Conductor history Dock (#wfy-ns--local + #pinned + connective)<br/>Conductor log · / Conductor Report · NNN / Conductor run · (&lt;=2 KiB)"]
+        HF["Pointer-Only Handoff Facts (&lt;=512 B)<br/>oc.sh room program [ap:P] --baton"]
+    end
+    ARCH["oc_archive_cut / oc-archive-daily<br/>candidate_ids descends #pinned Dock; ripeness checks pinned&amp;members only<br/>cuts ripe #frozen children (Dock held even on hand #frozen)"]
+    PCS & PCI & TEN --> LC
+    LC --> OJ
+    SI --> OJ
+    OJ -->|"Phase 0/2 (per-op ledger)/4"| PCS & PCI & POJ
+    META_G -. "gates" .-> PCS
+    POJ -->|"Keeper SQLite-only &lt;5ms"| PBR
+    PCS -->|"Phase 3 keyed"| CS & HD & HF
+    TEN -->|"Report continuation / CAS set_report"| HD
+    HD --> ARCH
+```
+
+After cutover the ConductorState row above reads as: `prog_conductor_state` is the authority and the root's
+`program_interface.state` pointer plus its rendered `⚙️ ConductorState` note are the one-way mirror. Before
+cutover, the pointer and its exact direct-child title still answer for pre-cutover readers; every writer and every
+`--baton` read fails closed with exit `75` until `oc.sh room bookkeeping migrate` commits `migrated_at`.
 
 ## The database and observation path
 

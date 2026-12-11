@@ -60,7 +60,7 @@ def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(o
             assert params["handles"] == [receipt] and params["basis"] == "write_once"
             assert journal.data["outcome"] == "completed"
             published = B._record(runtime.notes[receipt][1], "conductor_run")
-            assert published == journal.summary()
+            assert published == B._receipt_payload(journal)
             current["receipt row"] = next(row for row in published["steps"] if row["name"] == "receipt")
             assert current["receipt row"] == current["serialized receipt row"]
             if command == "handoff":
@@ -80,8 +80,8 @@ def test_completed_receipt_freezes_after_the_last_publication_and_card_or_wait(o
     # S8 cuts the finished input; publication's in-memory journal still proves
     # the exact summary that was read back before that cut.
     journal = current["journal"]
-    assert B._record(runtime.notes[receipt][1], "conductor_run") == journal.summary()
-    assert current["receipt row"] == next(row for row in journal.summary()["steps"] if row["name"] == "receipt")
+    assert B._record(runtime.notes[receipt][1], "conductor_run") == B._receipt_payload(journal)
+    assert current["receipt row"] == next(row for row in B._receipt_payload(journal)["steps"] if row["name"] == "receipt")
     assert not any(effect["name"].startswith("receipt publication") for effect in journal.summary()["effects"])
 
 
@@ -147,7 +147,7 @@ def test_stale_receipt_of_a_completed_pass_stays_writable_and_logs_why(operation
     published = B._record(runtime.notes[receipt][1], "conductor_run")
     assert published["outcome"] == "completed" and published["next"] != result["next"]
     journal = current["journal"]
-    assert {**published, "next": result["next"]} == journal.summary()  # The row matches; only stale next-action text differs.
+    assert {**published, "next": result["next"]} == B._receipt_payload(journal)  # Only stale next-action text differs.
     assert receipt not in runtime.frozen
     assert "conductor_run block differs from journal.summary()" in Path(result["journal"]).with_name("process.log").read_text()
 
@@ -253,12 +253,12 @@ def test_receipt_hashes_large_edit_witnesses_without_changing_local_journal(tmp_
     before_bytes, after_bytes = len(legacy_note.encode("utf-8")), len(note.encode("utf-8"))
     record_property("receipt_before_bytes", before_bytes)
     record_property("receipt_after_bytes", after_bytes)
-    assert after_bytes < 5000 and after_bytes < before_bytes / 20
+    assert after_bytes <= 2048 and after_bytes < 5000
 
     receipt = asyncio.run(B.publish_receipt(journal, runtime=runtime))
     published = B._record(runtime.notes[receipt][1], "conductor_run")
-    assert next(item for item in published["effects"] if item["name"] == "state edit") == projected
-    assert published["journal"] == str(journal.journal_path)
+    assert published["journal_path"] == str(journal.journal_path)
+    assert published["operation_id"] == journal.operation
     assert before not in runtime.notes[receipt][1] and after not in runtime.notes[receipt][1]
     saved = json.loads(journal.journal_path.read_text(encoding="utf-8"))
     assert saved["effects"]["state edit"] == effect

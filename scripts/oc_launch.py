@@ -796,7 +796,7 @@ async def self_resume_predecessor(program: str, rows: list[dict]) -> dict:
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat any Conductor backend (OpenCode, Claude Code, or Antigravity) with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay and carry queue words; only external resumes stamp the card and lift resume holds unless keep-hold. Print a concise launch receipt on live runs (and compact plan preview on --dry-run) without echoing authority prose, divider bars or YAML rows; preserve failure recovery, archived-row notices, inbox wakes, optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
+#   comment=Seat any Conductor backend (OpenCode, Claude Code, or Antigravity) with registry recovery, verified binding and existing admission; --seeded accepts only quick or job roots created by oc.sh quick, which owns their star and card. After binding ensure the full overlay, carry queue words and retarget any live handoff baton at the new Conductor (never blocking the launch); only external resumes stamp the card and lift resume holds unless keep-hold. Print a concise launch receipt on live runs (and compact plan preview on --dry-run) without echoing authority prose, divider bars or YAML rows; preserve failure recovery, archived-row notices, inbox wakes, optional handoff facts and Switchboard digest; under --json emit one trailing Contract C receipt on every controlled return path.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind, then move the handed-off row.
@@ -813,7 +813,8 @@ async def run(args: argparse.Namespace) -> int:
     A seeded launch accepts only oc.sh quick's quick or job seed, before any write; this command creates no birth card
     or star. Resume and self-resume retain their existing admission. A Conductor caller must still hold the program
     before the reserve (so a self-resume checks the old seat before its successor binds), and every bound launch seeds
-    the program's allocator policy row once through the alloc module's sole writer."""
+    the program's allocator policy row once through the alloc module's sole writer, and points a live handoff baton
+    at the new Conductor, a store failure never failing the bound launch."""
     want_json = bool(getattr(args, "json", False))
     rec: dict = {"agent": CONDUCTOR_AGENT}
     try:
@@ -870,6 +871,25 @@ def seed_allocator_policy(program: str) -> None:
     except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the policy row is bookkeeping
         print(f"⚠️ {program}: the allocator policy row was not seeded "
               f"({' '.join(str(error).split())[:160]}); the launch stands", file=sys.stderr)
+
+
+def _retarget_handoff(program: str, successor_n: int, *, store=None) -> dict | None:
+    """Point a live handoff baton at the Conductor just bound; a pre-cutover, absent or unreadable engine never blocks
+    the bound launch (the baton pointer is bookkeeping; the handed-over row, ignition and bind already stand)."""
+    try:
+        from engine.prog.bookkeeping import Bookkeeping
+        from engine.store import Store
+        opened = store is None
+        store = Store.open() if opened else store
+        try:
+            return Bookkeeping(store).retarget_handoff(program, successor_n=successor_n)
+        finally:
+            if opened:
+                store.close()
+    except Exception as error:  # noqa: BLE001 — the Conductor is already bound; the baton pointer is bookkeeping
+        print(f"⚠️ {program}: the handoff baton was not retargeted "
+              f"({' '.join(str(error).split())[:160]}); the launch stands", file=sys.stderr)
+        return None
 
 
 # @beacon[
@@ -1255,10 +1275,15 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
         # The one active-Conductor predicate (W1-F3 §6.2.2): retired tenures drain without blocking; an active or
         # unknown current holder refuses fail-closed. No backend-specific busy scan exists any more.
         def read_active_blocker() -> dict:
+            # W4-A made seats_tenures the one tenure authority: the indexed answer decides whenever it is definitive,
+            # and only an unknown index (no row, or silent coverage) falls back to the live registry read.
             from engine.room import Room
             room = Room.open()
             try:
-                return room.active_conductor_blocker(program, caller_session=me_id, fresh=True)
+                answer = room.active_conductor_blocker(program, caller_session=me_id, fresh=False, index_only=True)
+                if (answer.get("data") or {}).get("blocked") is None:
+                    answer = room.active_conductor_blocker(program, caller_session=me_id, fresh=True)
+                return answer
             finally:
                 room.store.close()
         try:
@@ -1651,6 +1676,8 @@ async def _run_launch(args: argparse.Namespace, rec: dict) -> int:
                 "operation_failed", f"root mirror rewrite is incomplete: {transport_problem(error)}")
             print(f"⚠️ successor {sid} is bound; the root mirror rewrite waits for the keeper: "
                   f"{transport_problem(error)}")
+        # W4-D P5 (§5): a successor Conductor retargets the live baton at its own number; never blocks the launch.
+        _retarget_handoff(f'[ap:{core.upper()}]', n)
         if args.resume and not args.self_resume:
             resume_card(f'[ap:{core.upper()}]')
         seed_allocator_policy(f'[ap:{core.upper()}]')   # once per program; an existing policy is never overwritten

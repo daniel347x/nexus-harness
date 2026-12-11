@@ -11,6 +11,7 @@ from pathlib import Path
 from conductor_bookkeeping import (
     BookkeepingError, BookkeepingRuntime, _journal_values, execute_handoff, parse_handoff_file, plan_handoff,
 )
+from engine.store import ProgNotMigrated
 
 
 def parser():
@@ -45,7 +46,9 @@ async def run(args, *, runtime=None):
     # (the oc_archive_daily.daily and oc_view_run.owner precedents).
     from oc_seal import SealClient as Workflowy
     async with Workflowy() as wf:
-        return await carry(BookkeepingRuntime(wf))
+        runtime = BookkeepingRuntime(wf)
+        runtime.engine_authority = True
+        return await carry(runtime)
 
 
 def _fmt_sizes(sizes):
@@ -192,13 +195,19 @@ def render(receipt):
 #   id=oc-handoff@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The public hand-over adapter delegates writes to execute_handoff and propagates its retired-Conductor exit 5 before stop or successor effects. Keep read-only dry-run plans, concise receipts, actual successor evidence and existing doubtful-launch recovery.,
+#   comment=The public hand-over adapter delegates writes to execute_handoff; before cutover ProgNotMigrated prints bookkeeping_migration_pending and exits 75, and a retired-Conductor exit 5 propagates before stop or successor effects. Keep read-only dry-run plans, concise receipts, actual successor evidence and existing doubtful-launch recovery.,
 # ]
 def main(argv=None):
     """The shared engine owns the operation; this adapter reads, prints and maps exits."""
     args = parser().parse_args(argv)
     try:
         receipt = asyncio.run(run(args))
+    except ProgNotMigrated as error:
+        value = {"outcome": "failed", "step": "check", "code": "bookkeeping_migration_pending",
+                 "message": str(error)}
+        print(json.dumps(value, ensure_ascii=False) if args.json
+              else f"handoff: bookkeeping_migration_pending: {error}", file=sys.stderr)
+        return 75
     except BookkeepingError as error:
         value = {"outcome": error.outcome, "step": error.step, "code": error.code, "message": str(error)}
         print(json.dumps(value, ensure_ascii=False) if args.json else f"handoff: {error.step}: {error}", file=sys.stderr)
