@@ -212,6 +212,23 @@ def test_restart_check_and_help_bypass_publication_and_only_reach_the_local_pyth
     assert nul_args(py_args)[0].endswith("/scripts/opencode_server.py")
 
 
+@pytest.mark.parametrize("flag", ["--check", "-h", "--help"])
+def test_upgrade_check_and_help_do_not_request_publication_refresh(tmp_path, flag):
+    _, target, env, route, _ = stage_shell(tmp_path, "scripts/oc_upgrade.sh")
+    # Keep the real publication decision, then stop before the upgrade's
+    # unrelated binary, Git and service probes. Both an in-place bypass and a
+    # non-refreshing source handoff are valid existing read-only routes.
+    text = target.read_text(encoding="utf-8")
+    marker = 'BIN="$HOME/.opencode/bin/opencode"'
+    assert marker in text
+    target.write_text(text.split(marker, 1)[0] + "\nexit 37\n", encoding="utf-8")
+    done = subprocess.run(["bash", str(target), flag], env=env, cwd=tmp_path,
+                          capture_output=True, text=True, timeout=20)
+    assert done.returncode in (37, 73), (done.stdout, done.stderr)
+    if route.exists():
+        assert nul_args(route) == ["scripts/oc_upgrade.sh", "--", flag]
+
+
 @pytest.mark.parametrize("mode", [MISSING, "published"], ids=["legacy schema one", "explicit published"])
 def test_bound_oc_fast_path_starts_only_its_target_interpreter(tmp_path, mode):
     root, target, env, route, py_args = stage_shell(tmp_path, "scripts/oc.sh", mode=mode, bound=True)

@@ -260,7 +260,11 @@ def test_wake_consumes_real_json_shapes_without_text_scrapers_or_receipt_files(t
     root = tmp_path / "tree"
     here = root / "scripts/stallwatch"
     here.mkdir(parents=True)
-    shutil.copyfile(SCRIPTS / "stallwatch/wake.sh", here / "wake.sh")
+    # The old implementation has a fixed /tmp/sw scratch path. Relocate only
+    # that filesystem seam so the red-first run cannot touch another watcher.
+    wake = (SCRIPTS / "stallwatch/wake.sh").read_text(encoding="utf-8")
+    wake = wake.replace("/tmp/sw", str(tmp_path / "wake-results"))
+    (here / "wake.sh").write_text(wake, encoding="utf-8")
     shutil.copyfile(SCRIPTS / "oc_receipt.py", root / "scripts/oc_receipt.py")
     sid = "ses_w6structured123"
     now = 1_800_000_000
