@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -38,19 +39,35 @@ from typing import Any, Callable, Iterator
 from ..store import ProgConflict, ProgError, ProgInvalidRecord, ProgNotFound, ProgNotMigrated, Store, Tx
 
 from .schema import (
+    PAUSE_VIAS,
+    POLICY_SOURCES,
     PROG_SCHEMA,
+    PROGRAM_KINDS,
     RECORD_KINDS,
     SCHEMA_NAME,
     SEAL_OUTCOMES,
     SEAL_REQUEST_ACTIONS,
     SEAL_REQUEST_STATES,
     SEAL_STATES,
+    STRIP_POLICY_KEYS,
     WAIT_SUBKINDS,
+    validate_body,
 )
 
 KEEP_FINISHED = 400          # the Seal Queue keeps this many finished entries, newest first
 MIGRATED_KEY = "records_migrated_at"
 QUEUE_META_KEY = "seal_queue_meta"
+
+
+class EngineTypedNotMigrated(ProgNotMigrated):
+    """W6-Engine-Typed cutover gate (``prog_meta['engine_typed_migrated_at']``) is unset."""
+
+
+ENGINE_TYPED_MIGRATED_KEY = "engine_typed_migrated_at"
+ENGINE_TYPED_VERIFIED_KEY = "engine_typed_verified_at"
+ENGINE_TYPED_GENERATION_KEY = "engine_typed_migration_generation"
+ENGINE_TYPED_CUTOVER_DIGESTS_KEY = "engine_typed_cutover_digests"
+ENGINE_TYPED_MIRROR_DIGESTS_KEY = "engine_typed_mirror_digests"
 
 _AP = re.compile(r"^\[ap:[A-Za-z0-9]{2,}\]$")
 _CORE = re.compile(r"^[A-Za-z0-9]{2,}$")
@@ -104,6 +121,149 @@ def _ending(value: Any, what: str) -> dict[str, Any]:
     if ref is not None and not isinstance(ref, str):
         raise ProgInvalidRecord(f"{what}'s ref is a handle or None, not {ref!r}")
     return {"at": _epoch(value.get("at"), f"{what}'s at", optional=True), "why": value["why"], "ref": ref}
+
+
+# ------------------------------------------------------------------ canonical UTC and the external-source digests
+
+def _utc_iso(seconds: float) -> str:
+    """Epoch seconds as the record writes them: whole seconds ``2026-12-05T14:02:11Z``, fractions with microseconds."""
+    moment = datetime.fromtimestamp(float(seconds), timezone.utc)
+    if moment.microsecond:
+        return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_epoch(value: Any, what: str, *, optional: bool = False) -> float | None:
+    """Epoch seconds from a finite non-bool number or an ISO-8601 instant with a zone; ProgInvalidRecord otherwise."""
+    if value is None and optional:
+        return None
+    if isinstance(value, bool):
+        raise ProgInvalidRecord(f"{what} is UTC epoch seconds or an ISO-8601 time, not {value!r}")
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ProgInvalidRecord(f"{what} is finite UTC epoch seconds, not {value!r}")
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1] in "Zz" else text)
+        except ValueError:
+            raise ProgInvalidRecord(f"{what} is UTC epoch seconds or an ISO-8601 time, not {value!r}") from None
+        if moment.tzinfo is None:
+            raise ProgInvalidRecord(f"{what} needs a zone (UTC, …Z or an explicit offset), not {value!r}")
+        return moment.timestamp()
+    raise ProgInvalidRecord(f"{what} is UTC epoch seconds or an ISO-8601 time, not {value!r}")
+
+
+_PAUSE_LINE = re.compile(r"^program_pause[ \t]*:", re.M)
+_PROG_FENCE = re.compile(r"```(?P<info>[^\n`]*)\n(?P<body>.*?)```", re.DOTALL)
+_YAML_INFO = ("", "yaml", "yml")
+
+
+def _program_pause_body(root_note: str | None) -> tuple[str, Any] | None:
+    """The raw body and the parsed ``program_pause`` mapping of the one fenced YAML block that declares it."""
+    import html
+    import yaml
+    text = root_note or ""
+    for match in _PROG_FENCE.finditer(text):
+        if (match.group("info") or "").strip().lower() not in _YAML_INFO:
+            continue
+        body = match.group("body")
+        if not _PAUSE_LINE.search(body):
+            continue
+        for candidate in (body, html.unescape(body)):
+            try:
+                parsed = yaml.safe_load(candidate)
+            except yaml.YAMLError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("program_pause"), Mapping):
+                return body, parsed["program_pause"]
+        return body, None
+    return None
+
+
+def pause_source_sha256(root_note: str | None) -> str:
+    """The canonical digest of a root note's external ``program_pause`` state: absent, parsed, or raw-but-malformed.
+
+    Order independent (the parsed block is re-dumped canonically), deterministic across ``islands.render_program_pause``
+    and a hand edit that says the same thing, and total: a malformed block still yields a stable digest of its raw text,
+    so drift is always detectable and never an exception.
+    """
+    found = _program_pause_body(root_note)
+    if found is None:
+        return hashlib.sha256(b"absent:program_pause").hexdigest()
+    body, parsed = found
+    if parsed is not None:
+        return hashlib.sha256(_dump({"program_pause": parsed}).encode("utf-8")).hexdigest()
+    return hashlib.sha256(("raw:program_pause:" + body.strip()).encode("utf-8")).hexdigest()
+
+
+def _raw_block(note: str | None, key: str) -> str:
+    """The raw text of the first fenced YAML block that declares ``key`` (whole note fallback), stripped."""
+    text = note or ""
+    for match in _PROG_FENCE.finditer(text):
+        body = match.group("body")
+        if re.search(rf"(?m)^\s*{re.escape(key)}\s*:", body):
+            return body.strip()
+    marker = re.search(rf"(?m)^\s*{re.escape(key)}\s*:", text)
+    return text[marker.start():].strip() if marker else ""
+
+
+def _policy_block(note: str | None, key: str) -> Any:
+    """One external block as the digest sees it: its parsed mapping, raw text when unparseable, None when absent."""
+    from ..meta.policy import _extract_block_status
+    status, parsed = _extract_block_status(note or "", key)
+    if status == "ok":
+        return parsed
+    if status == "unparseable":
+        return _raw_block(note, key)
+    return None
+
+
+def policy_source_sha256(root_note: str | None, state_note: str | None = None,
+                         stage_config_handle: str | None = None,
+                         stage_config_note: str | None = None) -> str:
+    """The canonical digest of a full program's external policy sources: the root ``policy`` block, the ConductorState
+    pointer, the selected StageConfiguration's note and its resolved handle. Total: malformed external YAML hashes its
+    raw text, so drift is always detectable and never an exception."""
+    state = _policy_block(state_note, "conductor_state")
+    pointer = None
+    if isinstance(state, Mapping) and isinstance(state.get("conductor_state"), Mapping):
+        pointer = state["conductor_state"].get("stage_configuration")
+    canonical = None
+    if isinstance(stage_config_handle, str):
+        try:
+            canonical = _canon_program(stage_config_handle)
+        except ProgInvalidRecord:
+            canonical = None
+    payload = {
+        "root_policy": _policy_block(root_note, "policy"),
+        "conductor_state_sc": pointer,
+        "stage_config_handle": canonical,
+        "stage_config": _policy_block(stage_config_note, "stage_configuration"),
+    }
+    return hashlib.sha256(_dump(payload).encode("utf-8")).hexdigest()
+
+
+def _meta_get(store: Store, key: str) -> str | None:
+    """One ``prog_meta`` value, or None when the table is not admitted yet (never a stamp)."""
+    try:
+        rows = store.read("SELECT value FROM prog_meta WHERE key = ?", (key,))
+    except sqlite3.OperationalError:
+        return None
+    return rows[0][0] if rows else None
+
+
+def _meta_float(store: Store, key: str) -> float | None:
+    """One finite ``prog_meta`` stamp, or None."""
+    value = _meta_get(store, key)
+    if value is None:
+        return None
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    return stamp if math.isfinite(stamp) else None
 
 
 def _has_table(source: Any, name: str) -> bool:
@@ -231,7 +391,7 @@ class _StoreOrSelfMethod:
 #   id=prog@ProgRecords,
 #   slice_labels=opc-program-core,opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The sole writer of prog_meta and prog_records: the fail-closed records_migrated_at gate on every writer and every reader, static read helpers that work on Store or Store.reader, card-local and seal writers under compare-and-set version, the atomic four-module seal and the Seal Queue read-modify-write, with every cross-module effect delegated to Mail, tenures.end and Docket.close_for_seal.,
+#   comment=The sole writer of prog_meta and prog_records: the fail-closed records_migrated_at gate on every writer and every reader, plus the W6-Engine-Typed engine_typed_migrated_at/engine_typed_verified_at gates and cutover/mirror digests; static read helpers that work on Store or Store.reader; the fifteen closed kinds with typed program_config and pause authority writers (SQLite first, prog.config_changed/prog.pause_changed in the same transaction); card-local and seal writers under compare-and-set version, the atomic four-module seal and the Seal Queue read-modify-write, with every cross-module effect delegated to Mail, tenures.end and Docket.close_for_seal.,
 # ]
 class ProgRecords:
     """The program records over one engine store (W4-B §2.2)."""
@@ -299,6 +459,97 @@ class ProgRecords:
             with self.store.write("prog") as cur:
                 cur.execute(sql, args)
         return stamp
+
+    # ------------------------------------------------------------------ the W6-Engine-Typed gate and digests
+
+    def _engine_typed_migrated_at(self, store: Store) -> float | None:
+        """``prog_meta['engine_typed_migrated_at']``: the sole W6-Engine-Typed cutover gate every reader checks."""
+        return _meta_float(store, ENGINE_TYPED_MIGRATED_KEY)
+
+    def _engine_typed_verified_at(self, store: Store) -> float | None:
+        """``prog_meta['engine_typed_verified_at']``: NULL until ``typed-migrate --verify`` closes the rollout horizon."""
+        return _meta_float(store, ENGINE_TYPED_VERIFIED_KEY)
+
+    def _cutover_digests(self, store: Store) -> dict[str, dict[str, Any]]:
+        """``prog_meta['engine_typed_cutover_digests']`` as ``{program: {digest: value}}`` (empty when unset)."""
+        value = _meta_get(store, ENGINE_TYPED_CUTOVER_DIGESTS_KEY)
+        try:
+            parsed = json.loads(value) if value else {}
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    engine_typed_migrated_at = _StoreOrSelfMethod(_engine_typed_migrated_at)
+    engine_typed_verified_at = _StoreOrSelfMethod(_engine_typed_verified_at)
+    cutover_digests = _StoreOrSelfMethod(_cutover_digests)
+
+    def _write_meta_json(self, tx: Tx, key: str, value: Any, stamp: float) -> None:
+        tx.execute("INSERT OR REPLACE INTO prog_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                   (key, _dump(value), stamp))
+
+    def mark_engine_typed_migrated(self, *, at: float | None = None, generation: str | None = None,
+                                   cutover_digests: Mapping[str, Any] | None = None,
+                                   tx: Tx | None = None) -> float:
+        """Stamp the W6-Engine-Typed cutover gate, and (in the same transaction when given) its generation and the
+        exact per-program external digests ``--verify`` compares against."""
+        stamp = float(self.clock()) if at is None else float(at)
+        with self._tx(tx) as cur:
+            cur.execute("INSERT OR REPLACE INTO prog_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                        (ENGINE_TYPED_MIGRATED_KEY, str(float(stamp)), stamp))
+            if generation is not None:
+                cur.execute("INSERT OR REPLACE INTO prog_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                            (ENGINE_TYPED_GENERATION_KEY, str(generation), stamp))
+            if cutover_digests is not None:
+                self._write_meta_json(cur, ENGINE_TYPED_CUTOVER_DIGESTS_KEY, dict(cutover_digests), stamp)
+        return stamp
+
+    def mark_engine_typed_verified(self, *, at: float | None = None, tx: Tx | None = None) -> float:
+        """Stamp ``engine_typed_verified_at``: only a green ``typed-migrate --verify`` reaches this writer."""
+        stamp = float(self.clock()) if at is None else float(at)
+        with self._tx(tx) as cur:
+            cur.execute("INSERT OR REPLACE INTO prog_meta(key, value, updated_at) VALUES (?, ?, ?)",
+                        (ENGINE_TYPED_VERIFIED_KEY, str(float(stamp)), stamp))
+        return stamp
+
+    def set_cutover_digests(self, digests: Mapping[str, Any], *, tx: Tx | None = None) -> None:
+        """Replace the exact per-program external digests ``--verify`` compares against (P2's migrator)."""
+        stamp = float(self.clock())
+        with self._tx(tx) as cur:
+            self._write_meta_json(cur, ENGINE_TYPED_CUTOVER_DIGESTS_KEY, dict(digests), stamp)
+
+    def set_mirror_digest(self, program: str, kind: str, digest_sha256: str, *, tx: Tx | None = None) -> None:
+        """Record the digest of the Workflowy mirror block this program's last one-way write left in place."""
+        handle = _canon_program(program)
+        stamp = float(self.clock())
+        value = _meta_get(self.store, ENGINE_TYPED_MIRROR_DIGESTS_KEY)
+        try:
+            parsed = json.loads(value) if value else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        digests = parsed if isinstance(parsed, dict) else {}
+        digests.setdefault(handle, {})[str(kind)] = str(digest_sha256)
+        with self._tx(tx) as cur:
+            self._write_meta_json(cur, ENGINE_TYPED_MIRROR_DIGESTS_KEY, digests, stamp)
+
+    @staticmethod
+    def mirror_digest(store: Store, program: str, kind: str) -> str | None:
+        """The digest of this program's last one-way mirror write for ``kind``, falling back to the cutover baseline."""
+        handle = _canon_program(program)
+        try:
+            rows = store.read("SELECT value FROM prog_meta WHERE key = ?", (ENGINE_TYPED_MIRROR_DIGESTS_KEY,))
+        except sqlite3.OperationalError:
+            rows = []
+        try:
+            parsed = json.loads(rows[0][0]) if rows and rows[0][0] else {}
+        except (TypeError, ValueError):
+            parsed = {}
+        found = (parsed.get(handle) or {}).get(str(kind)) if isinstance(parsed, dict) else None
+        if isinstance(found, str) and found:
+            return found
+        baseline = ProgRecords.cutover_digests(store).get(handle) or {}
+        key = "pause_sha256" if kind == "pause" else "policy_sha256"
+        value = baseline.get(key)
+        return value if isinstance(value, str) and value else None
 
     # ------------------------------------------------------------------ write helpers
 
@@ -1074,3 +1325,229 @@ class ProgRecords:
             if meta_changed:
                 tx.event("prog.seal_request_changed", at=stamp, program=None, module="prog")
             return result
+
+    # ------------------------------------------------------------------ W6-Engine-Typed typed records
+
+    def _mirror_inside(self, cur: Tx, program: str, kind: str, digest_sha256: str, stamp: float) -> None:
+        """Record one mirror digest inside the caller's transaction (same commit as the typed row it mirrors)."""
+        self.set_mirror_digest(program, kind, digest_sha256, tx=cur)
+
+    # @beacon[
+    #   id=prog@set_program_config,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=The sole writer of a program's policy authority row: validates kind/policy_source/superseded_root_policy, strips the allocator line caps from the policy, derives the 16-hex policy_revision, compare-and-sets version, emits prog.config_changed in the same prog transaction and records the one-way mirror digest when the caller mirrored it.,
+    # ]
+    def set_program_config(self, program: str, *, kind: str, stage_config_handle: str | None,
+                           policy_source: str, policy: Mapping[str, Any], superseded_root_policy: int = 0,
+                           mirror_sha256: str | None = None, expected_version: int | None = None,
+                           tx: Tx | None = None) -> ProgRecord:
+        """Write (or replace) ``prog_records(kind='program_config', id='current')``: one typed policy authority."""
+        handle = _canon_program(program)
+        if kind not in PROGRAM_KINDS:
+            raise ProgInvalidRecord(f"kind is one of {', '.join(PROGRAM_KINDS)}, not {kind!r}")
+        if policy_source not in POLICY_SOURCES:
+            raise ProgInvalidRecord(f"policy_source is one of {', '.join(POLICY_SOURCES)}, not {policy_source!r}")
+        if (isinstance(superseded_root_policy, bool) or not isinstance(superseded_root_policy, int)
+                or superseded_root_policy not in (0, 1)):
+            raise ProgInvalidRecord("superseded_root_policy is 0 or 1")
+        if stage_config_handle is not None:
+            stage_config_handle = _canon_program(stage_config_handle)
+        if not isinstance(policy, Mapping):
+            raise ProgInvalidRecord(f"policy is a mapping, not {type(policy).__name__}")
+        clean_policy = {key: deepcopy(value) for key, value in policy.items() if key not in STRIP_POLICY_KEYS}
+        try:
+            policy_revision = hashlib.sha256(_dump(clean_policy).encode("utf-8")).hexdigest()[:16]
+        except (TypeError, ValueError) as error:
+            raise ProgInvalidRecord(f"policy is JSON-serializable ({error})") from None
+        try:
+            body = validate_body("program_config", {
+                "kind": kind, "stage_config_handle": stage_config_handle, "policy_source": policy_source,
+                "policy": clean_policy, "policy_revision": policy_revision,
+                "superseded_root_policy": int(superseded_root_policy)})
+        except ValueError as error:
+            raise ProgInvalidRecord(str(error)) from None
+        stamp = float(self.clock())
+        with self._tx(tx) as cur:
+            existing = self._row(cur, handle, "program_config", "current")
+            if expected_version is not None and (existing is None or int(existing["version"]) != int(expected_version)):
+                raise ProgConflict(f"{handle} program_config changed under expected version {expected_version}; "
+                                   "nothing written")
+            values = dict(subkind=kind, opened_at=float(existing["opened_at"]) if existing is not None else stamp,
+                          ended_at=None, ending=None, due_at=None, body=body, updated_at=stamp)
+            if existing is None:
+                self._insert_row(cur, handle, "program_config", "current", **values)
+            else:
+                self._update_row(cur, handle, "program_config", "current", int(existing["version"]), **values)
+            if mirror_sha256 is not None:
+                self._mirror_inside(cur, handle, "program_config", mirror_sha256, stamp)
+            cur.event("prog.config_changed", at=stamp, program=handle, module="prog")
+            return _record(self._row(cur, handle, "program_config", "current"))
+
+    @staticmethod
+    def program_config(store: Store, program: str) -> ProgRecord | None:
+        """The program's current policy authority, reader-safe (zero live Workflowy HTTP)."""
+        handle = _canon_program(program)
+        rows = store.read("SELECT * FROM prog_records WHERE program = ? AND kind = 'program_config' AND id = 'current'",
+                          (handle,))
+        return _record(rows[0]) if rows else None
+
+    # @beacon[
+    #   id=prog@set_pause,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=The sole writer of Dan's pause fact record: validates by/via/ref and the optional timed until, stores the canonical rules.pause_now body (never an in_force boolean), promotes paused_at/until onto opened_at/due_at, compare-and-sets version, emits prog.pause_changed in the same prog transaction and records the one-way mirror digest.,
+    # ]
+    def set_pause(self, program: str, *, by: str, via: str, paused_at: float | None = None,
+                  why: str | None = None, ref: str | None = None, until: float | None = None,
+                  mirror_sha256: str | None = None, expected_version: int | None = None,
+                  tx: Tx | None = None) -> ProgRecord:
+        """Write the immutable pause/unpause fact record ``prog_records(kind='pause', id='current')``."""
+        handle = _canon_program(program)
+        if not isinstance(by, str) or not by.strip():
+            raise ProgInvalidRecord("by is a non-empty string")
+        if via not in PAUSE_VIAS:
+            raise ProgInvalidRecord(f"via is one of {', '.join(PAUSE_VIAS)}, not {via!r}")
+        if ref is not None:
+            ref = _canon_program(ref)
+        paused_ts = _parse_utc_epoch(paused_at, "paused_at") if paused_at is not None else float(self.clock())
+        until_ts = _parse_utc_epoch(until, "until", optional=True)
+        if until_ts is not None and until_ts <= paused_ts:
+            raise ProgInvalidRecord("until is after the pause's paused_at")
+        body: dict[str, Any] = {"paused_at": _utc_iso(paused_ts), "by": by, "via": via, "why": why, "ref": ref,
+                                "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}
+        if until_ts is not None:
+            body["until"] = _utc_iso(until_ts)
+        try:
+            body = validate_body("pause", body)
+        except ValueError as error:
+            raise ProgInvalidRecord(str(error)) from None
+        stamp = float(self.clock())
+        with self._tx(tx) as cur:
+            existing = self._row(cur, handle, "pause", "current")
+            if expected_version is not None and (existing is None or int(existing["version"]) != int(expected_version)):
+                raise ProgConflict(f"{handle} pause changed under expected version {expected_version}; nothing written")
+            values = dict(subkind=None, opened_at=paused_ts, ended_at=None, ending=None, due_at=until_ts,
+                          body=body, updated_at=stamp)
+            if existing is None:
+                self._insert_row(cur, handle, "pause", "current", **values)
+            else:
+                self._update_row(cur, handle, "pause", "current", int(existing["version"]), **values)
+            if mirror_sha256 is not None:
+                self._mirror_inside(cur, handle, "pause", mirror_sha256, stamp)
+            cur.event("prog.pause_changed", at=stamp, program=handle, module="prog")
+            return _record(self._row(cur, handle, "pause", "current"))
+
+    def clear_pause(self, program: str, *, by: str, via: str, unpaused_at: float | None = None,
+                    mirror_sha256: str | None = None, expected_version: int | None = None,
+                    tx: Tx | None = None) -> ProgRecord:
+        """Record Dan's unpause on the existing pause row, preserving every prior fact field (and ``until``)."""
+        handle = _canon_program(program)
+        if not isinstance(by, str) or not by.strip():
+            raise ProgInvalidRecord("by is a non-empty string")
+        if via not in PAUSE_VIAS:
+            raise ProgInvalidRecord(f"via is one of {', '.join(PAUSE_VIAS)}, not {via!r}")
+        unpaused_ts = (_parse_utc_epoch(unpaused_at, "unpaused_at") if unpaused_at is not None
+                       else float(self.clock()))
+        stamp = float(self.clock())
+        with self._tx(tx) as cur:
+            existing = self._row(cur, handle, "pause", "current")
+            if existing is None:
+                if expected_version is not None:
+                    raise ProgConflict(f"{handle} has no pause record to clear under expected version "
+                                       f"{expected_version}; nothing written")
+                raise ProgNotFound(f"{handle} has no pause record to clear")
+            if expected_version is not None and int(existing["version"]) != int(expected_version):
+                raise ProgConflict(f"{handle} pause changed under expected version {expected_version}; nothing written")
+            if unpaused_ts < float(existing["opened_at"]):
+                raise ProgInvalidRecord("unpaused_at is before the pause's opened_at")
+            prior = _load(existing["body"])
+            body: dict[str, Any] = {key: prior.get(key)
+                                    for key in ("paused_at", "by", "via", "why", "ref")}
+            if prior.get("until") is not None:
+                body["until"] = prior["until"]
+            body.update(unpaused_at=_utc_iso(unpaused_ts), unpaused_by=by, unpaused_via=via)
+            try:
+                body = validate_body("pause", body)
+            except ValueError as error:
+                raise ProgInvalidRecord(str(error)) from None
+            self._update_row(cur, handle, "pause", "current", int(existing["version"]),
+                             subkind=existing["subkind"], opened_at=float(existing["opened_at"]),
+                             ended_at=unpaused_ts, ending="unpaused", due_at=existing["due_at"],
+                             body=body, updated_at=stamp)
+            if mirror_sha256 is not None:
+                self._mirror_inside(cur, handle, "pause", mirror_sha256, stamp)
+            cur.event("prog.pause_changed", at=stamp, program=handle, module="prog")
+            return _record(self._row(cur, handle, "pause", "current"))
+
+    @staticmethod
+    def pause(store: Store, program: str) -> ProgRecord | None:
+        """The program's raw pause/unpause fact record; effective state is ``rules.pause_now``'s answer."""
+        handle = _canon_program(program)
+        rows = store.read("SELECT * FROM prog_records WHERE program = ? AND kind = 'pause' AND id = 'current'",
+                          (handle,))
+        return _record(rows[0]) if rows else None
+
+    @staticmethod
+    def pauses(store: Store, programs: Sequence[str] | None = None) -> dict[str, ProgRecord]:
+        """Every program's current pause record, reader-safe, optionally narrowed to ``programs``."""
+        rows = store.read("SELECT * FROM prog_records WHERE kind = 'pause' AND id = 'current' ORDER BY program ASC")
+        wanted = None
+        if programs is not None:
+            wanted = {_canon_program(program) for program in programs}
+        return {row["program"]: _record(row) for row in rows if wanted is None or row["program"] in wanted}
+
+    # @beacon[
+    #   id=prog@put_typed_record,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=The typed writer for the seven extended program record kinds (and any closed kind): validates the body with the per-kind validator BEFORE opening a transaction so an invalid payload leaves the database byte-identical, compare-and-sets version, upserts and emits prog.record_changed in one prog transaction.,
+    # ]
+    def put_typed_record(self, program: str, kind: str, record_id: str, body: Mapping[str, Any], *,
+                         subkind: str | None = None, opened_at: float | None = None,
+                         ended_at: float | None = None, ending: str | None = None,
+                         due_at: float | None = None, expected_version: int | None = None,
+                         tx: Tx | None = None) -> ProgRecord:
+        """Upsert one typed record of ``kind`` under its own id, validating its body before any SQLite write."""
+        handle = _canon_program(program)
+        if kind not in RECORD_KINDS:
+            raise ProgInvalidRecord(f"{kind!r} is not a program record kind (one of {', '.join(RECORD_KINDS)})")
+        if not isinstance(record_id, str) or not record_id.strip():
+            raise ProgInvalidRecord("record_id is a non-empty string")
+        try:
+            clean_body = validate_body(kind, body)
+        except ValueError as error:
+            raise ProgInvalidRecord(str(error)) from None
+        stamp = float(self.clock())
+        opened = stamp if opened_at is None else _epoch(opened_at, "opened_at")
+        with self._tx(tx) as cur:
+            existing = self._row(cur, handle, kind, record_id)
+            if expected_version is not None and (existing is None or int(existing["version"]) != int(expected_version)):
+                raise ProgConflict(f"{handle} {kind} {record_id} changed under expected version {expected_version}; "
+                                   "nothing written")
+            values = dict(subkind=subkind, opened_at=opened,
+                          ended_at=_epoch(ended_at, "ended_at", optional=True),
+                          ending=ending, due_at=_epoch(due_at, "due_at", optional=True),
+                          body=clean_body, updated_at=stamp)
+            if existing is None:
+                self._insert_row(cur, handle, kind, record_id, **values)
+            else:
+                self._update_row(cur, handle, kind, record_id, int(existing["version"]), **values)
+            cur.event("prog.record_changed", at=stamp, program=handle, module="prog")
+            return _record(self._row(cur, handle, kind, record_id))
+
+    @staticmethod
+    def list_typed_records(store: Store, kind: str, *, program: str | None = None,
+                           open_only: bool = False) -> list[ProgRecord]:
+        """Every record of one closed kind, reader-safe, optionally narrowed to a program and to open rows."""
+        if kind not in RECORD_KINDS:
+            raise ProgInvalidRecord(f"{kind!r} is not a program record kind (one of {', '.join(RECORD_KINDS)})")
+        where, args = ["kind = ?"], [kind]
+        if program is not None:
+            where.append("program = ?")
+            args.append(_canon_program(program))
+        if open_only:
+            where.append("ended_at IS NULL")
+        rows = store.read("SELECT * FROM prog_records WHERE " + " AND ".join(where) + " ORDER BY program ASC, id ASC",
+                          tuple(args))
+        return [_record(row) for row in rows]

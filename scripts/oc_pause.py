@@ -10,8 +10,8 @@ and asks; it never decides. It is the record's only writer.
 
 THE CLI CONTRACT (spec [ap:2UPBBM] §5.3, §6.3, §7)
 
-    oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] [--via app:desktop|app:phone|cli]
-                            [--json] [--dry-run]                                                      ⏸ Pause
+    oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] [--until ISO|EPOCH] [--via …] [--json] [--dry-run]
+                                                                                                            ⏸ Pause
     oc.sh pause "[ap:ROOT]" --undo --by Dan [--ref "[ap:…]"] [--via …] [--json] [--dry-run]          ▶ Unpause
     oc.sh pause "[ap:ROOT]" --status [--json]                                         Program Core's answer, read-only
 
@@ -20,6 +20,8 @@ THE CLI CONTRACT (spec [ap:2UPBBM] §5.3, §6.3, §7)
   --why      one line (a file's lines are joined into one): why he set it aside. A pause only.
   --ref      one handle, "[ap:…]": the record of Dan's word. An unpause's --ref is reported in the reply, not stored:
              the block holds no field for it.
+  --until    an optional timed expiry, a UTC ISO-8601 instant (…Z or an explicit offset) or epoch seconds, after
+             now and after paused_at; the pause ends by itself at that moment (LG-197), with zero traffic.
   --via      the door: app:desktop · app:phone · cli (default).
   --undo     ▶ Unpause: sets unpaused_at, unpaused_by and unpaused_via. A later pause rewrites the act fields and sets
              those back to null; the block keeps no history (the journal and the program's diary do).
@@ -30,11 +32,13 @@ THE CLI CONTRACT (spec [ap:2UPBBM] §5.3, §6.3, §7)
 The act, under the seal's own per-program lock (`oc_seal.program_lock`: one press at a time with Seal and Unseal;
 a lock still held after its poll refuses `locked`), in this order (§6.3): the root reads; it is a program; its record
 is live (still in Workflowy); it is not sealed (`oc_seal_status.sealed_now`); a pause only: nothing of the program is
-working (`oc_seal.quiescence`, the seal's own check); Program Core's answer is not already the asked state (a no-op,
-nothing written); then the write: ONE exact-text edit of the root note (the block appended after everything the note
-holds on the first pause, its mapping edited in place after), never re-sent, read back by handle, then Program Core's
-answer after the act. An UNKNOWN program status is not a precondition: only an unknown seal or an unknown quiescence
-refuses.
+working (`oc_seal.quiescence`, the seal's own check); the typed record's `rules.pause_now` answer is not already the
+asked state (a no-op, nothing written); then the write: `prog_records(kind='pause')` commits FIRST (this is the one
+authority; the root note is its projection), then ONE exact-text edit of the root note via `engine.meta.islands`
+(the block appended after everything the note holds on the first pause, its mapping edited in place after), never
+re-sent, read back by handle, then Program Core's answer after the act. A Workflowy failure after the SQLite commit is
+a mirror warning, never a rollback and never a YAML read-back (`FM-3`). An UNKNOWN program status is not a
+precondition: only an unknown seal or an unknown quiescence refuses.
 
 JSON reply: the seal scripts' envelope (`oc_seal.Reply`: schema, action, core, program, via, ok, result, outcome,
 seal, placement, root_archived, writes, warnings, notes, refusal, star, message) with action pause | unpause | status
@@ -51,9 +55,10 @@ working) · account (Workflowy refused for the account: nothing is re-sent) · l
 the program's lock past the poll) · uncertain (a write may have landed and its read-back did not confirm it).
 
 Exit codes: 0 done, or already so (a no-op says which), a dry run or the status · 2 usage · 3 refused by a precondition
-(sealed, archived, unreadable, conflict, running), nothing written · 4 can't tell or transient (transient, account,
-locked), nothing written · 5 written, or perhaps written, but its read-back did not confirm it (uncertain): never
-re-sent; the next press looks first.
+(sealed, archived, unreadable, conflict, running, not_migrated), nothing written · 4 can't tell or transient
+(transient, account, locked), nothing written · 5 written, or perhaps written, but its read-back did not confirm it
+(uncertain): never re-sent; the next press looks first · 6 `mirror_drift`: the live Workflowy pause record diverged
+from the typed cutover baseline before `--verify`; nothing written until `--verify` / `--adopt-late-external` runs.
 
 Doctrine: spec [ap:2UPBBM] §5.1 (the block), §5.3 (this writer), §5.4 (the reader's interface), §6.1–§6.4, §7.
 """
@@ -63,6 +68,7 @@ import argparse
 import asyncio
 import contextlib
 import json
+import math
 import re
 import sys
 import time
@@ -78,9 +84,10 @@ Refusal = oc_seal.Refusal
 VIAS = ("app:desktop", "app:phone", "cli")
 PLAIN = ("Dan", *VIAS)          # the record's values written unquoted (§5.1); every other value is quoted text
 EXITS = {"usage": 2, "sealed": 3, "archived": 3, "unreadable": 3, "conflict": 3, "running": 3,
+         "not_migrated": 3, "mirror_drift": 6,
          "transient": 4, "account": 4, "locked": 4, "uncertain": 5}
-USAGE = ('oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] '
-         "[--via app:desktop|app:phone|cli] [--json] [--dry-run]\n"
+USAGE = ('oc.sh pause "[ap:ROOT]" --by Dan [--why "…" | --why-file F] [--ref "[ap:…]"] [--until ISO|EPOCH] '
+         '[--via app:desktop|app:phone|cli] [--json] [--dry-run]\n'
          '       oc.sh pause "[ap:ROOT]" --undo --by Dan [--ref "[ap:…]"] [--via …] [--json] [--dry-run]\n'
          '       oc.sh pause "[ap:ROOT]" --status [--json]')
 clock = time.time               # the writer's clock (paused_at, unpaused_at: UTC, whole seconds); a test sets its own
@@ -215,69 +222,81 @@ def block_edit(note: str, block: str) -> tuple[str, str]:
 #   id=oc_pause@write_block,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=U03 (2UPBBM §5.1, §7): writes Dan's act into the root's program_pause block, appended after everything the note holds on the first pause and edited in place after, as ONE exact-text edit through the seal's edit_note, never re-sent. The intended note must read back as the record before anything is sent; after the edit the root is read again by handle: the record read back is done, an account or archived refusal stands, a refused edit that left the note unchanged is transient, anything else (a lost reply, an acknowledged edit the note does not show) is uncertain (exit 5). --dry-run shows the block and writes nothing.,
+#   comment=U03 mirror writer, SQLite-first world (FM-3): renders the typed prog_records(kind='pause') row through engine.meta.islands, splices exactly its program_pause island (absent appended, present edited in place), sends ONE exact-text node.edit (or append_note for a pure append), never re-sent, and reads the root back comparing pause_source_sha256 -- a divergence is a mirror warning, never a SQLite rollback and never a YAML read-back. --dry-run shows the block and writes nothing.,
 # ]
 async def write_block(wf, reply: PauseReply, core: str, note: str, record: dict, *, dry_run: bool = False) -> dict:
-    """Write Dan's act (``record``: the eight fields) into the root note and read it back → the record read back.
-    One exact-text edit (``oc_seal.edit_note``), never re-sent; Refusal when it is refused, unconfirmed or lost."""
-    rules = _rules()
+    """Write the typed pause record into the root's ``program_pause`` island → a mirror result dict.
+
+    The block is ``islands.render_program_pause``'s canonical one-way projection; the edit is one exact search/replace
+    (or one append for a pure append), never re-sent. A refusal, a lost reply, an archived root or a read-back that
+    does not show the block returns a warning: the SQLite commit already stands as truth (`FM-3`), and nothing here
+    ever reads a record back out of Workflowy."""
+    from engine.meta import islands
+    from engine.prog.store import pause_source_sha256
+    from oc_records_check import _tool_error_text, mirror_edit
+
     program = f"[ap:{core}]"
-    block = render(core, record)
-    old, new = block_edit(note, block)
-    expected = rules.pause_record(note.replace(old, new, 1))
-    if not isinstance(expected, dict) or expected.get("problem") or expected != record:
-        problem = (expected or {}).get("problem") if isinstance(expected, dict) else None
-        raise Refusal("transient", f"The block this press would write does not read back as Dan's act ("
-                                   f"{('its program_pause block ' + problem) if problem else 'a different record'}). "
-                                   "Nothing written; press again.")
+    rendered = islands.render_program_pause(record)
+    target = pause_source_sha256(rendered)
+    new_note = islands.replace_fenced_island(note, "program_pause", rendered)
+    if pause_source_sha256(new_note) != target:
+        return {"state": "failed", "target_sha256": target,
+                "warning": "the program_pause block this press would write does not read back as the typed record"}
     if dry_run:
-        reply.say("-" * 96 + "\n" + block + "\n" + "-" * 96)
+        reply.say("-" * 96 + "\n" + rendered + "\n" + "-" * 96)
         reply.note(f"would {'edit the program_pause block in place' if mapping_span(note) else 'append the program_pause block'}"
                    f" in {program}'s root note")
-        return expected
-    before = rules.pause_record(note)
+        return {"state": "would_write", "target_sha256": target, "note": note}
+    edit = mirror_edit(note, new_note)
+    if edit is None:
+        return {"state": "unchanged", "target_sha256": target, "note": note}
+    old, new = edit
     error, lost = "", None
     try:
-        error = await oc_seal.edit_note(wf, program, old, new)
+        if old:
+            error = await oc_seal.edit_note(wf, program, old, new)
+        else:
+            error = _tool_error_text(await wf.call("node", "append_note", {"node_handle": program, "text": new,
+                                                                          "separator": ""})) or ""
     except Refusal as refusal:            # the reply was lost: the edit may or may not have landed
-        if refusal.cls != "uncertain":
-            raise
         lost = refusal
+    except Exception as async_error:      # noqa: BLE001 — FM-3: a mirror failure is a warning, never a rollback
+        return {"state": "failed", "target_sha256": target,
+                "warning": f"Workflowy refused the pause mirror edit ({type(async_error).__name__}: "
+                           f"{' '.join(str(async_error).split())[:160]})"}
     cls = oc_seal.write_class(error) if error else None
     if cls == "account":
-        raise Refusal("account", f"Workflowy refused the pause edit for the account ({error[:160]}). Nothing written; "
-                                 "nothing is re-sent.")
+        return {"state": "failed", "target_sha256": target,
+                "warning": f"Workflowy refused the pause mirror edit for the account ({error[:160]}); nothing is "
+                           "re-sent"}
     if cls == "archived":
-        raise Refusal("archived", "Its record has left Workflowy: new work is a new program. Nothing written.")
-    if not error and lost is None:
-        reply.wrote("note_edit")
+        return {"state": "failed", "target_sha256": target,
+                "warning": "the root's record has left Workflowy; the mirror cannot be written"}
     back = await oc_seal.read_node(wf, program)
-    now = rules.pause_record(back["note"]) if not back["error"] else None
-    if not back["error"] and now == expected:
+    if not back["error"] and pause_source_sha256(back["note"]) == target:
+        reply.wrote("note_edit")
         if error or lost is not None:
-            reply.wrote("note_edit")
-            reply.note(f"the edit answered {'nothing (its reply was lost)' if lost else error[:120]}, but the read-back "
-                       "shows the block as written")
-        return expected
-    if error and not back["error"] and now == before:
-        raise Refusal("transient", f"Workflowy refused the pause edit ({error[:160]}). Nothing written; press again.")
+            reply.note(f"the edit answered {'nothing (its reply was lost)' if lost else error[:120]}, but the "
+                       "read-back shows the block as written")
+        return {"state": "written", "target_sha256": target, "note": back["note"]}
     seen = (f"the root could not be read back: {back['detail'] or back['error']}" if back["error"] else
-            "the root's program_pause block reads " + (json.dumps(now, ensure_ascii=False)[:200] if now else "absent"))
+            "the root's program_pause block does not read as the typed record")
     sent = ("its reply was lost" if lost is not None else f"it answered {error[:120]}" if error else
             "Workflowy acknowledged it")
-    raise Refusal("uncertain", f"The pause edit was sent and {sent}, but its read-back did not confirm it ({seen}). "
-                               f"Not re-sent: the next press looks first (`oc.sh pause \"{program}\" --status`).")
+    return {"state": "failed", "target_sha256": target,
+            "warning": f"the pause mirror edit was sent and {sent}, but its read-back did not confirm it ({seen}); "
+                       "not re-sent, the next press or --sync-mirrors converges it"}
 
 
 # ----------------------------------------------------------------------------- the preconditions and the answer
 
 
-async def working_now(wf, reply: PauseReply, program: str, note: str) -> None:
+async def working_now(wf, reply: PauseReply, program: str) -> None:
     """A pause only (§6.3): the seal's own quiescence over the program's whole registry (oc_seal.registry_history,
     oc_seal.quiescence): a busy member refuses `running`; a member or source Program Core cannot read now refuses
     `transient` (can't tell)."""
     try:
-        rows = await oc_seal.registry_history(wf, note)
+        rows = await oc_seal.registry_history(wf, program)
     except Refusal as refusal:
         why = refusal.message.replace(" Nothing written.", "").rstrip(".")
         raise Refusal("transient", f"Can't tell whether it is working: {why}. Nothing written; press again "
@@ -294,30 +313,6 @@ async def working_now(wf, reply: PauseReply, program: str, note: str) -> None:
                                  "Nothing written.")
     raise Refusal("transient", f"Can't tell whether it is working: {unknown[0].rsplit(' — ', 1)[0]}. Nothing "
                                "written; press again later.")
-
-
-async def current(program: str, record):
-    """Program Core's answer now (``meta.program(p, fresh=True)``), asked only when the root holds a block (§5.4: a
-    root without one needs no question): its view, whose ``pause`` is pause_now's answer; None with no block. An
-    answer that cannot be had, or that did not read the record the root holds, refuses `transient` (can't tell)."""
-    if record is None:
-        return None
-    try:
-        view = await oc_meta.program_now(program)
-    except Exception as error:  # noqa: BLE001 — Program Core unread: can't tell, nothing written
-        raise Refusal("transient", f"Can't tell whether it is paused now: Program Core could not read it "
-                                   f"({type(error).__name__}: {' '.join(str(error).split())[:120]}). Nothing written; "
-                                   "press again later.") from None
-    from engine.meta.views import format_coverage, is_silent
-    read = (view.coverage or {}).get("workflowy")
-    if is_silent(read) or not isinstance(view.pause, dict):
-        raise Refusal("transient", "Can't tell whether it is paused now: Program Core did not read the program's "
-                                   f"record ({format_coverage(read) or 'no pause answer'}). Nothing written; press "
-                                   "again later.")
-    if "unknown" in view.pause:
-        raise Refusal("conflict", f"Its program_pause block {view.pause['unknown']}: `oc.sh records_check "
-                                  f"\"{program}\"` names the fix. Nothing written.")
-    return view
 
 
 async def answer_after(program: str, reply: PauseReply):
@@ -351,104 +346,191 @@ def pause_words(pause: dict | None, status: str | None = None) -> str:
 
 
 async def act(args, reply: PauseReply) -> int:
-    """⏸ Pause or ▶ Unpause, with the program's lock held: §6.3's preconditions in order, the no-op, the write."""
+    """⏸ Pause or ▶ Unpause, with the program's lock held: §6.3's preconditions, the no-op, then the SQLite-first
+    commit and the guarded one-way Workflowy mirror (``FM-3``: a mirror failure is a warning, never a rollback)."""
+    from engine.prog.store import ProgRecords, pause_source_sha256
+    from engine.store import Store
+
     rules = _rules()
     core, program, pausing = args.core, f"[ap:{args.core}]", not args.undo
-    async with oc_seal.connected() as wf:
-        root = await oc_seal.read_node(wf, program)
-        reply.data["root_archived"] = root["archived"]
-        if root["error"] == "transient":
-            raise Refusal("transient", f"Workflowy didn't answer ({root['detail']}). Nothing written; press again "
-                                       "later.")
-        if root["error"]:
-            raise Refusal("unreadable", "The program's root isn't in Workflowy or any archive file: its record can't "
-                                        "be read. Nothing written.")
-        reply.say(f"{'PAUSE' if pausing else 'UNPAUSE'} · {program}  {oc_seal.title_of(root['name'], program)}")
-        parsed = oc_seal_status.parse_root(root["note"])
-        if not parsed["program"]:
-            raise Refusal("conflict", f"{program} is not a program ({parsed['identity_error']}). Nothing written.")
-        if root["archived"]:
-            raise Refusal("archived", "Its record has left Workflowy: new work is a new program. Nothing written.")
-        sealed, why = await oc_seal_status.sealed_now(core, root["note"], wf.read_note)
-        if sealed == "sealed":
-            raise Refusal("sealed", f"Sealed: Unseal it first ({why}). Nothing written.")
-        if sealed != "open":
-            raise Refusal("transient", f"Can't tell whether it is sealed ({why}). Nothing written; press again later.")
-        record = rules.pause_record(root["note"])
-        if isinstance(record, dict) and record.get("problem"):
-            raise Refusal("conflict", f"Its program_pause block {record['problem']}: `oc.sh records_check "
-                                      f"\"{program}\"` names the fix. Nothing written.")
-        if pausing:
-            await working_now(wf, reply, program, root["note"])
-        view = await current(program, record)
-        pause = view.pause if view is not None else None
-        in_force = bool(pause and pause.get("in_force"))
-        if pausing and in_force:
-            reply.data["pause"] = pause
-            return reply.done("already_paused", f"Already paused since {_iso(pause.get('since'))}: nothing written.")
-        if not pausing and not in_force:
-            reply.data["pause"] = pause
-            ended = (pause or {}).get("ended")
-            tail = f" (its pause ended by {ended['by']} at {_iso(ended.get('at'))})" if ended else ""
-            return reply.done("not_paused", f"Not paused{tail}: nothing written.")
-        stamp = _iso(clock())
-        if pausing:
-            new = {"paused_at": stamp, "by": "Dan", "via": args.via, "why": args.why, "ref": args.ref,
-                   "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}
-        else:
-            new = {**{key: record.get(key) for key in rules.PAUSE_KEYS}, "unpaused_at": stamp, "unpaused_by": "Dan",
-                   "unpaused_via": args.via}
-            if args.ref:
-                reply.note(f"on Dan's word recorded at {args.ref} (an unpause's ref is reported here, not stored: the "
-                           "block holds no field for it)")
-        await write_block(wf, reply, core, root["note"], new, dry_run=args.dry_run)
-        if args.dry_run:
-            reply.data["pause"] = pause
-            return reply.done("would_pause" if pausing else "would_unpause",
-                              f"DRY RUN — would {'pause' if pausing else 'unpause'} {program} at {stamp} "
-                              f"(via {args.via}); nothing written.")
-        after = await answer_after(program, reply)
-        reply.data["pause"] = after.pause if after is not None else None
-        if after is not None and bool((after.pause or {}).get("in_force")) != pausing:
-            reply.warn(f"Program Core reads {after.status} after the write: {pause_words(after.pause, after.status)}")
-        if pausing:
-            underlying = ((after.pause or {}).get("underlying") if after is not None else None)
-            return reply.done("paused", f"⏸ Paused {program} since {stamp} by Dan (via {args.via})"
-                                        + (f" · underlying {underlying}" if underlying else ""))
-        return reply.done("unpaused", f"▶ Unpaused {program}" + (f": it reads {after.status}" if after else ""))
+    until = getattr(args, "until", None)
+    store = Store.open()
+    try:
+        ProgRecords.ensure(store)
+        if ProgRecords.engine_typed_migrated_at(store) is None:
+            raise Refusal("not_migrated", "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] "
+                                          "unset). Nothing written.")
+        async with oc_seal.connected() as wf:
+            root = await oc_seal.read_node(wf, program)
+            reply.data["root_archived"] = root["archived"]
+            if root["error"] == "transient":
+                raise Refusal("transient", f"Workflowy didn't answer ({root['detail']}). Nothing written; press again "
+                                           "later.")
+            if root["error"]:
+                raise Refusal("unreadable", "The program's root isn't in Workflowy or any archive file: its record "
+                                            "can't be read. Nothing written.")
+            reply.say(f"{'PAUSE' if pausing else 'UNPAUSE'} · {program}  {oc_seal.title_of(root['name'], program)}")
+            parsed = oc_seal_status.parse_root(root["note"])
+            if not parsed["program"]:
+                raise Refusal("conflict", f"{program} is not a program ({parsed['identity_error']}). Nothing written.")
+            if root["archived"]:
+                raise Refusal("archived", "Its record has left Workflowy: new work is a new program. Nothing written.")
+            sealed, why = await oc_seal_status.sealed_now(core, root["note"], wf.read_note)
+            if sealed == "sealed":
+                raise Refusal("sealed", f"Sealed: Unseal it first ({why}). Nothing written.")
+            if sealed != "open":
+                raise Refusal("transient", f"Can't tell whether it is sealed ({why}). Nothing written; press again "
+                                           "later.")
+            if pausing:
+                await working_now(wf, reply, program)
+            # Pre-verification external-drift fence (Tower B2), BEFORE the no-op checks and before any write.
+            verified_at = ProgRecords.engine_typed_verified_at(store)
+            cutover = ProgRecords.cutover_digests(store).get(program) or {}
+            live_sha = pause_source_sha256(root["note"])
+            if verified_at is None and "pause_sha256" in cutover and live_sha != cutover["pause_sha256"]:
+                raise Refusal("mirror_drift", f"External Workflowy program_pause on {program} drifted before "
+                                              "--verify; run `oc.sh room typed-migrate --verify` / "
+                                              "`--adopt-late-external`. Nothing written.")
+            now = float(clock())
+            existing = ProgRecords.pause(store, program)
+            pause = rules.pause_now(existing.body, now=now) if existing is not None else None
+            in_force = bool(pause and pause.get("in_force"))
+            if pausing and in_force:
+                reply.data["pause"] = pause
+                return reply.done("already_paused", f"Already paused since {_iso(pause.get('since'))}: nothing "
+                                                   "written.")
+            if not pausing and not in_force:
+                reply.data["pause"] = pause
+                ended = (pause or {}).get("ended")
+                tail = f" (its pause ended by {ended['by']} at {_iso(ended.get('at'))})" if ended else ""
+                return reply.done("not_paused", f"Not paused{tail}: nothing written.")
+            stamp = _iso(now)
+            if pausing:
+                body = {"paused_at": stamp, "by": "Dan", "via": args.via, "why": args.why, "ref": args.ref,
+                        "unpaused_at": None, "unpaused_by": None, "unpaused_via": None}
+                if until is not None:
+                    body["until"] = _iso(until)
+            else:
+                prior = existing.body if existing is not None else {}
+                body = {key: prior.get(key) for key in rules.PAUSE_KEYS}
+                if prior.get("until") is not None:
+                    body["until"] = prior["until"]
+                body.update(unpaused_at=stamp, unpaused_by="Dan", unpaused_via=args.via)
+                if args.ref:
+                    reply.note(f"on Dan's word recorded at {args.ref} (an unpause's ref is reported here, not stored: "
+                               "the block holds no field for it)")
+            if args.dry_run:
+                from engine.meta import islands
+                reply.say("-" * 96 + "\n" + islands.render_program_pause(body) + "\n" + "-" * 96)
+                reply.note(f"would {'edit the program_pause block in place' if mapping_span(root['note']) else 'append the program_pause block'}"
+                           f" in {program}'s root note")
+                reply.data["pause"] = pause
+                return reply.done("would_pause" if pausing else "would_unpause",
+                                  f"DRY RUN — would {'pause' if pausing else 'unpause'} {program} at {stamp} "
+                                  f"(via {args.via}); nothing written.")
+            # SQLite FIRST: the typed record commits before any Workflowy edit, under the held program lock.
+            prog = ProgRecords(store, clock=clock)
+            if pausing:
+                saved = prog.set_pause(program, by="Dan", via=args.via, paused_at=now, why=args.why, ref=args.ref,
+                                       until=until,
+                                       expected_version=existing.version if existing is not None else None)
+            else:
+                saved = prog.clear_pause(program, by="Dan", via=args.via, unpaused_at=now,
+                                         expected_version=existing.version if existing is not None else None)
+            # Guarded one-way Workflowy mirror, strictly AFTER the commit and still under the lock.
+            mirror = await write_block(wf, reply, core, root["note"], saved.body)
+            if mirror.get("warning"):
+                reply.warn(f"SQLite pause committed; Workflowy mirror: {mirror['warning']}")
+            elif mirror.get("state") in ("written", "unchanged"):
+                prog.set_mirror_digest(program, "pause", mirror["target_sha256"])
+            reply.data["pause"] = rules.pause_now(saved.body, now=now)
+            after = await answer_after(program, reply)
+            if after is not None:
+                if after.pause is not None:
+                    reply.data["pause"] = after.pause
+                if bool((after.pause or {}).get("in_force")) != pausing:
+                    reply.warn(f"Program Core reads {after.status} after the write: "
+                               f"{pause_words(after.pause, after.status)}")
+            if pausing:
+                underlying = ((after.pause or {}).get("underlying") if after is not None else None)
+                return reply.done("paused", f"⏸ Paused {program} since {stamp} by Dan (via {args.via})"
+                                            + (f" · underlying {underlying}" if underlying else ""))
+            return reply.done("unpaused", f"▶ Unpaused {program}" + (f": it reads {after.status}" if after else ""))
+    finally:
+        store.close()
 
 
 async def show_status(args, reply: PauseReply) -> int:
-    """--status: Program Core's answer read fresh now (``meta.program(p, fresh=True)``) and the record as it read it.
-    Writes nothing and takes no lock."""
+    """--status: the typed pause record and its ``rules.pause_now`` answer, read from SQLite (fail-closed); Program
+    Core's view is read for its name/status display only. Writes nothing and takes no lock."""
+    from engine.prog.store import ProgRecords
+    from engine.store import Store
+
+    rules = _rules()
     program = f"[ap:{args.core}]"
     try:
+        reader = Store.reader()
+    except Exception as error:  # noqa: BLE001 — the typed store is the only authority now
+        raise Refusal("not_migrated", f"The engine store is not readable ({type(error).__name__}: "
+                                       f"{' '.join(str(error).split())[:120]}); pauses are typed records now and "
+                                       "there is no Workflowy-authority fallback.") from None
+    try:
+        if ProgRecords.engine_typed_migrated_at(reader) is None:
+            raise Refusal("not_migrated", "engine_typed cutover pending (prog_meta['engine_typed_migrated_at'] "
+                                          "unset); pauses are typed records now and there is no Workflowy-authority "
+                                          "fallback.")
+        record = ProgRecords.pause(reader, program)
+        pause = rules.pause_now(record.body, now=float(clock())) if record is not None else None
+    finally:
+        reader.close()
+    view = None
+    try:
         view = await oc_meta.program_now(program)
-    except Exception as error:  # noqa: BLE001
-        cls = "unreadable" if type(error).__name__ == "NoSuchProgram" else "transient"
-        raise Refusal(cls, f"Program Core could not answer for {program} ({type(error).__name__}: "
-                           f"{' '.join(str(error).split())[:160]}).") from None
-    record = (view.records or {}).get("pause")
-    reply.data["pause"] = view.pause
-    reply.say(f"PAUSE STATUS · {program}  {view.name or ''}".rstrip())
-    reply.note(f"Program Core, read fresh now: status {view.status}")
-    reply.note("record: " + (json.dumps(record, ensure_ascii=False) if record is not None else "no program_pause block"))
-    for problem in view.problems:
-        if str(problem).startswith(("its program_pause block", "paused since")):
-            reply.warn(problem)
-    from engine.meta.views import format_coverage, is_silent
-    read = (view.coverage or {}).get("workflowy")
-    if is_silent(read):
-        reply.warn(f"Program Core could not read the program's records now ({format_coverage(read)}): its answer may "
-                   "not show a pause")
-    return reply.done("status", pause_words(view.pause, view.status))
+    except Exception as error:  # noqa: BLE001 — the view is display only
+        reply.warn(f"Program Core could not name the program's status ({type(error).__name__}: "
+                   f"{' '.join(str(error).split())[:120]}); the typed pause record below stands")
+    reply.data["pause"] = pause
+    reply.say(f"PAUSE STATUS · {program}  {(getattr(view, 'name', '') or '').strip()}".rstrip())
+    if view is not None:
+        reply.note(f"Program Core, read fresh now: status {view.status}")
+    reply.note("record: " + (json.dumps(record.body, ensure_ascii=False) if record is not None
+                             else "no typed pause record"))
+    if view is not None:
+        for problem in view.problems:
+            if str(problem).startswith(("its program_pause block", "paused since")):
+                reply.warn(problem)
+    return reply.done("status", pause_words(pause, getattr(view, "status", None)))
 
 
 # ----------------------------------------------------------------------------- run
 
 
+def _parse_until(value) -> float:
+    """--until as UTC epoch seconds: an ISO-8601 instant (…Z or an explicit offset) or a finite epoch number.
+
+    A value that is neither, or that is not after the writer's clock, is a usage refusal (nothing is read or written).
+    """
+    stamp = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        stamp = float(value) if math.isfinite(float(value)) else None
+    else:
+        text = str(value).strip()
+        try:
+            moment = datetime.fromisoformat(text[:-1] + "+00:00" if text[-1:] in "Zz" else text)
+        except ValueError:
+            moment = None
+        if moment is not None and moment.tzinfo is not None:
+            stamp = moment.timestamp()
+    if stamp is None:
+        raise Refusal("usage", f"--until is a UTC ISO-8601 time (…Z or an explicit offset) or epoch seconds "
+                               f"(got {value!r})")
+    if stamp <= float(clock()):
+        raise Refusal("usage", "--until is in the future: a timed pause expires after it starts")
+    return stamp
+
+
 def check_args(args) -> None:
-    """Usage rules of the contract; raises Refusal('usage'). Normalizes the program, --via, --why and --ref."""
+    """Usage rules of the contract; raises Refusal('usage'). Normalizes the program, --via, --why, --ref and --until."""
     rules = _rules()
     handle = rules.program_handle(args.program or "")
     m = re.fullmatch(r"\[ap:([A-Z0-9]{6})\]", handle or "")
@@ -458,6 +540,7 @@ def check_args(args) -> None:
     if args.status:
         extra = [flag for flag, given in (("--undo", args.undo), ("--by", args.by is not None),
                                           ("--why", args.why is not None), ("--ref", args.ref is not None),
+                                          ("--until", getattr(args, "until", None) is not None),
                                           ("--via", args.via is not None), ("--dry-run", args.dry_run)) if given]
         if extra:
             raise Refusal("usage", f"--status only reads: {', '.join(extra)} belong to a pause or an unpause")
@@ -468,6 +551,10 @@ def check_args(args) -> None:
     if args.undo and args.why is not None:
         raise Refusal("usage", "--why belongs to a pause; an unpause records when, by whom and through which door")
     args.via = args.via or "cli"
+    if getattr(args, "until", None) is not None:
+        if args.undo:
+            raise Refusal("usage", "--until belongs to a pause; an unpause records when, by whom and through which door")
+        args.until = _parse_until(args.until)
     if args.why is not None:
         if "```" in args.why:
             raise Refusal("usage", "--why may not hold ``` (it would end the block's fence)")
@@ -483,7 +570,7 @@ def check_args(args) -> None:
 #   id=oc_pause@run,
 #   slice_labels=opc-basic,opc-history,opc-program-core,
 #   kind=ast,
-#   comment=Route pause and unpause through the existing seal lock while status asks Program Core fresh without writing; refuse a Conductor that no longer holds the program before the lock; return the program-level pause reading and typed reply without confusing pause with native session completion.,
+#   comment=Route pause and unpause through the seal's own program lock around the SQLite-first ProgRecords write and the guarded one-way islands mirror (--until admitted as an optional timed expiry); status reads the typed record fail-closed with no Workflowy-authority fallback; refuse a Conductor that no longer holds the program before the lock; return the program-level pause reading and typed reply without confusing pause with native session completion.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """One pause, unpause or status; the contract's reply and exit code. With --json exactly one JSON object reaches
@@ -519,6 +606,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--by", help="always Dan: a pause is set or lifted on Dan's word only")
     prose_flag(ap, "--why", help="a pause only: why Dan set it aside, one line")
     ap.add_argument("--ref", help='one handle, "[ap:…]": the record of Dan\'s word')
+    ap.add_argument("--until", help="optional pause expiry: a UTC ISO-8601 time (…Z) or epoch seconds")
     ap.add_argument("--via", choices=VIAS, help="the door: app:desktop · app:phone · cli (default)")
     ap.add_argument("--undo", action="store_true", help="▶ Unpause")
     ap.add_argument("--status", action="store_true", help="Program Core's answer, read fresh; writes nothing")
