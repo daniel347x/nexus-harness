@@ -14,10 +14,10 @@ import tomllib
 import pytest
 
 from engine.door import Door, Native
-from engine.seats import HandoverConflict, Seats, Unheld, load
+from engine.seats import HandoverConflict, Seats, load
 from engine.seats import queue as role_queue
 from engine.seats.roles import ROLES_PATH, DeclarationError, Duty, UnknownRole, parse
-from engine.store import FILE_NAME, OnceCancelled, Store
+from engine.store import FILE_NAME, Store
 from fixtures.w1_fixtures import plant_heartbeat
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -279,14 +279,6 @@ def test_third_role_is_one_declaration(tmp_path, monkeypatch):
     said, = told(s)                                      # the stand-down line: one committed Mail notice, never native
     assert said[0] == f"session:{A}" and said[1].startswith("You are retired: Archivist-002")
 
-    got = s.deliver("role:archivist", "Run one pass over the archive.", label="Seat allocator", key="arch:1")
-    assert (got.state, got.session, got.resolved.redirect) == ("delivered", B, None)
-    old_page = s.deliver("[ap:ARCH01]", "And this one.", label="Seat allocator", key="arch:2")
-    assert old_page.session == B and old_page.resolved.redirect.startswith(
-        "[ap:ARCH01] is Archivist-001's page (handed over ") and old_page.resolved.redirect.endswith(
-        "UTC); delivered to the archivist, Archivist-002.")
-    assert [m["session"] for m in backend.sent] == [B, B]       # the two role deliveries; the tell is a Mail row
-
     engine = SCRIPTS / "engine"
     assert [str(p) for p in engine.rglob("*.py") if "archivist" in p.read_text(encoding="utf-8").lower()] == []
 
@@ -463,17 +455,17 @@ def test_a_page_or_session_of_an_ended_tenure_redirects_to_the_holder_now_and_na
     s, backend = wired()
     s.hand_over("allocator", to=A, page="[ap:GZEQFC]", now=1_000)
     s.hand_over("allocator", to=B, page="[ap:K6O3E8]", now=19_080)
-    by_page = s.deliver("[ap:gzeqfc]", "Top-up confirmed.", label="Seat allocator", key="k1")
+    by_page = s.resolve("[ap:gzeqfc]")
     assert by_page.session == B
-    assert by_page.resolved.redirect == ("[ap:gzeqfc] is Allocator-001's page (handed over 05:18 UTC); delivered to "
-                                         "the allocator, Allocator-002.")
+    assert by_page.redirect == ("[ap:gzeqfc] is Allocator-001's page (handed over 05:18 UTC); delivered to "
+                                "the allocator, Allocator-002.")
     by_session = s.resolve(A)
     assert (by_session.role, by_session.holder.session) == ("allocator", B)
     assert by_session.redirect.startswith(f"{A} is Allocator-001's session (handed over 05:18 UTC)")
     assert s.resolve("[ap:K6O3E8]").redirect is None             # the holder's own page: no redirection line
     assert s.resolve("[ap:PROG01]").kind == "program"            # not a role's page: oc_steer relays it
     assert s.resolve("program:[ap:PROG01]").target == "[ap:PROG01]"
-    assert [m["session"] for m in backend.sent] == [B]            # A's stand-down line is one Mail notice
+    assert [m["session"] for m in backend.sent] == []            # A's stand-down line is one Mail notice, never native
     assert [r[0] for r in told(s)] == [f"session:{A}"]
 
 
@@ -502,22 +494,6 @@ def test_an_antigravity_primary_is_adopted_as_the_manager_with_its_backend():
     manager = s.resolve("manager")
     assert (manager.role, manager.holder.session, manager.holder.title) == (
         "primary", AGY, "Manager-Session-342")
-
-
-def test_nothing_is_delivered_to_a_retired_holder_even_when_the_role_changes_hands_mid_send():
-    s, backend = wired()
-    s.hand_over("allocator", to=A)
-
-    def handover_now(session, message):
-        if session == A and "Spend check" in message:
-            s.hand_over("allocator", to=B, tell=False)
-
-    backend.on_send = handover_now
-    got = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="race")
-    assert got.session == B and "changed hands during the send: sent again to Allocator-002" in got.detail
-    assert [m["session"] for m in backend.sent] == [A, B]
-    with pytest.raises(Unheld, match="nobody holds the inbox"):
-        s.deliver("role:inbox", "Anyone?", label="Seat allocator")
 
 
 def test_manager_is_the_inbox_while_it_covers_or_starts_else_the_primary():
@@ -632,78 +608,7 @@ def interrupted_after_the_door(s):
     return patch.object(s.door, "send", side_effect=stop)
 
 
-@pytest.mark.parametrize("outcome", ["completed", "still pending"])
-def test_a_role_delivery_interrupted_after_the_doors_outcome_reaches_the_new_holder_once_never_on_an_old_receipt(
-        outcome):
-    from engine.seats import address
-    store = Store.memory()
-    backend = LostReply()
-    s = Seats(store, load(), door=Door(store, {"claude": backend, "opencode": backend}))
-    s.hand_over("allocator", to=A, tell=False)
-    backend.lose = 0 if outcome == "completed" else 1                # still pending: the Door keeps its intent
-    with interrupted_after_the_door(s), pytest.raises(Interrupted):
-        s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
-    assert [m["session"] for m in backend.sent] == ([A] if outcome == "completed" else [])
-    s.hand_over("allocator", to=B, tell=False)
-    got = s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
-    reached = [m["session"] for m in backend.sent]
-    assert reached == ([A, B] if outcome == "completed" else [B])  # A's one message never resent; B its own, once
-    assert (got.session, got.receipt.session, got.state) == (B, B, "delivered")
-    assert "an earlier send of it reached" in got.detail and "before the allocator changed hands" in got.detail
-    assert address.deliveries(store, "reply")[-1]["session"] == B   # the evidence names the recipient reached
-    again = s.deliver("allocator", "The approved top-up is ready.", label="Seat allocator", key="reply")
-    assert [m["session"] for m in backend.sent] == reached and again.receipt.session == B   # a repeated retry: no more
-
-
-def test_a_stable_holder_retried_after_the_doors_outcome_is_never_sent_the_message_twice():
-    s, backend = wired()
-    s.hand_over("allocator", to=A, tell=False)
-    with interrupted_after_the_door(s), pytest.raises(Interrupted):
-        s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
-    got = s.deliver("allocator", "Spend check.", label="Seat allocator", key="k")
-    assert [m["session"] for m in backend.sent] == [A] and (got.session, got.receipt.session) == (A, A)
-
-
 # ------------------------------------------------------------------ D-1 §6.2: the caller's read-only guard
-
-def test_a_role_deliverys_guard_cancelled_first_intent_is_recorded_cancelled_and_sends_nothing():
-    from engine.seats import address
-    s, backend = wired()
-    s.hand_over("allocator", to=A, tell=False)
-    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
-        s.deliver("allocator", "Spend check.", label="Seat allocator", key="k", guard=lambda snap: False)
-    assert backend.sent == []
-    row = address.deliveries(s.store, "k")[-1]
-    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", A, 1)
-    assert "k: caller guard refused before intent" in (row["detail"] or "")
-
-
-def test_a_mid_flight_handover_whose_successor_send_the_guard_cancels_names_the_successor():
-    from engine.seats import address
-    s, backend = wired()
-    s.hand_over("allocator", to=A)
-    asked = []
-
-    def guard(snap):
-        asked.append(snap)
-        return len(asked) == 1          # tenure #1's intent is allowed; the successor's is cancelled
-
-    def handover_now(session, message):
-        if session == A:
-            s.hand_over("allocator", to=B, tell=False)
-
-    backend.on_send = handover_now
-    with pytest.raises(OnceCancelled, match="caller guard refused before intent"):
-        s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="race", guard=guard)
-    assert [m["session"] for m in backend.sent] == [A] and len(asked) == 2
-    row = address.deliveries(s.store, "race")[-1]
-    assert (row["state"], row["session"], row["tenure"]) == ("cancelled", B, 2)
-    assert "race@2: caller guard refused before intent" in (row["detail"] or "")
-    assert s.door.receipt("race").state == "delivered"   # tenure #1's intent stays for Desk's query-only reconcile
-    assert s.door.receipt("race@2") is None              # the cancelled successor intent wrote no row
-    again = s.deliver("allocator", "Spend check: one click banked.", label="Seat allocator", key="again")
-    assert (again.session, again.state) == (B, "delivered") and [m["session"] for m in backend.sent] == [A, B]
-
 
 # ------------------------------------------------------------------ W2-B Chain 1 · WO-5 across the resident producers
 

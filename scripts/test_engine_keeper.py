@@ -21,7 +21,7 @@ from engine.door import Door
 from engine.keeper import Keeper
 from engine.seats import clock, health, queue, recover
 from engine.store import FILE_NAME, Store
-from test_engine_seats import A, B, C, FakeBackend, FakeStarter, wired
+from test_engine_seats import A, B, C, FakeBackend, FakeStarter, mails, wired
 
 T0 = 1_800_000_000.0
 M = 60.0
@@ -181,8 +181,9 @@ def test_a_second_failure_inside_30_minutes_and_a_failed_start_go_to_the_primary
     k.run_pass(T0 + 11 * M)
     k.next_recovery = 0
     k.run_pass(T0 + 12 * M)                                                   # told once, not every pass
-    to_primary = [m for m in backend.sent if m["session"] == P and "could not be kept" in m["message"]]
-    assert len(to_primary) == 1 and "already tried to recover it" in to_primary[0]["message"]
+    to_primary = [m for m in mails(s) if m["recipient"] == "role:primary"
+                  and "could not be kept" in (m["body"] or "")]
+    assert len(to_primary) == 1 and "already tried to recover it" in to_primary[0]["body"]
     assert s.holder("allocator").session == C                                 # left to the Manager inside the window
     failing, backend2 = wired()
     failing.hand_over("primary", to=P, title="Manager-Session-341", ending="adopted", tell=False, now=T0)
@@ -191,7 +192,8 @@ def test_a_second_failure_inside_30_minutes_and_a_failed_start_go_to_the_primary
                                        "starter": FakeStarter(fail=True)}}).run_pass(T0 + M)
     assert failing.holder("allocator").session == B                           # the old tenure stands
     assert [r["outcome"] for r in recover.attempts(failing.store, "allocator")] == ["failed"]
-    assert len([m for m in backend2.sent if m["session"] == P and "could not be recovered" in m["message"]]) == 1
+    assert len([m for m in mails(failing) if m["recipient"] == "role:primary"
+                and "could not be recovered" in (m["body"] or "")]) == 1
 
 
 def test_unknown_liveness_decides_nothing_a_stood_down_role_is_left_alone_and_recovery_waits_for_readiness():
@@ -229,21 +231,8 @@ def test_b0125_workflowy_unreadable_at_send_the_batch_still_reaches_the_adopted_
                                    "reader": lambda c, m: ("not yet", "")}})
     k.run_pass(T0 + 5)
     k.run_pass(T0 + 10)
-    assert [m["session"] for m in backend.sent] == [P] and "B0001" in backend.sent[0]["message"]
-
-
-def test_a_pending_intent_is_settled_by_its_message_id_and_released_only_when_its_session_is_gone():
-    s, backend = wired()
-    with s.store.once("wake:x") as act:
-        act.intend({"session": A, "backend": "claude", "message_id": "m-lost", "message": "hello", "when": "idle"})
-    keeper(s).run_pass(T0)                                                    # a minute not yet passed: left alone
-    assert [p.key for p in s.store.intents_pending()] == ["wake:x"]
-    alive = keeper(s, gone=lambda session: False)
-    alive.run_pass(T0)
-    assert [p.key for p in s.store.intents_pending()] == ["wake:x"]           # no trace, but the session lives: kept
-    gone = keeper(s, gone=lambda session: session == A)
-    report = gone.run_pass(T0)
-    assert s.store.intents_pending() == [] and "released" in report["steps"]["intents"][0]
+    primary = [m for m in mails(s) if m["recipient"] == "role:primary" and "B0001" in (m["body"] or "")]
+    assert len(primary) == 1
 
 
 def test_the_watch_coverage_notice_goes_to_the_primary_once_per_change_a_covered_handover_sends_nothing_and_ack():
@@ -253,16 +242,18 @@ def test_the_watch_coverage_notice_goes_to_the_primary_once_per_change_a_covered
     clock.record_done(s.store, "watch", "check-in", next_at=T0 + 50 * M, now=T0)
     k = keeper(s)
     k.run_pass(T0 + M)
-    assert health.coverage(s.store)["revision"] == 1 and backend.sent == []   # first look, covering: nothing owed
+    assert health.coverage(s.store)["revision"] == 1 and not [m for m in mails(s)
+                                                              if m["recipient"] == "role:primary"]  # nothing owed
     s.hand_over("inbox", to=B, now=T0 + 2 * M)                              # a covered handover
     k.run_pass(T0 + 3 * M)
-    assert health.coverage(s.store)["revision"] == 1 and [m["session"] for m in backend.sent] == [A]
+    assert health.coverage(s.store)["revision"] == 1 and [m["recipient"] for m in mails(s)
+                                                          if m["kind"] == "notice"] == [f"session:{A}"]
     backend.busy.add(B)
     k.run_pass(T0 + 61 * M)                                                  # the check-in late: not covering
-    notices = [m for m in backend.sent if "WATCH COVERAGE NOTICE" in m["message"]]
-    assert len(notices) == 1 and notices[0]["session"] == P and "Revision 2;" in notices[0]["message"]
+    notices = [m for m in mails(s) if "WATCH COVERAGE NOTICE" in (m["body"] or "")]
+    assert len(notices) == 1 and notices[0]["recipient"] == "role:primary" and "Revision 2;" in notices[0]["body"]
     k.run_pass(T0 + 62 * M)
-    assert len([m for m in backend.sent if "WATCH COVERAGE NOTICE" in m["message"]]) == 1
+    assert len([m for m in mails(s) if "WATCH COVERAGE NOTICE" in (m["body"] or "")]) == 1
     with pytest.raises(health.clock.Refused):
         health.acknowledge(s, 2, session=A)
     assert health.acknowledge(s, 1, session=P)["acknowledged"] is False
@@ -981,32 +972,6 @@ def test_an_error_stop_of_a_program_dan_waits_on_rings_at_once_and_an_interrupt_
     (ring,) = rings
     assert (ring["kind"], ring["event"], ring["class"]) == (phase, verdict[0], verdict[2])
     assert policy.waited_on(s.store, PROG) is waited_on
-
-
-def test_keeper_real_ring_and_batch_log_writes_resolve_to_private_state_dir(tmp_path, monkeypatch):
-    """Attributable isolation proof (Desk-420 DR-005 item 2 / wall-clock pass 18): the real oc_inbox_agent.log_event
-    writer invoked via oc_inbox_agent.ring and engine.seats.batch._log lands its [ap:DEMO01] JSONL records in a private
-    destination both under conftest and when a helper runs without conftest isolation."""
-    import oc_inbox_agent as ia
-
-    # 1. Explicit private destination: both ring (in/urgent) and batch._log (composed/batched) land in private log.jsonl.
-    private_dir = tmp_path / "private-inbox"
-    a_conductor_after_a_peers_message(monkeypatch, T0, target=OC, ends=transcript(T0, INPUT_TOO_LARGE),
-                                      waited_on=True, state_dir=private_dir)
-    assert ia._dir(None) == private_dir
-    rows = [json.loads(line) for line in (private_dir / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-    events = [r["event"] for r in rows]
-    assert "in" in events and "urgent" in events
-    assert any(r.get("program") == PROG and r.get("at") == T0 + 91.0 for r in rows)
-
-    # 2. Simulated no-conftest call (ia.STATE_DIR pointing at the live default): helper still redirects off live state.
-    monkeypatch.setattr(ia, "STATE_DIR", _LIVE_INBOX_STATE_DIR)
-    a_conductor_after_a_peers_message(monkeypatch, T0, target=OC, ends=transcript(T0, INPUT_TOO_LARGE))
-    resolved = Path(ia._dir(None)).resolve()
-    assert resolved != _LIVE_INBOX_STATE_DIR
-    fallback_rows = [json.loads(line) for line in (resolved / "log.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [r["event"] for r in fallback_rows] == ["in", "held"]
-    assert fallback_rows[0]["program"] == PROG and fallback_rows[0]["at"] == T0 + 91.0
 
 
 def test_a_store_on_disk_shares_the_heartbeat_with_a_cli_reader(tmp_path):

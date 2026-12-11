@@ -53,6 +53,10 @@ def cli_world(tmp_path, monkeypatch):
     require_feature(Mail, "require_live", "P1/P3/P7 must gate migrated CLI senders with Mail.require_live")
     with mailbox(tmp_path, monkeypatch) as w:
         live(w)
+        # main's record kinds advance the listing counters in one meta transaction; a real store always carries
+        # meta.index, so the world builds it before any note writes its canonical meta_records row.
+        from engine.meta import index as _meta_index
+        _meta_index.ensure(w.store)
         w.seats.hand_over("primary", to=MANAGER, title="Manager-Session-111", now=T0 - 100, tell=False)
         w.seats.hand_over("inbox", to=INBOX, now=T0 - 90, tell=False)
         monkeypatch.setattr(engine_meta, "Meta", lambda *args, **kwargs: w.facts)

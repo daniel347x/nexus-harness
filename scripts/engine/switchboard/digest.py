@@ -1,16 +1,19 @@
-"""The digest (spec [ap:VXED27] §17, P16), retired by P4.
+"""The digest, retired: its ``sb_digest`` table is dropped by W2-C P3.
 
 What a caller learns:
 
-- ``add(store, program, text, *, held=False, now=None, key=None)``: a no-op returning 0; the digest queues no line.
+- ``add(store, program, text, *, held=False, now=None, key=None)``: a no-op returning 0; nothing is queued here any
+  more. The live queue is the mailbox: a ``kind='note'`` ``msg_messages`` row, delivered with the program's next
+  message (``Switchboard._queue_note`` writes those).
+- ``queued(store, program=None)``: read-only pending ``kind='note'`` Mail rows, shaped like the old digest rows, or
+  ``[]`` when the mailbox table is not there yet.
 - ``attach(session, message, *, program=None, stamp=None) → (message, nothing)``: the message goes unchanged; a
-  Manager's ``stamp`` still suspends the program's armed commitments (the one write the digest keeps). ``prepare``
-  returns ``{"message": message, "digest_ids": []}`` and ``take`` marks nothing, so the Door's injected hook,
-  ``oc_steer.run`` and ``oc_launch`` keep their call shape and add nothing.
-- ``queued(store, program=None)`` and ``block(rows, program)`` stay read-safe over ``sb_digest`` so W2-C can drop the
-  table cleanly; nothing writes or consumes a digest line on a send path any more.
+  Manager's ``stamp`` still suspends the program's armed commitments (the one write it keeps). ``prepare`` returns
+  ``{"message": message, "digest_ids": []}`` and ``take`` marks nothing, so ``oc_steer``, ``oc_launch`` and the
+  return lanes keep their call shape and add nothing.
 
-What it hides: ``sb_digest`` and the taken mark, both retired; W2-C owns the drop.
+What it hides: nothing writes or consumes a digest line on a send path any more; the class and module functions stay
+as shape-compatible no-ops for callers outside the engine that still import them.
 """
 from __future__ import annotations
 
@@ -18,22 +21,10 @@ import time
 
 from ..store import Store
 
-SCHEMA_NAME = "sb.digest"
-SCHEMA = (
-    ("CREATE TABLE sb_digest(id INTEGER PRIMARY KEY AUTOINCREMENT, program TEXT NOT NULL, at REAL NOT NULL, "
-     "text TEXT NOT NULL, held INTEGER NOT NULL DEFAULT 0, taken_key TEXT, taken_at REAL)",
-     "CREATE INDEX sb_digest_open ON sb_digest(program) WHERE taken_key IS NULL"),
-    ("ALTER TABLE sb_digest ADD COLUMN source_key TEXT",
-     "CREATE UNIQUE INDEX sb_digest_source_key ON sb_digest(source_key) WHERE source_key IS NOT NULL"),
-)
 HEADER = "From the Switchboard, not Dan · since you last looked:"
 HELD = "While nobody was here:"
 MAX_LINES = 20
 TAKEN_ON = ("delivered", "pending")
-
-
-def ensure(store: Store) -> None:
-    store.schema(SCHEMA_NAME, SCHEMA)
 
 
 def _core(handle) -> str | None:
@@ -48,17 +39,30 @@ def _ap(value) -> str | None:
     return f"[ap:{core}]" if core else None
 
 
+def _has_mailbox(store) -> bool:
+    """Whether the store already carries the mailbox's message table (an unreadable store has none)."""
+    if store is None:
+        return False
+    try:
+        return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
+    except Exception:  # noqa: BLE001 — an unreadable store queues nothing, as the old digest did
+        return False
+
+
 def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None,
         key: str | None = None) -> int:
-    """Retired writer (P4): the digest queues nothing any more; kept as its callers' no-op returning 0 until W2-C
-    drops ``sb_digest``."""
+    """Retired writer: nothing is queued here any more; ``Switchboard._queue_note`` writes the live Mail note."""
     return 0
 
 
 def queued(store: Store, program: str | None = None) -> list[dict]:
-    ensure(store)
-    rows = store.read("SELECT * FROM sb_digest WHERE taken_key IS NULL ORDER BY at, id")
-    return [dict(r) for r in rows if program is None or _core(r["program"]) == _core(program)]
+    """The program's pending notes from the mailbox, shaped like the old digest rows (``[]`` before the mailbox)."""
+    if not _has_mailbox(store):
+        return []
+    rows = store.read("SELECT id, program, created_at AS at, body AS text, key AS source_key, 0 AS held "
+                      "FROM msg_messages WHERE kind='note' AND state='pending' ORDER BY created_at, id")
+    core = _core(program)
+    return [dict(r) for r in rows if not core or _core(r["program"]) == core]
 
 
 def block(rows: list[dict], program: str) -> str:
@@ -77,15 +81,6 @@ def block(rows: list[dict], program: str) -> str:
     return "\n".join(out)
 
 
-def _insert(message: str, text: str) -> str:
-    """The digest inside the message, before its label's closing tail (so the label grammar still reads it)."""
-    import oc_steer
-    tail = oc_steer.LABEL_TAIL.search(message or "")
-    if tail is None:
-        return f"{message.rstrip()}\n\n{text}"
-    return f"{message[:tail.start()].rstrip()}\n\n{text}\n\n{message[tail.start():]}"
-
-
 def _nothing(state, key=None) -> int:
     return 0
 
@@ -94,10 +89,10 @@ def _nothing(state, key=None) -> int:
 #   id=engine-sb@Digest,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The digest, W2-A's sb_digest writer, retired by P4: attach(session, message, program=None, stamp=None) returns the message unchanged with a no-op taker (a Manager's stamp still suspends the program's armed commitments, the one write it keeps, each suspension line queued as a with_next Mail note when the injected mailbox is live); prepare returns {"message": message, "digest_ids": []}; take marks nothing. queued/block stay read-safe so W2-C can drop sb_digest cleanly; nothing here queues, reads or consumes a digest line on a send path any more.,
+#   comment=The digest, W2-A's sb_digest writer, fully retired at W2-C P3 (and its sb_digest table dropped): attach(session, message, program=None, stamp=None) returns the message unchanged with a no-op taker (a Manager's stamp still suspends the program's armed commitments, the one write it keeps, each suspension line queued as a with_next Mail note when the injected mailbox is live); prepare returns {"message": message, "digest_ids": []}; take marks nothing; add queues nothing. queued and block stay read-safe over the mailbox's pending notes so out-of-engine callers keep their call shape; no path here writes, reads or consumes a digest line of its own.,
 # ]
 class Digest:
-    """The digest on one store; P4 retires its writes (``add``/``prepare``/``take`` are no-ops)."""
+    """The digest on one store; W2-C P3 retires its writes (``add``/``prepare``/``take`` are no-ops)."""
 
     def __init__(self, store: Store, meta=None, mail=None):
         self.store = store
@@ -105,17 +100,17 @@ class Digest:
         self.mail = mail               # injected by Switchboard.mail (Guard 2: never imported here); None = no send
 
     def attach(self, session: str, message: str, *, program: str | None = None, stamp=None):
-        """The digest is retired (P4): the message goes unchanged and the taker marks nothing."""
+        """The digest is retired: the message goes unchanged and the taker marks nothing."""
         if stamp is not None:
             self._suspend(session, program, stamp)
         return message, _nothing
 
     def prepare(self, session: str, message: str, *, program: str | None = None) -> dict:
-        """The retired snapshot half (contract [ap:YTGG90] §6.7): the message unchanged and no digest ids."""
+        """The retired snapshot half: the message unchanged and no digest ids."""
         return {"message": message, "digest_ids": []}
 
     def take(self, digest_ids, state, key) -> int:
-        """The digest is retired (P4): nothing is marked taken."""
+        """The digest is retired: nothing is marked taken."""
         return 0
 
     def _suspend(self, session: str, program: str | None, stamp) -> None:
@@ -161,19 +156,18 @@ class Digest:
 
 def attach(session: str, message: str, *, program: str | None = None, stamp=None):
     """The digest on the live store, for callers outside the engine (``oc_steer``, ``oc_launch``): never a reason a
-    message is not sent (an unreadable store attaches nothing), nor a send fails after the fact (its ``taken`` is
-    quiet: lines it could not mark stay queued for the next message). ``stamp``: the message's send stamp (a Manager's
-    word suspends the program's armed commitments, the line on this message)."""
+    message is not sent (an unreadable store attaches nothing), nor a send fails after the fact. ``stamp``: the
+    message's send stamp (a Manager's word suspends the program's armed commitments)."""
     try:
         from ..meta import Meta
         store = Store.open()
         message, taken = Digest(store, Meta(store)).attach(session, message, program=program, stamp=stamp)
-    except Exception:  # noqa: BLE001 — the digest waits for the next message; the message goes as it is
+    except Exception:  # noqa: BLE001 — the message goes as it is
         return message, _nothing
 
     def quiet(state, key=None) -> int:
         try:
             return taken(state, key)
-        except Exception:  # noqa: BLE001 — still queued: the next message to the Conductor carries them
+        except Exception:  # noqa: BLE001 — still quiet
             return 0
     return message, quiet

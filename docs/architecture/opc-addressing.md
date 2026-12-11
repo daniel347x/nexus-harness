@@ -45,9 +45,10 @@ flowchart TD
         RES["Seats.resolve(address, meta=..., fresh=..., index_only=..., fallback_program=...) -> Resolved<br/>Real ResolveStatus Enum (default UNRESOLVED; LIVE iff session is not None)<br/>1. manager -> role inbox/primary (delivery gated by policy.py)<br/>2. role:R / bare role -> Seats.holder(R)<br/>3. strip session: prefix -> tenure_of(page/session) -> standing holder + .redirect<br/>4. program:[ap:P] / conductor:[ap:P] -> Meta.program(fresh/index_only) acting_conductor (3 backends, newest only)<br/>5. socket:[ap:S] -> Meta.socket(fresh/index_only, fresh overlaid onto indexed rows so ended/tombstoned B never revives A):<br/>any silent backend -> UNKNOWN (subset never routes to potentially superseded A); conflicting programs -> CONFLICT;<br/>newest session ONLY -> LIVE / UNKNOWN / ended fallback to program Conductor<br/>6. session:ID / bare id -> Meta.session(fresh/index_only): socket set -> delegate to Step 5;<br/>program set + unreadable registry/UNKNOWN -> UNKNOWN (never falls through to LIVE sid);<br/>Conductor (current or retired) -> Step 4 canonicalized to program:[ap:P];<br/>socketless non-Conductor ended -> program Conductor (or fallback_program); live standalone -> session:ID"]
     end
 
-    subgraph DEL["Policy Gate & Once-Only Delivery"]
-        POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only);<br/>Seats.deliver continues refusing literal manager"]
-        DOOR["engine/door.py (Door.send / receipt / settle)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-B exact A4 remainder: address.deliver's two sends + the retained non-message actions.wake (actions.py:161),<br/>and Seats.deliver DEFINED with zero callers; deleting either is W2-C, not W2-B"]
+    subgraph DEL["Policy Gate & the Mail Custody Edge"]
+        POL["engine/seats/policy.py (config/delivery.toml)<br/>gates manager ingress (at once / batch / log only)"]
+        MAILC["engine.msg.Mail + MailWorker<br/>one durable msg_messages row per send, require_live (exit 75 pre-flip)<br/>MailWorker is the only native sender; Door.send_prepared / Door.look"]
+        DOOR["engine/door.py (send_prepared / look / receipt)<br/>+ runtime gates (claude_gate, agy_gate, OpenCode)<br/>3-backend exact receipts & handover re-delivery.<br/>W2-C: Door.send survives ONLY for the retained sb: wake act (actions.py:161, settled by Switchboard.settle);<br/>Door.settle, guard=, Seats.deliver and address.deliver/elsewhere are deleted"]
     end
 
     M_LINE --> ASK
@@ -64,8 +65,9 @@ flowchart TD
     DOCK -.->|"future consumer"| RES
     ROOM --> RES
 
-    RES -->|"manager ingress"| POL --> DOOR
-    RES -->|"role / program / socket / live session"| DOOR
+    RES -->|"manager ingress"| POL --> MAILC
+    RES -->|"role / program / socket / live session"| MAILC
+    MAILC --> DOOR
 ```
 
 ### W2-B batch reply separation & live-producer Mail cutover (fail-closed until W2-C)
@@ -217,7 +219,7 @@ flowchart LR
 | `oc_view_answer.read_conversation` hard `AnswerError("unavailable")` Antigravity stub & `oc_view_run._members_now` 2-backend split (U06-L5) | `oc_claude_view.agy_messages` (wrapping real errors) & 3-backend `oc_agy.select` + `_agy_card_status` |
 | 2-backend (`cc-` else OpenCode) message routing in `oc_claude_view.conversation`, `oc_view_story._native_messages` / `_round_lead_in`, `oc_view.history` / `run_selected` (`rc=0` on failed `--sid`), `oc_view_reports.report_messages`, `oc_peek._after_steer`, and `oc_search.messages` (U06-L5) | Shared `oc_agy` + `oc_claude_view` stored `events` v2 adapter (`antigravity:` History keying, lazy `tool_step`, honest non-zero `--sid` errors); `oc_common.resolve_session_id` refusal kept for OpenCode-only callers |
 | `oc_agy.info` silent `(SeatError, OSError)` swallow on `--tail > 0` (U06-L5) | `turn_reply` + backward-paged `events_tail_until` wake-up/fallback with explicit `(tail unavailable: <reason>)` |
-| W2-B's queue, ledger and delivery owners: `DeliverySeam` (+ `engine/desk/delivery.py`), `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery`, `oc_steer.claude_queue`/`agy_queue`/`dispatch_hook`/`resolve_conductor`, `oc_ask.ask_dir`/`ledger_save`/`send_claude`/`send_agy`/`send_opencode`/`busy_refusal`, `Switchboard._deferred_wakes`, the `Digest` writers, `oc_switchboard._claims_authority`, `doorbells/*.json`, `desk-wakes/*.sh`, `seats.batch._held_until`/`relay_retry_at`/`_relay_one`, `oc_inbox_agent.relay_send`, `oc_strands.Ledger`/`OpenCode.send` | one durable `msg_messages` row per send (`Mail.send` behind `Mail.require_live()`), `MailWorker` as the only native sender, `sb_watches` for doorbell waits and Switchboard wakes, `engine.desk.mirror_mail` + `batch.on_mail_returned` for the Desk and Seats mirrors, `msg_records` for a question's Q&A, and the 7-pair `OUTBOX_WRITES` outbox — all fail-closed behind `msg_counters.cutover_state` until W2-C |
+| W2-B's queue, ledger and delivery owners: `DeliverySeam` (+ `engine/desk/delivery.py`), `oc_desk.cmd_deliver`, `Desk.resolve_legacy_delivery`, `oc_steer.claude_queue`/`agy_queue`/`dispatch_hook`/`resolve_conductor`, `oc_ask.ask_dir`/`ledger_save`/`send_claude`/`send_agy`/`send_opencode`/`busy_refusal`, `Switchboard._deferred_wakes`, the `Digest` writers, `oc_switchboard._claims_authority`, `doorbells/*.json`, `desk-wakes/*.sh`, `seats.batch._held_until`/`relay_retry_at`/`_relay_one`, `oc_inbox_agent.relay_send`, `oc_strands.Ledger`/`OpenCode.send`; **W2-C then deletes the A4 remainder** (`Seats.deliver`, `address.deliver`, `address.elsewhere`, the four-file `OnceCancelled`/`guard=` chain, `Door.settle`, `sb_digest` SQL, `engine/desk/migrate.py`) | one durable `msg_messages` row per send (`Mail.send` behind `Mail.require_live()`), `MailWorker` as the only native sender, `sb_watches` for doorbell waits and Switchboard wakes, `engine.desk.mirror_mail` + `batch.on_mail_returned` for the Desk and Seats mirrors, `msg_records` for a question's Q&A, and the 7-pair `OUTBOX_WRITES` outbox — fail-closed behind `msg_counters.cutover_state` until the W2-C atomic flip to `(1,'live')` |
 
 ---
 

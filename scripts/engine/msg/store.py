@@ -57,7 +57,7 @@ from ..store import (
     Tx,
     WriteRefused,
 )
-from .schema import MSG_SCHEMA
+from .schema import MESSAGE_VERSION_ALTER_SQL, MSG_SCHEMA
 from .vocab import (
     RECORD_ROLES,
     InvalidEnvelope,
@@ -202,7 +202,7 @@ def _should_return_unlive(resolved: address.Resolved) -> bool:
 #   id=msg@Mail,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
+#   comment=The durable mailbox core over one Store: canonical recipients and closed envelopes in Mail.send, first-settlement-wins answers, reviewed resolution, an atomic settlement in a literal "msg"/("msg","seats")/("msg","desk") outbox declaration with its declared mirror, Mail.ensure's three additive steps plus its guarded PRAGMA table_info heal of msg_attempts.message_version (so a 27e744d4 store gains the column and a 1e3890ce store gains msg_counters, with no duplicate column and no overwritten cutover counter, and a read-only store writes nothing), the fail-closed cutover gate (cutover_status/is_live/require_live over msg_counters), Mail.cutover_in_progress (a W2-C import still active before the atomic live flip) fencing Mail.step with zero writes and zero launches, the bounded Mail.step keeper pass (dead custody, due pending rows returned through Mail.settle when their address is gone — landed, sealed, a missing programme, a standalone ended session or socket — while an existing programme with no live holder waits, 15-minute overdue notices, finite handover wrap scan with definite carry and notice-only rearm, detached worker launches, zero native I/O) and stepped retention that keeps key tombstones; every entry point that resolves an address inside a "msg" transaction first applies the Seats read-path schemas (tenures, queue, clock) outside it, so a fresh store never attempts a widening seats write mid-transaction.,
 # ]
 class Mail:
     """The mailbox over one engine store: every message, attempt, record and handover review lives in it."""
@@ -228,8 +228,21 @@ class Mail:
 
     @classmethod
     def ensure(cls, store: Store) -> int:
-        """Apply the mailbox schema (module ``"msg"``) and return its version."""
-        return store.schema("msg", MSG_SCHEMA)
+        """Apply the mailbox schema (module ``"msg"``) and heal ``msg_attempts.message_version`` on either v2 lineage.
+
+        A ``27e744d4`` store recorded the ``msg_counters`` step in step 2's slot, so its version says 3 while the
+        ``message_version`` column is missing: the guarded ``PRAGMA table_info`` check adds exactly that column, inside
+        one ``"msg"`` transaction, and never runs on a store that already carries it (a ``1e3890ce`` store, a fresh
+        store, or a healed one). A read-only ``Store.reader()`` writes nothing."""
+        version = store.schema("msg", MSG_SCHEMA)
+        if not getattr(store, "read_only", False):
+            cols = {str(r["name"]) for r in store.read("PRAGMA table_info(msg_attempts)")}
+            if "message_version" not in cols:
+                with store.write("msg") as tx:
+                    cols_tx = {str(r["name"]) for r in tx.execute("PRAGMA table_info(msg_attempts)").fetchall()}
+                    if "message_version" not in cols_tx:
+                        tx.execute(MESSAGE_VERSION_ALTER_SQL)
+        return version
 
     # ------------------------------------------------------------------ the cutover gate
 
@@ -691,15 +704,35 @@ class Mail:
 
     # ------------------------------------------------------------------ keeper pass
 
+    def cutover_in_progress(self) -> bool:
+        """Whether a W2-C cutover import is active or interrupted before the atomic live flip.
+
+        Fresh stores (no cutover_phase row) and live stores (cutover_state=(1,'live')) return False."""
+        try:
+            rows = self.store.read(
+                "SELECT key, value, text_value FROM msg_counters WHERE key IN ('cutover_state', 'cutover_phase')")
+        except sqlite3.OperationalError:
+            return False
+        by_key = {str(r["key"]): (int(r["value"]), str(r["text_value"] or "")) for r in rows}
+        if by_key.get("cutover_state") == (1, "live"):
+            return False
+        phase = by_key.get("cutover_phase")
+        if phase is None:
+            return False
+        return phase[0] not in (0, 4) or phase[1] not in ("pre_cutover", "live")
+
     # @beacon[
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=The keeper's bounded mailbox pass with zero native I/O: classify dead sending custody (abandoned before the write mark, uncertain after), select due pending rows through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for and settle every return-bound pending row — landed, sealed, a programme no source has (NO_ROW), a standalone ended or vanished session/socket — through Mail.settle in its declared mirror transaction while an existing unheld programme waits as no_live_holder, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
+    #   comment=The keeper's bounded mailbox pass with zero native I/O: a W2-C cutover import in progress (an interrupted phase before the atomic live flip) fences the whole pass with zero writes and zero launches, otherwise it classifies dead sending custody (abandoned before the write mark, uncertain after), select due pending rows (when='now' ahead of 'idle') through a numeric (cursor, H] wrap cursor that advances only on a full page below H and resets both hints to (0, 0) on an empty, short or exhausted page exactly as the Phase 4 scan does, so a quiet pass never leaves a high frozen below a message sent later and every due row is eventually reached, maintain waiting_for and settle every return-bound pending row — landed, sealed, a programme no source has (NO_ROW), a standalone ended or vanished session/socket — through Mail.settle in its declared mirror transaction while an existing unheld programme waits as no_live_holder, surface manager/Dan when='now' rows pending past 900 s once (rows that already carry their notice excluded in SQL), apply the Seats read-path schemas outside every transaction then run the finite (cursor, H] handover wrap scan (consumed resolution, definite carry on non-consumption plus a non-open predecessor and valid source, otherwise a keyed presentation with proved-unadmitted rearm), then launch only detached runtime workers: due looks only for active non-held attempts, each runtime launched independently so one failure never blocks another.,
     # ]
     def step(self, now: float | None = None, *, world: dict | None = None) -> dict:
         """One bounded keeper pass (ZERO native I/O); returns what it classified, noticed, scanned and launched."""
         ts = float(self.clock()) if now is None else float(now)
+        if self.cutover_in_progress():
+            return {"dead_classified": 0, "overdue_notices": 0, "handover_scanned": 0,
+                    "launched": [], "fenced": "cutover_in_progress"}
         dead_classified = 0
         overdue_notices = 0
         handover_scanned = 0
@@ -920,6 +953,15 @@ class Mail:
                     "resolved_by='engine', version=version+1 WHERE message=? AND state='open'", (ts, mid))
                 tx.event("mail.handover_resolved", at=ts, program=message["program"], subject=f"M-{mid}",
                          module="msg", resolution="consumed")
+            return
+        # A settled review is never presented again: a later owner change re-keys the notice
+        # (inherit:M-...:<tenure>:<session>), so without this guard every resolved review re-pages each new holder.
+        if obligation is not None and obligation["state"] != "open":
+            return
+        # Inherited pre-cutover rows (legacy=1) carry no delivered_scope/tenure and an unknowable consumption, so the
+        # holder comparison below always fails for them: they get no per-row review, carry or Manager page. Any review
+        # already open for them stays listed by `oc.sh room mail inherited` for a bulk disposition.
+        if int(message["legacy"] or 0) == 1:
             return
         logical_scope = message["recipient"]
         owner_scope, owner_tenure, owner_session = self._holder_tuple(message)

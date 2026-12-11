@@ -10,8 +10,11 @@ Acceptance checks from P3 [ap:Y1I5DT] rev 2.6 §6:
 - test_a_row_made_busy_between_steps_is_kept
 - test_scan_restarts_at_its_end_not_on_the_clock
 
-Plus checks for the age indexes, EXPLAIN QUERY PLAN (no table scan, no temp B-tree),
-and Meta's stepped kinds-and-carriers writes (ruling [ap:MJHIQZ]).
+Plus test_retention_queries_use_age_indexes_without_scan_or_temp_btree (the age indexes and
+EXPLAIN QUERY PLAN: no table scan, no temp B-tree) across the 4 surviving retention tables
+(`meta_sessions`, `engine_once`, `engine_events`, `seats_recoveries`);
+test_null_busy_rows_cannot_evade_retention (decision [ap:LHDD5Z] Fix 2); and
+test_meta_kinds_and_carriers_stepped_writes_reuse_one_snapshot_and_drop_map (ruling [ap:MJHIQZ]).
 """
 from __future__ import annotations
 
@@ -22,7 +25,7 @@ import pytest
 
 from engine.keeper import HOUSEKEEPING_EVERY, JOURNAL_DAYS, Keeper
 from engine.meta import index as meta_index, records as meta_records
-from engine.seats import KEEP_DAYS, Seats, address, policy, queue, recover
+from engine.seats import KEEP_DAYS, Seats, policy, queue, recover
 from engine.store import FILE_NAME, Store
 from engine.switchboard import watches as sb_watches
 from test_engine_keeper import T0, keeper, memory_feeds
@@ -63,18 +66,6 @@ def _seed_programs(store: Store, rows: list[tuple[str, str]]) -> None:
     with store.write("meta") as tx:
         tx.executemany(
             "INSERT INTO meta_programs(handle, status) VALUES (?,?)",
-            rows,
-        )
-
-
-def _seed_deliveries(store: Store, count: int, *, created_at: float, state: str = "delivered",
-                     prefix: str = "d", step: float = 0.0) -> None:
-    address.ensure(store)
-    with store.write("seats") as tx:
-        rows = [(f"{prefix}:{i:06d}", "role:inbox", "at once", "hi", created_at + i * step, state)
-                for i in range(count)]
-        tx.executemany(
-            "INSERT INTO seats_deliveries(key, address, class, text, created_at, state) VALUES (?,?,?,?,?,?)",
             rows,
         )
 
@@ -154,16 +145,7 @@ def test_each_step_deletes_at_most_500_of_2000_examined():
     assert e3.deleted == 200 and e3.examined == 200 and e3.exhausted
     assert s.store.read("SELECT COUNT(*) FROM engine_events")[0][0] == 0
 
-    # 5. seats_deliveries: 1,600 'sending' + 600 'delivered' -> step 1 deletes 400 of 2,000, step 2 deletes 200
-    _seed_deliveries(s.store, 1600, created_at=old10, state="sending", prefix="send", step=1.0)
-    _seed_deliveries(s.store, 600, created_at=old10 + 1600, state="delivered", prefix="done", step=1.0)
-    d1 = s.prune_deliveries_step(T0)
-    assert d1.examined == 2000 and d1.deleted == 400 and not d1.exhausted
-    d2 = s.prune_deliveries_step(T0, after=d1.cursor)
-    assert d2.examined == 200 and d2.deleted == 200 and d2.exhausted
-    assert s.store.read("SELECT COUNT(*) FROM seats_deliveries")[0][0] == 1600
-
-    # 6. seats_recoveries: 650 old rows -> 500 then 150
+    # 5. seats_recoveries: 650 old rows -> 500 then 150
     _seed_recoveries(s.store, 650, at=old10, step=1.0)
     r1 = s.prune_recoveries_step(T0)
     assert r1.deleted == 500 and r1.examined == 500 and not r1.exhausted
@@ -171,12 +153,11 @@ def test_each_step_deletes_at_most_500_of_2000_examined():
     assert r2.deleted == 150 and r2.examined == 150 and r2.exhausted
     assert s.store.read("SELECT COUNT(*) FROM seats_recoveries")[0][0] == 0
 
-    # 7. Age indexes exist idempotently on the store
+    # 6. Age indexes exist idempotently on the store
     idxs = _age_indexes(s.store)
     assert "engine_once_outcome_at" in idxs
     assert "engine_events_at" in idxs
     assert "meta_sessions_age" in idxs
-    assert "seats_deliveries_created_at" in idxs
     assert "seats_recoveries_at" in idxs
 
 
@@ -185,17 +166,14 @@ def test_one_step_per_pass_resuming_from_its_key():
     s, _ = wired()
     k = keeper(s)
     old40 = T0 - 40 * DAY
-    old10 = T0 - 10 * DAY
 
     _seed_events(s.store, 1250, at=old40, step=1.0)
     _seed_sessions(s.store, [(f"s-{i:04d}", old40 + i, old40 + i, 0, None) for i in range(700)])
-    _seed_deliveries(s.store, 650, created_at=old10, state="delivered", step=1.0)
 
     def remaining():
         return (
             s.store.read("SELECT COUNT(*) FROM engine_events")[0][0],
             s.store.read("SELECT COUNT(*) FROM meta_sessions")[0][0],
-            s.store.read("SELECT COUNT(*) FROM seats_deliveries")[0][0],
         )
 
     prev = remaining()
@@ -212,9 +190,9 @@ def test_one_step_per_pass_resuming_from_its_key():
             per_pass_drops.append(deltas)
         prev = cur
 
-    # Exact batch sizes: events 500+500+250, sessions 500+200, deliveries 500+150
-    assert remaining() == (0, 0, 0)
-    assert sorted(sum(d) for d in per_pass_drops) == [150, 200, 250, 500, 500, 500, 500]
+    # Exact batch sizes: events 500+500+250, sessions 500+200
+    assert remaining() == (0, 0)
+    assert sorted(sum(d) for d in per_pass_drops) == [200, 250, 500, 500, 500]
 
 
 @pytest.mark.exclusive
@@ -290,7 +268,7 @@ def test_foreground_write_waits_one_batch(tmp_path):
 
 
 def test_kept_rows_unchanged():
-    """The surviving rows across all 5 stepped retention tables match the original whole-range DELETE rules exactly."""
+    """The surviving rows across all 4 stepped retention tables match the original whole-range DELETE rules exactly."""
     old40 = T0 - 40 * DAY
     old30 = T0 - 30 * DAY
     old10 = T0 - 10 * DAY
@@ -299,7 +277,6 @@ def test_kept_rows_unchanged():
 
     def populate(store: Store) -> None:
         meta_index.ensure(store)
-        address.ensure(store)
         recover.ensure(store)
         # engine_once: settled old (del), settled == cutoff (keep), settled fresh (keep),
         # unsettled old with NULL outcome_at (keep), unsettled old with non-NULL outcome_at (keep)
@@ -351,18 +328,7 @@ def test_kept_rows_unchanged():
             ("s:eq_cutoff", old30, old30, 0, None),          # == cutoff -> kept!
             ("s:fresh_created", fresh, None, 0, None),
         ])
-        # seats_deliveries
         with store.write("seats") as tx:
-            tx.executemany(
-                "INSERT INTO seats_deliveries(key, address, class, text, created_at, state) VALUES (?,?,?,?,?,?)",
-                [
-                    ("d:del1", "role:inbox", "at once", "a", old10, "delivered"),
-                    ("d:del2", "role:inbox", "at once", "b", old7 - 1, "failed"),
-                    ("d:sending", "role:inbox", "at once", "c", old10, "sending"),
-                    ("d:eq", "role:inbox", "at once", "d", old7, "delivered"),
-                    ("d:fresh", "role:inbox", "at once", "e", fresh, "delivered"),
-                ],
-            )
             # seats_recoveries
             tx.executemany(
                 "INSERT INTO seats_recoveries(role, at, tenure, outcome) VALUES (?,?,?,?)",
@@ -387,7 +353,6 @@ def test_kept_rows_unchanged():
             (old30,),
         )
     with s_ref.store.write("seats") as tx:
-        tx.execute("DELETE FROM seats_deliveries WHERE created_at < ? AND state <> 'sending'", (old7,))
         tx.execute("DELETE FROM seats_recoveries WHERE at < ?", (old7,))
 
     # Store B: stepped retention through Keeper passes at the same cutoff clock T0
@@ -402,7 +367,6 @@ def test_kept_rows_unchanged():
             "engine_once": sorted(r["key"] for r in store.read("SELECT key FROM engine_once")),
             "engine_events": sorted(r["body"] for r in store.read("SELECT body FROM engine_events")),
             "meta_sessions": sorted(r["id"] for r in store.read("SELECT id FROM meta_sessions")),
-            "seats_deliveries": sorted(r["key"] for r in store.read("SELECT key FROM seats_deliveries")),
             "seats_recoveries": sorted(r["tenure"] for r in store.read("SELECT tenure FROM seats_recoveries")),
         }
 
@@ -412,7 +376,6 @@ def test_kept_rows_unchanged():
     assert got["engine_once"] == ["o:eq", "o:fresh", "o:pend_null", "o:pend_ts"]
     assert got["meta_sessions"] == ["s:busy", "s:eq_cutoff", "s:fresh_created",
                                     "s:fresh_recency", "s:halted_prog", "s:running_prog"]
-    assert got["seats_deliveries"] == ["d:eq", "d:fresh", "d:sending"]
     assert got["seats_recoveries"] == [3, 4]
 
 
@@ -490,7 +453,6 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
     orig_sb_hk = k.switchboard.housekeeping
     orig_meta_hist = k.meta.housekeeping_history
     orig_meta_kinds = k.meta.housekeeping_kinds_step
-    orig_del = s.prune_deliveries_step
     orig_rec = s.prune_recoveries_step
     orig_once = k._prune_once_step
     orig_events = k._prune_events_step
@@ -502,7 +464,6 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
     monkeypatch.setattr(k.switchboard, "housekeeping", lambda now=None: current.append("switchboard") or orig_sb_hk(now))
     monkeypatch.setattr(k.meta, "housekeeping_history", lambda now=None: current.append("meta:history") or orig_meta_hist(now))
     monkeypatch.setattr(k.meta, "housekeeping_kinds_step", lambda now=None: current.append("meta:kinds") or orig_meta_kinds(now))
-    monkeypatch.setattr(s, "prune_deliveries_step", lambda *a, **kw: current.append("seats:deliveries") or orig_del(*a, **kw))
     monkeypatch.setattr(s, "prune_recoveries_step", lambda *a, **kw: current.append("seats:recoveries") or orig_rec(*a, **kw))
     monkeypatch.setattr(k, "_prune_once_step", lambda *a, **kw: current.append("engine:once") or orig_once(*a, **kw))
     monkeypatch.setattr(k, "_prune_events_step", lambda *a, **kw: current.append("engine:events") or orig_events(*a, **kw))
@@ -517,7 +478,7 @@ def test_hourly_pieces_run_one_a_pass(monkeypatch):
 
     ran = [p[0] for p in per_pass if p]
     for expected in ("queue:inbox", "queue:watch", "policy", "offers", "switchboard", "meta:history", "meta:kinds",
-                     "seats:deliveries", "seats:recoveries", "meta:sessions", "engine:once", "engine:events"):
+                     "seats:recoveries", "meta:sessions", "engine:once", "engine:events"):
         assert expected in ran, f"hourly piece {expected!r} never ran: {ran}"
 
     # After all quiet pieces finish their first hour, subsequent passes inside the hour run nothing
@@ -563,19 +524,9 @@ def test_equal_ages_keep_one_order_by_rowid():
     assert e2.deleted == 250 and e2.exhausted and e2.cursor is None
     assert s.store.read("SELECT COUNT(*) FROM engine_events")[0][0] == 0
 
-    # 3. seats_deliveries with 650 equal-age rows
-    same_del = T0 - 10 * DAY
-    _seed_deliveries(s.store, 650, created_at=same_del, state="delivered", step=0.0)
-    del_ids = [r["id"] for r in s.store.read("SELECT id FROM seats_deliveries ORDER BY id")]
-    d1 = s.prune_deliveries_step(T0)
-    assert d1.deleted == 500 and d1.cursor == (same_del, del_ids[499])
-    assert [r["id"] for r in s.store.read("SELECT id FROM seats_deliveries ORDER BY id")] == del_ids[500:]
-    d2 = s.prune_deliveries_step(T0, after=d1.cursor)
-    assert d2.deleted == 150 and d2.exhausted and d2.cursor is None
-
 
 def test_a_row_made_busy_between_steps_is_kept():
-    """Eligibility conditions (busy, live program, settled, state <> 'sending') are evaluated
+    """Eligibility conditions (busy, live program, settled) are evaluated
     inside the deleting transaction, so a row that becomes ineligible between steps is kept."""
     s, _ = wired()
     k = keeper(s)
@@ -603,17 +554,7 @@ def test_a_row_made_busy_between_steps_is_kept():
     surviving = sorted(r["id"] for r in s.store.read("SELECT id FROM meta_sessions"))
     assert surviving == ["s-0550", "s-0560", "s-0570"]
 
-    # 2. seats_deliveries: row flips to 'sending' between step 1 and step 2 -> kept
-    _seed_deliveries(s.store, 600, created_at=old10, state="delivered", step=1.0)
-    d1 = s.prune_deliveries_step(T0)
-    assert d1.deleted == 500 and not d1.exhausted
-    with s.store.write("seats") as tx:
-        tx.execute("UPDATE seats_deliveries SET state='sending' WHERE key='d:000550'")
-    d2 = s.prune_deliveries_step(T0, after=d1.cursor)
-    assert d2.deleted == 99 and d2.exhausted
-    assert [r["key"] for r in s.store.read("SELECT key FROM seats_deliveries")] == ["d:000550"]
-
-    # 3. engine_once: row becomes unsettled (outcome=NULL) between step 1 and step 2 -> kept
+    # 2. engine_once: row becomes unsettled (outcome=NULL) between step 1 and step 2 -> kept
     _seed_once(s.store, 600, outcome_at=old10, outcome="delivered", step=1.0)
     o1 = k._prune_once_step(T0, None)
     assert o1.deleted == 500 and not o1.exhausted
@@ -693,6 +634,7 @@ def test_meta_kinds_and_carriers_stepped_writes_reuse_one_snapshot_and_drop_map(
 
     monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
     s, _ = wired()
+    meta_index.ensure(s.store)   # main's record kinds advance the listing counters, so the index schema exists in a real store
     # 620 AP-bearing nodes -> exceeds 500-row step on both inserts and carrier reconciliation
     nodes = [{"id": f"node-{i:04d}", "name": f"[ap:RK{i:04d}] Page {i}"} for i in range(620)]
     reads = []
@@ -732,17 +674,15 @@ def test_meta_kinds_and_carriers_stepped_writes_reuse_one_snapshot_and_drop_map(
 
 
 def test_retention_queries_use_age_indexes_without_scan_or_temp_btree():
-    """EXPLAIN QUERY PLAN confirms all 5 retention tables seek their age index for both start and resume."""
+    """EXPLAIN QUERY PLAN confirms all 4 retention tables seek their age index for both start and resume."""
     s, _ = wired()
     meta_index.ensure(s.store)
-    address.ensure(s.store)
     recover.ensure(s.store)
 
     specs = [
         ("engine_once", "outcome_at", "outcome", True),
         ("engine_events", "at", "", False),
         ("meta_sessions", "COALESCE(recency, created, 0)", "busy, program", False),
-        ("seats_deliveries", "created_at", "state", False),
         ("seats_recoveries", "at", "", False),
     ]
     for table, expr, cols, nullable in specs:
@@ -756,3 +696,5 @@ def test_retention_queries_use_age_indexes_without_scan_or_temp_btree():
         for sql, args in queries:
             plans = [r[3] for r in s.store.read("EXPLAIN QUERY PLAN " + sql, args)]
             assert all("SCAN " not in p and "TEMP B-TREE" not in p for p in plans), f"{table}: {sql} -> {plans}"
+
+

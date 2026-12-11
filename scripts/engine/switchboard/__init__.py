@@ -38,7 +38,7 @@ from workflowy_invocation import missed_since, pass_mark
 from ..seats.address import Resolved, ResolveStatus
 from ..seats.clock import RETRY_AFTER   # a refused send is tried again after this, as the role clock's are
 from ..store import Store
-from . import actions, checks, commitments, death, digest, mirror
+from . import actions, checks, commitments, death, mirror
 from . import return_actions, return_lanes   # U2's return lanes (contract YTGG90 §6.11): this extends actions.ACTIONS
 from . import rules as _rules                # and checks.CHECKS before the rules file loads, additively
 from . import watches
@@ -82,7 +82,6 @@ def ensure(store: Store) -> None:
     watches.ensure(store)
     commitments.ensure(store)
     actions.ensure(store)
-    digest.ensure(store)
     mirror.ensure(store)
     store.schema(*CURSOR_SCHEMA)
     store.schema(*SWITCH_SCHEMA)
@@ -106,7 +105,6 @@ class Switchboard:
         self.meta = meta
         self.world = dict(world or {})
         self._rules = rules
-        self.digest = digest.Digest(store, meta)
         self.hang_checked: dict[str, float] = {}
         self.watches = watches.Watches(store, seats, meta)
         self._mail = None
@@ -130,13 +128,24 @@ class Switchboard:
     def mail(self, value) -> None:
         self._mail = value
         self.watches.mail = value
-        self.digest.mail = value
 
     @property
     def rules(self) -> _rules.Rules:
         if self._rules is None:
             self._rules = _rules.load()
         return self._rules
+
+    # ------------------------------------------------------------------ the mailbox note queue
+
+    @staticmethod
+    def _queued_notes(store: Store, program: str | None = None) -> list[dict]:
+        """The program's pending note rows from the mailbox, shaped like the retired digest rows."""
+        if not store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+            return []
+        rows = store.read("SELECT id, program, created_at AS at, body AS text, key AS source_key, 0 AS held "
+                          "FROM msg_messages WHERE kind='note' AND state='pending' ORDER BY created_at, id")
+        core = _core(program)
+        return [dict(r) for r in rows if not core or _core(r["program"]) == core]
 
     # ================================================================== the verbs
 
@@ -258,7 +267,7 @@ class Switchboard:
                   if not c or _core(e.get("program")) == c]
         out = {"switch": self.switch(program), "commitments": commitments.live(self.store, program),
                "watches": [w for w in rows if not mirror or w.get("mode") == "mirror"], "events": events,
-               "digest": digest.queued(self.store, program)}
+               "digest": self._queued_notes(self.store, program)}
         if mirror:
             out["mirror"] = self._mirror_measure(c, since)
         return out

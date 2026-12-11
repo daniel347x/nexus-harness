@@ -1291,8 +1291,9 @@ def test_a_refused_publish_after_a_settle_is_seen_on_the_heartbeat_never_swallow
 
 def test_the_published_page_is_the_day_s_digest_not_the_copied_history(tmp_path):
     """The page holds what [ap:LIXS1L] keeps of a day's log: the event counts, every failure by name, the open items
-    now, and the path and sha256 fingerprint of the log.jsonl the full history stays in — never the events
-    themselves: those remain one `oc.sh inbox_agent log` away."""
+    now, and, when a pre-cutover file is still on disk, the read-only log.jsonl's path and sha256 fingerprint — never
+    the events themselves: those remain one `oc.sh inbox_agent log` away (the live record is engine_events +
+    msg_messages)."""
     import oc_inbox_agent as ia
 
     events = [
@@ -1312,7 +1313,8 @@ def test_the_published_page_is_the_day_s_digest_not_the_copied_history(tmp_path)
 
     assert "in 1 · batched 1 · answered 1 · relayed 2" in body and "Failures (1):" in body
     assert "FAILED (exit 1)" in body and "Hold the release." in body   # quoting a failure is authoring
-    assert f"log.jsonl: {log}" in body and f"sha256 {hashlib.sha256(log.read_bytes()).hexdigest()}" in body
+    assert (f"pre-cutover log.jsonl (read-only history): {log} · "
+            f"sha256 {hashlib.sha256(log.read_bytes()).hexdigest()}") in body
     assert "Open items now: 2" in body
     assert "Two pages wait on the plan" not in body                     # the history itself is not copied
 

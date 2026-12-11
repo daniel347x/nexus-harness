@@ -8,16 +8,18 @@ undelivered* and *is this card open*). Neighbouring diagrams keep their own dept
 [Desk rulings](opc-desk-rulings.md).
 
 **Drawn from:** committed `origin/main` at `0a974099` (2026-12-10), with live read-only checks of every database named
-here on 2026-12-07, the joined W1-G close/release authority delta shown below (R1 engine ledger, R2 host, Syncer and
+here on 2026-12-07, the joined W1-G close/release authority delta (R1 engine ledger, R2 host, Syncer and
 App actuators), the post-D-4 Desk cutover (`desk_*` in `engine.sqlite3`, 2026-12-10), and the W1-F2b Room
 Conductor-tenure projection and Manager App C6 observation delta (`Meta._session_view` → `Room._session_data`,
 `pane_room.drain_programs`, `ClaudeList`, `OpenCodePrograms`, `sessions.js`, `running-strip.js`). This is the system as
 it actually runs, landed `Room` reads and remaining gaps included; it draws no unbuilt future proposals. The other
 inventory paths retain their recorded baseline; joined publication and resident activation are separate. Row counts,
-sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The additive W2-A mailbox consumer (`msg_*`,
-`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is landed; W2-B then moved every
-live producer onto it — `msg_counters.cutover_state`, `seats_batch_replies`, `sb_unsettled_episodes` and the seven-pair
-`OUTBOX_WRITES` — fail-closed (`exit 75` pre-flip) until W2-C Step 5 flips the cutover to `(1,'live')` (invariant A3). The W4-B
+sizes and growth live in the program's inventory ([ap:8J9OSE]), not here. The W2-A mailbox consumer (`msg_*`,
+`strand_losses`, `engine_restore_receipts`, `MailWorker`, `oc-mail-*`, `Room.mail_*`) is the live authority after the
+W2-C flip: `msg_counters.cutover_state` reads `(1,'live')`, every producer commits one `msg_messages` row under the
+closed thirteen-pair `OUTBOX_WRITES`, and `desk_deliveries`, `seats_deliveries` and `sb_digest` are dropped. The
+retired file stores (`asks/*.json`, `doorbells/*.json`, `desk-wakes/*.sh`, `strands/ledger.json`,
+`inbox-agent/log.jsonl`) have no live writer; a pre-cutover `log.jsonl` stays readable as history only. The W4-B
 program-records delta is woven below: `engine.sqlite3` `prog_records` + `prog_meta` behind `ProgRecords` are the truth
 for the card's local sections, the seal ledger and the Seal Queue, while `program-cards/CORE.json` is only a rebuildable
 Workflowy card cache and `program-seals.jsonl` and `seal-queue.json` are retired; the atomic seal's Docket leg joins
@@ -82,11 +84,11 @@ flowchart LR
 
     subgraph MSG["Messages"]
         HELD[["held oc.sh steer --queue: process memory<br/>(Claude/Neon, logical per-lap re-resolve);<br/>OpenCode: server queue"]]
-        INBOX[("engine.sqlite3 seats_items, seats_batches (7 days)<br/>+ inbox-agent/log.jsonl (permanent)")]
-        DOOR[("engine.sqlite3 engine_once, seats_deliveries")]
-        SB[("engine.sqlite3 sb_watches, sb_digest, sb_actions, sb_commitments")]
-        FILES[("asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + systemd user timers")]
-        STR[("strands/ledger.json + last.json: OpenCode shell-loss<br/>wakes, saved before send, reconciled by message id<br/>(a specialized durable outbox)")]
+        INBOX[("engine.sqlite3 seats_items, seats_batches (7 days)<br/>+ engine_events (log.jsonl is read-only history)")]
+        DOOR[("engine.sqlite3 engine_once")]
+        SB[("engine.sqlite3 sb_watches, sb_actions, sb_commitments")]
+        FILES[("RETIRED at W2-C: asks/*.json · doorbells/*.json ·<br/>desk-wakes/*.sh + user timers (no live writer)")]
+        STR[("engine.sqlite3 strand_losses + strands/last.json:<br/>OpenCode shell losses, one notice through Mail<br/>(ledger.json/ledger.lock retired)")]
         RCPT[("host.sqlite3 receipts / agy_records kind=receipt ·<br/>opencode.db session_message")]
     end
 
@@ -100,7 +102,7 @@ flowchart LR
     end
 
     subgraph DSK["Desk rulings and cards"]
-        RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items · desk_deliveries ·<br/>desk_modes · desk_seq_log · desk_counters")]
+        RUL[("engine.sqlite3 desk_* (truth):<br/>desk_rulings + bodies/notes/evidence/fates,<br/>desk_runs · desk_run_items (desk_deliveries DROPPED at W2-C) ·<br/>desk_modes · desk_seq_log · desk_counters")]
         RUNS[("memory/desk/runs/DK-*/ scratch (never scanned)<br/>· requests/active/ for non-Desk kinds")]
         RULARC[("nexus-data memory/archive/rulings-pre-db/ ·<br/>desk-modes-pre-db.yaml (read-only pre-D-4)")]
     end
@@ -293,7 +295,7 @@ flowchart TD
     subgraph ANS["Shared three-runtime read layer on 0a974099"]
         ROOM["Room (scripts/engine/room.py, read-only verbs over Store.reader + close/hold commands)<br/>_session_data projects Conductor tenure/conductor_n/is_conductor across 3 runtimes;<br/>oc_meta.open_room / room_holder / members / on_sockets · oc.sh room"]
         META_ANS["Meta & rules: acting_conductor, conductor_now,<br/>rules.current_conductor & oc_common.current_conductor (delegate to Meta)"]
-        ADDR["Seats.resolve / deliver (engine/seats/address.py) · Switchboard._resolve"]
+        ADDR["Seats.resolve (engine/seats/address.py) · Switchboard._resolve"]
         COPY["oc_claude_view.conversation (sole 3-runtime copy reader beneath Room.turns)"]
     end
     MS --> META_ANS --> ROOM
@@ -343,97 +345,58 @@ flowchart LR
     ST -. "one-way mirror repair (Keeper)" .-> MIR
 ```
 
-## 3. Where a message waits until it is delivered
+## 3. Where a message waits until it is delivered: the W2-C Mail authority
+
+After the W2-C flip (`msg_counters.cutover_state = (1,'live')`) every producer commits one `msg_messages` row and only
+`MailWorker` sends natively: no second queue, file store or delivery seam remains.
 
 ```mermaid
 flowchart LR
-    SEND["oc.sh steer --queue"] --> RES["Seats.resolve (engine/seats/address.py)<br/>+ logical reresolve callback per lap & pre-admission"]
-    RES -->|"cc- / agy-"| HQ[["claude_queue / agy_queue: held in process memory;<br/>watches turn/card and re-resolves logical target per lap<br/>(follows live handovers across backends; refuses retired/sealed)"]]
-    RES -->|"ses_"| OQ[["OpenCode server queue for that ses_ id<br/>(delivery=queue)"]]
-    HQ -->|"target retired / sealed"| REF["REFUSED while waiting: nothing sent"]
-    HQ -->|"turn ends & pre-admission re-resolve ok"| RC[("host receipts / agy_records receipt")]
-    DSEND["Door.send (engine: inbox batches, rulings relays,<br/>watches, standing-role deliveries)"] --> ONCE[("engine_once + seats_deliveries")]
-    ONCE -->|"admitted, not yet consumed when settled"| PEND["outcome = 'pending' (not NULL): never rewritten;<br/>Keeper._settle selects only outcome IS NULL;<br/>Door.receipt re-reads on demand; pruned after 7 days"]
-    NOTE["oc.sh steer --note"] --> DIG[("sb_digest: untaken until the next send<br/>to that program's Conductor")]
-    WAKE["Desk one-shot wake (hand-made)"] --> TIMER[("desk-wakes/*.sh + systemd user timer:<br/>a fixed [ap:PROG] in a script; no code owns it")]
-    ASKQ["oc.sh ask"] --> ASKS[("asks/MID.json (answered or not)")]
-    DRUL["oc_desk.cmd_rule"] --> STATE[("engine.desk one atomic desk transaction:<br/>desk_rulings + desk_deliveries, delivered by DeliverySeam")]
-    SWEEP["oc_strands.sweep (2 min)"] --> SLED[("strands/ledger.json: wake saved before send,<br/>reconciled and retried by its exact message id")]
+    subgraph Producers["All Live Engine Room Producers (canonical scripts/oc.sh · zero fallbacks)"]
+        STEER["oc_steer (run*, run_manager, run_inbox)"]
+        ASK["oc_ask (when='now' default, Mail.answer)"]
+        DESK["engine.desk (commit_ruling, finish_run)<br/>("desk","msg") outbox"]
+        SB["Switchboard._wake / Watches.step<br/>("sb","msg") outbox"]
+        SEATS["Seats batch/clock/health/handover/recover<br/>("seats","msg") outbox"]
+        STRAND["oc_strands.sweep<br/>("strand","msg") outbox"]
+        ALLOC["Allocator actuation / loop<br/>("alloc","msg") outbox"]
+        CNOT["Claude/Neon Host ConductorNotices<br/>(warm-restarted on Mail)"]
+    end
+
+    subgraph Core["engine.sqlite3 — Live Mail Authority (msg_counters.cutover_state = (1,'live'))"]
+        MSG["msg_messages · msg_attempts<br/>msg_handover_obligations · msg_records<br/>msg_counters · strand_losses"]
+        CUT["engine/msg/cutover.py (one-time flip)<br/>• run_cutover_census (0 /proc/*/fd reads)<br/>• import_and_flip (5 cohorts idempotent)<br/>• Store.drop_retired_tables (closed allowlist)"]
+        KEEP["Keeper.run_pass (5 s)<br/>• Mail.step (zero native I/O, spawns workers)<br/>• Keeper._settle: sb: non-message acts ONLY"]
+        ROOM["Room + oc.sh room mail*<br/>(sole read/resolve/cutover API)"]
+        EVT["engine_events + msg_messages<br/>(sole inbox digest/publish source)"]
+    end
+
+    subgraph Workers["Detached Runtime Workers & Retained Door Seam"]
+        MW["oc-mail-{claude,opencode,antigravity}<br/>MailWorker.take -> write_started_at -> Door.send_prepared -> Door.look"]
+        SBA["Switchboard actions.py:161 (retained sb: act)<br/>-> Door.send (key.startswith('sb:') ONLY)<br/>settled by Switchboard.settle"]
+    end
+
+    subgraph Retired["DELETED / RETIRED AT W2-C"]
+        DEL_T["DROPPED TABLES:<br/>desk_deliveries · seats_deliveries · sb_digest"]
+        DEL_C["DELETED CODE:<br/>Seats.deliver · address.deliver · address.elsewhere<br/>4-file OnceCancelled/guard chain · Door.settle<br/>Keeper._settle msg branch · seats:deliveries slot<br/>desk/migrate.py · sb_digest SQL"]
+        DEL_F["RETIRED FILE WRITES:<br/>asks/*.json · doorbells/*.json · desk-wakes/*.sh<br/>strands/ledger.json + ledger.lock<br/>inbox-agent/log.jsonl (read-only history only)"]
+    end
+
+    STEER & ASK & DESK & SB & SEATS & STRAND & ALLOC & CNOT --> MSG
+    CUT -. "one-time import + atomic drop + flip" .-> MSG
+    CUT -. "drops" .-> DEL_T
+    KEEP --> MSG
+    KEEP --> MW
+    MSG --> ROOM
+    MSG --> EVT
+    SBA -. "non-message sb: only" .-> KEEP
 ```
 
-### W2-A additive mailbox consumer & Group N restore quarantine (live senders stay on legacy paths until W2-B/W2-C)
-
-```mermaid
-flowchart TB
-    subgraph BACKUP["Group N In-Place Restore (vault.py + backup.json)"]
-        V_RIP["restore_in_place: is_clean_group_receipt kept\nwrite+fsync restore-marker.json (phase='linking', 0600) + dir fsync\nBEFORE move-aside & os.link -> quick_check -> phase='linked'"]
-    end
-    subgraph STORE["engine.sqlite3 — Store Outbox + Restore Quarantine"]
-        S_OPEN["Store.open(): deterministic receipt_id (valid/malformed/unreadable)\nStep 1 BEGIN IMMEDIATE: hold sweep -> corrupt alert -> engine_restore_receipts\nStep 2 post-commit: consumed_at ack OR atomic rename to quarantined_path"]
-        S_RO["Store.reader() / Room.open(): zero mutation\nfail-closed coverage['store'] = restore_pending | restore_marker_corrupt"]
-        S_WRITE["Store.write(module | set): subset-only nesting + strict _authorize prefixes\nMODULES += ('msg', 'strand')"]
-    end
-    subgraph MAIL["Additive Mailbox Consumer (W2-A — zero live senders migrated yet)"]
-        M_DB["scripts/engine/msg/: msg_messages, msg_records, msg_attempts, msg_handover_obligations\nscripts/engine/strand/: strand_losses (declared ('strand','msg') outbox)\nconfig/actors.toml -> msg/vocab.py"]
-        M_STEP["Keeper.run_pass -> Mail.step (index-only, 0 native I/O)\ndead custody · 900s pending-now-overdue · finite wrap handover review/rearm · spawn workers"]
-        M_WORK["oc-mail-{claude,opencode,antigravity} -> MailWorker\nper-(session,when) busy-skip · landed-socket redirect/pinning · write_started_at CAS"]
-        M_ROOM["Room.mail_* + oc_room (mail*, send, withdraw, answer, resolve, resolve-handover)"]
-    end
-    subgraph DOOR["Additive Door & Runtime Gates (A3: legacy Door.send/Keeper._settle intact until W2-C)"]
-        D_PREP["Door.send_prepared (mail_meta, resume=True, no OpenCode queue) + Door.look"]
-        D_OC["OpenCodeAdapter (once_per_id=True; look zero-output HTTP 400 consumed guard)"]
-        D_CC["ClaudeAdapter (once_per_id=False; validated receipt['mail'])"]
-        D_AGY["AgyAdapter (once_per_id=False; agy resume-frontend reopen=False;\nP0 probe-gated active mid-turn: may_send + Native.send/prompt_response + agy_delivery:535)"]
-    end
-    V_RIP --> S_OPEN
-    S_OPEN --> S_WRITE --> M_DB
-    S_RO --> M_ROOM
-    M_DB --> M_STEP --> M_WORK --> D_PREP
-    D_PREP --> D_OC & D_CC & D_AGY
-    M_DB --> M_ROOM
-```
-
-### W2-B live-producer cutover, 7-pair OUTBOX_WRITES & batch reply separation (fail-closed until W2-C)
-
-```mermaid
-flowchart TB
-    subgraph OUT["The closed outbox: one Store.write may cross these modules, and only these"]
-        OW["OUTBOX_WRITES (10 pairs)<br/>strand↔msg · desk↔msg · seats↔msg · sb↔msg · alloc↔msg<br/>W3-A adds dk↔msg · dk↔desk · desk↔dk<br/>literal string/tuple modules only; no other pair is declared"]
-    end
-    subgraph GATE["Fail-closed authority"]
-        MC["msg_counters.cutover_state<br/>(0,'pre_cutover') until W2-C Step 5 → (1,'live')<br/>Mail.require_live() exits 75 before any write"]
-    end
-    subgraph MSG["The mailbox (engine.msg)"]
-        MM["msg_messages: one durable message<br/>30d body clear / 90d tombstone prune"]
-        MR["msg_records: a question's qa/qa_pointer/asker_pointer"]
-        MA["msg_attempts: one worker attempt"]
-        MHO["msg_handover_obligations: finite wrap review"]
-        SB["seats_batch_replies(batch_id,item_id) + idx(message_id)<br/>reply_state='answered_enqueued'"]
-        SUE["sb_unsettled_episodes<br/>600 s · +1800 s Conductor · +3600 s/absent → Manager"]
-    end
-    subgraph RETIRED["Retired file stores and seams (W2-B; tables stay until W2-C)"]
-        R1["asks/*.json · doorbells/*.json · desk-wakes/*.sh · strands/ledger.json"]
-        R2["DeliverySeam + engine/desk/delivery.py · oc_desk.cmd_deliver"]
-        R3["claude_queue/agy_queue/dispatch_hook/resolve_conductor<br/>ask_dir/ledger_save/busy_refusal · _deferred_wakes · Digest writes"]
-        R4["_held_until/relay_retry_at/_relay_one/relay_send"]
-    end
-    subgraph A4["The exact A4 remainder (deleting either is W2-C)"]
-        A41["address.deliver — its two Door sends"]
-        A42["Seats.deliver — defined, zero callers"]
-        A43["actions.py:161 — the retained non-message wake"]
-    end
-    MC --> MM
-    OW --> MM
-    MM --> MA
-    MM --> SB
-    MM --> MR
-    SB -->|"batch.on_mail_returned via Mail.settle<br/>('msg','seats')"| MM
-    MM --> SUE
-    RETIRED -.->|"replaced by"| MM
-```
-
-Every migrated producer commits its own state and its message row in ONE transaction under the closed outbox; nothing
-writes a retired file path, and the exact A4 remainder stays defined for W2-C to delete.
+`MailWorker` is the only native sender: `take` commits custody, `deliver` stamps `write_started_at` in a fresh
+`BEGIN IMMEDIATE`, and `Door.send_prepared`/`Door.look` perform and read the native send. The one retained `Door.send`
+is Switchboard's `sb:` wake act (`actions.py:161`), settled by `Switchboard.settle`; the one-time
+`engine/msg/cutover.py` importer ran the five cohorts, dropped the three retired tables and flipped the counter
+atomically.
 
 ### W3-A Decisions layer (`dk_decisions`, authority fence, `Docket.applied` & `Docket.step`)
 
@@ -500,10 +463,10 @@ flowchart LR
 | Booms | `view-summaries/v2/<uuid>/blobs/<run_id>.md`, `cut_path`, `gathering.md`/`gathering.json`, `threads.json`, `questions/<record_id>.json` | one immutable answer body / diff cut / rebuildable content or memo / permanent question record | content referenced by SQLite path + SHA-256; `questions/*.json` permanent history | `oc_view_run` (write+fsync before publish), `oc_view_cache` blob helpers; reclamation never removes question files |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
-| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `seats_deliveries`, `engine_once`, `sb_watches`, `sb_digest`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / standing delivery / once-only send / watch / note / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `sb_digest` takes no new row since W2-B and drops in W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
-| Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | truth (files) | `oc_inbox_agent.log_event`, `oc_ask`, `oc_doorbell.arm`, by hand |
-| Messages | process memory of `oc_steer.py --queue` | one held send (with per-lap logical target re-resolution) | nowhere on disk | `claude_queue`, `agy_queue` |
-| Messages | `~/.local/state/opencode-companion/strands/ledger.json`, `last.json`, `ledger.lock` | one lost OpenCode shell (`entries`) / one wake message saved before it is sent, reconciled by exact message id (`wakes`) / the latest sweep | truth (a specialized outbox) | `oc_strands.sweep` (`oc-strands.timer`); `held_notices` reads `opencode.db` `session_inbox` |
+| Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `engine_once`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / once-only send / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` are dropped at W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
+| Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | **retired at W2-C**: no live writer; a pre-cutover `log.jsonl` is read-only history | none (the Mail rows are truth) |
+| Messages | process memory of `oc_steer.py --queue` (**retired at W2-C**) | a held send is a `msg_messages` row (`when='idle'`) | truth is the Mail row | `Mail.send` / `MailWorker` |
+| Messages | `~/.local/state/opencode-companion/strands/last.json` | the latest sweep report (the `ledger.json`/`ledger.lock` outbox is retired; losses live in `strand_losses`) | report only | `oc_strands.sweep` (`oc-strands.timer`) |
 | Messages | `engine.sqlite3` `msg_messages`, `msg_records`, `msg_attempts`, `msg_handover_obligations`, `msg_counters`, `strand_losses` (W2-A's consumer, now every live producer's one mailbox behind `msg_counters.cutover_state`; the closed 7-pair `OUTBOX_WRITES` is the only way a write crosses modules) | one durable message / linked record / worker attempt / handover obligation / cutover counter / Strand loss | truth (30d body clear, 90d tombstone prune; open/unanswered/review-referenced retained) | `engine.msg.Mail`, `MailWorker`, `engine.strand.Strand`, `oc_room` |
 | Memory | `~/.cache/opencode-companion/memory/vectors/` | one level's packed vector matrix, chunk-id array and generation manifest | derived (rebuilt during a search when stale) | `memory/vectors.build_matrix` |
 | Sessions | `~/.local/share/opencode/{shell,tool-output,snapshot,log}/` | shell outputs / retained tool outputs / snapshots / service log | truth (native) | OpenCode service; `plugins/tool-output-stub.ts` |
@@ -514,12 +477,11 @@ flowchart LR
 | Operations | `~/.local/state/opencode-companion/upgrade-watch/` | latest upgrade check, history, per-version reports | truth (operational) | `oc_upgrade_watch.check` (weekly timer) |
 | Backups | `~/.local/state/opencode-companion/backup/decisions/` (`active/`, `consumed/`, `receipts/`, `shrink-credits.json`) and `E:\WSL-Backup\receipts\{health,alarms,deletes}` | one backup delete/ignore/allowlist decision, shrink credit, health verdict, or domain alarm | truth (90-day retention on consumed/applied) | `backup.decisions`, `backup.engine`, `backup.health`, `backup.vault` |
 | Backups | `engine.sqlite3` `engine_restore_receipts` + `restore-marker.json` (Group N write-before-link) | one consumed or quarantined Group N restore marker receipt | truth (deterministic crash-stable quarantine) | `backup.vault.restore_in_place`, `engine.store.Store.open` |
-| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_deliveries`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / delivery / mode / sequence witness / counter | truth (W2-B: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction, and delivery reads `message_key`/`delivery_valid`/`project_delivery_state`/`mirror_mail`; `desk_deliveries` stays until W2-C drops it) | `engine.desk` (`oc_desk`), `oc-desk-sweep`; `import-legacy` for the one-time import |
+| Desk | `engine.sqlite3` `desk_*` (`desk_rulings`, `desk_ruling_bodies`, `desk_ruling_notes`, `desk_ruling_evidence`, `desk_ruling_fates`, `desk_runs`, `desk_run_items`, `desk_modes`, `desk_seq_log`, `desk_counters`) | one ruling / body / note / evidence / fate / run / item / mode / sequence witness / counter | truth (W2-C: `commit_ruling`/`finish_run` also commit the ruling's `msg_messages` row in ONE `("desk","msg")` transaction; `desk_rulings.delivery_state` mirrors the Mail state; `desk_deliveries` is dropped) | `engine.desk` (`oc_desk`), `oc-desk-sweep` |
 | Desk (pre-D-4 archive) | `nexus-data/memory/archive/rulings-pre-db/` and `desk-modes-pre-db.yaml` | one pre-cutover ruling file / the old modes file | read-only history | none (archived at the D-4 cutover) |
 | Marks | `engine.sqlite3` `mark_*` (`mark_marks`, `mark_tag_defs`, `mark_notes`, `mark_note_parts`, `mark_views`, `mark_history`, `mark_meta`) | one star, Keep, showcase entry, bookmark, item star, round read, tag, model choice, session name, note or saved/recent view | truth (no age deletion: an explicit clear/delete only; every version stays in `mark_history`) | `engine.mark.MarkStore` (writes) and `Room` (reads); the retired `ManagerLibrary/app-marks/*.json`, `round-reads/` and `item-favorites/` are one-time import inputs of `oc.sh room mark import-legacy` |
 | Memory | `~/.cache/opencode-companion/memory/index.sqlite3`; `nexus-data/memory/claims/` | one indexed document, chunk, vector, edge / one claim | derived / truth | `oc.sh mem ingest`, claim writer |
-| Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (W2-B: every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` stays defined with zero callers for W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
-
+| Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one tenure (program Conductor or standing role) / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Decisions | `engine.sqlite3` `dk_decisions`, `dk_counters`, `dk_handover_watermarks` | one decision / counter / handover watermark | truth | `engine.dk.Docket`, `oc_desk`, `oc_inbox_agent`, `oc_room`, `Keeper` |
 
@@ -533,12 +495,12 @@ flowchart LR
   `oc_strands.sweep`, `SessionPins` (`scripts/oc_pins.py`), `ItemStars` (`transcription-pane/item_stars.py`),
   `RoundReads` (`transcription-pane/round_reads.py`), and `SessionNames` (`transcription-pane/claude_launch.py`).
 - **`opc-data-questions` (28 entry points):** `engine.room.Room`, `rules.acting_conductor`, `rules.conductor_now`,
-  `rules.current_conductor`, `oc_common.current_conductor`, `engine.seats.address.resolve` and `deliver`,
+  `rules.current_conductor`, `oc_common.current_conductor`, `engine.seats.address.resolve`,
   `Switchboard._resolve`, `oc_steer.run_manager`, `oc_ask.resolve`, `oc_seat.conductor_of` and
   `start_conductor_fork`, `oc_manager_fork.start_conductor`, `oc_engage.conductor_card`, `oc_view_now.window_inventory`
   and `program_sessions`, `oc_running.collect_running`, `oc_claude_view.conversation`, `oc_freeze.live_sessions`,
   `oc_sessions.programs_from_meta`, `oc_standing.read_session`, `ClaudeList._fill`, `oc_steer.run_note`,
-  `_enqueue_target` and `run_opencode`, `Door._settle`, `Keeper._settle`, `oc_strands.held_notices`.
+  `_enqueue_target` and `run_opencode`, `Keeper._settle`, `oc_strands.held_notices`.
 - **`opc-mail` (W2-A additive mailbox, W2-B's live cutover):** `Mail`, `Mail.require_live`,
   `Mail.send`/`step`/`withdraw`/`answer`/`resolve`/`resolve_handover`/`settle`,
   `MailWorker` (`take`/`deliver`/`look`), `Strand` (`record_losses_and_notify`), `oc_mail_worker.main`,

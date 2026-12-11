@@ -174,10 +174,6 @@ def receipt_of(store, action_id) -> dict:
     return json.loads(store.read("SELECT receipt FROM sb_actions WHERE id=?", (action_id,))[0]["receipt"] or "{}")
 
 
-def note_lines(store):
-    return [dict(r) for r in store.read("SELECT * FROM sb_digest WHERE source_key LIKE 'u2:note:%' ORDER BY id")]
-
-
 def no_native_input(b, monkeypatch):
     """Every native input path an engine note could reach fails the test loudly."""
     import engine.door
@@ -286,7 +282,6 @@ def test_note_live_captures_freezes_and_queues_a_with_next_mail_row(board, capsy
     assert msg["body"] == f"Recorded note from {SENDER['label']} · [ap:NOTE01] · no answer requested."
     assert any((f, v) == ("anchor", "point.capture") for f, v, *_ in b.wf.calls)
     assert any((f, v) == ("node", "freeze") for f, v, *_ in b.wf.calls)
-    assert b.store.read("SELECT * FROM sb_digest") == []
 
 
 def test_note_retry_under_the_same_id_adopts_the_mail_row_and_record(board, capsys, tmp_path):
@@ -299,4 +294,3 @@ def test_note_retry_under_the_same_id_adopts_the_mail_row_and_record(board, caps
     assert "adopted" in second_out and "queued as Mail M-" in second_out
     assert len(b.store.read("SELECT * FROM msg_messages")) == 1
     assert len([n for n in b.wf.nodes.values() if n["parent"] == WORKING]) == 1
-    assert b.store.read("SELECT * FROM sb_digest") == []

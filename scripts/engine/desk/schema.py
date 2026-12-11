@@ -34,6 +34,44 @@ RULINGS_P2_SQL = """CREATE TABLE {} (
     updated_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
 )"""
 
+# W2-C's rebuild shapes: Step 1's columns and checks with the obsolete desk_deliveries foreign keys removed. The
+# rulings shape is RULINGS_P2_SQL's own (delivery_key stays UNIQUE, delivery_state still admits held/returned), so the
+# two copies cannot drift. Store.rebuild_table_drop_fk copies every row through a side table, preserving column order,
+# UNIQUE and index shapes identically.
+RUNS_CLEAN_SQL = """CREATE TABLE desk_runs (
+    run_id TEXT PRIMARY KEY, desk_label TEXT, batch_id TEXT,
+    state TEXT NOT NULL CHECK (state IN ('starting','running','finished','failed','withdrawn',
+        'none accepted','abandoned','imported_orphan')),
+    desk_session TEXT, proxy_session TEXT, proxy_round INTEGER NOT NULL DEFAULT 0,
+    proxy_round_completed INTEGER NOT NULL DEFAULT 0,
+    offer_role TEXT, offer_batch TEXT, offer_token TEXT, offer_accepted_at_ms INTEGER,
+    first_input_uuid TEXT, card_notice_delivery_key TEXT,
+    creator_pid INTEGER, creator_start_ticks TEXT, started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER,
+    explain_enrolled_at_ms INTEGER, explain_done_at_ms INTEGER, why TEXT, mode_by_program_json TEXT
+)"""
+RUNS_INDEX_SQLS = (
+    "CREATE INDEX desk_runs_started ON desk_runs(started_at_ms DESC, run_id DESC)",
+    "CREATE INDEX desk_runs_state ON desk_runs(state, started_at_ms)",
+    """CREATE INDEX desk_runs_explain_pending ON desk_runs(explain_enrolled_at_ms, run_id)
+       WHERE explain_enrolled_at_ms IS NOT NULL AND explain_done_at_ms IS NULL""",
+    """CREATE INDEX desk_runs_pending_acceptance ON desk_runs(started_at_ms)
+       WHERE offer_token IS NOT NULL AND offer_accepted_at_ms IS NULL AND state IN ('starting','running')""",
+)
+RULINGS_CLEAN_SQL = RULINGS_P2_SQL.format("desk_rulings")
+RULINGS_INDEX_SQLS = (
+    """CREATE UNIQUE INDEX desk_rulings_live_item ON desk_rulings(run_id, item_ref) WHERE legacy_imported = 0""",
+    "CREATE INDEX desk_rulings_run ON desk_rulings(run_id, item_ref)",
+    """CREATE INDEX desk_rulings_open_cards ON desk_rulings(written_at_ms, ruling_id)
+       WHERE outcome IN ('to-dan','to-manager') AND state = 'active'""",
+    """CREATE INDEX desk_rulings_settled ON desk_rulings(written_at_ms DESC, ruling_id DESC)
+       WHERE outcome IN ('settled','going-ahead','decided') AND state != 'wiped'""",
+    "CREATE INDEX desk_rulings_written_at ON desk_rulings(written_at_ms DESC, ruling_id DESC)",
+    "CREATE INDEX desk_rulings_program ON desk_rulings(program_ap, written_at_ms DESC)",
+    "CREATE INDEX desk_rulings_updated_at ON desk_rulings(updated_at_ms, ruling_id)",
+    "CREATE UNIQUE INDEX desk_rulings_updated_seq ON desk_rulings(updated_seq)",
+    """CREATE INDEX desk_rulings_decision ON desk_rulings(decision_id) WHERE decision_id IS NOT NULL""",
+)
+
 # Before cutover_phase == 'phase4_moving' and while cutover_state != (1, 'live'), import_legacy Phase 2
 # replaces desk_seq_log and re-seeds ruling_seq and ruling_chain_hash from genesis (0 / '0'*64) through the
 # imported generation, preserves store_id (generated once at schema init; never wiped or rotated), and advances
@@ -199,16 +237,21 @@ DESK_SCHEMA = ((
 #   id=engine-desk@schema,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=Creates the Desk tables and indexed read and delivery seams in the shared store, then in step 2 rebuilds desk_rulings in place (same column order) to drop the desk_deliveries foreign key on delivery_key and admit the Mail states held and returned, copying every row through a side table and recreating all nine indexes; seeds pre-cutover protocol counters and one permanent store identity. A current Store.reader is a no-op. Phase 2 may replace the sequence witness only before phase4_moving; live history is append-only with zero D-1 pruning.,
+#   comment=Creates the Desk tables and indexed read and delivery seams in the shared store, then in step 2 rebuilds desk_rulings in place (same column order) to drop the desk_deliveries foreign key on delivery_key and admit the Mail states held and returned, copying every row through a side table and recreating all nine indexes; W2-C then rebuilds desk_runs through Store.rebuild_table_drop_fk to drop its own obsolete desk_deliveries foreign key, preserving every row, column name, UNIQUE constraint and index shape. Seeds pre-cutover protocol counters and one permanent store identity. A current Store.reader is a no-op. Phase 2 may replace the sequence witness only before phase4_moving; live history is append-only with zero D-1 pruning.,
 # ]
 def ensure(store: Store) -> None:
-    """Apply the schema steps and seed defaults without altering existing counters or a current reader.
+    """Apply the schema steps, retire the obsolete desk_deliveries foreign keys, and seed defaults without altering
+    existing counters or a current reader.
 
-    Step 2 is the one rebuild: a fresh store runs it straight after step 1, an existing one runs it alone, and every
-    ruling row survives because the two table shapes share their column order."""
+    Step 2 is the one shipped rebuild: a fresh store runs it straight after step 1, an existing one runs it alone, and
+    every ruling row survives because the two table shapes share their column order. W2-C's rebuilds then remove the
+    remaining References to desk_deliveries: desk_rulings is already clean after step 2, desk_runs is rebuilt in place,
+    and each call is an idempotent no-op once its table is clean."""
     store.schema(SCHEMA_NAME, DESK_SCHEMA)
     if getattr(store, "read_only", False):
         return
+    store.rebuild_table_drop_fk("desk_runs", RUNS_CLEAN_SQL, RUNS_INDEX_SQLS)
+    store.rebuild_table_drop_fk("desk_rulings", RULINGS_CLEAN_SQL, RULINGS_INDEX_SQLS)
     at = int(time.time() * 1000)
     with store.write("desk") as tx:
         tx.execute("INSERT OR IGNORE INTO desk_modes VALUES ('default','[1, 2]','auto','schema',?)", (at,))

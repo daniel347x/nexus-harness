@@ -309,21 +309,6 @@ def test_a_crash_between_intent_and_outcome_settles_a_start_by_the_sockets_sessi
     assert got["state"] == "done" and got["evidence"]["adopted"] == "ses_there"
 
 
-def test_a_crash_between_intent_and_outcome_settles_a_wake_by_its_message_id():
-    store = Store.memory()
-    actions.ensure(store)
-    adapter = Adapter()
-    door = Door(store, {"claude": adapter})
-    row = actions.intend(store, "wake", event=3, rule="doorbell", program=P, target=COND)
-    with store.once(row["key"]) as act:                         # the Door's intent with its exact id, then the crash
-        act.intend({"session": COND, "backend": "claude", "message_id": "u-exact", "message": "m", "stamp": None,
-                    "when": "now"})
-    adapter.seen["u-exact"] = Native("delivered", "it arrived before the crash", "m")
-    door.settle(row["key"], gone=lambda s: False)               # the keeper's first step
-    assert actions.reconcile(store) == [f"{row['key']}: settled done"]
-    assert adapter.sent == [] and ("action.done", "wake", "done", False) in kinds(store)
-
-
 # ------------------------------------------------------------------ P9: one owner per start
 
 @pytest.mark.parametrize("force", [False, True])
