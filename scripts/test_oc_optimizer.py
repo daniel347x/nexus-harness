@@ -767,24 +767,31 @@ def test_start_writes_nothing_on_a_dry_run(start_env, state, capsys):
 def test_start_seat_reads_the_session_from_the_launch_line(monkeypatch):
     import oc_receipt
     sid = "cc-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    rec = oc_receipt.format_receipt(oc_receipt.build_receipt(
+    rec = oc_receipt.build_receipt(
         "ok", session=sid, socket="[ap:SOCKET]", agent="quick-opus55-xhigh", root="[ap:ROOTAA]",
-        allocation="created", ignited=True))
+        allocation="created", ignited=True)
 
     class Done:
         returncode = 0
         stdout = ("🎛️ posture 22:00 UTC · worker claude cold\n"
                   f"🚀 QUICK WORKER {sid} · quick-opus55-xhigh (…) · socket [ap:SOCKET]\n"
-                  f"🛎️ wait {sid}\n{rec}\n")
+                  f"🛎️ wait {sid}\n")
         stderr = ""
     seen = {}
-    monkeypatch.setattr(O.subprocess, "run", lambda cmd, **kw: seen.setdefault("cmd", cmd) and Done())
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = list(cmd)
+        oc_receipt.write_receipt_file(cmd[cmd.index("--receipt-file") + 1], rec)
+        return Done()
+
+    monkeypatch.setattr(O.subprocess, "run", fake_run)
     got, _out, code = O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]")
     assert got == sid and code == 0
-    assert seen["cmd"][2:] == ["quick", "--agent", "quick-opus55-xhigh", "--socket", "[ap:SOCKET]", "--program",
-                               "[ap:ROOTAA]", "--row", "ANALYST.wallclock", "--no-wait", "--json"]
+    assert seen["cmd"][2:-2] == ["quick", "--agent", "quick-opus55-xhigh", "--socket", "[ap:SOCKET]", "--program",
+                                  "[ap:ROOTAA]", "--row", "ANALYST.wallclock", "--no-wait", "--json"]
+    assert seen["cmd"][-2] == "--receipt-file" and seen["cmd"][-1].endswith("/receipt.json")
     O.seat_command("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]", row=O.TOWER_ROW)
-    # Prose-only output without a Contract C receipt never falls back to prose parsing.
+    # Prose-only output without a Contract C file receipt never falls back to prose parsing.
     monkeypatch.setattr(O.subprocess, "run", lambda cmd, **kw: type("P", (), {
         "returncode": 0, "stdout": f"🚀 QUICK WORKER {sid} · quick-opus55-xhigh\n", "stderr": ""})())
     assert O.start_seat("quick-opus55-xhigh", "[ap:SOCKET]", "[ap:ROOTAA]")[0] is None

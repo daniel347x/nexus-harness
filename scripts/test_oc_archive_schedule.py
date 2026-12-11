@@ -180,8 +180,11 @@ def test_failure_of_exact_archive_child_is_retained_and_shown_at_manager_start(t
     folder = schedule.schedule_dir()
     assert schedule.scheduled_run(folder, clock()) == 23
     assert schedule.scheduled_run(folder, clock(hour=21)) == 0
-    assert launched.read_text().splitlines() == ["archive_daily --apply --sweep-apply --json",
-                                                 "archive_schedule --deliver 2026-11-23"]
+    recorded = launched.read_text().splitlines()
+    assert len(recorded) == 2
+    prefix = "archive_daily --apply --sweep-apply --json --receipt-file "
+    assert recorded[0].startswith(prefix) and recorded[0][len(prefix):].endswith("/receipt.json")
+    assert recorded[1] == "archive_schedule --deliver 2026-11-23"
     notice = schedule.notice_path(folder, clock().date())
     assert schedule.pending(notice)
     capsys.readouterr()
@@ -211,12 +214,17 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
     attempts = []
     import oc_receipt
     launcher = tmp_path / "launcher.sh"
-    receipt_line = oc_receipt.format_receipt(oc_receipt.build_receipt(
-        "ok", report={"path": str(receipt)}))
-    launcher.write_text('test "$*" = "archive_daily --apply --sweep-apply --json" || exit 2\n'
-                        'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n'
-                        f"printf '%s\\n' '{receipt_line}'\n",
-                        encoding="utf-8")
+    v2_fixture = tmp_path / "v2-receipt-fixture.json"
+    oc_receipt.write_receipt_file(v2_fixture, oc_receipt.build_receipt("ok", report={"path": str(receipt)}))
+    launcher.write_text(
+        'test "$#" -eq 6 || exit 2\n'
+        'test "$1 $2 $3 $4 $5" = "archive_daily --apply --sweep-apply --json --receipt-file" || exit 2\n'
+        'test -n "$6" || exit 2\n'
+        'cp "$FIXTURE_V2_RECEIPT" "$6"\n'
+        'printf "📦 Finished the fixture batch · report %s\\n" "$FIXTURE_RECEIPT"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FIXTURE_V2_RECEIPT", str(v2_fixture))
     monkeypatch.setenv("FIXTURE_RECEIPT", str(receipt))
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
     monkeypatch.setattr(schedule.subprocess, "run", lambda argv, **kw: attempts.append(argv))
@@ -236,7 +244,9 @@ def test_partial_batch_alerts_once_with_holds_failures_and_seal_warnings(tmp_pat
 
 def test_preview_does_not_claim_a_slot_or_notify(tmp_path, monkeypatch):
     launcher = tmp_path / "launcher.sh"
-    launcher.write_text('test "$*" = "archive_daily --json"\n')
+    launcher.write_text(
+        'test "$#" -eq 4 && test "$1 $2 $3" = "archive_daily --json --receipt-file" && test -n "$4"\n'
+    )
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
     monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "cuts.jsonl"))
     assert schedule.main([]) == 0
@@ -253,7 +263,12 @@ def test_the_scheduled_apply_runs_the_sweep_applying_and_a_preview_never_does(tm
     monkeypatch.setattr(schedule, "LAUNCHER", launcher)
     assert schedule.run_archive(apply=True) == (0, None, "")
     assert schedule.run_archive(apply=False) == (0, None, "")
-    assert calls.read_text().splitlines() == ["archive_daily --apply --sweep-apply --json", "archive_daily --json"]
+    recorded = calls.read_text().splitlines()
+    assert len(recorded) == 2
+    apply_prefix = "archive_daily --apply --sweep-apply --json --receipt-file "
+    preview_prefix = "archive_daily --json --receipt-file "
+    assert recorded[0].startswith(apply_prefix) and recorded[0][len(apply_prefix):].endswith("/receipt.json")
+    assert recorded[1].startswith(preview_prefix) and recorded[1][len(preview_prefix):].endswith("/receipt.json")
     # archive_daily takes the wired command whole under its own lock: both switches reach its run, and --apply alone
     # still leaves the sweep a dry run.
     seen = []
