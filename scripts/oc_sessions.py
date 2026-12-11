@@ -101,6 +101,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import (  # noqa: E402
     Workflowy,
     ago,
+    all_tenures,
     ap_core,
     find_yaml_key,
     match_session_id,
@@ -324,22 +325,12 @@ def _tenure_row(item: dict) -> dict:
 
 
 def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
     room = Room.open()
     try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
-            if answer.get("error") and not answer.get("ok"):
-                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
-            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
-            if not answer.get("has_more"):
-                return rows
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("tenure pagination made no progress")
-            seen.add(cursor)
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
     finally:
         room.store.close()
 
@@ -482,15 +473,7 @@ def _program_facts(room, handle: str) -> tuple[dict | None, str | None]:
         if not page.get("has_more"):
             break
         cursor = page["next_cursor"]
-    tenures, cursor = [], None
-    while True:
-        page = room.tenures(handle, limit=200, cursor=cursor)
-        if page.get("error"):
-            raise RuntimeError((page["error"] or {}).get("message") or f"tenures of {handle} are unreadable")
-        tenures.extend(row for row in page.get("items") or () if isinstance(row, dict))
-        if not page.get("has_more"):
-            break
-        cursor = page["next_cursor"]
+    tenures = all_tenures(room, handle, index_only=False)
     live = holder.get("status") == "live" and holder.get("session")
     return {"members": members, "tenures": tenures,
             "conductor": {"session": holder.get("session"), "number": holder.get("number")} if live else None,

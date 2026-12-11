@@ -2911,22 +2911,12 @@ def _tenure_row(item: dict) -> dict:
 
 
 def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
     room = Room.open()
     try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
-            if answer.get("error") and not answer.get("ok"):
-                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
-            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
-            if not answer.get("has_more"):
-                return rows
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("tenure pagination made no progress")
-            seen.add(cursor)
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
     finally:
         room.store.close()
 
@@ -2942,15 +2932,13 @@ async def _context(program, runtime):
     t.index.rows[root["id"]].update(root)
     block = extract_yaml_block(root_note, "program_interface")
     interface = (block if isinstance(block, dict) else {}).get("program_interface") or {}
-    from engine.store import StoreError
     try:
         registry = _room_tenures(program)
-    except StoreError:
-        # No engine store on this host means no tenure was ever recorded there, so the complete history is
-        # empty; a handover plan still refuses for want of its bound row. An unreadable store is not this.
-        registry = []
     except Exception as error:
-        raise BookkeepingError(f"The complete tenure history could not be read: {error}", code="registry_unreadable") from error
+        raise BookkeepingError(
+            f"The complete tenure history could not be read: {error}",
+            code="registry_unreadable",
+        ) from error
     state = state_adapter(root, t.nodes)
     if state["kind"] == "full":
         name, note = await wf.read_note(state["handle"])

@@ -285,8 +285,9 @@ def apply_names(rows, names):
 def next_session_number(config_path=OC_CONFIG, *, stamped=()):
     """Next numeric Manager-Session integer: one above Room's primary holder or the highest typed stamp, or 1.
 
-    The number comes from Room's primary standing holder (`Room.holder("primary")`), never the
-    legacy `.oc_config.json` at ``config_path`` — the parameter stays only for caller compatibility."""
+    The number comes from Room's primary standing holder (`Room.holder("primary")`): the
+    ``Manager-Session-NNN`` ordinal in its title first, else its number — never the legacy
+    `.oc_config.json` at ``config_path`` (the parameter stays only for caller compatibility)."""
     numbers = []
     try:
         from engine.room import Room
@@ -296,8 +297,12 @@ def next_session_number(config_path=OC_CONFIG, *, stamped=()):
         finally:
             room.store.close()
         held = answer.get("data") if isinstance(answer, dict) else None
-        if answer.get("ok") and isinstance(held, dict) and held.get("number") is not None:
-            numbers.append(int(held["number"]))
+        if isinstance(answer, dict) and answer.get("ok") and isinstance(held, dict) and held.get("session"):
+            match = re.search(r"Manager-Session-([0-9]+)", str(held.get("title") or ""), re.I)
+            if match:
+                numbers.append(int(match.group(1)))
+            elif held.get("number") is not None:
+                numbers.append(int(held["number"]))
     except Exception:
         pass
     for value in stamped:

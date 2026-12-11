@@ -75,22 +75,12 @@ def _tenure_row(item: dict) -> dict:
 
 
 def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
     room = Room.open()
     try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
-            if answer.get("error") and not answer.get("ok"):
-                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
-            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
-            if not answer.get("has_more"):
-                return rows
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("tenure pagination made no progress")
-            seen.add(cursor)
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
     finally:
         room.store.close()
 

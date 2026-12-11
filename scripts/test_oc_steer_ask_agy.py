@@ -250,6 +250,7 @@ def test_steer_resolve_conductor_explicit_agy_sid_and_prefix_with_opencode_down(
     wf = FakeWF(f"{PROG} Neon Program", _agy_root_note())
     monkeypatch.setattr(oc_agy, "connect", lambda **k: host)
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: wf)
+    monkeypatch.setattr(oc_steer, "_all_room_tenures", lambda program: [{"session": EID}])
 
     target, _, short, row = asyncio.run(oc_steer.resolve_conductor(PROG, EID, None, "connection refused"))
     assert target["backend"] == "antigravity"

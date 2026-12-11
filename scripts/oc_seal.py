@@ -146,47 +146,20 @@ def _tenure_row(item: dict) -> dict:
 
 
 def _room_tenures(program: str) -> list[dict]:
-    """Every tenure of one program, newest first, drained from Room.tenures page by page; never an archive."""
+    """Every tenure of one program, newest first, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
     room = Room.open()
     try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(program, limit=100, cursor=cursor, index_only=True)
-            if answer.get("error") and not answer.get("ok"):
-                raise RuntimeError((answer["error"] or {}).get("message") or "the tenure rows are unreadable")
-            rows.extend(_tenure_row(item) for item in (answer.get("items") or []))
-            if not answer.get("has_more"):
-                return rows
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                raise RuntimeError("tenure pagination made no progress")
-            seen.add(cursor)
+        return [_tenure_row(item) for item in all_tenures(room, program, index_only=True)]
     finally:
         room.store.close()
 
 
 def _primary_manager_session() -> str | None:
-    """The primary Manager's current tenure (``NNN`` or ``NNN-x``), or None while nobody holds it or the store
-    cannot be read. Room.holder('primary') is the authority; ``scripts/.oc_config.json`` is not read."""
-    from engine.room import Room
-    try:
-        room = Room.open()
-        try:
-            answer = room.holder("primary", index_only=True)
-        finally:
-            room.store.close()
-    except Exception:  # noqa: BLE001 — an unreadable store is "unknown", never a guessed number
-        return None
-    data = answer.get("data") if isinstance(answer, dict) else None
-    if not isinstance(data, dict) or not data.get("session"):
-        return None
-    try:
-        number = int(data.get("number"))
-    except (TypeError, ValueError):
-        return None
-    sub = str(data.get("sub_ordinal") or "").strip()
-    return f"{number}-{sub}" if sub else str(number)
+    """The primary Manager's current tenure ('NNN' or 'NNN-x'), or None; delegates to oc_common."""
+    from oc_common import primary_manager_session
+    return primary_manager_session()
 
 
 def session_number(args: argparse.Namespace) -> str:

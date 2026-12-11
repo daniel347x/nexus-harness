@@ -17,6 +17,14 @@ def engine():
     return importlib.import_module("conductor_bookkeeping")
 
 
+@pytest.fixture(autouse=True)
+def _empty_engine_store(_private_engine_store):
+    """W4-A Chain 1 Track B: `_context` now fails closed on a missing engine store (StoreError), so these
+    offline tests seed their own schema-complete, tenure-empty store: no tenures is a complete empty history."""
+    from fixtures.w1_fixtures import prepare_file_store
+    prepare_file_store().close()
+
+
 class Interrupted(BaseException):
     pass
 

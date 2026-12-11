@@ -988,17 +988,8 @@ async def result_parent(wf, run):
         parent = None
     if not parent:
         try:
-            from engine.room import Room
-            room = Room.open()
-            try:
-                answer = room.holder("primary", index_only=True)
-            finally:
-                room.store.close()
-            held = answer.get("data") if isinstance(answer, dict) else None
-            configured = ""
-            if isinstance(held, dict) and held.get("number") is not None:
-                number, sub = held["number"], str(held.get("sub_ordinal") or "")
-                configured = f"{number}-{sub}" if sub else str(number)
+            from oc_common import primary_manager_session
+            configured = primary_manager_session() or ""
             parent = await receipt_dock(wf, configured, deliberate=False) if configured else None
             current = await newest_manager_session(wf) if not parent else None
             if current:

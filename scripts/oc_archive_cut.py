@@ -680,32 +680,16 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
 
 
 def _all_room_tenures(scope: str) -> list[dict]:
-    """Every seats_tenures row for one program, drained through every cursor page and shaped for the registry
-    readers ('execution' included, so rules.row_session_id and r['session'] both answer)."""
+    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
     from engine.room import Room
+    from oc_common import all_tenures
+    room = Room.open()
     try:
-        room = Room.open()
-    except Exception:  # noqa: BLE001 - an absent store has no tenures, never a crash
-        return []
-    try:
-        rows, cursor, seen = [], None, set()
-        while True:
-            answer = room.tenures(scope, cursor=cursor, index_only=True)
-            if not answer.get("ok"):
-                break
-            rows.extend(answer.get("items") or [])
-            if not answer.get("has_more"):
-                break
-            cursor = answer.get("next_cursor")
-            if not cursor or cursor in seen:
-                break
-            seen.add(cursor)
-        return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
-                for row in rows]
-    except Exception:  # noqa: BLE001 - the same degradation
-        return []
+        rows = all_tenures(room, scope, index_only=True)
     finally:
         room.store.close()
+    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
+            for row in rows]
 
 
 async def _ancestors(wf, handle):
