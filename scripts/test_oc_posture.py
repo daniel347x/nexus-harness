@@ -18,27 +18,53 @@ import usage_db_store  # noqa: E402
 M1 = 1_794_978_019.0          # 2026-11-18T05:00:19Z
 HOUR = 3600.0
 
-QUEUE = """Header prose with `spikes:` mentioned in passing.
+def queue_rows(*, quiet=False):
+    """The committed queue's normalized shape, as oc_posture.read_queue_from_room builds it."""
+    rows = [
+        {"program": "[ap:MDQ6N8]", "queue_key": "[ap:MDQ6N8]", "rank": 1, "words": "seat allocator",
+         "class": "critical", "care": "flexible", "note": None, "unlined": False, "held": False,
+         "hold": None, "held_at": None, "release_kind": None, "owner_kind": None, "release_at": None,
+         "blockers": [], "blocker_programs": [], "release": None},
+        {"program": "[ap:ZN65YR]", "queue_key": "[ap:ZN65YR]", "rank": 2, "words": "unified archiving",
+         "class": "important", "care": "open", "note": None, "unlined": False, "held": True,
+         "hold": "halted for Claude quota by Dan's ruling in 301", "held_at": M1 - 3600,
+         "release_kind": "resume", "owner_kind": "dan", "release_at": None, "blockers": [],
+         "blocker_programs": [], "release": "resume"},
+        {"program": "[ap:6MU3WV]", "queue_key": "[ap:6MU3WV]", "rank": 3, "words": "conversation view",
+         "class": "important", "care": "flexible", "note": "The Manager App's owner under its code freeze.",
+         "unlined": False, "held": True, "hold": "until the new allocator is live (Dan, 305)",
+         "held_at": M1 - 3600, "release_kind": "resume", "owner_kind": "dan", "release": None,
+         "release_at": None, "blockers": [], "blocker_programs": [], "release": "resume"},
+    ]
+    if quiet:
+        rows = [row for row in rows if row["program"] != "[ap:6MU3WV]"]
+        rows.append({"program": "[ap:QUIET1]", "queue_key": "[ap:QUIET1]", "rank": 3, "words": "quiet one",
+                     "class": "important", "care": "flexible", "note": None, "unlined": False, "held": False,
+                     "hold": None, "held_at": None, "release_kind": None, "owner_kind": None,
+                     "release_at": None, "blockers": [], "blocker_programs": [], "release": None})
+        rows.append({"program": "[ap:6MU3WV]", "queue_key": "[ap:6MU3WV]", "rank": 4,
+                     "words": "conversation view", "class": "important", "care": "flexible",
+                     "note": "The Manager App's owner under its code freeze.", "unlined": False, "held": True,
+                     "hold": "until the new allocator is live (Dan, 305)", "held_at": M1 - 3600,
+                     "release_kind": "resume", "owner_kind": "dan", "release_at": None, "blockers": [],
+                     "blocker_programs": [], "release": "resume"})
+    return rows
 
-```yaml
-allocator_queue:
-  - program: "[ap:MDQ6N8]"
-    words: seat allocator
-    class: critical
-    care: flexible
-  - program: "[ap:ZN65YR]"
-    words: unified archiving
-    class: important
-    care: open
-    hold: true                   # halted for Claude quota by Dan's ruling in 301
-  - program: "[ap:6MU3WV]"
-    words: conversation view
-    class: ordinary
-    hold: "until the new allocator is live (Dan, 305)"
-    note: "The Manager App's owner under its code freeze."
-spikes: []
-```
-"""
+
+def overlay(spikes=(), **kwargs):
+    """The committed queue the posture reads: its entries and its typed spikes."""
+    return {"entries": queue_rows(**kwargs), "spikes": list(spikes), "warnings": []}
+
+
+def spike(**values):
+    """One typed spike row: starts_at and release_by in epoch seconds, its programs and its covered families."""
+    row = {"spike_id": values.pop("spike_id", "spike-1"), "starts_at": None, "release_by": None,
+           "pace": .5, "programs": [], "families": [], "state": "pending", "note": values.pop("why", None)}
+    row.update(values)
+    row["for"] = list(row["programs"])
+    row["from"] = posture.iso(row["starts_at"])
+    row["on"] = list(row["families"])
+    return row
 
 
 @pytest.fixture(autouse=True)
@@ -118,8 +144,8 @@ def f3_ledger(path):
     return conn
 
 
-def build(conn, queue_text=QUEUE, *, now=M1, replay=True, cards=None, view=None):
-    return posture.build_posture(conn, now=now, replay=replay, queue=posture.parse_queue(queue_text),
+def build(conn, queue=None, *, now=M1, replay=True, cards=None, view=None):
+    return posture.build_posture(conn, now=now, replay=replay, queue=queue if queue is not None else overlay(),
                                  queue_source="test", queue_error=None, view=view, view_error=None, cards=cards)
 
 
@@ -484,8 +510,8 @@ def test_wo1_a_one_login_glm_five_hour_window_at_its_limit_is_a_wall():
 
 # --------------------------------------------------------------------------- check 8: spikes
 
-def spike_queue(spike_yaml):
-    return QUEUE.replace("spikes: []", "spikes:\n" + spike_yaml)
+def spike_queue(**values):
+    return overlay(spikes=[spike(**values)])
 
 
 def spike_ledger(path):
@@ -499,8 +525,9 @@ def spike_ledger(path):
 
 
 def test_check8_a_spike_lowers_only_windows_that_reset_after_its_start(tmp_path):
-    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-20 05:00 UTC\n    pace: 0.3\n'
-                        '    release_by: 2026-11-21 05:00 UTC\n    why: "Dan: a big restart in two days"\n')
+    queue = spike_queue(programs=["unified archiving"], starts_at=posture.parse_moment("2026-11-20 05:00 UTC"),
+                        pace=0.3, release_by=posture.parse_moment("2026-11-21 05:00 UTC"),
+                        why="Dan: a big restart in two days")
     report = build(spike_ledger(tmp_path / "usage.sqlite"), queue)
     assert report["spikes"][0]["state"] == "pending"
     logins = {l["account"]: l for l in family(report, "claude")["windows"][0]["logins"]}
@@ -511,8 +538,9 @@ def test_check8_a_spike_lowers_only_windows_that_reset_after_its_start(tmp_path)
 
 
 def test_check8_a_spike_past_release_by_with_no_spend_reads_expired_and_goes(tmp_path):
-    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-17 05:00 UTC\n    pace: 0.3\n'
-                        '    release_by: 2026-11-18 04:00 UTC\n    why: "never came"\n')
+    queue = spike_queue(programs=["unified archiving"], starts_at=posture.parse_moment("2026-11-17 05:00 UTC"),
+                        pace=0.3, release_by=posture.parse_moment("2026-11-18 04:00 UTC"),
+                        why="never came")
     report = build(spike_ledger(tmp_path / "usage.sqlite"), queue)
     assert report["spikes"][0]["state"] == "expired"
     assert any("passed its release_by" in line for line in report["drift"])
@@ -524,8 +552,9 @@ def test_check8_a_for_program_spending_after_from_minus_two_hours_starts_the_spi
     conn = spike_ledger(tmp_path / "usage.sqlite")
     seed_calls(conn, "cc-ua", "anthropic", "work", [(M1 - HOUR, 2.0)])
     conn.commit()
-    queue = spike_queue('  - for: [unified archiving]\n    from: 2026-11-18 05:30 UTC\n    pace: 0.3\n'
-                        '    release_by: 2026-11-19 05:00 UTC\n    why: "starting now"\n')
+    queue = spike_queue(programs=["unified archiving"], starts_at=posture.parse_moment("2026-11-18 05:30 UTC"),
+                        pace=0.3, release_by=posture.parse_moment("2026-11-19 05:00 UTC"),
+                        why="starting now")
     report = build(conn, queue)
     assert report["spikes"][0]["state"] == "started"
     work = next(l for l in family(report, "claude")["windows"][0]["logins"] if l["account"] == "work")
@@ -541,23 +570,6 @@ def test_spike_states(now, first, expected):
 
 # --------------------------------------------------------------------------- the status page
 
-def test_the_queue_page_reads_tolerantly():
-    queue = posture.parse_queue(QUEUE)
-    entries = {e["program"]: e for e in queue["entries"]}
-    assert [e["rank"] for e in queue["entries"]] == [1, 2, 3]
-    assert entries["[ap:ZN65YR]"]["held"] and entries["[ap:ZN65YR]"]["hold"].startswith("halted for Claude quota")
-    assert entries["[ap:6MU3WV]"]["class"] == "important"            # 'ordinary' reads as important
-    assert entries["[ap:6MU3WV]"]["hold"] == "until the new allocator is live (Dan, 305)"
-    assert entries["[ap:6MU3WV]"]["note"].startswith("The Manager App")
-    assert entries["[ap:MDQ6N8]"]["held"] is False and queue["spikes"] == []
-
-
-def test_spikes_in_a_separate_fence_are_read_too():
-    note = QUEUE.replace("spikes: []\n", "") + ("\n```yaml\nspikes:\n  - for: [seat allocator]\n"
-                                                "    from: 2026-11-19 14:00 UTC\n    pace: 0.5\n```\n")
-    assert posture.parse_queue(note)["spikes"][0]["pace"] == 0.5
-
-
 def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_full_one(tmp_path):
     conn = f3_ledger(tmp_path / "usage.sqlite")
     seed_session(conn, "cc-ua", "[ap:ZN65YR]", role="Conductor", stamp="CONDUCTOR", name="PROGRAM · Unified")
@@ -565,8 +577,7 @@ def test_drift_names_a_quiet_listed_program_a_held_running_one_and_an_unlisted_f
     seed_session(conn, "cc-new", "[ap:NEWONE]", role="Conductor", stamp="CONDUCTOR", name="PROGRAM · New one")
     seed_calls(conn, "cc-new", "anthropic", "third", [(M1 - 120, 0.5)])
     conn.commit()
-    queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
-                                                       '  - program: "[ap:6MU3WV]"')
+    queue = overlay(quiet=True)
     observed = {handle: {"turn_live": True} for handle in ("[ap:ZN65YR]", "[ap:NEWONE]")}
     drift = build(conn, queue, replay=False, cards={"[ap:NEWONE]": {"kind": "full"}}, view=observed)["drift"]
     assert any("unified archiving [ap:ZN65YR] is held but running" in line for line in drift)
@@ -581,14 +592,13 @@ def test_u03_a_program_dan_paused_is_never_named_as_quiet_drift_and_nothing_else
     """U03 [ap:2UPBBM], [ap:4LRMMD]: paused means no nag. A listed program Program Core reads paused, or whose NOW group
     is paused, is never 'no calls for 24 h … finished?'; every other drift line, hold and governance stays as it was."""
     conn = f3_ledger(tmp_path / "usage.sqlite")
-    queue = QUEUE.replace('  - program: "[ap:6MU3WV]"', '  - program: "[ap:QUIET1]"\n    words: quiet one\n'
-                                                       '  - program: "[ap:6MU3WV]"')
+    queue = overlay(quiet=True)
     pause = {"in_force": True, "since": 1796400000.0, "by": "Dan", "via": "app:desktop", "why": None, "ref": None,
              "ended": None, "underlying": "running"}
     quiet = "quiet one [ap:QUIET1]: no calls for 24 h and no hold: finished?"
 
     def drift(**kw):
-        return posture.build_posture(conn, now=M1, queue=posture.parse_queue(queue), queue_source="test",
+        return posture.build_posture(conn, now=M1, queue=queue, queue_source="test",
                                      queue_error=None, view_error=None, **{"replay": False, "view": None, **kw})
 
     plain = drift()
@@ -656,8 +666,8 @@ def test_actual_provider_rejection_is_not_a_usable_annual_proposal_target():
 
 def test_the_command_replays_a_moment_as_json(tmp_path, capsys):
     f3_ledger(tmp_path / "usage.sqlite").close()
-    queue = tmp_path / "queue.md"
-    queue.write_text(QUEUE, encoding="utf-8")
+    queue = tmp_path / "queue.json"
+    queue.write_text(json.dumps(overlay()), encoding="utf-8")
     code = posture.main(["--json", "--db", str(tmp_path / "usage.sqlite"), "--queue-file", str(queue),
                          "--at", "2026-11-18T05:00:19Z"])
     assert code == 0
@@ -724,8 +734,8 @@ def test_main_all_flag_expands_program_list_and_json_stays_unchanged(tmp_path, c
         seed_calls(conn, f"ses_d{i}", "openai", "personal", [(M1 - HOUR, 0.5 + i * 0.1)])
     conn.commit()
     conn.close()
-    queue = tmp_path / "queue.md"
-    queue.write_text(QUEUE, encoding="utf-8")
+    queue = tmp_path / "queue.json"
+    queue.write_text(json.dumps(overlay()), encoding="utf-8")
     base = ["--db", str(tmp_path / "usage.sqlite"), "--queue-file", str(queue), "--at", "2026-11-18T05:00:19Z"]
     assert posture.main(base) == 0
     default_out = capsys.readouterr().out

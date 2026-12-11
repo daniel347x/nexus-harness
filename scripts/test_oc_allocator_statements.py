@@ -1,6 +1,11 @@
-"""All corrections use a fake Workflowy. Nothing here can write a live note."""
+"""Allocator statements: the typed engine is the authority, the corrections are version-CAS writes, nothing else.
+
+Every test runs offline against this test's own `engine.sqlite3` (conftest's `OC_ENGINE_DIR`); a program root's
+own notes still come from a fake Workflowy, because its cast, demand and registry history live there.
+"""
 import asyncio
 import copy
+import inspect
 import json
 from pathlib import Path
 
@@ -41,6 +46,25 @@ class FakeWorkflowy:
         return json.dumps({"success": True, "edits_applied": 1})
 
 
+class Mirror(FakeWorkflowy):
+    """A Workflowy client that only witnesses the one-way mirror pushes."""
+
+    def __init__(self):
+        super().__init__({})
+        self.pages = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def edit_note(self, handle, *args, **kwargs):
+        self.calls.append(("mirror", "edit_note", {"node_handle": handle}))
+        self.pages.append((handle, kwargs.get("note", args[-1] if args else "")))
+        return {"success": True}
+
+
 _CURRENT = {}
 
 
@@ -74,8 +98,31 @@ def _room_policy(monkeypatch):
                 pass
         store = _Store()
 
+        def __init__(self):
+            self._typed = None
+
         def policy(self, handle, **kw):
             return policy(self, handle, **kw)
+
+        def _reader(self):
+            """The typed reads go to this test's own engine store; only `policy` is served from the notes."""
+            if self._typed is None:
+                from engine.room import Room as RealRoom
+                from engine.store import Store
+                self._typed = RealRoom.over(Store.reader())
+            return self._typed
+
+        def allocator_queue(self, **kwargs):
+            return self._reader().allocator_queue(**kwargs)
+
+        def allocator_holds(self, **kwargs):
+            return self._reader().allocator_holds(**kwargs)
+
+        def allocator_ladders(self, **kwargs):
+            return self._reader().allocator_ladders(**kwargs)
+
+        def allocator_loop_state(self):
+            return self._reader().allocator_loop_state()
     monkeypatch.setattr(Room, "open", classmethod(lambda cls: FakeRoom()))
 
 
@@ -83,58 +130,115 @@ def run(awaitable):
     return asyncio.run(awaitable)
 
 
+def finish(value):
+    return asyncio.run(value) if inspect.isawaitable(value) else value
+
+
+def rows(table, where="", args=()):
+    from engine.store import Store
+    store = Store.open()
+    try:
+        return [dict(row) for row in store.read(f"SELECT * FROM {table} {where}", args)]
+    finally:
+        store.close()
+
+
+def seed_queue(*programs, **extra):
+    """One committed typed queue row per program."""
+    from engine.alloc import Allocator
+    from engine.store import Store
+    store = Store.open()
+    try:
+        writer = Allocator(store)
+        for program in programs:
+            writer.create_queue_entry(row={"queue_key": program, "program": program, "words": program,
+                                           "class": "important", "care": "flexible", "source": "dan",
+                                           **extra.get(program, {})}, updated_by="fixture")
+    finally:
+        store.close()
+
+
+def seed_ladder(name, tiers, *, roles=(), scope_kind="global", scope_key="*"):
+    """One committed typed ladder with its ordered rungs."""
+    from engine.alloc import Allocator
+    from engine.store import Store
+    ladder_id = f"{scope_kind}:{scope_key}:{name}"
+    rungs = [{"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": seat}
+             for tier, seats in tiers.items() for ordinal, seat in enumerate(seats)]
+    store = Store.open()
+    try:
+        Allocator(store).create_ladder(row={"ladder_id": ladder_id, "scope_kind": scope_kind,
+                                           "scope_key": scope_key, "ladder_name": name,
+                                           "roles_json": list(roles), "enabled": 1, "no_chinese": 0,
+                                           "source": "dan", "updated_by": "fixture"}, rungs=rungs)
+    finally:
+        store.close()
+    return ladder_id
+
+
 def fixture_read():
     wf = FakeWorkflowy({
         "ladders": "Keep this opening.\n```yaml\nseat_ladders: {work: {preferred: [sol]}}\nroles: {implementer: work}\n```\nTail.",
-        "queue": '```yaml\nallocator_queue:\n  - {program: "[ap:P]", words: full program}\n'
-                 '  - {program: "[ap:Q]", words: quick program}\n```\n',
-        "[ap:P]": "```yaml\npolicy: {class: important, care: flexible}\n```\n",
-        "[ap:Q]": "```yaml\npolicy: {profile: quick, worker: sol, row: Q1, maps: [map], "
+        "queue": '```yaml\nallocator_queue:\n  - {program: "[ap:PROG01]", words: full program}\n'
+                 '  - {program: "[ap:QUICK1]", words: quick program}\n```\n',
+        "[ap:PROG01]": "```yaml\npolicy: {class: important, care: flexible}\n```\n",
+        "[ap:QUICK1]": "```yaml\npolicy: {profile: quick, worker: sol, row: Q1, maps: [map], "
                     "conductor_model: anthropic/claude-test#max}\nquick_state: {state: running}\n```\n",
         "stage": "```yaml\nstage_configuration:\n  cast:\n    - {role: implementer, agent: sol}\n```\n",
-    }, {"[ap:P]": [{"uuid": "stage", "name": "⚙️ StageConfiguration · rev 2"}]})
+    }, {"[ap:PROG01]": [{"uuid": "stage", "name": "⚙️ StageConfiguration · rev 2"}]})
     _CURRENT["notes"] = wf.notes
     return wf
 
 
-def test_read_and_settings_keep_last_good_atomically(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path / "state"))
-    configured = statements.settings("ladders", "queue", "cockpit")
-    assert json.loads((tmp_path / "state/settings.json").read_text()) == configured
+def test_read_composes_the_typed_queue_and_only_writes_an_explicit_out(tmp_path):
+    seed_queue("[ap:PROG01]", "[ap:QUICK1]")
     wf = fixture_read()
     out = tmp_path / "out.json"
-    result = run(statements.read(wf, configured, now=1234, out=out))
-    assert result["schema"] == "allocator-statements/1"
-    assert result["programs"]["[ap:P]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
-    assert result["programs"]["[ap:Q]"]["cast"][0] == {"role": "quick worker", "agent": "sol"}
-    assert result["programs"]["[ap:Q]"]["conductor_model"] == "anthropic/claude-test#max"
-    saved = (tmp_path / "state/statements.json").read_bytes()
-    assert saved == out.read_bytes()
-    wf.fail_on = "[ap:Q]"
-    with pytest.raises(RuntimeError, match="unreachable"):
-        run(statements.read(wf, configured, now=4567, out=out))
-    assert (tmp_path / "state/statements.json").read_bytes() == saved == out.read_bytes()
-    assert not list((tmp_path / "state").glob(".*.json.*"))
+    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234, out=out))
+    assert result["schema"] == "allocator-statements/1" and result["read_at"] == 1234
+    assert [entry["program"] for entry in result["queue"]["entries"]] == ["[ap:PROG01]", "[ap:QUICK1]"]
+    assert result["ladders"]["block"]["seat_ladders"] == {}     # this fixture's engine holds no global ladder
+    assert result["programs"]["[ap:PROG01]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
+    assert result["programs"]["[ap:QUICK1]"]["cast"][0] == {"role": "quick worker", "agent": "sol"}
+    assert result["programs"]["[ap:QUICK1]"]["conductor_model"] == "anthropic/claude-test#max"
+    assert json.loads(out.read_text()) == result
+    assert not (tmp_path / "statements.json").exists()          # the side file is gone for good
     assert not wf.calls
 
 
-def test_declared_stage_configuration_is_read_without_title_discovery(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+def test_read_raises_before_writing_anything_when_a_program_note_fails(tmp_path):
+    seed_queue("[ap:PROG01]", "[ap:QUICK1]")
     wf = fixture_read()
-    wf.notes["[ap:P]"] += "```yaml\nprogram_interface:\n  seed:\n    stage_configuration: {handle: stage}\n```\n"
+    wf.fail_on = "[ap:QUICK1]"
+    out = tmp_path / "out.json"
+    with pytest.raises(RuntimeError, match="unreachable"):
+        run(statements.read(wf, {}, now=4567, out=out))
+    assert not out.exists() and not (tmp_path / "statements.json").exists()
+
+
+def test_the_ladder_block_is_the_typed_global_generation():
+    seed_ladder("implementers", {"preferred": ["sol", "glm"], "acceptable": ["grok"]}, roles=["implementer"])
+    seed_ladder("judges", {"preferred": ["opus"]}, roles=["adjudicator"])
+    seed_ladder("program-only", {"preferred": ["opus"]}, scope_kind="program", scope_key="[ap:PROG01]")
+    result = run(statements.read(fixture_read(), {}, now=1234))
+    block = result["ladders"]["block"]
+    assert block["seat_ladders"] == {"implementers": {"preferred": ["sol", "glm"], "acceptable": ["grok"],
+                                                      "last_resort": []},
+                                     "judges": {"preferred": ["opus"], "acceptable": [], "last_resort": []}}
+    assert block["roles"] == {"implementer": "implementers", "adjudicator": "judges"}
+    assert block["rules"] == {"cash_routes": []}
+
+
+def test_declared_stage_configuration_is_read_without_title_discovery():
+    seed_queue("[ap:PROG01]")
+    wf = fixture_read()
+    wf.notes["[ap:PROG01]"] += "```yaml\nprogram_interface:\n  seed:\n    stage_configuration: {handle: stage}\n```\n"
+
     async def no_discovery(handle):
         pytest.fail("A declared StageConfiguration handle must be read directly.")
     wf.children = no_discovery
-    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    assert result["programs"]["[ap:P]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
-
-
-def test_unknown_yaml_date_does_not_refuse_a_good_read(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    wf = fixture_read()
-    wf.notes["ladders"] = wf.notes["ladders"].replace("roles:", "reviewed: 2026-11-16\nroles:")
-    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    assert result["ladders"]["block"]["reviewed"] == "2026-11-16"
+    result = run(statements.read(wf, {}, now=1234))
+    assert result["programs"]["[ap:PROG01]"]["cast"] == [{"role": "implementer", "agent": "sol"}]
 
 
 CONDUCTOR_CASES = json.loads(
@@ -149,7 +253,7 @@ def test_running_conductor_envelope_reaches_compiler_and_cockpit(case, agents):
 
     # A wrapper with a different model and level must not supply a missing cast.
     (agents / "conductor.md").write_text("---\nmodel: anthropic/claude-test#high\n---\n")
-    root = "[ap:P]"
+    root = "[ap:PROG01]"
     running = {"sessions": [{"program": root, "role": "conductor", "agent": "conductor", **case["session"]}]}
     original = copy.deepcopy(running)
     wf = FakeWorkflowy({root: ""})
@@ -219,241 +323,58 @@ def test_no_observed_conductor_does_not_invent_a_cast_row(running):
     assert result["conductor_model"] is None and result["cast"] == []
 
 
-@pytest.mark.parametrize("bad_key", ["seat_ladders", "allocator_queue"])
-def test_bad_statement_preserves_last_good(tmp_path, monkeypatch, bad_key):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    path = tmp_path / "statements.json"
-    path.write_bytes(b"last good bytes\n")
-    wf = fixture_read()
-    wf.notes["ladders" if bad_key == "seat_ladders" else "queue"] = "not YAML"
-    with pytest.raises(ValueError, match="no readable"):
-        run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}))
-    assert path.read_bytes() == b"last good bytes\n"
+def test_pin_writes_the_typed_program_ladder_and_publishes_the_ladders_page():
+    wf = Mirror()
+    assert finish(statements.pin(wf, "[ap:PROG01]", "builders"))
+    ladder = rows("alloc_ladders", "WHERE ladder_id=?", ("program:[ap:PROG01]:builders",))[0]
+    assert (ladder["scope_kind"], ladder["scope_key"], ladder["pinned"]) == ("program", "[ap:PROG01]", 1)
+    assert wf.pages and wf.pages[0][0] == "[ap:UM3CSW]"
+    assert not finish(statements.pin(wf, "[ap:PROG01]", "builders"))     # already pinned
+    assert finish(statements.pin(wf, "[ap:PROG01]", "builders", off=True))
+    assert rows("alloc_ladders", "WHERE ladder_id=?", ("program:[ap:PROG01]:builders",))[0]["pinned"] == 0
+    assert not finish(statements.pin(wf, "[ap:PROG01]", "builders", off=True))
 
 
-POLICY = (
-    "Dan's words before.\n\n```yaml\n"
-    "policy:\n"
-    "  profile: quick # keep this\n"
-    "  worker: sol\n"
-    "  class: ordinary # class comment stays\n"
-    "  care: flexible\n"
-    "  exceptions:\n"
-    "    builders:\n"
-    "      only: [sol, glm] # binding list\n"
-    "      care: open # keep the comment\n"
-    "    audits: {care: careful, only: [opus]} # sibling\n"
-    "  hold_lines: 2 # line comment\n"
-    "  maps: [one, two]\n"
-    "  row: Q1\n"
-    "quick_state: {state: running}\n"
-    "```\n\nDan's words after.\n"
-)
+def test_hold_and_set_change_only_their_typed_columns_and_publish_the_queue():
+    seed_queue("[ap:PROG01]")
+    wf = Mirror()
+    assert finish(statements.hold(wf, "[ap:PROG01]", "3"))
+    assert rows("alloc_queue")[0]["lines_fixed"] == 3
+    assert finish(statements.hold(wf, "[ap:PROG01]", "off"))
+    assert rows("alloc_queue")[0]["lines_fixed"] is None
+    assert finish(statements.set(wf, "[ap:PROG01]", "class", "critical"))
+    assert rows("alloc_queue")[0]["class"] == "critical"
+    assert finish(statements.set(wf, "[ap:PROG01]", "class", "ordinary"))
+    assert rows("alloc_queue")[0]["class"] == "important"      # ordinary reads as important
+    assert finish(statements.set(wf, "[ap:PROG01]", "care", "8"))
+    assert rows("alloc_queue")[0]["care"] == "careful"         # an importance number keeps its care word
+    assert not finish(statements.set(wf, "[ap:PROG01]", "care", "careful"))
+    assert wf.pages and all(handle == "[ap:153CP4]" for handle, _ in wf.pages)
 
 
-def test_pin_hold_set_change_exactly_their_keys():
-    wf = FakeWorkflowy({"p": POLICY})
-    assert run(statements.pin(wf, "p", "builders"))
-    expected = POLICY.replace("care: open # keep the comment", "care: strict # keep the comment")
-    assert wf.notes["p"] == expected
-    assert run(statements.hold(wf, "p", "3"))
-    expected = expected.replace("hold_lines: 2", "hold_lines: 3")
-    assert wf.notes["p"] == expected
-    assert run(statements.set(wf, "p", "class", "important"))
-    expected = expected.replace("class: ordinary", "class: important")
-    assert wf.notes["p"] == expected
-    assert run(statements.set(wf, "p", "care", "8"))
-    expected = expected.replace("care: flexible", "care: 8")
-    assert wf.notes["p"] == expected
-    assert run(statements.pin(wf, "p", "builders", off=True))
-    expected = expected.replace("      care: strict # keep the comment\n", "")
-    assert wf.notes["p"] == expected
-    assert run(statements.hold(wf, "p", "off"))
-    expected = expected.replace("  hold_lines: 3 # line comment\n", "")
-    assert wf.notes["p"] == expected
-    assert all(verb == "edit" for _, verb, _ in wf.calls)
-    assert all(params["note_search"].startswith("```yaml\n") for _, _, params in wf.calls)
+def test_a_correction_names_a_missing_entry_instead_of_writing_one():
+    wf = Mirror()
+    with pytest.raises(ValueError, match="no allocator queue entry"):
+        finish(statements.hold(wf, "[ap:PROG01]", 2))
+    assert not wf.pages
 
 
-@pytest.mark.parametrize("flow", [False, True])
-def test_missing_keys_preserve_sibling_bytes_and_order(flow):
-    block = ("policy: {worker: sol, maps: [a, b], row: Q1}\nquick_state: {state: running}\n"
-             if flow else "policy:\n  worker: sol\n  maps: [a, b]\n  row: Q1\nquick_state: {state: running}\n")
-    note = "Before.\n```yaml\n" + block + "```\nAfter.\n"
-    wf = FakeWorkflowy({"p": note})
-    run(statements.pin(wf, "p", "builders"))
-    run(statements.hold(wf, "p", 2))
-    run(statements.set(wf, "p", "class", "important"))
-    new = extract_yaml_block(wf.notes["p"], "policy")
-    assert new["policy"] == {
-        "worker": "sol", "maps": ["a", "b"], "row": "Q1", "hold_lines": 2,
-        "exceptions": {"builders": {"care": "strict"}}, "class": "important",
-    }
-    assert "worker: sol" in wf.notes["p"] and "maps: [a, b]" in wf.notes["p"] and "row: Q1" in wf.notes["p"]
-    assert wf.notes["p"].endswith("quick_state: {state: running}\n```\nAfter.\n")
-
-
-def test_duplicate_selected_block_writes_nothing():
-    note = "```yaml\npolicy: {care: flexible}\n```\n" * 2
-    wf = FakeWorkflowy({"p": note})
-    with pytest.raises(ValueError, match="exactly once"):
-        run(statements.set(wf, "p", "care", "open"))
-    assert not wf.calls and wf.notes["p"] == note
-
-
-def test_absent_policy_appends_only_the_minimal_block():
-    note = "A full program.\n```yaml\nprogram_interface: {schema_version: 1}\n```\n"
-    wf = FakeWorkflowy({"p": note})
-    assert run(statements.hold(wf, "p", 2))
-    assert wf.notes["p"].startswith(note)
-    assert quick_policy(wf.notes["p"]) == quick_policy(note)
-    assert wf.notes["p"] == note + "\n```yaml\npolicy:\n  hold_lines: 2\n```"
-    assert extract_yaml_block(wf.notes["p"], "policy") == {"policy": {"hold_lines": 2}}
-    assert wf.calls[0][1] == "append_note"
-
-
-CORRECTION_FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures/allocator/compile/key-corrections.json").read_text(encoding="utf-8")
-)
-
-
-@pytest.mark.parametrize("case", CORRECTION_FIXTURE["cases"], ids=lambda case: case["name"])
-def test_correction_compile_seam_preserves_unnamed_labels(case, agents, monkeypatch, capsys):
-    import oc_allocator_compile as compile
-
-    for name, ref in CORRECTION_FIXTURE["agents"].items():
-        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
-    wf = FakeWorkflowy({"p": case["note"]})
-
-    class Context:
-        async def __aenter__(self):
-            return wf
-
-        async def __aexit__(self, *args):
-            return None
-
-    monkeypatch.setattr(statements, "Workflowy", Context)
-    for step in case["steps"]:
-        assert statements.main(step["args"]) == 0
-        assert capsys.readouterr().out == " ".join(step["args"]) + ": changed.\n"
-        data = run(statements._program(wf, "p"))
-        assert data["policy"] == step["policy"]
-        p = compile.compile_programs({
-            "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
-            "queue": {"entries": [{"program": "p", "words": case["words"], **case["queue"]}]},
-            "programs": {"p": data},
-        }, {}, str(agents))["programs"][0]
-        assert (p["class"], p["care"]) == (step["class"], step["care"])
-        assert p["hold_lines"] == step["policy"].get("hold_lines")
-        assert p["ladders"]["findings"]["strict"] == bool(
-            ((step["policy"].get("exceptions") or {}).get("findings") or {}).get("care") == "strict")
-    if "policy:" not in case["note"]:
-        assert wf.notes["p"].startswith(case["note"])
-        assert wf.calls[0][1] == "append_note"
-    else:
-        assert "class: critical # Dan's root choice" in wf.notes["p"]
-        assert wf.notes["p"].endswith("```\nAfter.\n")
-
-
-def test_astra_and_fable_only_list_admits_named_deciding_seat(agents):
-    import oc_allocator_compile as compile
-
-    for name, ref in CORRECTION_FIXTURE["agents"].items():
-        (agents / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n", encoding="utf-8")
-    wf = FakeWorkflowy({"p": "```yaml\npolicy:\n  care: flexible\n  exceptions:\n"
-                             "    findings: {only: [astra-max]}\n"
-                             "    deciding: {only: [fable52-max]}\n```\n"})
-    data = run(statements._program(wf, "p"))
-    p = compile.compile_programs({
-        "ladders": {"block": CORRECTION_FIXTURE["ladders"]},
-        "queue": {"entries": [{"program": "p", "words": "Astra and Fable fixture"}]},
-        "programs": {"p": data},
-    }, {}, str(agents))["programs"][0]
-    assert p["ladders"]["findings"]["seats"][0]["agent"] == "astra-max"
-    assert p["ladders"]["deciding"]["seats"][0]["agent"] == "fable52-max"
-    assert p["ladders"]["deciding"]["seats"][0]["tier"] == "last_resort"
-    assert p["ladders"]["deciding"]["named_only"]
-    assert p["notes"] == []
-    assert not wf.calls
-
-
-def test_pin_off_receipt_distinguishes_changed_and_already_removed(monkeypatch, capsys):
-    wf = FakeWorkflowy({"p": "```yaml\npolicy: {exceptions: {findings: {care: strict}}}\n```\n"})
-
-    class Context:
-        async def __aenter__(self):
-            return wf
-
-        async def __aexit__(self, *args):
-            return None
-
-    monkeypatch.setattr(statements, "Workflowy", Context)
-    assert statements.main(["pin", "p", "findings", "off"]) == 0
-    assert capsys.readouterr().out == "pin p findings off: changed.\n"
-    assert statements.main(["pin", "p", "findings", "off"]) == 0
-    assert capsys.readouterr().out == "pin p findings off: already as requested.\n"
-    assert len(wf.calls) == 1
-
-
-@pytest.fixture
-def agents(tmp_path, monkeypatch):
-    directory = tmp_path / "agents"
-    directory.mkdir()
-    for name, ref in {"sol": "openai/gpt-test#max", "glm": "zai-coding-plan/glm-test#max",
-                      "quick-glm": "zai-coding-plan/glm-test#max"}.items():
-        (directory / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n")
-    return directory
-
-
-def test_never_removes_only_target_entries_in_tiers_ratings_and_company_block(agents):
-    note = (
-        "Opening.\n```yaml\nseat_ladders:\n"
-        "  findings:\n"
-        "    preferred: [sol, glm, quick-glm] # keep the other seat\n"
-        "    ratings: {glm: 4, sol: 1} # keep this\n"
-        "    company_facing: {acceptable: [glm, sol]}\n"
-        "  deciding:\n"
-        "    acceptable:\n"
-        "      - glm # remove this item\n"
-        "      - sol # leave this item\n"
-        "  other: {preferred: [glm]}\n"
-        "roles: {finder: findings}\n"
-        "groups: {audits: [findings, deciding]}\n"
-        "rules: {extra: text}\n"
-        "```\nClosing.\n"
-    )
-    expected = note.replace("[sol, glm, quick-glm]", "[sol]").replace("{glm: 4, sol: 1}", "{sol: 1}")
-    expected = expected.replace("[glm, sol]", "[sol]").replace("      - glm # remove this item\n", "")
-    wf = FakeWorkflowy({"l": note})
-    assert run(statements.never(wf, "glm", "audits", {"ladders": "l"}, agents_dir=agents))
-    assert wf.notes["l"] == expected
-    assert len(wf.calls) == 1
+def test_never_removes_only_the_named_seat_from_the_named_ladder(agents):
+    seed_ladder("findings", {"preferred": ["sol", "glm", "quick-glm"], "company_facing": ["glm", "sol"]},
+                roles=["finder"])
+    seed_ladder("deciding", {"acceptable": ["glm", "sol"]}, roles=["adjudicator"])
+    wf = Mirror()
+    assert finish(statements.never(wf, "glm", "findings", agents_dir=agents))
+    by_tier = {(row["tier"], row["agent"]) for row in rows("alloc_ladder_rungs")}
+    assert ("preferred", "sol") in by_tier and ("preferred", "glm") not in by_tier
+    assert ("company_facing", "sol") in by_tier and ("company_facing", "glm") not in by_tier
+    assert ("acceptable", "glm") in by_tier                      # the ladder it did not name is untouched
     # A role names only the ladder the page maps it to.
-    assert not run(statements.never(wf, "glm", "finder", {"ladders": "l"}, agents_dir=agents))
-
-
-def test_removing_flow_last_key_and_empty_sequence():
-    assert statements._edit_path("policy: {care: open, hold_lines: 2}\n", ["policy", "hold_lines"], remove=True) == \
-        "policy: {care: open}\n"
-    assert statements._edit_path("policy: {hold_lines: 2}\n", ["policy", "hold_lines"], remove=True) == "policy: {}\n"
-
-
-def test_alias_occurrence_is_edited_without_changing_its_anchor():
-    body = "defaults: &defaults {care: open, only: [sol]}\npolicy:\n  exceptions:\n    builders: *defaults\n"
-    edited = statements._edit_path(body, ["policy", "exceptions", "builders", "care"], "strict")
-    assert edited.startswith("defaults: &defaults {care: open, only: [sol]}\n")
-    assert yaml_policy(edited)["exceptions"]["builders"] == {"care": "strict", "only": ["sol"]}
-
-
-def test_pin_off_then_on_with_an_empty_block_mapping():
-    wf = FakeWorkflowy({"p": "```yaml\npolicy:\n  exceptions:\n    builders:\n      care: strict\n```\n"})
-    run(statements.pin(wf, "p", "builders", off=True))
-    run(statements.pin(wf, "p", "builders"))
-    assert yaml_policy(wf.notes["p"].split("```yaml\n", 1)[1].rsplit("```", 1)[0])["exceptions"]["builders"] == {"care": "strict"}
-
-
-def yaml_policy(body):
-    return extract_yaml_block("```yaml\n" + body + "```", "policy")["policy"]
+    assert finish(statements.never(wf, "glm", "adjudicator", agents_dir=agents))
+    assert not [row for row in rows("alloc_ladder_rungs")
+                if row["ladder_id"] == "global:*:deciding" and row["agent"] == "glm"]
+    assert not finish(statements.never(wf, "glm", "adjudicator", agents_dir=agents))
+    assert wf.pages and wf.pages[0][0] == "[ap:UM3CSW]"
 
 
 def test_publish_uses_one_edit_of_only_the_configured_cockpit(tmp_path):
@@ -469,6 +390,15 @@ def test_publish_uses_one_edit_of_only_the_configured_cockpit(tmp_path):
     assert len(wf.calls) == 1
 
 
+def test_publish_takes_the_cockpit_node_from_the_environment(tmp_path, monkeypatch):
+    file = tmp_path / "cockpit.txt"
+    file.write_text("Cockpit.\n")
+    monkeypatch.setenv("OC_ALLOCATOR_COCKPIT_NODE", "cockpit")
+    wf = FakeWorkflowy({"cockpit": "Old cockpit."})
+    assert run(statements.publish(wf, file)) == "cockpit"
+    assert wf.notes["cockpit"] == "Cockpit.\n"
+
+
 @pytest.mark.parametrize("verb", ["read", "settings", "pin", "never", "hold", "set", "publish"])
 def test_every_statements_verb_answers_help(verb):
     with pytest.raises(SystemExit) as result:
@@ -478,20 +408,25 @@ def test_every_statements_verb_answers_help(verb):
 
 def test_missing_publish_setting_is_named_without_opening_workflowy(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    monkeypatch.delenv("OC_ALLOCATOR_COCKPIT_NODE", raising=False)
     monkeypatch.setattr(statements, "Workflowy", lambda: pytest.fail("No client should open for a missing setting."))
     assert statements.main(["publish", "--file", str(tmp_path / "cockpit.txt")]) == 2
     assert "missing cockpit_node" in capsys.readouterr().err
 
 
-def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
+def test_main_settings_reports_without_a_state_file(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    with pytest.raises(SystemExit) as help_exit:
-        statements.main(["--help"])
-    assert help_exit.value.code == 0
     assert statements.main(["settings", "--ladders", "l", "--queue", "q"]) == 0
-    assert (tmp_path / "settings.json").exists()
+    assert "engine.sqlite3 is the ladder and queue authority" in capsys.readouterr().err
+    assert not (tmp_path / "settings.json").exists()
+
+
+def test_main_read_error_exits_two_without_a_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    seed_queue("[ap:PROG01]")
     wf = fixture_read()
-    wf.fail_on = "l"
+    wf.fail_on = "[ap:PROG01]"
+
     class Context:
         async def __aenter__(self):
             return wf
@@ -501,54 +436,31 @@ def test_main_help_and_read_error_leave_state(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(statements, "_launch", lambda *args: {"sessions": []})
     assert statements.main(["read"]) == 2
     assert "unreachable" in capsys.readouterr().err
+    assert not (tmp_path / "statements.json").exists()
 
 
-def test_demand_quick_policy_and_rootless_queue_reach_compile(tmp_path, monkeypatch, agents):
+@pytest.fixture
+def agents(tmp_path, monkeypatch):
+    directory = tmp_path / "agents"
+    directory.mkdir()
+    for name, ref in {"sol": "openai/gpt-test#max", "glm": "zai-coding-plan/glm-test#max",
+                      "quick-glm": "zai-coding-plan/glm-test#max"}.items():
+        (directory / f"{name}.md").write_text(f"---\nmodel: {ref}\n---\n")
+    return directory
+
+
+def test_a_policy_demand_reaches_compile_and_program_interface_demand_is_ignored(agents):
     import oc_allocator_compile as compile
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
+    seed_queue("[ap:QUICK1]", "[ap:PROG01]")
     wf = fixture_read()
-    wf.notes["[ap:Q]"] = wf.notes["[ap:Q]"].replace(
+    wf.notes["[ap:QUICK1]"] = wf.notes["[ap:QUICK1]"].replace(
         "profile: quick", "profile: quick, demand: {shape: quick}")
-    wf.notes["queue"] = wf.notes["queue"].replace(
-        "```\n", "  - {words: rootless job, demand: {shape: full, cadence: daily}}\n```\n")
-    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    compiled = compile.compile_programs(result, {}, str(agents))["programs"]
-    assert result["programs"]["[ap:Q]"]["policy"]["demand"] == {"shape": "quick"}
-    assert compiled[1]["demand"]["source"] == "policy" and compiled[1]["demand"]["lines_possible"] == 1
-    assert compiled[2]["demand"]["source"] == "queue_entry" and compiled[2]["demand"]["cadence"] == "daily"
-    assert not wf.calls
-
-
-def test_demand_absent_statements_keep_exact_existing_keys_and_bytes(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    result = run(statements.read(fixture_read(), {"ladders": "ladders", "queue": "queue"}, now=1234))
-    expected = {
-        "[ap:P]": {"title": "Title [ap:P]", "policy": {
-                       "class": "important", "care": "flexible",
-                       "cast": [{"role": "implementer", "agent": "sol"}]},
-                   "policy_present": True, "cast": [{"role": "implementer", "agent": "sol"}],
-                   "conductor_model": None, "company_facing": False, "running_sessions": []},
-        "[ap:Q]": {"title": "Title [ap:Q]", "policy": {
-            "profile": "quick", "worker": "sol", "row": "Q1", "maps": ["map"],
-            "conductor_model": "anthropic/claude-test#max"},
-            "policy_present": True, "cast": [{"role": "quick worker", "agent": "sol"},
-                                           {"role": "Conductor", "model": "anthropic/claude-test#max"}],
-            "conductor_model": "anthropic/claude-test#max", "company_facing": False, "running_sessions": []},
-    }
-    assert result["programs"] == expected
-    result["programs"] = expected
-    assert (tmp_path / "statements.json").read_bytes() == (
-        json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
-
-
-def test_demand_program_interface_is_ignored_and_unparsed_stage_has_no_section(tmp_path, monkeypatch):
-    monkeypatch.setenv("OC_ALLOCATOR_STATE", str(tmp_path))
-    wf = fixture_read()
-    baseline = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    wf.notes["[ap:P]"] += "```yaml\nprogram_interface: {demand: {shape: quick}}\n```\n"
-    assert run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234)) == baseline
-    wf.notes["stage"] = "```yaml\nstage_configuration: [unclosed\n  demand: {shape: full}\n```\n"
-    result = run(statements.read(wf, {"ladders": "ladders", "queue": "queue"}, now=1234))
-    assert "demand" not in result["programs"]["[ap:P]"]
-    assert result["programs"]["[ap:P]"]["cast"] == []
+    result = run(statements.read(wf, {}, now=1234))
+    compiled = {row["program"]: row for row in compile.compile_programs(result, {}, str(agents))["programs"]}
+    assert result["programs"]["[ap:QUICK1]"]["policy"]["demand"] == {"shape": "quick"}
+    assert compiled["[ap:QUICK1]"]["demand"]["source"] == "policy"
+    assert compiled["[ap:QUICK1]"]["demand"]["lines_possible"] == 1
+    wf.notes["[ap:PROG01]"] += "```yaml\nprogram_interface: {demand: {shape: quick}}\n```\n"
+    again = run(statements.read(wf, {}, now=1234))
+    assert "demand" not in again["programs"]["[ap:PROG01]"]
     assert not wf.calls
