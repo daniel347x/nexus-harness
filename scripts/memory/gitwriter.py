@@ -35,8 +35,8 @@ REQUESTS_LOCK = "requests.lock"
 DONE_RETENTION_S = 24 * 3600
 FAILED_RETENTION_S = 7 * 24 * 3600
 
-VALID_KINDS = ("claim", "horizon", "seed", "artifact")
-PURE_GIT_KINDS = frozenset(("claim", "horizon", "seed", "artifact"))
+VALID_KINDS = ("claim", "horizon", "render_topics", "render_horizon", "seed", "artifact")
+PURE_GIT_KINDS = frozenset(VALID_KINDS)
 STATES = ("pending", "committed", "delivering", "delivered", "uncertain", "done", "failed")
 TERMINAL_STATES = frozenset(("done", "failed"))
 IN_FLIGHT_STATES = frozenset(("pending", "committed", "delivering", "delivered"))
@@ -327,106 +327,54 @@ def prune_done_requests(state_dir: Path, *, now: float | None = None) -> dict:
 # ------------------------------------------------------------------ the pure appliers
 
 
+def _claims_db_path(payload: dict) -> Path:
+    """The claims database a request renders from: its own path, else the configured default."""
+    if payload.get("claims_db_path"):
+        return Path(payload["claims_db_path"]).expanduser()
+    from memory import config
+    return Path(config.load()["claims_db_path"]).expanduser()
+
+
 def _apply_claim(repo: Repo, payload: dict) -> tuple[dict[str, bytes], str, dict | None]:
+    """Render topic files strictly from ClaimsStore rows; never read legacy Markdown."""
     from memory import claims as claims_mod, formats
-    action = payload["action"]
-    if action == "add":
-        topics = claims_mod.read_topics(repo)
-        existing = {item["id"]: item for item in claims_mod._all_claims(topics)}
-        accepted, refused, superseded = [], [], []
-        changed: set[str] = set()
-        for entry in payload["claims"]:
-            item_num = entry["item"]
-            claim = deepcopy(entry["claim"])
-            slug = claim["topic"]
-            try:
-                if slug not in topics and not (entry.get("topic_title") and entry.get("topic_header")):
-                    raise ValueError("quotation draft for a new topic needs topic_title and topic_header")
-                for ident in claim.get("supersedes") or []:
-                    if not isinstance(ident, str) or ident not in existing or existing[ident]["state"] != "active":
-                        raise ValueError(f"quotation draft supersedes a missing or non-active claim: {ident}")
-            except ValueError as error:
-                reason = str(error)
-                if "quotation" not in reason.lower():
-                    reason = "quotation draft refused: " + reason
-                refused.append({"item": item_num, "heading": claim.get("heading"), "reason": reason})
-                continue
-            if slug not in topics:
-                header = "\n".join(line if line.startswith(">") else "> " + line
-                                   for line in str(entry["topic_header"]).splitlines())
-                topics[slug] = {"title": entry["topic_title"], "header": header, "claims": []}
-            accepted.append(claim)
-            topics[slug]["claims"].append(claim)
-            changed.add(slug)
-            for ident in claim.get("supersedes") or []:
-                old = existing[ident]
-                old["state"] = "superseded"
-                old["superseded_by"] = claim
-                changed.add(old["topic"])
-                superseded.append(ident)
-        if accepted:
-            prefix = f"CLM-{payload['day']}-"
-            occupied = []
-            for item in claims_mod._all_claims(topics):
-                cid = item.get("id")
-                if isinstance(cid, str) and cid.startswith(prefix):
-                    tail = cid[len(prefix):]
-                    if tail.isdigit():
-                        occupied.append(int(tail))
-            counter = max(occupied, default=0)
-            for claim in accepted:
-                counter += 1
-                claim["id"] = prefix + f"{counter:03d}"
-            for item in claims_mod._all_claims(topics):
-                if isinstance(item.get("superseded_by"), dict):
-                    item["superseded_by"] = item["superseded_by"]["id"]
+    from memory.claims_store import ClaimsStore
+
+    claims = ClaimsStore(_claims_db_path(payload))
+    try:
+        slugs = list(payload.get("slugs") or payload.get("topics") or ())
+        if not slugs and payload.get("topic"):
+            slugs = [payload["topic"]]
+        elif not slugs and payload.get("target_slug"):
+            slugs = [payload["target_slug"]]
+        elif not slugs:
+            slugs = [topic["slug"] for topic in claims.list_topics()]
+        headers = payload.get("topic_headers") or {}
         files = {
-            f"memory/claims/{slug}.md": formats.render_topic_file(topics[slug]).encode("utf-8")
-            for slug in sorted(changed)
-        } if accepted else {}
-        run = payload.get("run")
-        subject = f"memory · L4 · {run or 'terminal'} · {len(accepted)} claims ({len(superseded)} supersede)"
-        message = claims_mod._message(subject, payload.get("reason", "oc.sh mem claim add"), payload["by"])
-        return files, message, {"accepted": accepted, "refused": refused, "superseded": superseded}
-
-    if action in ("revoke", "confirm"):
-        ident = payload["claim_id"]
-        topic_slug = payload.get("topic")
-        rel = f"memory/claims/{topic_slug}.md" if topic_slug else None
-        topic_data = None
-        if rel:
-            raw = repo.show(rel)
-            if raw is not None:
-                parsed = formats.parse_topic_file(raw)
-                if any(c.get("id") == ident for c in parsed["claims"]):
-                    topic_data = parsed
-        if topic_data is None:
-            topics = claims_mod.read_topics(repo)
-            for slug, parsed in topics.items():
-                if any(c.get("id") == ident for c in parsed["claims"]):
-                    topic_slug, rel, topic_data = slug, f"memory/claims/{slug}.md", parsed
-                    break
-        if topic_data is None or rel is None:
-            raise ValueError(f"claim not found: {ident}")
-        claim = next(c for c in topic_data["claims"] if c.get("id") == ident)
-        if action == "revoke":
-            claim["state"] = "revoked"
-            claim["revoked"] = {
-                "at": payload["at"],
-                "reason": payload["reason"],
-                "by_turn": payload.get("by_turn"),
-            }
-        else:
-            claim["confirmed_at"] = payload["confirmed_at"]
-        rendered = formats.render_topic_file(topic_data).encode("utf-8")
-        return {rel: rendered}, payload["message"], {"claim": claim}
-
-    raise ValueError(f"unknown claim action: {action!r}")
+            f"memory/claims/{slug}.md": formats.render_topic_file(
+                claims.topic_payload(slug, header=headers.get(slug))).encode("utf-8")
+            for slug in sorted(set(slugs))
+        }
+    finally:
+        claims.close()
+    message = payload.get("message") or claims_mod._message(
+        f"memory · L4 · {payload.get('run') or 'terminal'} · render {len(files)} topic(s)",
+        payload.get("reason", "oc.sh mem claims render"),
+        payload.get("by", "terminal"))
+    return files, message, {"action": "render_topics", "slugs": sorted(set(slugs)),
+                            "rendered": len(files)}
 
 
 def _apply_horizon(repo: Repo, payload: dict) -> tuple[dict[str, bytes], str, dict | None]:
+    """Compile horizon.md strictly from ClaimsStore rows; never read legacy Markdown."""
     from memory import claims as claims_mod, formats
-    all_claims = claims_mod._all_claims(claims_mod.read_topics(repo))
+    from memory.claims_store import ClaimsStore
+
+    claims = ClaimsStore(_claims_db_path(payload))
+    try:
+        all_claims = claims.list_claims()
+    finally:
+        claims.close()
     now_dt = claims_mod._instant(payload["now_iso"])
     text = formats.render_horizon(all_claims, now_dt)
     active = sum(item["state"] == "active" for item in all_claims)
@@ -434,7 +382,7 @@ def _apply_horizon(repo: Repo, payload: dict) -> tuple[dict[str, bytes], str, di
     message = claims_mod._message(
         f"memory · horizon · {active} active claims",
         payload.get("reason", "oc.sh mem claims horizon"),
-        payload["by"],
+        payload.get("by", "terminal"),
     )
     return {"memory/horizon.md": raw}, message, {"active": active, "bytes": len(raw)}
 
@@ -504,6 +452,8 @@ def _apply_artifact(repo: Repo, payload: dict, *, request_id: str) -> tuple[str 
 _MEMORY_APPLIERS = {
     "claim": _apply_claim,
     "horizon": _apply_horizon,
+    "render_topics": _apply_claim,
+    "render_horizon": _apply_horizon,
     "seed": _apply_seed,
 }
 
@@ -511,11 +461,34 @@ _MEMORY_APPLIERS = {
 # ------------------------------------------------------------------ drain
 
 
+def _record_s10_commit(payload: dict, kind: str, request_id: str,
+                       commit_val: str | None) -> None:
+    """Write the real commit a one-way S10 render produced into mem_s10_applied_requests."""
+    if kind not in ("claim", "horizon", "render_topics", "render_horizon"):
+        return
+    if commit_val in (None, "noop"):
+        return
+    action = payload.get("action") or (
+        "render_horizon" if kind in ("horizon", "render_horizon") else "render_topics")
+    if action not in ("render_topics", "render_horizon", "import_sync"):
+        return
+    slugs = payload.get("slugs")
+    target_slug = (payload.get("target_slug") or payload.get("topic")
+                   or (slugs[0] if isinstance(slugs, list) and len(slugs) == 1 else None))
+    from memory.claims_store import ClaimsStore
+    claims = ClaimsStore(_claims_db_path(payload))
+    try:
+        claims.record_s10_applied(request_id, action, target_slug=target_slug,
+                                  git_sha=commit_val, applied_at_ms=int(time.time() * 1000))
+    finally:
+        claims.close()
+
+
 # @beacon[
 #   id=memory-gitwriter@drain,
 #   slice_labels=opc-memory,opc-export,
 #   kind=ast,
-#   comment=Under the caller's writer.lock: prunes expired done requests, then drains pending requests in sequence order (up to max_requests, yielding immediately to live waiting marks when requested). Checks base-to-HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure HEAD applier per kind, and persists each state transition under requests.lock before the next request applies.,
+#   comment=Under the caller's writer.lock: prunes expired done requests, then drains pending requests in sequence order (up to max_requests, yielding immediately to live waiting marks when requested). Checks base-to-HEAD ancestry via Request trailer so replays never overwrite newer effects, runs one pure HEAD applier per kind (claims and horizon render strictly one-way from ClaimsStore), records each render's real commit SHA in mem_s10_applied_requests, and persists each state transition under requests.lock before the next request applies.,
 # ]
 def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waiters: bool = False,
           stop_after_id: str | None = None, engine_store=None, now: float | None = None) -> list[dict]:
@@ -622,6 +595,8 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                     repo.reset_index()
                 raise
 
+        _record_s10_commit(payload, kind, req_id, commit_val)
+
         # Update this request's state under requests.lock BEFORE applying the next request.
         next_state = "done" if kind in PURE_GIT_KINDS else "committed"
         with requests_lock(state_dir):
@@ -651,7 +626,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
 #   id=memory-gitwriter@MemoryWriter,
 #   slice_labels=opc-memory,opc-export,opc-data-map,
 #   kind=ast,
-#   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock) and drain pending requests in sequence order with Request trailer ancestry idempotency. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
+#   comment=The one writer of nexus-data/memory/ and HTML artifacts: submit persists one durable JSON request atomically into requests/active/ under requests.lock before any wait (deduplicating against active requests); complete and drain_now acquire writer.lock strictly via Repo.foreground() (waiting mark plus blocking flock) and drain pending requests in sequence order with Request trailer ancestry idempotency, rendering claims and horizon one-way from ClaimsStore and logging each real commit SHA. Wait expiry raises Queued (exit 4) leaving the request standing; never drops a request.,
 # ]
 class MemoryWriter:
     """Durable request submitter and foreground drainer for nexus-data/memory/ and HTML artifacts."""
