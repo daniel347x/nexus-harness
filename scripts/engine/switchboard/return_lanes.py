@@ -543,7 +543,12 @@ def _policy_map(program: str):
 
         async def go():
             async with Workflowy() as wf:
-                return (await _light_context(program, BookkeepingRuntime(wf))).get("policy")
+                runtime = BookkeepingRuntime(wf)
+                if getattr(runtime, "_IS_REAL_BOOKKEEPING_RUNTIME", False):
+                    # The O(1) SQLite read, never the retired inventory seam; a monkeypatched
+                    # double (a function factory, not this class) keeps its own legacy path.
+                    runtime.engine_authority = True
+                return (await _light_context(program, runtime)).get("policy")
         return asyncio.run(go())
     try:
         return read(), ""

@@ -103,6 +103,7 @@ LIVE_OUTCOME_TO_SQL: dict[str, str] = {
     "in_progress": "in_progress",
     "completed": "completed",
     "failed": "failed",
+    "observation unknown": "unknown",
     "unknown": "unknown",
     "abandoned": "abandoned",
 }
@@ -917,8 +918,10 @@ class Bookkeeping:
         summary_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self._tx(tx) as cursor:
             row = cursor.execute(
-                "SELECT version FROM prog_operation_journals WHERE journal_key = ?", (key,)
+                "SELECT version, outcome FROM prog_operation_journals WHERE journal_key = ?", (key,)
             ).fetchone()
+            if row is not None and row["outcome"] == "abandoned" and sql_outcome != "abandoned":
+                raise BookkeepingConflict("journal_abandoned", code="conflict")
             if row is None:
                 cursor.execute(
                     "INSERT INTO prog_operation_journals("
@@ -1316,6 +1319,56 @@ class Bookkeeping:
                 raise BookkeepingConflict(f"item {item_kind}:{item_key} changed under us", code="conflict")
         return {"program": handle, "item_kind": item_kind, "item_key": str(item_key),
                 "status": status, "version": version + 1}
+
+    def update_item(
+        self,
+        program: str,
+        item_kind: str,
+        item_key: str,
+        *,
+        session_id: str | None = None,
+        payload_updates: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Merge a start readback into one open item under its own version.
+
+        A missing or already settled/retired row is a clean no-op (``updated: False``): a quick
+        program and a support job carry no ``in_flight`` item, and a late readback must never
+        fail the operation that already recorded its start."""
+        self.require_migrated()
+        handle = normalize_program(program)
+        kind = str(item_kind)
+        key = str(item_key)
+        if kind not in ITEM_KINDS:
+            raise BookkeepingInvalid(f"an item kind is one of {ITEM_KINDS}, not {kind!r}")
+        if not key.strip():
+            raise BookkeepingInvalid("an item key is required")
+        updates = dict(payload_updates or {})
+        if session_id is not None:
+            updates.setdefault("session_id", str(session_id))
+        stamp = self._now(now)
+        with self.store.write("prog") as tx:
+            row = tx.execute(
+                "SELECT version, status, session_id, payload_json FROM prog_conductor_items "
+                "WHERE program = ? AND item_kind = ? AND item_key = ?",
+                (handle, kind, key),
+            ).fetchone()
+            if row is None or row["status"] != "open":
+                return {"program": handle, "item_kind": kind, "item_key": key,
+                        "session_id": session_id, "updated": False, "at": stamp}
+            version = int(row["version"])
+            payload = _as_mapping(row["payload_json"]) or {}
+            payload.update(updates)
+            session = str(session_id) if session_id is not None else row["session_id"]
+            changed = tx.execute(
+                "UPDATE prog_conductor_items SET session_id = ?, payload_json = ?, version = version + 1 "
+                "WHERE program = ? AND item_kind = ? AND item_key = ? AND version = ? AND status = 'open'",
+                (session, _json_object(payload, "item payload"), handle, kind, key, version),
+            ).rowcount
+            if changed != 1:
+                raise BookkeepingConflict(f"item {kind}:{key} changed under us", code="conflict")
+        return {"program": handle, "item_kind": kind, "item_key": key, "session_id": session,
+                "updated": True, "status": "open", "version": version + 1, "at": stamp}
 
     def abandon_journal(
         self,
