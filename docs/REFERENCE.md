@@ -1743,9 +1743,10 @@ Desk cutover of 2026-12-10 (`47d6b4e0`), the Desk's two rows: `oc-desk-sweep` (a
 every minute) and `desk-health` (`desk_health_reading`, a read-only look at the Desk's tables in `engine.sqlite3`;
 `docs/architecture/opc-engine-check.md` §3): 42 rows in all. `desk-health` is quiet (`off`) until the Desk's protocol
 reads live; after that it reports a problem when the sweep has stamped no heartbeat (or its heartbeat is five minutes
-old while deliveries are active), when a delivery has been pending or dispatched for ten minutes, when a delivery is
-uncertain or failed, when any run is `abandoned` (legacy runs imported at the cutover included), or when
-`memory/rulings` or `memory/desk-modes.yaml` is still in nexus-data's `HEAD`. A problem lasting five minutes
+old while Desk messages are active), when a non-legacy Desk ruling or notice has been pending or delivering in Mail
+(`msg_messages`, which owns every Desk delivery since W2-C) for ten minutes, when one is uncertain or returned (before
+the mailbox table exists it reads `desk_rulings.delivery_state` instead), when any run is `abandoned` (runs carry no
+legacy filter), or when `memory/rulings` or `memory/desk-modes.yaml` is still in nexus-data's `HEAD`. A problem lasting five minutes
 (`STALE_AFTER`) makes the row down. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
 OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
 daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
