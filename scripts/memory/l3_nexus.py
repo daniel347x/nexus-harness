@@ -13,6 +13,8 @@ import time
 
 from memory import edges, labels, retention, store
 from memory import l2_sessions as pages
+from oc_export_manifest import (ManifestMissingError, is_manifest_path, unit_ident_for_path,
+                                validate_index_manifest, validate_unit_manifest)
 
 
 ROOTS = ("programs", "reports", "docks")
@@ -136,12 +138,10 @@ def ap_core(value):
     return match[1] if match else text or None
 
 
-def program_of(path, meta):
-    core = ap_core(meta.get("program"))
-    if not core and path.startswith("programs/"):
-        match = re.search(r"/\d{2}--([A-Z0-9]{4,8})--", path)
-        core = match[1] if match else None
-    return f"[ap:{core}]" if core else None
+def _strip_frontmatter_body(text: str) -> str:
+    """A file's body without a leading `--- … ---` block, read without `frontmatter()` (a manifested file)."""
+    match = re.match(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", text, re.S)
+    return text[match.end():].lstrip("\r\n") if match else text
 
 
 def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
@@ -150,15 +150,34 @@ def record(raw_title, text, meta, *, suffix=None, depth=1, parent=None):
             "tags": tags, "text": text, "depth": depth, "parent": parent, "frontmatter": meta}
 
 
+def _manifest_meta(unit_manifest, record_manifest, path):
+    """The header-shaped metadata a manifested file's records carry; never read from the file itself."""
+    if unit_manifest is None and record_manifest is None:
+        return None
+    meta = {
+        "node": (record_manifest or {}).get("node_uuid") or (unit_manifest or {}).get("node_uuid") or "",
+        "ap": ap_core((record_manifest or {}).get("ap_id") or (unit_manifest or {}).get("unit_id")) or "",
+        "program": (unit_manifest or {}).get("unit_core") or "",
+        "created": (record_manifest or {}).get("created_at") or (unit_manifest or {}).get("created_at") or "",
+        "state": (record_manifest or {}).get("export_state") or ("live" if unit_manifest else ""),
+    }
+    if unit_manifest and Path(path).name in ("CARD.md", "README.md", "PROGRAM.md"):
+        meta["title"] = unit_manifest.get("title") or ""
+    return meta
+
+
 # @beacon[
 #   id=opc-memory@l3_split_records,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Splits books at AP-ID or Card headings outside code fences and Desk stamps with ROOT CARD and parent keys; chapters stay one record and card titles retain the export's literal punctuation.,
+#   comment=Splits books at AP-ID or Card headings outside code fences and Desk stamps with ROOT CARD and parent keys; chapters stay one record and card titles retain the export's literal punctuation. A manifested file takes its metadata from the manifest (manifest_meta) and never reads the file's own header as schema.,
 # ]
-def split_records(text, path="PROGRAM.md"):
+def split_records(text, path="PROGRAM.md", *, manifest_meta: dict | None = None):
     """Return ordered record dictionaries; only PROGRAM.md is a book."""
-    meta, body = frontmatter(text)
+    if manifest_meta is None:
+        meta, body = frontmatter(text)
+    else:
+        meta, body = dict(manifest_meta), _strip_frontmatter_body(text)
     if Path(path).name != "PROGRAM.md":
         heading = re.search(r"(?m)^#{1,6} (.*)$", body)
         raw_title = (meta.get("title") if Path(path).name == "CARD.md" else None) or (
@@ -288,28 +307,53 @@ class ReportText(HTMLParser):
 #   id=opc-memory@l3_document,
 #   slice_labels=opc-memory-time,
 #   kind=ast,
-#   comment=Builds current L3 Git record text using exported creation or commit-time fallback; book records inherit program creation and retain the file modification time separately.,
+#   comment=Builds current L3 Git record text from the unit and record manifests (program, export state, kind, node identity and creation; a manifested file's own header is never read as schema), falling back to the direct unit's frontmatter only for an unmanifested file; book records inherit program creation and keep the file modification time separately.,
 # ]
-def document(db, path, item, modified, program_title=None):
+def document(db, path, item, modified, program_title=None, *, unit_manifest=None, record_manifest=None):
     meta = dict(item["frontmatter"])
-    program = program_of(path, meta)
+    program = unit_manifest["unit_id"] if unit_manifest else None
+    export_state = (record_manifest["export_state"] if record_manifest
+                    else ("live" if unit_manifest else meta.get("state")))
+    if record_manifest is not None:
+        raw_created = record_manifest.get("created_at")
+    elif unit_manifest is not None:
+        raw_created = (unit_manifest.get("created_day_ny") if Path(path).name == "CARD.md"
+                       else unit_manifest.get("created_at"))
+    else:
+        raw_created = meta.get("created")
     key = "nx:" + path + ("#" + item["suffix"] if item["suffix"] else "")
-    raw_created = meta.get("created")
     # CARD.md records the program's Eastern calendar day, not UTC midnight.
     created = (int(datetime.fromisoformat(raw_created).replace(tzinfo=labels.NY).timestamp() * 1000)
                if raw_created and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_created)
                else pages.timestamp(raw_created)) or modified
-    kind = labels.kind_of_title(item["raw_title"], item["tags"], path)
+    if record_manifest is not None:
+        kind = record_manifest["record_kind"]
+    elif Path(path).name == "CARD.md":
+        kind = "card"
+    elif Path(path).name == "README.md" or item["suffix"] == "ROOT":
+        kind = "root"
+    else:
+        kind = labels.kind_of_title(item["raw_title"], item["tags"], path)
     if item["suffix"] == "ROOT" and kind == "other":
         kind = "root"
     meta.update({"tags": item["tags"], "program_created": created})
+    if unit_manifest is not None or record_manifest is not None:
+        meta.update({
+            "unit_core": unit_manifest["unit_core"] if unit_manifest else None,
+            "unit_id": unit_manifest["unit_id"] if unit_manifest else None,
+            "program_profile": unit_manifest["program_profile"] if unit_manifest else None,
+            "node_uuid": (record_manifest["node_uuid"] if record_manifest
+                          else unit_manifest["node_uuid"] if unit_manifest else None),
+            "record_kind": record_manifest["record_kind"] if record_manifest else kind,
+            "export_state": export_state,
+        })
     if Path(path).name == "PROGRAM.md":
         meta["date_basis"] = "program-created"
     author = "manager" if re.search(r"Manager-Session-\d{3,4}(?:-[a-z])? writes", item["title"]) or (
         "🚜" in item["title"]) else "program-agent"
     doc = {"key": key, "level": 3, "author": author, "kind": kind,
            "title": item["title"], "program": program, "ap": item["ap"],
-           "path": path, "event_ts": created, "modified_ts": modified, "state": meta.get("state"),
+           "path": path, "event_ts": created, "modified_ts": modified, "state": export_state,
            "meta_json": meta}
     context = (f"Program {program or '(none)'} {program_title or ''} · {kind} · "
                f"{'[ap:' + item['ap'] + ']' if item['ap'] else ''} {item['title']} · "
@@ -404,17 +448,38 @@ async def stream_roots(args, cfg, *, wf=None):
 #   id=opc-memory@l3_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; partitions cache-only Manager stream exports and skips unchanged pages.,
+#   comment=Reads changed program Markdown and HTML reports at one pinned Git commit with shared scoped logs for paths and dates, skipping sources past L3's retention window, replacing vanished records and verifying relays; reads the root manifest.json first (a missing one raises ManifestMissingError naming manifest-backfill), takes unit/record identity from <unit>/manifest.json blobs at the same commit, never indexes a manifest.json, and partitions cache-only Manager stream exports and unchanged pages.,
 # ]
 def ingest(args, cfg, *, wf=None, repo=None):
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     reader = repo or GitRead(cfg["nexus_data"])
     previous = store.get_meta(db, "l3_commit")
+    raw_index = reader.read(["manifest.json"]).get("manifest.json")
+    if raw_index is None:
+        raise ManifestMissingError(
+            "Root manifest.json is missing at HEAD; run `oc.sh export manifest-backfill` first.")
+    index = validate_index_manifest(json.loads(raw_index))
     paths = reader.changed(previous, full=getattr(args, "full", False),
                            since=first_since(args, cfg) if not previous else None)
-    paths = [path for path in paths if path.endswith(".md") or
-             labels.kind_of_title("", path=path) == "html-report"]
+    paths = [path for path in paths
+             if not is_manifest_path(path)
+             and (path.endswith(".md") or labels.kind_of_title("", path=path) == "html-report")]
+    folders = {}
+    for path in paths:
+        core = unit_ident_for_path(index, path)
+        if core:
+            folders[core] = str((index.get("units") or {}).get(core, {}).get("folder") or "")
+    raw_units = reader.read([f"{folder}/manifest.json" for folder in sorted(set(folders.values())) if folder])
+    units_by_core, records_by_path = {}, {}
+    for core, folder in folders.items():
+        raw = raw_units.get(f"{folder}/manifest.json")
+        if raw is None:
+            continue
+        unit_manifest = validate_unit_manifest(json.loads(raw))
+        units_by_core[core] = unit_manifest
+        for record in unit_manifest.get("records") or ():
+            records_by_path[record["path"]] = record
     files = reader.read(paths)
     modified = reader.modified([path for path, text in files.items() if text is not None])
     counts = {"files": len(paths), "documents": 0, "unchanged": 0, "deleted": 0,
@@ -425,6 +490,9 @@ def ingest(args, cfg, *, wf=None, repo=None):
     for path, text in files.items():
         if text is None:
             continue
+        core = unit_ident_for_path(index, path)
+        unit_manifest = units_by_core.get(core) if core else None
+        record_manifest = records_by_path.get(path)
         if path.endswith(".html"):
             parser = ReportText()
             parser.feed(text)
@@ -435,17 +503,20 @@ def ingest(args, cfg, *, wf=None, repo=None):
             item["ap"] = ident
             parsed[path] = [item]
         else:
-            parsed[path] = split_records(text, path)
-        for item in parsed[path]:
-            program = program_of(path, item["frontmatter"])
-            if program and item["ap"] == ap_core(program):
-                titles[program] = item["title"]
+            parsed[path] = split_records(
+                text, path, manifest_meta=_manifest_meta(unit_manifest, record_manifest, path))
+        if unit_manifest and unit_manifest.get("unit_id"):
+            titles.setdefault(unit_manifest["unit_id"], unit_manifest.get("title"))
     for path, text in files.items():
         retained = []
         file_mod = modified.get(path, 0)
+        core = unit_ident_for_path(index, path)
+        unit_manifest = units_by_core.get(core) if core else None
+        record_manifest = records_by_path.get(path)
+        program = unit_manifest["unit_id"] if unit_manifest else None
         for item in parsed.get(path, []):
-            program = program_of(path, item["frontmatter"])
-            built = document(db, path, item, file_mod, titles.get(program))
+            built = document(db, path, item, file_mod, titles.get(program),
+                             unit_manifest=unit_manifest, record_manifest=record_manifest)
             if retention.is_expired(3, built[0]["event_ts"], built[0].get("modified_ts"), now, cfg, admission=True):
                 counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
                 continue
