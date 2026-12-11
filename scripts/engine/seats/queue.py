@@ -9,6 +9,9 @@ Tables (module ``seats``, schema ``seats.queue``):
 - ``seats_batches(role, id, state, at, body)``: one batch per (role, B0141 …).
 - ``seats_counters(role, name, value)``: ``item`` (the next 📥N) and ``batch`` (the next B-number).
 - ``seats_findings(role, key, body)``: the hourly check-in's once-per-key memory.
+- ``seats_batch_replies(batch_id, item_id, reply_state, message_id, answer_kind, settled_at)``: the Manager's batch
+  replies, settled when enqueued (``answered_enqueued``, ``noted``, ``held``, ``unanswered``) and flipped to
+  ``delivery_returned`` by the Mail return mirror; never the delivery's own state.
 - The batch window is the role's batch duty row in ``seats_duties`` (clock.py): its stored ``due_at``.
 
 What a caller learns: one document per role, the shape the inbox's verbs have always used:
@@ -45,10 +48,27 @@ SCHEMA = (
      "CREATE TABLE seats_findings(role TEXT NOT NULL, key TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(role, key))"),
     # P3 E2.2: an open cause keeps its one queue number, including while the seat's disposition stands.
     ("CREATE TABLE seats_item_keys(role TEXT NOT NULL, key TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(role, key))",),
+    # W2-B P5 (spec [ap:LUX62J] §3 P5): the Manager's batch replies, separate from their Mail delivery. One row per
+    # (batch, item): the reply is settled when it is enqueued (answered_enqueued), and the Mail return mirror flips
+    # the same row to delivery_returned without ever re-asking the Manager.
+    (
+        "CREATE TABLE IF NOT EXISTS seats_batch_replies("
+        "batch_id TEXT NOT NULL, "
+        "item_id INTEGER NOT NULL, "
+        "reply_state TEXT NOT NULL CHECK(reply_state IN "
+        "('answered_enqueued','noted','held','unanswered','delivery_returned')), "
+        "message_id INTEGER NULL REFERENCES msg_messages(id), "
+        "answer_kind TEXT NULL CHECK(answer_kind IS NULL OR answer_kind IN ('writes','rules','dan')), "
+        "settled_at REAL NOT NULL, "
+        "PRIMARY KEY(batch_id, item_id))",
+        "CREATE INDEX IF NOT EXISTS seats_batch_replies_message "
+        "ON seats_batch_replies(message_id) WHERE message_id IS NOT NULL",
+    ),
 )
 OPEN = ("new", "held", "urgent")   # an item still owed something: a disposition, or an answer from the primary
 OUT = ("composed", "sent", "replied")   # a batch out with the primary: its items ride no other batch until it settles
 KEEP = ("sending", "claimed", "delivering")   # outside OPEN, never settled yet: an admission or a fork doorbell's claim
+RETAIN_UNTIL_CLEARED = ("stalled_unanswered",)   # outside OPEN, still owed a human's look: pruned only once cleared
 WINDOW = "batch"                   # the duty whose due time is the batch window (the role's `batch` duty)
 _TABLES = (("items", "seats_items", "n"), ("batches", "seats_batches", "id"), ("findings", "seats_findings", "key"))
 _COUNTERS = {"next_item": "item", "next_batch": "batch"}
@@ -175,18 +195,20 @@ def unseen(doc: dict, *, older_than: float, now: float) -> list[dict]:
 #   id=engine-seats@queue_prune,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, held for a fork's doorbell or answering a watch cause. Given a Store, a batch carrying a Desk record waits for the Desk: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
+#   comment=Age out one role's settled items, finished batches and old findings, retaining a row still owed something, a stalled unanswered question nobody has cleared (RETAIN_UNTIL_CLEARED, W2-B P5), held for a fork's doorbell or answering a watch cause. Given a Store, a batch carrying a Desk record waits for the Desk: an offering row stays until reconcile_offers makes it terminal, and a claimed/accepted row stays without a run id or with a starting/running run that never stamped offer_accepted_at_ms, the reason logged. The desk_runs read is plain Store.read and engine.desk is never imported, so the check runs inside the caller's own seats transaction; no Store prunes by age alone.,
 # ]
 def prune(doc: dict, old: float, *, store: Store | None = None) -> int:
     """Settled items, finished batches and findings last touched before ``old`` leave the queue document (the log keeps
-    them): an item still owed something (``OPEN``), held for a fork's doorbell (``KEEP``), or answering an indexed
-    watch cause stays, and so does a batch still out. A watch disposition is not the end of its cause: its row is
-    needed if its term ends. With ``store``, a batch carrying a Desk record is retained while the Desk may still take
-    it over (``_retain_for_desk``); a caller without one prunes by age alone. The keeper's housekeeping and
-    ``inbox_agent tick`` both prune through here, each passing the store whose ``queue.edit`` holds the document."""
+    them): an item still owed something (``OPEN``), a stalled unanswered question until it is dismissed (``cleared_at``
+    set; ``RETAIN_UNTIL_CLEARED``), held for a fork's doorbell (``KEEP``), or answering an indexed watch cause stays,
+    and so does a batch still out. A watch disposition is not the end of its cause: its row is needed if its term ends.
+    With ``store``, a batch carrying a Desk record is retained while the Desk may still take it over
+    (``_retain_for_desk``); a caller without one prunes by age alone. The keeper's housekeeping and ``inbox_agent
+    tick`` both prune through here, each passing the store whose ``queue.edit`` holds the document."""
     gone = 0
     items = doc.get("items") or {}
     for key in [k for k, i in items.items() if i.get("state") not in OPEN + KEEP
+                and not (i.get("state") in RETAIN_UNTIL_CLEARED and i.get("cleared_at") is None)
                 and not (isinstance(i.get("item"), dict) and i["item"].get("key") and i.get("cleared_at") is None)
                 and float(i.get("settled_at") or i.get("at") or 0) < old]:
         items.pop(key)

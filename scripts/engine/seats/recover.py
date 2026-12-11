@@ -182,29 +182,48 @@ def _record(seats, role, at, tenure, outcome, detail) -> None:
 
 
 def _now(seats, role, text, holder, why) -> str:
-    """The primary, at once (§14.2's failure rows)."""
-    from .address import Unheld
-    from .handover import STANDING_SENDER
+    """The primary, at once (§14.2's failure rows), through the injected Mail."""
     try:
-        got = seats.deliver("role:primary", text, label=STANDING_SENDER, key=f"recovery:{role}:{holder.number}:{why}")
-        return got.state
-    except (Unheld, ValueError) as error:
-        return f"not told: {error}"
+        mail = _mail(seats)
+        mail.require_live()   # W2-B WO-5: pre-cutover writes no Mail row; the attempt reports itself instead
+        message = mail.send(key=f"recovery:{role}:{holder.number}:{why}", kind="notice", when="now",
+                            sender="engine", recipient="role:primary", body=text, authority="system",
+                            sender_actor="engine", sender_class="system", author_kind="system_notice",
+                            wake_landed=False)
+        return message["state"]
+    except Exception as error:  # noqa: BLE001 — a failure to tell is reported, never undoes the attempt
+        return f"not told: {' '.join(str(error).split())[:200]}"
 
 
 def _later(seats, text, now) -> str:
     """One line to the primary in the next batch: held in the inbox's queue while it covers, else at once."""
     from . import queue
+    try:
+        _mail(seats).require_live()   # W2-B WO-5: pre-cutover nothing is queued and no Mail row is written
+    except Exception as error:  # noqa: BLE001 — a failure to tell is reported, as it always has been
+        return f"not told: {' '.join(str(error).split())[:200]}"
     if "inbox" in seats.roles.roles and seats.health("inbox", now=now).state in ("covering", "starting"):
         n = queue.admit(seats.store, "inbox", {"state": "held", "held_at": now, "sender": "Standing seats",
                                                "sender_kind": "engine", "summary": text, "text": text}, now=now)
         return f"held for the batch as 📥{n}"
-    from .address import Unheld
-    from .handover import STANDING_SENDER
     try:
-        return seats.deliver("role:primary", text, label=STANDING_SENDER, key=f"recovered:{int(now)}").state
-    except (Unheld, ValueError) as error:
-        return f"not told: {error}"
+        mail = _mail(seats)
+        mail.require_live()
+        message = mail.send(key=f"recovered:{int(now)}", kind="notice", when="now", sender="engine",
+                            recipient="role:primary", body=text, authority="system",
+                            sender_actor="engine", sender_class="system", author_kind="system_notice",
+                            wake_landed=False)
+        return message["state"]
+    except Exception as error:  # noqa: BLE001 — a failure to tell is reported, never undoes the recovery
+        return f"not told: {' '.join(str(error).split())[:200]}"
+
+
+def _mail(seats):
+    """The injected Mail every migrated Seats sender uses; never an import of the mailbox in this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
 
 
 def _hhmm(ts) -> str:

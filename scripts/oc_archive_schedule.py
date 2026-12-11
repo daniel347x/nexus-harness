@@ -310,10 +310,19 @@ def local_duty(state):
                                 notes=state["notes"], inbox=state["inbox_agent"])
 
 
+# @beacon[
+#   id=oc-archive-schedule@deliver_notice,
+#   slice_labels=opc-archive,opc-mail,
+#   kind=ast,
+#   comment=Commit one retained archive notice to the Manager through Mail.send behind Mail.require_live (exit 75 pre-cutover), with kind=notice, when=now and wake_landed=False; the .admitted receipt carries the Mail id/state, a size notice also writes .dispatched, and a pending path returns 1. No native send, duty resolver or Workflowy capture runs here.,
+# ]
 async def deliver_notice(path):
-    """Reuse the duty resolver and native receipt. Size notices use the local directory and never write Workflowy."""
-    import oc_managers
-    import oc_steer
+    """Commit one retained archive notice to the Manager through Mail. Size notices use the local directory and never write Workflowy."""
+    import hashlib
+
+    from engine.msg import Mail, MailNotLive
+    from engine.seats import Seats
+    from engine.store import Store
 
     if not pending(path):
         return 0
@@ -321,24 +330,27 @@ async def deliver_notice(path):
     size_notice = notice.get("kind") == "workflowy_size"
     if size_notice and path.with_suffix(".dispatched").exists():
         return 1  # A lost reply is not permission to send the same notice twice; --pending still shows it.
-    who = {"kind": "session", "label": "Workflowy size" if size_notice else "Daily archive"}
-    options = {"local_only": True} if size_notice else {}
-    state = local_duty(await oc_managers.manager_state(who=who, env={}, **options))
-    args = oc_steer.build_parser().parse_args(["--manager", "--asks", "--file", "-"])
-    args.live_recipient_only = True
-    args.archive_notice = True  # the whole notice, up to oc_steer.ARCHIVE_CAP, to the Manager on duty or the inbox
-    if size_notice:
-        args.automated_notice = True  # The retained disk notice is its record; no Workflowy capture.
-        args.deliver_wait = 2
-        args.on_dispatch = lambda receipt: write_json(path.with_suffix(".dispatched"), receipt)
-
-    def admitted(receipt):
-        # The live send can succeed even when recording the steer in Workflowy fails.
+    text = notice_text(notice, path)
+    store = Store.open()
+    try:
+        Mail.ensure(store)
+        mail = Mail(store, Seats(store))
+        mail.require_live()
+        sha12 = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        row = mail.send(key=f"archive-notice:{path.name}:{sha12}", kind="notice", when="now", sender="engine",
+                        recipient="manager", body=text, authority="system", sender_actor="engine",
+                        sender_class="system", author_kind="system_notice", wake_landed=False)
+        receipt = {"mail_id": f"M-{row['id']}", "id": row["id"], "state": row["state"]}
         write_json(path.with_suffix(".admitted"), receipt)
-
-    args.on_delivered = admitted
-    await oc_steer.run_manager(args, notice_text(notice, path), args.manager, who=who, state=state)
-    return 1 if pending(path) else 0
+        if size_notice:
+            write_json(path.with_suffix(".dispatched"), receipt)
+        print(f"✅ pending: {receipt['mail_id']} → manager · notice · now · committed to Mail")
+        return 1 if pending(path) else 0
+    except MailNotLive:
+        print("NOT LIVE: Mail cutover_state is not live; the archive notice is retained (exit 75).", file=sys.stderr)
+        return 75
+    finally:
+        store.close()
 
 
 # @beacon[

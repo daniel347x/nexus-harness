@@ -1,55 +1,30 @@
-"""The digest (spec [ap:VXED27] §17, P16): what the Switchboard did meanwhile, told to a program's current Conductor
-on the next message that reaches it, costing no wake and no call.
+"""The digest, retired: its ``sb_digest`` table is dropped by W2-C P3.
 
 What a caller learns:
 
-- ``add(store, program, text, *, held=False)``: one line queued for the program's Conductor (``held``: a landing kept
-  while nobody was home, carried into the next Conductor's first message under ``While nobody was here:``; ``key``:
-  the retried step's idempotence, contract [ap:YTGG90] §5.2 — the first write wins, and a repeat with the same key
-  returns the first call's id without touching its text, ``held``, ``at`` or taken state).
-- ``attach(session, message, *, program=None, stamp=None) → (message, taken)``: the one function the three places that
-  compose a message to a Conductor call (the Door's injected hook, installed by the keeper; ``oc_steer.run``'s send to
-  a program; ``oc_launch``'s ignitions). When ``session`` is ``program``'s current Conductor (or the caller names the
-  program it resolved the session for), the program's queued lines ride inside the message, before its label's closing
-  tail; ``taken(state, key)`` marks them taken under that message's key when its receipt is ``delivered`` or
-  ``pending``. A refused send leaves them queued. Nothing queued: the message unchanged, and ``taken`` does nothing.
-  ``stamp`` (the message's send stamp, ``oc_steer``'s): when its cause is a Manager's word (manager · dan · relay ·
-  unknown, §23.1), the program's armed commitments are suspended before the send and the line saying so rides on that
-  very message (queued like any line: a send that fails leaves it for the next message).
-- ``Digest(store, meta)``: the same on a given store (the keeper's hook is ``Digest(...).attach``), and ``attach``'s two
-  halves, the owner contract [ap:YTGG90] §6.7 names for its formatting and its taken mark, for an engine caller that
-  keeps exactly what rode a message: ``prepare(session, message, *, program=None) → {"message", "digest_ids"}`` (the
-  message with the lines ``attach`` would put inside it, and exactly their ids; none: the message unchanged and no
-  ids) and ``take(digest_ids, state, key)`` (exactly those ids taken under the message's key, only on a ``delivered``
-  or ``pending`` receipt). ``Switchboard._wake(…, prepared=)`` sends such a message without attaching again.
+- ``add(store, program, text, *, held=False, now=None, key=None)``: a no-op returning 0; nothing is queued here any
+  more. The live queue is the mailbox: a ``kind='note'`` ``msg_messages`` row, delivered with the program's next
+  message (``Switchboard._queue_note`` writes those).
+- ``queued(store, program=None)``: read-only pending ``kind='note'`` Mail rows, shaped like the old digest rows, or
+  ``[]`` when the mailbox table is not there yet.
+- ``attach(session, message, *, program=None, stamp=None) → (message, nothing)``: the message goes unchanged; a
+  Manager's ``stamp`` still suspends the program's armed commitments (the one write it keeps). ``prepare`` returns
+  ``{"message": message, "digest_ids": []}`` and ``take`` marks nothing, so ``oc_steer``, ``oc_launch`` and the
+  return lanes keep their call shape and add nothing.
 
-What it hides: ``sb_digest``, the header and the 20-line cap (the rest summed with the command that lists them), the
-insertion before the label grammar's tail (``oc_steer.LABEL_TAIL``), and which program a session is the Conductor of
-(Meta's ``session``/``program``, asked only when something is queued).
+What it hides: nothing writes or consumes a digest line on a send path any more; the class and module functions stay
+as shape-compatible no-ops for callers outside the engine that still import them.
 """
 from __future__ import annotations
 
-import sqlite3
 import time
 
 from ..store import Store
 
-SCHEMA_NAME = "sb.digest"
-SCHEMA = (
-    ("CREATE TABLE sb_digest(id INTEGER PRIMARY KEY AUTOINCREMENT, program TEXT NOT NULL, at REAL NOT NULL, "
-     "text TEXT NOT NULL, held INTEGER NOT NULL DEFAULT 0, taken_key TEXT, taken_at REAL)",
-     "CREATE INDEX sb_digest_open ON sb_digest(program) WHERE taken_key IS NULL"),
-    ("ALTER TABLE sb_digest ADD COLUMN source_key TEXT",
-     "CREATE UNIQUE INDEX sb_digest_source_key ON sb_digest(source_key) WHERE source_key IS NOT NULL"),
-)
 HEADER = "From the Switchboard, not Dan · since you last looked:"
 HELD = "While nobody was here:"
 MAX_LINES = 20
 TAKEN_ON = ("delivered", "pending")
-
-
-def ensure(store: Store) -> None:
-    store.schema(SCHEMA_NAME, SCHEMA)
 
 
 def _core(handle) -> str | None:
@@ -58,39 +33,36 @@ def _core(handle) -> str | None:
     return m.group(1).upper() if m else None
 
 
-# @beacon[
-#   id=engine-sb@add,
-#   slice_labels=opc-engine,
-#   kind=ast,
-#   comment=Queues one line for a program's Conductor: no key, today's plain insert; with key, the first write wins — a keyed repeat (also when a concurrent insert wins the unique non-null index on sb_digest.source_key) returns the existing row's id and never overwrites its text, held, at or taken state (contract YTGG90 §5.2). Every return-loop line passes its deterministic source key (return_lanes._line_key, u2:…) and each fork-lane delta its fork:ID:delta key; the engine's own lines stay unkeyed.,
-# ]
+def _ap(value) -> str | None:
+    """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
+    core = _core(value)
+    return f"[ap:{core}]" if core else None
+
+
+def _has_mailbox(store) -> bool:
+    """Whether the store already carries the mailbox's message table (an unreadable store has none)."""
+    if store is None:
+        return False
+    try:
+        return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
+    except Exception:  # noqa: BLE001 — an unreadable store queues nothing, as the old digest did
+        return False
+
+
 def add(store: Store, program: str, text: str, *, held: bool = False, now: float | None = None,
         key: str | None = None) -> int:
-    ensure(store)
-    if key is None:
-        with store.write("sb") as tx:
-            return int(tx.execute("INSERT INTO sb_digest(program, at, text, held) VALUES (?,?,?,?)",
-                                  (f"[ap:{_core(program)}]", time.time() if now is None else now, " ".join(text.split()),
-                                   1 if held else 0)).lastrowid)
-    prog, line, at = f"[ap:{_core(program)}]", " ".join(text.split()), (time.time() if now is None else now)
-    with store.write("sb") as tx:
-        row = tx.execute("SELECT id FROM sb_digest WHERE source_key=?", (key,)).fetchone()
-        if row is not None:
-            return int(row["id"])
-        try:
-            return int(tx.execute("INSERT INTO sb_digest(program, at, text, held, source_key) VALUES (?,?,?,?,?)",
-                                  (prog, at, line, 1 if held else 0, key)).lastrowid)
-        except sqlite3.IntegrityError:   # a concurrent insert won the unique index: its row is the first write
-            row = tx.execute("SELECT id FROM sb_digest WHERE source_key=?", (key,)).fetchone()
-            if row is None:
-                raise
-            return int(row["id"])
+    """Retired writer: nothing is queued here any more; ``Switchboard._queue_note`` writes the live Mail note."""
+    return 0
 
 
 def queued(store: Store, program: str | None = None) -> list[dict]:
-    ensure(store)
-    rows = store.read("SELECT * FROM sb_digest WHERE taken_key IS NULL ORDER BY at, id")
-    return [dict(r) for r in rows if program is None or _core(r["program"]) == _core(program)]
+    """The program's pending notes from the mailbox, shaped like the old digest rows (``[]`` before the mailbox)."""
+    if not _has_mailbox(store):
+        return []
+    rows = store.read("SELECT id, program, created_at AS at, body AS text, key AS source_key, 0 AS held "
+                      "FROM msg_messages WHERE kind='note' AND state='pending' ORDER BY created_at, id")
+    core = _core(program)
+    return [dict(r) for r in rows if not core or _core(r["program"]) == core]
 
 
 def block(rows: list[dict], program: str) -> str:
@@ -109,15 +81,6 @@ def block(rows: list[dict], program: str) -> str:
     return "\n".join(out)
 
 
-def _insert(message: str, text: str) -> str:
-    """The digest inside the message, before its label's closing tail (so the label grammar still reads it)."""
-    import oc_steer
-    tail = oc_steer.LABEL_TAIL.search(message or "")
-    if tail is None:
-        return f"{message.rstrip()}\n\n{text}"
-    return f"{message[:tail.start()].rstrip()}\n\n{text}\n\n{message[tail.start():]}"
-
-
 def _nothing(state, key=None) -> int:
     return 0
 
@@ -126,58 +89,34 @@ def _nothing(state, key=None) -> int:
 #   id=engine-sb@Digest,
 #   slice_labels=opc-engine,
 #   kind=ast,
-#   comment=The digest (spec VXED27 §17, P16): attach(session, message, program=None) puts the program's queued Switchboard lines (and a held landing under While nobody was here:) inside the next message to its current Conductor, before the label's tail, and returns (message, taken); taken(state, key) marks them taken under that message's key only on a delivered or pending receipt (a refused send leaves them queued). The Door's injected hook (R1: the Door never imports the Switchboard), oc_steer.run and the ignitions call it. attach is its two halves, the owner contract YTGG90 §6.7 names for the formatting and the taken mark: prepare(session, message, program=None) returns the message and exactly the digest_ids inside it, and take(digest_ids, state, key) takes exactly those on delivered or pending; Switchboard._wake(prepared=) sends a prepared message without attaching again.,
+#   comment=The digest, W2-A's sb_digest writer, fully retired at W2-C P3 (and its sb_digest table dropped): attach(session, message, program=None, stamp=None) returns the message unchanged with a no-op taker (a Manager's stamp still suspends the program's armed commitments, the one write it keeps, each suspension line queued as a with_next Mail note when the injected mailbox is live); prepare returns {"message": message, "digest_ids": []}; take marks nothing; add queues nothing. queued and block stay read-safe over the mailbox's pending notes so out-of-engine callers keep their call shape; no path here writes, reads or consumes a digest line of its own.,
 # ]
 class Digest:
-    """The digest on one store; ``meta`` answers which program a session is the current Conductor of."""
+    """The digest on one store; W2-C P3 retires its writes (``add``/``prepare``/``take`` are no-ops)."""
 
-    def __init__(self, store: Store, meta=None):
+    def __init__(self, store: Store, meta=None, mail=None):
         self.store = store
         self.meta = meta
+        self.mail = mail               # injected by Switchboard.mail (Guard 2: never imported here); None = no send
 
     def attach(self, session: str, message: str, *, program: str | None = None, stamp=None):
+        """The digest is retired: the message goes unchanged and the taker marks nothing."""
         if stamp is not None:
             self._suspend(session, program, stamp)
-        prepared = self.prepare(session, message, program=program)
-        ids = prepared["digest_ids"]
-        if not ids:
-            return message, _nothing
-
-        def taken(state, key=None) -> int:
-            return self.take(ids, state, key or session)
-        return prepared["message"], taken
+        return message, _nothing
 
     def prepare(self, session: str, message: str, *, program: str | None = None) -> dict:
-        """The snapshot half (contract [ap:YTGG90] §6.7): ``{"message": message with the program's queued lines inside
-        it, before its label's tail, "digest_ids": exactly those lines' ids}``. The program is the one named, else the
-        one ``session`` is the current Conductor of; nothing queued for it: the message unchanged and no ids. Nothing
-        is marked: ``take`` does that once the message's receipt is known."""
-        rows = queued(self.store)
-        programs = list(dict.fromkeys(r["program"] for r in rows))
-        if program is not None:
-            target = f"[ap:{_core(program)}]" if _core(program) in {_core(p) for p in programs} else None
-        else:
-            target = next((p for p in programs if self._is_conductor(session, p)), None)
-        if target is None:
-            return {"message": message, "digest_ids": []}
-        mine = [r for r in rows if _core(r["program"]) == _core(target)]
-        return {"message": _insert(message, block(mine, target)), "digest_ids": [r["id"] for r in mine]}
+        """The retired snapshot half: the message unchanged and no digest ids."""
+        return {"message": message, "digest_ids": []}
 
     def take(self, digest_ids, state, key) -> int:
-        """The taken half: exactly ``digest_ids`` marked taken under ``key`` (the message's) when ``state`` is
-        ``delivered`` or ``pending``; refused or unknown leaves them queued. → how many were still queued and are
-        taken now."""
-        ids = list(digest_ids or ())
-        if state not in TAKEN_ON or not ids:
-            return 0
-        with self.store.write("sb") as tx:
-            marks = ",".join("?" * len(ids))
-            return tx.execute(f"UPDATE sb_digest SET taken_key=?, taken_at=? WHERE taken_key IS NULL AND id IN "
-                              f"({marks})", (str(key), time.time(), *ids)).rowcount
+        """The digest is retired: nothing is marked taken."""
+        return 0
 
     def _suspend(self, session: str, program: str | None, stamp) -> None:
         """§23.1 at the source: a Manager's word (by the message's own send stamp) on its way to a program's Conductor
-        suspends the program's armed commitments now, each with its line queued so it rides on this message."""
+        suspends the program's armed commitments now, each with its line queued as a ``with_next`` Mail note when the
+        injected mailbox is live, so it rides on this message."""
         from ..meta.rules import cause
         from . import checks, commitments
         from . import rules as _rules
@@ -191,9 +130,19 @@ class Digest:
         if not mine:
             return
         rules, why = _rules.load(), f"a Manager's message ({cause(stamp)}) is reaching its Conductor"
+        mail = self.mail
         for c in mine:
             commitments.change(self.store, c["id"], "suspended", reason=why)
-            add(self.store, c["program"], rules.text("suspended", commitment=c["label"], n=c["id"], why=why))
+            if mail is None or not mail.is_live():
+                continue
+            prog = _ap(c["program"])
+            if not prog:
+                continue
+            mail.send(key=f"sb:suspend:{c['id']}", kind="note", when="with_next", sender="engine",
+                      recipient=f"program:{prog}", program=prog,
+                      body=rules.text("suspended", commitment=c["label"], n=c["id"], why=why),
+                      authority="system", sender_actor="engine", sender_class="system",
+                      author_kind="system_notice", wake_landed=False)
 
     def _is_conductor(self, session: str, program: str) -> bool:
         if self.meta is None:
@@ -207,19 +156,18 @@ class Digest:
 
 def attach(session: str, message: str, *, program: str | None = None, stamp=None):
     """The digest on the live store, for callers outside the engine (``oc_steer``, ``oc_launch``): never a reason a
-    message is not sent (an unreadable store attaches nothing), nor a send fails after the fact (its ``taken`` is
-    quiet: lines it could not mark stay queued for the next message). ``stamp``: the message's send stamp (a Manager's
-    word suspends the program's armed commitments, the line on this message)."""
+    message is not sent (an unreadable store attaches nothing), nor a send fails after the fact. ``stamp``: the
+    message's send stamp (a Manager's word suspends the program's armed commitments)."""
     try:
         from ..meta import Meta
         store = Store.open()
         message, taken = Digest(store, Meta(store)).attach(session, message, program=program, stamp=stamp)
-    except Exception:  # noqa: BLE001 — the digest waits for the next message; the message goes as it is
+    except Exception:  # noqa: BLE001 — the message goes as it is
         return message, _nothing
 
     def quiet(state, key=None) -> int:
         try:
             return taken(state, key)
-        except Exception:  # noqa: BLE001 — still queued: the next message to the Conductor carries them
+        except Exception:  # noqa: BLE001 — still quiet
             return 0
     return message, quiet

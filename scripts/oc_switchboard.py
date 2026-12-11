@@ -60,6 +60,22 @@ def _caller() -> str | None:
 VERB = None   # test seam: (argv) → (exit code, stdout); production None runs the verb as its own child process
 
 
+def _mail_for(store, seats):
+    """The mailbox every board this CLI builds commits its wakes on (W2-B P8): the keeper's own lazy construction,
+    with the Desk and Seats mirrors read at run time (A1). It never flips ``msg_counters.cutover_state`` — every
+    migrated sender still fails closed (exit 75) until W2-C — and it lives HERE, not in ``engine.switchboard``: that
+    package may never import ``engine.msg`` (Guard 2), so it takes the mailbox this function injects."""
+    from engine import desk as engine_desk
+    from engine.msg import Mail
+    from engine.seats import batch as seats_batch
+    Mail.ensure(store)
+    mail = Mail(store, seats, door=seats.door,
+                desk_mirror=getattr(engine_desk, "mirror_mail", None),
+                return_mirror=getattr(seats_batch, "on_mail_returned", None))
+    seats.mail = mail
+    return mail
+
+
 # @beacon[
 #   id=oc_switchboard@run_verb,
 #   slice_labels=opc-engine,
@@ -75,21 +91,6 @@ def run_verb(argv) -> tuple[int, str]:
     done = subprocess.run(["bash", str(Path(__file__).with_name("oc.sh")), "switchboard", *map(str, argv)],
                           capture_output=True, text=True)
     return done.returncode, (done.stdout or "").strip() or (done.stderr or "").strip()
-
-
-def _claims_authority(request) -> str | None:
-    """Why a note request is not a quiet note at all (contract §6.7: Dan's words and rulings take the existing
-    immediate send, never filed as its substitute): its supplied sender label claims Dan, or its text's label head is
-    Dan's words or a ruling. None: a note. Read off the steer's own label grammar, never a prose guess."""
-    import oc_steer
-    sender = (request.get("sender") or {}) if isinstance(request, dict) else {}
-    label = " ".join(str(sender.get("label") or "").split())
-    if re.match(r"(?i)dan\b", label) or "relayed by" in label:
-        return f"the sender label {label!r} claims Dan's words"
-    head = oc_steer.LABEL_HEAD.match(str(request.get("text") or "") if isinstance(request, dict) else "")
-    if head and (head.group("dan") or head.group("kind") == "rules"):
-        return "its text is Dan's words or a ruling"
-    return None
 
 
 DEFAULT_STATUS_WATCHES = 15
@@ -154,8 +155,10 @@ def _print_status(out: dict, *, show_all: bool = False) -> None:
 
 def _message_verb(a) -> int:
     """U2's request-file verbs: validate JSON before opening the store, then call the existing ReturnLanes owner.
-    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json."""
+    Unreadable or malformed files exit 2; message receipts are JSON, note and arming receipts honor --json. The note
+    verb refuses pre-cutover with exit 75 before any Workflowy capture, from the mailbox opened here (Guard 2)."""
     from conductor_return_rules import ReturnRuleError
+    from engine.msg import MailNotLive
     from engine.switchboard import Switchboard, return_lanes
     as_json = a.verb in ("return-message", "return-message-receipt") or a.json
 
@@ -168,6 +171,8 @@ def _message_verb(a) -> int:
             raise ReturnRuleError(f"The request file {a.file} could not be read as JSON ({type(error).__name__}).",
                                   code="malformed_rule", field="file") from None
         sb = Switchboard.open()
+        if sb.mail is None:
+            sb.mail = _mail_for(sb.store, sb.seats)
         by = _caller() or "terminal"
         if a.verb == "return-arm":
             got = sb.returns.arm(request, by=by)
@@ -178,12 +183,8 @@ def _message_verb(a) -> int:
                     return_lanes._core(a.program) or request.get("id") != a.note_id:
                 raise ReturnRuleError("--program and --id must name the request file's own program and note id.",
                                       code="malformed_rule", field="id")
-            if why := _claims_authority(request):
-                raise ReturnRuleError(f"Not a quiet note: {why}; Dan's words and rulings go at once with oc.sh steer "
-                                      "(never filed in place of their delivery).", code="malformed_rule",
-                                      field="sender.label")
             got = sb.returns.note(request, by=by)
-            say(got, f"🗒️ note {got['note']} {got['state']} · queued as digest {got['digest_id']} · frozen")
+            say(got, f"🗒️ note {got['note']} {got['state']} · queued as Mail M-{got['digest_id']} (with_next) · frozen")
         elif a.verb == "return-message":
             got = sb.returns.prepare_message(request, by=by)
             say(got, "")
@@ -191,6 +192,13 @@ def _message_verb(a) -> int:
             got = sb.returns.take_message(request, by=by)
             say(got, "")
         return 0
+    except MailNotLive:
+        message = "NOT LIVE: Mail cutover_state is not live; nothing recorded or queued (exit 75)."
+        if as_json:
+            print(json.dumps({"refused": message, "code": "mail_not_live"}))
+        else:
+            print(message, file=sys.stderr)
+        return 75
     except ReturnRuleError as refused:
         say({"refused": str(refused), "code": getattr(refused, "code", None), "field": getattr(refused, "field", None)},
             f"REFUSED: {refused}. Nothing changed.")
@@ -326,6 +334,11 @@ def main(argv: list[str] | None = None) -> int:
     manual = sub.add_parser("return-fork-manual", help="the adopted manual fork's internal engine boundary")
     manual.add_argument("--file", required=True, help="the manual door's request file")
     a = ap.parse_args(argv)
+
+    # W2-B P8: every board this CLI builds commits its wakes on the injected mailbox (Guard 2: the mailbox is
+    # built out here, never imported by engine.switchboard). The return lanes' child boards take it through MAIL_FOR.
+    from engine.switchboard import return_lanes
+    return_lanes.MAIL_FOR = _mail_for
 
     if a.verb == "return-fork-manual":
         return _return_fork_manual(a)

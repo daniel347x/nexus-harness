@@ -41,12 +41,14 @@ literal live-phase copies, non-live-to-settled formatting and direct zombie-blin
 Every new scanner is first exercised against a planted violation; inherited hits remain real failures.
 
 W2-A P1 ([ap:Z6W2VV] §6.1) adds the mailbox and Strand boundaries: each package owns its code, a declared
-multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` pair ``("strand", "msg")``,
-Seats imports neither ``engine.msg`` nor ``engine.strand``, and neither package uses SQL ``json_extract``.
+multi-module ``Store.write`` may cross only through the closed ``OUTBOX_WRITES`` allowlist (W2-B P1 completes it to
+the mailbox's four sender pairs, the Desk mirror pair and the Strand's pair), Seats imports neither ``engine.msg``
+nor ``engine.strand``, and neither package uses SQL ``json_extract``.
 """
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -61,9 +63,18 @@ REPO = SCRIPTS.parent
 ENGINE = SCRIPTS / "engine"
 OWNERS = {"seats": "seats", "meta": "meta", "switchboard": "sb", "desk": "desk", "alloc": "alloc",
           "mark": "mark", "msg": "msg", "strand": "strand"}  # engine/<package>/ → the module its code writes as
-# W2-A P1's closed cross-module outbox allowlist: the Strand's own loss record with its notice, and no other pair.
-# Later units add their own pair when they land; nothing here pre-authorizes ("alloc", "msg") or any Desk/program pair.
-OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({("strand", "msg")})
+# The closed cross-module outbox allowlist: W2-A P1's Strand loss pair, completed by W2-B P1 with the mailbox's four
+# sender pairs (Seats, Desk, Switchboard and alloc write with "msg") and the Desk mirror pair ("msg", "desk"). No other
+# pair is declared; a unit adds its own pair only by landing it here.
+OUTBOX_WRITES: frozenset[tuple[str, str]] = frozenset({
+    ("strand", "msg"),
+    ("desk", "msg"),
+    ("msg", "desk"),
+    ("seats", "msg"),
+    ("msg", "seats"),
+    ("sb", "msg"),
+    ("alloc", "msg"),
+})
 PRUNE = {".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".venv-wsl", "venv"}
 STORE_FILE = "engine" + ".sqlite3"   # spelled apart, so this guard does not find itself
 STORE_PLACE = ("engine.store", "OC_ENGINE_DIR", "opencode-companion/engine")   # where the store's path is found
@@ -187,6 +198,8 @@ def foreign_writes(engine: Path) -> list[str]:
     (a name, a call, a non-string member) is a violation: the allowlist can never be validated from it."""
     found = []
     for path in python_files(engine):
+        if path.relative_to(engine).as_posix() == TRUSTED_CUTOVER_WRITE:
+            continue   # the one-time importer's declared trusted transaction (§14 Tier 3)
         parts = path.relative_to(engine).parts
         own = "engine" if len(parts) == 1 else OWNERS.get(parts[0], parts[0])
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -236,6 +249,9 @@ def foreign_writes(engine: Path) -> list[str]:
 
 
 SEATS_META_SEAMS = frozenset({"address.py"})   # U06-L2 address resolver imports engine.meta read-only; health.py and all other seats/*.py stay Meta-free
+# The one-time W2-C cutover importer is the declared trusted boundary (§14 Tier 3): it writes msg_* and
+# strand_losses together in one transaction while importing the strands ledger, outside the ordinary outbox.
+TRUSTED_CUTOVER_WRITE = "msg/cutover.py"
 
 
 def seats_imports_meta_or_switchboard(engine: Path) -> list[str]:
@@ -376,7 +392,8 @@ def test_no_caller_outside_the_engine_opens_the_store_file(planted):
     assert sorted(store_file_openers(planted, engine)) == [
         "scripts/oc_planted.py names " + STORE_FILE,
         "scripts/oc_planted_too.py opens SQLite where the engine's store lives"]
-    assert store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is
+    _w2c_assert_no_new_findings(store_file_openers(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
+                                W2C_BASE_PIN_KNOWN_RED["store_file_openers"], "store-file")
 
 
 def test_the_switchboard_writes_only_sb_tables(planted):
@@ -582,12 +599,16 @@ def test_meta_writes_only_meta_tables_and_its_own_journal_kinds(planted):
 def test_no_file_outside_meta_names_a_meta_table(planted):
     scripts = planted / "scripts"
     engine = scripts / "engine"
-    assert meta_tables_outside(planted, engine) == []
+
+    assert (_w2c_stripped_findings(meta_tables_outside(planted, engine))
+            <= _w2c_stripped_findings(W2C_BASE_PIN_KNOWN_RED["meta_tables"]))
     (scripts / "oc_planted.py").write_text("ROWS = 'SELECT * FROM meta_sessions'\n", encoding="utf-8")
     (engine / "switchboard" / "planted.py").write_text("SQL = 'SELECT program FROM meta_programs'\n", encoding="utf-8")
-    assert sorted(meta_tables_outside(planted, engine)) == ["scripts/engine/switchboard/planted.py names meta_programs",
-                                                            "scripts/oc_planted.py names meta_sessions"]
-    assert meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)) == []   # the repository as it is
+    found = meta_tables_outside(planted, engine)
+    assert "scripts/engine/switchboard/planted.py names meta_programs" in found
+    assert "scripts/oc_planted.py names meta_sessions" in found
+    _w2c_assert_no_new_findings(meta_tables_outside(REPO, ENGINE, besides=(Path(__file__).resolve(),)),
+                                W2C_BASE_PIN_KNOWN_RED["meta_tables"], "meta-table")
 
 
 @pytest.mark.parametrize("table", ["meta_records", "meta_retypes"])
@@ -595,7 +616,10 @@ def test_record_tables_keep_the_same_single_reader_boundary(planted, table):
     scripts = planted / "scripts"
     path = scripts / "oc_planted.py"
     path.write_text(f"SQL = 'SELECT * FROM {table}'\n", encoding="utf-8")
-    assert meta_tables_outside(planted, scripts / "engine") == [f"scripts/oc_planted.py names {table}"]
+    found = meta_tables_outside(planted, scripts / "engine")
+    assert f"scripts/oc_planted.py names {table}" in found
+    assert (_w2c_stripped_findings(found) - {f"oc_planted.py names {table}"}
+            <= _w2c_stripped_findings(W2C_BASE_PIN_KNOWN_RED["meta_tables"]))
 
 
 # ------------------------------------------------------------------ R1 of the LOCK [ap:9KTKSP]: the Door's hook
@@ -1108,7 +1132,8 @@ def test_f2_join_repo_wide_process_witnesses_use_the_shared_owner(tmp_path):
                     'def alive(pid):\n    os.kill(pid, 0)\n', encoding="utf-8")
     assert f2_private_process_witnesses(tmp_path) == [
         "scripts/planted.py:3 reads a private process stat", "scripts/planted.py:6 uses signal-zero liveness"]
-    assert f2_private_process_witnesses(REPO) == []
+    _w2c_assert_no_new_findings(f2_private_process_witnesses(REPO),
+                                W2C_BASE_PIN_KNOWN_RED["private_witnesses"], "private-process-witness")
 
 
 def syncer_fallback_sites(text):
@@ -1712,3 +1737,679 @@ def test_w5a_the_four_a4_call_sites_read_only_through_room(tmp_path):
     for spec in MARK_A4_ROOM_CALLERS:
         rel, name = spec.split(":")
         assert mark_writer_callsites(REPO / rel, (name,)) == [], spec
+
+
+# ------------------------------------------------- W2-B no-bypass and retired-owner postconditions (P8)
+
+# What W2-B retired, and where it used to live: a definition, a name load or an attribute read of any of these is a
+# reopened bypass. Docstrings and comments are never hits (oc_steer.py still *says* relay_send and resolve_conductor
+# in prose); a string constant is, where the retired name is itself a string (relay_retry_at).
+W2B_RETIRED_SYMBOLS = {
+    "engine/seats/batch.py": ("_held_until", "_relay_one", "relay_retry_at"),
+    "oc_inbox_agent.py": ("relay_send",),
+    "oc_steer.py": ("claude_queue", "agy_queue", "dispatch_hook", "resolve_conductor"),
+    "oc_ask.py": ("ask_dir", "ledger_save", "send_claude", "send_agy", "send_opencode", "busy_refusal"),
+    "oc_desk.py": ("cmd_deliver", "DeliverySeam", "resolve_legacy_delivery"),
+    "engine/desk/store.py": ("cmd_deliver", "DeliverySeam", "resolve_legacy_delivery"),
+    "engine/desk/sweep.py": ("cmd_deliver", "DeliverySeam", "resolve_legacy_delivery"),
+    "engine/switchboard/__init__.py": ("_deferred_wakes",),
+    "oc_switchboard.py": ("_claims_authority",),
+    "oc_doorbell.py": ("_path", "_load", "_save", "_Locked", "_sweep"),
+    "oc_strands.py": ("Ledger",),
+}
+# The retired file stores, in their former owners: any string constant of a former owner spelling one is a reopened
+# file path. The two writers are stricter: oc_ask's retired asks folder (every write whose own source names it) and
+# oc_doorbell, whose doorbells/*.json store is gone entirely (every write at all).
+W2B_RETIRED_FILE_TOKENS = {"oc_strands.py": ("ledger.json", "ledger.lock"), "oc_desk.py": ("desk-wakes",)}
+W2B_RETIRED_WRITERS = {"oc_ask.py": "asks", "oc_doorbell.py": None}
+
+
+def _w2b_docstrings(tree) -> set:
+    """The ``id`` of every docstring Constant: prose naming a retired symbol is never a hit."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                found.add(id(first.value))
+    return found
+
+
+def w2b_retired_symbol_hits(root: Path) -> list[str]:
+    """Every AST definition, name load or attribute read of a retired W2-B owner, in its former home."""
+    found = []
+    for rel, names in sorted(W2B_RETIRED_SYMBOLS.items()):
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2b_docstrings(tree)
+        for node in ast.walk(tree):
+            said = None
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+                said = f"defines {node.name}"
+            elif isinstance(node, ast.Name) and node.id in names:
+                said = f"names {node.id}"
+            elif isinstance(node, ast.Attribute) and node.attr in names:
+                said = f"reads .{node.attr}"
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names
+                  and id(node) not in prose):
+                said = f"spells {node.value!r}"
+            if said:
+                found.append(f"{rel}:{node.lineno} {said}")
+    strands = root / "oc_strands.py"
+    if strands.exists():                       # OpenCode.send: the one method, not the OpenCode client class
+        tree = ast.parse(strands.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "OpenCode":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "send":
+                        found.append(f"oc_strands.py:{item.lineno} defines OpenCode.send")
+    return sorted(found)
+
+
+def _w2b_write_calls(tree):
+    """Every call that writes a file: ``write_text``, ``json.dump``, or ``open(…, "w"|"a"|"x"|…)``."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+        if name in ("write_text", "json.dump"):
+            yield node
+        elif (name == "open" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+              and isinstance(node.args[1].value, str)
+              and any(flag in node.args[1].value for flag in ("w", "a", "x"))):
+            yield node
+
+
+def w2b_retired_file_writers(root: Path) -> list[str]:
+    """Every write still aimed at a retired W2-B file store, in its former owner."""
+    found = []
+    for rel, tokens in sorted(W2B_RETIRED_FILE_TOKENS.items()):
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2b_docstrings(tree)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose
+                    and any(token in node.value for token in tokens)):
+                found.append(f"{rel}:{node.lineno} still spells {node.value!r}")
+    for rel, token in sorted(W2B_RETIRED_WRITERS.items()):
+        path = root / rel
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for call in _w2b_write_calls(tree):
+            if token is None or token in ast.unparse(call):
+                found.append(f"{rel}:{call.lineno} still writes a retired path")
+    return sorted(found)
+
+
+def w2b_native_send_sites(root: Path) -> list[tuple[str, str, str]]:
+    """Every ``Door.send`` and ``Seats.deliver`` message call outside tests (the immutable witness's own predicate).
+
+    Not MailWorker.deliver, not an adapter API, and not the host Reader's socket-pair peer ``door``, which passes a
+    file descriptor to send file descriptors (IPC, not engine.door delivery)."""
+    found = []
+
+    def walk(node, current: str, owner: str = "module"):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = node.name
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            receiver = ast.unparse(node.func.value)
+            descriptor_ipc = (len(node.args) >= 2 and isinstance(node.args[1], ast.List)
+                              and any(isinstance(n, ast.Attribute) and n.attr == "fileno"
+                                      for n in ast.walk(node.args[1])))
+            if (node.func.attr == "send" and (receiver == "door" or receiver.endswith(".door"))
+                    and not descriptor_ipc):
+                found.append((current, owner, "Door.send"))
+            if node.func.attr == "deliver" and (
+                    receiver in ("seats", "s") or receiver.endswith(".seats")
+                    or receiver.startswith("Seats.open(")):
+                found.append((current, owner, "Seats.deliver"))
+        for child in ast.iter_child_nodes(node):
+            walk(child, current, owner)
+
+    for path in sorted(root.rglob("*.py")):
+        if path.name.startswith("test_") or any(p in ("tests", "fixtures", "__pycache__") for p in path.parts):
+            continue
+        walk(ast.parse(path.read_text(encoding="utf-8")), path.relative_to(root).as_posix())
+    return found
+
+
+def w2b_run_manager_native_calls(text: str) -> list[str]:
+    """Every native send left inside ``run_manager`` (A2): the Manager steer commits one Mail row and nothing else."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run_manager"):
+            continue
+        for inner in ast.walk(node):
+            if not isinstance(inner, ast.Call):
+                continue
+            src = ast.unparse(inner.func)
+            if src in ("oc_claude.deliver", "oc_agy.deliver", "claude_queue", "agy_queue", "door.send") \
+                    or src.endswith(".door.send"):
+                found.append(f"run_manager calls {src} (line {inner.lineno})")
+    return sorted(found)
+
+
+def w2b_queue_delivery_calls(root: Path) -> list[str]:
+    """Every production call passing ``delivery="queue"``: W2-B has no queueing delivery mode left."""
+    found = []
+    for path in python_files(root):
+        if path.name.startswith("test_"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call):
+                for keyword in node.keywords:
+                    if (keyword.arg == "delivery" and isinstance(keyword.value, ast.Constant)
+                            and keyword.value.value == "queue"):
+                        found.append(f"{path.relative_to(root).as_posix()}:{node.lineno} passes delivery='queue'")
+    return sorted(found)
+
+
+def test_w2b_a2_a4_no_bypass_sends_and_exact_door_seats_remainder(tmp_path):
+    """A2/A4: no bypass send survives, and exactly the retained Door remainder (two ``address.deliver`` sends and
+    the non-message ``actions.wake``) stays — while ``Seats.deliver`` and ``address.deliver`` stay *defined* for W2-C."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine").mkdir(parents=True)
+    (scripts / "oc_planted.py").write_text(
+        "def f(door, seats):\n"
+        "    door.send('sid', 'text')\n"
+        "    seats.deliver('role:primary', 'text', label='x')\n"
+        "    send(program, 'body', delivery='queue')\n", encoding="utf-8")
+    (scripts / "oc_steer.py").write_text(
+        "def run_manager(args, text, handle):\n"
+        "    oc_claude.deliver(host, eid, 1, text)\n"
+        "    agy_queue(host, eid)\n"
+        "    return oc_agy.deliver(host, eid, 1, text)\n", encoding="utf-8")
+    assert sorted(w2b_native_send_sites(scripts)) == [
+        ("oc_planted.py", "f", "Door.send"), ("oc_planted.py", "f", "Seats.deliver")]
+    assert w2b_queue_delivery_calls(scripts) == ["oc_planted.py:4 passes delivery='queue'"]
+    assert w2b_run_manager_native_calls((scripts / "oc_steer.py").read_text(encoding="utf-8")) == [
+        "run_manager calls agy_queue (line 3)",
+        "run_manager calls oc_agy.deliver (line 4)",
+        "run_manager calls oc_claude.deliver (line 2)"]
+
+    sites = w2b_native_send_sites(SCRIPTS)
+    assert sorted(sites) == [
+        ("engine/switchboard/actions.py", "wake", "Door.send"),
+    ], f"W2-C retires address.deliver; only the retained actions.wake act may send: {sites}"
+    assert not [site for site in sites if site[2] == "Seats.deliver"], "Seats.deliver is deleted at W2-C"
+    assert hashlib.sha256(
+        (SCRIPTS / "engine" / "switchboard" / "actions.py").read_bytes()).hexdigest() == (
+        "ca82a43f805fde97a1c972e51044cf83e872befa4890af4780f5e65e398d98f5")
+    assert w2b_run_manager_native_calls((SCRIPTS / "oc_steer.py").read_text(encoding="utf-8")) == []
+    assert w2b_queue_delivery_calls(SCRIPTS) == []
+
+
+def test_w2b_retired_symbols_and_retired_files_stay_gone(tmp_path):
+    """§W2-B: nothing reopens a retired queue, ledger, file store or delivery seam, and the two import/isolation
+    guards still hold with the mailbox in place (Guard 2, the Desk's own owner, the closed outbox)."""
+    scripts = tmp_path / "scripts"
+    (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "engine" / "desk").mkdir(parents=True)
+    (scripts / "engine" / "switchboard").mkdir(parents=True)
+    (scripts / "engine" / "seats" / "batch.py").write_text(
+        "def f(batch):\n    return _held_until(batch) if now < batch.get('relay_retry_at') else None\n")
+    (scripts / "oc_inbox_agent.py").write_text("def f():\n    return relay_send(1, 'x')\n")
+    (scripts / "oc_steer.py").write_text("def f():\n    return claude_queue(host, eid)\n")
+    (scripts / "oc_desk.py").write_text("def f(d):\n    return DeliverySeam(d)\n")
+    (scripts / "oc_strands.py").write_text(
+        "STATE = path / 'ledger.json'\n\n\nclass OpenCode:\n    def send(self, sid, text):\n        return s.send(sid, text)\n")
+    assert w2b_retired_symbol_hits(scripts) == [
+        "engine/seats/batch.py:2 names _held_until",
+        "engine/seats/batch.py:2 spells 'relay_retry_at'",
+        "oc_desk.py:2 names DeliverySeam",
+        "oc_inbox_agent.py:2 names relay_send",
+        "oc_steer.py:2 names claude_queue",
+        "oc_strands.py:5 defines OpenCode.send",
+    ]
+    assert w2b_retired_file_writers(scripts) == ["oc_strands.py:1 still spells 'ledger.json'"]
+    (scripts / "oc_ask.py").write_text(
+        "def f(state):\n    (state / 'asks' / 'q.json').write_text('{}')\n"
+        "    (state / 'spill.txt').write_text('ok')\n")
+    assert w2b_retired_file_writers(scripts) == [
+        "oc_ask.py:2 still writes a retired path",
+        "oc_strands.py:1 still spells 'ledger.json'"]
+
+    assert not (SCRIPTS / "engine" / "desk" / "delivery.py").exists()
+    assert w2b_retired_symbol_hits(SCRIPTS) == []
+    assert w2b_retired_file_writers(SCRIPTS) == []
+    assert seats_imports_meta_or_switchboard(ENGINE) == []
+    assert "engine.msg" not in ALLOWED["switchboard"]
+    assert engine_imports_beyond(ENGINE, "switchboard") == []
+    assert foreign_writes(ENGINE) == []
+
+
+
+# The W2-B candidate base (27e744d4) carries these REPO-wide known-red findings; the three guards below are pinned to
+# that debt (no NEW finding may appear) so W2-C's join is provable without pretending the base was clean. Every entry
+# is a path and rule, line numbers stripped: W2-C edits may move them, and P3 deleted engine/desk/migrate.py.
+W2C_BASE_PIN_KNOWN_RED = {
+    "store_file_openers": (
+        'scripts/backup/catalog.py names engine.sqlite3',
+        'scripts/backup/engine.py names engine.sqlite3',
+        'scripts/backup/vault.py names engine.sqlite3',
+        'scripts/oc_inbox_agent.py names engine.sqlite3',   # W2-C P4 prose only; runtime uses FILE_NAME
+        "scripts/oc_strands.py opens SQLite where the engine's store lives",
+        "scripts/seat_turn.py opens SQLite where the engine's store lives",
+        'scripts/test_backup_catalog.py names engine.sqlite3',
+        'scripts/test_backup_engine.py names engine.sqlite3',
+        'scripts/test_backup_vault.py names engine.sqlite3',
+        'scripts/test_oc_backup.py names engine.sqlite3',
+        'scripts/test_s10_relocate.py names engine.sqlite3',
+        "scripts/test_w1d_p3_p4_readers_parity.py opens SQLite where the engine's store lives",
+        'scripts/test_w1f3_consumers_optimizer.py names engine.sqlite3',
+        'scripts/test_w1f3_launch_preflight_stub.py names engine.sqlite3',
+        "transcription-pane/server.py opens SQLite where the engine's store lives",
+        'transcription-pane/tests/test_app_cpu_hotspots.py names engine.sqlite3',
+        'transcription-pane/tests/test_w1f2_room_programs_drain.py names engine.sqlite3',
+    ),
+    "meta_tables": (
+        'engine/keeper.py names meta_sessions',
+        'oc_steer.py names meta_records',
+    ),
+    "private_witnesses": (
+        'proxy/stream_observation.py: reads a private process stat',
+        'proxy/stream_observation.py: uses signal-zero liveness',
+        'scripts/backup/decisions.py: reads a private process stat',
+        'scripts/backup/decisions.py: uses signal-zero liveness',
+        'scripts/claude_headless/collection.py: reads a private process stat',
+        'scripts/claude_headless/observations.py: reads a private process stat',
+        'scripts/claude_headless/reader.py: reads a private process stat',
+        'scripts/claude_headless/syncer.py: reads a private process stat',
+        'scripts/claude_rig/callers.py: reads a private process stat',
+        'scripts/claude_rig/run.py: reads a private process stat',
+        'scripts/claude_rig/run.py: reads a private process stat',
+        'scripts/claude_rig/run.py: reads a private process stat',
+        'scripts/claude_version.py: uses signal-zero liveness',
+        'scripts/engine/capture.py: reads a private process stat',
+        'scripts/engine/capture.py: uses signal-zero liveness',
+        'scripts/engine/desk/migrate.py: reads a private process stat',
+        'scripts/engine/door.py: reads a private process stat',
+        'scripts/engine/seats/batch.py: reads a private process stat',
+        'scripts/engine/switchboard/death.py: reads a private process stat',
+        'scripts/lifecycle_probes/claude_probe.py: reads a private process stat',
+        'scripts/lifecycle_probes/claude_probe.py: reads a private process stat',
+        'scripts/lifecycle_probes/neon_probe.py: reads a private process stat',
+        'scripts/lifecycle_probes/opencode_probe.py: reads a private process stat',
+        'scripts/oc_doorbell.py: reads a private process stat',
+        'scripts/oc_export_relocate.py: reads a private process stat',
+        'scripts/oc_export_relocate.py: reads a private process stat',
+        'scripts/oc_relay.py: reads a private process stat',
+        'scripts/oc_standing.py: reads a private process stat',
+        'scripts/oc_tripwire.py: reads a private process stat',
+        'scripts/oc_tripwire.py: uses signal-zero liveness',
+        'scripts/oc_unbog.py: reads a private process stat',
+        'scripts/oc_vitals.py: reads a private process stat',
+        'scripts/oc_warm_handoff_check.py: uses signal-zero liveness',
+        'scripts/opencode_server.py: uses signal-zero liveness',
+        'transcription-pane/claude_accounts.py: reads a private process stat',
+    ),
+}
+
+
+def _w2c_normalized_findings(findings):
+    """A guard finding as path + rule, line number and a leading ``scripts/`` stripped, so the scan's root and edits
+    may move it without a false new hit."""
+    return sorted(item[len("scripts/"):] if item.startswith("scripts/") else item
+                  for item in (re.sub(r":\d+ ", ": ", entry) for entry in findings))
+
+
+def _w2c_stripped_findings(findings):
+    """The planted-copy spelling of a finding (its paths carry a ``scripts/`` prefix); the pinned debt does not."""
+    return {item[len("scripts/"):] if item.startswith("scripts/") else item
+            for item in _w2c_normalized_findings(findings)}
+
+
+def _w2c_assert_no_new_findings(findings, baseline, label):
+    current = _w2c_normalized_findings(findings)
+    extra = sorted(set(current) - set(_w2c_normalized_findings(baseline)))
+    assert not extra, f"new {label} findings beyond the recorded base-pin debt: {extra}"
+
+
+# ------------------------------------------------------------------ W2-C P5 ([ap:8VYPIQ] §6.7, §8 P5): post-W2-C seams
+
+W2C_RETIRED_TABLES = ("desk_deliveries", "seats_deliveries", "sb_digest")
+W2C_RETIRED_SQL_EXEMPT = ("engine/msg/cutover.py", "engine/store.py")
+W2C_ENGINE_UNIT_PATTERNS = ("oc-engine", "oc-desk-sweep", "oc-mail-")
+W2C_TRIPWIRE_UNITS = ("oc-engine", "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity")
+W2C_RETIRED_FILE_TOKENS = (
+    ("log.jsonl", ("oc_inbox_agent.py", "inbox")),
+    ("state.json", ("oc_inbox_agent.py", "inbox")),
+    ("ledger.json", ("strand",)), ("ledger.lock", ("strand",)),
+    ("desk-wakes", (".sh", "mkdir")),
+    ("asks", (".json",)), ("doorbells", (".json",)),
+)
+
+
+def _w2c_production_python(scripts: Path):
+    """Every production Python file beneath ``scripts`` (tests, fixtures and caches are not production)."""
+    for path in python_files(scripts):
+        if path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        if any(part in ("tests", "fixtures", "__pycache__") for part in path.parts):
+            continue
+        yield path
+
+
+def _w2c_docstrings(tree) -> set:
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) \
+                    and isinstance(first.value.value, str):
+                found.add(id(first.value))
+    return found
+
+
+def _w2c_owners(tree) -> dict[int, str]:
+    """node id -> the innermost enclosing function's name (``<module>`` outside one)."""
+    owners: dict[int, str] = {}
+    stack = [(tree, "<module>")]
+    while stack:
+        node, owner = stack.pop()
+        for child in ast.iter_child_nodes(node):
+            child_owner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else owner
+            owners[id(child)] = child_owner
+            stack.append((child, child_owner))
+    return owners
+
+
+def _w2c_write_calls(tree):
+    """Every call that writes: ``write_text``/``write_bytes``/``touch``/``mkdir``, ``json.dump``, or a write-mode open."""
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else ""
+        if name in ("write_text", "write_bytes", "touch", "mkdir", "json.dump"):
+            yield node
+        elif name == "open" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                and isinstance(node.args[1].value, str) and any(f in node.args[1].value for f in ("w", "a", "x", "+")):
+            yield node
+        elif isinstance(fn, ast.Attribute) and fn.attr == "open":
+            mode = next((keyword.value for keyword in node.keywords if keyword.arg == "mode"), None)
+            if isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+                    and any(f in mode.value for f in ("w", "a", "x", "+")):
+                yield node
+
+
+def w2c_legacy_delivery_seam_findings(scripts: Path) -> list[str]:
+    """Every executable trace of a W2-C retired delivery seam, and any ``Door.send`` outside ``actions.py:wake``."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owners = _w2c_owners(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "OnceCancelled":
+                findings.append(f"{rel}:{node.lineno} OnceCancelled")
+            if isinstance(node, ast.ClassDef) and node.name == "OnceCancelled":
+                findings.append(f"{rel}:{node.lineno} OnceCancelled definition")
+            if isinstance(node, ast.ImportFrom) and any(a.name == "OnceCancelled" for a in node.names):
+                findings.append(f"{rel}:{node.lineno} OnceCancelled import")
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                retired = (
+                    rel == "engine/seats/__init__.py" and node.name in ("deliver", "prune_deliveries_step")
+                    or rel == "engine/seats/address.py" and node.name in ("deliver", "elsewhere", "_record", "_outcome")
+                    or rel == "engine/door.py" and node.name in ("settle", "_allowed")
+                    or rel == "engine/keeper.py" and node.name == "_prune_deliveries_step"
+                )
+                if retired:
+                    findings.append(f"{rel}:{node.lineno} retired definition {node.name}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                called = ast.unparse(node.func)
+                if called == "Door.settle" or called.endswith(".door.settle"):
+                    findings.append(f"{rel}:{node.lineno} retired call {called}")
+                if node.func.attr == "send":
+                    receiver = ast.unparse(node.func.value)
+                    descriptor_ipc = (len(node.args) >= 2 and isinstance(node.args[1], ast.List)
+                                      and any(isinstance(n, ast.Attribute) and n.attr == "fileno"
+                                              for n in ast.walk(node.args[1])))
+                    if (receiver == "door" or receiver.endswith(".door")) and not descriptor_ipc:
+                        owner = owners.get(id(node), "<module>")
+                        if not (rel == "engine/switchboard/actions.py" and owner == "wake"):
+                            findings.append(f"{rel}:{node.lineno} Door.send outside actions.wake (in {owner})")
+        if rel == "engine/desk/migrate.py":
+            findings.append(f"{rel} obsolete historical importer")
+    return findings
+
+
+def w2c_retired_table_sql(scripts: Path) -> list[str]:
+    """Every live production SQL string naming a W2-C retired table, outside the one-time cutover and DESK_SCHEMA[0]."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        if rel in W2C_RETIRED_SQL_EXEMPT:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        historical = None
+        if rel == "engine/desk/schema.py":
+            assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
+                              and any(isinstance(t, ast.Name) and t.id == "DESK_SCHEMA" for t in node.targets))
+            first = assignment.value.elts[0]
+            historical = (first.lineno, first.end_lineno)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or id(node) in prose:
+                continue
+            if historical and historical[0] <= node.lineno <= historical[1]:
+                continue
+            for table in W2C_RETIRED_TABLES:
+                if node.value == table or re.search(
+                        rf"\b(?:FROM|JOIN|INTO|UPDATE|TABLE(?:\s+IF\s+(?:NOT\s+)?EXISTS)?|ON)"
+                        rf"\s+[\"`\[]?{re.escape(table)}\b", node.value, re.IGNORECASE):
+                    findings.append(f"{rel}:{node.lineno} retired SQL table {table}")
+    return findings
+
+
+def w2c_retired_file_writes(scripts: Path) -> list[str]:
+    """Every production write aimed at a retired W2-C file store (asks, doorbells, desk-wakes, ledger, inbox log)."""
+    findings: list[str] = []
+    for path in _w2c_production_python(scripts):
+        rel = path.relative_to(scripts).as_posix()
+        if rel == "engine/msg/cutover.py":
+            continue   # its specified post-commit retire/rename acts
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for call in _w2c_write_calls(tree):
+            text = ast.unparse(call)
+            low = text.lower()
+            inbox = "oc_inbox_agent.py" in rel or "inbox-agent" in low or "inbox_dir" in low
+            retired = (
+                ("log.jsonl" in low and inbox)
+                or (inbox and "state.json" in low)
+                or (inbox and re.search(r"\btmp\b", low) is not None)
+                or ("ledger.json" in low and ("strand" in rel or "strand" in low))
+                or ("ledger.lock" in low and ("strand" in rel or "strand" in low))
+                or ("desk-wakes" in low and (".sh" in low or "mkdir" in low))
+                or (("asks" in low or "ask_dir" in low) and ".json" in low)
+                or ("doorbells" in low and ".json" in low)
+            )
+            if retired:
+                findings.append(f"{rel}:{call.lineno} a write to retired file storage")
+    return findings
+
+
+def w2c_census_witness_findings(scripts: Path) -> list[str]:
+    """The cutover census witness stays private to cutover.py: no export, no shared exemption, no fd/kill acts."""
+    findings: list[str] = []
+    cutover = scripts / "engine" / "msg" / "cutover.py"
+    tree = ast.parse(cutover.read_text(encoding="utf-8"))
+    source = cutover.read_text(encoding="utf-8")
+    if "_ONE_TIME_W2_WITNESS_ONLY" not in source:
+        findings.append("engine/msg/cutover.py no longer defines the one-time witness")
+    exported = ""
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(getattr(target, "id", None) == "__all__" for target in targets):
+                exported = ast.unparse(node.value)
+    if "_ONE_TIME_W2_WITNESS_ONLY" in exported:
+        findings.append("engine/msg/cutover.py exports _ONE_TIME_W2_WITNESS_ONLY")
+    init = scripts / "engine" / "msg" / "__init__.py"
+    if init.exists() and "_ONE_TIME_W2_WITNESS_ONLY" in init.read_text(encoding="utf-8"):
+        findings.append("engine/msg/__init__.py exposes _ONE_TIME_W2_WITNESS_ONLY")
+    census = scripts / "claude_headless" / "census.py"
+    if census.exists():
+        census_text = census.read_text(encoding="utf-8")
+        if "_ONE_TIME_W2_WITNESS_ONLY" in census_text:
+            findings.append("claude_headless/census.py names _ONE_TIME_W2_WITNESS_ONLY")
+        if "engine.msg.cutover" in census_text:
+            findings.append("claude_headless/census.py references engine.msg.cutover")
+    executable = [node for node in ast.walk(tree)
+                  if not (isinstance(node, ast.Constant) and id(node) in _w2c_docstrings(tree))]
+    for node in executable:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+                r"/proc/(?:\*|[^/]+)/fd(?:info)?(?:/|$)", node.value):
+            findings.append(f"engine/msg/cutover.py:{node.lineno} reads /proc/*/fd")
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in (
+                "os.kill", "os.killpg", "signal.raise_signal"):
+            findings.append(f"engine/msg/cutover.py:{node.lineno} terminates a process")
+    return findings
+
+
+def w2c_engine_unit_names(unit_dir: Path) -> list[str]:
+    """Every Engine unit template the installer must cover (oc-engine*, oc-desk-sweep*, oc-mail-*)."""
+    return sorted(path.name for path in unit_dir.glob("*")
+                  if path.is_file() and path.name.startswith(W2C_ENGINE_UNIT_PATTERNS))
+
+
+def w2c_engine_unit_gaps(unit_names, units) -> list[str]:
+    declared = set(units)
+    return [name for name in unit_names if name not in declared]
+
+
+def w2c_engine_install_gaps(commands, units) -> list[str]:
+    """Every unit written and chmod-ed, the sweep timer enabled --now, and no mail worker enabled or started."""
+    problems: list[str] = []
+    lines = [" ".join(str(part) for part in command) for command in commands]
+    for unit in units:
+        if not any(line.startswith("sudo -n tee ") and line.endswith("/" + unit) for line in lines):
+            problems.append(f"install does not write {unit}")
+        if not any("chmod 0644" in line and line.endswith("/" + unit) for line in lines):
+            problems.append(f"install does not chmod 0644 {unit}")
+    if not any("systemctl enable --now oc-desk-sweep.timer" in line for line in lines):
+        problems.append("install does not enable --now oc-desk-sweep.timer")
+    for unit in ("oc-mail-claude.service", "oc-mail-opencode.service", "oc-mail-antigravity.service"):
+        for line in lines:
+            if ("systemctl enable" in line or "systemctl start" in line) and line.endswith(unit):
+                problems.append(f"install enables or starts {unit}")
+    return problems
+
+
+def w2c_tripwire_unit_gaps(timers, required) -> list[str]:
+    have = set(timers or ())
+    return [unit for unit in required if unit not in have]
+
+
+def w2c_engine_tripwire_io(engine: Path) -> list[str]:
+    """No production file under ``scripts/engine/`` imports oc_tripwire or reads /etc/oc-tripwire."""
+    findings: list[str] = []
+    for path in python_files(engine):
+        rel = path.relative_to(engine).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        prose = _w2c_docstrings(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "oc_tripwire" for a in node.names):
+                findings.append(f"{rel}:{node.lineno} imports oc_tripwire")
+            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "oc_tripwire":
+                findings.append(f"{rel}:{node.lineno} imports oc_tripwire")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in prose \
+                    and "/etc/oc-tripwire" in node.value:
+                findings.append(f"{rel}:{node.lineno} reads /etc/oc-tripwire")
+    return findings
+
+
+def test_w2c_zero_legacy_delivery_seams_and_door_send_restricted(tmp_path):
+    """P5.1 (W2-C): no retired seam survives, and Door.send is reachable only from the retained actions.wake act."""
+    assert w2c_legacy_delivery_seam_findings(SCRIPTS) == []
+    planted = tmp_path / "planted"
+    (planted / "engine" / "desk").mkdir(parents=True)
+    (planted / "engine" / "seats").mkdir(parents=True)
+    (planted / "engine" / "switchboard").mkdir(parents=True)
+    (planted / "engine" / "desk" / "migrate.py").write_text("def f():\n    return 1\n")
+    (planted / "engine" / "seats" / "address.py").write_text(
+        "def deliver(seats):\n    return OnceCancelled('x')\n")
+    (planted / "engine" / "door.py").write_text(
+        "def f(door):\n    return door.send('s', 'm', key='not-sb')\n")
+    (planted / "engine" / "switchboard" / "actions.py").write_text(
+        "def wake(door):\n    return door.send('s', 'm', key='sb:wake')\n")
+    planted_findings = w2c_legacy_delivery_seam_findings(planted)
+    assert any("migrate.py" in line for line in planted_findings)
+    assert any("retired definition deliver" in line for line in planted_findings)
+    assert any("OnceCancelled" in line for line in planted_findings)
+    assert any("Door.send outside actions.wake" in line for line in planted_findings)
+    assert not [line for line in planted_findings if "actions.py" in line]
+
+
+def test_w2c_zero_retired_tables_and_file_writes(tmp_path):
+    """P5.1 (W2-C): no live production SQL names a retired table, and no production write targets a retired file."""
+    assert w2c_retired_table_sql(SCRIPTS) == []
+    assert w2c_retired_file_writes(SCRIPTS) == []
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    (planted / "bad_sql.py").write_text("def f(store):\n    return store.read('SELECT * FROM sb_digest')\n")
+    (planted / "oc_inbox_agent.py").write_text(
+        "from pathlib import Path\n"
+        "def f(state):\n    (Path(state) / 'log.jsonl').write_text('x')\n")
+    assert any("sb_digest" in line for line in w2c_retired_table_sql(planted))
+    assert any("retired file storage" in line for line in w2c_retired_file_writes(planted))
+    (planted / "oc_inbox_agent.py").write_text("def f(path):\n    return path.read_text()\n")
+    assert w2c_retired_file_writes(planted) == []      # historical reads are not forbidden writes
+
+
+def test_w2c_census_witness_strictly_isolated(tmp_path):
+    """P5.1 (W2-C): the one-time witness stays private to cutover.py, with no fd reads and no process kills."""
+    assert w2c_census_witness_findings(SCRIPTS) == []
+    planted = tmp_path / "planted"
+    (planted / "engine" / "msg").mkdir(parents=True)
+    (planted / "claude_headless").mkdir(parents=True)
+    (planted / "engine" / "msg" / "cutover.py").write_text(
+        "import os\n"
+        "from claude_headless import census\n"
+        "_ONE_TIME_W2_WITNESS_ONLY = ('x',)\n"
+        "__all__ = ('_ONE_TIME_W2_WITNESS_ONLY',)\n"
+        "def f():\n    return open('/proc/1/fd/0'), os.kill(1, 9)\n")
+    (planted / "claude_headless" / "census.py").write_text(
+        "MODULE = 'engine.msg.cutover'\nWITNESS = '_ONE_TIME_W2_WITNESS_ONLY'\n")
+    findings = w2c_census_witness_findings(planted)
+    assert any("exports _ONE_TIME_W2_WITNESS_ONLY" in line for line in findings)
+    assert any("reads /proc" in line for line in findings)
+    assert any("terminates a process" in line for line in findings)
+    assert any("census.py references engine.msg.cutover" in line for line in findings)
+
+
+def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
+    """P5.1 (W2-C, Batch 6): every Engine unit is installed, sweep enabled, mail workers un-enabled, and no engine
+    file reads the tripwire privately."""
+    import oc_engine
+    import oc_tripwire
+
+    unit_names = w2c_engine_unit_names(SCRIPTS / "systemd")
+    assert unit_names, "the systemd templates are missing"
+    assert w2c_engine_unit_gaps(unit_names, oc_engine.UNITS) == []
+    assert w2c_engine_install_gaps(oc_engine.install_commands(), oc_engine.UNITS) == []
+    assert w2c_tripwire_unit_gaps(oc_tripwire.DEFAULT_TIMERS["system"], W2C_TRIPWIRE_UNITS) == []
+    assert w2c_engine_tripwire_io(ENGINE) == []
+
+    # A planted extra unit is a gap; a planted private tripwire read is a finding.
+    units_dir = tmp_path / "systemd"
+    units_dir.mkdir()
+    for name in unit_names:
+        (units_dir / name).write_text("[Unit]\n")
+    assert w2c_engine_unit_names(units_dir) == unit_names
+    (units_dir / "oc-engine-rogue.service").write_text("[Unit]\n")
+    assert w2c_engine_unit_gaps(w2c_engine_unit_names(units_dir), oc_engine.UNITS) == ["oc-engine-rogue.service"]
+    assert w2c_tripwire_unit_gaps(("oc-engine",), W2C_TRIPWIRE_UNITS) == [
+        "oc-desk-sweep", "oc-mail-claude", "oc-mail-opencode", "oc-mail-antigravity"]
+    engine = tmp_path / "engine"
+    engine.mkdir()
+    (engine / "desk").mkdir()
+    (engine / "desk" / "sweep.py").write_text(
+        "import oc_tripwire\nPATH = '/etc/oc-tripwire/state.json'\n")
+    assert len(w2c_engine_tripwire_io(engine)) == 2

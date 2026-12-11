@@ -578,22 +578,3 @@ def test_desk_asks_reach_manager_routing_with_the_desks_label(monkeypatch):
     monkeypatch.setattr(oc_steer, "run_manager", fake_run_manager)
     assert asyncio.run(oc_steer.run(desk_args(["--manager", "primary", "--asks", "--desk", "014"]))) == 0
     assert (calls["handle"], calls["text"], calls["args"].desk) == ("primary", TEXT, "014")
-
-
-def test_desk_rules_under_its_permission_pass_the_gate_to_a_program(monkeypatch, capsys):
-    import asyncio
-
-    class Reached(Exception):
-        pass
-
-    async def resolve(*args, **kwargs):
-        raise Reached
-    monkeypatch.setattr(oc_steer, "identify", lambda: dict(ADHOC))
-    monkeypatch.setattr(oc_steer, "read_text_source", lambda *_: TEXT)
-    monkeypatch.setattr(oc_steer, "standing_role", lambda *_: None)
-    monkeypatch.setattr(oc_steer, "oc_sessions", lambda: {})
-    monkeypatch.setattr(oc_steer, "resolve_conductor", resolve)
-    args = desk_args(["[ap:PROG01]", "--rules", "--desk", "014", "--under", oc_steer.DESK_PERMISSION])
-    with pytest.raises(Reached):
-        asyncio.run(oc_steer.run(args))
-    assert "REFUSED" not in capsys.readouterr().out

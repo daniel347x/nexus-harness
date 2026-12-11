@@ -192,18 +192,21 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
     `oc-base-warm.timer`, which keeps native Claude fork bases warm (one tiny
     cache-read call after 50 quiet minutes; it enrolls nothing by itself;
     [Claude host](claude-headless-host.md)); check it with `oc base_warm status`.
-    `oc engine install` writes the Engine Room's engine, the system unit
+    `oc engine install` writes the Engine Room's engine and its units:
     `oc-engine.service` (the keeper: it wakes the standing agents for their duties,
     sends the inbox's batch, watches every program and replaces a dead standing agent;
     [Reference](REFERENCE.md#standing-agent-seats-and-recovery)), enabled at boot
-    but not started, hence the `systemctl start`; and it starts three timers:
+    but not started, hence the `systemctl start`; the three on-demand mail worker
+    templates `oc-mail-{claude,opencode,antigravity}.service` (written `0644`,
+    deliberately never enabled: `Mail.step` starts them on demand); and it starts
+    three timers:
     `oc-engine-check.timer`, which every minute tells the primary Manager when the
     keeper stops passing or a background job keeps failing,
     `oc-engine-daily.timer`, the daily pass: at 11:30 UTC one fresh Claude seat
     looks over the background jobs, may fix their documentation (never a script)
     and tells the inbox when something is really wrong, and
     `oc-desk-sweep.timer`, the Desk's recovery sweep: every minute it acts on
-    what the Desk store says is due (pending deliveries, offer transfers,
+    what the Desk store says is due (offer transfers,
     abandoned runs and explain runs), watched by the engine check with the other
     background jobs. Check the engine's own units with
     `oc engine status`; `oc engine daily --dry-run` prints what the pass looks at

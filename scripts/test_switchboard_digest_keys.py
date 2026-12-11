@@ -1,89 +1,78 @@
-"""The keyed digest add (contract [ap:YTGG90] §5.2, the queue-publication paragraph): a backwards-compatible optional
-``key`` on ``digest.add``, a nullable ``source_key`` on ``sb_digest`` with a unique non-null index. Old calls with no
-key keep today's behaviour byte for byte; a keyed repeat returns the existing id and never overwrites its text, held,
-at or taken state; distinct keys make distinct rows; a store built under the old schema upgrades in place; and two
-separate real connections adding the same key leave one row and both get its id.
+"""The digest, retired by W2-C (contract [ap:8VYPIQ] §6.4, from W2-B's retirement): ``digest.add`` is a no-op
+returning 0 and queues no ``sb_digest`` row (the table is dropped at W2-C); ``Digest.attach``/``prepare``/``take``
+stay safe no-ops for the callers that still inject them.
 """
 from __future__ import annotations
 
-import threading
-
+from engine.msg import Mail
 from engine.store import Store
 from engine.switchboard import digest
 
 T0 = 1_900_000_000.0
-P, Q = "[ap:PROG01]", "[ap:PROG02]"
+P = "[ap:PROG01]"
 
 
-def test_a_keyed_repeat_returns_the_first_id_and_never_overwrites_anything():
+def test_add_queues_nothing_and_returns_zero():
     store = Store.memory()
-    first = digest.add(store, P, "the original line", held=True, now=T0, key="u2:return:1")
-    again = digest.add(store, P, "a different text entirely", held=False, now=T0 + 50, key="u2:return:1")
-    assert again == first
-    row = store.read("SELECT * FROM sb_digest")[0]
-    assert row["text"] == "the original line" and row["held"] == 1 and row["at"] == T0
-    assert row["taken_key"] is None                                  # the repeat marked nothing
-    assert digest.Digest(store).take([first], "delivered", "msg-1") == 1
-    still = digest.add(store, Q, "a repeat after the take", key="u2:return:1")
-    assert still == first
-    row = store.read("SELECT * FROM sb_digest")[0]
-    assert row["taken_key"] == "msg-1" and row["text"] == "the original line" and row["held"] == 1
-    assert digest.queued(store, P) == []                             # still taken: the repeat queued nothing
+    Mail.ensure(store)
+    assert digest.add(store, P, "a keyed line that is never queued", held=True, now=T0, key="u2:return:1") == 0
+    assert digest.add(store, P, "a plain line", now=T0 + 1) == 0
+    assert store.read("SELECT * FROM msg_messages") == []
 
 
-def test_distinct_keys_make_distinct_rows_and_key_none_behaves_as_before():
+def test_attach_prepare_and_take_are_safe_noops():
     store = Store.memory()
-    k1 = digest.add(store, P, "first keyed line", now=T0, key="u2:a")
-    k2 = digest.add(store, P, "second keyed line", held=True, now=T0 + 1, key="u2:b")
-    plain = digest.add(store, P, "plain line", now=T0 + 2)           # key=None: today's insert
-    assert len({k1, k2, plain}) == 3
-    rows = store.read("SELECT id, program, at, text, held, source_key FROM sb_digest ORDER BY id")
-    assert [(r["id"], r["at"], r["text"], r["held"], r["source_key"]) for r in rows] == [
-        (k1, T0, "first keyed line", 0, "u2:a"), (k2, T0 + 1, "second keyed line", 1, "u2:b"),
-        (plain, T0 + 2, "plain line", 0, None)]
-    assert [r["program"] for r in rows] == ["[ap:PROG01]"] * 3       # the program handle, normalized as ever
-    assert [r["id"] for r in digest.queued(store, P)] == [k1, k2, plain]
-    plain2 = digest.add(store, P, "another plain line", now=T0 + 3)
-    assert plain2 == 4 and len({plain2, k1, k2}) == 3                # no-key adds never collide with keyed rows
+    message = "From your Conductor, not Dan · since you last looked: one line"
+    said, taker = digest.Digest(store).attach("session:S1", message)
+    assert said == message and taker("delivered", "msg-1") == 0        # the message unchanged, nothing taken
+    assert digest.Digest(store).prepare("session:S1", message) == {"message": message, "digest_ids": []}
+    assert digest.Digest(store).take([1], "delivered", "msg-1") == 0
 
 
-def test_a_store_from_the_old_schema_upgrades_in_place():
+def _live_board(store):
+    """The Switchboard on a real mailbox at the live cutover: P1's one gate, flipped the acceptance way."""
+    from engine.switchboard import Switchboard
+    Mail.ensure(store)
+    with store.write("msg") as tx:
+        tx.execute("UPDATE msg_counters SET value=1, text_value='live' WHERE key='cutover_state'")
+    sb = Switchboard(store)
+    sb.mail = Mail(store)
+    return sb
+
+
+def test_queue_note_enqueues_one_idempotent_with_next_note():
+    """P4's replacement: the Switchboard's own line is a real note/with_next Mail row, once per key, no digest row."""
     store = Store.memory()
-    store.schema(digest.SCHEMA_NAME, digest.SCHEMA[:1])              # the old build's whole schema
-    with store.write("sb") as tx:                                    # the old build's add, statement for statement
-        old = int(tx.execute("INSERT INTO sb_digest(program, at, text, held) VALUES (?,?,?,?)",
-                             ("[ap:PROG01]", T0, "an old line", 0)).lastrowid)
-    fresh = digest.add(store, P, "a no-key line after the upgrade", now=T0 + 1)   # ensure() migrates here
-    keyed = digest.add(store, P, "a keyed line", now=T0 + 2, key="u2:return:9")
-    repeat = digest.add(store, Q, "repeat with another text", key="u2:return:9")  # unique across the table
-    assert repeat == keyed
-    rows = store.read("SELECT id, source_key FROM sb_digest ORDER BY id")
-    assert [(r["id"], r["source_key"]) for r in rows] == [(old, None), (fresh, None), (keyed, "u2:return:9")]
-    got = store.read("SELECT version FROM engine_schema WHERE name=?", (digest.SCHEMA_NAME,))[0]["version"]
-    assert got == len(digest.SCHEMA)
-    n = store.read("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='index' AND name='sb_digest_source_key'")
-    assert n[0]["n"] == 1
-    assert digest.queued(store, P) and len(digest.queued(store)) == 3   # both no-key rows still queue: nulls aren't keys
+    sb = _live_board(store)
+    first = sb._queue_note(P, "a Switchboard line", key="sb:probe:1", about="probe", now=T0)
+    again = sb._queue_note(P, "a Switchboard line", key="sb:probe:1", about="probe", now=T0)
+    assert first > 0 and again == first
+    row, = store.read("SELECT * FROM msg_messages")
+    assert (row["id"], row["kind"], row["when"], row["recipient"], row["program"], row["about"],
+            row["wake_landed"]) == (first, "note", "with_next", f"program:{P}", P, "probe", 0)
 
 
-def test_two_connections_adding_the_same_key_leave_one_row_and_both_get_its_id():
-    a, b = Store.open(), Store.open()                                # two real connections, one store file
-    barrier = threading.Barrier(2)
-    got: dict = {}
+def test_tell_off_switch_queues_a_with_next_note_through_the_injected_mail():
+    """The off switch's line is a real note/with_next row, not a digest line that returns 0."""
+    store = Store.memory()
+    sb = _live_board(store)
+    got = sb.returns._tell(P, "The scheduled start could not run.", event=7, rule="probe", key="u2:probe:1", now=T0)
+    row, = store.read("SELECT * FROM msg_messages")
+    assert got["queued"] == row["id"] and row["kind"] == "note" and row["when"] == "with_next"
+    assert row["recipient"] == f"program:{P}" and row["key"] == "u2:probe:1"
 
-    def go(store, label):
-        barrier.wait()
-        got[label] = digest.add(store, P, f"the line from {label}", key="u2:return:race", now=T0)
 
-    threads = [threading.Thread(target=go, args=(s, l)) for s, l in ((a, "a"), (b, "b"))]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    assert got["a"] == got["b"]                                      # both got the one row's id
-    rows = a.read("SELECT * FROM sb_digest")
-    assert len(rows) == 1 and rows[0]["id"] == got["a"]
-    assert rows[0]["text"] in ("the line from a", "the line from b")   # first write wins, whatever it carried
-    assert b.read("SELECT COUNT(*) AS n FROM sb_digest WHERE source_key=?", ("u2:return:race",))[0]["n"] == 1
-    a.close()
-    b.close()
+def test_fork_delta_queues_a_with_next_note_through_the_injected_mail(monkeypatch):
+    """The fork lane's one mechanical delta is a real note/with_next row under its fork key."""
+    import engine.switchboard.conductor_forks as forks
+    store = Store.memory()
+    sb = _live_board(store)
+    monkeypatch.setattr(forks, "_row", lambda store, action_id: None)
+    row = {"id": 9, "program": P, "evidence": {
+        "control": {"page": "[ap:PAGE01]", "attempt": 1, "decided": "3", "wake": "delivered"},
+        "operation_receipt": {"outcome": "done", "operation": "op-1"},
+        "returns": [{"return_id": "R-1"}], "started": ["[ap:WORK01]"]}}
+    did = forks.ForkLane(sb)._publish_delta(row)
+    msg, = store.read("SELECT * FROM msg_messages")
+    assert did == msg["id"] and msg["key"] == "fork:9:delta" and msg["kind"] == "note"
+    assert msg["when"] == "with_next" and msg["recipient"] == f"program:{P}"

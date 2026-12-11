@@ -11,32 +11,16 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..store import Store, StoreError
 from .schema import DESK_SCHEMA, PROTOCOL_VERSION, ensure
 
-DAY_MS = 86_400_000
-MAX_AUTO_RETRIES = 3
-BACKOFF = (60_000, 300_000, 900_000)
-RANKS = {"desk": 10, "manager": 20, "dan": 30, "legacy_fate": 20}
 FATE_STATES = {"close": "answered", "confirm": "confirmed", "overrule": "overruled", "wipe": "wiped"}
-TERMINAL_CHANGES = ("delivered", "logged", "failed", "uncertain", "superseded", "resolved_legacy")
+MAX_AUTO_RETRIES = 3   # the sweep's own retry ceiling (imported by desk/sweep.py)
 
-# Shared verbatim partition for Range 2's claim and pre-dispatch CAS. Do not generalize the three kinds.
-VALIDITY_SQL = """(
- (desk_deliveries.kind = 'ruling_to_program' AND EXISTS (
-   SELECT 1 FROM desk_rulings r WHERE r.ruling_id = desk_deliveries.ruling_id
-   AND r.state IN ('active','confirmed')))
- OR (desk_deliveries.kind = 'ruling_to_manager' AND EXISTS (
-   SELECT 1 FROM desk_rulings r WHERE r.ruling_id = desk_deliveries.ruling_id AND r.state = 'active'))
- OR (desk_deliveries.kind = 'card_notice' AND desk_deliveries.ruling_id IS NULL
-   AND EXISTS (SELECT 1 FROM desk_runs run WHERE run.run_id = desk_deliveries.run_id AND run.state = 'finished')
-   AND EXISTS (SELECT 1 FROM desk_rulings r WHERE r.run_id = desk_deliveries.run_id AND (
-     (r.outcome = 'to-dan' AND r.state = 'active')
-     OR (r.show_dan = 1 AND r.outcome NOT IN ('to-dan','to-manager') AND r.state IN ('active','confirmed')))))
-)"""
 CARDS_OR_SHOWN_SQL = """SELECT 1 FROM desk_rulings WHERE run_id = ? AND (
     (outcome = 'to-dan' AND state = 'active') OR
     (show_dan = 1 AND outcome NOT IN ('to-dan','to-manager') AND state IN ('active','confirmed'))) LIMIT 1"""
@@ -116,6 +100,182 @@ def seq_chain_hash(prev_chain_hash: str, seq: int, ruling_id: str, payload_sha25
     return hashlib.sha256(f"{prev_chain_hash}|{seq}|{ruling_id}|{nonce}|{payload_sha256}".encode("utf-8")).hexdigest()
 
 
+def process_alive(pid, start_ticks) -> bool:
+    """Reuse the writer's PID plus Linux start-tick witness, including stopped processes."""
+    from oc_export_git import proc_alive
+    return proc_alive(int(pid or 0), str(start_ticks or ""))
+
+
+def standing_call(store, verb, payload, at):
+    """Use the standing queue owner locally; raising an item does not perform transport or wake a model."""
+    from ..seats import watch
+    if verb == "raise":
+        for item in payload:
+            watch.raise_item(store, item, source="census")
+    else:
+        for key in payload:
+            reason = key.split(":", 2)[1].replace("-", "_")
+            watch.clear_item(store, [key, 1, reason], at=at / 1000)
+    return True
+
+
+def delivery_alert(store, key, reason, detail, at, standing_fn=None, *, clear=False):
+    """One durable cause per key. Alert bookkeeping never advances a ruling's source witness."""
+    marker = "alert:" + key
+    with store.read_snapshot() as snap:
+        previous = snap.read("SELECT value FROM desk_counters WHERE key=?", (marker,))
+    if not clear and previous and previous[0][0]:
+        return
+    verb = "clear" if clear else "raise"
+    payload = [key] if clear else [{"key": [key, 1, reason], "reason": reason, "raised_at": at / 1000,
+                                    "detail": detail}]
+    sent = (standing_fn(verb, payload) if standing_fn is not None else standing_call(store, verb, payload, at))
+    if sent is not False:
+        with store.write("desk") as tx:
+            tx.execute("INSERT INTO desk_counters VALUES (?,?,NULL,?) ON CONFLICT(key) DO UPDATE"
+                       " SET value=excluded.value, updated_at_ms=excluded.updated_at_ms",
+                       (marker, 0 if clear else 1, at))
+
+
+# @beacon[
+#   id=engine-desk@message_key,
+#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
+#   kind=ast,
+#   comment=The one mailbox key for a Desk delivery key: exactly one 'desk:' prefix whatever the caller passes, so a ruling, a card notice and a wake each keep one idempotent Mail row.,
+# ]
+def message_key(delivery_key: str) -> str:
+    """The Mail key for a Desk delivery key; never doubles the prefix."""
+    text = str(delivery_key)
+    return text if text.startswith("desk:") else f"desk:{text}"
+
+
+# @beacon[
+#   id=engine-desk@delivery_valid,
+#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
+#   kind=ast,
+#   comment=The closed three-kind Desk identity partition, read inside a caller's transaction: a run:<id> needs a finished run and a card or shown ruling still live; a DR-… needs an active Manager pass-up, or an active-or-confirmed settled, going-ahead, decided or returned ruling; every other string, and every missing row, is False.,
+# ]
+def delivery_valid(tx, about: str) -> bool:
+    """Whether a Desk ``about`` identity still admits delivery, in exactly three kinds."""
+    if isinstance(about, str) and about.startswith("run:"):
+        run_id = about[4:]
+        if not tx.execute("SELECT 1 FROM desk_runs WHERE run_id=? AND state='finished'", (run_id,)).fetchone():
+            return False
+        return tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone() is not None
+    if isinstance(about, str) and about.startswith("DR-"):
+        row = tx.execute("SELECT outcome, state FROM desk_rulings WHERE ruling_id=?", (about,)).fetchone()
+        if row is None:
+            return False
+        if row["outcome"] == "to-manager":
+            return row["state"] == "active"
+        if row["outcome"] in ("settled", "going-ahead", "decided", "returned"):
+            return row["state"] in ("active", "confirmed")
+    return False
+
+
+# @beacon[
+#   id=engine-desk@project_delivery_state,
+#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
+#   kind=ast,
+#   comment=The one Mail-to-Desk projection: pending; a claim marked or not by the worker's write mark; delivered as logged, queued or delivered by positive consumption only; uncertain; a withdrawal as superseded; the Mail states held and returned; and the row's own state for anything else.,
+# ]
+def project_delivery_state(message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> str:
+    """Project one Mail row (and its attempt) onto the Desk's delivery_state vocabulary."""
+    state = message.get("state")
+    if state == "pending":
+        return "pending"
+    if state in ("delivering", "sending"):
+        return "dispatched" if (attempt and attempt.get("write_started_at") is not None) else "claimed"
+    if state == "delivered":
+        if message.get("why") == "log_only":
+            return "logged"
+        if message.get("consumed_state") == "consumed":
+            return "delivered"
+        return "queued"
+    if state == "uncertain":
+        return "uncertain"
+    if state == "withdrawn":
+        return "superseded"
+    if state == "held":
+        return "held"
+    if state == "returned":
+        return "returned"
+    return str(state or "pending")
+
+
+def _counter_tx(tx, key: str, at: int) -> int:
+    tx.execute("INSERT INTO desk_counters VALUES (?,1,NULL,?) ON CONFLICT(key) DO UPDATE"
+               " SET value=value+1, updated_at_ms=excluded.updated_at_ms", (key, at))
+    return tx.execute("SELECT value FROM desk_counters WHERE key=?", (key,)).fetchone()[0]
+
+
+def _advance_ruling_tx(tx, ruling_id: str, at: int) -> None:
+    """Source mutation and its witness commit together. No UPDATE or DELETE of earlier witnesses."""
+    seq = _counter_tx(tx, "ruling_seq", at)
+    tx.execute("UPDATE desk_rulings SET updated_seq=?, updated_at_ms=MAX(updated_at_ms,?) WHERE ruling_id=?",
+               (seq, at, ruling_id))
+    row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
+    fate = tx.execute("SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq DESC LIMIT 1",
+                      (ruling_id,)).fetchone()
+    prev = tx.execute("SELECT text_value FROM desk_counters WHERE key='ruling_chain_hash'").fetchone()[0]
+    chain = seq_chain_hash(prev, seq, ruling_id, canonical_l5_payload_sha256(row, tuple(fate) if fate else None))
+    tx.execute("INSERT INTO desk_seq_log VALUES (?,?)", (seq, chain))
+    tx.execute("UPDATE desk_counters SET text_value=?, updated_at_ms=? WHERE key='ruling_chain_hash'", (chain, at))
+    tx.execute("UPDATE desk_counters SET text_value=? WHERE key='ruling_seq'", (chain,))
+
+
+# @beacon[
+#   id=engine-desk@mirror_mail,
+#   slice_labels=opc-desk-delivery,opc-desk-rulings,opc-engine,
+#   kind=ast,
+#   comment=The Desk's half of one Mail settlement, run inside Mail's own (msg, desk) transaction: a ruling row takes the projected Mail state, its witness advances in milliseconds converted from the settlement's seconds (settled_at, else delivered_at, else updated_at), and a card notice or any non-Desk message is a clean no-op.,
+# ]
+def mirror_mail(tx, message: Mapping[str, Any], attempt: Mapping[str, Any] | None = None) -> None:
+    """Mirror one settled ruling message onto desk_rulings inside the settlement's own transaction."""
+    about = message.get("about")
+    if not (isinstance(about, str) and about.startswith("DR-")):
+        return
+    if tx.execute("SELECT 1 FROM desk_rulings WHERE ruling_id=?", (about,)).fetchone() is None:
+        return
+    projected = project_delivery_state(message, attempt)
+    stamp = (message.get("settled_at") or message.get("delivered_at") or message.get("updated_at")
+             or time.time())
+    at_ms = round(float(stamp) * 1000)
+    tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (projected, about))
+    _advance_ruling_tx(tx, about, at_ms)
+
+
+def _delivery_text(delivery: Mapping[str, Any], ruling_id: str) -> str:
+    """Compose one Desk message, letting a builder see the allocated ruling id."""
+    builder = delivery.get("message_builder")
+    if callable(builder):
+        return builder(ruling_id)
+    text = delivery.get("message_text")
+    return text(ruling_id) if callable(text) else text
+
+
+def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
+    """Extract readable receipt text from a latest msg_attempts row's evidence column, or None when absent."""
+    if not attempt:
+        return None
+    raw = attempt.get("evidence")
+    if raw is None:
+        return None
+    text = str(raw)
+    if not text.strip():
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(parsed, Mapping):
+        for key in ("receipt_text", "receipt"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return text
+
+
 # @beacon[
 #   id=engine-desk@ruling_to_dict,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
@@ -191,14 +351,23 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. Delivery bodies are composed with the allocated ruling id inside the commit transaction when a caller supplies a builder; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and never requeues a bound or legacy notice; explicit legacy resolution can clear standing alerts through an injected hook after commit. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, mail=None):
         self.store = store
+        self.mail = mail
         ensure(store)
+
+    def _mail(self):
+        """The Mail this Desk writes through: the injected one, else the store's own, built on first use."""
+        if self.mail is None:
+            from ..msg import Mail
+            from ..seats import Seats
+            self.mail = Mail(self.store, Seats(self.store))
+        return self.mail
 
     @classmethod
     def open(cls, path=None) -> "Desk":
@@ -240,7 +409,12 @@ class Desk:
             raise CutoverNotLive("Desk protocol 1 is not live (temporary failure, exit 75)")
 
     def _hydrate(self, snap, rows) -> list[dict]:
-        """All child PK lookups share the parent's snapshot; fixed-size IN batches avoid SQLite variable limits."""
+        """All child PK lookups share the parent's snapshot; fixed-size IN batches avoid SQLite variable limits.
+
+        Each ruling's Mail delivery is read in that same snapshot: its one ``msg_messages`` row by
+        ``message_key(delivery_key)`` and that message's latest ``msg_attempts`` row, projected into ``sent`` by
+        ``ruling_to_dict``. A store that never admitted the mailbox tables simply yields no delivery (and keeps the
+        five-field ``sent``); a ruling with no ``delivery_key`` never looks."""
         out = []
         for start in range(0, len(rows), 200):
             page = rows[start:start + 200]
@@ -248,19 +422,62 @@ class Desk:
             marks = ",".join("?" for _ in ids)
             children = {}
             for table, order in (("desk_ruling_bodies", "ruling_id"), ("desk_ruling_notes", "ruling_id, note_n"),
-                                 ("desk_ruling_evidence", "ruling_id, seq"), ("desk_ruling_fates", "ruling_id, fate_seq"),
-                                 ("desk_deliveries", "ruling_id")):
+                                 ("desk_ruling_evidence", "ruling_id, seq"), ("desk_ruling_fates", "ruling_id, fate_seq")):
                 grouped = defaultdict(list)
                 for row in snap.read(f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}", ids):
                     grouped[row["ruling_id"]].append(dict(row))
                 children[table] = grouped
+            dkeys = list(dict.fromkeys(message_key(r["delivery_key"]) for r in page if r["delivery_key"]))
+            msg_by_key: dict[str, dict] = {}
+            attempt_by_msg: dict[int, dict] = {}
+            if dkeys:
+                m_marks = ",".join("?" for _ in dkeys)
+                try:
+                    m_rows = snap.read(f"SELECT * FROM msg_messages WHERE key IN ({m_marks})", dkeys)
+                except sqlite3.OperationalError:   # the mailbox tables are not there yet: the ruling stands alone
+                    m_rows = []
+                msg_by_key = {str(m["key"]): dict(m) for m in m_rows}
+                mids = [int(m["id"]) for m in m_rows]
+                if mids:
+                    a_marks = ",".join("?" for _ in mids)
+                    try:
+                        a_rows = snap.read(
+                            f"SELECT * FROM msg_attempts WHERE message IN ({a_marks}) ORDER BY message, n DESC",
+                            mids)
+                    except sqlite3.OperationalError:
+                        a_rows = []
+                    for a in a_rows:
+                        mid = int(a["message"])
+                        if mid not in attempt_by_msg:
+                            attempt_by_msg[mid] = dict(a)
             for row in page:
                 rid = row["ruling_id"]
                 body = children["desk_ruling_bodies"][rid]
-                delivery = children["desk_deliveries"][rid]
-                result = ruling_to_dict(row, body[0] if body else None, children["desk_ruling_notes"][rid],
+                body_row = body[0] if body else None
+                delivery = None
+                if row["delivery_key"]:
+                    msg = msg_by_key.get(message_key(row["delivery_key"]))
+                    if msg is not None:
+                        attempt = attempt_by_msg.get(int(msg["id"]))
+                        extra = _load(body_row.get("extra_json"), {}) if body_row else {}
+                        extra_sent = (extra.get("sent") if isinstance(extra, dict)
+                                      and isinstance(extra.get("sent"), dict) else {})
+                        label = (extra_sent.get("label") if extra_sent.get("label") is not None
+                                 else row["desk_label"])
+                        receipt_text = _attempt_receipt(attempt)
+                        if receipt_text is None:
+                            receipt_text = extra_sent.get("receipt")
+                        settled_s = (msg["settled_at"] if msg["settled_at"] is not None
+                                     else msg["delivered_at"])
+                        delivery = {"state": row["delivery_state"],
+                                    "target_address": msg["recipient"] or msg["delivered_to"],
+                                    "voice_label": label,
+                                    "settled_at_ms": (round(float(settled_s) * 1000)
+                                                      if settled_s is not None else None),
+                                    "receipt_text": receipt_text}
+                result = ruling_to_dict(row, body_row, children["desk_ruling_notes"][rid],
                                         children["desk_ruling_evidence"][rid], children["desk_ruling_fates"][rid],
-                                        delivery[0] if delivery else None)
+                                        delivery)
                 out.append(result)
         return out
 
@@ -321,23 +538,11 @@ class Desk:
                     counters["ruling_chain_hash"]["text_value"])
 
     def _counter(self, tx, key: str, at: int) -> int:
-        tx.execute("INSERT INTO desk_counters VALUES (?,1,NULL,?) ON CONFLICT(key) DO UPDATE"
-                   " SET value=value+1, updated_at_ms=excluded.updated_at_ms", (key, at))
-        return tx.execute("SELECT value FROM desk_counters WHERE key=?", (key,)).fetchone()[0]
+        return _counter_tx(tx, key, at)
 
     def _advance_ruling(self, tx, ruling_id: str, at: int) -> None:
         """Source mutation and its witness commit together. No UPDATE or DELETE of earlier witnesses."""
-        seq = self._counter(tx, "ruling_seq", at)
-        tx.execute("UPDATE desk_rulings SET updated_seq=?, updated_at_ms=MAX(updated_at_ms,?) WHERE ruling_id=?",
-                   (seq, at, ruling_id))
-        row = tx.execute("SELECT * FROM desk_rulings WHERE ruling_id=?", (ruling_id,)).fetchone()
-        fate = tx.execute("SELECT * FROM desk_ruling_fates WHERE ruling_id=? ORDER BY fate_seq DESC LIMIT 1",
-                          (ruling_id,)).fetchone()
-        prev = tx.execute("SELECT text_value FROM desk_counters WHERE key='ruling_chain_hash'").fetchone()[0]
-        chain = seq_chain_hash(prev, seq, ruling_id, canonical_l5_payload_sha256(row, tuple(fate) if fate else None))
-        tx.execute("INSERT INTO desk_seq_log VALUES (?,?)", (seq, chain))
-        tx.execute("UPDATE desk_counters SET text_value=?, updated_at_ms=? WHERE key='ruling_chain_hash'", (chain, at))
-        tx.execute("UPDATE desk_counters SET text_value=? WHERE key='ruling_seq'", (chain,))
+        _advance_ruling_tx(tx, ruling_id, at)
 
     def allocate_desk_label(self, now_ms: int | None = None) -> str:
         with self.store.write("desk") as tx:
@@ -452,19 +657,38 @@ class Desk:
             return None
         rid = rows[0][0]
         ruling = self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0]
-        deliveries = snap.read("SELECT * FROM desk_deliveries WHERE ruling_id=?", (rid,))
-        return ruling, dict(deliveries[0]) if deliveries else None, False
+        message = None
+        delivery_key = snap.read("SELECT delivery_key FROM desk_rulings WHERE ruling_id=?", (rid,))[0][0]
+        if delivery_key:
+            try:
+                found = snap.read("SELECT * FROM msg_messages WHERE key=?", (message_key(delivery_key),))
+                message = dict(found[0]) if found else None
+            except Exception:  # noqa: BLE001 — the mailbox table is not there yet: the ruling stands alone
+                message = None
+        return ruling, message, False
 
     def commit_ruling(self, run_id: str, item_ref: str, ruling_payload: dict, *, delivery: dict | None = None,
                       confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None, bool]:
-        """Existing item wins before either offer or active-run gates, including a finished run's retry."""
+        """Existing item wins before either offer or active-run gates, including a finished run's retry.
+
+        A delivering outcome needs a live Mail authority before anything is written; the Desk rows and the one outbox
+        message then commit together in a single ("desk","msg") transaction, so there is never a ruling without its
+        message, nor a message without its ruling."""
         with self.store.read_snapshot() as snap:
             existing = self._existing(snap, run_id, item_ref)
             if existing is not None:
                 return existing
         at = _now(now_ms)
+        outcome = ruling_payload["outcome"]
+        kind = ("ruling_to_program" if outcome in ("settled", "going-ahead", "decided", "returned")
+                else "ruling_to_manager" if outcome == "to-manager" else None)
+        if kind is not None and delivery is None:
+            raise ValueError(f"{outcome} requires a delivery payload")
+        mail = self._mail() if kind is not None else None
+        if mail is not None:
+            mail.require_live()
         self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
-        with self.store.write("desk") as tx:
+        with self.store.write(("desk", "msg")) as tx:
             with self.store.read_snapshot() as snap:
                 existing = self._existing(snap, run_id, item_ref)
                 if existing is not None:
@@ -473,11 +697,6 @@ class Desk:
             item = tx.execute("SELECT * FROM desk_run_items WHERE run_id=? AND item_ref=?", (run_id, item_ref)).fetchone()
             if item is None or item["accepted"] != 1:
                 raise ValueError(f"accepted Desk item not found: {run_id} / {item_ref}")
-            outcome = ruling_payload["outcome"]
-            kind = ("ruling_to_program" if outcome in ("settled", "going-ahead", "decided", "returned")
-                    else "ruling_to_manager" if outcome == "to-manager" else None)
-            if kind is not None and delivery is None:
-                raise ValueError(f"{outcome} requires a delivery payload")
             day = datetime.fromtimestamp(at / 1000, timezone.utc).strftime("%Y%m%d")
             rid = f"DR-{day}-{self._counter(tx, 'DR-' + day, at):03d}"
             seq = tx.execute("SELECT value FROM desk_counters WHERE key='ruling_seq'").fetchone()[0] + 1
@@ -494,12 +713,20 @@ class Desk:
             item_meta = _load(item["item_payload_json"], {})
             canonical_item = {"ref": item_ref, "inbox_n": item["inbox_n"], "program": item["program_ap"],
                               "from": item["sender"], "asked_at": item_meta.get("at")}
+            extra = {k: v for k, v in p.items() if k not in known}
+            if kind is not None and delivery is not None and delivery.get("voice_label") is not None:
+                if delivery["voice_label"] != run["desk_label"]:
+                    # A caller-composed voice label the run did not name is the delivery's own truth; keep it for the
+                    # history projection without touching the caller's payload.
+                    sent_extra = dict(extra.get("sent") or {}) if isinstance(extra.get("sent"), dict) else {}
+                    sent_extra.setdefault("label", delivery["voice_label"])
+                    extra["sent"] = sent_extra
             _insert(tx, "desk_ruling_bodies", dict(ruling_id=rid, title=p.get("title"), question=p.get("question"),
                 ruling_text=p.get("ruling"), recommend=p.get("recommend"), waiting_json=_json(p.get("waiting", {})),
                 gate1_json=_json(p.get("gate1", {})), grill_json=_json(p.get("grill", {})),
                 see_also_json=_json(p.get("see_also", [])),
                 item_meta_json=_json(p["item"] if isinstance(p.get("item"), dict) else canonical_item),
-                extra_json=_json({k: v for k, v in p.items() if k not in known})))
+                extra_json=_json(extra)))
             for index, note in enumerate(p.get("notes", []), 1):
                 _insert(tx, "desk_ruling_notes", dict(ruling_id=rid, note_n=note.get("n", index),
                     basis=note["basis"], load_bearing=int(note.get("load_bearing", False)),
@@ -509,34 +736,20 @@ class Desk:
                     **{k: evidence.get(k) for k in ("ref", "level", "effective_level", "climbs_to", "said_at",
                                                    "age_days", "current", "verified")}))
             tx.execute("UPDATE desk_run_items SET ruling_id=? WHERE run_id=? AND item_ref=?", (rid, run_id, item_ref))
-            d = self._new_delivery(tx, "ruling:" + rid, run_id, rid, kind, delivery, at) if kind else None
-            if d is not None:
+            msg = None
+            if kind is not None:
+                target = "role:primary" if kind == "ruling_to_manager" else delivery["target_address"]
+                msg = mail.send(key=message_key("ruling:" + rid), kind="ruling",
+                                when=delivery.get("when") or "now", sender="desk", recipient=target,
+                                program=delivery.get("fallback_program") or item["program_ap"],
+                                body=_delivery_text(delivery, rid), authority="desk", sender_actor="desk",
+                                sender_class="standing_role", author_kind="desk_ruling", about=rid,
+                                wake_landed=False, tx=tx)
                 tx.execute("UPDATE desk_rulings SET delivery_key=?, delivery_state='pending' WHERE ruling_id=?",
-                           (d["delivery_key"], rid))
+                           ("ruling:" + rid, rid))
             self._advance_ruling(tx, rid, at)
             with self.store.read_snapshot() as snap:
-                return self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0], d, True
-
-    def _new_delivery(self, tx, key, run_id, rid, kind, payload, at):
-        target = "role:primary" if kind == "card_notice" else payload["target_address"]
-        route = ("direct_steer" if kind in ("card_notice", "ruling_to_manager") else
-                 payload.get("route_kind", "standing_role" if target.startswith("role:") else "direct_steer"))
-        builder = payload.get("message_builder")
-        if callable(builder):
-            message = builder(rid)
-            sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
-        elif callable(payload.get("message_text")):
-            message = payload["message_text"](rid)
-            sha = hashlib.sha256(message.encode("utf-8")).hexdigest()
-        else:
-            message = payload["message_text"]
-            sha = payload.get("message_sha256") or hashlib.sha256(message.encode("utf-8")).hexdigest()
-        _insert(tx, "desk_deliveries", dict(delivery_key=key, run_id=run_id, ruling_id=rid, kind=kind,
-            route_kind=route, door_key="desk:" + key if route == "standing_role" else None,
-            target_address=target, fallback_program=payload.get("fallback_program"), voice_label=payload.get("voice_label"),
-            message_text=message, message_sha256=sha,
-            state="pending", created_at_ms=at, updated_at_ms=at))
-        return dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchone())
+                return self._hydrate(snap, snap.read(BY_ID_SQL, (rid,)))[0], msg, True
 
     def record_fate(self, ruling_id: str, command: str, *, note: str | None = None, by_turn: str | None = None,
                     caller_details: Callable | None = None, actor_kind: str | None = None,
@@ -565,54 +778,33 @@ class Desk:
                 new_state=new_state, actor_kind=actor_kind, actor_ref=actor_ref, by_turn=by_turn, note=note, at_ms=at))
             tx.execute("UPDATE desk_rulings SET state=?, authority_rev=authority_rev+1, authority_actor=? WHERE ruling_id=?",
                        (new_state, actor_kind, ruling_id))
-            for delivery in tx.execute("SELECT * FROM desk_deliveries WHERE ruling_id=?", (ruling_id,)).fetchall():
-                invalid = ((delivery["kind"] == "ruling_to_program" and new_state in ("answered", "overruled", "wiped"))
-                           or (delivery["kind"] == "ruling_to_manager" and new_state != "active"))
-                if not invalid or delivery["state"] not in ("pending", "claimed", "failed"):
-                    continue
-                d = dict(delivery)
-                if d["route_kind"] == "direct_steer":
-                    if d["dispatched_message_id"] is None:
-                        self._supersede(tx, d, new_state, at)
-                else:
-                    tx.execute("UPDATE desk_deliveries SET attempt_seq=attempt_seq+1, updated_at_ms=? WHERE delivery_key=?",
-                               (at, d["delivery_key"]))
-                    door = tx.execute("SELECT key FROM engine_once WHERE key=? OR key LIKE ?",
-                                      (d["door_key"], d["door_key"] + "@%")).fetchall()
-                    young = d["first_claimed_at_ms"] is None or at - d["first_claimed_at_ms"] < 6 * DAY_MS
-                    if not door and young:
-                        self._supersede(tx, d, new_state, at, bump=False)
-                    elif d["state"] == "claimed":
-                        tx.execute("UPDATE desk_deliveries SET state='dispatched', updated_at_ms=? WHERE delivery_key=?",
-                                   (at, d["delivery_key"]))
-                        tx.execute("UPDATE desk_rulings SET delivery_state='dispatched' WHERE ruling_id=?", (ruling_id,))
-            if not tx.execute(CARDS_OR_SHOWN_SQL, (row["run_id"],)).fetchall():
-                tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+1,"
-                    " last_error=?, updated_at_ms=? WHERE delivery_key=? AND kind='card_notice'"
-                    " AND state IN ('pending','claimed','failed') AND dispatched_message_id IS NULL",
-                    (f"superseded by {new_state}", at, "notice:" + row["run_id"]))
+            if not delivery_valid(tx, ruling_id):
+                # The fate invalidated this ruling's delivery; Mail.step's own desk_valid gate withdraws its pending
+                # Mail row, so the Desk writes only its own delivery_state here.
+                tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?"
+                           " AND delivery_state IN ('pending','claimed','failed','held')", (ruling_id,))
             self._advance_ruling(tx, ruling_id, at)
             with self.store.read_snapshot() as snap:
                 return self._hydrate(snap, snap.read(BY_ID_SQL, (ruling_id,)))[0]
 
-    def _supersede(self, tx, d, state, at, *, bump=True):
-        tx.execute("UPDATE desk_deliveries SET state='superseded', attempt_seq=attempt_seq+?, last_error=?,"
-                   " updated_at_ms=? WHERE delivery_key=?", (int(bump), f"superseded by {state}", at, d["delivery_key"]))
-        tx.execute("UPDATE desk_rulings SET delivery_state='superseded' WHERE ruling_id=?", (d["ruling_id"],))
-
     def finish_run(self, run_id: str, *, enroll_explain: bool = False, card_notice_payload: dict | None = None,
                    confirm_fn: Callable | None = None, now_ms: int | None = None) -> tuple[dict, dict | None]:
-        """Finish all accepted items and enroll cards or shown information; a bound notice stays query-only.
+        """Finish all accepted items and, while cards or shown information still hold, enqueue the one card notice.
 
-        An already-finished run is an idempotent retry: no offer check, no issuance gate, no run rewrite; only an
-        unbound non-legacy failed notice is reset to pending when cards or shown information still hold."""
+        A notice needs a live Mail authority before anything is written, and the run's transition and that notice then
+        commit in one ("desk","msg") transaction. An already-finished run is an idempotent retry: no offer check, no
+        issuance gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row."""
         at = _now(now_ms)
+        mail = None
+        if card_notice_payload is not None:
+            mail = self._mail()
+            mail.require_live()
         with self.store.read_snapshot() as snap:
             rows = snap.read("SELECT state FROM desk_runs WHERE run_id=?", (run_id,))
             already_finished = bool(rows and rows[0]["state"] == "finished")
         if not already_finished:
             self.confirm_offer_for_run(run_id, confirm_fn=confirm_fn, now_ms=at)
-        with self.store.write("desk") as tx:
+        with self.store.write(("desk", "msg")) as tx:
             run = self._run_row(tx, run_id)
             if run["state"] != "finished":
                 self._issuance_gate(tx, run_id)
@@ -622,17 +814,15 @@ class Desk:
                 tx.execute("UPDATE desk_runs SET state='finished', finished_at_ms=?,"
                            " explain_enrolled_at_ms=CASE WHEN ? THEN COALESCE(explain_enrolled_at_ms,?)"
                            " ELSE explain_enrolled_at_ms END WHERE run_id=?", (at, enroll_explain, at, run_id))
-            key = "notice:" + run_id
-            rows = tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchall()
-            notice = dict(rows[0]) if rows else None
+            notice = None
             if card_notice_payload is not None and tx.execute(CARDS_OR_SHOWN_SQL, (run_id,)).fetchone():
-                if notice is None:
-                    notice = self._new_delivery(tx, key, run_id, None, "card_notice", card_notice_payload, at)
-                elif (notice["state"] == "failed" and notice["dispatched_message_id"] is None
-                      and not notice["legacy_imported"]):
-                    tx.execute("UPDATE desk_deliveries SET state='pending', updated_at_ms=? WHERE delivery_key=?",
-                               (at, key))
-                    notice = dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,)).fetchone())
+                key = "notice:" + run_id
+                notice = mail.send(key=message_key(key), kind="ruling",
+                                   when=card_notice_payload.get("when") or "now", sender="desk",
+                                   recipient=card_notice_payload.get("target_address") or "role:primary",
+                                   program=None, body=card_notice_payload["message_text"],
+                                   authority="desk", sender_actor="desk", sender_class="standing_role",
+                                   author_kind="desk_ruling", about=f"run:{run_id}", wake_landed=False, tx=tx)
                 tx.execute("UPDATE desk_runs SET card_notice_delivery_key=? WHERE run_id=?", (key, run_id))
             return self._run_row(tx, run_id), notice
 
@@ -685,87 +875,12 @@ class Desk:
             tx.execute("UPDATE desk_run_items SET decision_id=? WHERE ruling_id=?", (decision_id, ruling_id))
             return True
 
-    def record_standing_receipt(self, delivery_key: str, send_key: str, receipt: Any, *,
-                                now_ms: int | None = None) -> dict:
-        """Mirror Door's accepted intent even after fate bumped attempt_seq; never reject its actual outcome."""
-        at = _now(now_ms)
-        native = receipt.get("state") if isinstance(receipt, dict) else receipt.state
-        detail = receipt.get("detail") if isinstance(receipt, dict) else getattr(receipt, "detail", "")
-        with self.store.write("desk") as tx:
-            rows = tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchall()
-            if not rows:
-                raise ValueError(f"delivery not found: {delivery_key}")
-            d = dict(rows[0])
-            if d["route_kind"] != "standing_role" or d["state"] not in ("claimed", "dispatched", "uncertain"):
-                return d
-            target = {"delivered": "delivered", "pending": "dispatched", "uncertain": "uncertain"}.get(native)
-            retry, due, first = d["retry_count"], d["next_retry_at_ms"], d["first_claimed_at_ms"]
-            if native == "refused":
-                row = tx.execute("SELECT state FROM desk_rulings WHERE ruling_id=?", (d["ruling_id"],)).fetchone()
-                if row["state"] in ("active", "confirmed"):
-                    target, retry, first = "failed", retry + 1, None
-                    due = at + BACKOFF[retry - 1] if retry < MAX_AUTO_RETRIES else None
-                else:
-                    target = "superseded"
-            if target is None:
-                raise ValueError(f"unexpected Door receipt state: {native!r}")
-            tx.execute("UPDATE desk_deliveries SET state=?, delivery_native_state=?, receipt_text=?, last_error=?,"
-                       " retry_count=?, next_retry_at_ms=?, first_claimed_at_ms=?,"
-                       " settled_at_ms=CASE WHEN ?='delivered' THEN ? ELSE settled_at_ms END, updated_at_ms=?"
-                       " WHERE delivery_key=? AND route_kind='standing_role' AND state IN ('claimed','dispatched','uncertain')",
-                       (target, native, detail, detail if native == "refused" else d["last_error"], retry, due, first,
-                        target, at, at, delivery_key))
-            tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (target, d["ruling_id"]))
-            if target in TERMINAL_CHANGES and target != d["state"]:
-                self._advance_ruling(tx, d["ruling_id"], at)
-            return dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchone())
-
     def legacy_open_deliveries(self) -> list[dict]:
+        """The pre-cutover Desk deliveries still open, now read from the mailbox; ``[]`` before its table exists."""
         with self.store.read_snapshot() as snap:
-            return [dict(r) for r in snap.read("SELECT * FROM desk_deliveries INDEXED BY desk_deliveries_legacy_open"
-                " WHERE legacy_imported=1 AND state IN ('pending','claimed','dispatched','uncertain','failed')"
-                " ORDER BY state, created_at_ms")]
+            if not snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                return []
+            return [dict(r) for r in snap.read(
+                "SELECT * FROM msg_messages WHERE sender='desk' AND legacy=1"
+                " AND state IN ('pending','delivering','uncertain','held') ORDER BY state, created_at")]
 
-    def resolve_legacy_delivery(self, delivery_key: str, *, action: str, note: str | None = None,
-                                actor_ref: str | None = None, look_fn: Callable | None = None,
-                                standing_fn: Callable | None = None,
-                                now_ms: int | None = None) -> dict:
-        """Resolve imported ambiguity explicitly; exact-id reconciliation is query-only.
-
-        If supplied, standing_fn clears the delivery's alerts after the resolution commits, never inside the write.
-        """
-        at = _now(now_ms)
-        with self.store.read_snapshot() as snap:
-            rows = snap.read("SELECT * FROM desk_deliveries WHERE delivery_key=? AND legacy_imported=1", (delivery_key,))
-            if not rows:
-                raise ValueError(f"imported delivery not found: {delivery_key}")
-            d = dict(rows[0])
-        target = {"confirm": "resolved_legacy", "supersede": "superseded"}.get(action)
-        if action == "reconcile":
-            if d["dispatched_message_id"] is None:
-                return d
-            if look_fn is None:
-                from ..door import Door
-                look_fn = Door(self.store)._adapter(d["dispatched_session"]).look
-            native = look_fn(d["dispatched_session"], d["dispatched_message_id"])
-            state = (native.get("state") if isinstance(native, dict) else getattr(native, "state", None))
-            text = (native.get("text") if isinstance(native, dict) else getattr(native, "text", None))
-            if (state in ("delivered", "queued", "pending", "accepted", "consumed", "completed") and text is not None
-                    and hashlib.sha256(text.encode("utf-8")).hexdigest() == d["message_sha256"]):
-                target = "delivered"
-            else:
-                return d
-        if target is None:
-            raise ValueError("legacy delivery action is reconcile, confirm or supersede")
-        with self.store.write("desk") as tx:
-            tx.execute("UPDATE desk_deliveries SET state=?, last_error=?, receipt_text=COALESCE(?,receipt_text),"
-                       " settled_at_ms=?, updated_at_ms=? WHERE delivery_key=? AND legacy_imported=1",
-                       (target, note, note, at, at, delivery_key))
-            if d["ruling_id"] is not None:
-                tx.execute("UPDATE desk_rulings SET delivery_state=? WHERE ruling_id=?", (target, d["ruling_id"]))
-                if d["state"] != target:
-                    self._advance_ruling(tx, d["ruling_id"], at)
-            result = dict(tx.execute("SELECT * FROM desk_deliveries WHERE delivery_key=?", (delivery_key,)).fetchone())
-        if standing_fn is not None:
-            standing_fn("clear", ["desk:uncertain-delivery:" + delivery_key, "desk:failed-delivery:" + delivery_key])
-        return result

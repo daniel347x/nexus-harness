@@ -9,6 +9,10 @@ What a caller learns:
   decided once, when its time has come, against the facts Meta's views give (``meta.program(p).records``,
   ``meta.socket(s)``: R7), and rings the Manager on duty only when they changed, on a stall after Dan's or a Manager's
   word, or in doubt (§15.3). The watches never look at a session themselves and never write ``steer.arrived``.
+- Mail: ``mail`` is injected (``Watches.mail``, default None). A ring is then one durable ``Mail.send`` notice to
+  ``manager``, never ``oc_inbox_agent.ring``; the same pass retires a delivered watch whose session no longer holds its
+  program, advances the durable ``sb_unsettled_episodes`` (600 s grace → +1800 s Conductor notice → +3600 s Manager
+  escalation) and level-triggers scheduled waits under ``ProgramCards._locked`` (flock first, JSON before SQLite).
 - The rows (``sb_watches``, owner ``manager``): ``register`` (every Conductor start, whether or not the inbox covers),
   ``close``, ``find``, ``live``, ``update``; a fork doorbell's claim on a row (``set_claim``, ``drop_claim``,
   ``lapse_claims``); a waiter's row (``open_row``, ``close_row``). ``on_duty(w)``: unit 1's rows (owner ``manager``,
@@ -55,12 +59,24 @@ SCHEMA = (
     ("ALTER TABLE sb_watches ADD COLUMN rule TEXT",
      "ALTER TABLE sb_watches ADD COLUMN mode TEXT NOT NULL DEFAULT 'deliver'",
      "CREATE INDEX sb_watches_owner ON sb_watches(owner, state)"),
+    # 3 · P4: durable nudge-independent unsettled episodes (600 s quiet grace → one Conductor notice at +1800 s →
+    # one Manager escalation at +3600 s, or +1800 s when no holder is live), owned by this same store.
+    ("CREATE TABLE IF NOT EXISTS sb_unsettled_episodes("
+     "program TEXT PRIMARY KEY, "
+     "episode_quiet_since REAL NOT NULL, "
+     "opened_at REAL NOT NULL, "
+     "conductor_notice_id TEXT, "
+     "conductor_notified_at REAL, "
+     "manager_escalated_at REAL)",),
 )
 MANAGER = "manager"                  # the owner of unit 1's watches: the Manager on duty, resolved when one rings
 LIVE = ("open", "rang")              # waiting for its target's next turn end · its last turn end rang (a stop is out)
 _COLUMNS = ("program", "target", "socket", "owner", "grp", "opened_by", "opened_at", "state", "closed_at")
 HANDOVER_GRACE = 30.0                # a Conductor's turn end is decided this long after Meta saw it (a successor bound)
 KEEP_DAYS = 7                        # a watch quiet this long closes; a closed one leaves the store after as long
+QUIET_GRACE = 600.0                  # a quiet program is an unsettled episode this long after its last admitted input
+CONDUCTOR_IDLE_S = 1800.0            # with a live holder: one Conductor notice this long after the episode opened
+MANAGER_ESCALATE_S = 3600.0          # with a live holder: the Manager escalates this long after the episode opened
 TAKEN = ("steer.arrived", "seat.ended", "conductor.seated")   # Meta's events a Manager-on-duty watch reads (§19)
 
 # §15.2: the wake cause, from the send stamp (oc_stamp.SEND_KEYS · KINDS · SENDER_KINDS), read on real stamps of both
@@ -79,6 +95,24 @@ SAID = {"relay": "the inbox's relay of the primary's answer", "ask": "a question
 
 def ensure(store: Store) -> None:
     store.schema(SCHEMA_NAME, SCHEMA)
+
+
+def room_over(store: Store, *, meta=None, seats=None, clock=None):
+    """One read-only ``Room`` (room.py) for the Switchboard's holder and program questions.
+
+    The engine guard's §9 allowance for this package names no ``engine.room`` import, so the module is reached through
+    this one lazy seam; only ``holds()``, ``programs()`` and ``program()`` are read, never a Room command.
+    """
+    import importlib
+    module = importlib.import_module("engine.room")
+    kwargs = {}
+    if meta is not None:
+        kwargs["meta"] = meta
+    if seats is not None:
+        kwargs["seats"] = seats
+    if clock is not None:
+        kwargs["clock"] = clock
+    return module.Room.over(store, **kwargs)
 
 
 def _load(text):
@@ -403,7 +437,7 @@ EVENT_OF = {"halt": "seat.halted", "partial": "seat.halted", "question": "seat.h
 #   id=engine-sb@Watches,
 #   slice_labels=opc-engine,opc-desk-delivery,
 #   kind=ast,
-#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor (a successor Meta names is followed), never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits by rules.open_waits, its stop, its Seal): changed facts (socket.landed, seat.halted, seat.gone; a finish only when it is one the watch does not hold), a turn that ended on an error its backend recorded (Meta's failed: seat.failed), attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits (identity mode) or question (fallback) that already rang, which rests; one telling per logical halt: a new open wait carrying a decision (the Docket's), or one the durable record already told (its told once key, the open episode's stop identity, the decision that converted it), rests, an untold one rings once and its once key told:id:halt:program is recorded right after the ring; an episode Program Core reads ended (a positive ending it kept, S3ICPQ A1) tells nothing for its own keys, so the same question asked after it is a new halt; then every readable Conductor stop with open waits, no death, error, attention or background wait, of a program neither finished nor sealed, is recorded through ProgramCards.stop (its one writer call: ids re-keyed at the episode's anchor, since, close), a failed write named in the pass's errors. A stop a named restart explains rests (§20); a session gone after its program finished rings what this watch has not said yet. The delivery table classes each event: log only is journalled, never rung; anything else rings the Manager on duty with its class (oc_inbox_agent.ring), said as its own kind. A decision that fails stays pending and is decided again next pass. An agy- seat (Neon Piece 1): its landing counts only as its own collection rule allows (_facts), otherwise attention; attention while its writer may be live carries LIVE_WRITER (never start a replacement), and a host restart that closed its native pipe is named on an attention ring, never rested.,
+#   comment=The Manager on duty's watches, a reader of Meta's events (spec VXED27 §19): step(now, events) takes the journal's steer.arrived (each input's cause, a rang watch opened again) and seat.ended (a turn end held as pending) on a watched target and conductor.seated on a watched program (its Conductor now followed, never rung), then decides each pending turn end once: after the handover grace for a Conductor, never while Meta reads the target UNKNOWN, as one event from the facts Meta's views give (records and socket marks, R7; U04 06TT8A §6.7 adds the program's open waits, its stop and its Seal): changed facts (a finish only when it is one the watch does not hold), an error stop, attention or doubt, a stall after Dan's or a Manager's word unless the program stopped again on the same open waits or question that already rang; one telling per logical halt with its told:id:halt:program once key and the ProgramCards.stop record; the delivery table classes each event (log only is journalled and never rung; anything else rings, said as its own kind), and a ring is enqueued on the injected Mail as one durable Manager notice when the caller injected no native ring owner (never oc_inbox_agent.ring then). Each pass also canonicalizes conductor: owners, retires a delivered session watch whose session no longer holds its program through Room.holds (never a session wake), advances the durable sb_unsettled_episodes (600 s quiet grace opens it; with a live holder one Conductor notice at +1800 s and one Manager escalation at +3600 s, with no holder the Manager escalation at +1800 s; each enqueue and its row update in ONE literal (sb,msg) transaction; a positive non-nudge settlement closes the row, a nudge-only cosmetic update never resets episode_quiet_since or opened_at, and a Conductor's own nudge-only live turn — its notice as the latest admitted input, read from the records or the mailbox — never settles it), and level-triggers scheduled waits every 5 s under ProgramCards._locked (flock FIRST, the card's JSON commit before any SQLite wake, a cleared wait never resurrected); a pre-cutover mailbox makes none of these writes. An unread listing or hold never guesses and never wakes a retired session.,
 # ]
 class Watches:
     """The Manager on duty's watches on one store, read from ``meta`` (its views and the journal's events). ``world``
@@ -416,15 +450,21 @@ class Watches:
         self.store = store
         self.seats = seats
         self.meta = meta
+        self.mail = None               # injected by Switchboard.mail (Guard 2: never imported here); None = no ring
         self._failed: list[str] = []   # a stop transition's failed write (U04 §6.7): named in the pass's errors
 
     def step(self, now: float | None = None, events=(), *, world: dict | None = None) -> dict:
-        """This pass's journal events taken in order, then each pending turn end whose time has come decided →
-        {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
+        """This pass's journal events taken in order, then each pending turn end whose time has come decided, the
+        retired-Conductor owners reconciled, the durable unsettled episodes advanced and the scheduled waits
+        level-triggered → {"did": [...], "errors": [...]}; one watch's failure never stops another's."""
         now = time.time() if now is None else now
-        world = {**_WORLD, "classify": self._delivery, **(world or {})}
+        provided = dict(world or {})
+        world = {**_WORLD, "classify": self._delivery, **provided}
+        if self.mail is not None and "ring" not in provided:
+            world["ring"] = self._mail_ring       # one durable notice, never the native inbox's own writer
         report: dict = {"did": [], "errors": []}
         taken = [e for e in events if e.get("kind") in TAKEN]
+        self._reconcile_owners(now)               # a retired Conductor's watch never wakes its own session
         for w in live(self.store):
             if not on_duty(w):
                 continue
@@ -443,9 +483,293 @@ class Watches:
         for what in ("settled", "returned", "lapsed"):
             if moved.get(what):
                 report["did"].append(f"claimed stops {what}: " + ", ".join(f"📥{n}" for n in moved[what]))
+        self._episodes(now, report)               # durable, nudge-independent (P4): close or escalate
+        self._reconcile_waits(now, report)        # 5 s level-triggered scheduled-wait reconciliation (flock first)
         report["errors"] += self._failed
         self._failed = []
         return report
+
+    def _reconcile_owners(self, now: float) -> None:
+        """Canonicalize a stored ``conductor:`` owner and retire a delivered watch whose session no longer holds its
+        program: a retired Conductor is addressed as its program, never woken as its own session. A mirrored waiter's
+        row is its waiter's own and is left alone."""
+        for w in live(self.store):
+            if w.get("mode") == "mirror":
+                continue
+            owner = str(w.get("owner") or "")
+            if owner.startswith("conductor:"):
+                core = _core(owner.split(":", 1)[1])
+                if core:
+                    update(self.store, w["id"], owner=f"program:[ap:{core}]")
+                continue
+            if not owner.startswith("session:"):
+                continue
+            sid = owner[len("session:"):]
+            prog = w.get("program")
+            if not prog:
+                try:
+                    prog = getattr(self.meta.session(sid), "program", None)
+                except Exception:  # noqa: BLE001 — no program known: an ordinary wait is left as it is
+                    prog = None
+            if not prog:
+                continue
+            try:
+                res = room_over(self.store, meta=self.meta, seats=self.seats).holds(
+                    f"program:{prog}", session=sid, index_only=True)
+                ok = (res.get("data") or {}).get("ok")
+            except Exception:  # noqa: BLE001 — unread authority: never wake a session that may be retired
+                ok = None
+            if ok is True:
+                update(self.store, w["id"], owner=f"program:{prog}")
+            elif ok is False:
+                close_row(self.store, w["id"], now=now)
+            else:
+                update(self.store, w["id"], owner=f"program:{prog}")
+
+    def _mail_ring(self, watch: dict, ring: dict, *, now: float) -> dict:
+        """The Manager-on-duty ring through the injected Mail: one durable notice, never a native inbox write."""
+        mail = self.mail
+        if mail is None:
+            return _ring(watch, ring, now=now)
+        mail.require_live()
+        event = ring.get("event") or ring.get("kind") or "ring"
+        key = f"sb:watch:{watch['id']}:{event}:{int(now)}"
+        said, reasons = ring.get("said") or "", [str(r) for r in (ring.get("reasons") or [])]
+        body = (f"{watch.get('program') or watch.get('target')}: {ring.get('kind') or event} ({event})"
+                + (f": {said}" if said else "") + (f"; {'; '.join(reasons)}" if reasons else ""))
+        row = mail.send(key=key, kind="notice", when="now", sender="engine", recipient="manager",
+                        program=_ap(watch.get("program")), body=body, authority="system",
+                        sender_actor="engine", sender_class="system", author_kind="system_notice",
+                        wake_landed=False)
+        return {"n": row["id"], "to": "manager", "summary": body}
+
+    def _episode_source(self) -> list[dict]:
+        """The running-program rows the episode pass reads, through the read-only Room seam.
+
+        ``Room.programs()`` is the listing (status, holder, quiet_since); a row without ``records`` is completed from
+        ``Room.program()``'s detail, which is where the card, waits, work facts and last admitted input live. An
+        unread listing is no episodes, never a guess."""
+        if self.meta is None:
+            return []
+        try:
+            res = room_over(self.store, meta=self.meta, seats=self.seats).programs()
+            items = list(res.get("items") or [])
+        except Exception:  # noqa: BLE001 — an unread listing opens no episode
+            return []
+        out, room = [], None
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            if not ("records" in row and "work_facts" in row):
+                try:
+                    room = room or room_over(self.store, meta=self.meta, seats=self.seats)
+                    detail = room.program(row.get("program") or "").get("data") or {}
+                    if isinstance(detail, dict):
+                        row = {**row, **detail}
+                except Exception:  # noqa: BLE001 — the listing row stands as it is
+                    pass
+            out.append(row)
+        return out
+
+    def _episodes(self, now: float, report: dict) -> None:
+        """The durable unsettled episodes (P4): a program quiet past its grace opens one row; a live holder gets ONE
+        Conductor notice at +1800 s and the Manager escalates at +3600 s, an absent holder's Manager escalates at
+        +1800 s; each enqueue and its episode UPDATE share ONE literal ("sb","msg") transaction, so a failure rolls
+        back both, and a pre-cutover mailbox escalates nothing. A positive non-nudge settlement deletes the row; a
+        nudge-only cosmetic update never moves ``episode_quiet_since`` or ``opened_at``, and a Conductor's own
+        nudge-only live turn (its notice as the latest admitted input, from the program's records or the mailbox)
+        never counts as settlement."""
+        for p in self._episode_source():
+            prog = p.get("program")
+            if not prog or p.get("status") != "running":
+                continue
+            try:
+                rows = self.store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (prog,))
+                ep = dict(rows[0]) if rows else None
+                records = p.get("records") or {}
+                card = records.get("card") or {}
+                waits = (records.get("waits") or {}).get("items") or []
+                last_in = p.get("last_admitted_input_id") or records.get("last_admitted_input_id")
+                if last_in is None and ep is not None and ep.get("conductor_notice_id") is not None:
+                    try:
+                        if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                            mrows = self.store.read(
+                                "SELECT id FROM msg_messages WHERE program=? AND state='delivered' "
+                                "AND delivered_at IS NOT NULL ORDER BY delivered_at DESC, id DESC LIMIT 1",
+                                (prog,),
+                            )
+                            if mrows:
+                                last_in = f"M-{mrows[0]['id']}"
+                    except Exception:  # noqa: BLE001 — unreadable mail table never falsifies settlement
+                        pass
+                holder = p.get("holder") or {}
+                holder_sid = holder.get("session")
+                active_sessions = list(p.get("active_sessions") or [])
+                non_conductor_active = any(s and s != holder_sid for s in active_sessions)
+                is_nudge_only = (
+                    ep is not None
+                    and ep.get("conductor_notice_id") is not None
+                    and last_in == ep["conductor_notice_id"]
+                )
+                conductor_turn_active = bool(p.get("turn_live") or active_sessions)
+                settled = (
+                    bool((p.get("lifecycle") or {}).get("sealed"))
+                    or bool(p.get("paused") or (p.get("pause") or {}).get("in_force"))
+                    or card.get("state") in ("done", "halted")
+                    or bool(card.get("owed"))
+                    or bool(p.get("scheduled_wait") and p["scheduled_wait"].get("ended") is None)
+                    or any(isinstance(i, dict) and i.get("wait_kind") == "scheduled_event" and i.get("ended") is None
+                           for i in waits)
+                    or bool(p.get("open_legs"))
+                    or non_conductor_active
+                    or (conductor_turn_active and not is_nudge_only)
+                    or (ep is not None and (p.get("work_facts") or {}).get("latest_at") is not None
+                        and float(p["work_facts"]["latest_at"]) > float(ep["opened_at"]))
+                )
+                if ep is not None and ep.get("conductor_notice_id") is not None and not settled:
+                    if last_in is not None and last_in != ep["conductor_notice_id"]:
+                        settled = True
+                if settled:
+                    if ep is not None:
+                        with self.store.write("sb") as tx:
+                            tx.execute("DELETE FROM sb_unsettled_episodes WHERE program=?", (prog,))
+                    continue
+                if ep is None:
+                    qs = p.get("quiet_since")
+                    if qs is not None and (now - float(qs)) >= QUIET_GRACE:
+                        with self.store.write("sb") as tx:
+                            tx.execute("INSERT OR IGNORE INTO sb_unsettled_episodes(program, episode_quiet_since, "
+                                       "opened_at) VALUES (?,?,?)", (prog, float(qs), float(now)))
+                        rows = self.store.read("SELECT * FROM sb_unsettled_episodes WHERE program=?", (prog,))
+                        ep = dict(rows[0]) if rows else None
+                if ep is None or self.mail is None:
+                    continue
+                self._escalate_episode(p, ep, now)
+            except Exception as error:  # noqa: BLE001 — one program's episode never stops another
+                report["errors"].append(f"episode {prog}: {type(error).__name__}: {' '.join(str(error).split())[:200]}")
+
+    def _escalate_episode(self, p: dict, ep: dict, now: float) -> None:
+        """One episode's next durable step, enqueued with its row update in ONE ("sb","msg") transaction.
+        A pre-cutover mailbox writes nothing: the durable step waits for the cutover."""
+        try:
+            self.mail.require_live()
+        except Exception as err:
+            if type(err).__name__ == "MailNotLive":
+                return
+            raise
+        prog = p["program"]
+        ep_quiet = float(ep["episode_quiet_since"])
+        elapsed = now - ep_quiet
+        holder = p.get("holder") or {}
+        has_holder = bool(holder.get("session") and holder.get("state") == "open"
+                          and holder.get("status") != "UNHELD")
+        if not has_holder:
+            if elapsed >= CONDUCTOR_IDLE_S and ep.get("manager_escalated_at") is None:
+                with self.store.write(("sb", "msg")) as tx:
+                    self.mail.send(key=f"unsettled-idle-escalate:{prog}:{int(ep_quiet)}", kind="notice", when="now",
+                                   sender="engine", recipient="manager", program=prog,
+                                   body=f"Program {prog} has been quiet and unsettled with no live holder since "
+                                        f"{int(ep_quiet)}.", authority="system", sender_actor="engine",
+                                   sender_class="system", author_kind="system_notice", wake_landed=False, tx=tx)
+                    tx.execute("UPDATE sb_unsettled_episodes SET manager_escalated_at=? WHERE program=?",
+                               (float(now), prog))
+            return
+        if elapsed >= CONDUCTOR_IDLE_S and ep.get("conductor_notified_at") is None:
+            with self.store.write(("sb", "msg")) as tx:
+                row = self.mail.send(key=f"unsettled-idle:{prog}:{int(ep_quiet)}", kind="notice", when="now",
+                                     sender="engine", recipient=f"program:{prog}", program=prog,
+                                     body=f"Program {prog} has been quiet and unsettled since {int(ep_quiet)}; settle "
+                                          f"(done/halted/Owed/scheduled wait) or resume active work.",
+                                     authority="system", sender_actor="engine", sender_class="system",
+                                     author_kind="system_notice", wake_landed=False, tx=tx)
+                tx.execute("UPDATE sb_unsettled_episodes SET conductor_notice_id=?, conductor_notified_at=? "
+                           "WHERE program=?", (f"M-{row['id']}", float(now), prog))
+        elif elapsed >= MANAGER_ESCALATE_S and ep.get("manager_escalated_at") is None:
+            with self.store.write(("sb", "msg")) as tx:
+                self.mail.send(key=f"unsettled-idle-escalate:{prog}:{int(ep_quiet)}", kind="notice", when="now",
+                               sender="engine", recipient="manager", program=prog,
+                               body=f"Program {prog} remains quiet and unsettled past +3600s since {int(ep_quiet)} "
+                                    f"after Conductor notice {ep['conductor_notice_id']}.",
+                               authority="system", sender_actor="engine", sender_class="system",
+                               author_kind="system_notice", wake_landed=False, tx=tx)
+                tx.execute("UPDATE sb_unsettled_episodes SET manager_escalated_at=? WHERE program=?",
+                           (float(now), prog))
+
+    def _wait_candidates(self) -> list[str]:
+        """Programs the scheduled-wait reconciliation must read: pending wait wakes plus local cards with an active
+        scheduled-event wait."""
+        out: list[str] = []
+        try:
+            if self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                rows = self.store.read("SELECT DISTINCT program FROM msg_messages WHERE kind='wake' "
+                                       "AND state='pending' AND about LIKE 'wait:%' AND program IS NOT NULL")
+                out += [r["program"] for r in rows if r["program"]]
+        except Exception:  # noqa: BLE001 — no mailbox, no wake candidates
+            pass
+        try:
+            from program_cards import ProgramCards
+            for core, card in ProgramCards().all().items():
+                active = [w for w in (card.get("waits") or []) if isinstance(w, dict)
+                          and w.get("wait_kind") == "scheduled_event" and w.get("ended") is None]
+                root = card.get("root") or f"[ap:{core}]"
+                if active and root not in out:
+                    out.append(root)
+        except Exception:  # noqa: BLE001 — unread cards name no local candidate
+            pass
+        return out
+
+    def _reconcile_waits(self, now: float, report: dict) -> None:
+        """Level-triggered scheduled waits (5 s pass): under the program's flock, re-read the card and withdraw a
+        pending wake whose wait ended, or enqueue the wake of an active wait with none. The flock is taken FIRST, the
+        card's JSON commit precedes any SQLite write, and a cleared wait is never resurrected; a pre-cutover mailbox
+        withdraws and sends nothing."""
+        if self.mail is None:
+            return
+        try:
+            self.mail.require_live()
+        except Exception as err:
+            if type(err).__name__ == "MailNotLive":
+                return
+            raise
+        from program_cards import ProgramCards
+        cards = ProgramCards()
+        for prog in self._wait_candidates():
+            core = _core(prog)
+            if not core:
+                continue
+            try:
+                with cards._locked(core):
+                    card = cards.load(prog, strict=True)
+                    active = {}
+                    for item in ((card or {}).get("waits") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("wait_kind") == "scheduled_event" and item.get("ended") is None:
+                            active[str(item.get("wait_id") or item.get("id"))] = item
+                    if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"):
+                        continue
+                    pending = self.store.read("SELECT id, about FROM msg_messages WHERE kind='wake' "
+                                              "AND state='pending' AND program=? AND about LIKE 'wait:%'", (prog,))
+                    for row in pending:
+                        wait_id = str(row["about"])[len("wait:"):]
+                        if wait_id not in active:
+                            self.mail.withdraw(row["id"], by="engine", why="wait_cleared", auto=True)
+                    present = {r["about"] for r in self.store.read(
+                        "SELECT about FROM msg_messages WHERE kind='wake' AND program=? AND about LIKE 'wait:%'",
+                        (prog,))}
+                    for wait_id, item in active.items():
+                        about = f"wait:{wait_id}"
+                        if about in present:
+                            continue
+                        wake_key = item.get("wake_key") or f"prog-wait:{prog}:{wait_id}"
+                        self.mail.send(key=wake_key, kind="wake", when="now", not_before=float(item["due_at"]),
+                                       sender="engine", recipient=f"program:{prog}", program=_ap(prog),
+                                       about=about, body=item.get("reason") or f"Scheduled wait {wait_id} is due.",
+                                       authority="system", sender_actor="engine", sender_class="system",
+                                       author_kind="system_notice", wake_landed=False)
+            except Exception as error:  # noqa: BLE001 — one program's waits never stop another
+                report["errors"].append(f"scheduled wait {prog}: {type(error).__name__}: "
+                                        f"{' '.join(str(error).split())[:200]}")
 
     def housekeeping(self, now: float | None = None) -> str:
         """Watches quiet for KEEP_DAYS close; closed ones older than that leave the store."""
@@ -925,6 +1249,12 @@ def migrate_apply(store: Store, rows: list[dict]) -> str:
 
 def _dump(value) -> str | None:
     return None if value is None else json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _ap(value) -> str | None:
+    """One ``[ap:CORE]`` handle for a mailbox program field (None when the value names no core)."""
+    core = _core(value)
+    return f"[ap:{core}]" if core else None
 
 
 def _core(handle) -> str | None:

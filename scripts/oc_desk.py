@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -33,8 +34,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from memory import config, desk_records as records, formats, manager_turns, seats, store
 import claude_crunch
 from oc_export_git import proc_start_time
-from engine.desk import DeliveryFenced, DeliverySeam, Desk, OfferWithdrawn
-from engine.desk.delivery import process_alive
+from engine.desk import Desk, OfferWithdrawn, mirror_mail, process_alive
+from engine.msg import Mail, MailNotLive
+from engine.msg.vocab import parse_recipient
+from engine.seats import Seats
+from engine.store import Store
 
 REPO = Path(__file__).resolve().parent.parent
 DESK_PERMISSION = "[ap:9CZAZP]"
@@ -276,15 +280,27 @@ def _open_live_desk(cfg, *, read_only: bool = False, desk=None):
     """Open the one Desk a live command may use, refusing before the cutover flip (exit 75).
 
     A caller-supplied Desk is checked and left open; otherwise a read-only or writable Desk is opened from
-    cfg["engine_store_path"] and closed here. A missing store file is a plain StoreError, never a second gate.
+    cfg["engine_store_path"] and closed here. A writable Desk carries the one Mail it writes through, with the Desk
+    mirror wired, so a ruling's rows and its message commit in one transaction. A missing store file is a plain
+    StoreError, never a second gate.
     """
     if desk is not None:
         desk.require_live()
         yield desk
         return
-    d = Desk.reader(cfg.get("engine_store_path")) if read_only else Desk.open(cfg.get("engine_store_path"))
+    if read_only:
+        d = Desk.reader(cfg.get("engine_store_path"))
+        try:
+            d.require_live()
+            yield d
+        finally:
+            d.close()
+        return
+    d = Desk.open(cfg.get("engine_store_path"))
     try:
         d.require_live()
+        Mail.ensure(d.store)
+        d.mail = Mail(d.store, Seats(d.store), desk_mirror=mirror_mail)
         yield d
     finally:
         d.close()
@@ -459,13 +475,15 @@ def cmd_run(args, cfg, *, start_seat=None, caller_details=None, conversation=Non
 
 
 def cmd_status(args, cfg, *, desk=None):
-    """Read one Desk run and its indexed deliveries from the Desk database (or the legacy-open delivery list)."""
+    """Read one Desk run and its deliveries from the mailbox (or the legacy-open list); a pre-cutover store reads the
+    Desk ruling's delivery_state."""
     with _open_live_desk(cfg, read_only=True, desk=desk) as d:
         if getattr(args, "legacy_open", False):
             rows = d.legacy_open_deliveries()
             emit({"count": len(rows), "legacy_open": rows}, args)
             return 0
         with d.store.read_snapshot() as snap:
+            has_msg = bool(snap.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_messages'"))
             if args.run is not None:
                 rows = snap.read("SELECT * FROM desk_runs WHERE run_id=?", (args.run,))
                 if not rows:
@@ -480,13 +498,24 @@ def cmd_status(args, cfg, *, desk=None):
                 run_row = rows[0]
             run_id = run_row["run_id"]
             items = snap.read("SELECT * FROM desk_run_items WHERE run_id=? ORDER BY item_ref", (run_id,))
-            deliveries = snap.read("SELECT * FROM desk_deliveries WHERE run_id=? ORDER BY delivery_key", (run_id,))
-            active_work = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE state IN ('pending','claimed','dispatched','uncertain')"
-                " AND legacy_imported = 0")[0][0]
-            legacy_open_count = snap.read(
-                "SELECT COUNT(*) FROM desk_deliveries WHERE legacy_imported = 1"
-                " AND state IN ('pending','claimed','dispatched','uncertain','failed')")[0][0]
+            if has_msg:
+                deliveries = snap.read(
+                    "SELECT * FROM msg_messages WHERE sender='desk' AND (about IN (SELECT ruling_id FROM desk_rulings"
+                    " WHERE run_id=?) OR about=?) ORDER BY id", (run_id, f"run:{run_id}"))
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=0"
+                    " AND state IN ('pending','delivering','uncertain')")[0][0]
+                legacy_open_count = snap.read(
+                    "SELECT COUNT(*) FROM msg_messages WHERE sender='desk' AND legacy=1"
+                    " AND state IN ('pending','delivering','uncertain','held')")[0][0]
+            else:
+                deliveries = []
+                active_work = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=0"
+                    " AND delivery_state IN ('pending','claimed','dispatched','uncertain')")[0][0]
+                legacy_open_count = snap.read(
+                    "SELECT COUNT(*) FROM desk_rulings WHERE legacy_imported=1"
+                    " AND delivery_state IN ('pending','claimed','dispatched','uncertain','failed')")[0][0]
         emit({"run": dict(run_row), "items": [dict(r) for r in items],
               "deliveries": [dict(r) for r in deliveries], "active_work": active_work,
               "legacy_open_count": legacy_open_count}, args)
@@ -519,53 +548,25 @@ def ingest_level5(cfg, *, spawn=None, argv=None):
     return {"started": unit}
 
 
-_TERMINAL_DELIVERY_STATES = ("delivered", "logged", "queued", "superseded", "resolved_legacy")
-_UNRESOLVED_DELIVERY_STATES = ("failed", "uncertain", "dispatched", "claimed")
-
-
-def _advance_cli_delivery(d: Desk, delivery_row: dict, *, seats=None, steer_fn=None,
-                          look_fn=None, standing_fn=None) -> tuple[str, bool]:
-    """Advance one delivery row by its exact durable state; returns (final_state, refused_legacy)."""
-    key = delivery_row["delivery_key"]
-    state = delivery_row["state"]
-    if delivery_row.get("legacy_imported") == 1:
-        return state, True
-    if state in _TERMINAL_DELIVERY_STATES:
-        return state, False
-    seam = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
-    try:
-        if state in ("dispatched", "uncertain"):
-            return seam.reconcile(key).state, False
-        if state == "claimed":
-            if process_alive(delivery_row.get("claim_pid"), delivery_row.get("claim_start_ticks")) is True:
-                return "claimed", False
-            if delivery_row.get("route_kind") == "standing_role":
-                return seam.recover_standing_claim(key).state, False
-            return seam.deliver(key).state, False
-        if state in ("pending", "failed") and delivery_row.get("dispatched_message_id") is None:
-            return seam.deliver(key).state, False
-        return state, False
-    except DeliveryFenced:
-        state_rows = d.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))
-        return (state_rows[0][0] if state_rows else state), False
-
-
 # @beacon[
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id and compose the voice message with it atomically inside the one transaction (a withdrawn offer exits 1). Delivery then runs outside the database transaction through DeliverySeam's state partition: a legacy imported row refuses loudly, terminal rows are idempotent, dispatched or uncertain rows reconcile query-only, a live claim is left alone, and dead or pending work is delivered or recovered with DeliveryFenced caught cleanly. One detached level-5 ingest starts only when a new ruling was created.,
+#   comment=Issues one Desk ruling straight into engine.desk inside the exact live gate: a delivering outcome fails closed on a Mail authority that is not live before anything is validated or written, then validates the draft, reads the run and its accepted item payload from the database, evaluates quotes through the read-only memory reader, and lets Desk.commit_ruling allocate the DR id, compose the voice message with it and enqueue the one kind='ruling' message atomically inside the single (desk, msg) transaction (a withdrawn offer exits 1). The command reports sent pending when a message was created and none otherwise; no delivery seam runs after the commit. One detached level-5 ingest starts only when a new ruling was created.,
 # ]
 def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spawn=None, db=None,
              attention=None, engine_store=None, seats=None, look_fn=None, standing_fn=None, desk=None):
-    """Commit one ruling atomically in engine.desk, deliver it outside the transaction, and start one ingest."""
+    """Commit one ruling atomically in engine.desk with its Mail message, and start one ingest."""
     if desk is None and engine_store is not None:
         desk = Desk(engine_store)
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
+        draft = formats._load(Path(args.file).read_text(encoding="utf-8"))
+        if isinstance(draft, dict) and draft.get("outcome") not in ("to-dan", "parked"):
+            # A delivering ruling is a Mail write now: fail closed before validation or any row is written.
+            d._mail().require_live()
         if reason := caller_allowed(args.run, caller_details=caller_details):
             print("REFUSED: " + reason)
             return 1
-        draft = formats._load(Path(args.file).read_text(encoding="utf-8"))
         reasons = records.validate_draft(draft)
         if reasons:
             print("\n".join("REFUSED: " + reason for reason in reasons))
@@ -636,20 +637,16 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
             delivery = {"target_address": target_address, "route_kind": route_kind,
                         "fallback_program": fallback_program, "voice_label": run["desk_label"],
                         "message_builder": compose}
+        if delivery is not None and getattr(args, "when", None) is not None:
+            delivery["when"] = args.when
         try:
-            ruling_dict, delivery_row, created_new = d.commit_ruling(
+            ruling_dict, message, created_new = d.commit_ruling(
                 run["run_id"], draft["item"], ruling_payload, delivery=delivery)
         except OfferWithdrawn:
             print("REFUSED: offer withdrawn; this Desk run no longer owns its batch")
             return 1
-        sent = "none"
-        if delivery_row is not None:
-            sent, refused_legacy = _advance_cli_delivery(
-                d, delivery_row, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
-            if refused_legacy:
-                print(f"REFUSED: imported legacy delivery {delivery_row['delivery_key']} cannot be auto-sent; "
-                      "resolve explicitly with oc.sh desk resolve-delivery")
-                return 1
+        # commit_ruling already enqueued the one Mail row inside the same (desk, msg) transaction.
+        sent = "pending" if message is not None else "none"
         l5 = None
         if created_new:
             try:
@@ -659,18 +656,18 @@ def cmd_rule(args, cfg, *, caller_details=None, steer_fn=None, ingest=None, spaw
                 l5 = {"started": None, "error": str(error)}
         emit({"ruling": ruling_dict["id"], "outcome": ruling_dict["outcome"],
               "bar_met": ruling_dict.get("bar_met"), "sent": sent, "level5_ingest": l5}, args)
-        return 1 if sent in _UNRESOLVED_DELIVERY_STATES else 0
+        return 0
 
 
 # @beacon[
 #   id=opc-memory@desk_finish,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and advances the one card notice through the shared delivery state partition (legacy refusal, terminal no-op, query-only reconcile, dead or pending delivery, DeliveryFenced caught with the durable state re-read) before spawning the detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and an unbound failed notice is requeued only while cards or shown information still hold.,
+#   comment=Finishes one Desk run in engine.desk inside the exact live gate: reads the run and its rulings from the database, refuses while any accepted item still lacks a ruling (exit 1), enrolls explain when a card or shown ruling matches desk_reports.for, and lets Desk.finish_run commit the run's transition and its one kind='ruling' card notice atomically inside the single (desk, msg) transaction, after failing closed on a Mail authority that is not live, before spawning the detached explain unless the crunch file pauses automatic reports (the run stays enrolled and owed). An already-finished run is an idempotent retry: no gate, no run rewrite, and Mail.send's key returns the existing notice instead of a second row.,
 # ]
 def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, engine_store=None,
                seats=None, look_fn=None, standing_fn=None, desk=None):
-    """Finish a run in the database, deliver its card notice, and hand the owed report to a detached explain."""
+    """Finish a run in the database with its card notice, and hand the owed report to a detached explain."""
     if desk is None and engine_store is not None:
         desk = Desk(engine_store)
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
@@ -699,6 +696,8 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
             card_notice_payload = {
                 "target_address": "role:primary", "voice_label": run["desk_label"],
                 "message_text": records.card_notice(run_view, cards, without_dan, shown)}
+            if getattr(args, "when", None) is not None:
+                card_notice_payload["when"] = args.when
         try:
             finished_run, notice = d.finish_run(run["run_id"], enroll_explain=enroll_explain,
                                                 card_notice_payload=card_notice_payload)
@@ -708,14 +707,8 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
         except ValueError as error:
             print("REFUSED: " + str(error))
             return 1
-        notice_state = None
-        if notice is not None:
-            notice_state, refused_legacy = _advance_cli_delivery(
-                d, notice, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
-            if refused_legacy:
-                print(f"REFUSED: imported legacy notice {notice['delivery_key']} cannot be auto-sent; "
-                      "resolve explicitly with oc.sh desk resolve-delivery")
-                return 1
+        # finish_run already enqueued the one Mail notice inside the same (desk, msg) transaction.
+        notice_state = "pending" if notice is not None else None
         owed = bool(finished_run.get("explain_enrolled_at_ms")) and not finished_run.get("explain_done_at_ms")
         paused = owed and not claude_crunch.desk_reports_auto()
         if owed and not paused:
@@ -741,7 +734,7 @@ def cmd_finish(args, cfg, *, caller_details=None, steer_fn=None, spawn=None, eng
         else:
             print(_finish_line(finished_run, items=items, cards=len(cards), shown=len(shown),
                                paused=paused, notice_state=notice_state))
-        return 1 if notice_state in _UNRESOLVED_DELIVERY_STATES else 0
+        return 0
 
 
 def _finish_line(run, *, items=0, cards=0, shown=0, paused=False, notice_state=None):
@@ -757,6 +750,33 @@ def _finish_line(run, *, items=0, cards=0, shown=0, paused=False, notice_state=N
     if notice_state:
         parts.append(f"notice {notice_state}")
     return " · ".join(parts)
+
+
+# @beacon[
+#   id=opc-memory@desk_wake,
+#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
+#   kind=ast,
+#   comment=Schedules one Desk wake entirely in the mailbox: parses --at as an ISO-8601 UTC instant, reads the body from --file (stdin for -), normalizes a bare [ap:…] target to its program address and enqueues one kind='wake' message with not_before so the worker delivers it then; writes no shell file, timer or second delivery store.,
+# ]
+def cmd_wake(args, cfg):
+    """Enqueue one not-before Desk wake in the mailbox; never writes a shell file."""
+    not_before = datetime.fromisoformat(args.at.replace("Z", "+00:00")).timestamp()
+    body = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8")
+    recipient = f"program:{args.target}" if args.target.startswith("[ap:") else parse_recipient(args.target)
+    program = args.target if args.target.startswith("[ap:") else None
+    digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+    opened = Store.open(cfg.get("engine_store_path"))
+    try:
+        Mail.ensure(opened)
+        mail = Mail(opened, Seats(opened))
+        mail.require_live()
+        mail.send(key=f"desk:wake:{recipient}:{int(not_before)}:{digest}", kind="wake", when="now",
+                  not_before=not_before, sender="desk", recipient=recipient, program=program, body=body,
+                  authority="desk", sender_actor="desk", sender_class="standing_role",
+                  author_kind="desk_ruling", wake_landed=False)
+    finally:
+        opened.close()
+    return 0
 
 
 # @beacon[
@@ -1319,69 +1339,6 @@ def cmd_fate(args, cfg, *, caller_details=None, desk=None):
         return 0
 
 
-# @beacon[
-#   id=opc-memory@cmd_resolve_delivery,
-#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
-#   kind=ast,
-#   comment=Operator resolution for an imported ambiguity in the live Desk database (manager or terminal callers only, checked inside the live gate): delegates to Desk.resolve_legacy_delivery with --reconcile (query-only exact-id check), --confirm or --supersede and an optional note.,
-# ]
-def cmd_resolve_delivery(args, cfg, *, caller_details=None, look_fn=None, standing_fn=None, desk=None):
-    """Operator resolution of an imported ambiguous delivery (--reconcile, --confirm or --supersede)."""
-    with _open_live_desk(cfg, read_only=False, desk=desk) as d:
-        if reason := caller_allowed(caller_details=caller_details, categories=("manager", "terminal")):
-            print("REFUSED: " + reason)
-            return 1
-        action = "reconcile" if args.reconcile else "confirm" if args.confirm else "supersede"
-        res = d.resolve_legacy_delivery(
-            args.delivery_key, action=action, note=getattr(args, "note", None),
-            look_fn=look_fn, standing_fn=standing_fn,
-        )
-        emit(res, args)
-        return 0
-
-
-# @beacon[
-#   id=opc-memory@cmd_deliver,
-#   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
-#   kind=ast,
-#   comment=Blocker B2's `oc.sh desk deliver <delivery_key>`, entered only through the exact live protocol gate: a missing, imported, terminal or superseded delivery is a quiet noop; a live claim is left alone; pending or failed work is delivered, a dead standing claim recovered and dispatched or uncertain work reconciled query-only, all through DeliverySeam. A DeliveryFenced outcome is a clean exit 0 noop carrying the re-read durable delivery state, never a propagated failure.,
-# ]
-def cmd_deliver(args, cfg, *, desk=None, seats=None, steer_fn=None, look_fn=None, standing_fn=None) -> int:
-    """Advance one Desk delivery exactly by its durable state, never sending twice."""
-    key = args.delivery_key
-    with _open_live_desk(cfg, read_only=False, desk=desk) as d:
-        with d.store.read_snapshot() as snap:
-            rows = snap.read("SELECT * FROM desk_deliveries WHERE delivery_key=?", (key,))
-            row = dict(rows[0]) if rows else None
-        if (row is None or row["legacy_imported"] == 1
-                or row["state"] in ("delivered", "logged", "queued", "superseded", "resolved_legacy")):
-            emit({"delivery_key": key, "state": row["state"] if row else "absent", "noop": True}, args)
-            return 0
-        seam = DeliverySeam(d, seats=seats, steer_fn=steer_fn, look_fn=look_fn, standing_fn=standing_fn)
-        try:
-            if row["state"] in ("pending", "failed"):
-                outcome = seam.deliver(key)
-            elif row["state"] == "claimed":
-                if process_alive(row["claim_pid"], row["claim_start_ticks"]) is True:
-                    emit({"delivery_key": key, "state": "claimed", "noop": True, "detail": "claim still alive"}, args)
-                    return 0
-                if row["route_kind"] == "standing_role":
-                    outcome = seam.recover_standing_claim(key)
-                else:
-                    outcome = seam.deliver(key)
-            elif row["state"] in ("dispatched", "uncertain"):
-                outcome = seam.reconcile(key)
-            else:
-                outcome = seam.reconcile(key)
-        except DeliveryFenced as exc:
-            state_rows = d.store.read("SELECT state FROM desk_deliveries WHERE delivery_key=?", (key,))
-            current_state = state_rows[0][0] if state_rows else row["state"]
-            emit({"delivery_key": key, "state": current_state, "detail": str(exc), "noop": True}, args)
-            return 0
-        emit({"delivery_key": key, "state": outcome.state, "detail": outcome.detail, "noop": False}, args)
-        return 0
-
-
 def parse_bar(text):
     try:
         result = [int(n) for n in text.split(",")]
@@ -1588,22 +1545,12 @@ def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=
 
 
 def cmd_import_legacy(args, cfg, *, caller_details=None):
-    """Additive offline importer, optionally carrying Step 4 Manager transition witnesses keyed by session ID."""
-    from dataclasses import asdict
-    from engine.desk.migrate import import_from_path
+    """The historical D-4 importer is retired after W2-C: nothing is imported and no migrate module is loaded."""
     refused = caller_allowed(caller_details=caller_details, categories=("manager", "terminal"))
     if refused:
         print("REFUSED: " + refused, file=sys.stderr)
         return 1
-    # The engine owns connection acquisition; the importer retains its precondition and schema timing.
-    if getattr(args, "manager_transitions_file", None):
-        transitions = read_json(args.manager_transitions_file)
-        if not isinstance(transitions, dict):
-            raise ValueError("Manager transitions must be a JSON mapping keyed by session ID")
-        cfg = {**cfg, "desk_manager_transitions": transitions}
-    result = import_from_path(cfg, flip=args.flip, dry_run=args.dry_run)
-    emit(asdict(result), args)
-    return 0
+    raise ValueError("desk migrate is retired after W2-C")
 
 
 def cmd_sweep(args, cfg):
@@ -1638,6 +1585,7 @@ def build_parser():
     rule = commands.add_parser("rule")
     rule.add_argument("--run", required=True)
     rule.add_argument("--file", required=True)
+    rule.add_argument("--when", choices=("now", "idle"), default=None)
     rule.add_argument("--dry-run", action="store_true")
     proxy = commands.add_parser("ask-proxy")
     proxy.add_argument("--run", required=True)
@@ -1647,6 +1595,7 @@ def build_parser():
     proxy.add_argument("--max", type=float, default=540)
     finish = commands.add_parser("finish")
     finish.add_argument("--run", required=True)
+    finish.add_argument("--when", choices=("now", "idle"), default=None)
     cards = commands.add_parser("cards")
     cards.add_argument("--open", action="store_true")
     settled = commands.add_parser("settled")
@@ -1669,18 +1618,10 @@ def build_parser():
     mode.add_argument("--show", action="store_true")
     mode.add_argument("--bar")
     mode.add_argument("--grill", choices=("off", "auto", "required"))
-    resolve = commands.add_parser("resolve-delivery")
-    resolve.add_argument("delivery_key")
-    resolve_how = resolve.add_mutually_exclusive_group(required=True)
-    resolve_how.add_argument("--reconcile", action="store_true",
-                             help="query the bound native message only; no resend")
-    resolve_how.add_argument("--confirm", action="store_true",
-                             help="record the imported delivery as delivered")
-    resolve_how.add_argument("--supersede", action="store_true",
-                             help="record the imported delivery as superseded")
-    prose_flag(resolve, "--note")
-    deliver = commands.add_parser("deliver")
-    deliver.add_argument("delivery_key")
+    wake = commands.add_parser("wake")
+    wake.add_argument("target")
+    wake.add_argument("--at", required=True, help="the ISO-8601 UTC instant the wake becomes due")
+    wake.add_argument("--file", required=True, help="the wake body: a UTF-8 file, or - for stdin")
     importer = commands.add_parser("import-legacy")
     importer.add_argument("--flip", action="store_true")
     importer.add_argument("--dry-run", action="store_true")
@@ -1701,7 +1642,7 @@ def build_parser():
 #   id=opc-memory@desk_main,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Dispatches every live Desk handler onto engine.desk, plus the additive offline import-legacy with optional Step 4 Manager transition witnesses and the protocol-gated sweep. Keeps existing exits and maps CutoverNotLive to 75 and CutoverBlocked to 1; no legacy Git or Store 3 read precedes a command's own work.,
+#   comment=Dispatches every live Desk handler onto engine.desk, plus the additive offline import-legacy with optional Step 4 Manager transition witnesses and the protocol-gated sweep. Keeps existing exits and maps both a Desk that is not live (CutoverNotLive) and a Mail authority that is not live (MailNotLive) to 75 and CutoverBlocked to 1; no legacy Git or Store 3 read precedes a command's own work.,
 # ]
 def main(argv=None):
     from engine.desk import CutoverNotLive, CutoverBlocked
@@ -1711,11 +1652,10 @@ def main(argv=None):
         fn = {"run": cmd_run, "status": cmd_status, "rule": cmd_rule, "ask-proxy": cmd_ask_proxy,
               "finish": cmd_finish, "cards": cmd_cards, "settled": cmd_settled, "history": cmd_history,
               "conversation": cmd_conversation, "mode": cmd_mode, "explain": cmd_explain,
-              "resolve-delivery": cmd_resolve_delivery, "deliver": cmd_deliver,
-              "import-legacy": cmd_import_legacy, "sweep": cmd_sweep}.get(
+              "wake": cmd_wake, "import-legacy": cmd_import_legacy, "sweep": cmd_sweep}.get(
                   args.command, cmd_fate)
         return fn(args, cfg)
-    except CutoverNotLive as error:
+    except (CutoverNotLive, MailNotLive) as error:
         print("NOT LIVE: " + str(error), file=sys.stderr)
         return 75
     except CutoverBlocked as error:

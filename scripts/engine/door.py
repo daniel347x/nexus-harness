@@ -11,10 +11,8 @@ What a caller learns:
   ``who``, the send stamp's identity (default: the engine, a script). ``when="now"`` lands at the session's next tool
   step; ``when="idle"`` never enters a turn in progress (OpenCode holds it until the turn ends; a busy Claude session
   refuses it, nothing sent, and the caller sends the same key again later). Antigravity is always idle-only:
-  a typed busy refusal follows that same existing retry path, even for ``now``. ``guard`` is the caller's read-only
-  predicate (a ``ReadSnapshot`` → bool): consulted under the writer lock right before a first intent (falsy:
-  ``OnceCancelled``, no row written) and, on a retry whose message the session shows no trace of, right before the
-  resend (falsy: nothing sent, the receipt pending, the intent kept for query-only reconciliation).
+  a typed busy refusal follows that same existing retry path, even for ``now``. After W2-C P3 ``door.send`` accepts
+  only Switchboard's retained non-message ``sb:`` acts; every inter-agent message goes through Mail.
 - ``door.receipt(key)`` → the key's ``Receipt`` (reconciled with the session's own record when the act had no final
   outcome), or ``None`` when nothing was ever intended under it.
 - ``door.send_prepared(session, body, *, message_id, when, stamp=None, mail_meta=None, resume=False)`` → a ``Native``:
@@ -52,10 +50,10 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Mapping, Protocol
 import uuid
 
-from .store import ReadSnapshot, Store
+from .store import Store
 
 STATES = ("delivered", "pending", "uncertain", "refused")
 WHEN = ("now", "idle")
@@ -158,17 +156,14 @@ class Adapter(Protocol):
 #   id=engine@Door,
 #   slice_labels=opc-engine,opc-host-callers,
 #   kind=ast,
-#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. A caller's read-only guard decides under the writer lock whether the first intent may be written (a refusal raises OnceCancelled with zero rows) and, on a retry the session holds no trace of, whether it may resend (a refusal sends nothing, releases nothing and leaves the receipt pending for query-only reconciliation). Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence. Strictly additive prepared delivery sits beside the keyed send: send_prepared sends a caller-composed body under a caller-chosen native id with zero engine_once rows and zero hook runs, mint_id chooses that id, once_per_id reports whether the backend admits the same id once, and look queries the id's record — admission state and consumed_state answer separately, so admission is never read as model consumption. Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
+#   comment=Compose shared labels and stamps and retain keyed intent before sending through Claude, OpenCode or Antigravity. Reconcile unresolved delivery by exact message identity; absent receipt evidence additionally asks the caller's lifecycle predicate before releasing intent. Pending or uncertain input is never replaced, while definite first-attempt refusal frees the key for the existing caller retry and carries the adapter's typed refusal code (send_busy: the holder is busy) on the receipt, so callers never read the detail's words. Callers own settlement and retry cadence. W2-C P3 retires the message seam: the keyed send refuses any key that is not a retained Switchboard 'sb:' act, the guard and Door.settle are gone, and no digest hook is installed. Strictly additive prepared delivery sits beside the keyed send: send_prepared sends a caller-composed body under a caller-chosen native id with zero engine_once rows and zero hook runs, mint_id chooses that id, once_per_id reports whether the backend admits the same id once, and look queries the id's record — admission state and consumed_state answer separately, so admission is never read as model consumption. Own keyed sends and bounded lifecycle transports across Claude OpenCode and Neon without importing policy owners. Preserve exact delivery identity and typed refusals; expose close seed and health futures for non-blocking keeper admission and retire only the named OpenCode session's shells excluding the caller's process ancestry.,
 # ]
 class Door:
     """The one keyed send owner across all runtimes; adapters translate native evidence, not caller policy. The keyed send and lifecycle transport owner; adapters translate evidence, never close policy."""
 
-    def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None, *, attach=None):
+    def __init__(self, store: Store, adapters: Mapping[str, Adapter] | None = None):
         self.store = store
         self._adapters = dict(adapters) if adapters is not None else None
-        # The message hook (R1 of the LOCK [ap:9KTKSP]): attach(session, message) → (message, taken), none by default.
-        # The keeper installs the Switchboard's digest here; the Door never imports the Switchboard or Meta.
-        self.attach = attach
         self._lifecycle_pool = None
 
     def _submit(self, method, *args, **kwargs):
@@ -340,11 +335,13 @@ class Door:
         return _host_lifecycle("antigravity" if sid.startswith("agy-") else "release",
                                **({"operation": "release", **params} if sid.startswith("agy-") else params))
 
-    def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now",
-             guard: Callable[[ReadSnapshot], bool] | None = None) -> Receipt:
-        """Send ``text`` to ``session`` once under ``key``; a repeat returns the key's receipt or reconciles it.
-        ``guard`` is the caller's read-only predicate: a falsy answer cancels a first intent (``OnceCancelled``, no row
-        written) and refuses a resend whose message the session holds no trace of (nothing sent, intent kept)."""
+    def send(self, session: str, text: str, *, key: str, label: str | Mapping[str, Any], when: str = "now") -> Receipt:
+        """Send one retained Switchboard ``sb:`` act to ``session`` once under ``key``; a repeat returns the key's
+        receipt or reconciles it. Every inter-agent message goes through Mail, so any other key is refused."""
+        if not isinstance(key, str) or not key.startswith("sb:"):
+            raise ValueError(
+                f"Door.send is retired for messages (use Mail.send); only Switchboard 'sb:' acts permitted, got {key!r}"
+            )
         if when not in WHEN:
             raise ValueError(f"when is one of {WHEN}, not {when!r}")
         if not isinstance(text, str) or not text.strip():
@@ -364,17 +361,11 @@ class Door:
                 seen = _quietly(adapter.look, session, intent["message_id"])
                 if isinstance(seen, Native):
                     return self._settle(act, seen, retry=True)
-                if seen is None and guard is not None and not self._allowed(guard):
-                    return Receipt(key, "pending", session, intent["message_id"],
-                                   "caller guard refused resend on existing intent; intent kept for query-only "
-                                   "Door.receipt reconciliation")
             else:
                 base = message
-                if self.attach is not None:   # what the hook adds rides this message; a retry resends the intent's
-                    message, taken = self.attach(session, message)
                 stamp = _stamp(message, who)
                 intent = act.intend({"session": session, "backend": adapter.backend, "message_id": adapter.mint(),
-                                     "message": message, "base": base, "stamp": stamp, "when": when}, guard=guard)
+                                     "message": message, "base": base, "stamp": stamp, "when": when})
             try:
                 native = adapter.send(session, intent["message"], message_id=intent["message_id"],
                                       stamp=intent.get("stamp"), when=when)
@@ -412,24 +403,6 @@ class Door:
                                                   "unknown, never replayed")
             return _receipt(act, act.outcome, f"{(act.evidence or {}).get('detail', '')} (not re-read: {seen})")
 
-    def settle(self, key: str, *, gone) -> Receipt | None:
-        """Reconcile one intent recorded with no outcome (a crash, or an unknown outcome, between intent and act): the
-        session's own record settles it when it shows the message id; with no trace of it, the key is released only
-        when ``gone(session)`` proves nothing can arrive any more (the session no longer exists). Otherwise the intent
-        is kept. → the key's receipt, or None once released (S-0's point 8c; the keeper's first step)."""
-        receipt = self.receipt(key)
-        if receipt is None or receipt.state != "pending":
-            return receipt
-        with self.store.once(key) as act:
-            if act.outcome is not None or act.intent is None:
-                return receipt
-            session = act.intent["session"]
-            seen = _quietly(self._adapter(session).look, session, act.intent["message_id"])
-            if seen is None and gone(session):
-                act.release()
-                return None
-        return receipt
-
     # ------------------------------------------------------------------ prepared delivery
 
     def mint_id(self, session: str) -> str:
@@ -465,11 +438,6 @@ class Door:
                                      mail_meta=mail_meta, resume=resume)
 
     # ------------------------------------------------------------------ hidden
-
-    def _allowed(self, guard) -> bool:
-        """The caller's read-only guard, its reads taken in one snapshot of the store: a falsy answer cancels."""
-        with self.store.read_snapshot() as snap:
-            return bool(guard(snap))
 
     def _adapter(self, session: str) -> Adapter:
         """Select the existing runtime owner from an explicit execution id, including native agy ids."""
@@ -931,9 +899,10 @@ def _agy_native(receipt: dict, session: str, message_id: str) -> Native:
 
 class OpenCodeAdapter:
     """OpenCode: ``oc_client.oc_prompt`` with the Door's pre-chosen ``msg_`` id and the send stamp in its metadata
-    (``steer`` for now, ``queue`` for idle), then ``oc_client.prompt_evidence`` by that exact id. ``look`` keeps
-    admission (inbox pending · history delivered) apart from model consumption, and never calls a history-present input
-    consumed on a zero-output HTTP 400 step or without positive output on a following assistant step."""
+    (``steer`` only: the legacy native ``queue`` hand-off is gone), then ``oc_client.prompt_evidence`` by that exact id.
+    ``look`` keeps admission (inbox pending · history delivered) apart from model consumption, and never calls a
+    history-present input consumed on a zero-output HTTP 400 step or without positive output on a following assistant
+    step."""
     backend = "opencode"
     once_per_id = True   # OpenCode admits one msg_ id once: the same id may be re-taken after an unknown outcome
 
@@ -942,9 +911,15 @@ class OpenCodeAdapter:
         from oc_client import new_message_id
         return new_message_id(time.time() * 1000)
 
+    # @beacon[
+    #   id=engine@OpenCodeAdapter.send,
+    #   slice_labels=opc-engine,opc-opencode-sessions,opc-mail,
+    #   kind=ast,
+    #   comment=Deliver one body as a steer under the caller-chosen msg_ id and return the exact evidence read back; the legacy native queue hand-off is gone, so an idle-class body is admitted as a steer instead of being parked.,
+    # ]
     def send(self, session: str, message: str, *, message_id: str, stamp: dict | None, when: str) -> Native:
         from oc_client import oc_prompt
-        code, item = oc_prompt(session, message, delivery="queue" if when == "idle" else "steer", id=message_id,
+        code, item = oc_prompt(session, message, delivery="steer", id=message_id,
                                metadata={"stamp": stamp} if stamp else None)
         if 400 <= code < 500:
             return Native("refused", f"OpenCode refused the prompt ({code}: {str(item)[:200]})")

@@ -70,6 +70,11 @@ BUSY_SECONDS = 30.0   # how long a writer waits for another process's transactio
 LOCK_SECONDS = 2 * BUSY_SECONDS   # how long a thread waits for another thread's use of the store (one transaction that
                                   # waited the busy timeout to begin, then ran) before it is refused: never a hang
 
+# W2-C's closed retirement allowlists: the only tables and schema-version names the store may ever drop or forget.
+RETIRED_TABLES: frozenset[str] = frozenset({"desk_deliveries", "seats_deliveries", "sb_digest"})
+RETIRED_SCHEMA_NAMES: frozenset[str] = frozenset({"seats.deliveries", "sb.digest"})
+FK_CLEANUP_TABLES: frozenset[str] = frozenset({"desk_runs", "desk_rulings"})
+
 # The engine's own tables (module "engine"). The keeper (S-B) and the journal (S-C) append their steps here.
 ENGINE_SCHEMA: tuple = (
     # 1 · the once-only acts: the intent is committed before the act, the outcome after it (§3, P11)
@@ -150,6 +155,9 @@ _WRITES = {
     sqlite3.SQLITE_DROP_TRIGGER: (0, 1),   # a module drops only a trigger whose name and table carry its prefix
     sqlite3.SQLITE_ALTER_TABLE: (1,),
 }
+# Drops are never an ordinary write (the schema stays additive). Inside Store.schema() alone, a module may drop its
+# own prefixed tables and indexes: the one step that rebuilds a table it already owns (W2-B P2's desk_rulings).
+_SCHEMA_WRITES = {sqlite3.SQLITE_DROP_TABLE: (0,), sqlite3.SQLITE_DROP_INDEX: (0, 1)}
 
 
 class StoreError(Exception):
@@ -162,10 +170,6 @@ class WriteRefused(StoreError):
 
 class OnceRefused(StoreError):
     """A second act on a once-only key: it was already acted on, or another process holds its intent."""
-
-
-class OnceCancelled(OnceRefused):
-    """A caller's read-only guard refused inside BEGIN IMMEDIATE before any engine_once row was written."""
 
 
 @dataclass(frozen=True)
@@ -397,7 +401,7 @@ def _classify_restore_marker(marker_path: Path) -> dict[str, Any] | None:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg and strand: additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect; Act.intend(guard) evaluates a read-only guard under the same writer lock and rolls back with OnceCancelled before inserting on refusal. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
+#   comment=The engine's one SQLite store for modules engine, seats, meta, sb, desk, alloc, mark, msg and strand: additive schemas whose applied versions are hydrated from engine_schema when a store opens (a fresh Store.open() recognizes what is on disk, so a lazy schema check inside an open transaction is a no-op instead of a refused widening write), and prefix-authorized BEGIN IMMEDIATE writes taking one module or a declared set with subset-only scoped nesting (the table-catalog PRAGMAs read their table argument, and a module may drop only a trigger named and owned with its own prefix), plus a journal whose Tx.event records the one writer a kind allows. read() never writes and read_snapshot() holds one read-only WAL generation including on Store.reader(); nested snapshots join a write without ending it and exclude further writes or once-only records. once(key) commits intent before effect. Two closed-allowlist retirement primitives own the only drops the store ever performs: drop_retired_tables drops RETIRED_TABLES and clears their RETIRED_SCHEMA_NAMES versions in one trusted transaction only after PRAGMA foreign_key_check passes, and rebuild_table_drop_fk rebuilds an FK_CLEANUP_TABLES table whose replacement DDL carries no desk_deliveries reference, copying every row through a side table and proving column order, row count and FK integrity before it commits. Store.open() consumes the Group N restore marker crash-safely in two steps: one BEGIN IMMEDIATE holds non-terminal messages and rearmable presentations, alerts for a corrupt marker and records a deterministic engine_restore_receipts row, committing strictly before the consumed_at rewrite or the atomic quarantine rename; a retry skips Step 1 on the same receipt_id and a corrupt marker never refuses boot. Store.reader().restore_marker_state() reports None, restore_pending or restore_marker_corrupt with zero writes. Journal ownership and online backup remain unchanged; one re-entrant lock protects the connection across threads.,
 # ]
 class Store:
     """One engine store: one SQLite connection with the prefix rule, the schema versions and the once-only acts,
@@ -413,6 +417,7 @@ class Store:
         self._tx: Tx | None = None
         self._read_tx: ReadSnapshot | None = None
         self._versions: dict[str, int] = {}
+        self._in_schema: bool = False   # only Store.schema() may drop a module's own tables (_SCHEMA_WRITES)
         self.db.set_authorizer(_authorizer(weakref.ref(self)))   # weakly: a dropped store closes at once
         self._run("CREATE TABLE IF NOT EXISTS engine_schema(name TEXT PRIMARY KEY, version INTEGER NOT NULL, "
                   "updated_at REAL NOT NULL)")
@@ -467,6 +472,7 @@ class Store:
         db.row_factory = sqlite3.Row
         store._mode, store._denied, store._tx = _READ_ONLY, None, None
         store._read_tx = None
+        store._in_schema = False   # only Store.schema() sets it; a reader's writes are refused anyway
         store._versions = {r["name"]: r["version"] for r in db.execute("SELECT name, version FROM engine_schema")}
         db.set_authorizer(_authorizer(weakref.ref(store)))
         store.read_only = True
@@ -525,15 +531,121 @@ class Store:
             with self.write(module) as tx:
                 row = self._run("SELECT version FROM engine_schema WHERE name=?", (name,)).fetchone()
                 version = row[0] if row else 0
-                for step in steps[version:]:
-                    for statement in ([step] if isinstance(step, str) else step):
-                        tx.execute(statement)
+                self._in_schema = True
+                try:
+                    for step in steps[version:]:
+                        for statement in ([step] if isinstance(step, str) else step):
+                            tx.execute(statement)
+                finally:
+                    self._in_schema = False
                 if version < wanted:
                     self._run("INSERT INTO engine_schema(name, version, updated_at) VALUES (?,?,?) ON CONFLICT(name) "
                               "DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
                               (name, wanted, time.time()))
             self._versions[name] = max(version, wanted)
             return self._versions[name]
+
+    # ------------------------------------------------------------------ retirement
+
+    def commit_retired_drop(self, tables: Sequence[str], *, schema_names: Sequence[str] = (),
+                            pre_check: Callable[[], None] | None = None,
+                            on_dropped: Callable[[list[str]], None] | None = None) -> list[str]:
+        """Drop closed-allowlist retired tables and forget their schema versions in ONE trusted transaction.
+
+        Every name is validated against ``RETIRED_TABLES``/``RETIRED_SCHEMA_NAMES`` before a transaction opens, so an
+        invalid request changes nothing. Inside one ``BEGIN IMMEDIATE`` the optional ``pre_check`` runs first, each
+        present table is dropped through ``self._run``, its ``engine_schema`` row is deleted, and ``PRAGMA
+        foreign_key_check`` must come back empty or the whole retirement rolls back (``StoreError``); ``on_dropped``
+        then runs inside the same transaction. The in-process schema versions are forgotten only after the commit.
+        → the sorted tables actually dropped (``[]`` when they are already absent)."""
+        if getattr(self, "read_only", False):
+            raise WriteRefused("a read never writes")
+        if isinstance(tables, (str, bytes)) or isinstance(schema_names, (str, bytes)):
+            raise WriteRefused("tables and schema_names are sequences of names, never a bare string")
+        for table in tables:
+            if not isinstance(table, str) or table not in RETIRED_TABLES:
+                raise WriteRefused(f"table {table!r} is not in RETIRED_TABLES")
+        for schema in schema_names:
+            if not isinstance(schema, str) or schema not in RETIRED_SCHEMA_NAMES:
+                raise WriteRefused(f"schema {schema!r} is not in RETIRED_SCHEMA_NAMES")
+        req_tables = sorted(set(tables))
+        req_schemas = sorted(set(schema_names))
+        with self._own():
+            if pre_check is not None:
+                pre_check()
+            present = {r[0] for r in self._run("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            dropped = [t for t in req_tables if t in present]
+            for table in dropped:
+                self._run(f'DROP TABLE IF EXISTS "{table}"')
+            for schema in req_schemas:
+                self._run("DELETE FROM engine_schema WHERE name = ?", (schema,))
+            fk_rows = self._run("PRAGMA foreign_key_check").fetchall()
+            if fk_rows:
+                raise StoreError(f"foreign_key_check failed after dropping {dropped}: "
+                                 f"{[tuple(r) for r in fk_rows[:5]]}")
+            if on_dropped is not None:
+                on_dropped(dropped)
+        for schema in req_schemas:
+            self._versions.pop(schema, None)
+        return dropped
+
+    # @beacon[
+    #   id=engine@Store.drop_retired_tables,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Drops only the closed RETIRED_TABLES allowlist (desk_deliveries, seats_deliveries, sb_digest), deleting their RETIRED_SCHEMA_NAMES versions and proving PRAGMA foreign_key_check empty in the same trusted transaction, so a failure (F-3) rolls back every drop and schema delete; returns the sorted tables actually dropped.,
+    # ]
+    def drop_retired_tables(self, tables: Sequence[str], *, schema_names: Sequence[str] = ()) -> list[str]:
+        """Retire closed-allowlist tables and their schema versions (see ``commit_retired_drop``)."""
+        return self.commit_retired_drop(tables, schema_names=schema_names)
+
+    # @beacon[
+    #   id=engine@Store.rebuild_table_drop_fk,
+    #   slice_labels=opc-engine,opc-data-map,
+    #   kind=ast,
+    #   comment=Rebuilds an FK_CLEANUP_TABLES table whose shipped DDL still references desk_deliveries, copying every row through a side table in one trusted transaction: identical column order, row count and index shapes, PRAGMA foreign_key_check empty, and an interruption (F-1) rolls back to the old table; an already-clean or absent table is an idempotent no-op returning False.,
+    # ]
+    def rebuild_table_drop_fk(self, table: str, new_create_sql: str, index_sqls: Sequence[str]) -> bool:
+        """Rebuild ``table`` without its obsolete ``desk_deliveries`` foreign key, preserving every row and index."""
+        if getattr(self, "read_only", False):
+            raise WriteRefused("a read never writes")
+        if not (isinstance(table, str) and table in FK_CLEANUP_TABLES):
+            raise WriteRefused(f"table {table!r} is not in FK_CLEANUP_TABLES")
+        if not (isinstance(new_create_sql, str) and "desk_deliveries" not in new_create_sql.lower()):
+            raise WriteRefused("replacement DDL must not reference desk_deliveries")
+        existing = self.read("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
+        if not existing or "desk_deliveries" not in (existing[0]["sql"] or "").lower():
+            return False
+        tmp_table = f"{table}__w2c_rebuild"
+        tmp_create_sql = re.sub(
+            rf'(CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)["`]?\b{re.escape(table)}\b["`]?',
+            rf'\1"{tmp_table}"', new_create_sql, count=1, flags=re.IGNORECASE,
+        )
+        with self._own():
+            current = self.read("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,))
+            if not current or "desk_deliveries" not in (current[0]["sql"] or "").lower():
+                return False
+            before_cols = [r["name"] for r in self._run(f'PRAGMA table_info("{table}")').fetchall()]
+            before_count = self._run(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            self._run(f'DROP TABLE IF EXISTS "{tmp_table}"')
+            self._run(tmp_create_sql)
+            new_cols = [r["name"] for r in self._run(f'PRAGMA table_info("{tmp_table}")').fetchall()]
+            if new_cols != before_cols:
+                raise StoreError(f"rebuild column mismatch for {table}: {new_cols} != {before_cols}")
+            self._run(f'INSERT INTO "{tmp_table}" SELECT * FROM "{table}"')
+            self._run(f'DROP TABLE "{table}"')
+            self._run(new_create_sql)
+            self._run(f'INSERT INTO "{table}" SELECT * FROM "{tmp_table}"')
+            self._run(f'DROP TABLE "{tmp_table}"')
+            for idx_sql in index_sqls:
+                self._run(idx_sql)
+            after_count = self._run(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
+            if after_count != before_count:
+                raise StoreError(f"rebuild row-count mismatch for {table}: {after_count} != {before_count}")
+            fk_rows = self._run(f'PRAGMA foreign_key_check("{table}")').fetchall()
+            if fk_rows:
+                raise StoreError(f"foreign_key_check failed on {table}: {[tuple(r) for r in fk_rows[:5]]}")
+        return True
 
     # ------------------------------------------------------------------ write and read
 
@@ -729,6 +841,8 @@ class Store:
         if mode is _READ_ONLY:
             return self._deny("a read never writes")
         names = _WRITES.get(action)
+        if names is None and getattr(self, "_in_schema", False):
+            names = _SCHEMA_WRITES.get(action)   # a schema step may drop only its own module's tables and indexes
         if names is None:
             return self._deny("only inserts, updates, deletes and additive DDL on the module's own tables")
         if db_name not in (None, "main"):
@@ -1006,8 +1120,8 @@ class Act:
         self.outcome_at: float | None = row["outcome_at"] if row else None
         self.evidence: dict | None = json.loads(row["evidence"]) if row and row["evidence"] else None
 
-    def intend(self, intent: dict, *, guard: Callable[[ReadSnapshot], bool] | None = None) -> dict:
-        """Commit intent before effect; a falsy read-only guard inside BEGIN IMMEDIATE cancels with zero rows."""
+    def intend(self, intent: dict) -> dict:
+        """Commit intent before effect."""
         if self.outcome is not None:
             raise OnceRefused(f"{self.key} was already acted on ({self.outcome}); it is never acted on again")
         if self.intent is not None:
@@ -1015,15 +1129,6 @@ class Act:
         text, at = _dump(intent), time.time()
         try:
             with self.store._own():
-                if guard is not None:
-                    snap = self.store._read_tx = ReadSnapshot(self.store)
-                    try:
-                        allowed = bool(guard(snap))
-                    finally:
-                        snap._closed = True
-                        self.store._read_tx = None
-                    if not allowed:
-                        raise OnceCancelled(f"{self.key}: caller guard refused before intent")
                 self.store._run("INSERT INTO engine_once(key, intent, intent_at) VALUES (?,?,?)", (self.key, text, at))
         except sqlite3.IntegrityError:
             self._load(self.store._once_row(self.key))

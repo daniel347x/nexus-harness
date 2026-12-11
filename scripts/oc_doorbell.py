@@ -22,10 +22,10 @@ sets OPENCODE_SESSION_ID). A Claude caller is a Manager when its host record's r
 when its session runs a Manager agent with no parent and no seat metadata. Anything unidentifiable waits as an
 ordinary doorbell (with one note line when an identity was claimed but could not be read).
 
-Registry: one JSON file per target under ~/.local/state/opencode-companion/doorbells/ (OC_DOORBELL_DIR overrides),
-read-modify-written under an flock: the claim (the newest Manager conversation that armed it), the live Manager waiters
-(pid plus the kernel's process start time, so a reused pid is never mistaken for a live waiter) and the handovers
-(which closed waiter was handed to whom). Waiters check their own handover on every poll lap (a file read, no signal).
+Registry: ``sb_watches`` rows in the engine store (P4 retires the old one-JSON-file-per-target folder): each Manager
+waiter is one row whose body carries its pid plus the kernel's process start time (a reused pid is never mistaken for a
+live waiter), conversation, label and any newer-Manager handover; the newest live row is the claim. Waiters check
+their own row on every poll lap (one indexed read, no signal). No ``doorbells/*.json`` file is written.
 
 THE WAKE LINE (wake_line): every script that starts a session, returns from a wait while it still runs, or shows a live
 one prints the same one line, `🛎️ No doorbell: nothing will wake you when … stops (why) …`, with the exact background
@@ -366,76 +366,78 @@ def identify_caller(label: str, env: dict | None = None, *, runtime: str | None 
 
 # ------------------------------------------------------------------------------------ the registry
 
-def _path(target: str) -> Path:
-    return state_dir() / (re.sub(r"[^A-Za-z0-9_.-]", "_", target) + ".json")
+def _store():
+    """This process's engine store: a doorbell's rows live in sb_watches now (P4), never a JSON file."""
+    from engine.store import Store
+    return Store.open()
 
 
-def _load(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+def _rows(store, target: str) -> list[dict]:
+    """Every sb_watches row for this target, its JSON body spread in (watches.view)."""
+    from engine.switchboard import watches as W
+    W.ensure(store)
+    return [W.view(r) for r in store.read("SELECT * FROM sb_watches WHERE target=? ORDER BY opened_at, id", (target,))]
 
 
-def _save(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(f".tmp{os.getpid()}")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, path)                          # readers outside the lock always see a whole file
-
-
-class _Locked:
-    def __init__(self, target: str):
-        self.path = _path(target)
-
-    def __enter__(self) -> Path:
-        import fcntl
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(str(self.path.with_suffix(".lock")), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self.path
-
-    def __exit__(self, *exc) -> None:
-        os.close(self.fd)                          # closing releases the flock
-
-
-def _sweep(now: float) -> None:
-    """Remove other targets' files untouched for CLAIM_TTL_S with no live waiter (best effort)."""
-    for f in state_dir().glob("*.json"):
-        try:
-            if now - f.stat().st_mtime > CLAIM_TTL_S and not any(alive(w) for w in _load(f).get("waiters") or []):
-                f.unlink()
-                f.with_suffix(".lock").unlink(missing_ok=True)
-        except OSError:
-            pass
+def _doorbells(rows: list[dict]) -> list[dict]:
+    return [w for w in rows if w.get("doorbell")]
 
 
 @dataclass
 class Bell:
-    """One Manager waiter's registration. `refused` holds the lines to print when it may not arm."""
+    """One Manager waiter's sb_watches row. `refused` holds the lines to print when it may not arm."""
     target: str
     me: dict
     lines: list
     refused: bool = False
+    row_id: int | None = None
+
+    def _mine(self, rows: list[dict]) -> dict | None:
+        """This bell's own row: its recorded id, else the one carrying this process's identity."""
+        found = next((w for w in rows if int(w.get("id") or 0) == int(self.row_id or -1)), None)
+        if found is not None:
+            return found
+        return next((w for w in _doorbells(rows)
+                     if w.get("conversation") == self.me.get("conversation")
+                     and float(w.get("started") or 0) == float(self.me.get("started") or 0)
+                     and int(w.get("pid") or 0) == int(self.me.get("pid") or 0)), None)
 
     def handed_over(self) -> str | None:
-        """The handed-over line when a newer Manager has closed this waiter; checked on every poll lap."""
-        for h in _load(_path(self.target)).get("handovers") or []:
-            if h.get("pid") == self.me["pid"] and h.get("pid_start") == self.me["pid_start"]:
-                return handed_line(self.target, h.get("to_label"), h.get("to_conversation"), h.get("at"))
+        """The handed-over line when a newer Manager closed this waiter; checked on every poll lap."""
+        try:
+            with _store() as store:
+                rows = _rows(store, self.target)
+        except Exception:  # noqa: BLE001 — an unread store never invents a handover
+            return None
+        mine = self._mine(rows)
+        if mine is not None:
+            handed = mine.get("handed_over") or {}
+            if handed:
+                return handed_line(self.target, handed.get("to_label"), handed.get("to_conversation"), handed.get("at"))
+            if mine.get("state") == "closed":
+                return None
+        # Superseded by a newer live waiter for the same target (even if our own row was pruned).
+        newer = [w for w in _doorbells(rows) if w.get("state") in ("open", "rang")
+                 and float(w.get("started") or 0) > float(self.me.get("started") or 0)]
+        if newer:
+            top = max(newer, key=lambda w: float(w.get("started") or 0))
+            return handed_line(self.target, top.get("label"), top.get("conversation"),
+                               top.get("armed_at") or top.get("opened_at"))
         return None
 
     def disarm(self) -> None:
         if self.refused:
             return
         try:
-            with _Locked(self.target) as path:
-                data = _load(path)
-                mine = lambda e: e.get("pid") == self.me["pid"] and e.get("pid_start") == self.me["pid_start"]  # noqa: E731
-                data["waiters"] = [w for w in data.get("waiters") or [] if not mine(w)]
-                data["handovers"] = [h for h in data.get("handovers") or [] if not mine(h)]
-                _save(path, data)
-        except OSError:
+            from engine.switchboard import watches as W
+            with _store() as store:
+                if self.row_id is not None:
+                    W.update(store, int(self.row_id), state="closed", closed_at=time.time())
+                    return
+                mine = self._mine(_rows(store, self.target))
+                if mine is not None:
+                    W.update(store, mine["id"], state="closed", closed_at=time.time())
+        except Exception:  # noqa: BLE001 — a bell that cannot disarm leaves its row to housekeeping
             pass
 
 
@@ -449,43 +451,57 @@ def handed_line(target: str, to_label: str | None, to_conversation: str | None, 
 #   id=oc-doorbell@arm,
 #   slice_labels=opc-claude-seats,opc-data-map,
 #   kind=ast,
-#   comment=Register one Manager waiter under the flock or record its handover to a newer claim unless force or keep-others applies; otherwise hand over earlier waiters and take the claim. Raw waits retain code 9 while the Manager CLI reports the handover cleanly with exit 0.,
+#   comment=Register one Manager waiter as an sb_watches row (P4: zero registry JSON): a newer Manager's live doorbell row refuses an earlier claim unless force or keep-others applies, otherwise earlier waiters are closed with a recorded handed_over; the caller's own row is reused or opened under the engine store. Raw waits retain code 9 while the Manager CLI reports the handover cleanly with exit 0.,
 # ]
 def arm(target: str, caller: Caller, *, keep_others: bool = False, force: bool = False, now: float | None = None,
         pid: int | None = None) -> Bell:
     now = time.time() if now is None else now
     pid = os.getpid() if pid is None else pid
     me = {"pid": pid, "pid_start": proc_start(pid), "boot_id": _boot_id(), **asdict(caller), "armed_at": now}
-    with _Locked(target) as path:
-        data = _load(path) or {"target": target}
-        waiters = [w for w in data.get("waiters") or [] if alive(w)]
-        handovers = [h for h in data.get("handovers") or [] if alive(h)]
-        claim = data.get("claim") or {}
-        newer = (claim.get("conversation") not in (None, caller.conversation)
+    from engine.switchboard import watches as W
+    with _store() as store:
+        for w in _doorbells(_rows(store, target)):
+            if w.get("state") != "closed" and not alive(w):
+                W.update(store, w["id"], state="closed", closed_at=now)   # a dead waiter leaves no live claim
+        waiters = [w for w in _doorbells(_rows(store, target)) if w.get("state") in ("open", "rang") and alive(w)]
+        claim = max(waiters, key=lambda w: float(w.get("started") or 0), default=None)
+        newer = (claim is not None and claim.get("conversation") not in (None, caller.conversation)
                  and float(claim.get("started") or 0) > caller.started)
         if newer and not force and not claim.get("keep_others"):
-            data.update(waiters=waiters, handovers=handovers)
-            _save(path, data)
             return Bell(target, me, [handed_line(target, claim.get("label"), claim.get("conversation"),
-                                                 claim.get("claimed_at"))
+                                                 claim.get("armed_at") or claim.get("opened_at"))
                                      + " (--force arms it here anyway)"], refused=True)
         lines, closed = [], {}
         if not keep_others:
             for w in waiters:
                 if w.get("conversation") != caller.conversation and float(w.get("started") or 0) < caller.started:
-                    handovers.append({"pid": w["pid"], "pid_start": w.get("pid_start"),
-                                      "boot_id": w.get("boot_id"),
-                                      "conversation": w.get("conversation"), "label": w.get("label"),
-                                      "to_conversation": caller.conversation, "to_label": caller.label, "at": now})
-                    closed.setdefault(w.get("conversation"), (w.get("label"), []))[1].append(w["pid"])
-            waiters = [w for w in waiters if w.get("conversation") not in closed]
+                    W.update(store, w["id"], state="closed", closed_at=now,
+                             handed_over={"to_conversation": caller.conversation, "to_label": caller.label, "at": now})
+                    closed.setdefault(w.get("conversation"), (w.get("label"), []))[1].append(w.get("pid"))
         for conv, (label, pids) in closed.items():
             lines.append(f"🔔 closed {label} ({str(conv)[:11]}…)'s doorbell on {target} (pid "
                          f"{', '.join(map(str, pids))}): it rings here now; that conversation wakes once, told it was "
                          "handed over (--keep-others leaves earlier Managers' doorbells running)")
-        if not newer:
-            data["claim"] = {**asdict(caller), "claimed_at": now, "keep_others": bool(keep_others)}
-        data.update(waiters=waiters + [me], handovers=handovers)
-        _save(path, data)
-    _sweep(now)
-    return Bell(target, me, lines)
+        key = f"doorbell:{target}:{caller.conversation}:{pid}"
+        body = {"doorbell": True, "pid": pid, "pid_start": me.get("pid_start"), "boot_id": me.get("boot_id"),
+                "conversation": caller.conversation, "started": caller.started, "label": caller.label,
+                "keep_others": bool(keep_others), "armed_at": now}
+        existing = next((w for w in waiters if w.get("conversation") == caller.conversation
+                         and int(w.get("pid") or 0) == int(pid)), None)
+        if existing is None:
+            existing = next((w for w in _rows(store, target) if w.get("key") == key and w.get("state") != "closed"),
+                            None)
+        if existing is not None:
+            row = W.update(store, existing["id"], target=target, program=None,
+                           owner=f"session:{caller.conversation}", opened_by=caller.label, opened_at=now, state="open",
+                           **body)
+        else:
+            with store.write("sb") as tx:
+                rid = tx.execute(
+                    "INSERT INTO sb_watches(key, program, target, socket, owner, grp, opened_by, opened_at, state, "
+                    "closed_at, facts, mark, body, rule, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (key, None, target, None, f"session:{caller.conversation}", None, caller.label, now, "open",
+                     None, None, None, json.dumps(body, ensure_ascii=False, sort_keys=True), "doorbell", "mirror")
+                ).lastrowid
+                row = W.view(tx.execute("SELECT * FROM sb_watches WHERE id=?", (rid,)).fetchone())
+    return Bell(target, me, lines, row_id=int(row["id"]))

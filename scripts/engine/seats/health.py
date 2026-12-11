@@ -228,16 +228,18 @@ def coverage_step(seats, *, now: float, role: str = COVERAGE_ROLE, holder_live=N
     primary = seats.holder("primary")
     if not row["owed"] or row["acknowledged_by"] or primary is None or primary.session in row["told"]:
         return did
-    from .handover import STANDING_SENDER
+    mail = _live_mail(seats)   # W2-B WO-5: pre-cutover the revision stays owed (told '{}') and no Mail row is written
+    if mail is None:
+        return did
     text = notice(row, reading)
-    receipt = seats.door.send(primary.session, text, key=f"{role}:coverage:{row['revision']}:{primary.session}",
-                              label=STANDING_SENDER, when="now")
-    if receipt.state == "refused":
-        return f"{did + '; ' if did else ''}its notice to {primary.title} waits: {receipt.detail[:100]}"
-    told = {**row["told"], primary.session: receipt.state}
+    message = mail.send(key=f"{role}:coverage:{row['revision']}:{primary.session}", kind="notice",
+                        when="now", sender="engine", recipient="role:primary", body=text,
+                        authority="system", sender_actor="engine", sender_class="system",
+                        author_kind="system_notice", wake_landed=False)
+    told = {**row["told"], primary.session: message["state"]}
     with store.write("seats") as tx:
         tx.execute("UPDATE seats_coverage SET told=? WHERE role=?", (json.dumps(told, sort_keys=True), role))
-    return f"{did + '; ' if did else ''}coverage notice {row['revision']} → {primary.title} ({receipt.state})"
+    return f"{did + '; ' if did else ''}coverage notice {row['revision']} → {primary.title} ({message['state']})"
 
 
 def notice(row: dict, reading: Health) -> str:
@@ -283,3 +285,24 @@ def acknowledge(seats, revision: int, *, session: str, now: float | None = None,
         tx.execute("UPDATE seats_coverage SET acknowledged_by=?, acknowledged_at=?, owed=0 WHERE role=?",
                    (session, at, role))
     return {"acknowledged": True, "revision": revision, "reason": "recorded"}
+
+
+def _mail(seats):
+    """The injected Mail every migrated Seats sender uses; never an import of the mailbox in this package."""
+    mail = getattr(seats, "mail", None)
+    if mail is None:
+        raise RuntimeError("Seats.mail is not wired")
+    return mail
+
+
+def _live_mail(seats):
+    """That Mail once ``require_live()`` has passed, else ``None`` pre-cutover (``MailNotLive``, recognised by type
+    name so this package never imports ``engine.msg``): the coverage step then sends nothing and leaves it owed."""
+    mail = _mail(seats)
+    try:
+        mail.require_live()
+    except Exception as error:  # noqa: BLE001 — the one fail-closed case is MailNotLive; anything else re-raises
+        if type(error).__name__ == "MailNotLive":
+            return None
+        raise
+    return mail
