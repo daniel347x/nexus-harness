@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import secrets
+import sqlite3
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -253,6 +254,28 @@ def _delivery_text(delivery: Mapping[str, Any], ruling_id: str) -> str:
     return text(ruling_id) if callable(text) else text
 
 
+def _attempt_receipt(attempt: Mapping[str, Any] | None) -> str | None:
+    """Extract readable receipt text from a latest msg_attempts row's evidence column, or None when absent."""
+    if not attempt:
+        return None
+    raw = attempt.get("evidence")
+    if raw is None:
+        return None
+    text = str(raw)
+    if not text.strip():
+        return None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(parsed, Mapping):
+        for key in ("receipt_text", "receipt"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return text
+
+
 # @beacon[
 #   id=engine-desk@ruling_to_dict,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
@@ -328,7 +351,7 @@ def ruling_to_dict(row, bodies, notes, evidence, fates, delivery) -> dict:
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,
 #   kind=ast,
-#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id, so no ruling exists without its message and no message without its ruling; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
+#   comment=One Desk facade over module desk in the shared store: indexed parent reads and batched hydration inside one read_snapshot that also projects each ruling's Mail delivery — its one msg_messages row and that message's latest msg_attempts receipt — into sent.to/label/at/state/receipt, with zero SQL against any retired delivery table; durable offer transfer before atomic issuance or finish; existing-item retries before gates; caller-attested fate precedence and three-kind delivery supersession linearized against Door intent. A delivering ruling or a card notice requires a live Mail authority before any write and then commits its Desk rows and its one outbox message in a single (desk, msg) transaction, composed with the allocated ruling id, so no ruling exists without its message and no message without its ruling, and a caller voice label the run did not name is kept in the ruling's own sent metadata; run-state updates can be held monotonic to their current state; all-card reads exclude wiped cards. Finish is idempotent for an already-finished run (no offer check, gate or run rewrite) and its notice is idempotent by Mail key, never a second row. Appends nonce-chained sequence witnesses for source changes, never for passive reconciliation and never prunes them. Current live Desk commands remain untouched until D-4.,
 # ]
 class Desk:
     """Normalized Desk state. Reads return legacy ruling dictionaries; raw delivery rows retain SQL column names."""
@@ -386,7 +409,12 @@ class Desk:
             raise CutoverNotLive("Desk protocol 1 is not live (temporary failure, exit 75)")
 
     def _hydrate(self, snap, rows) -> list[dict]:
-        """All child PK lookups share the parent's snapshot; fixed-size IN batches avoid SQLite variable limits."""
+        """All child PK lookups share the parent's snapshot; fixed-size IN batches avoid SQLite variable limits.
+
+        Each ruling's Mail delivery is read in that same snapshot: its one ``msg_messages`` row by
+        ``message_key(delivery_key)`` and that message's latest ``msg_attempts`` row, projected into ``sent`` by
+        ``ruling_to_dict``. A store that never admitted the mailbox tables simply yields no delivery (and keeps the
+        five-field ``sent``); a ruling with no ``delivery_key`` never looks."""
         out = []
         for start in range(0, len(rows), 200):
             page = rows[start:start + 200]
@@ -399,12 +427,57 @@ class Desk:
                 for row in snap.read(f"SELECT * FROM {table} WHERE ruling_id IN ({marks}) ORDER BY {order}", ids):
                     grouped[row["ruling_id"]].append(dict(row))
                 children[table] = grouped
+            dkeys = list(dict.fromkeys(message_key(r["delivery_key"]) for r in page if r["delivery_key"]))
+            msg_by_key: dict[str, dict] = {}
+            attempt_by_msg: dict[int, dict] = {}
+            if dkeys:
+                m_marks = ",".join("?" for _ in dkeys)
+                try:
+                    m_rows = snap.read(f"SELECT * FROM msg_messages WHERE key IN ({m_marks})", dkeys)
+                except sqlite3.OperationalError:   # the mailbox tables are not there yet: the ruling stands alone
+                    m_rows = []
+                msg_by_key = {str(m["key"]): dict(m) for m in m_rows}
+                mids = [int(m["id"]) for m in m_rows]
+                if mids:
+                    a_marks = ",".join("?" for _ in mids)
+                    try:
+                        a_rows = snap.read(
+                            f"SELECT * FROM msg_attempts WHERE message IN ({a_marks}) ORDER BY message, n DESC",
+                            mids)
+                    except sqlite3.OperationalError:
+                        a_rows = []
+                    for a in a_rows:
+                        mid = int(a["message"])
+                        if mid not in attempt_by_msg:
+                            attempt_by_msg[mid] = dict(a)
             for row in page:
                 rid = row["ruling_id"]
                 body = children["desk_ruling_bodies"][rid]
-                result = ruling_to_dict(row, body[0] if body else None, children["desk_ruling_notes"][rid],
+                body_row = body[0] if body else None
+                delivery = None
+                if row["delivery_key"]:
+                    msg = msg_by_key.get(message_key(row["delivery_key"]))
+                    if msg is not None:
+                        attempt = attempt_by_msg.get(int(msg["id"]))
+                        extra = _load(body_row.get("extra_json"), {}) if body_row else {}
+                        extra_sent = (extra.get("sent") if isinstance(extra, dict)
+                                      and isinstance(extra.get("sent"), dict) else {})
+                        label = (extra_sent.get("label") if extra_sent.get("label") is not None
+                                 else row["desk_label"])
+                        receipt_text = _attempt_receipt(attempt)
+                        if receipt_text is None:
+                            receipt_text = extra_sent.get("receipt")
+                        settled_s = (msg["settled_at"] if msg["settled_at"] is not None
+                                     else msg["delivered_at"])
+                        delivery = {"state": row["delivery_state"],
+                                    "target_address": msg["recipient"] or msg["delivered_to"],
+                                    "voice_label": label,
+                                    "settled_at_ms": (round(float(settled_s) * 1000)
+                                                      if settled_s is not None else None),
+                                    "receipt_text": receipt_text}
+                result = ruling_to_dict(row, body_row, children["desk_ruling_notes"][rid],
                                         children["desk_ruling_evidence"][rid], children["desk_ruling_fates"][rid],
-                                        None)
+                                        delivery)
                 out.append(result)
         return out
 
@@ -640,12 +713,20 @@ class Desk:
             item_meta = _load(item["item_payload_json"], {})
             canonical_item = {"ref": item_ref, "inbox_n": item["inbox_n"], "program": item["program_ap"],
                               "from": item["sender"], "asked_at": item_meta.get("at")}
+            extra = {k: v for k, v in p.items() if k not in known}
+            if kind is not None and delivery is not None and delivery.get("voice_label") is not None:
+                if delivery["voice_label"] != run["desk_label"]:
+                    # A caller-composed voice label the run did not name is the delivery's own truth; keep it for the
+                    # history projection without touching the caller's payload.
+                    sent_extra = dict(extra.get("sent") or {}) if isinstance(extra.get("sent"), dict) else {}
+                    sent_extra.setdefault("label", delivery["voice_label"])
+                    extra["sent"] = sent_extra
             _insert(tx, "desk_ruling_bodies", dict(ruling_id=rid, title=p.get("title"), question=p.get("question"),
                 ruling_text=p.get("ruling"), recommend=p.get("recommend"), waiting_json=_json(p.get("waiting", {})),
                 gate1_json=_json(p.get("gate1", {})), grill_json=_json(p.get("grill", {})),
                 see_also_json=_json(p.get("see_also", [])),
                 item_meta_json=_json(p["item"] if isinstance(p.get("item"), dict) else canonical_item),
-                extra_json=_json({k: v for k, v in p.items() if k not in known})))
+                extra_json=_json(extra)))
             for index, note in enumerate(p.get("notes", []), 1):
                 _insert(tx, "desk_ruling_notes", dict(ruling_id=rid, note_n=note.get("n", index),
                     basis=note["basis"], load_bearing=int(note.get("load_bearing", False)),

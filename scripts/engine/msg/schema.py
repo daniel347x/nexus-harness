@@ -2,7 +2,11 @@
 
 Every hot predicate is a column or a partial index here; no SQL JSON extraction is used anywhere in the mailbox.
 ``Mail.ensure(store)`` applies these additive steps as module ``"msg"``; a store that already holds them is left as
-it is, and a store that holds only earlier steps gains the later ones without losing a row.
+it is, and a store that holds only earlier steps gains the later ones without losing a row. Both v2 lineages upgrade
+cleanly: a ``27e744d4`` store applied the ``msg_counters`` step in step 2's slot and is left without
+``msg_attempts.message_version``, so ``Mail.ensure`` runs ``MESSAGE_VERSION_ALTER_SQL`` only when its own guarded
+``PRAGMA table_info`` proves the column absent — no ``duplicate column name`` on a ``1e3890ce`` store, no overwritten
+counter on either.
 """
 from __future__ import annotations
 
@@ -10,6 +14,10 @@ from __future__ import annotations
 # never overwrite them once W2-C has written them.
 CUTOVER_COUNTER_KEYS: frozenset[str] = frozenset({"cutover_state", "cutover_phase", "cutover_run_id",
                                                   "cutover_flipped_at", "cutover_census_sha256"})
+
+# The one additive column a v2 lineage may still be missing (W2-A Chain 1, WO-5): the schema step and Mail.ensure's
+# guarded heal execute exactly these bytes, so the two can never drift.
+MESSAGE_VERSION_ALTER_SQL = "ALTER TABLE msg_attempts ADD COLUMN message_version INTEGER;"
 
 MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -150,8 +158,9 @@ MSG_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
         # 5 · the exact msg_messages.version a worker took into custody, so the accepted write mark can refuse a row
         # that was touched (answered, withdrawn, resolved) between custody and its native input. Nullable: an attempt
-        # recorded before this step carries NULL and is verified on its state and answer flag alone.
-        """ALTER TABLE msg_attempts ADD COLUMN message_version INTEGER;""",
+        # recorded before this step carries NULL and is verified on its state and answer flag alone. One string, shared
+        # with Mail.ensure's guarded heal, so the step and the heal can never disagree.
+        MESSAGE_VERSION_ALTER_SQL,
     ),
     (
         # 6 · the Mail authority's cutover counter (W2-B §4.1): seeded pre-cutover; only W2-C flips it live
