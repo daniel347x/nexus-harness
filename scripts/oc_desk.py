@@ -1600,7 +1600,7 @@ def _proxy_round_from_rows(path, rows, desk) -> dict:
 def cmd_ask_proxy(args, cfg, *, caller_details=None, start_seat=None, follow_up=None, wait=None,
                   db=None, live_turns=None, desk=None):
     from engine.desk.store import DeskProxyInFlight
-    import proc_witness
+    from proc_witness import proc_witness
     with _open_live_desk(cfg, read_only=False, desk=desk) as d:
         if reason := caller_allowed(args.run, caller_details=caller_details):
             print("REFUSED: " + reason)
