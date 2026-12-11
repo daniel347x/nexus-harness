@@ -19,7 +19,7 @@ address with its own regex.
 |---|---|---|
 | `scripts/anchor_ids.py` | Workflowy / Anchor Point handles | `HANDLE_KINDS` (`ap`, `uuid`, `uuid8`), `Handle`, `parse_handle`, `try_parse_handle`, `ap_core`, `find_ap_citations`, `own_ap`, `grammar_descriptor` |
 | `scripts/session_ids.py` | runtime session and execution ids (`cc-`, `agy-`, `ses_`) | `BACKENDS`, `SessionRef`, `parse_session_id` (a bare UUID is refused), host-ingress-only `prefix_claude_host_uuid`, `parse_agy_id`, `parse_agy_prefix`, `parse_input_id`, `backend_of`, `grammar_descriptor` |
-| `scripts/engine/seats/address.py` | the eight logical addresses (`program`, `socket`, `role`, `manager`, `dan`, `session`, `turn`, `view`) | `AddressKind`, `Address`, `parse_address`, `format_address`, `RESOLVE_REASON_CODES`, `Resolved.reason_code`, `resolve` |
+| `scripts/engine/seats/address.py` | the eight logical addresses (`program`, `socket`, `role`, `manager`, `dan`, `session`, `turn`, `view`) | `AddressKind`, `Address`, `parse_address`, `format_address`, `grammar_descriptor`, `RESOLVE_REASON_CODES`, `Resolved.reason_code`, `resolve` |
 | `scripts/manager_session_ids.py` | Manager-Session ids (`Manager-Session-390-b`) | `ManagerSessionId`, `parse_manager_session`, `extract_from_dock_name`, `import_historical_title`, `grammar_descriptor` |
 | `scripts/memory/ids.py` | Desk / Memory ids (`DR`, `CLM`, `DK`, `CW`) | `MEMORY_ID_KINDS`, `parse_id`, `find_ids`, `format_id`, `format_run_id`, calendar-day validation, unbounded `\d{3,}` suffixes, `grammar_descriptor` |
 
@@ -309,7 +309,7 @@ Sources: `scripts/anchor_ids.py:HANDLE_KINDS,Handle,parse_handle,try_parse_handl
 `scripts/session_ids.py:BACKENDS,SessionRef,parse_session_id,prefix_claude_host_uuid,parse_agy_id,parse_agy_prefix,parse_input_id,backend_of,grammar_descriptor`;
 `scripts/manager_session_ids.py:ManagerSessionId,parse_manager_session,extract_from_dock_name,import_historical_title,grammar_descriptor`;
 `scripts/memory/ids.py:MEMORY_ID_KINDS,parse_id,find_ids,format_id,format_run_id,grammar_descriptor`;
-`scripts/engine/seats/address.py:AddressKind,Address,parse_address,format_address,RESOLVE_REASON_CODES,resolve`;
+`scripts/engine/seats/address.py:AddressKind,Address,parse_address,format_address,grammar_descriptor,RESOLVE_REASON_CODES,resolve`;
 `scripts/engine/msg/vocab.py:parse_recipient`; `scripts/engine/mark/addresses.py:validate_subject`;
 `scripts/engine/room.py`; `scripts/engine/meta/__init__.py`; `scripts/oc_meta.py`;
 `scripts/claude_headless/observer_recovery.py`; `scripts/claude_headless/conductor_notice.py`;

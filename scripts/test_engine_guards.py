@@ -2447,11 +2447,9 @@ def test_w2c_engine_systemd_units_and_tripwire_coverage(tmp_path):
 H19_AP_MIGRATED = (
     "scripts/engine/seats/address.py", "scripts/engine/msg/vocab.py", "scripts/engine/meta/__init__.py",
     "scripts/oc_stamp.py", "scripts/session_kinds.py", "scripts/usage_db_sources.py", "scripts/oc_managers.py",
+    "scripts/memory/edges.py",
 )
 H19_AP_REGEX = re.compile(r"ap:\(?\[(?:A-Za-z0-9|A-Z0-9|a-zA-Z0-9)")
-# oc_common.py:742's _SUB_PAGE_RE reads a whole page-name grammar (an optional leading [ap:CORE], the state word and
-# the session number) and predates H19 in a file H19 does not own; it is not a standalone AP parser.
-H19_AP_REGEX_EXEMPT = {"scripts/oc_common.py": ("_SUB_PAGE_RE",)}
 H19_SESSION_MIGRATED = (
     "scripts/engine/seats/address.py", "scripts/engine/seats/tenures.py", "scripts/engine/msg/vocab.py",
     "scripts/engine/mark/addresses.py", "scripts/engine/meta/closes.py", "scripts/engine/room.py",
@@ -2460,10 +2458,12 @@ H19_SESSION_MIGRATED = (
 )
 H19_SESSION_TOKENS = ("cc-", "agy-", "ses_")
 H19_UUID_SHAPE = re.compile(r"\{8\}-.*\{4\}-.*\{12\}")
-H19_MANAGER_SESSION_MIGRATED = ("scripts/oc_common.py", "scripts/oc_managers.py", "scripts/engine/seats/batch.py")
+H19_MANAGER_SESSION_MIGRATED = (
+    "scripts/oc_common.py", "scripts/oc_managers.py", "scripts/engine/seats/batch.py", "scripts/memory/edges.py",
+)
 H19_MEMORY_ID_MIGRATED = (
     "scripts/oc_desk.py", "scripts/engine/desk/store.py", "scripts/memory/labels.py", "scripts/memory/claims.py",
-    "transcription-pane/desk_history.py",
+    "scripts/memory/edges.py", "scripts/memory/formats.py", "transcription-pane/desk_history.py",
 )
 H19_MEMORY_ID_TOKEN = re.compile(r"(?:DR|CLM|DK|CW)-")
 H19_MEMORY_FIXED3_SCOPE = (
@@ -2474,8 +2474,53 @@ H19_MEMORY_FIXED3 = re.compile(r"(?:DR|CLM|DK|CW).*\\d\{3\}(?!,)")
 H19_RETIRED_REGEX_NAMES = ("AP_RE", "CLAIM_ID_RE", "RULING_ID_RE", "_SESSION_DOCK_RE", "_SESSION_ID_RE", "_REASON")
 
 
-def _h19_regex_literals(tree):
-    """(node, source) for every literal regex passed to ``re``/``_re``'s compile, search, match, fullmatch or find*."""
+# Pattern-named module constants are regexes in every way that matters to this guard even when they are never passed
+# to ``re`` directly (an interpolated f-string can carry the identity grammar through one). The retired names stay
+# covered too, so a re-introduced ``STAMP``/``_SESSION`` is seen whatever its width.
+_H19_PATTERN_CONSTANT_NAMES = frozenset({"STAMP", "MENTION", "UUID_RE", "SID_RE", "_SID", "_SESSION", "_TURN"})
+
+
+def _h19_pattern_constant(name: str) -> bool:
+    """Whether a module-level constant name declares a regex (``*_RE``, ``*_REGEX``, ``*_PATTERN`` or a known one)."""
+    return (name.endswith(("_RE", "_REGEX", "_PATTERN")) or name in _H19_PATTERN_CONSTANT_NAMES
+            or name in H19_RETIRED_REGEX_NAMES)
+
+
+def _h19_pattern_text(node, constants=None, seen=()):
+    """The literal text of a regex argument, resolving interpolated names from module-level pattern constants.
+
+    Covers a plain string, an f-string (``ast.JoinedStr``), a ``+`` concatenation and a named constant, so a grammar
+    split across ``UUID_RE`` -> ``SID_RE`` -> ``_SESSION`` is inspected as the one pattern it spells."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+            elif isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name):
+                parts.append(_h19_pattern_text(value.value, constants, seen))
+            else:
+                parts.append("\x00")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _h19_pattern_text(node.left, constants, seen) + _h19_pattern_text(node.right, constants, seen)
+    if isinstance(node, ast.Name) and constants:
+        if node.id in seen:
+            return ""
+        value = constants.get(node.id)
+        return "" if value is None else _h19_pattern_text(value, constants, (*seen, node.id))
+    return ""
+
+
+def _h19_pattern_constants(tree) -> dict:
+    """Module-level pattern constant name -> its value node (only pattern-named constants)."""
+    return {name: node.value for node, name in _h19_module_assignments(tree) if _h19_pattern_constant(name)}
+
+
+def _h19_regex_literals(tree, constants=None):
+    """(node, pattern text) for every regex passed to ``re``/``_re``'s compile, search, match, fullmatch or find*."""
+    constants = _h19_pattern_constants(tree) if constants is None else constants
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
@@ -2485,8 +2530,9 @@ def _h19_regex_literals(tree):
         if not (isinstance(receiver, ast.Name) and receiver.id in ("re", "_re")):
             continue
         arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "pattern"), None)
-        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-            yield arg, arg.value
+        pattern = _h19_pattern_text(arg, constants)
+        if pattern:
+            yield arg, pattern
 
 
 def _h19_module_assignment_owner(tree) -> dict[int, str]:
@@ -2518,7 +2564,10 @@ def _h19_module_assignments(tree):
 
 def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
     """Every local AP, session, Manager-Session or Desk/Memory id regex (or retired regex constant) left in an
-    H19-migrated file: each family's one codec is the only parser (C23)."""
+    H19-migrated file: each family's one codec is the only parser (C23).
+
+    A pattern is inspected whether it is a plain literal, an interpolated f-string, a ``+`` concatenation, or a
+    module-level pattern constant another pattern interpolates (``UUID_RE`` -> ``SID_RE`` -> ``_SESSION``)."""
     findings: list[str] = []
     seen: set[str] = set()
 
@@ -2528,6 +2577,24 @@ def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
             seen.add(entry)
             findings.append(entry)
 
+    def inspect(rel: str, line: int, pattern: str, owner: str | None = None) -> None:
+        if rel in H19_AP_MIGRATED and H19_AP_REGEX.search(pattern):
+            add(rel, line, "local AP id regex")
+        if rel == "scripts/oc_common.py" and "\\[ap:" in pattern:
+            add(rel, line, "local bracketed AP regex")
+        if rel in H19_SESSION_MIGRATED:
+            if any(token in pattern for token in H19_SESSION_TOKENS) or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local session id regex")
+        if rel == "scripts/oc_agy.py" and owner in ("exact_id", "resolve_id"):
+            if "agy-" in pattern or H19_UUID_SHAPE.search(pattern):
+                add(rel, line, "local agy id regex")
+        if rel in H19_MANAGER_SESSION_MIGRATED and "Manager-Session" in pattern:
+            add(rel, line, "local Manager-Session id regex")
+        if rel in H19_MEMORY_ID_MIGRATED and H19_MEMORY_ID_TOKEN.search(pattern):
+            add(rel, line, "local Desk/Memory id regex")
+        if rel in H19_MEMORY_FIXED3_SCOPE and H19_MEMORY_FIXED3.search(pattern):
+            add(rel, line, "fixed-width Desk/Memory id regex")
+
     files = sorted({*H19_AP_MIGRATED, *H19_SESSION_MIGRATED, *H19_MANAGER_SESSION_MIGRATED,
                     *H19_MEMORY_ID_MIGRATED, *H19_MEMORY_FIXED3_SCOPE, "scripts/oc_agy.py", "scripts/oc_common.py"})
     for rel in files:
@@ -2536,6 +2603,7 @@ def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         owners = _w2c_owners(tree)
+        constants = _h19_pattern_constants(tree)
         retired = set()
         if rel in H19_AP_MIGRATED or rel == "scripts/oc_common.py":
             retired.add("AP_RE")
@@ -2546,26 +2614,12 @@ def h19_migrated_id_regex_findings(repo: Path) -> list[str]:
         for node, name in _h19_module_assignments(tree):
             if name in retired and name in H19_RETIRED_REGEX_NAMES:
                 add(rel, node.lineno, f"retired regex constant {name}")
-        constants = _h19_module_assignment_owner(tree)
-        for argnode, pattern in _h19_regex_literals(tree):
-            line = argnode.lineno
-            if rel in H19_AP_MIGRATED and H19_AP_REGEX.search(pattern):
-                add(rel, line, "local AP id regex")
-            if rel == "scripts/oc_common.py" and "\\[ap:" in pattern:
-                if constants.get(id(argnode)) not in H19_AP_REGEX_EXEMPT.get(rel, ()):
-                    add(rel, line, "local bracketed AP regex")
-            if rel in H19_SESSION_MIGRATED:
-                if any(token in pattern for token in H19_SESSION_TOKENS) or H19_UUID_SHAPE.search(pattern):
-                    add(rel, line, "local session id regex")
-            if rel == "scripts/oc_agy.py" and owners.get(id(argnode)) in ("exact_id", "resolve_id"):
-                if "agy-" in pattern or H19_UUID_SHAPE.search(pattern):
-                    add(rel, line, "local agy id regex")
-            if rel in H19_MANAGER_SESSION_MIGRATED and "Manager-Session" in pattern:
-                add(rel, line, "local Manager-Session id regex")
-            if rel in H19_MEMORY_ID_MIGRATED and H19_MEMORY_ID_TOKEN.search(pattern):
-                add(rel, line, "local Desk/Memory id regex")
-            if rel in H19_MEMORY_FIXED3_SCOPE and H19_MEMORY_FIXED3.search(pattern):
-                add(rel, line, "fixed-width Desk/Memory id regex")
+            if _h19_pattern_constant(name):
+                pattern = _h19_pattern_text(node.value, constants, (name,))
+                if pattern:
+                    inspect(rel, node.lineno, pattern, owners.get(id(node)))
+        for argnode, pattern in _h19_regex_literals(tree, constants):
+            inspect(rel, argnode.lineno, pattern, owners.get(id(argnode)))
     return sorted(findings)
 
 
@@ -2574,6 +2628,7 @@ def test_h19_c23_no_local_id_regexes_in_migrated_files(tmp_path):
     repository as it is has none."""
     scripts = tmp_path / "scripts"
     (scripts / "engine" / "seats").mkdir(parents=True)
+    (scripts / "engine" / "mark").mkdir(parents=True)
     (scripts / "memory").mkdir(parents=True)
     (scripts / "oc_stamp.py").write_text("import re\n_AP = re.compile(r'\\[ap:([A-Za-z0-9]{3,})\\]')\n")
     (scripts / "oc_binding.py").write_text("import re\n_SID = re.compile(r'cc-[0-9a-f-]{36}')\n")
@@ -2581,7 +2636,16 @@ def test_h19_c23_no_local_id_regexes_in_migrated_files(tmp_path):
         "import re\n_DOCK = re.compile(r'Manager-Session-(\\d{3})')\n")
     (scripts / "oc_desk.py").write_text("import re\n_RULING = re.compile(r'\\bDR-\\d{8}')\n")
     (scripts / "memory" / "edges.py").write_text("import re\n_STAMP = re.compile(r'DR-\\d{8}-\\d{3}')\n")
-    assert len(h19_migrated_id_regex_findings(tmp_path)) == 5      # one violation planted per id family
+    # The interpolated chain that shipped at the base: UUID_RE -> SID_RE -> _SESSION, never a plain literal.
+    (scripts / "engine" / "mark" / "addresses.py").write_text(
+        "import re\n"
+        "UUID_RE = r\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\"\n"
+        "SID_RE = rf\"cc-{UUID_RE}\"\n"
+        "_SESSION = re.compile(rf\"^session:({SID_RE})$\")\n")
+    findings = h19_migrated_id_regex_findings(tmp_path)
+    for rel in ("oc_stamp.py", "oc_binding.py", "engine/seats/batch.py", "oc_desk.py", "memory/edges.py",
+                "engine/mark/addresses.py"):
+        assert any(rel in row for row in findings), (rel, findings)   # one violation planted per id family/form
     assert h19_migrated_id_regex_findings(REPO) == []              # the repository as it is
 
 
@@ -2627,8 +2691,9 @@ def test_h19_c23_prefix_claude_host_uuid_restricted_to_claude_headless(tmp_path)
 
 
 H19_LIVE_LEGACY_NAMES = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
-H19_LIVE_SESSION_CARD_FUNCS = ("assess", "item", "phase_reason_codes", "phase_reasons", "_settlement_blockers",
-                               "_close_eligibility", "may_send", "may_close")
+# The two historical normalizers are the only functions allowed to name their own grammar. Every other function in
+# session_card.py, _item_row and card included, is a live path: the old fixed name list let a live helper through.
+H19_ARCHIVE_NORMALIZER_DEFS = frozenset({"normalize_legacy_reason", "normalize_legacy_item"})
 H19_LIVE_LEGACY_FILES = (
     "engine/meta/items.py", "engine/meta/closes.py", "engine/seats/watch.py", "engine/meta/__init__.py",
     "engine/room.py", "seat_turn.py", "claude_headless/host.py", "claude_headless/antigravity.py",
@@ -2653,16 +2718,20 @@ def _h19_names_legacy(node) -> bool:
 
 
 def h19_live_legacy_reason_normalizer_calls(scripts_dir: Path) -> list[str]:
-    """Every live ``normalize_legacy_reason``/``normalize_legacy_item`` call: forbidden inside ``session_card``'s
-    live assessment, item, close and Send functions and anywhere in the eight live meta/host files (C23)."""
+    """Every live ``normalize_legacy_reason``/``normalize_legacy_item`` reference: forbidden in any session_card.py
+    function except the two historical normalizers themselves, module level included, and anywhere in the eight live
+    meta/host files (C23)."""
     findings: list[str] = []
     card = scripts_dir / "session_card.py"
     if card.exists():
         tree = ast.parse(card.read_text(encoding="utf-8"))
         owners = _w2c_owners(tree)
         for node in ast.walk(tree):
-            if owners.get(id(node)) in H19_LIVE_SESSION_CARD_FUNCS and _h19_names_legacy(node):
-                findings.append(f"session_card.py:{node.lineno} legacy normalizer in {owners[id(node)]}")
+            owner = owners.get(id(node))
+            if owner in H19_ARCHIVE_NORMALIZER_DEFS:
+                continue
+            if _h19_names_legacy(node):
+                findings.append(f"session_card.py:{node.lineno} legacy normalizer in {owner or '<module>'}")
     for rel in H19_LIVE_LEGACY_FILES:
         path = scripts_dir / rel
         if not path.exists():
@@ -2679,12 +2748,17 @@ def test_h19_c23_no_legacy_reason_normalizers_on_live_paths(tmp_path):
     scripts = tmp_path / "scripts"
     (scripts / "engine" / "meta").mkdir(parents=True)
     (scripts / "engine" / "seats").mkdir(parents=True)
-    (scripts / "session_card.py").write_text("def assess(card):\n    return normalize_legacy_reason('a:b')\n")
+    (scripts / "session_card.py").write_text(
+        "def assess(card):\n    return normalize_legacy_reason('a:b')\n"
+        "def _item_row(row):\n    return normalize_legacy_item(row)\n"
+        "def card(items):\n    return [_item_row(row) for row in items]\n")
     (scripts / "engine" / "meta" / "items.py").write_text("from session_card import normalize_legacy_item\n")
     (scripts / "engine" / "meta" / "closes.py").write_text("def f(row):\n    return normalize_legacy_reason(row)\n")
     (scripts / "engine" / "seats" / "watch.py").write_text(
         "def f(entry):\n    return entry.normalize_legacy_item()\n")
-    assert len(h19_live_legacy_reason_normalizer_calls(scripts)) == 4   # the four planted live paths
+    findings = h19_live_legacy_reason_normalizer_calls(scripts)
+    assert len(findings) == 5, findings             # assess, _item_row and the three live meta/watch paths
+    assert any("_item_row" in row for row in findings), findings
     assert h19_live_legacy_reason_normalizer_calls(SCRIPTS) == []       # the repository as it is
 
 

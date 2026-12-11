@@ -608,10 +608,9 @@ def _hold_row(row):
 def _item_row(row):
     if not isinstance(row, dict) or not isinstance(row.get('key'), list) or len(row['key']) != 3:
         raise ValueError('card/1 items are item shapes')
-    slot = row['key'][2]
-    if isinstance(slot, str) and ':' in slot:
-        slot = normalize_legacy_item(row)['reason']
-    entry = item(row['key'][0], row['key'][1], slot, raised_at=row.get('raised_at'),
+    # Live card construction is post-cutover strict: a colon-packed key is refused by item() here, never converted by
+    # the historical-archive normalizer (WO-5/C23). Archive readers call normalize_legacy_item explicitly instead.
+    entry = item(row['key'][0], row['key'][1], row['key'][2], raised_at=row.get('raised_at'),
                  detail=row.get('detail'))
     disposed = row.get('disposed')
     if disposed is not None:
@@ -1398,11 +1397,11 @@ def assess(card: dict | None, *, context: dict | None = None,
     codes += [reason_obj(f['code'], allowed=DIAG_CODES) for f in faults
               if isinstance(f, dict) and isinstance(f.get('code'), str) and f['code'] in DIAG_CODES]
     unique, seen = [], set()
-    for reason in codes:
-        identity = (reason['code'], reason['subtype'])
+    for diag in codes:
+        identity = (diag['code'], diag['subtype'])
         if identity not in seen:
             seen.add(identity)
-            unique.append(reason)
+            unique.append(diag)
     codes = unique
     reasons = phase_reasons(None if malformed else card) if malformed or _not_current(card) or not unknown else []
     if coverage in ('silent', 'not_offered', 'not_indexed', 'unknown'):

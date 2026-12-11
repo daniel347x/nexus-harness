@@ -90,8 +90,9 @@ def _row(value):
 
 
 def _runtime(sid):
-    """The close engine's runtime name, decided by the shared id codec (P5: no local prefix sniff)."""
-    backend = session_ids.backend_of_or_none(sid) or rules.backend_of(sid)
+    """The close engine's runtime name, decided strictly by the shared id codec (no prefix sniff, no OpenCode
+    catch-all): a malformed id raises ``ValueError`` before any close row is written."""
+    backend = session_ids.parse_session_id(sid, min_opencode_len=1).backend
     return "neon" if backend == "antigravity" else backend
 
 

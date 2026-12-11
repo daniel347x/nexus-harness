@@ -699,9 +699,10 @@ def _start_run(args, cfg):
     since, until = _window(getattr(args, "since", None), previous[0] if previous else None, now)
     root = Path(cfg["state_dir"]).expanduser() / "claims/runs"
     stamp = now
-    while (root / stamp.strftime("CW-%Y%m%d-%H%M%S")).exists():
+    run = ids.format_run_id("CW", stamp)
+    while (root / run).exists():
         stamp += timedelta(seconds=1)
-    run = stamp.strftime("CW-%Y%m%d-%H%M%S")
+        run = ids.format_run_id("CW", stamp)
     folder = (root / run).resolve()
     folder.mkdir(parents=True)
     path = folder / "run.json"

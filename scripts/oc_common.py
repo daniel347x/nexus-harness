@@ -76,6 +76,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
 from workflowy_invocation import CANCEL_GRACE, RPCFailure, TransportFailure  # noqa: E402
 import anchor_ids  # noqa: E402  — the one AP codec
 from manager_session_ids import (  # noqa: E402  — the one Manager-Session codec
+    ManagerSessionId,
     extract_from_dock_name,
     format_short_stamp,
     parse_manager_session,
@@ -739,25 +740,37 @@ async def verify_manager_session(nnn: str, source: str, *, wf: Workflowy | None 
 # Used by oc_steer, oc_seal and oc_session. NOT by oc_seat, which conductors and lead seats run too.
 
 SUB_SESSIONS_CONTAINER = "1a58a7e3-7783-412d-a275-3a794527ed72"   # 🧩 SUB-SESSIONS (local Dock at the root)
-_SUB_PAGE_RE = re.compile(r"^\s*(?:\[ap:([A-Z0-9]+)\]\s*)?(🟢|🔚)\s*Sub-session\s+(\d{3,4})-([a-z])\b")
+# Only the page-name label is this reader's own grammar; the leading AP and the ordinal are codec identities.
+_SUB_PAGE_LABEL = re.compile(r"^(🟢|🔚)\s+Sub-session\s+([0-9]+(?:[.\-][A-Za-z])?)")
 
 
 def sub_session_pages(rows: Any) -> list[dict]:
     """Pure. Container rows → one {id, state: open|closed, parent, page, uuid, topic} per 🟢 or 🔚 page not completed
-    (a completed page is folded), sorted by id. The one page reader of the guard below and of oc_managers."""
+    (a completed page is folded), sorted by id. The one page reader of the guard below and of oc_managers.
+
+    The leading AP is read by the one handle codec and the ``<num>-<letter>`` ordinal is validated and formatted by the
+    one Manager-Session codec; this reader keeps neither a second AP grammar nor a fourth-digit ordinal cap."""
     out = []
     for r in rows or []:
         if not isinstance(r, dict) or r.get("completed"):
             continue
         name = r.get("name") or ""
-        m = _SUB_PAGE_RE.match(name)
-        if m:
-            ap, emoji, nnn, letter = m.groups()
-            parent = f"{int(nnn):03d}"
-            topic = name.split(" — ", 1)[1] if " — " in name else ""
-            out.append({"id": f"{parent}-{letter}", "state": "open" if emoji == "🟢" else "closed", "parent": parent,
-                        "page": f"[ap:{ap}]" if ap else r.get("uuid"), "uuid": r.get("uuid"),
-                        "topic": re.sub(r"\s+#\S+", "", topic).strip()})
+        leading = anchor_ids.leading_ap(name)
+        rest = name[leading.end():] if leading is not None else name
+        match = _SUB_PAGE_LABEL.match(rest.lstrip())
+        if match is None:
+            continue
+        try:
+            msid = parse_manager_session(match.group(2), allow_bare=True)
+        except ValueError:
+            continue
+        if not msid.sub_ordinal:
+            continue
+        parent = format_short_stamp(ManagerSessionId(msid.ordinal))
+        topic = name.split(" — ", 1)[1] if " — " in name else ""
+        out.append({"id": f"{parent}-{msid.sub_ordinal}", "state": "open" if match.group(1) == "🟢" else "closed",
+                    "parent": parent, "page": f"[ap:{leading[1]}]" if leading is not None else r.get("uuid"),
+                    "uuid": r.get("uuid"), "topic": re.sub(r"\s+#\S+", "", topic).strip()})
     return sorted(out, key=lambda p: p["id"])
 
 

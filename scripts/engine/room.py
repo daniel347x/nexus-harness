@@ -85,16 +85,10 @@ def _handle(value):
 
 
 def _sid(value):
-    """One prefixed runtime session id (H19 P5): the shared codec canonicalizes a real id; a synthetic prefixed
-    fixture id it refuses is kept, while a bare UUID or an unknown prefix is refused."""
+    """One prefixed runtime session id (H19): the shared codec is the sole parser, so a malformed ``cc-``/``agy-``
+    string and a bare UUID are refused with ``ValueError`` exactly as the codec refuses them (no prefix fallback)."""
     text = str(value or "").removeprefix("session:")
-    try:
-        return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
-    except ValueError:
-        if not any(text.startswith(prefix) and len(text) > len(prefix)
-                   for prefix in session_ids.PREFIX_TO_BACKEND):
-            raise ValueError("expected a prefixed session ID") from None
-        return text
+    return session_ids.parse_session_id(text, min_opencode_len=1).canonical_id
 
 
 def _cursor(kind, value):
@@ -215,7 +209,8 @@ def _program_data(view):
     current = reading.tenure or latest
     ph = current.get("phase") or "unknown"
     holder = {"session": reading.tenure.get("session") if reading.tenure else None,
-              "number": current.get("number"), "backend": rules.backend_of(current.get("session") or ""),
+              "number": current.get("number"),
+              "backend": rules.backend_of(current["session"]) if current.get("session") else None,
               "state": current.get("lifecycle_state") or "unknown", "phase": ph,
               "state_at": current.get("state_at"), "state_source": current.get("state_source"),
               "status": reading.status.value, "why": reading.why, "end_reason": current.get("end_reason"),
@@ -857,7 +852,8 @@ class Room:
             view = self.meta.program(p, index_only=index_only)
             coverage = view.coverage
             rows = [{**t, "registry_state": t.get("state"), "state": t.get("lifecycle_state") or "unknown",
-                     "phase": t.get("phase") or "unknown", "backend": rules.backend_of(t.get("session") or "")}
+                     "phase": t.get("phase") or "unknown",
+                     "backend": rules.backend_of(t["session"]) if t.get("session") else None}
                     for t in sorted(view.tenures, key=lambda t: int(t.get("number") or 0), reverse=True)]
             key_kind = f"tenures:{p}"
         key = _uncursor(key_kind, cursor)

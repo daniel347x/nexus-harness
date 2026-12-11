@@ -260,18 +260,19 @@ def _scalar(value):
 #   id=oc-stamp@ap_handle,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle through anchor_ids.canonical_ap, admitting a bare handle only as the legacy six-character upper-case core, or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
+#   comment=The canonical `[ap:CORE]` form (core upper case) of a program or socket handle through anchor_ids.canonical_ap, admitting a bare handle only as the legacy six-character ASCII-alphanumeric core with no lowercase letters (an all-digit core is valid), or None for no handle or one that is not an AP; callers keep a non-AP as given, with a warning.,
 # ]
 def ap_handle(value) -> str | None:
-    """`[ap:k7m2qf]`, `ap:K7M2QF` or a bare upper-case six-character core → `[ap:K7M2QF]`; anything else (a UUID, a
-    title, a bare word) → None. The one AP codec decides the spelling; the bare-core rule is this caller's own legacy gate."""
+    """`[ap:k7m2qf]`, `ap:K7M2QF`, `123456` or a bare six-character core with no lowercase letter → `[ap:K7M2QF]`;
+    anything else (a UUID, a title, a bare word) → None. The one AP codec decides the spelling; the bare-core rule is
+    this caller's own legacy gate."""
     if not isinstance(value, str):
         return None
     text = value.strip()
     lowered = text.lower()
     if lowered.startswith("[ap:") or lowered.startswith("ap:"):
         return anchor_ids.canonical_ap(text)
-    if len(text) == _BARE_HANDLE_LEN and text.isascii() and text.isalnum() and text.isupper():
+    if len(text) == _BARE_HANDLE_LEN and text.isascii() and text.isalnum() and text == text.upper():
         return anchor_ids.canonical_ap(text)
     return None
 

@@ -377,6 +377,17 @@ def test_native_quick_caller_is_itself_never_dan(role, expected):
     assert voice["sender"] == who["label"] and not voice["kind"].startswith("Dan")
 
 
+def test_numeric_ap_core_survives_both_the_handle_helper_and_the_caller_reply():
+    """WO-4/F4: an all-digit core is a valid AP in `_ap` and in the Conductor reply it builds (no `.isupper()`)."""
+    assert oc_managers._ap("123456") == "[ap:123456]"
+    assert oc_managers._ap("[ap:123456]") == "[ap:123456]"
+    assert oc_managers._ap("12345a") is None
+    who = oc_managers.identity_of(claude_caller(), {"role": "conductor", "program": "123456",
+                                                    "labels": {"registry_n": 12}})
+    assert who["kind"] == "conductor" and who["program"] == "[ap:123456]"
+    assert who["reply"] == "program:[ap:123456]" and who["label"] == "Conductor -012 of [ap:123456]"
+
+
 def test_unread_native_caller_retains_its_session_id_not_terminal_authority():
     import oc_ask
     sid = "agy-12345678-1234-4234-8234-123456789abc"

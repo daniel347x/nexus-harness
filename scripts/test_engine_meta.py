@@ -19,10 +19,10 @@ T0 = 1_800_000_000.0
 
 def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once():
     from fixtures.w1_fixtures import make_card1, make_meta_store
-    cards = [make_card1("cc-unspawned", owner_gone=True, generation=0,
+    cards = [make_card1("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", owner_gone=True, generation=0,
                         faults=[{"code": "launch_failed", "detail": {}}]),
-             make_card1("agy-4540416c", owner_gone=True, native_id=None),
-             make_card1("agy-resumable", owner_gone=True, native_id="native-ok")]
+             make_card1("agy-4540416c-0b0b-4b0b-8b0b-000000000002", owner_gone=True, native_id=None),
+             make_card1("agy-0c0c0c0c-0c0c-4c0c-8c0c-000000000003", owner_gone=True, native_id="native-ok")]
     store = make_meta_store(sessions=cards)
     with store.write("meta") as tx:
         for c in cards:
@@ -30,14 +30,14 @@ def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once()
         index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
     _, feeds, _ = build(registry=[])
     meta = Meta(store, feeds=feeds, clock=lambda: T0)
-    assert meta.session("cc-unspawned", index_only=True).lifecycle_state == "ended"
-    assert meta.session("cc-unspawned", index_only=True).end_reason == "launch_failed"
-    assert meta.session("agy-4540416c", index_only=True).lifecycle_state == "ended"
-    assert index.session(store, "agy-4540416c")["state"] == "closed"
+    assert meta.session("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", index_only=True).lifecycle_state == "ended"
+    assert meta.session("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", index_only=True).end_reason == "launch_failed"
+    assert meta.session("agy-4540416c-0b0b-4b0b-8b0b-000000000002", index_only=True).lifecycle_state == "ended"
+    assert index.session(store, "agy-4540416c-0b0b-4b0b-8b0b-000000000002")["state"] == "closed"
     assert meta.step(T0)["errors"] == []
-    for sid, reason in (("cc-unspawned", "launch_failed"), ("agy-4540416c", "no_native_id")):
+    for sid, reason in (("cc-0a0a0a0a-0a0a-4a0a-8a0a-000000000001", "launch_failed"), ("agy-4540416c-0b0b-4b0b-8b0b-000000000002", "no_native_id")):
         assert (index.session(store, sid)["state"], index.session(store, sid)["end_reason"]) == ("ended", reason)
-    assert index.session(store, "agy-resumable")["state"] == "closed"
+    assert index.session(store, "agy-0c0c0c0c-0c0c-4c0c-8c0c-000000000003")["state"] == "closed"
     assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
     versions = {c["id"]: index.session(store, c["id"])["version"] for c in cards}
     statements = []
@@ -50,7 +50,7 @@ def test_w1_f1_historical_lifecycle_projects_before_step_and_reclassifies_once()
 def test_w1_f1_reclassification_resumes_committed_cursor_after_crash(monkeypatch):
     import engine.meta as module
     from fixtures.w1_fixtures import make_card1, make_meta_store
-    store = make_meta_store(sessions=[make_card1(f"agy-{n}", owner_gone=True, native_id=None) for n in range(3)])
+    store = make_meta_store(sessions=[make_card1(f"agy-0d0d0d0d-0d0d-4d0d-8d0d-{n:012d}", owner_gone=True, native_id=None) for n in range(3)])
     with store.write("meta") as tx:
         tx.execute("UPDATE meta_sessions SET state='closed', end_reason=NULL, ended_at=NULL")
         index.set_cursor(tx, "sessions.lifecycle6", "done", now=T0)
@@ -70,14 +70,14 @@ def test_w1_f1_reclassification_resumes_committed_cursor_after_crash(monkeypatch
     monkeypatch.setattr(index, "set_cursor", cursor)
     with pytest.raises(RuntimeError, match="simulated keeper crash"):
         meta.step(T0)
-    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "agy-0"
-    first_version = index.session(store, "agy-0")["version"]
-    assert index.session(store, "agy-1")["state"] == "closed"
+    assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000"
+    first_version = index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000")["version"]
+    assert index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000001")["state"] == "closed"
     monkeypatch.setattr(index, "set_cursor", original)
     assert meta.step(T0 + 5)["errors"] == []
     assert index.cursors(store)["sessions.lifecycle_a1_fix1"]["cursor"] == "done"
-    assert index.session(store, "agy-0")["version"] == first_version
-    assert all(index.session(store, f"agy-{n}")["state"] == "ended" for n in range(3))
+    assert index.session(store, "agy-0d0d0d0d-0d0d-4d0d-8d0d-000000000000")["version"] == first_version
+    assert all(index.session(store, f"agy-0d0d0d0d-0d0d-4d0d-8d0d-{n:012d}")["state"] == "ended" for n in range(3))
 
 
 def test_w1_f1_program_execution_excludes_retired_conductor_and_shared_listing(monkeypatch):
@@ -152,25 +152,25 @@ def test_w1_lifecycle_backfill_is_bounded_once_and_preserves_state_at():
     meta, feeds, clock = build(registry=[])
     store = meta.store
     store.schema(index.SCHEMA_NAME, index.SCHEMA[:5])
-    card1 = make_card1("cc-quiet", owner_gone=True, lifetime_class="conductor")
+    card1 = make_card1("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", owner_gone=True, lifetime_class="conductor")
     with store.write("meta") as tx:
         tx.execute("INSERT INTO meta_sessions(id,backend,socket,phase_at,updated_at,facts) VALUES (?,?,?,?,?,?)",
-                   ("cc-quiet", "claude", "abc123", T0 - 10, T0 - 5, index.dump({"card1": card1})))
+                   ("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", "claude", "abc123", T0 - 10, T0 - 5, index.dump({"card1": card1})))
         tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
-                   ("cc-unknown", "claude", T0 - 5, index.dump({"card1": make_card1("cc-unknown", phase="unknown")})))
+                   ("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", "claude", T0 - 5, index.dump({"card1": make_card1("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", phase="unknown")})))
         tx.execute("INSERT INTO meta_sessions(id,backend,updated_at,facts) VALUES (?,?,?,?)",
-                   ("cc-cardless", "claude", T0 - 5, "{}"))
+                   ("cc-1a1a1a1a-1a1a-4a1a-8a1a-000000000006", "claude", T0 - 5, "{}"))
     assert meta.step(T0)["errors"] == []
-    row = index.session(store, "cc-quiet")
+    row = index.session(store, "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004")
     assert row["state"] == "closed" and row["state_at"] == T0 - 10
     assert row["state_source"]["stale"] is True
     assert row["socket"] == "[ap:ABC123]"
-    for sid in ("cc-unknown", "cc-cardless"):
+    for sid in ("cc-0f0f0f0f-0f0f-4f0f-8f0f-000000000005", "cc-1a1a1a1a-1a1a-4a1a-8a1a-000000000006"):
         unknown = index.session(store, sid)
         assert unknown["state"] is unknown["state_at"] is unknown["state_source"] is None
     version = row["version"]
     assert meta.step(T0 + 5)["errors"] == []
-    again = index.session(store, "cc-quiet")
+    again = index.session(store, "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004")
     assert again["version"] == version
     assert {k: again[k] for k in LIFECYCLE_COLUMNS} == {k: row[k] for k in LIFECYCLE_COLUMNS}
 
@@ -178,16 +178,16 @@ def test_w1_lifecycle_backfill_is_bounded_once_and_preserves_state_at():
 def test_w1_session_state_truth_table_without_held_k1():
     from fixtures.w1_fixtures import make_card1
     assert rules.SESSION_STATES == ("starting", "open", "closed", "ended")
-    for runtime, sid in (("claude", "cc-one"), ("opencode", "ses_one"), ("neon", "agy-one")):
+    for runtime, sid in (("claude", "cc-2b2b2b2b-2b2b-4b2b-8b2b-000000000007"), ("opencode", "ses_one"), ("neon", "agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008")):
         for phase, want in (("starting", "starting"), ("running", "open"), ("waiting", "open"),
                             ("recovering", "open"), ("unknown", None), ("gone", "ended")):
             card1 = make_card1(sid, runtime=runtime, phase=phase)
             assert rules.session_state(card1)[0] == want, (runtime, phase)
-    closed = make_card1("agy-one", owner_gone=True)
+    closed = make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", owner_gone=True)
     assert rules.session_state(closed) == ("closed", None)
     assert rules.session_state(closed, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
     assert rules.session_state(closed, archived=True) == ("ended", "archived")
-    trimmed = make_card1("agy-one", forgotten=True, decider={"kind": "history", "ref": None, "attested": False})
+    trimmed = make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", forgotten=True, decider={"kind": "history", "ref": None, "attested": False})
     assert rules.session_state(trimmed) == ("ended", "trimmed")
 
 
@@ -204,8 +204,8 @@ def test_w1_lifecycle_transition_retains_prior_state_on_unknown():
     ended = _lifecycle({**row, "facts": {"card1": make_card1("ses_one", forgotten=True)}},
                        prior=first, now=T0 + 3)
     assert ended["state_at"] == ended["ended_at"] == T0 + 3
-    collected = _lifecycle({"id": "cc-quiet", "backend": "claude",
-                            "facts": {"card1": make_card1("cc-quiet", owner_gone=True),
+    collected = _lifecycle({"id": "cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", "backend": "claude",
+                            "facts": {"card1": make_card1("cc-0e0e0e0e-0e0e-4e0e-8e0e-000000000004", owner_gone=True),
                                       "close_reason": "collected"}}, now=T0)
     assert collected["decider"]["kind"] == "collector"
 
@@ -226,18 +226,18 @@ def test_k1_shared_card_fixture_forwards_optional_latch():
     from fixtures.w1_fixtures import make_card1
     latch = {"decider": {"kind": "manager", "ref": None, "attested": True},
              "generation": 1, "mode": "forced", "at": T0}
-    assert make_card1("agy-one", operator_force_closed=latch)["operator_force_closed"] == latch
-    assert "operator_force_closed" not in make_card1("agy-one")
+    assert make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", operator_force_closed=latch)["operator_force_closed"] == latch
+    assert "operator_force_closed" not in make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008")
 
 
 def test_k1_session_state_latch_is_after_unknown_and_before_other_endings():
     from fixtures.w1_fixtures import make_card1
     latch = {"decider": {"kind": "dan", "ref": None, "attested": True},
              "generation": 1, "mode": "forced", "at": T0}
-    card1 = {**make_card1("agy-one", forgotten=True), "operator_force_closed": latch}
+    card1 = {**make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", forgotten=True), "operator_force_closed": latch}
     assert rules.session_state(card1, archived=True) == ("ended", "force_closed")
     assert rules.session_state(card1, fresh_socket_gone=True) == ("ended", "fresh_socket_gone")
-    unknown = {**make_card1("agy-one", phase="unknown"), "operator_force_closed": latch}
+    unknown = {**make_card1("agy-3c3c3c3c-3c3c-4c3c-8c3c-000000000008", phase="unknown"), "operator_force_closed": latch}
     assert rules.session_state(unknown) == (None, None)
     assert rules.session_state({**card1, "format": "card/old"}) == (None, None)
 
@@ -621,7 +621,7 @@ def test_a_sessions_conductor_number_and_parent_are_metas_answers_for_the_apps_t
     got = {sid: (v.program, v.conductor_n, v.started_by) for sid, v in views.items()}
     assert got == {C1: (P, 1, LAUNCHER), C2: (P, 2, None), C3: (P, 3, None), W1: (P, 2, C2), H1: (P, 2, W1),
                    W2: (P, None, None), "ses_seat": (P, 1, C1), "ses_never": (None, None, None)}
-    assert rules.conductor_number({"id": "cc-9", "title": f"{P}-009 · Demo", "role": "conductor"}) is None
+    assert rules.conductor_number({"id": "cc-4d4d4d4d-4d4d-4d4d-8d4d-000000000009", "title": f"{P}-009 · Demo", "role": "conductor"}) is None
     assert (meta.session(H1).conductor_n, meta.session(H1).started_by) == (2, W1)     # question 1 alone: the same
 
 

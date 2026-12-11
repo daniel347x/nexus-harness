@@ -48,12 +48,14 @@ def row_binding(row: dict) -> tuple[str, str] | None:
     legacy = None if legacy in _UNSET else str(legacy).strip()
     ex = row.get("execution")
     if ex in _UNSET:
+        if not legacy:
+            return None
         ref = _ref(legacy)
-        if ref is not None and ref.backend == "claude":
-            return "claude", ref.canonical_id   # a cc- id hand-written into the legacy key is still a Claude session
-        if legacy and legacy.lower().startswith("agy-"):
-            return "invalid", legacy       # MUST DISPOSITION: never accept an agy- id in opencode_session_id
-        return ("opencode", legacy) if legacy else None
+        if ref is None:
+            return "invalid", legacy       # a bare UUID or a malformed prefixed id is bound to nothing readable
+        if ref.backend in ("claude", "opencode"):
+            return ref.backend, ref.canonical_id   # a cc- id hand-written into the legacy key is still Claude
+        return "invalid", legacy           # MUST DISPOSITION: never accept an agy- id in opencode_session_id
     if isinstance(ex, dict):
         backend = str(ex.get("backend") or "").strip().lower()
         sid = str(ex.get("id") or "").strip()

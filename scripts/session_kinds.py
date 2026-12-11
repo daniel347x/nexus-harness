@@ -141,11 +141,12 @@ def list_kinds(*, lifetime_class: str | None = None, path: Path | None = None) -
 
 def _program_ap(text: str) -> str | None:
     """A program accounting owner expressed as an AP: an explicit `[ap:CORE]`/`ap:CORE`, or the legacy bare six
-    upper-case ASCII alphanumerics; anything else (a role word, a lane name) is not an AP."""
+    ASCII alphanumerics with no lowercase letters (a digit-only core such as `123456` is valid); anything else (a role
+    word, a lane name) is not an AP."""
     lowered = text.lower()
     if lowered.startswith("[ap:") or lowered.startswith("ap:"):
         return anchor_ids.canonical_ap(text)
-    if len(text) == 6 and text.isascii() and text.isalnum() and text.isupper():
+    if len(text) == 6 and text.isascii() and text.isalnum() and text == text.upper():
         return anchor_ids.canonical_ap(text)
     return None
 
