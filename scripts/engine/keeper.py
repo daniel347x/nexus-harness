@@ -77,6 +77,7 @@ import oc_binding
 from .meta import Meta, index
 from .meta.holds import decider as _decider
 from .msg import Mail
+from .msg.handover import handover_snapshot
 from .room import Room
 from .seats import KEEP_DAYS, Seats, health, policy, tenures
 from .seats import mirror as _seats_mirror
@@ -352,7 +353,7 @@ class Keeper:
         wf, _ = self._mirror_port()
         result = _seats_mirror.reconcile_mirror(
             self.store, self.seats.roles, self.meta, wf, observations=observations,
-            mail_send=self.mail.send, now=now)
+            mail_send=self.mail.send, notice_builder=handover_snapshot, now=now)
         did = []
         if result.adopted:
             did.append(f"adopted {result.adopted} unmirrored tenure(s) from a Workflowy root")
