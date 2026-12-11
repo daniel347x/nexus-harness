@@ -943,18 +943,14 @@ class ProgramCards:
     def _store():
         """The engine store's read and write entry points, imported here so a card read keeps import time light."""
         from engine.prog import ProgRecords
-        from engine.store import ProgNotMigrated, Store
+        from engine.store import Store
         return Store, ProgRecords
 
     def _local_sections(self, core):
-        """The card record's local-only sections, read from prog_records; an unmigrated store has none to merge."""
-        from engine.store import ProgNotMigrated
+        """The card record's local-only sections, read strictly from prog_records (fails closed before the cutover)."""
         Store, ProgRecords = self._store()
-        try:
-            with Store.reader() as reader:
-                return ProgRecords.card_locals(reader, f'[ap:{core_of(core)}]')
-        except ProgNotMigrated:      # pre-cutover: the rebuildable card cache carries no local sections yet
-            return {}
+        with Store.reader() as reader:
+            return ProgRecords.card_locals(reader, f'[ap:{core_of(core)}]')
 
     def _written_locals(self, core):
         """The same sections read from the one writable store this process holds (a write has just committed)."""

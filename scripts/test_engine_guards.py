@@ -3332,7 +3332,7 @@ def test_w4e_bulk_room_listings_are_o1_sql(tmp_path, monkeypatch):
         large.close()
 
 
-W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache",
+W4E_RETIRED_SYMBOLS = ("_EnginePauseCache", "_engine_pause_cache", "_seals_ledger_stamp", "change_witness",
                        "listing_revision", "LISTING_PROGRAMS", "LISTING_SESSIONS", "LISTING_FEEDS")
 W4E_DATA_VERSION_HOME = "transcription-pane/pane_tokens.py"
 W4E_DRAIN_ALLOWED = {
@@ -3516,10 +3516,13 @@ def test_w4e2_retired_w4e_symbols_live_and_planted(tmp_path):
     cases = [
         ("transcription-pane/pane_program_cards.py", "class _EnginePauseCache:\n    pass\n"),
         ("transcription-pane/pane_program_cards.py", "_engine_pause_cache = object()\n"),
+        ("transcription-pane/pane_program_cards.py", "def _seals_ledger_stamp():\n    return None\n"),
         ("transcription-pane/claude_live.py", "pane_room.listing_revision(room)\n"),
         ("scripts/engine/room.py", "class Room:\n    def listing_revision(self):\n        return 0\n"),
         ("scripts/engine/meta/index.py",
          "LISTING_PROGRAMS = 'listing.programs'\nLISTING_SESSIONS = 'listing.sessions'\n"),
+        ("scripts/engine/prog/store.py", "class ProgRecords:\n    def change_witness(self):\n        return ()\n"),
+        ("transcription-pane/pane_program_cards.py", "ProgRecords.change_witness(store)\n"),
     ]
     for number, (relative, source) in enumerate(cases):
         root = tmp_path / "w4e2" / str(number)

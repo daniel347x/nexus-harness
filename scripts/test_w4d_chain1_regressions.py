@@ -542,3 +542,110 @@ def test_wo12_pack_finished_syncs_the_journal_rows(tmp_path, monkeypatch):
     assert done_row["journal_dir"] is None
     assert open_row["journal_dir"] is None
     assert open_row["outcome"] == "abandoned" and open_row["finished_at"] is not None
+
+
+# ---------------------------------------------------------------- W4-D Chain 1 r1 · WO-1 canonical keys
+
+def test_wo1_migrated_waits_and_arrivals_roundtrip_and_settle_zero_duplicates(tmp_path, monkeypatch):
+    """One canonical key for waits and arrivals, shared by the migration and the live commits.
+
+    (a) ``migrate_bookkeeping`` keys the open seat wait ``seat:cc-worker-1`` and the unkeyed return ``arrival-0``.
+    (b) A live baton carrying a legacy-spelled key is rewritten to the canonical one by ``execute_step`` — never
+    duplicated — and a hand-off that states no waits or returns settles every one of them.
+    """
+    from test_engine_bookkeeping import _item, _migration_env, _migrate
+
+    # (a) the migration itself: the production preflight + ``_state_items`` over one real ConductorState.
+    migration = _migration_env(tmp_path / "migration")
+    document = {
+        "schema_version": 1, "version": 3, "next_step": "Collect the worker.",
+        "in_flight": [], "active_scopes": [],
+        "waits": [{"kind": "seat", "target": "cc-worker-1", "socket": OLD, "status": "open"}],
+        "handoff": {"unhandled_returns": [{"summary": "unkeyed return"}]},
+    }
+    migration.wf.put(P, P + " Bookkeeping acceptance", None, "")
+    migration.wf.put(STATE, "⚙️ ConductorState · the baton", P,
+                     "```yaml\n" + yaml.safe_dump({"conductor_state": document}, sort_keys=False) + "```\n")
+    _migrate(migration)
+    migrated = [dict(row) for row in migration.store.read(
+        "SELECT item_kind, item_key, status FROM prog_conductor_items ORDER BY item_kind, item_key")]
+    assert [row["item_key"] for row in migrated if row["item_kind"] == "wait"] == ["seat:cc-worker-1"], migrated
+    assert [row["item_key"] for row in migrated if row["item_kind"] == "unreviewed_arrival"] == ["arrival-0"], migrated
+    assert all(row["status"] == "open" for row in migrated
+               if row["item_kind"] in ("wait", "unreviewed_arrival")), migrated
+
+    # (b) settlement: a legacy spelling the desired set no longer derives still settles.
+    env = _world(tmp_path / "settle", monkeypatch)
+    _item(env.store, "cc-worker-1", kind="wait",
+          payload={"kind": "seat", "target": "cc-worker-1", "status": "open"})
+    _item(env.store, "legacy-arrival", kind="unreviewed_arrival", payload={"return_id": "legacy-arrival"})
+
+    def open_rows():
+        return [dict(row) for row in env.store.read(
+            "SELECT item_kind, item_key FROM prog_conductor_items "
+            "WHERE item_kind IN ('wait', 'unreviewed_arrival') AND status = 'open' ORDER BY item_kind, item_key")]
+
+    _install_step(env, "A")
+    stepped = _execute(env, "step")
+    assert stepped["outcome"] == "completed", stepped
+    after_step = open_rows()
+    assert [row["item_key"] for row in after_step if row["item_kind"] == "wait"] == ["seat:cc-worker-1"], after_step
+    assert len(after_step) == 2, after_step      # one wait and one arrival: never a duplicate of either
+
+    handed = _execute(env, "handoff", _request(env, "B"))
+    assert handed["outcome"] == "completed", handed
+    assert open_rows() == [], open_rows()
+
+
+# ---------------------------------------------------------------- W4-D Chain 1 r1 · WO-2 current tenure
+
+def test_wo2_program_pointers_selects_current_and_multi_backend_base(tmp_path, monkeypatch):
+    """The pointer adapter answers this program's current tenure, by any backend's base id, never the last row."""
+    env = _world(tmp_path, monkeypatch)
+    import conductor_loads
+
+    seeds = [
+        (1, "ses_old1", "opencode", "ended", ["[ap:BRIEF1]"]),
+        (2, "ses_old2", "opencode", "ended", ["[ap:BRIEF2]"]),
+        (3, "cc-cond3", "claude", "open", ["[ap:BRIEF3]"]),
+        (4, "agy-cond3", "antigravity", "ended", ["[ap:BRIEF4]"]),
+    ]
+    with env.store.write("seats") as tx:
+        tx.execute("DELETE FROM seats_tenures WHERE scope = ?", (f"program:{P}",))
+        for number, session, backend, state, briefs in seeds:
+            tx.execute(
+                "INSERT INTO seats_tenures(scope, role, number, sub_ordinal, title, session, backend, state, "
+                "started_at, ended_at, source, version, briefs_json) VALUES (?, 'conductor', ?, '', ?, ?, ?, ?, "
+                "1800000000.0, 1800000100.0, 'handover', 1, ?)",
+                (f"program:{P}", number, f"Conductor -{number:03d}", session, backend, state, json.dumps(briefs)))
+
+    def briefs(base):
+        pointers = asyncio.run(conductor_loads.program_pointers(P, env.wf, base=base))
+        return pointers["registry_row"]["briefs"]
+
+    # The live reader answers the rows number-DESC, so the old ``rows[-1]`` would answer -001's Briefs here.
+    assert briefs(None) == ["[ap:BRIEF3]"]
+    assert briefs("cc-cond3") == ["[ap:BRIEF3]"]
+    assert briefs("agy-cond3") == ["[ap:BRIEF4]"]     # the Antigravity base resolves through its own session id
+    assert briefs("ses_old2") == ["[ap:BRIEF2]"]
+
+
+# ---------------------------------------------------------------- W4-D Chain 1 r1 · WO-6 Boom ordering
+
+def test_wo6_room_boom_unmigrated_returns_boom_migration_pending(tmp_path, monkeypatch):
+    """An unmigrated Boom store answers ``boom_migration_pending``, never the broader ``prog_migration_pending``."""
+    import engine.prog as prog
+    from engine.room import Room
+    from engine.store import Store
+
+    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
+    store = Store.open()
+    try:
+        prog.ensure(store)                 # the prog schema, with prog_boom_meta['migrated_v2_at'] left unset
+        prog.ProgRecords(store).mark_migrated()
+        room = Room.over(store)
+        for answer in (room.boom("[ap:PRF001]"), room.resolve_boom_program("[ap:PRF001]")):
+            assert answer["ok"] is False, answer
+            assert (answer.get("error") or {}).get("code") == "boom_migration_pending", answer
+    finally:
+        store.close()

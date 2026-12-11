@@ -65,50 +65,36 @@ def _is_remote_fs(path):
 
 
 def _cards_mark(cards):
-    """File change mark for a ProgramCards folder plus the O(1) SQLite local-section witness.
-
-    A folder-less in-memory stub has no store-backed local sections and answers _UNMARKED without opening a store.
-    A real cards folder first reads prog_records(kind IN wait|milestone|stop|resume) through a read-only Store, so a
-    resume/stop/typed_wait/milestone written to SQLite invalidates the projection even when program-cards/CORE.json
-    keeps identical bytes; an unmigrated store propagates ProgNotMigrated (never _UNMARKED, never an empty mark).
-    """
+    """Cheap change mark for a ProgramCards folder, or _UNMARKED for an in-memory stub."""
     folder = getattr(cards, 'folder', None)
     if folder is None:
         return _UNMARKED
-    with Store.reader() as reader:
-        sql_witness = ProgRecords.change_witness(reader, kinds=('wait', 'milestone', 'stop', 'resume'))
     try:
         st = os.stat(folder)
     except FileNotFoundError:
-        file_mark = ('missing', str(folder))
+        return ('missing', str(folder))
     except OSError:
-        file_mark = _UNMARKED
-    else:
-        dir_stamp = (str(folder), st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
-        # ProgramCards._save publishes via temp-file + os.replace, which updates dir_stamp on every write.
-        # On 9p/DrvFs (/mnt/e), statting hundreds of card files costs ~2.8 s; dir_stamp alone costs ~4 ms.
-        # On fast local filesystems (ext4/tmpfs, including tests that overwrite files in-place), include file stamps.
-        if _is_remote_fs(folder):
-            file_mark = dir_stamp
-        else:
-            files = []
-            try:
-                with os.scandir(folder) as entries:
-                    for entry in entries:
-                        if _CARD_FILE.fullmatch(entry.name):
-                            try:
-                                est = entry.stat()
-                                files.append((entry.name, est.st_mtime_ns, est.st_size, est.st_ino))
-                            except OSError:
-                                continue
-            except OSError:
-                file_mark = _UNMARKED
-            else:
-                files.sort()
-                file_mark = (dir_stamp, tuple(files))
-    if file_mark is _UNMARKED:
         return _UNMARKED
-    return (file_mark, sql_witness)
+    dir_stamp = (str(folder), st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+    # ProgramCards._save publishes via temp-file + os.replace, which updates dir_stamp on every write.
+    # On 9p/DrvFs (/mnt/e), statting hundreds of card files costs ~2.8 s; dir_stamp alone costs ~4 ms.
+    # On fast local filesystems (ext4/tmpfs, including tests that overwrite files in-place), include file stamps.
+    if _is_remote_fs(folder):
+        return dir_stamp
+    files = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if _CARD_FILE.fullmatch(entry.name):
+                    try:
+                        est = entry.stat()
+                        files.append((entry.name, est.st_mtime_ns, est.st_size, est.st_ino))
+                    except OSError:
+                        continue
+    except OSError:
+        return _UNMARKED
+    files.sort()
+    return (dir_stamp, tuple(files))
 
 
 def _pins_mark(pins):
@@ -150,40 +136,18 @@ def require_prog_migrated(store=None):
         return ProgRecords.require_migrated(reader)
 
 
-def _seals_ledger_stamp():
-    """O(1) SQLite witness of the seal rows: PRAGMA data_version + the seal records' updated_at/count."""
-    with Store.reader() as reader:
-        return ProgRecords.change_witness(reader, kinds=('seal',))
-
-
-def _seal_ledger_mark():
-    """Cheap seal-ledger file witness (path, mtime_ns, size, ino), or _UNMARKED when it is absent/unreadable."""
-    try:
-        path = Path(oc_history_settings.load().mark_path('seals'))
-    except Exception:  # noqa: BLE001
-        return _UNMARKED
-    return (str(path), _file_stamp(path))
-
-
 def _ledger_mark(evidence):
-    ledger_fn = getattr(evidence, 'ledger', None)
-    if _is_default_fn(ledger_fn, 'oc_seal_ledger', 'read'):
-        return _seal_ledger_mark()
+    """No file witness for the seal ledger: it reads through the store, so a file mark cannot prove it unchanged."""
     return _UNMARKED
 
 
 def _queue_mark(queue):
     if queue is None:
         return None
-    if not _is_default_fn(getattr(type(queue), 'status', None), 'seal_queue', 'SealQueue.status'):
+    path = getattr(queue, 'path', None)
+    if path is None or not _is_default_fn(getattr(type(queue), 'status', None), 'seal_queue', 'SealQueue.status'):
         return _UNMARKED
-    q_store = getattr(queue, '_store', None)
-    if q_store is not None:
-        witness = ProgRecords.change_witness(q_store, kinds=('seal_request',))
-    else:
-        with Store.reader() as reader:
-            witness = ProgRecords.change_witness(reader, kinds=('seal_request',))
-    return (id(queue), witness)
+    return (id(queue), str(path), _file_stamp(path))
 
 
 def _scan_as_of(scan):
@@ -220,7 +184,7 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
     and the queue. Never a Workflowy read. Reuses cached projections when ledger, queue and scan marks stand."""
     queue = getattr(owner, 'seal_queue', None) or default_queue
     scan = getattr(owner, 'seal_scan', None) or default_scan
-    ledger_mark = _seal_ledger_mark() if _is_default_fn(oc_seal_ledger.latest, 'oc_seal_ledger', 'latest') else _UNMARKED
+    ledger_mark = _UNMARKED
     q_mark = _queue_mark(queue)
     scan_as_of = _scan_as_of(scan)
     mark = (ledger_mark, q_mark, scan_as_of) if ledger_mark is not _UNMARKED and q_mark is not _UNMARKED else _UNMARKED

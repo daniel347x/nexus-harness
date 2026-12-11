@@ -1188,7 +1188,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
-    from oc_common import policy_maps, quick_policy
+    from oc_common import policy_maps
     from oc_registry import state_node
 
     info: dict[str, Any] = {

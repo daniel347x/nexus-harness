@@ -551,24 +551,6 @@ class ProgRecords:
                 "docks": data.get("docks", 0), "entries": [_load(row["body"]) for row in rows],
                 "has_more": has_more}
 
-    # @beacon[
-    #   id=prog@ProgRecords.change_witness,
-    #   slice_labels=opc-program-core,opc-engine,
-    #   kind=ast,
-    #   comment=O(1) change witness for one class of program records: PRAGMA data_version plus the newest updated_at and count of prog_meta and the named kinds' rows, so a caller proves nothing it reads changed without a scan.,
-    # ]
-    @staticmethod
-    def change_witness(store: Store, kinds: Sequence[str] = RECORD_KINDS) -> tuple:
-        """O(1) witness of the seal rows: PRAGMA data_version + the seal records' updated_at/count."""
-        ProgRecords.require_migrated(store)
-        selected = tuple(kinds) or RECORD_KINDS
-        data_version = int(store.read("PRAGMA data_version")[0][0])
-        meta = store.read("SELECT MAX(updated_at) FROM prog_meta")
-        marks = ",".join("?" * len(selected))
-        rows = store.read(f"SELECT MAX(updated_at), COUNT(*) FROM prog_records WHERE kind IN ({marks})",
-                          selected)
-        return (data_version, meta[0][0] if meta else None, rows[0][0], int(rows[0][1]))
-
     # ------------------------------------------------------------------ the card-local writers
 
     # @beacon[

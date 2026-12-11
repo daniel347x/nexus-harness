@@ -81,6 +81,9 @@ def _query(method):
             return self._answer(error=("mark_migration_pending", str(error)))
         except MarkNotFoundError as error:
             return self._answer(error=("not_found", str(error)))
+        except BoomNotMigrated as error:   # subclasses ProgNotMigrated, itself a StoreError: caught first
+            return self._answer(coverage={"prog": "migration_pending"},
+                                error=("boom_migration_pending", str(error)))
         except ProgNotMigrated as error:
             # Fail closed before the store clause: a prog answer that is not migrated is never "unknown coverage".
             return self._answer(
@@ -102,9 +105,6 @@ def _query(method):
             return self._answer(error=("not_found", str(error)))
         except ValueError as error:
             return self._answer(error=("invalid_argument", str(error)))
-        except BoomNotMigrated as error:   # subclasses ProgNotMigrated, itself a StoreError: caught first
-            return self._answer(coverage={"prog": "migration_pending"},
-                                error=("boom_migration_pending", str(error)))
         except (StoreError, sqlite3.Error, OSError) as error:
             return self._answer(data={"state": "unknown"}, coverage={"store": "silent"},
                                 stale=[f"store: {error}"], error=("unknown_coverage", str(error)))

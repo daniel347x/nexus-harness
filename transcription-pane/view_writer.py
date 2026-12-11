@@ -302,7 +302,24 @@ class WriterSources:
         ok = False
         room = pane_room.open_room()
         try:
-            items, m_ans = pane_room.drain_sessions(room, page_size=pane_room.DRAIN_PAGE) if room is not None else ([], None)
+            if room is not None:
+                cursor = None
+                seen_cursors = set()
+                while True:
+                    ans = room.sessions(kind='manager', limit=200, cursor=cursor)
+                    if not isinstance(ans, dict) or not ans.get('ok'):
+                        ok = False
+                        items = []
+                        break
+                    ok = True
+                    items.extend(ans.get('items') or ())
+                    if not ans.get('has_more'):
+                        break
+                    nxt = ans.get('next_cursor')
+                    if not nxt or nxt in seen_cursors:
+                        break
+                    seen_cursors.add(nxt)
+                    cursor = nxt
         finally:
             pane_room.close_room(room)
         if not ok:

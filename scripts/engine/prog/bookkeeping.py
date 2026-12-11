@@ -82,10 +82,14 @@ __all__ = [
     "STATE_MIRROR_MAX_BYTES",
     "TERMINAL_OUTCOMES",
     "acquire_bookkeeping_shared_lock",
+    "arrival_item_key",
     "default_bookkeeping_dir",
+    "in_flight_item_key",
     "normalize_outcome",
     "normalize_program",
     "render_conductor_state",
+    "scope_entry_item_key",
+    "wait_item_key",
 ]
 
 _UNSET = object()
@@ -294,6 +298,55 @@ def normalize_outcome(raw: str) -> str:
         raise BookkeepingInvalid(
             f"an operation outcome is one of {', '.join(sorted(LIVE_OUTCOME_TO_SQL))}, not {raw!r}"
         ) from None
+
+
+def in_flight_item_key(entry: Any, index: int | None = None) -> str:
+    """The one canonical key of an ``in_flight`` entry: its socket, else its session id, else its own key."""
+    if isinstance(entry, Mapping):
+        for name in ("socket", "session_id", "item_key"):
+            value = entry.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+    return f"in_flight-{index}" if index is not None else ""
+
+
+def wait_item_key(wait: Any, index: int | None = None) -> str:
+    """The one canonical key of a ``wait`` entry: ``<kind>:<target|socket>``, else its own key, else its index."""
+    if not isinstance(wait, Mapping):
+        return ""
+    kind = str(wait.get("kind") or "wait").strip() or "wait"
+    ident = str(wait.get("target") or wait.get("socket") or "").strip()
+    if ident:
+        return f"{kind}:{ident}"
+    own = str(wait.get("item_key") or "").strip()
+    if own:
+        return own
+    return f"{kind}:{index}" if index is not None else ""
+
+
+def scope_entry_item_key(entry: Any, index: int | None = None) -> str:
+    """The one canonical key of a ``scope_entry``: its handle, scope, ap, name or own key."""
+    if isinstance(entry, Mapping):
+        for name in ("handle", "scope", "ap", "name", "item_key"):
+            value = entry.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return f"scope-{index}" if index is not None else ""
+    value = str(entry or "").strip()
+    if value:
+        return value
+    return f"scope-{index}" if index is not None else ""
+
+
+def arrival_item_key(arrival: Any, index: int = 0) -> str:
+    """The one canonical key of an ``unreviewed_arrival``: its return id, socket or id, else its index."""
+    if isinstance(arrival, Mapping):
+        for name in ("return_id", "socket", "id", "item_key"):
+            value = arrival.get(name)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return f"arrival-{index}"
 
 
 @contextmanager

@@ -1166,6 +1166,29 @@ def read_files(context: dict, manifest: dict, root: str | Path) -> dict:
     return out
 
 
+def _tenure_session_ids(row: dict) -> tuple[str, ...]:
+    """Every session id one registry/tenure row binds, whichever backend wrote it (``ses_``, ``cc-``, ``agy-``)."""
+    exec_id = (row.get("execution") or {}).get("id") if isinstance(row.get("execution"), dict) else None
+    return tuple(
+        value for value in (
+            row.get("session"), row.get("opencode_session_id"),
+            row.get("claude_session_id"), row.get("antigravity_session_id"), exec_id,
+        )
+        if isinstance(value, str) and value
+    )
+
+
+def _tenure_priority(row: dict) -> tuple[int, int, str]:
+    """Sort key for "this program's current tenure": open first, then the highest ``(number, sub_ordinal)``."""
+    state = str(row.get("tenure_state") or row.get("state") or "").strip().lower()
+    is_open = 1 if state == "open" else 0
+    try:
+        number = int(row["number"]) if row.get("number") is not None else -1
+    except (TypeError, ValueError):
+        number = -1
+    return (is_open, number, str(row.get("sub_ordinal") or ""))
+
+
 async def program_pointers(program: str, wf, *, base: str | None = None) -> dict:
     """The recorded pointers ``startup_material`` reads, through U1's own O(1) light context: root, policy (its
     StageConfiguration note or the root's policy), the live state handle, the current Conductor row's Briefs and
@@ -1179,7 +1202,8 @@ async def program_pointers(program: str, wf, *, base: str | None = None) -> dict
     value = state.get("value") if isinstance(state.get("value"), dict) else {}
     policy = found.get("policy") if isinstance(found.get("policy"), dict) else {}
     rows = [r for r in found.get("registry") or [] if isinstance(r, dict)]
-    row = next((r for r in reversed(rows) if base and r.get("opencode_session_id") == base), rows[-1] if rows else {})
+    matched = [r for r in rows if base and base in _tenure_session_ids(r)]
+    row = max(matched, key=_tenure_priority) if matched else (max(rows, key=_tenure_priority) if rows else {})
     decisions = {"last_decision": [h for h in _items(value.get("last_decision")) if isinstance(h, str)],
                  "policy": [h for h in _items(policy.get("decision") or policy.get("accepted_by")) if isinstance(h, str)]}
     return {"program": program, "program_root": program,

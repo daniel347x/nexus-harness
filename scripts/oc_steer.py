@@ -676,90 +676,6 @@ async def _meta_program_now(program: str) -> tuple[object | None, str]:
         return None, f"unavailable ({type(e).__name__}: {str(e)[:120]})"
 
 
-def _all_room_tenures(scope: str) -> list[dict]:
-    """Every seats_tenures row for one program, drained fail-closed through oc_common.all_tenures."""
-    from engine.room import Room
-    from oc_common import all_tenures
-    room = Room.open()
-    try:
-        rows = all_tenures(room, scope, index_only=True)
-    finally:
-        room.store.close()
-    return [{**row, "execution": {"backend": row.get("backend"), "id": row.get("session")}}
-            for row in rows]
-
-
-# @beacon[
-#   id=auto-beacon@resolve_conductor-0hda,
-#   role=resolve_conductor,
-#   slice_labels=opc-basic,opc-addressing,opc-data-questions,
-#   kind=ast,
-#   comment=Legacy Meta fallback for isolated tests and explicit targets (OpenCode, Claude, or Antigravity agy-): resolves the program's acting Conductor across all 3 backends through _meta_program_now without _agy_without_meta_feed or --sid error remedies (production CLI paths route through Seats.resolve in run()).,
-# ]
-async def resolve_conductor(program: str, explicit_sid: str | None, sessions: list[dict] | None,
-                            oc_error: str | None = None) -> tuple[dict, str, str, dict | None]:
-    """→ (session, root_name_line, program short name, registry row ``{number, session}`` or None). The session is an
-    OpenCode session dict, a Claude Code target (`backend: claude`), or an Antigravity target (`backend: antigravity`).
-    Without --sid the Conductor is Meta's one answer, read now through `_meta_program_now`: ``program(p, fresh=True)``
-    through ``rules.acting_conductor``, the newest bound registry row, if its backend reports its session live (never
-    an older row), and UNKNOWN while that backend cannot be read (R9 as amended). When Meta is absent/unavailable,
-    degrades cleanly instead of raising.
-    sessions None = this run's OpenCode read failed (oc_error says why): a Claude or Antigravity Conductor is still
-    steered; an OpenCode one, or none, is refused as OpenCode unavailable.
-    An explicit root read also records registry evidence for a legacy Conductor's resume stamp."""
-    by_id = sessions_by_id(sessions) if sessions is not None else {}
-    root_name = ""
-    row = None
-    if explicit_sid:
-        if is_agy_handle(explicit_sid):
-            s = agy_target(explicit_sid)
-        elif is_claude_handle(explicit_sid):
-            s = claude_target(explicit_sid)
-        elif sessions is None:
-            raise SystemExit(f"OpenCode unavailable: {oc_error}")
-        else:
-            s = resolve_sid_prefix(explicit_sid, sessions)
-        # still read the root (for --record naming); tolerate Workflowy being down
-        try:
-            async with Workflowy() as wf:
-                root_name, root_note = await wf.read_note(program)
-        except Exception as e:  # noqa: BLE001
-            print(f"(note: Workflowy root read failed, naming falls back to the handle: {str(e)[:120]})")
-        s = {**s, '_program_conductor': any(t.get("session") == s['id'] for t in _all_room_tenures(program))}
-        return s, root_name, program_short_name(root_name, program), None
-    view, meta_status = await _meta_program_now(program)
-    if meta_status.startswith("unavailable"):
-        raise SystemExit(f"{program}: Meta {meta_status}")
-    if view is None or not view.tenures:
-        from engine.meta.views import format_coverage, source_silent
-        wf_cov = ((view.coverage if view else {}) or {}).get("workflowy")
-        wf_silent = view is not None and source_silent(view, "workflowy")
-        raise SystemExit(f"{program}: " + (f"its root could not be read ({format_coverage(wf_cov)})" if wf_silent
-                                           else "no `sessions` registry rows in the root note"))
-    from engine.meta.rules import acting_conductor
-    current, why = acting_conductor(view)   # Meta's one answer, from its own fresh read of its backends (R9)
-    root_name = view.name or ""
-    if current is None and sessions is None:
-        raise SystemExit(f"OpenCode unavailable: {oc_error}")
-    if current is None:
-        listing = "\n".join(f"  -{int(t.get('number') or 0):03d} sid={t.get('session') or 'null'} state={t.get('state')}"
-                            for t in view.tenures)
-        raise SystemExit(f"{program}: no registry row has a LIVE session ({why}):\n{listing}")
-    row = {"number": int(current.get("number") or 0), "session": current["session"]}
-    if is_agy_handle(current["session"]):
-        # the program's current Conductor runs on Antigravity: never fall back to an older OpenCode or Claude row
-        return agy_target(current["session"]), root_name, program_short_name(root_name, program), row
-    if is_claude_handle(current["session"]):
-        # the program's current Conductor runs on Claude Code: never fall back to an older OpenCode row
-        return claude_target(current["session"]), root_name, program_short_name(root_name, program), row
-    if sessions is None:   # an OpenCode Conductor, and this run cannot read OpenCode to reach it
-        raise SystemExit(f"OpenCode unavailable: {oc_error}")
-    if current["session"] not in by_id:
-        raise SystemExit(f"{program}: Meta names -{row['number']:03d} ({current['session']}), but this run's OpenCode "
-                         "session list does not hold it")
-    return by_id[current["session"]], root_name, program_short_name(root_name, program), row
-
-
 # ----------------------------------------------------------------------------- Claude Code targets
 
 
@@ -1749,13 +1665,9 @@ def _record_note_meta(store, node_ap: str, program_ap: str, node_uuid) -> None:
     if not node_ap or not node_uuid:
         return
     try:
-        from engine.meta import index as meta_index
         from engine.meta import records as meta_records
         from engine.meta.kinds import load_kinds
         meta_records.ensure(store)
-        # Meta's records.put advances the program listing's revision (P0 #3), which lives in the index schema:
-        # a store that holds the note record but not the index would fail the insert ("no such table: meta_cursors").
-        meta_index.ensure(store)
         now = time.time()
         row = {"ap": node_ap, "kind": "note", "list_version": load_kinds().list_version,
                "program": program_ap, "node": str(node_uuid), "carriers": 1, "refs": None,

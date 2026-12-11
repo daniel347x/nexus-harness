@@ -768,20 +768,6 @@ async def _stage_source(packet, wf, index, notes):
         except Exception:  # noqa: BLE001 — an unreadable store never re-promotes the seed
             pdata = {}
     handle = _handle(pdata.get("stage_config_handle"))
-    if not handle:
-        # A fresh program admitted no policy yet: its launch seed's pointer still names the StageConfiguration,
-        # and the pointer alone is read — its content is never re-promoted into policy authority.
-        try:
-            block = extract_yaml_block(root_note, "program_interface") or {}
-        except Exception:  # noqa: BLE001 — a malformed root note names nothing
-            block = {}
-        interface = block.get("program_interface") if isinstance(block, dict) and "program_interface" in block else block
-        seed = interface.get("seed") if isinstance(interface, dict) else None
-        pointer = seed.get("stage_configuration") if isinstance(seed, dict) else None
-        if isinstance(pointer, dict):
-            handle = _handle(pointer.get("handle"))
-        elif isinstance(pointer, str):
-            handle = _handle(pointer)
     pol_dict = pdata.get("policy") if isinstance(pdata.get("policy"), dict) else None
     kind = pdata.get("kind")
     if kind == "quick" or pdata.get("policy_source") in ("quick_policy", "root_policy", "seed_stub"):

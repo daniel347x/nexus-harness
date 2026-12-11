@@ -6374,21 +6374,33 @@ def _phase2_extra(desired):
     return {key: copy.deepcopy(value) for key, value in (desired or {}).items() if key not in skip}
 
 
-def _wait_item_key(wait):
-    """One wait's stable item key: its kind and target (the socket stands in when no target is named)."""
-    if not isinstance(wait, dict):
-        return ""
-    return f"{wait.get('kind', 'wait')}:{wait.get('target') or wait.get('socket') or ''}"
+def _wait_item_key(wait, index=None):
+    """One wait's canonical item key, from the one keying module (`engine.prog.bookkeeping`)."""
+    from engine.prog.bookkeeping import wait_item_key
+    return wait_item_key(wait, index)
 
 
-def _arrival_item_key(arrival, index):
-    """One unreviewed arrival's stable item key: its return id, else its socket or id, else its index."""
-    if not isinstance(arrival, dict):
-        return str(index)
-    return str(arrival.get("return_id") or arrival.get("socket") or arrival.get("id") or index)
+def _arrival_item_key(arrival, index=0):
+    """One unreviewed arrival's canonical item key, from the one keying module."""
+    from engine.prog.bookkeeping import arrival_item_key
+    return arrival_item_key(arrival, index)
 
 
-def _phase2_items(desired, previous):
+def _open_baton_keys(bookkeeping, runtime, program):
+    """The live baton's open ``wait``/``unreviewed_arrival`` keys, so a commit settles any it does not restate."""
+    from engine.prog.bookkeeping import ProgNotMigrated
+    try:
+        baton = bookkeeping.get_baton(_runtime_store(runtime), program)
+    except ProgNotMigrated:      # pre-cutover: no baton exists, so no carried key to settle
+        return {}
+    if not baton:
+        return {}
+    items = baton.get("items") or {}
+    return {kind: {row["item_key"] for row in items.get(kind, []) if row.get("status") == "open"}
+            for kind in ("wait", "unreviewed_arrival")}
+
+
+def _phase2_items(desired, previous, *, previous_open_keys=None):
     upserts, settles = [], []
     current = {row.get("socket"): row for row in (previous.get("in_flight") or [])
                if isinstance(row, dict) and isinstance(row.get("socket"), str)}
@@ -6410,20 +6422,37 @@ def _phase2_items(desired, previous):
     # The waits and unreviewed arrivals are items too: a step carries them forward from the state
     # projection (its run authors none), and a hand-off replaces them with the baton it authors,
     # so anything absent from the new desired set is settled — never silently kept or dropped.
-    previous_waits = {_wait_item_key(row): row for row in (previous.get("waits") or []) if isinstance(row, dict)}
-    wanted_waits = {_wait_item_key(row): row for row in (desired.get("waits") or []) if isinstance(row, dict)}
-    previous_waits.pop("", None)
-    wanted_waits.pop("", None)
+    # ``previous_open_keys`` adds the keys the live baton still holds open under a spelling the
+    # desired set no longer derives (a migrated legacy key): those settle too.
+    previous_waits = {}
+    for index, row in enumerate(previous.get("waits") or []):
+        key = _wait_item_key(row, index)
+        if key:
+            previous_waits.setdefault(key, row)
+    wanted_waits = {}
+    for index, row in enumerate(desired.get("waits") or []):
+        key = _wait_item_key(row, index)
+        if key:
+            wanted_waits.setdefault(key, row)
     upserts.extend({"item_kind": "wait", "item_key": key, "status": "open", "payload": copy.deepcopy(row)}
                    for key, row in sorted(wanted_waits.items()))
-    settles.extend(("wait", key) for key in sorted(previous_waits.keys() - wanted_waits.keys()))
-    previous_arrivals = {_arrival_item_key(row, index): row
-                         for index, row in enumerate(previous.get("unreviewed_arrivals") or [])}
-    wanted_arrivals = {_arrival_item_key(row, index): row
-                       for index, row in enumerate(desired.get("unreviewed_arrivals") or [])}
+    previous_wait_keys = set(previous_waits) | set((previous_open_keys or {}).get("wait") or ())
+    settles.extend(("wait", key) for key in sorted(previous_wait_keys - set(wanted_waits)))
+    previous_arrivals = {}
+    for index, row in enumerate(previous.get("unreviewed_arrivals") or []):
+        key = _arrival_item_key(row, index)
+        if key:
+            previous_arrivals.setdefault(key, row)
+    wanted_arrivals = {}
+    for index, row in enumerate(desired.get("unreviewed_arrivals") or []):
+        key = _arrival_item_key(row, index)
+        if key:
+            wanted_arrivals.setdefault(key, row)
     upserts.extend({"item_kind": "unreviewed_arrival", "item_key": key, "status": "open",
                     "payload": copy.deepcopy(row)} for key, row in sorted(wanted_arrivals.items()))
-    settles.extend(("unreviewed_arrival", key) for key in sorted(previous_arrivals.keys() - wanted_arrivals.keys()))
+    previous_arrival_keys = set(previous_arrivals) | set(
+        (previous_open_keys or {}).get("unreviewed_arrival") or ())
+    settles.extend(("unreviewed_arrival", key) for key in sorted(previous_arrival_keys - set(wanted_arrivals)))
     return upserts, settles
 
 
@@ -6593,7 +6622,8 @@ def _commit_sqlite_step(journal, runtime, *, log_handle):
     # returned assignment settles here, and the authored memory retirements reach SQLite too.
     desired = _assignment_projection(plan, sockets, final=True)
     previous = plan["state"]["value"]
-    upserts, settles = _phase2_items(desired, previous)
+    upserts, settles = _phase2_items(
+        desired, previous, previous_open_keys=_open_baton_keys(bookkeeping, runtime, journal.program))
     try:
         result = bookkeeping.step(
             journal.program, journal_key=_journal_key(journal),
@@ -6628,7 +6658,8 @@ def _commit_sqlite_handoff(journal, runtime, *, log_handle):
     # set, so a wait or arrival the strip does not restate is settled by the same diff.
     desired["waits"] = copy.deepcopy(plan["input"].get("waits", []))
     desired["unreviewed_arrivals"] = copy.deepcopy(plan["input"].get("unhandled_returns", []))
-    upserts, settles = _phase2_items(desired, previous)
+    upserts, settles = _phase2_items(
+        desired, previous, previous_open_keys=_open_baton_keys(bookkeeping, runtime, journal.program))
     chat_notes = journal.data.get("chat_captures") or []
     try:
         result = bookkeeping.handoff(

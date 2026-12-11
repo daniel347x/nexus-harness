@@ -1017,11 +1017,6 @@ async def _records(program: str) -> dict:
         name, note = await wf.read_note(program)
         note = html.unescape(note or "")
         interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
-        if not stage_handle and isinstance(interface, dict):
-            # W4-A's root pointer stands in only while Room.policy has no authoritative stage handle.
-            seed = interface.get("seed") if isinstance(interface.get("seed"), dict) else {}
-            value = seed.get("stage_configuration")
-            stage_handle = (value.get("handle") if isinstance(value, dict) else value) or None
         _, kids = await cached_children(wf, program)
         working = next((k for k in kids if WORKING_NOTES.match(k.get("name") or "")), None)
         found = [k for k in kids if HOT_LIST.match(k.get("name") or "")]

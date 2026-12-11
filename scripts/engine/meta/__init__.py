@@ -1324,7 +1324,7 @@ class Meta:
     def _read_seats_tenures(self, *, scope: str | None = None, session: str | None = None,
                             role: str | None = None) -> list[dict]:
         """Read the one tenure authority, strictly read-only; an unreadable table raises (never an empty answer)."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_tenures'"):
+        if not self.store.table_exists("seats_tenures"):
             return []
         where, args = [], []
         for column, value in (("scope", scope), ("session", session), ("role", role)):
@@ -1350,10 +1350,53 @@ class Meta:
 
     def _read_mirror_conflicts(self, scope: str) -> list[str]:
         """Read P2's mirror conflicts for one scope, read-only and empty when that table is not present."""
-        if not self.store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name='seats_mirror_conflicts'"):
+        if not self.store.table_exists("seats_mirror_conflicts"):
             return []
         return [str(row["detail"]) for row in self.store.read(
             "SELECT detail FROM seats_mirror_conflicts WHERE scope=?", (scope,))]
+
+    # @beacon[
+    #   id=engine-meta@_mirror_conflicts_for,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=One O(1) grouped read of seats_mirror_conflicts for a whole program listing, 500 handles a chunk, so a page never runs one query per program.,
+    # ]
+    def _mirror_conflicts_for(self, handles: Sequence[str]) -> dict[str, list[str]]:
+        """P2's mirror conflicts for many programs at once: ``{handle: [detail]}``, empty for a program with none."""
+        want = [handle for handle in dict.fromkeys(handles or ()) if handle]
+        out: dict[str, list[str]] = {handle: [] for handle in want}
+        if not want or not self.store.table_exists("seats_mirror_conflicts"):
+            return out
+        for at in range(0, len(want), BATCH):
+            chunk = want[at:at + BATCH]
+            for row in self.store.read(
+                    "SELECT scope, detail FROM seats_mirror_conflicts WHERE scope IN ("
+                    + ",".join("?" * len(chunk)) + ")", tuple(f"program:{handle}" for handle in chunk)):
+                scope = str(row["scope"] or "")
+                if scope.startswith("program:") and scope[len("program:"):] in out:
+                    out[scope[len("program:"):]].append(str(row["detail"]))
+        return out
+
+    # @beacon[
+    #   id=engine-meta@_primary_tenures_for,
+    #   slice_labels=opc-program-core,opc-engine,
+    #   kind=ast,
+    #   comment=One O(1) grouped read of the primary Manager tenures for a whole session batch, 500 ids a chunk, open and highest number first, so a listing never runs one seats_tenures query per session.,
+    # ]
+    def _primary_tenures_for(self, session_ids: Sequence[str]) -> dict[str, dict]:
+        """Each session's primary Manager tenure (``scope=''``, ``role='primary'``), open and highest first."""
+        want = [sid for sid in dict.fromkeys(session_ids or ()) if sid]
+        out: dict[str, dict] = {}
+        if not want or not self.store.table_exists("seats_tenures"):
+            return out
+        for at in range(0, len(want), BATCH):
+            chunk = want[at:at + BATCH]
+            for row in self.store.read(
+                    "SELECT * FROM seats_tenures WHERE scope = '' AND role = 'primary' AND session IN ("
+                    + ",".join("?" * len(chunk)) + ") "
+                    "ORDER BY (state = 'open') DESC, number DESC, sub_ordinal DESC", tuple(chunk)):
+                out.setdefault(row["session"], dict(row))
+        return out
 
     def _observe_mirror_roots(self, report: dict) -> None:
         """Observe the raw root mirror of every program the tenure authority names, once a pass (Keeper's P8 input)."""
@@ -2063,7 +2106,7 @@ class Meta:
         derives it from its card exactly as ``Meta._program_view`` reads it, never a second authority.
         No source I/O occurs here."""
         ids = [s for s in dict.fromkeys(sessions) if s]
-        covered = rows is not None and all(s in rows for s in ids)
+        covered = rows_complete or (rows is not None and all(s in rows for s in ids))
         known = {} if covered else ({r["id"]: r for r in index.sessions(self.store, ids=ids)} if ids else {})
         known.update({k: v for k, v in (getattr(self, "_pending", None) or {}).items() if k in ids})
         known.update({k: v for k, v in (rows or {}).items() if k in ids})
@@ -2190,7 +2233,7 @@ class Meta:
     #   id=engine-meta@sessions,
     #   slice_labels=opc-engine,
     #   kind=ast,
-    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows and (across more than one program) tenures of the whole batch read in one grouped read each; rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
+    #   comment=Read many session views from the index in chunks, with coverage and standing holders gathered once and the legs, close rows, every program's tenures and every session's primary Manager tenure read in one grouped read each (none per session, none per program); rows= projects a listing's already-read index rows without a second read (W4-E, Room.sessions_by_id). Non-fresh reads never cold-fetch missing ids. Fresh batches share OpenCode active and shell reads but fetch Claude and Antigravity cards individually for every requested id; unavailable backend evidence remains unknown. Fresh patches affect this answer only, not the SQLite index.,
     # ]
     def sessions(self, ids, *, fresh: bool = False, rows: dict | None = None) -> dict[str, SessionView]:
         """``session(id)`` for each of ``ids`` at once, from the index: ``{id: SessionView}`` in the order asked. One
@@ -2215,11 +2258,14 @@ class Meta:
         # A batch spanning more than one program reads every program's tenures once (a grouped read), never one
         # index.tenures query per program as `_session_view`'s lazy fill would (P0 #3, 2026-12-10).
         programs = {r.get("program") for r in read.values() if r.get("program")}
-        tenures = index.tenures_by_program(self.store) if len(programs) > 1 else {}
+        by_prog = index.tenures_by_program(self.store) if programs else {}
+        tenures = {p: by_prog.get(p, []) for p in programs}
+        primary_tenures = self._primary_tenures_for(list(read))
         out = {}
         for sid in wanted:
             row = read.get(sid)
-            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, legs=legs, closes=closes) if row \
+            out[sid] = self._session_view(row, holds.get(sid), coverage, tenures, legs=legs, closes=closes,
+                                          primary_tenures=primary_tenures) if row \
                 else SessionView(
                     sid, rules.backend_of(sid), UNKNOWN, None, None, None, None, None, None, None, Reading(UNKNOWN, None),
                     None, None, _holding(holds.get(sid)), (),
@@ -2690,8 +2736,8 @@ class Meta:
         return coverage_entry("ok")
 
     def _tenures_for(self, handles: Sequence[str]) -> dict[str, list[dict[str, Any]]]:
-        """W4-E: one grouped tenures read for many programs — W4-A wide ``seats_tenures`` when present, else the legacy
-        ``meta_tenures`` — mapped to the tenure row shape ``_program_view``/``program_data`` read."""
+        """W4-E: one grouped ``seats_tenures`` read for many programs, mapped to the tenure row shape
+        ``_program_view``/``program_data`` read."""
         want = list(dict.fromkeys(handles))
         out: dict[str, list[dict[str, Any]]] = {handle: [] for handle in want}
         if not want:
@@ -2716,30 +2762,7 @@ class Meta:
                                             "since": row["started_at"], "until": row["ended_at"],
                                             "ending": row["ending"], "page": row["page"],
                                             "title": row["title"], "backend": row["backend"],
-                                            "role": row["role"],
-                                            "lifecycle_state": row["state"]})
-        # Both mirrors of the one registry may hold rows (a fixture or a migrated history): a legacy number the wide
-        # read does not have is added, while a number the wide authority has is never displaced.
-        seen = {handle: {int(row.get("number") or 0) for row in rows} for handle, rows in out.items()}
-        try:
-            for at in range(0, len(want), BATCH):
-                chunk = want[at:at + BATCH]
-                for row in self.store.read(
-                        "SELECT * FROM meta_tenures WHERE program IN ("
-                        + ",".join("?" * len(chunk)) + ") ORDER BY number", tuple(chunk)):
-                    handle = row["program"]
-                    if handle not in out:
-                        continue
-                    number = int(row["number"] or 0)
-                    if number in seen[handle]:
-                        continue
-                    legacy = dict(row)
-                    legacy.setdefault("tenure_state", legacy.get("state"))
-                    legacy.setdefault("lifecycle_state", legacy.get("state"))
-                    out[handle].append(legacy)
-                    seen[handle].add(number)
-        except Exception:  # noqa: BLE001 — no tenure mirror on an unindexed store
-            pass
+                                            "role": row["role"]})
         for handle in out:
             out[handle].sort(key=lambda row: int(row.get("number") or 0))
         return out
@@ -2782,7 +2805,7 @@ class Meta:
     #   id=engine-meta@Meta.programs,
     #   slice_labels=opc-program-core,opc-engine,opc-room-api,
     #   kind=ast,
-    #   comment=Read all indexed programs through one shared listing coverage snapshot, one seal-ledger batch read (seals(), falling back per row only for records ports without it) and one grouped read each of legs, members and tenures, then the canonical program view; no cold fallback or store writes.,
+    #   comment=Read all indexed programs through one shared listing coverage snapshot, one seal-ledger batch read (seals(), falling back per row only for records ports without it) and one grouped read each of legs, members, tenures and P2 mirror conflicts, then the canonical program view; no cold fallback or store writes.,
     # ]
     def programs(self, *, handles: Sequence[str] | None = None, include_work_facts: bool = True,
                  coverage: dict | None = None, now: float | None = None,
@@ -2836,11 +2859,13 @@ class Meta:
             except Exception:  # noqa: BLE001 — no producer (or no matching table row): no scheduled waits
                 card_locals = {}
         catalog = session_kinds.catalog() if any(members.values()) else None
+        mirror_conflicts = self._mirror_conflicts_for(chosen)
         return tuple(self._program_view(
             handle, {"row": by_handle[handle], "legs": legs[handle], "members": members[handle],
                      "tenures": tenures[handle], "card_locals": card_locals.get(handle, {})},
             cov, include_work_facts=include_work_facts, seals=seals_val, tenure_sessions=tenure_sessions,
-            catalog=catalog, now=ts, rows_complete=True) for handle in chosen)
+            catalog=catalog, now=ts, rows_complete=True,
+            mirror_conflicts=mirror_conflicts.get(handle, ())) for handle in chosen)
 
     @staticmethod
     def _socket_legs_kept(legs: list[dict], kinds: dict | None) -> list[dict]:
@@ -2861,11 +2886,13 @@ class Meta:
         kinds = record_kinds.kinds_of(
             self.store, [leg["socket"] for found in legs.values() for leg in found]) if legs else None
         tenure_sessions = self._tenure_sessions(tenures, {h: {r["id"] for r in found} for h, found in members.items()})
+        mirror_conflicts = self._mirror_conflicts_for([r["handle"] for r in rows])
         for row in rows:
             view = self._program_view(row["handle"], {
                 "row": row, "legs": self._socket_legs_kept(legs.get(row["handle"]) or [], kinds),
                 "members": members.get(row["handle"]) or [], "tenures": tenures.get(row["handle"]) or []},
-                coverage, seals=seals, tenure_sessions=tenure_sessions, catalog=catalog)
+                coverage, seals=seals, tenure_sessions=tenure_sessions, catalog=catalog,
+                mirror_conflicts=mirror_conflicts.get(row["handle"], ()))
             cards.append(ProgramCard(view.handle, view.name, view.kind, view.status, view.conductor, view.running,
                                      view.version))
         outside: dict[str, list] = {"managers": [], "standing": [], "jobs": [], "unplaced": []}
@@ -2900,7 +2927,8 @@ class Meta:
     # ------------------------------------------------------------------ views from rows
 
     def _session_view(self, row: dict, holds: str | None, coverage: dict, tenures: dict | None = None, *,
-                      legs: dict | None = None, closes: dict | None = None) -> SessionView:
+                      legs: dict | None = None, closes: dict | None = None,
+                      primary_tenures: Mapping[str, dict] | None = None) -> SessionView:
         """One indexed (or cold-read) row with birth attribution and its orthogonal assessment.
         ``tenures`` ({program: its tenures}): a batch's cache,
         so its Conductor number reads each program's tenures once (``sessions``). ``legs`` ({socket: its leg}) and
@@ -2937,9 +2965,13 @@ class Meta:
                            and raw_manager_session.strip() else None)
         # W4-A: a primary-role tenure names the Manager Session it serves (its title, else its number + sub ordinal);
         # the authority's answer wins over a card label.
-        own_tenures = (self._read_seats_tenures(session=row["id"]) if hasattr(self, "_read_seats_tenures") else [])
-        primary = next((item for item in own_tenures if (item.get("scope") or "") == ""
-                        and item.get("role") == "primary"), None)
+        own_tenures = ()
+        if primary_tenures is not None:
+            primary = primary_tenures.get(row["id"])
+        else:
+            own_tenures = (self._read_seats_tenures(session=row["id"], scope="", role="primary")
+                           if hasattr(self, "_read_seats_tenures") else [])
+            primary = own_tenures[0] if own_tenures else None
         if primary is not None:
             import re as _re
             match = _re.search(r"Manager-Session-([0-9]+)(?:-([a-z]))?", str(primary.get("title") or ""), _re.I)
@@ -2986,12 +3018,13 @@ class Meta:
     #   id=engine-meta@_program_view,
     #   slice_labels=opc-program-core,opc-optimizer-clock,opc-engine,
     #   kind=ast,
-    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage. W4-E: a lean listing skips work facts, clock passes and the waits hand-in; one batch seals map and tenure-session map replace per-program reads; now drives pause and the Row 6 scheduled_wait projection below Rows 4-5.,
+    #   comment=Project one program snapshot with the F1 orthogonal execution bundle and accepted optimizer work plus the single clock-pass projection. One immutable kind catalog serves pause and optimizer rules; retired Conductors stay outside active execution and unread feeds remain explicit coverage. W4-E: a lean listing skips work facts, clock passes and the waits hand-in; one batch seals map and tenure-session map replace per-program reads; now drives pause and the Row 6 scheduled_wait projection below Rows 4-5. W4-A: the tenure holder's unknown_reason is decided O(1) from this answer's rows and batch mirror conflicts, and an absent OpenCode process projects the resumable closed state.,
     # ]
     def _program_view(self, handle: str, snap: dict, coverage: dict, *, shape: bool = False,
                       sessions: bool = False, include_work_facts: bool = True, seals: Any = None,
                       tenure_sessions: dict | None = None, catalog=None, now: float | None = None,
-                      rows_complete: bool = False) -> ProgramView:
+                      rows_complete: bool = False,
+                      mirror_conflicts: Sequence[str] | None = None) -> ProgramView:
         """Project one program, excluding retired Conductors from execution and quiet-time facts.
 
         W4-E: ``include_work_facts=False`` skips the optimizer work, clock passes, the waits hand-in and
@@ -2999,6 +3032,7 @@ class Meta:
         ``_SEALS_FAILED``: no seal line and ZERO per-row ``port.seal`` calls); ``tenure_sessions`` is the batch map of
         tenure sessions absent from ``members`` (``rows_complete``: never query per program); ``catalog`` is one shared
         session-kind catalog; ``now`` is this answer's single clock reading for pause/wait boundaries.
+        ``mirror_conflicts``: this listing's one grouped P2 read for the program, ``None`` keeping a single read here.
         """
         ts = float(self.clock() if now is None else now)
         row, legs, members = snap["row"], snap.get("legs") or [], snap.get("members") or []
@@ -3013,15 +3047,38 @@ class Meta:
             tenure_sessions = self._tenure_sessions({handle: tenures_rows}, {handle: set(read)})
         known_sessions = {**read, **tenure_sessions}
         live = self._live([t.get("session") for t in tenures_rows], rows=known_sessions, silent=silent, rows_complete=True)
+
+        def unknown_reason(t, c):
+            """The typed four-cause reason a tenure's holder cannot be read here (None when it can), strictly O(1)."""
+            session_id = t.get("session")
+            backend = _backend(c) if c else (rules.backend_of(session_id) if session_id else "opencode")
+            entry = (coverage or {}).get(backend)
+            if session_id and (is_silent(entry) or (backend == "antigravity" and is_not_offered(entry))):
+                return "backend_unreadable"
+            if not c or session_id not in known_sessions:
+                return "session_not_indexed"
+            if _card(c) is None:
+                return "card_missing"
+            return "lifecycle_unknown"
+
         def tenure(t):
             c = known_sessions.get(t.get("session")) or {}
             projected = _lifecycle_read(c, coverage)
             if projected is not None and projected != c.get("state"):
                 c = _lifecycle(c, prior=c, now=ts)
-            return {**t, "live": live(t["session"]) if t.get("session") else None,
-                    "lifecycle_state": _lifecycle_read(c, coverage), "state_at": c.get("state_at"),
+            state = _lifecycle_read(c, coverage)
+            card = _card(c) or {}
+            if (state == "open" and _backend(c) == "opencode"
+                    and (card.get("process") or {}).get("state") == "absent"):
+                # An OpenCode generation whose process is proved absent is the resumable closed reading, not a live
+                # one: the holder evidence names the generation the tenure left behind.
+                state = "closed"
+            item = {**t, "live": live(t["session"]) if t.get("session") else None,
+                    "lifecycle_state": state, "state_at": c.get("state_at"),
                     "state_source": c.get("state_source"), "phase": _canonical_phase(c, coverage),
                     "end_reason": c.get("end_reason")}
+            item["unknown_reason"] = None if item["live"] is not None else unknown_reason(item, c)
+            return item
         tenures = tuple(tenure(t) for t in tenures_rows)
         newest = max((int(t.get("number") or 0) for t in tenures if t.get("session")), default=0)
         current_ids = {t["session"] for t in tenures if t.get("session") and int(t.get("number") or 0) == newest}
@@ -3047,6 +3104,10 @@ class Meta:
             seal_line = _quiet(port.seal, handle) if hasattr(port, "seal") else None
         lifecycle = rules.lifecycle(seal_line, records.get("seal"), (records.get("card") or {}).get("seal_request"))
         problems.extend(lifecycle["problems"])
+        conflicts = (mirror_conflicts if mirror_conflicts is not None
+                     else self._read_mirror_conflicts(f"program:{handle}"))
+        problems.extend(f"mirror_conflict: {detail}" if "mirror_conflict" not in detail else detail
+                        for detail in conflicts)
         if row.get("status") == "sealed" and not lifecycle["sealed"]:
             problems.append("its quick_state says sealed, but no seal record does: read as not sealed")
         conductor = None
@@ -3189,8 +3250,10 @@ class Meta:
             sockets = {index.socket_handle(m["socket"]) for m in members if m.get("socket")}
             leg_by_socket = {leg["socket"]: leg for leg in index.legs_for_sockets(self.store, sockets)}
             closes_by_session = close_state.for_sessions(self.store, [m["id"] for m in members])
+            primary_tenures = self._primary_tenures_for([m["id"] for m in members])
             session_views = tuple(self._session_view(m, holds.get(m["id"]), coverage, bound,
-                                                     legs=leg_by_socket, closes=closes_by_session)
+                                                     legs=leg_by_socket, closes=closes_by_session,
+                                                     primary_tenures=primary_tenures)
                                   for m in members)
         view = ProgramView(handle, row.get("name"), row.get("kind") or UNKNOWN, row.get("promoted"), status,
                            row.get("launched_by"), conductor, tenures,
@@ -3699,7 +3762,7 @@ def _socket_legs(store: Store, legs) -> list[dict]:
 
 
 def _tenure_number(value) -> int | None:
-    """One registry number as an int (``meta_tenures.number``); None when it is not one."""
+    """One registry number as an int (``seats_tenures.number``); None when it is not one."""
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -3714,8 +3777,8 @@ def _conductor_identity(row: dict, facts: dict, program: str | None,
     Its own tenure row when the registry binds it (``current`` is the newest bound number, registry order, never
     liveness or a closed state), else the typed Conductor predicate for one the registry has not caught up with, else a
     plain session. A Conductor's fork is never promoted (it keeps its base's number for display). Never writes and never
-    reads a tenure column the registry does not hold: ``sub_ordinal`` is the literal 0. → (tenure or None,
-    is_conductor, conductor_n, kind, its typed fork source or None).
+    reads a tenure column the registry does not hold: ``sub_ordinal`` is the authority's ``TEXT`` value verbatim.
+    → (tenure or None, is_conductor, conductor_n, kind, its typed fork source or None).
     """
     labels = facts.get("labels") if isinstance(facts.get("labels"), dict) else {}
     metadata = facts.get("metadata") if isinstance(facts.get("metadata"), dict) else {}
@@ -3737,7 +3800,8 @@ def _conductor_identity(row: dict, facts: dict, program: str | None,
             numbers = [n for n in (_tenure_number(t.get("number")) for t in bound or () if t.get("session"))
                        if n is not None]
             current = own_n == max(numbers) if numbers else False
-            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n, "sub_ordinal": 0,
+            return ({"role": "conductor", "scope": f"program:{program}", "number": own_n,
+                     "sub_ordinal": str(own.get("sub_ordinal") or ""),
                      "current": current}, True, own_n, "conductor", fork_source)
         if rules.is_conductor_session(session):
             return None, True, number, "conductor", fork_source

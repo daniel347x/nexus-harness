@@ -41,9 +41,13 @@ from .bookkeeping import (
     Bookkeeping,
     BookkeepingError,
     HISTORY_DOCK_PIN_REASON,
+    arrival_item_key,
     default_bookkeeping_dir,
+    in_flight_item_key,
     normalize_outcome,
     normalize_program,
+    scope_entry_item_key,
+    wait_item_key,
 )
 
 MIGRATION_CODES = frozenset({
@@ -722,8 +726,7 @@ def _state_items(
         if not isinstance(entry, Mapping):
             continue
         add("in_flight",
-            entry.get("socket") or entry.get("session_id") or entry.get("item_key")
-            or f"in_flight-{index}",
+            in_flight_item_key(entry, index) or f"in_flight-{index}",
             socket=entry.get("socket"),
             session=entry.get("session_id") or entry.get("session"),
             payload=entry,
@@ -736,8 +739,7 @@ def _state_items(
         if not isinstance(entry, Mapping):
             continue
         add("wait",
-            entry.get("target") or entry.get("item_key") or entry.get("socket")
-            or f"wait-{index}",
+            wait_item_key(entry, index) or f"wait-{index}",
             socket=entry.get("socket"),
             session=entry.get("session_id") or entry.get("session"),
             payload=entry,
@@ -745,30 +747,35 @@ def _state_items(
 
     for index, entry in enumerate(_sequence(document.get("active_scopes"))):
         if isinstance(entry, Mapping):
-            handle = entry.get("handle") or entry.get("scope") or entry.get("ap") or entry.get("name")
+            handle = scope_entry_item_key(entry, index)
             payload = dict(entry)
         else:
-            handle = entry
+            handle = scope_entry_item_key(entry, index)
             payload = {"handle": entry}
         add("scope_entry", handle or f"scope-{index}", payload=payload)
 
     handoff = _mapping(document.get("handoff"))
-    for index, entry in enumerate(_sequence(handoff.get("unhandled_returns"))):
+    arrival_index = 0
+    for entry in _sequence(handoff.get("unhandled_returns")):
         if not isinstance(entry, Mapping):
             continue
         add("unreviewed_arrival",
-            entry.get("return_id") or entry.get("socket") or f"arrival-{index}",
+            arrival_item_key(entry, arrival_index) or f"arrival-{arrival_index}",
             socket=entry.get("socket"),
             session=entry.get("session_id") or entry.get("session"),
             payload=entry,
             opened_at=entry.get("returned_at") or entry.get("at"))
-    for index, entry in enumerate(_unhandled_returns(base_dir, program)):
+        arrival_index += 1
+    for entry in _unhandled_returns(base_dir, program):
+        if not isinstance(entry, Mapping):
+            continue
         add("unreviewed_arrival",
-            entry.get("return_id") or entry.get("socket") or f"return-{index}",
+            arrival_item_key(entry, arrival_index) or f"arrival-{arrival_index}",
             socket=entry.get("socket"),
             session=entry.get("session_id") or entry.get("session"),
             payload=entry,
             opened_at=entry.get("returned_at") or entry.get("at"))
+        arrival_index += 1
 
     return list(items.values())
 

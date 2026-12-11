@@ -462,7 +462,7 @@ def sessions_by_program(store) -> dict[str, list[dict]]:
 
 
 def _has_table(store, name: str) -> bool:
-    return bool(_read(store, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+    return store.table_exists(name)
 
 
 def _tenure_row(row) -> dict:
@@ -493,6 +493,8 @@ def tenures_by_program(store) -> dict[str, list[dict]]:
         item = _tenure_row(r)
         if item.get("program"):
             out.setdefault(item["program"], []).append(item)
+    return out
+
 
 def legs_for_sockets(store, sockets) -> list[dict]:
     """Every leg of every named socket in one read: a session page shares sockets, so never one query per row."""

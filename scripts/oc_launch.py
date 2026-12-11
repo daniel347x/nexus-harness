@@ -102,8 +102,6 @@ from oc_common import (
     primary_manager_session,
     program_short_name,
     prose_flag,
-    quick_policy,
-
     row_backend,
     row_binding,
     row_session_id,
