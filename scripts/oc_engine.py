@@ -83,6 +83,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from proc_witness import proc_witness, witness_matches
 from published_source import commit_from_cmdline, identity_from_file, stable_entry
 
 HERE = Path(__file__).resolve().parent
@@ -1064,20 +1065,26 @@ def claude_processes() -> int:
 #   id=oc-engine@process_cpu,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Read OpenCode process CPU ticks and exact boot/PID/start identity from WSL proc without a sleep or PowerShell. A saved identity lets a timed-out API still expose CPU; PID reuse or unreadable proc stays unavailable and never becomes an alarm.,
+#   comment=Read OpenCode process CPU ticks from WSL proc without a sleep or PowerShell, taking the exact boot/PID/start identity from the shared proc_witness (the one zombie- and PID-reuse-aware reader). A saved identity is checked by proc_witness.witness_matches, so a replaced or unreadable process stays unavailable and never becomes an alarm.,
 # ]
 def process_cpu(pid: int, expected: dict | None = None) -> dict:
-    """One cheap CPU counter sample; interval percent is calculated from the previous minute's same identity."""
-    try:
-        path = PROC / str(pid)
-        stat = (path / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
-        sample = {"pid": pid, "start_ticks": int(stat[19]), "ticks": int(stat[11]) + int(stat[12]),
-                  "boot": (PROC / "sys/kernel/random/boot_id").read_text(encoding="utf-8").strip(),
-                  "at": float((PROC / "uptime").read_text(encoding="utf-8").split()[0]),
-                  "hz": os.sysconf("SC_CLK_TCK")}
-        if expected and any(sample[key] != expected.get(key) for key in ("pid", "start_ticks", "boot")):
+    """One cheap CPU counter sample; the process identity comes from proc_witness and a saved identity is checked
+    through witness_matches, so interval percent is calculated only from the previous minute's same process."""
+    witness = proc_witness(pid)
+    if witness is None:
+        return {"error": "the saved OpenCode process has been replaced"}
+    if expected is not None:
+        saved = {"pid": expected.get("pid"), "start_ticks": expected.get("start_ticks"),
+                 "boot_id": expected.get("boot")}
+        if witness_matches(saved) is not True:
             return {"error": "the saved OpenCode process has been replaced"}
-        return sample
+    try:
+        stat = (PROC / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        return {"pid": witness["pid"], "start_ticks": witness["start_ticks"],
+                "ticks": int(stat[11]) + int(stat[12]),
+                "boot": witness["boot_id"],
+                "at": float((PROC / "uptime").read_text(encoding="utf-8").split()[0]),
+                "hz": os.sysconf("SC_CLK_TCK")}
     except (OSError, ValueError, IndexError):
         return {"error": "OpenCode CPU counters are unavailable in proc"}
 
@@ -1988,20 +1995,22 @@ def send(text: str, *, dry_run: bool = False, patience: float = PATIENCE) -> dic
 #   id=oc-engine@check,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing.,
+#   comment=The existing minute check outside the keeper: judge and advance retain sustained alarms and one recovery through the primary's at-once path. Tailscale's shared snapshot is retried; a non-running Windows service or missing Serve entry is repaired and verified before its four independent rows are judged. The native-surface row's one act starts an unchecked runtime's static check as its detached transient unit (start_native_checks) and mirrors check_started to the top-level native-surface record oc_native reads. Every repair is journalled; running Windows services, the keeper, App and host are never restarted here. No store mutation. Claude verdicts, workspace replacement, other jobs and CPU retain their existing machinery. Dry-run changes and opens nothing. Its JSON envelope carries schema engine-check/1.,
 # ]
 def check(now: float | None = None, *, dry_run: bool = False, world: dict | None = None,
           patience: float = PATIENCE) -> dict:
-    """One look → {state, reason, told (alarm · recovery · None), sent, owed, memory, jobs ({unit: state}), jobs_told
-    ([(unit, alarm · recovery)]: an alarm told again is an alarm), jobs_sent}. ``world`` (tests) passes the unit's
-    reading (``unit``) and the jobs' (``jobs``), what is read from systemd or real-answer probes. Prior job memory
-    supplies the CPU baseline and the same stored job verdict machinery carries count trends, the count told and
-    sustained trouble; no second alarm path. Tailscale recovery runs here, outside the read-only answer thread."""
+    """One look → {schema: "engine-check/1", state, reason, told (alarm · recovery · None), sent, owed, memory,
+    jobs ({unit: state}), jobs_told ([(unit, alarm · recovery)]: an alarm told again is an alarm), jobs_sent}.
+    ``world`` (tests) passes the unit's reading (``unit``) and the jobs' (``jobs``), what is read from systemd or
+    real-answer probes. Prior job memory supplies the CPU baseline and the same stored job verdict machinery carries
+    count trends, the count told and sustained trouble; no second alarm path. Tailscale recovery runs here, outside the
+    read-only answer thread."""
     world = world or {}
     now = time.time() if now is None else now
     with _alone() as alone:
         if not alone:
-            return {"state": "busy", "reason": "another engine check is looking now: nothing done", "told": None,
+            return {"schema": "engine-check/1",
+                    "state": "busy", "reason": "another engine check is looking now: nothing done", "told": None,
                     "sent": None, "owed": False, "memory": recall(), "jobs": None, "jobs_told": [], "jobs_sent": None}
         memory = recall()
         unit = world["unit"] if "unit" in world else unit_state()
@@ -2035,7 +2044,8 @@ def check(now: float | None = None, *, dry_run: bool = False, world: dict | None
                 "check_started": dict((new["jobs"].get("native-surface") or {}).get("check_started") or {})}
             remember(new)
     refused = [s for s in (sent, jobs_sent) if s and s["outcome"] == "refused"]
-    return {"state": verdict["state"], "reason": verdict["reason"], "told": owed and owed["what"], "sent": sent,
+    return {"schema": "engine-check/1",
+            "state": verdict["state"], "reason": verdict["reason"], "told": owed and owed["what"], "sent": sent,
             "owed": bool(refused), "memory": new, "jobs": {u: v["state"] for u, v in jobs.items()},
             "jobs_told": told, "jobs_sent": jobs_sent}
 
@@ -2477,11 +2487,12 @@ def _daily_word(last: dict) -> str:
 #   id=oc-engine@status,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine status: report the keeper's heartbeat, MainPID /proc source cross-check, oc-engine-check timer and latest engine-check.json summary, and oc-engine-daily timer and newest daily run (JSON or concise text; exit 2 when the keeper heartbeat is stale or unreadable).,
+#   comment=oc.sh engine status: report the keeper's heartbeat, MainPID /proc source cross-check, oc-engine-check timer and latest engine-check.json summary, and oc-engine-daily timer and newest daily run (JSON or concise text; exit 2 when the keeper heartbeat is stale or unreadable). The JSON envelope carries schema engine-status/1 and source_mode (the heartbeat identity's mode, or unknown) beside those keys.,
 # ]
 def status(as_json: bool) -> int:
     """`engine status`: the keeper's heartbeat and unit (and the source it says it runs, cross-checked against the live
-    MainPID's cmdline), the check's timer and memory, and the daily pass's timer and newest run."""
+    MainPID's cmdline), the check's timer and memory, and the daily pass's timer and newest run. The JSON also names
+    its envelope (schema engine-status/1) and the source's mode as source_mode."""
     from engine.keeper import Keeper
     from engine.seats.health import STALE_AFTER
     from engine.store import Store, patience
@@ -2497,8 +2508,11 @@ def status(as_json: bool) -> int:
     source = keeper_source(beat, unit)
     daily_timer, last = unit_state(f"{DAILY}.timer"), last_daily()
     fresh = beat is not None and time.time() - max(beat["started_at"] or 0, beat["ended_at"] or 0) <= STALE_AFTER
+    mode = (beat_source(beat) or {}).get("mode")
+    source_mode = mode if mode in ("published", "checkout_local") else "unknown"
     if as_json:
-        print(json.dumps({"heartbeat": beat, "source": source, "fresh": fresh, "store_error": error, "unit": unit,
+        print(json.dumps({"schema": "engine-status/1", "source_mode": source_mode,
+                          "heartbeat": beat, "source": source, "fresh": fresh, "store_error": error, "unit": unit,
                           "check": {"timer": timer, "memory": memory}, "daily": {"timer": daily_timer, "last": last}},
                          ensure_ascii=False, indent=1))
         return 0 if fresh else 2
