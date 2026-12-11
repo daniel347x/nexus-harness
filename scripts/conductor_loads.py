@@ -1167,12 +1167,14 @@ def read_files(context: dict, manifest: dict, root: str | Path) -> dict:
 
 
 async def program_pointers(program: str, wf, *, base: str | None = None) -> dict:
-    """The recorded pointers ``startup_material`` reads, through U1's own context reader: root, policy (its
+    """The recorded pointers ``startup_material`` reads, through U1's own O(1) light context: root, policy (its
     StageConfiguration note or the root's policy), the live state handle, the current Conductor row's Briefs and
-    the decisions the state names. The accepted-frontier chronology and Brief-named purpose are not crawled here:
-    they stay named gaps unless the policy records them."""
-    from conductor_bookkeeping import BookkeepingRuntime, _context
-    found = await _context(program, BookkeepingRuntime(wf))
+    the decisions the state names. Zero history-Dock children are read. The accepted-frontier chronology and
+    Brief-named purpose are not crawled here: they stay named gaps unless the policy records them."""
+    from conductor_bookkeeping import BookkeepingRuntime, _light_context
+    runtime = BookkeepingRuntime(wf)
+    runtime.engine_authority = True   # the O(1) SQLite read; the retired inventory seam cannot serve production
+    found = await _light_context(program, runtime)
     state = found.get("state") or {}
     value = state.get("value") if isinstance(state.get("value"), dict) else {}
     policy = found.get("policy") if isinstance(found.get("policy"), dict) else {}
