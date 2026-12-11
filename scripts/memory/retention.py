@@ -118,7 +118,7 @@ def _refresh_level_caches(db, cfg: dict | None, levels: list[int]) -> list[int]:
     if not levels or not cfg or not cfg.get("cache_dir"):
         return []
     space = configured_space(cfg)
-    generation = store.get_meta(db, "vec_generation", "0")
+    generation = store.get_manifest(db)["vec_generation"]
     identity = vectors.database_identity(db)
     refreshed = []
     for level in sorted(set(levels)):
@@ -185,7 +185,7 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
     refreshed: list[int] = []
     if not dry_run and total_docs:
         if total_vectors:
-            store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+            store.bump_vec_generation(db)
         db.commit()
         if refresh_vectors:
             refreshed = _refresh_level_caches(db, cfg, pruned_levels)
@@ -332,7 +332,7 @@ def prune_misfiled_l2(args, cfg: dict) -> dict:
                 store.delete_doc(db, item["key"], all_edges=True)
             deleted_vecs = sum(item["vectors"] for item in matched)
             if matched and deleted_vecs:
-                store.set_meta(db, "vec_generation", int(store.get_meta(db, "vec_generation", 0)) + 1)
+                store.bump_vec_generation(db)
             db.commit()
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
             check = [r[0] for r in db.execute("PRAGMA quick_check")]

@@ -167,7 +167,7 @@ def resolve_quote(note, store, bar, *, now_ms, fresh_days=30) -> dict:
     elif level in (2, 3, 6):
         effective = 1 if original.found else level
     elif level == 4:
-        claim_ok = (row.get("state") == "active" and not meta.get("unverified")
+        claim_ok = (row.get("adjudication_state") == "active" and not meta.get("unverified")
                     and not (meta.get("holds_until") and millis(meta["holds_until"]) < now_ms))
         # Declared quote metadata alone is not evidence that Dan said these words.
         effective = 1 if claim_ok and original.found else 4

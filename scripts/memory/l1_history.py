@@ -25,7 +25,7 @@ from oc_steer import ADDS_LABEL, LABEL_HEAD, LABEL_TAIL, SENDER_PATTERN
 from sqlite_errors import is_sqlite_locked
 from usage_db_turns import RECOVERY_RX
 from memory import chunking, edges, refs
-from memory.store import digest, get_meta, set_meta
+from memory.store import digest, get_manifest, get_watermark, set_watermark, update_manifest
 
 NY = ZoneInfo("America/New_York")
 FILTER_VERSION = "2"
@@ -378,10 +378,12 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
     db = args.store
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
     full = bool(getattr(args, "full", False))
-    after = 0 if full else int(get_meta(db, "l1_archived_at", 0))
-    filter_migrate = get_meta(db, "l1_filter_version") != FILTER_VERSION
-    migrate = filter_migrate or get_meta(db, "l1_reply_version") != REPLY_VERSION or bool(
-        json.loads(get_meta(db, "l1_reply_pending", "[]")))
+    state = get_watermark(db, "l1_history") or {}
+    manifest = get_manifest(db)
+    after = 0 if full else int(state.get("cursor_int") or 0)
+    filter_migrate = manifest.get("l1_filter_version") != FILTER_VERSION
+    migrate = filter_migrate or manifest.get("l1_reply_version") != REPLY_VERSION or bool(
+        json.loads(manifest.get("l1_reply_pending_json") or "[]"))
     sessions = history_rows(after=0 if migrate else after, archive_path=archive_path) if sessions is None else sessions
     lookup = HistoryLookup(archive_path)
     counts = {"sessions": 0, "user_turns": 0, "kept": 0, "changed": 0, "chunks": 0, "dropped": {},
@@ -457,11 +459,9 @@ def ingest(args, cfg, *, sessions=None, archive_path=None, agy=None) -> dict:
             counts["live_companions"] += db.upsert_doc(companion, companion["chunks"], companion["edges"])
     edges.copy_of(db)
     counts["dropped"] = dict(reasons)
-    set_meta(db, "l1_archived_at", watermark)
-    set_meta(db, "l1_filter_version", FILTER_VERSION)
-    set_meta(db, "l1_reply_version", REPLY_VERSION)
-    set_meta(db, "l1_reply_pending", json.dumps(counts["migration"]["pending"]))
-    set_meta(db, "last_l1_ingest", json.dumps(counts))
+    set_watermark(db, "l1_history", cursor_int=watermark, last_counts_json=json.dumps(counts))
+    update_manifest(db, l1_filter_version=FILTER_VERSION, l1_reply_version=REPLY_VERSION,
+                    l1_reply_pending_json=json.dumps(counts["migration"]["pending"]))
     db.commit()
     return counts
 
