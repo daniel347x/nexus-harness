@@ -30,5 +30,25 @@ elif _opc_mode="$(/bin/bash "$_BOUND_SCRIPTS/source_entry.sh" --read-mode 2>/dev
   # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
   [ "$_opc_mode" = "published" ] || exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
+# Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
+# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+_oc_receipt_file=""
+_oc_kept=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) _oc_kept+=("$@"); break ;;
+    --receipt-file)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "oc_seat.sh: --receipt-file needs a path" >&2; exit 2; fi
+      _oc_receipt_file="$2"; shift 2 ;;
+    --receipt-file=*)
+      _oc_receipt_file="${1#--receipt-file=}"
+      if [ -z "$_oc_receipt_file" ]; then echo "oc_seat.sh: --receipt-file needs a path" >&2; exit 2; fi
+      shift ;;
+    *) _oc_kept+=("$1"); shift ;;
+  esac
+done
+set -- ${_oc_kept[@]+"${_oc_kept[@]}"}
+if [ -n "$_oc_receipt_file" ]; then export OC_RECEIPT_FILE="$_oc_receipt_file"; fi
 source "$_BOUND_SCRIPTS/_oc_wsl_env.sh"
 exec "$PY" -X utf8 "$_BOUND_SCRIPTS/oc_seat.py" "$@"

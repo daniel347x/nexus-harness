@@ -30,6 +30,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 from published_source import stable_entry
 
@@ -115,12 +116,21 @@ def _run_split(cmd: list[str], timeout: int) -> tuple[int | None, str, str]:
 
 
 def contract_check(version: str, report_dir: Path) -> dict:
-    """`oc_upgrade.sh --check --json vX` (read-only). Returns exit code, a one-line verdict and the output file."""
-    from oc_receipt import split_receipt
-    code, stdout, stderr = _run_split(["bash", str(HERE / "oc_upgrade.sh"), "--check", "--json", version], CHECK_TIMEOUT)
-    display_stdout, receipt = split_receipt(stdout)
+    """`oc_upgrade.sh --check --json vX` (read-only). Returns exit code, a one-line verdict and the output file.
+
+    The Contract C receipt arrives through the caller-owned --receipt-file, so a contradictory or trailing stdout
+    line can never change the verdict; a corrupt or absent file is None, never a prose fallback."""
+    from oc_receipt import read_receipt_file
+    with tempfile.TemporaryDirectory() as temporary:
+        receipt_path = Path(temporary) / "receipt.json"
+        code, stdout, stderr = _run_split(["bash", str(HERE / "oc_upgrade.sh"), "--check", "--json",
+                                           "--receipt-file", str(receipt_path), version], CHECK_TIMEOUT)
+        try:
+            receipt = read_receipt_file(receipt_path)
+        except ValueError:
+            receipt = None
     path = report_dir / f"check-{version}.txt"
-    path.write_text(display_stdout + stderr, encoding="utf-8")
+    path.write_text(stdout + stderr, encoding="utf-8")
     outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
     checks_failed = receipt.get("checks_failed") if isinstance(receipt, dict) else None
     if code is None:

@@ -77,7 +77,7 @@ case "$_oc_cmd" in
 esac
 OPC_PRELUDE_SCRIPT=scripts/oc.sh
 OPC_PRELUDE_SKIP=0
-if [ -f "$_OC_HERE/_published_source_prelude.sh" ]; then
+if [ -f "$_OC_HERE/_published_source_prelude.sh" ] && [ -f "$_OC_HERE/source_entry.sh" ]; then
   source "$_OC_HERE/_published_source_prelude.sh"
 elif _opc_mode="$(/bin/bash "$_OC_HERE/source_entry.sh" --read-mode 2>/dev/null)"; then
   # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
@@ -98,6 +98,26 @@ _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
 case "$_OC_NAME" in
   freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
 esac
+# Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
+# Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), export
+# OC_RECEIPT_FILE for ordinary emit_receipt callers, and forward the rest of the line unchanged.
+_oc_receipt_file=""
+_oc_kept=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) _oc_kept+=("$@"); break ;;
+    --receipt-file)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then echo "oc.sh: --receipt-file needs a path" >&2; exit 2; fi
+      _oc_receipt_file="$2"; shift 2 ;;
+    --receipt-file=*)
+      _oc_receipt_file="${1#--receipt-file=}"
+      if [ -z "$_oc_receipt_file" ]; then echo "oc.sh: --receipt-file needs a path" >&2; exit 2; fi
+      shift ;;
+    *) _oc_kept+=("$1"); shift ;;
+  esac
+done
+set -- ${_oc_kept[@]+"${_oc_kept[@]}"}
+if [ -n "$_oc_receipt_file" ]; then export OC_RECEIPT_FILE="$_oc_receipt_file"; fi
 _OC_SCRIPT="$_OC_HERE/oc_${_OC_NAME}.py"
 if [ "$_OC_NAME" = "source" ]; then
   _OC_SCRIPT="$_OC_HERE/published_source.py"
