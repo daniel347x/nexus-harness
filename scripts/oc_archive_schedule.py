@@ -109,25 +109,33 @@ def install(folder, unit_dir, now, *, user=None, home=None):
 
 
 def run_archive(apply):
-    """Invoke the archive CLI with --json and take report.path from this child's Contract C receipt.
+    """Invoke the archive CLI with --json and take report.path from this child's Contract C file receipt.
 
     The scheduled apply (the timer's slot) also applies each program's freeze sweep, explicitly: `archive_daily
     --apply --sweep-apply` (MasterSpec §11.6, the daily installed with the sweep applying). A preview stays a plain
-    `archive_daily` dry run, and archive_daily's own --apply still never implies the sweep."""
-    from oc_receipt import split_receipt
+    `archive_daily` dry run, and archive_daily's own --apply still never implies the sweep. The child receipt is
+    authoritative even when stdout carries contradictory JSON or trailing human progress, so the caller-owned
+    `--receipt-file` channel replaces the old last-line stdout scan."""
+    from oc_receipt import read_receipt_file
     command = ["/bin/bash", str(LAUNCHER), "archive_daily"]
     if apply:
         command += ["--apply", "--sweep-apply"]
     command.append("--json")
     chunks: list[str] = []
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          text=True, encoding="utf-8", errors="replace") as child:
-        for raw in child.stdout:
-            print(raw, end="", flush=True)
-            chunks.append(raw)
-        code = child.wait()
-    display, rec = split_receipt("".join(chunks))
-    lines = [line.rstrip() for line in display.splitlines() if line.strip()]
+    with tempfile.TemporaryDirectory() as temporary:
+        receipt_path = Path(temporary) / "receipt.json"
+        command += ["--receipt-file", str(receipt_path)]
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding="utf-8", errors="replace") as child:
+            for raw in child.stdout:
+                print(raw, end="", flush=True)
+                chunks.append(raw)
+            code = child.wait()
+        try:
+            rec = read_receipt_file(receipt_path)
+        except ValueError:
+            rec = None
+    lines = [line.rstrip() for line in "".join(chunks).splitlines() if line.strip()]
     last = lines[-1] if lines else ""
     report = rec.get("report") if isinstance(rec, dict) else None
     report_path = report.get("path") if isinstance(report, dict) else None

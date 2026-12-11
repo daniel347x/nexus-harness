@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-engine-check` (19 curated symbols in `scripts/oc_engine.py`, also in umbrella `opc-engine`), `opc-runtime-code` (`docs/architecture/opc-runtime-code.md`), and `opc-basic` (`scripts/oc_card.py`, `scripts/program_cards.py`, `scripts/oc_starred.py`).
 
-**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 42 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, and how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries.
+**Scope:** How `scripts/oc_engine.py` monitors the Engine Room keeper and all 42 background jobs (`JOBS`), how alarms and recoveries reach the primary Manager, how the `native-surface` row tells every unreviewed runtime-compatibility item at once (and starts an unchecked runtime's static check as its own transient unit), how `_job_verdict` distinguishes missing/uninstalled units (`LoadState=not-found`) from omitted readings and deliberately switched-off units, how the `claude-host` row counts unowned processes, policy-overdue eligible owners, and stranded unblocked ineligible sessions (with top `collection_refusal` reasons) in one leak path, how Tailscale and actual Serve GETs share one Windows snapshot and repair path, how `oc-engine-daily.timer` / `daily_brief` surfaces landed-vs-live activation drift and dated policy expiries, and which additive versioned JSON envelopes and witnessed process identities the status and check surfaces carry.
 
 For how published `origin/main` code reaches scripts, timers, startup-pinned daemons, and commit-addressed root installs (`/usr/local/lib/oc-tripwire/commits/<C>`, `/usr/local/lib/oc-memory-cap/commits/<C>`), see `docs/architecture/opc-runtime-code.md`. For program cards and `Owed` lines (`oc.sh card`, `oc.sh starred`), see `docs/program-cards.md`.
 
@@ -46,7 +46,7 @@ flowchart TB
     end
 
     subgraph StatusAndDaily["Status readback and daily frontier pass"]
-        Status["oc.sh engine status: keeper heartbeat + /proc cmdline source + engine-check.json + last daily run"]
+        Status["oc.sh engine status --json (engine-status/1 + source_mode): keeper heartbeat + /proc cmdline source + engine-check.json + last daily run"]
         DailyTimer["oc-engine-daily.timer (11:30 UTC) -> oc_engine.daily()"]
         DailyBrief["daily_brief() [incl. landed-vs-live unit/pinned-copy/daemon/policy-expiry drift] + agents/memory/engine-daily.md -> memory.seats.start_seat (Opus xhigh)"]
         DailyOut["report.md + docs-only commits + oc.sh steer --manager --asks (inbox batch)"]
@@ -175,3 +175,21 @@ The systemd-backed units use two off mechanisms:
 
 - **Per-minute check (`oc-engine-check.timer`, deterministic systemd state only):** detects any systemd-backed `JOBS` row whose `.timer` or `.service` reads `LoadState=not-found` within `STALE_AFTER` (5 m) with zero Git reads per minute.
 - **Daily pass (`oc-engine-daily.timer`, frontier-model seat launched via `daily_brief()`):** inspects what systemd state cannot show — drifted installed unit templates vs `scripts/systemd/`, root-installed pinned copies (`oc-tripwire`, `oc-memory-cap`), startup-pinned resident daemons (gated by `git log <C>..origin/main -- <component paths>` and cross-checked against `oc.sh starred` `Owed`), and expired dated policy exceptions (`SEAT LADDERS`, `CAST`, Field Notes, starred `Owed`). Because `daily()` launches a model seat on a daily schedule (subject to skip/halt/start-failure behavior), it is a recurring inspection rather than a deterministic proof; live handoff authority remains on `#prog-card` `Owed` (`oc.sh card --owed`, plus `oc.sh steer --manager --asks` when immediate).
+
+## 6. Versioned health envelopes and witnessed process identity
+
+The health surfaces are **additive and versioned**: each JSON envelope names its schema beside
+every existing key, and no caller's keys, exit codes or text output change.
+
+| Surface | Envelope | Additive fields | Existing contract |
+|---|---|---|---|
+| `oc.sh engine status --json` | `"schema": "engine-status/1"` | `source_mode` = `"published"` / `"checkout_local"` / `"unknown"` (the heartbeat identity's mode; anything else reads `unknown`) | `heartbeat`, `source`, `fresh`, `store_error`, `unit`, `check`, `daily`; exit `2` when the keeper heartbeat is stale or unreadable |
+| `oc.sh engine check --json` | `"schema": "engine-check/1"` | the schema key itself | `state`, `reason`, `told`, `sent`, `owed`, `memory` |
+| `oc.sh managers --json` | `"schema": "managers-status/1"` | the schema key itself | the fifteen public keys (`current`, `sessions`, `programs_ask`, `watch`, `allocator`, `inbox_agent`, `standing`, `claude_logins`, `caller`, `may_steer`, `notes`, `archive`, `workflowy_size`, `stores`, `reaping`); exit `1` when the primary is unknown |
+
+`oc_engine.process_cpu` takes its **process identity from the shared witness** rather than
+re-parsing `/proc/<pid>/stat` and `boot_id` itself: `proc_witness(pid)` supplies `pid`, `state`,
+`start_ticks` and `boot_id`, and a saved identity is accepted only when
+`witness_matches(saved)` is `True`. An interval percentage is therefore computed only from the
+previous minute's *same* process; a replaced, exited or unreadable process (including a zombie
+and a `comm` carrying spaces or parentheses) reads unavailable and never becomes an alarm.

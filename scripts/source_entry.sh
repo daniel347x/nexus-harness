@@ -3,6 +3,7 @@
 #
 # Usage:
 #   bash scripts/source_entry.sh --prepare
+#   bash scripts/source_entry.sh --read-mode      # this tree's published-source mode (published|checkout_local)
 #   bash scripts/source_entry.sh [--refresh] [--refresh-repo workflowy-nexus-mcp-tools] [--python-isolated] <relative_entry> [-- args...]
 set -euo pipefail
 
@@ -12,6 +13,7 @@ _DEFAULT_NEXUS_REPO="/mnt/e/__daniel347x/__Dan_Root/__repos/workflowy-nexus-mcp-
 _RUNTIME_ROOT="$_DEFAULT_RUNTIME_ROOT"
 _NEXUS_REPO="$_DEFAULT_NEXUS_REPO"
 _PREPARE=0
+_READ_MODE=0
 _REFRESH=0
 _REFRESH_REPO=""
 _PYTHON_ISOLATED=0
@@ -20,6 +22,10 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --prepare)
       _PREPARE=1
+      shift
+      ;;
+    --read-mode)
+      _READ_MODE=1
       shift
       ;;
     --refresh)
@@ -51,6 +57,30 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+# This tree's explicit published-source mode, read without an interpreter or a Git lookup: a launcher's shared
+# prelude uses it to decide between continuing in place and re-entering the published snapshot.
+_SE_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "$_READ_MODE" -eq 1 ]; then
+  _MODE_MANIFEST="$_SE_HERE/../.published-source.json"
+  if [ ! -f "$_MODE_MANIFEST" ]; then
+    printf '%s\n' checkout_local
+    exit 0
+  fi
+  if ! _MODE_VALUE="$(sed -n 's/.*"mode"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_MODE_MANIFEST" 2>/dev/null | head -n 1)"; then
+    echo "source_entry.sh: unreadable published-source manifest: $_MODE_MANIFEST" >&2
+    exit 2
+  fi
+  case "$_MODE_VALUE" in
+    "") printf '%s\n' published; exit 0 ;;
+    published|checkout_local) printf '%s\n' "$_MODE_VALUE"; exit 0 ;;
+    *)
+      echo "source_entry.sh: invalid published-source mode '$_MODE_VALUE' in $_MODE_MANIFEST" >&2
+      exit 2
+      ;;
+  esac
+fi
 
 # One-time user-owned runtime-store directory setup, handled before any Git lookup or materialization.
 if [ "$_PREPARE" -eq 1 ]; then
@@ -87,7 +117,6 @@ case "$_ENTRY" in
     ;;
 esac
 
-_SE_HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 _INVOKED_REPO="$(cd -- "$_SE_HERE/.." && pwd)"
 _COMMON="$(git -C "$_INVOKED_REPO" rev-parse --path-format=absolute --git-common-dir)" || {
   echo "source_entry.sh: cannot resolve canonical Git repository from $_INVOKED_REPO" >&2

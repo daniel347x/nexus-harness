@@ -14,8 +14,14 @@
 # reconcile it through oc_launch's existing recovery path before printing the paste line for the human ([ap:Q7LJJB]).
 set -euo pipefail
 _BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [ ! -f "$_BOUND_SCRIPTS/../.published-source.json" ]; then
-  exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" scripts/oc_self_resume.sh -- "$@"
+OPC_PRELUDE_SCRIPT=scripts/oc_self_resume.sh
+OPC_PRELUDE_REFRESH=0
+OPC_PRELUDE_SKIP=0
+if [ -f "$_BOUND_SCRIPTS/_published_source_prelude.sh" ]; then
+  source "$_BOUND_SCRIPTS/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$_BOUND_SCRIPTS/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  [ "$_opc_mode" = "published" ] || exec /bin/bash "$_BOUND_SCRIPTS/source_entry.sh" "$OPC_PRELUDE_SCRIPT" -- "$@"
 fi
 [ $# -ge 1 ] || { echo "usage: oc_self_resume.sh \"[ap:PROG]\" [--dry-run] [oc_launch flags]" >&2; exit 2; }
 

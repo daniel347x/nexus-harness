@@ -18,12 +18,16 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
+import tempfile
+from pathlib import Path
 from typing import Any, TextIO
 
 LOG = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
 FIELDS: tuple[str, ...] = (
     "receipt",
     "outcome",
@@ -216,14 +220,73 @@ def format_receipt(receipt: dict[str, Any]) -> str:
 
 
 # @beacon[
+#   id=oc-receipt@write_receipt_file,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Publish one Contract C v2 receipt atomically beside its caller-owned path: one complete temp file in the same folder, one os.replace, so the destination is either wholly old or wholly new (schema_version 2, zero stdout).,
+# ]
+def write_receipt_file(path: str | Path, receipt: dict[str, Any]) -> Path:
+    """Publish one validated v2 receipt atomically beside path; the destination never holds half a receipt."""
+    target = Path(path)
+    if not isinstance(receipt, dict) or not FIELD_SET <= set(receipt.keys()):
+        raise ValueError("receipt must carry every Contract C field")
+    payload = {**{key: receipt[key] for key in FIELDS}, "schema_version": SCHEMA_VERSION_V2}
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, prefix=f".{target.name}.",
+                                         suffix=".tmp", encoding="utf-8", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            stream.close()
+        os.replace(temporary, target)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return target
+
+
+# @beacon[
+#   id=oc-receipt@read_receipt_file,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read one Contract C v2 receipt file: an absent file is None, while corrupt JSON or a non-v2 or schema-violating document raises ValueError instead of fabricating success or degrading to prose.,
+# ]
+def read_receipt_file(path: str | Path) -> dict[str, Any] | None:
+    """Read one v2 receipt file; absent is None, present-but-invalid raises ValueError."""
+    target = Path(path)
+    if not target.exists():
+        return None
+    try:
+        obj = json.loads(target.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise ValueError("invalid v2 receipt file") from error
+    if not isinstance(obj, dict) or obj.get("schema_version") != SCHEMA_VERSION_V2:
+        raise ValueError("invalid v2 receipt file")
+    if set(obj.keys()) not in (FIELD_SET, FIELD_SET | {"schema_version"}):
+        raise ValueError("invalid v2 receipt file")
+    if _validate_decoded({key: obj[key] for key in FIELDS}) is None:
+        raise ValueError("invalid v2 receipt file")
+    return obj
+
+
+# @beacon[
 #   id=oc-receipt@emit_receipt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Flush stderr and stdout, then write one compact 15-field Contract C command receipt as the last nonempty line of stdout.,
+#   comment=Emit one validated Contract C receipt: atomically to a caller-owned --receipt-file or OC_RECEIPT_FILE as schema 2 with zero stdout pollution, or as the v1 compact last stdout line when no file is requested.,
 # ]
-def emit_receipt(outcome: str, *, stream: TextIO | None = None, flush_stderr: bool = True, **fields: Any) -> dict[str, Any]:
-    """Validate, flush stderr/stdout, and print one compact receipt line to stdout."""
+def emit_receipt(outcome: str, *, stream: TextIO | None = None, flush_stderr: bool = True,
+                 receipt_file: str | Path | None = None, **fields: Any) -> dict[str, Any]:
+    """Deliver one validated receipt: the v2 file channel when requested, else the v1 stdout line."""
     receipt = build_receipt(outcome, **fields)
+    dest = receipt_file or os.environ.get("OC_RECEIPT_FILE") or None
+    if dest is not None:
+        write_receipt_file(dest, receipt)
+        return {**receipt, "schema_version": SCHEMA_VERSION_V2}
     if flush_stderr:
         sys.stderr.flush()
     target = sys.stdout if stream is None else stream
@@ -300,7 +363,7 @@ def split_receipt(text: str | None) -> tuple[str, dict[str, Any] | None]:
 #   id=oc-receipt@read_receipt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one shared Contract C (§3) command receipt reader: decodes and validates the last nonempty line of stdout with no prose fallback.,
+#   comment=The v1 stdout reader: decodes and validates the last nonempty line of stdout with no prose fallback; the v2 file channel is read_receipt_file.,
 # ]
 def read_receipt(text: str | None) -> dict[str, Any] | None:
     """Decode the last nonempty line of stdout as a Contract C receipt, or None."""
@@ -319,6 +382,7 @@ def _cli(argv: list[str] | None = None) -> int:
     em.add_argument("--row", type=int)
     em.add_argument("--allocation", choices=sorted(ALLOCATIONS))
     em.add_argument("--checks-failed", type=int)
+    em.add_argument("--receipt-file", help="publish a v2 receipt atomically to this caller-owned file instead of stdout")
     em.add_argument("--error-code")
     em.add_argument("--error-message")
     pk = sub.add_parser("peek-tools", help="inspect a peek --json stdout on stdin for stallwatch")
@@ -338,6 +402,7 @@ def _cli(argv: list[str] | None = None) -> int:
             allocation=args.allocation,
             checks_failed=args.checks_failed,
             error=err,
+            receipt_file=args.receipt_file,
         )
         return 0
     if args.file:

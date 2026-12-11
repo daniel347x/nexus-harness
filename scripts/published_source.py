@@ -36,6 +36,9 @@ PRUNE_LOCK_NAME = ".prune.lock"
 PRUNE_STATUS_NAME = "status.json"
 PRUNE_LATCH_NAME = "partners-latched.json"
 SCHEMA_VERSION = 1
+MODE_PUBLISHED = "published"
+MODE_CHECKOUT_LOCAL = "checkout_local"
+VALID_MODES = frozenset({MODE_PUBLISHED, MODE_CHECKOUT_LOCAL})
 REMOTE_NAME = "origin"
 BRANCH_NAME = "main"
 
@@ -68,6 +71,7 @@ ERROR_CODES = frozenset({
     "commit_unavailable",
     "materialize_failed",
     "runtime_root_unavailable",
+    "manifest_invalid",
 })
 
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -117,6 +121,7 @@ class PublishedSource:
     tree: str
     root: Path
     checkout: Path
+    mode: str = MODE_PUBLISHED
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -128,6 +133,7 @@ class PublishedSource:
             "tree": self.tree,
             "root": str(self.root),
             "checkout": str(self.checkout),
+            "mode": self.mode,
         }
 
 
@@ -184,6 +190,12 @@ def _validate_manifest_dict(
             return None
     except OSError:
         return None
+    mode = data.get("mode", MODE_PUBLISHED)
+    if not isinstance(mode, str) or mode not in VALID_MODES:
+        raise SourceError(
+            "manifest_invalid",
+            f"Invalid published-source mode {mode!r} in {expected_root / MANIFEST_NAME}",
+        )
     return {
         "schema": SCHEMA_VERSION,
         "repository": repo,
@@ -193,6 +205,7 @@ def _validate_manifest_dict(
         "tree": tree,
         "root": root_val,
         "checkout": checkout_val,
+        "mode": mode,
     }
 
 
@@ -202,15 +215,27 @@ def _read_manifest(
     expected_repo: str | None = None,
     expected_commit: str | None = None,
     expected_tree: str | None = None,
+    strict: bool = False,
 ) -> dict[str, Any] | None:
+    """Read one directory's manifest; a strict caller fails closed on a present but invalid file."""
     manifest_path = directory / MANIFEST_NAME
     if not manifest_path.is_file():
         return None
     try:
         raw = manifest_path.read_text(encoding="utf-8")
         data = json.loads(raw)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise SourceError(
+                "manifest_invalid",
+                f"Unreadable published-source manifest at {manifest_path}: {_sanitize_diagnostic(exc)}",
+            ) from exc
         return None
+    if strict and (not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION):
+        raise SourceError(
+            "manifest_invalid",
+            f"Published-source manifest at {manifest_path} is not schema {SCHEMA_VERSION}",
+        )
     return _validate_manifest_dict(
         data,
         directory,
@@ -461,6 +486,7 @@ def _source_from_dict(data: dict[str, Any]) -> PublishedSource:
         tree=str(data["tree"]),
         root=Path(data["root"]),
         checkout=Path(data["checkout"]),
+        mode=str(data.get("mode", MODE_PUBLISHED)),
     )
 
 
@@ -911,6 +937,7 @@ class SourceStore:
             tree=tree,
             root=target,
             checkout=resolved_checkout,
+            mode=MODE_PUBLISHED,
         )
         try:
             staging.mkdir(parents=True, exist_ok=False)
@@ -1481,7 +1508,7 @@ class SourceStore:
 #   id=opc-source@identity_from_file,
 #   slice_labels=opc-runtime-code,
 #   kind=ast,
-#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict, or None outside a published snapshot.,
+#   comment=Walks upward from a file path inside a materialized runtime snapshot and returns its validated .published-source.json identity dict with the explicit mode (a pre-existing schema-1 manifest without mode reads as published), or None outside a published snapshot; a manifest that is present but unparseable or not schema 1 raises SourceError fail-closed.,
 # ]
 def identity_from_file(path: str | Path) -> dict[str, Any] | None:
     """Return the validated published-source dict for a path inside a materialized snapshot, else None."""
@@ -1491,7 +1518,7 @@ def identity_from_file(path: str | Path) -> dict[str, Any] | None:
         return None
     start = resolved if resolved.is_dir() else resolved.parent
     for directory in (start, *start.parents):
-        manifest = _read_manifest(directory)
+        manifest = _read_manifest(directory, strict=True)
         if manifest is not None:
             return manifest
     return None

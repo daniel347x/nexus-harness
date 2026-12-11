@@ -1397,7 +1397,7 @@ def stores_health() -> dict:
 #   id=oc-managers@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health, the stored Workflowy budget, the stored Stores census line and the reaping line (host lifecycle beside Meta's watch queue). Size readings use their last local reports; neither measures a store. Never scan session state or the nodes cache for these lines; JSON carries all three. Exit 1 when the primary is unknown.,
+#   comment=Read-only Manager directory with unchanged routing: keeper and standing roles, sign-in warnings, archive health, the stored Workflowy budget, the stored Stores census line and the reaping line (host lifecycle beside Meta's watch queue). Size readings use their last local reports; neither measures a store. Never scan session state or the nodes cache for these lines; JSON carries all three. Its JSON envelope carries schema managers-status/1 beside the fifteen public keys. Exit 1 when the primary is unknown.,
 # ]
 def main(argv=None) -> int:
     for s in (sys.stdout, sys.stderr):
@@ -1420,7 +1420,12 @@ def main(argv=None) -> int:
     state["workflowy_size"] = workflowy_size_health()
     state["stores"] = stores_health()
     state["reaping"] = reaping_health(state.get("standing"))
-    print(json.dumps(public(state), ensure_ascii=False, indent=2) if a.json else render(state))
+    if a.json:
+        payload = public(state)
+        payload["schema"] = "managers-status/1"
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(render(state))
     return 0 if state["current"] else 1
 
 

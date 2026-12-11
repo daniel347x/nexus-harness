@@ -17,16 +17,31 @@ for arg in "$@"; do
   esac
 done
 HERE="$(cd "$(dirname "$0")" && pwd)"
-if [ ! -f "$HERE/../.published-source.json" ]; then
-  if [ "${1:-start}" = "restart" ]; then
-    exec /bin/bash "$HERE/../scripts/source_entry.sh" --refresh --refresh-repo workflowy-nexus-mcp-tools transcription-pane/start.sh -- "$@"
+# The ONE shared prelude owns the publication route: a bound snapshot runs in place, while a checkout, a
+# checkout_local manifest or a restart's requested refresh re-enters through the source seam (refreshing
+# workflowy-nexus-mcp-tools beside this repository for a restart).
+OPC_PRELUDE_SCRIPT=transcription-pane/start.sh
+OPC_PRELUDE_REFRESH=0
+if [ "${1:-start}" = "restart" ]; then OPC_PRELUDE_REFRESH=1; fi
+OPC_PRELUDE_SKIP=0
+OPC_PRELUDE_EXTRA_REFRESH_REPO=workflowy-nexus-mcp-tools
+if [ -f "$HERE/../scripts/_published_source_prelude.sh" ]; then
+  source "$HERE/../scripts/_published_source_prelude.sh"
+elif _opc_mode="$(/bin/bash "$HERE/../scripts/source_entry.sh" --read-mode 2>/dev/null)"; then
+  # A tree copied without scripts/ (a staged lone launcher, a fixture) still rebinds when not published.
+  if [ "$_opc_mode" != "published" ]; then
+    if [ "${1:-start}" = "restart" ]; then
+      exec /bin/bash "$HERE/../scripts/source_entry.sh" --refresh --refresh-repo workflowy-nexus-mcp-tools transcription-pane/start.sh -- "$@"
+    fi
+    exec /bin/bash "$HERE/../scripts/source_entry.sh" transcription-pane/start.sh -- "$@"
   fi
-  exec /bin/bash "$HERE/../scripts/source_entry.sh" transcription-pane/start.sh -- "$@"
 fi
-COMPANION_COMMIT="$(python3 - "$HERE/../.published-source.json" <<'EOF'
-import json, sys
+COMPANION_COMMIT="$("${OC_PY:-python3}" -I - "$HERE/.." 2>/dev/null <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
 try:
-    print(json.load(open(sys.argv[1], encoding="utf-8")).get("commit", ""))
+    from published_source import identity_from_file
+    print((identity_from_file(sys.argv[1]) or {}).get("commit") or "")
 except Exception:
     print("")
 EOF
@@ -34,10 +49,37 @@ EOF
 NEXUS_COMMIT="${OPC_TARGET_NEXUS_COMMIT:-}"
 STATE="$HOME/.local/state/opencode-companion"
 PID="$STATE/transcription-pane.pid"
+REG="$STATE/pane.registration.json"
 LOG="$STATE/transcription-pane.log"
+WITNESS="$HERE/../scripts/proc_witness.py"
+PY="${OC_PY:-python3}"
 mkdir -p "$STATE"
 
-running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
+pid_alive() {  # pid -> true while it exists and is not a zombie or dead process
+  local stat
+  [ -n "${1:-}" ] && [[ "$1" =~ ^[0-9]+$ ]] && [ -r "/proc/$1/stat" ] || return 1
+  IFS= read -r stat < "/proc/$1/stat" || return 1
+  stat="${stat##*) }"
+  set -- $stat
+  [ "${1:-Z}" != Z ] && [ "${1:-Z}" != X ]
+}
+pane_pid() {  # the recorded pid: the pid file, else a present registration's own pid field
+  local pid
+  pid="$(cat "$PID" 2>/dev/null || true)"
+  if [ -z "$pid" ] && [ -f "$REG" ]; then
+    pid="$(sed -nE 's/.*"pid"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p' "$REG" 2>/dev/null | head -n 1)"
+  fi
+  printf '%s' "$pid"
+}
+running() {  # the pane is serving: a present registration's exact identity, else (legacy) a live pid file
+  if [ -f "$REG" ]; then
+    [ -f "$WITNESS" ] || return 1
+    "$PY" "$WITNESS" verify --file "$REG" >/dev/null 2>&1
+    return $?
+  fi
+  [ -f "$PID" ] || return 1
+  pid_alive "$(cat "$PID" 2>/dev/null || true)"
+}
 start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
   # Keep $! as the server PID: the EOF-owned pipe readers format and bound its diagnostics.
@@ -50,18 +92,24 @@ start_server() {
     3> >(exec setsid nohup python3 "$host_launch" python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) \
     > >(exec setsid nohup python3 "$host_launch" awk '{print strftime("%Y-%m-%dT%H:%M:%S%z"), $0; fflush()}' >&3 3>&- 2>/dev/null) \
     3>&- 2>&1 < /dev/null &
-  echo $! > "$PID"
+  local new_pid=$!
+  printf '%s\n' "$new_pid" > "$PID"
+  if [ -f "$WITNESS" ]; then
+    "$PY" "$WITNESS" write --file "$REG" --service manager-app --pid "$new_pid" --port 9911 \
+      --commit "${COMPANION_COMMIT:-}" --mode published ||
+      echo "[pane] registration not written; status will fall back to the pid file" >&2
+  fi
   sleep 1
-  if running; then echo "started (pid $(cat "$PID")): http://127.0.0.1:9911"; else echo "failed to start; see $LOG"; tail -5 "$LOG"; exit 1; fi
+  if running; then echo "started (pid $(pane_pid)): http://127.0.0.1:9911"; else echo "failed to start; see $LOG"; tail -5 "$LOG"; exit 1; fi
 }
 
 case "${1:-start}" in
   stop)
-    if running; then kill "$(cat "$PID")" && rm -f "$PID" && echo "stopped"; else echo "not running"; rm -f "$PID"; fi ;;
+    if running; then kill "$(pane_pid)" && rm -f "$PID" "$REG" && echo "stopped"; else echo "not running"; rm -f "$PID" "$REG"; fi ;;
   status)
-    if running; then echo "running (pid $(cat "$PID")) on http://127.0.0.1:9911"; else echo "not running"; fi ;;
+    if running; then echo "running (pid $(pane_pid)) on http://127.0.0.1:9911"; else echo "not running"; fi ;;
   start)
-    if running; then echo "already running (pid $(cat "$PID")) on http://127.0.0.1:9911"; exit 0; fi
+    if running; then echo "already running (pid $(pane_pid)) on http://127.0.0.1:9911"; exit 0; fi
     start_server ;;
   restart)
     shift
@@ -69,10 +117,10 @@ case "${1:-start}" in
     # P5 §3.4: a restart checks the snapshot it is about to start before it stops the server; a start does not.
     python3 "$HERE/../scripts/service_env.py" --check --service manager-app || exit $?
     if running; then
-      old="$(cat "$PID")"; kill "$old"
-      for _ in $(seq 1 50); do kill -0 "$old" 2>/dev/null || break; sleep 0.2; done
-      if kill -0 "$old" 2>/dev/null; then echo "pid $old did not stop; nothing started"; exit 1; fi
-      rm -f "$PID"; echo "stopped (pid $old)"
+      old="$(pane_pid)"; kill "$old"
+      for _ in $(seq 1 50); do pid_alive "$old" || break; sleep 0.2; done
+      if pid_alive "$old"; then echo "pid $old did not stop; nothing started"; exit 1; fi
+      rm -f "$PID" "$REG"; echo "stopped (pid $old)"
     fi
     start_server
     ready_args=(--ready)
