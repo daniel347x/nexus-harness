@@ -49,6 +49,12 @@
   }
   const clip = (s, k = 220) => { const t = String(s ?? '').replace(/\s+/g, ' ').trim(); return t.length > k ? t.slice(0, k - 1) + '…' : t; };
   // One agent's lines from its reading: the status word, who, what it is doing, and (when not covering) the CLI's reason.
+  // @beacon[
+  //   id=opc-pane@standingAgentsDetail,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=Format one standing agent status row against hardcoded AGENTS (allocator, inbox) and 4-word WORDS list (omitting in_wake).,
+  // ]
   function detailOf(id, reading, now) {
     if (!reading) return {word: 'unknown', who: '', detail: 'not read yet', reason: '', page: null, session: null};
     if (!reading.ok) return {word: 'unknown', who: '', detail: 'its status could not be read', reason: reading.error || '', page: null, session: null};
@@ -133,7 +139,7 @@
   // ---- the group, mounted into its section
   // @beacon[
   //   id=opc-pane@standingAgentsMount,
-  //   slice_labels=opc-pane,opc-allocator-agent,
+  //   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
   //   kind=ast,
   //   comment=Programs' Standing agents group (desktop sidebar and phone Programs): builds its rows once into the page's own section and only repaints text, reads GET /api/standing-agents every 20 s while Programs shows (both agents' own status --json), opens a conversation through opcSidebar.openRunning on the desktop or /m's open-session message on the phone (a Claude session through the live host listing's handles), opens the allocator's Dock in View read as a Dock, and the inbox's GET /api/standing-agents/inbox-log as an Items / Batches / Log sheet. A pane server without the routes is named as needing its restart; nothing is stored.,
   // ]

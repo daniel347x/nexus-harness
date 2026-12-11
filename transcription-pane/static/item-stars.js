@@ -525,6 +525,12 @@
   }
   // managerSession on a worker is its launcher's Manager, NOT this conversation. Only a saved Manager label uses it.
   // An older Manager without that field can still carry the ordinary full session name as its title.
+  // @beacon[
+  //   id=opc-pane@itemStarsManagerIndex,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=Extract Manager-Session-NNN origin index from item entry labels via inline regex for Starred list badges and sorting.,
+  // ]
   function managerIndex(entry) {
     const label = entry.label || {};
     if (String(label.role || '').toLowerCase() !== 'manager') return '';
@@ -1560,7 +1566,7 @@
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=Mounts the shared keyed Starred list on either host with its existing scope sort star/note choices readers note folds tag bar and reading holds. A remembered Desk toggle narrows the same starred or noted pool through the existing stamp parser, without a new entry kind store or read. The items playlist follows that same filtered list; saved bodies still load only through loadBody.,
   // ]

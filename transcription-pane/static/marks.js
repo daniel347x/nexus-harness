@@ -263,7 +263,7 @@
 
   // @beacon[
   //   id=opc-pane@opcMarks.openKind,
-  //   slice_labels=opc-pane,opc-marks,opc-rounds,
+  //   slice_labels=opc-pane,opc-marks,opc-rounds,opc-app-surface,
   //   kind=ast,
   //   comment=The one ordered marks core for both client forms. Item favourites assemble revisioned pages within one existing read job and adopt only the complete same-revision document; a moved revision restarts the assembly and a superseded job stops fetching. The unchanged envelope and every existing adoption fence stay in place. A read asked during a GET shares one follow-up launched without waiting for the earlier GET; the superseded GET cannot repaint clear the newer lane settle its waiters or advance the fence. A failed read keeps the last good document quietly; only a 404 makes the kind gone. Keyed replies without a list leave status entries and the order fence alone. Failed writes reread without rev; recoverRead bypasses the stat witness. Operations keep their captured owner chunks and previous values through watch changes.,
   // ]
@@ -654,7 +654,7 @@
 
   // @beacon[
   //   id=opc-pane@opcMarks.kind,
-  //   slice_labels=opc-pane,opc-rounds,opc-marks,
+  //   slice_labels=opc-pane,opc-rounds,opc-marks,opc-app-surface,
   //   kind=ast,
   //   comment=The public marks client. Document kinds forward to documentKind; every kind is the one ordered core. set keeps its boolean result; setMany answers an operation receipt with original setters and previous bool/null values plus confirmed/uncertain chunks. Navigation never cancels accepted chunks. undo(receipt) restores attempted chunks to their captured session from any view; setMany(receipt) is the legacy Undo adapter. A failed read keeps last-good and sets unavailable; only a 404 refuses writes. writesUsable and listKnown are separate. recoverRead bypasses the stat witness. Existing read rule, peek, availability and cadence remain.,
   // ]

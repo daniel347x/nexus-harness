@@ -91,7 +91,7 @@ def parser():
 
 # @beacon[
 #   id=oc-card@wait,
-#   slice_labels=opc-basic,opc-desk-delivery,
+#   slice_labels=opc-basic,opc-desk-delivery,opc-cards-reports,
 #   kind=ast,
 #   comment=`oc.sh card wait "<program>" --until <ISO-UTC> --why-file F | --clear`: the program's one-shot scheduled wait, dispatched before the card parser and always through ProgramCards.typed_wait, whose ONE atomic ("prog","msg") transaction writes the wait and its prog-wait wake (no card flock, no JSON write). A mailbox that is not live (MailNotLive) or an unmigrated store (ProgNotMigrated) fails closed with exit 75 and nothing written.,
 # ]
@@ -164,7 +164,7 @@ def require_hold(handle: str) -> None:
 
 # @beacon[
 #   id=oc-card@run,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
 #   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback. A Conductor that no longer holds the card's program is refused before the first card or pin write. --halted --pin pins the pages the program writes when it resumes (§8.2) after the card is written; a daemon without node.pin, or a failed pin, costs one line, never the card or the exit code. --progress writes the Conductor's one-line rough progress, alone or beside another part, and says when an unchanged line wrote nothing. --seal-request "why" writes the typed Seal part (the program's request that the Manager seal it, R8 of R8L9XH; none withdraws it), alone or beside another part; it is never an Owed line. --report / --no-report (one, only with --result) end the Result with its HTML report's line; with the done rule on, a done Result with neither is refused with the teaching message and nothing is written. Every prose flag also takes a --X-file PATH (or - for stdin), read literally. No flag adds a Reports line: that part is oc.sh html's. The wait subcommand (oc.sh card wait) is oc-card@wait: its own parser, typed_wait's ONE atomic ("prog","msg") wait-and-wake transaction, zero card flock, and MailNotLive/ProgNotMigrated exit 75.,
 

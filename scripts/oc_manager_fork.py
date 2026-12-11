@@ -282,7 +282,7 @@ def settle_start(sid, call, mid, metadata, claims, save, **extra):
 
 # @beacon[
 #   id=oc-manager-fork@start,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-fork-lane,
 #   kind=ast,
 #   comment=OpenCode Manager self-fork stamps manager_fork with registry job class and Manager accounting owner; retain authority shell context model and Kimi admission in-lock cap claims transaction receipts packet and exact result behavior without a Claude-host dependency.,
 # ]

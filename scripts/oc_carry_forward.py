@@ -293,6 +293,12 @@ def cited_lines(note):
     return out
 
 
+# @beacon[
+#   id=oc-carry-forward@seal_only,
+#   slice_labels=opc-cards-reports,opc-archive,
+#   kind=ast,
+#   comment=Match an Owed prose string against SEAL_ONLY regex so carry_forward distinguishes seal-only obligations from archival blockers.,
+# ]
 def seal_only(item):
     return bool(SEAL_ONLY.match(str(item or "").strip()))
 
@@ -324,7 +330,7 @@ def keep_targets(block, root_id):
 
 # @beacon[
 #   id=oc-carry-forward@Planner,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
 #   comment=The carry_forward plan from one witness export: roots by #prog-root, program_interface or a known core; forward when not Finished, owing anything but the seal, Keep-marked, a quick follow-up owed, a session possibly live, Residue (outside 🧵 record lines) pointing at or into it, or unjudgeable; pages Residue cites, Board-named tethers, keep-list targets and the newest checkpoint follow; everything else archives (Board-followed marked).,
 # ]
@@ -1037,7 +1043,7 @@ def _room_marks():
 
 # @beacon[
 #   id=oc-carry-forward@carry,
-#   slice_labels=opc-basic,opc-archive,
+#   slice_labels=opc-basic,opc-archive,opc-cards-reports,
 #   kind=ast,
 #   comment=One carry_forward run: preconditions (--to is the current primary's Dock, --from holds only older session Docks under Manager Sessions and no protected node; with --apply the daily's slot window, Seal all, the cut lock and a recent unchanged dry run), one witness export of the block, the plan (Planner) with its red flags (red_flags: large programs moving forward that the daily is not slimming, printed first), then with --apply the moves into one container and the verified archive; one receipt per run. The plan's active stars and Keeps come only from Room.marks and fail closed pre-migration.,
 # ]

@@ -49,7 +49,7 @@
 
   // @beacon[
   //   id=opc-conversation@projectEvent,
-  //   slice_labels=opc-conversation,opc-pane,
+  //   slice_labels=opc-conversation,opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=The one pure browser row projection: server C2 semanticKind/prose verbatim when present, a line-for-line mirror of conversation_rows otherwise; today's desktop facts plus prose/thinking/call availability, live item and call stars, display policy (folding empty tool-result user and metadata frames silently) and round facts; no DOM, storage or network.,
   // ]

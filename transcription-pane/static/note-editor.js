@@ -387,6 +387,12 @@
   // header, each label line and a --- separator are summary scaffolding; the block after **Dan's words:**
   // is Dan's part, **Topic summary:** the summary and **Opening overview:** the overview. Null unless every
   // block starts with a fixed label and the parts concatenate to the whole text byte for byte.
+  // @beacon[
+  //   id=opc-pane@strictNoteParts,
+  //   slice_labels=opc-app-surface,opc-pane,
+  //   kind=ast,
+  //   comment=Parse strictly labelled WriterResult note parts (dan, summary, overview) separated by --- and sealed with the app-note-parts:v1 sha256 HTML comment header.,
+  // ]
   function strictParts(text) {
     const value = String(text ?? '').replace(/\r\n?/g, '\n');
     const lines = value.match(/[^\n]*\n|[^\n]+$/g) || [];

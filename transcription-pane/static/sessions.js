@@ -635,6 +635,12 @@
     // (`launched`: a listed Conductor names it launched_by), else 🍴, the hint's `▸ 🚜 forklift ·` title included.
     // A sub-session's prefix (Manager-Session-084-b) goes too.
     // A Conductor's fork of itself ("[ap:CORE]-NNN ▸ 🍴 Conductor fork · ‹returns›") keeps only what returned: its badge says the rest.
+    // @beacon[
+    //   id=opc-pane@sessionsShortTitle,
+    //   slice_labels=opc-app-surface,opc-pane,opc-programs,
+    //   kind=ast,
+    //   comment=Strip script-written [ap:CORE]-NNN, Manager-Session-NNN, forklift, quick fork worker, Conductor fork, and worker/helper/seat title prefixes by client-side regexes.,
+    // ]
     function shortTitle(text,launched=false) {
       const tail=String(text || '').replace(/^\s*\[ap:[A-Z0-9]+\](?:-\d{3})?\s*(?:·|▸)?\s*/,'').replace(/^\s*Manager-Session-\d{1,6}(?:-[A-Za-z])?\s*(?=▸)/,'').replace(/^\s*▸\s*/,'');
       const fork=/^(?:🚜\s*forklift|(?:⚡\s*)?(?:quick\s+)?fork worker)\s*·\s*([\s\S]*)$/i.exec(tail);
@@ -883,7 +889,7 @@
 
     // @beacon[
     //   id=opc-pane@WAIT_RECOGNISERS,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-app-surface,
     //   kind=span,
     //   comment=Owned-script wait recognisers shared by Claude background tasks and OpenCode owned shells/foreground calls; literal executable argv and shell/env/timeout wrappers distinguish actual waits from echoed examples. Background seat waits are doorbells; foreground waits stay busy.,
     // ]

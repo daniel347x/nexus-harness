@@ -4147,7 +4147,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._claude_launch_route,
-    #   slice_labels=opc-pane,opc-manager,
+    #   slice_labels=opc-pane,opc-manager,opc-app-surface,
     #   kind=ast,
     #   comment=New Manager and naming routes: GET defaults (next Manager-Session name, typed managerSession number, model, thinking from host labels and SessionNames stamps), POST one named launch with a browser-allocated UUID and optional typed managerSession through the operator launcher, POST a sidebar rename into the same name store (preserving any typed manager_session), GET/POST the saved default first messages (FirstMessages) the launch pages send; no paths, prompt or argv from the browser.,
     # ]
@@ -4561,7 +4561,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._marks_route,
-    #   slice_labels=opc-pane,opc-marks,
+    #   slice_labels=opc-pane,opc-marks,opc-app-surface,
     #   kind=ast,
     #   comment=The one guarded marks route retains kind schemas aliases body limits and failure envelopes; item-favorites reads the shared ItemStars by revision and at most 200 entries per page with after and limit kept separate from its shard. GET uncached=1 rereads past a matching stamp. Promised-batch POST replies retain their operationId receipt and a MarkError payload merges into the same failure envelope. Note-capable kinds keep C8 and the on-demand key plus versions=1 query; stores own every fresh read lock and publication. No bespoke note route replay authority or second item store.,
     # ]
@@ -4764,7 +4764,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._standing_agents_route,
-    #   slice_labels=opc-pane,
+    #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
     #   comment=GET /api/standing-agents (both standing agents' status) and GET /api/standing-agents/inbox-log?since=24h|7d|all (the inbox's history) behind the shared loopback/Serve origin guard, GET only, refresh=1 optional: standing_agents.StandingAgents (server.standing_agents in tests, else the one _standing) reads them through oc.sh children off the request thread, answered under the 16 MiB final-wire convention (status: 200 with each agent's reading or its own error; a log: 200, or 502 with a plain error; 400 a bad query, 404 another path). A page gone while waiting gets no answer.,
     # ]
@@ -6315,7 +6315,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._glimpse_route,
-    #   slice_labels=opc-pane,opc-view,
+    #   slice_labels=opc-pane,opc-view,opc-app-surface,
     #   kind=ast,
     #   comment=Retains guarded finite render catalog ancestors and writer dispatch; the independent refresh-activity GET reads broker-local observation without MCP initialization and advances only this response age. All origin method and query guards precede client construction; no status cache or rendering gate.,
     # ]

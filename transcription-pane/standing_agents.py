@@ -54,6 +54,12 @@ def _utc(value):
     return datetime.fromtimestamp(float(value), tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 
+# @beacon[
+#   id=opc-pane@standing_agents.room_status,
+#   slice_labels=opc-app-surface,opc-pane,opc-room-api,
+#   kind=ast,
+#   comment=Read declared standing roles from config/standing_roles.toml via Room.health and Room.holder; WORDS currently omits in_wake and static/standing-agents.js still hardcodes allocator and inbox.,
+# ]
 def room_status(roles=None):
     """Every declared role's reading from Room.health and Room.holder — the one standing source.
 
@@ -141,7 +147,7 @@ class _Job:
 
 # @beacon[
 #   id=opc-pane@StandingAgents,
-#   slice_labels=opc-pane,opc-allocator-agent,
+#   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
 #   kind=ast,
 #   comment=GET /api/standing-agents and /api/standing-agents/inbox-log's owner: every held role (config/standing_roles.toml via usage_db_sources.standing_roles, never a hardcoded pair) read from Room.health's role reading and Room.holder's tenure — the one standing source and its page/wake/batch facts, no parallel standing-health CLI result — and the inbox's `oc.sh inbox_agent log --json --since 24h|7d|0`, an own-process-group child on a worker thread, stopped after 60 s. Status is reused 15 s and a usable log window 10 s (refresh skips it), identical reads in flight share it, Room unreadable answers 502 unavailable rather than a guessed role, and nothing is stored.,
 # ]

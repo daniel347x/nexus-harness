@@ -222,6 +222,12 @@ def _role(value) -> str:
     return " ".join(str(value).replace("_", " ").casefold().split())
 
 
+# @beacon[
+#   id=oc-allocator-compile@_launch_modes,
+#   slice_labels=opc-allocator,opc-fork-lane,
+#   kind=ast,
+#   comment=Normalize native route launch-mode declarations with inline quick and conductor strings beside _ladder_launch_mode and _cast_launch_mode.,
+# ]
 def _launch_modes(value) -> tuple[str, ...]:
     """Normalize a native entry's launch declaration to an ordered tuple of non-empty mode names."""
     if value is None:

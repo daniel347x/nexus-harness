@@ -236,6 +236,12 @@ def parse_piece_block(note: str) -> dict:
     return block
 
 
+# @beacon[
+#   id=oc-relay@standing_lines,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Scan unfenced standing-prompt prose for S1..Sn line IDs and [binding] markers without re-parsing YAML fences.,
+# ]
 def standing_lines(note: str) -> dict[str, dict]:
     """Read prose line ids; YAML itself is never searched with this expression."""
     result = {}
@@ -263,6 +269,12 @@ ADDENDUM_KEYS = ("landing", "pieces_done", "piece_open", "next_step", "new_facts
                  "confidence", "doubts", "done_when_unsure", "departures", "step_up", "flag", "flag_detail")
 
 
+# @beacon[
+#   id=oc-relay@parse_leg_header,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Parse and validate a leg socket's fenced series_leg YAML header against ROLES (step-down implementer, step-up implementer, implementer) and standing prompt SHA-256.,
+# ]
 def parse_leg_header(note: str) -> dict:
     block, _ = yaml_form(note, "series_leg")
     keys(block, ("session_role", "series_leg"), "Leg header")
@@ -1584,6 +1596,12 @@ def state_root() -> Path:
     return Path.home() / ".local/state/opencode-companion/relay"
 
 
+# @beacon[
+#   id=oc-relay@SeriesStore,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Per-series JSON and fcntl.flock dual-written journal under ~/.local/state/opencode-companion/relay/<CORE>.json (schema relay-series/1), currently outside engine.sqlite3.,
+# ]
 class SeriesStore:
     """The one series lock also journals the state, so no third file is written.
 
@@ -1657,6 +1675,12 @@ class SeriesStore:
             return state
 
 
+# @beacon[
+#   id=oc-relay@process_start,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Read Linux /proc/<pid>/stat field 19 (starttime, rejecting zombies) as the relay owner incarnation check without boot_id.,
+# ]
 def process_start(pid) -> str | None:
     """The boom's detached-owner process-incarnation pattern."""
     try:
@@ -3593,12 +3617,24 @@ def findings_complete(note: str) -> bool:
         line > min(starts.values()) and re.match(r"^(?:⚖️\s+)?PARTIAL\b", name, re.I) for line, _, name in rows)
 
 
+# @beacon[
+#   id=oc-relay@verdict_title,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Scrape GO or AMEND and conf: high|med|low from the adjudicator verdict Workflowy node title.,
+# ]
 def verdict_title(name: str) -> dict | None:
     """Read only GO or AMEND and its confidence, never the findings or the bar."""
     match = re.search(r"⚖️\s+(GO|AMEND)\b.*?\bconf:\s*(high|med|low)\b", name)
     return {"verdict": match[1], "confidence": match[2]} if match else None
 
 
+# @beacon[
+#   id=oc-relay@work_order_count,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Count WorkOrder child nodes, numbered Markdown lines, or structured headings under the adjudicator verdict node without judging items.,
+# ]
 def work_order_count(runtime: Runtime, verdict: str) -> int | str:
     """Count direct item nodes, or explicit Markdown item rows, without judging."""
     try:
@@ -5711,6 +5747,12 @@ RUNNER_FAILURE_LINE = re.compile(
 RUNNER_FAILURE_NAME_LINE = re.compile(r"^\s*(?:not ok\b|✖(?! failing tests:)|FAIL(?:ED)?(?:\s|:)|ERROR(?:\s|:))")
 
 
+# @beacon[
+#   id=oc-relay@prescreen_runner_excerpt,
+#   slice_labels=opc-relay-series,
+#   kind=ast,
+#   comment=Extract bounded runner totals, failing test names, and failure diagnostics from raw stdout/stderr lines using RUNNER_TOTAL_LINE and RUNNER_FAILURE_LINE regexes.,
+# ]
 def prescreen_runner_excerpt(lines):
     """Keep exact runner totals and failure lines, not streamed telemetry, plus short source ends.
 

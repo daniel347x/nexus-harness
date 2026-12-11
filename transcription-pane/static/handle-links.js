@@ -28,7 +28,7 @@ const handleLinks = (() => {
 
   // @beacon[
   //   id=opc-pane@findHandles,
-  //   slice_labels=opc-pane,
+  //   slice_labels=opc-pane,opc-app-surface,
   //   kind=ast,
   //   comment=The one matching rule for clickable handles: Desk DR-YYYYMMDD-NNN ids anywhere (including stamps paths and Manager replies; the numeric suffix has no size bound, as in the record parser), every [ap:XXX], whole lowercase UUID, standalone 8-character lowercase-hex token and six-character uppercase base36 AP core. Non-Desk bare forms keep their prefix path URL and suffix exclusions. Returns {handle, start, end} in text order; bare AP cores normalize to [ap:CORE], Desk ids stay whole and open their card through View's existing opener.,
   // ]

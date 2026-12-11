@@ -278,7 +278,7 @@ const glimpseView = (() => {
   }
   // @beacon[
   //   id=opc-pane@glimpseRender,
-  //   slice_labels=opc-pane,opc-view,
+  //   slice_labels=opc-pane,opc-view,opc-app-surface,
   //   kind=ast,
   //   comment=Desktop and phone share the same render sequence and held document; start independent refresh observation alongside the POST and stop it on settlement or obsolescence without awaiting it. Latest success or failure alone settles rendering; named estates and Refresh retain their existing route and never refresh the cache.,
   // ]

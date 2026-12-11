@@ -42,6 +42,12 @@ def _middle(text, maximum):
     return text if len(text) <= maximum else text[:maximum // 2] + '…' + text[-((maximum - 1) // 2):]
 
 
+# @beacon[
+#   id=opc-pane@view_roots._description,
+#   slice_labels=opc-app-surface,opc-pane,opc-marks,
+#   kind=ast,
+#   comment=Extract the first meaningful note line for a View root card, skipping 10 generic Markdown headings (Task, Purpose, Result, Overview, Description, Contents, Summary, Context, Background, Introduction) mirrored verbatim in static/view-history.js.,
+# ]
 def _description(note):
     """First meaningful note line; leave its words intact, drop only Markdown heading/quote decoration."""
     comment = False
@@ -120,7 +126,7 @@ def _bare_key(raw):
 
 # @beacon[
 #   id=opc-pane@ViewRoots,
-#   slice_labels=opc-pane,
+#   slice_labels=opc-pane,opc-app-surface,
 #   kind=ast,
 #   comment=Recent roots over the engine store: one mark_views row per root keyed by its opaque vw_ id with kind ref render spec last open and device, the root's note in mark_notes('view_recent'), the list limit in mark_meta, and the revision the recent and note counters together. read apply note_versions and describe accept both vw_… and view:vw_… keys; a visit is either a typed descriptor (root_kind root_ref render_spec title description device) or the legacy key plus root, and open/note/remove/limit each run in one mark transaction. describe is a read-only metadata fill, and older noted roots stay; no trail, Library document or lock is read or written.,
 # ]

@@ -450,6 +450,12 @@ def workers_of(look: dict, window, sessions: list[dict], rooms: Rooms, *, limit:
 
 # ----------------------------------------------------------------------------- the judgment: state and moves
 
+# @beacon[
+#   id=oc-engage@owed_question,
+#   slice_labels=opc-cards-reports,opc-engage,
+#   kind=ast,
+#   comment=Return a program's waiting question from its first open formal Room decision, falling back to stripping ^Dan: prose from card Owed items.,
+# ]
 def owed_question(card: dict | None, *, decisions: list[dict] | None = None) -> str | None:
     """The one question the program waits on: its first open formal decision, else the card's `Dan:` prose.
 
@@ -694,7 +700,7 @@ def _open_decisions(look: dict, window) -> tuple[list[dict] | None, str | None]:
 
 # @beacon[
 #   id=oc-engage@build_card,
-#   slice_labels=opc-engage,opc-addressing,opc-room-api,
+#   slice_labels=opc-engage,opc-addressing,opc-room-api,opc-cards-reports,
 #   kind=ast,
 #   comment=Build the existing engagement card from a Workflowy look, fully paged Room program evidence, exact-ID NOW metadata and the program's open formal docket (Room.decisions read-only, ahead of card prose; the leading decision carries its linked Desk card's question as summary; an unread docket is unknown, never prose). Preserve legacy ProgramView callers, context readings, worker projections, the exact 17-key card, state and open moves.,
 # ]
@@ -907,7 +913,7 @@ def card_lines(card: dict, *, show_all: bool = False, show_launcher: bool = True
 
 # @beacon[
 #   id=oc-engage@main,
-#   slice_labels=opc-engage,opc-room-api,
+#   slice_labels=opc-engage,opc-room-api,opc-cards-reports,
 #   kind=ast,
 #   comment=Read named programs and fully paged fresh Room holder and membership evidence before projecting existing engagement cards. Preserve concise text, JSON, per-handle failures, native context metadata and all open-move behavior without writes.,
 # ]
