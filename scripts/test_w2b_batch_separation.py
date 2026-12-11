@@ -6,7 +6,7 @@
 4. A standalone return mirrors atomically and retains the original answer.
 5. Only unanswered replies count; stalled bodies survive the real prune.
 6. Remaining Seats message producers go through injected Mail.
-7. A2/A3/A4 and the exact seven-pair outbox guard remain enforced.
+7. A2/A3/A4 and the exact joined outbox guard remain enforced.
 """
 from __future__ import annotations
 
@@ -30,9 +30,12 @@ from test_w2b_mail_gate_lock_order import (
 
 
 ANSWER = "Use the durable answer already supplied by the Manager."
+# W2-B's seven pairs plus the locked W3-A and W4-B additions at the Stage 1 join.
 OUTBOX = frozenset({
     ("strand", "msg"), ("desk", "msg"), ("msg", "desk"), ("seats", "msg"),
     ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+    ("dk", "msg"), ("dk", "desk"), ("desk", "dk"),
+    ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
 })
 
 
@@ -432,9 +435,9 @@ def test_witness6_all_named_remaining_seats_message_callers_are_mail_backed():
                    for n in ast.walk(tree)), f"{rel} must use the injected Mail sender"
 
 
-def test_witness7_closed_seven_pair_allowlist_and_literal_dispatch_keep_import_isolation(tmp_path):
+def test_witness7_closed_joined_pair_allowlist_and_literal_dispatch_keep_import_isolation(tmp_path):
     import test_engine_guards as guards
-    assert guards.OUTBOX_WRITES == OUTBOX, "P1 must expand exactly the seven declared W2-B outbox pairs"
+    assert guards.OUTBOX_WRITES == OUTBOX, "The joined guard must contain exactly the locked cross-unit outbox pairs"
     sample = tmp_path / "engine"
     owners = {"sb": "switchboard"}
     for own, extra in sorted(OUTBOX):
@@ -460,7 +463,7 @@ def test_witness7_a2_a3_keep_both_manager_no_bypass_and_w1f3_guard_tests():
     import oc_steer
     import oc_inbox_agent
     import test_engine_guards as guards
-    assert guards.OUTBOX_WRITES == OUTBOX, "A3 keeps P1's outbox change at the shared guard-file join"
+    assert guards.OUTBOX_WRITES == OUTBOX, "A3 keeps the locked outbox union at the shared guard-file join"
     guard_tests = [n for n in ast.parse(Path(guards.__file__).read_text(encoding="utf-8")).body
                    if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
     assert any("prompt_drift" in ast.unparse(n) for n in guard_tests), (

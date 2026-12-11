@@ -19,6 +19,13 @@ import test_engine_guards as guards
 
 
 SCRIPTS = Path(__file__).resolve().parent
+# W2-A's pair plus the locked W2-B, W3-A and W4-B additions at the Stage 1 join.
+OUTBOX_UNION = frozenset({
+    ("strand", "msg"), ("desk", "msg"), ("msg", "desk"), ("seats", "msg"),
+    ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+    ("dk", "msg"), ("dk", "desk"), ("desk", "dk"),
+    ("prog", "msg"), ("prog", "seats"), ("prog", "dk"),
+})
 
 
 def _source_tree(tmp_path, package, statement):
@@ -48,10 +55,16 @@ def test_msg_and_strand_have_explicit_single_writer_owners():
     ("strand", "{'strand', 'msg'}"),
     ("msg", "('msg',)"),
     ("strand", "['strand']"),
+    ("alloc", "('alloc', 'msg')"),
+    ("desk", "('desk', 'msg')"),
+    ("msg", "('msg', 'desk')"),
+    ("prog", "('prog', 'msg')"),
+    ("dk", "('dk', 'msg')"),
 ], ids=["message owner", "strand owner", "outbox tuple", "reversed outbox tuple",
         "outbox list", "deduplicated outbox list", "outbox set",
-        "singleton tuple", "singleton list"])
-def test_foreign_writes_accepts_only_the_locked_owner_and_strand_outbox(tmp_path, package, declaration):
+        "singleton tuple", "singleton list", "allocator outbox", "Desk outbox",
+        "message Desk outbox", "program outbox", "Docket outbox"])
+def test_foreign_writes_accepts_only_the_locked_owner_and_joined_outboxes(tmp_path, package, declaration):
     assert guards.OWNERS.get("msg") == "msg", "The new owners must exist even before their packages are built"
     assert guards.foreign_writes(_source_tree(tmp_path, package, declaration)) == []
 
@@ -65,11 +78,6 @@ def test_foreign_writes_accepts_only_the_locked_owner_and_strand_outbox(tmp_path
     ("msg", "('strand', 'msg')"),
     ("strand", "('msg', 'desk')"),
     ("strand", "('strand', 'msg', 'desk')"),
-    ("alloc", "('alloc', 'msg')"),
-    ("desk", "('desk', 'msg')"),
-    ("msg", "('msg', 'desk')"),
-    ("prog", "('prog', 'msg')"),
-    ("dk", "('dk', 'msg')"),
     ("strand", "modules"),
     ("strand", "('strand', modules)"),
     ("strand", "tuple(['strand', 'msg'])"),
@@ -78,8 +86,7 @@ def test_foreign_writes_accepts_only_the_locked_owner_and_strand_outbox(tmp_path
     ("strand", "module=modules"),
 ], ids=["message steals strand", "strand omits itself", "message steals seats", "strand steals meta",
         "non-owner outbox", "wrong outbox owner", "missing caller module", "widened pair",
-        "future allocator pair", "future Desk pair", "future message Desk pair",
-        "future program pair", "future Docket pair", "dynamic declaration", "dynamic member",
+        "dynamic declaration", "dynamic member",
         "dynamic constructor", "empty declaration", "non-string member", "dynamic keyword declaration"])
 def test_foreign_writes_rejects_undeclared_pairs_and_dynamic_declarations(tmp_path, package, declaration):
     found = guards.foreign_writes(_source_tree(tmp_path, package, declaration))
@@ -88,8 +95,8 @@ def test_foreign_writes_rejects_undeclared_pairs_and_dynamic_declarations(tmp_pa
 
 
 def test_closed_outbox_allowlist_never_pre_authorizes_another_known_module_pair(tmp_path):
-    """Only Strand's own declared message outbox may cross current module boundaries."""
-    modules = ("engine", "seats", "meta", "sb", "alloc", "desk", "msg", "strand")
+    """Only the locked joined outbox union may cross current module boundaries."""
+    modules = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog")
     for index, first in enumerate(modules):
         for second in modules[index + 1:]:
             for owner in (first, second):
@@ -97,7 +104,8 @@ def test_closed_outbox_allowlist_never_pre_authorizes_another_known_module_pair(
                 declaration = repr((first, second))
                 engine = _source_tree(tmp_path / f"{first}-{second}-{owner}", package, declaration)
                 found = guards.foreign_writes(engine)
-                if owner == "strand" and {first, second} == {"strand", "msg"}:
+                extra = second if owner == first else first
+                if (owner, extra) in OUTBOX_UNION:
                     assert found == []
                 else:
                     assert found, f"The closed outbox guard admitted {owner}: {declaration}"
