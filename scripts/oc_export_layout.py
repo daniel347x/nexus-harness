@@ -25,6 +25,9 @@ import re
 import unicodedata
 from zoneinfo import ZoneInfo
 
+import nexus_vocab
+import record_kinds
+
 EASTERN = ZoneInfo("America/New_York")
 CAP_BYTES = 256 * 1024          # a book while the whole program renders under this; chapters above (one way)
 QUIET_SECONDS = 120             # a program is committed after two quiet minutes ...
@@ -33,12 +36,10 @@ TITLE_CUT = 32                  # a program's or a record's first title in a nam
 DOCK_CUT = 20                   # a Dock's name in a folder name
 PATH_LIMIT = 250                # a whole Windows path; a file's title is cut further past it (Windows allows 259)
 ARTIFACT_LIMIT = 5 * 1024 * 1024  # over this an artifact is not committed: a pointer, the file stays in the Library
-DOCK_FAMILIES = ("wfy-ns", "mealplan-docks")   # the Anchor Dock tag families (oc_archive_inventory.DOCK_TAGS)
-NOT_A_DOCK = ("deprecated",)    # #‹family›--deprecated is in the family but is not a Dock
 OPT_OUT_TAG = "git--none"       # on a program root: not exported
 DOCK_TAG = "git--nexus"         # on a Dock: exported, after its first `oc.sh export now`
-ROOT_TAG = "prog-root"
-CARD_TAG = "prog-card"
+ROOT_TAG: str = record_kinds.program_root_tag()
+CARD_TAG: str = record_kinds.tags_for("card")[0]
 FROZEN_TAG = "frozen"
 CARD_FOOTER = "Kept by oc.sh card · a hand edit shows the next time the card is opened."
 
@@ -80,27 +81,28 @@ def plain_title(name: str | None) -> str:
     return TRAILING_TAGS.sub("", text).strip()
 
 
-def is_dock(name: str | None) -> bool:
-    """An Anchor Dock: a tag of a Dock family, bare or with a postfix other than --deprecated."""
-    for tag in tags_of(name):
-        for family in DOCK_FAMILIES:
-            if tag == family or (tag.startswith(family + "--") and tag[len(family) + 2:] not in NOT_A_DOCK):
-                return True
-    return False
+def is_dock(name: str | None, *, vocab: nexus_vocab.DockVocabulary | None = None) -> bool:
+    """An Anchor Dock: a trailing tag of a Dock base, bare or with an active (local/favorite) postfix.
+
+    ``--deprecated`` and every unknown postfix are Dock-family tags but never Dock identity.
+    """
+    return nexus_vocab.is_dock_name(name, vocab)
 
 
 def is_program_root(name: str | None) -> bool:
     return has_tag(name, ROOT_TAG)
 
 
-def is_unit_root(name: str | None) -> bool:
+def is_unit_root(name: str | None, *, vocab: nexus_vocab.DockVocabulary | None = None) -> bool:
     """A root the export keeps as its own folder: a program root, or a Dock tagged #git--nexus."""
-    return is_program_root(name) or (is_dock(name) and has_tag(name, DOCK_TAG))
+    return is_program_root(name) or (is_dock(name, vocab=vocab) and has_tag(name, DOCK_TAG))
 
 
-def holds_unit(node: "Node") -> bool:
+def holds_unit(node: "Node", *, vocab: nexus_vocab.DockVocabulary | None = None) -> bool:
     """Does anything beneath this node keep its own folder? Then the node is never a book (no copy twice)."""
-    return any(is_unit_root(child.name) or holds_unit(child) for child in node.children)
+    vocabulary = vocab if vocab is not None else nexus_vocab.load_dock_vocabulary()
+    return any(is_unit_root(child.name, vocab=vocabulary) or holds_unit(child, vocab=vocabulary)
+               for child in node.children)
 
 
 def is_frozen(name: str | None) -> bool:
@@ -278,13 +280,15 @@ class Placement:
 #   id=oc-export-layout@place,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The file rule under chapters: each direct child of the root, or of a Dock inside it, is a file with everything beneath it; a Dock is a folder; a nested program root stays its own program; the card is CARD.md; completed nodes get no file. Also maps every visible node to its owning record for the journal.,
+#   comment=The file rule under chapters: each direct child of the root, or of a Dock inside it, is a file with everything beneath it; a Dock is a folder; a nested program root stays its own program; the card is CARD.md; completed nodes get no file. Also maps every visible node to its owning record for the journal. One Dock-vocabulary snapshot is hoisted per walk (optional vocab), so no node re-reads it.,
 # ]
-def place(root: Node, unit_folder: str, existing_dirs: dict[str, str] | None = None) -> Placement:
+def place(root: Node, unit_folder: str, existing_dirs: dict[str, str] | None = None, *,
+          vocab: nexus_vocab.DockVocabulary | None = None) -> Placement:
     """The file rule under chapters: each direct child of the root, or of a Dock inside it, is a file with everything
     beneath it; a Dock is a folder; a program root inside stays its own program; the card is CARD.md. Completed
     nodes are not rendered by the composer, so they get no file. `existing_dirs` maps a Dock's ident to the folder
-    name it was born with."""
+    name it was born with. `vocab` is the one Dock-vocabulary snapshot for the walk (default: the configured file)."""
+    vocabulary = vocab if vocab is not None else nexus_vocab.load_dock_vocabulary()
     existing_dirs = existing_dirs or {}
     out = Placement()
     out.folders[root.id] = (unit_folder, root)
@@ -304,9 +308,9 @@ def place(root: Node, unit_folder: str, existing_dirs: dict[str, str] | None = N
                 out.card = child
                 claim(child, child.id)
                 continue
-            if is_unit_root(child.name):
+            if is_unit_root(child.name, vocab=vocabulary):
                 continue  # a program, or a Dock tagged #git--nexus, inside stays its own folder
-            if is_dock(child.name):
+            if is_dock(child.name, vocab=vocabulary):
                 sub = existing_dirs.get(ident(child.id, child.name)) or subfolder_name(child.id, child.name)
                 path = f"{folder}/{sub}"
                 out.folders[child.id] = (path, child)
