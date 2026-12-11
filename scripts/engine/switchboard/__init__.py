@@ -128,7 +128,6 @@ class Switchboard:
     def mail(self, value) -> None:
         self._mail = value
         self.watches.mail = value
-        self.digest.mail = value
 
     @property
     def rules(self) -> _rules.Rules:
