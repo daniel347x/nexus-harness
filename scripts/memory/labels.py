@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import record_kinds
 from anchor_ids import leading_ap, own_ap
 
 NY = ZoneInfo("America/New_York")
@@ -80,16 +81,6 @@ KIND_AUTHORS = {"note": "dan", "assistant-turn": "manager",
 AGENT_CONTEXT_KINDS = frozenset(("note-summary", "reply-context"))
 
 STREAM_KINDS = frozenset(("residue", "field-notes", "board", "sub-session-page"))
-# Program Core kinds projected onto the Desk's existing level-3 vocabulary.
-# Unknown records and pages outside programs keep the title/tag/path fallback.
-RECORD_KINDS = {
-    "program": "root", "skyview": "skyview", "spec": "spec", "brief": "spec",
-    "card": "card", "conductor_state": "state", "ledger": "state", "scope": "other",
-    "socket": "result", "decision": "decision", "consolidation": "result",
-    "audit": "other", "verdict": "result", "report": "result", "human": "for-human",
-    "steer": "steer", "qa": "boom-answer", "log": "other", "note": "detail",
-    "page": None, "unknown": None,
-}
 _AP = re.compile(r"\[ap:([A-Za-z0-9]{4,8})\]", re.I)
 _AP_CORE = re.compile(r"[A-Za-z0-9]{4,8}")
 _KIND_STORE = None
@@ -154,13 +145,13 @@ def _stored_kind(ap: str) -> str | None:
 #   id=opc-memory@kind_of_title,
 #   slice_labels=opc-memory,opc-record-kinds,
 #   kind=ast,
-#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
+#   comment=Map a leading AP's stored Program Core kind to the Desk retrieval vocabulary through record_kinds.retrieval_kind_of and a reused read-only store; socket maps to result as a search category, not landing proof, and unavailable unknown or outside kinds retain title tag and path fallback.,
 # ]
 def kind_of_title(title, tags=(), path=None) -> str:
     """Shared own ID and stored kind first; otherwise Workflowy title/tag/path rules."""
     own = own_ap(title)
     if own:
-        kind = RECORD_KINDS.get(_stored_kind(own))
+        kind = record_kinds.retrieval_kind_of(_stored_kind(own))
         if kind is not None:
             return kind
     text = _title_core(title)

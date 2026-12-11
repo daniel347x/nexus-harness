@@ -368,6 +368,8 @@ atomically.
 | Programs | `ManagerLibrary/app-marks/program-cards/<CORE>.json`, `program-seals.jsonl`, `seal-queue.json` | one card copy / seal line / App seal job | copy; truth for local-only card fields and the App queue | `ProgramCards`, `oc_seal_ledger.append`, App |
 | Records | `engine.sqlite3` `meta_records`, `meta_retypes` | one anchor point's record kind / one retype | truth | `engine/meta/records.py` |
 | Records | `ManagerLibrary/workflowy/state/activity-YYYY-MM.jsonl`, `freeze-register.jsonl`; `ManagerLibrary/workflowy/*.json` | one daemon write / freeze event / archived subtree | truth | NEXUS daemon |
+| Record kinds | `config/record_kinds.toml` → `scripts/record_kinds.py` | one record kind's family, test, tags and L3 retrieval projection | config (single source) | `scripts/record_kinds.py` (read-only projection; no shadow dict) |
+| Dock vocabulary | `config/nexus_vocab.toml` → `scripts/nexus_vocab.py` | one NEXUS Dock base/postfix snapshot and its live `system.config.get` decoder | config (single source; live decode only on explicit fetch) | `scripts/nexus_vocab.py` (pure local classifier; zero per-node RPC) |
 | Messages | `engine.sqlite3` `seats_items`, `seats_batches`, `seats_batch_replies`, `engine_once`, `sb_watches`, `sb_actions`, `sb_commitments`, `sb_unsettled_episodes` | one inbox item / batch / Manager-answer reply / once-only send / watch / action / commitment / idle-unsettled episode | truth (7- to 30-day retention; `seats_deliveries` and `sb_digest` are dropped at W2-C) | keeper, `oc_inbox_agent`, `oc_steer`, `batch.on_mail_returned` |
 | Messages | `inbox-agent/log.jsonl`; `asks/<mid>.json`; `doorbells/<sid>.json`; `desk-wakes/` + `~/.config/systemd/user/desk-wake-*` | one inbox event / ask / shell-wait claim / deferred wake | **retired at W2-C**: no live writer; a pre-cutover `log.jsonl` is read-only history | none (the Mail rows are truth) |
 | Messages | process memory of `oc_steer.py --queue` (**retired at W2-C**) | a held send is a `msg_messages` row (`when='idle'`) | truth is the Mail row | `Mail.send` / `MailWorker` |
@@ -389,6 +391,9 @@ atomically.
 | Seats | `engine.sqlite3` `seats_tenures`, `seats_duties`, `seats_coverage`, `seats_waits` (with `seats_batch_replies` and `sb_unsettled_episodes` beside them) | one standing-role tenure / duty / coverage / waited-on mark / Manager-answer reply / idle-unsettled episode | truth (every Seats message producer commits through the injected `seats.mail`, never a native Door send; `Seats.deliver` is deleted at W2-C) | `engine/seats/*`, `oc_managers.adopt_primary` |
 | Usage | `usage.sqlite` `calls`, `quota_readings`, `refusals`, `prices` | one model call / meter reading / refusal / rate | truth for readings and old calls | usage timers |
 | Program designs | `docket_*` tables | none: the Docket is designed only | — | — |
+
+Both vocabularies are distinct from W7's `scripts/nexus_adapter.py`, which decodes snapshot and export JSON; neither
+row routes through it.
 
 ## 5. What the slices select
 

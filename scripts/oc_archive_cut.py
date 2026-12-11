@@ -37,7 +37,7 @@ import oc_history_settings
 from oc_view import Workflowy
 from oc_archive_inventory import decode_record, inventory_row, parent_cycles, subtree_ids, unix_time
 from oc_archive_inventory import inventory_from_snapshot
-from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, inventory_from_scry
+from oc_archive_inventory import InventoryIncomplete, inventory_from_scry
 from oc_archive_inventory import WORKING, title
 from oc_registry import read_registry, registry_in_inventory
 from oc_freeze import is_working_notes
@@ -579,9 +579,10 @@ def plan_cut(root, rows, facts, *, interface=None, now=None):
                                for s in live.get("sessions") or ()]}}
 
 
-def plan_from_snapshot(snapshot, program, dock_tags):
+def plan_from_snapshot(snapshot, program, dock_tags=None):
     """Offline entry through the same row interface and planner as the live path. A snapshot holds no register,
-    journal or live sessions, so every candidate stays and the program is held (A-3)."""
+    journal or live sessions, so every candidate stays and the program is held (A-3). ``dock_tags=None`` uses
+    the configured Dock vocabulary; an explicit ``--dock-tags`` sequence overrides the bases."""
     inventory = inventory_from_snapshot(snapshot, program, dock_tags)
     root, rows = inventory["root"], inventory["rows"]
     interface = decode_record(root.get("note"), "program_interface") or {}  # the Dock's Conductor number only
@@ -694,7 +695,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
     """
     started = time.perf_counter()
     reply, terrain, output = await scry_source(wf,program,read_route=read_route,scry_dir=scry_dir)
-    inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
+    inventory = inventory_from_scry(reply,terrain=terrain)
     del reply
     root, rows = inventory["root"], inventory["rows"]
     interface = (await read_registry(wf, root["note"]))[0] or {}  # the Dock's number and the sessions only
@@ -1058,7 +1059,7 @@ async def run(args):
         return run_attestation(args)
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
-        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
+        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags)
         if getattr(args,"plan_out",None):
             Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
         print_plan(plan, args.list)
@@ -1137,7 +1138,7 @@ def attest_placements(snapshot, program, dock, frozen_roots, *, cut_at=None, cut
     if parent_cycles(records):
         raise ValueError("attestation refused: parent-pointer cycle in the snapshot")
     try:
-        inventory = inventory_from_snapshot(snapshot, program, DOCK_TAGS)
+        inventory = inventory_from_snapshot(snapshot, program)
     except ValueError as error:
         raise ValueError(f"attestation refused: the snapshot inventory cannot be read: {error}") from error
     if any(w.startswith("parent_pointer_cycle") for w in inventory["warnings"]):
@@ -1233,7 +1234,7 @@ def main(argv=None):
                         help="the earlier-record Dock whose cut receipts the snapshot attests (needs --attest-snapshot)")
     parser.add_argument("--attest-apply", action="store_true",
                         help="append the attested placement event to the ledger (default: dry run)")
-    parser.add_argument("--dock-tags", action="append", help="offline Dock base vocabulary (repeatable); defaults to wfy-ns and mealplan-docks")
+    parser.add_argument("--dock-tags", action="append", help="offline Dock base vocabulary (repeatable); default: config/nexus_vocab.toml")
     parser.add_argument("--inventory-out",metavar="FILE",help="save the exact complete live inventory as an offline snapshot")
     parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
     parser.add_argument("--read-route",choices=("file","inband"),default="file",help="live scry transport (default file; inband is an explicit diagnostic alternative)")
