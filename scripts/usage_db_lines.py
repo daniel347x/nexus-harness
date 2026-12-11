@@ -38,6 +38,7 @@ import re
 import time
 
 from engine.meta import vocab
+import oc_stamp
 
 LINES_VERSION = "l1"
 QUICK_MAX_WORKERS = 6        # a quick program with more non-helper workers than this ...
@@ -62,29 +63,6 @@ _PIECES = (   # (pattern, name) — the leftmost match names the component
 _LEG = re.compile(r"\bLeg\s*(\d+)\b", re.I)
 _STAGE0 = re.compile(r"\bstage\s+0\b", re.I)
 _LEG_KINDS = {"implementation", "remediation", "authoring", "sidecar"}
-
-# A row's family (oc_stamp.ROWS codes, FAMILY or FAMILY.sub) → kind. IMPL.repair_chain is remediation (see kind_of).
-ROW_KINDS = {
-    "CONDUCTOR": "conductor", "SPEC_AUTHOR": "spec", "AUDIT_SPEC": "spec", "IMPL": "implementation",
-    "AUDIT_IMPL": "audit", "AUDIT_WAVE": "audit", "AUDIT_OTHER": "audit", "AUDIT_REMED": "remediation",
-    "CONSOLIDATOR": "consolidation", "AUDIT_CONSOL": "consolidation", "PROMPT_AUTHOR": "authoring",
-    "PREPASS": "authoring", "RESEARCH": "research", "PROSE": "prose", "ANALYST": "sidecar", "READER": "sidecar",
-    "SURVEY": "sidecar", "RECON_FALLBACK": "sidecar", "MEASURE_HELPER": "helper", "HOUSEKEEPING": "sidecar",
-    "EXPERIMENT_SUBJECT": "experiment", "MANAGER": "manager", "MGR_TOOL": "manager", "FORKLIFT": "manager",
-    "HELPER": "helper", "NO_NODE": "other",
-}
-# The ledger's seat roles (usage_db_sources' classification) → kind, for sessions without a row.
-SEAT_KINDS = {
-    "Conductor": "conductor", "implementer": "implementation", "step down implementer": "implementation",
-    "test author": "implementation", "findings auditor": "audit", "adjudicator": "audit",
-    "adjudicator / verdict": "audit", "piece checker": "audit", "focused auditor": "remediation",
-    "spec author": "spec", "series author": "spec", "strictness pass": "spec", "readiness reader": "spec",
-    "consolidator": "consolidation", "consolidation auditor": "consolidation", "prompt author": "authoring",
-    "pre-pass / base": "authoring", "pre-pass fork": "authoring", "test analyst": "sidecar",
-    "wall-clock optimizer": "sidecar", "fleet optimizer": "sidecar", "navigator": "sidecar",
-    "planner": "sidecar", "RECON": "sidecar", "prose worker": "prose", "helper": "helper", "Manager": "manager",
-    "fork / forklift": "manager", "allocator": "manager", "inbox agent": "manager",
-}
 
 
 def _meta(row) -> dict:
@@ -116,18 +94,10 @@ def component_named(title, kind) -> str | None:
 
 
 def kind_of(row_code, seat_role, title=None) -> tuple[str, str]:
-    """(kind, basis) of a session's own work from typed metadata only: its launch-stamp row family (``ROW_KINDS``,
-    with ``IMPL.repair_chain`` as remediation), else its seat role (``SEAT_KINDS``); role-less titles stay unknown."""
-    kind, basis = None, None
-    if isinstance(row_code, str) and row_code:
-        family = row_code.split(".", 1)[0].upper()
-        if row_code == "IMPL.repair_chain":
-            kind, basis = "remediation", "row"
-        elif family in ROW_KINDS:
-            kind, basis = ROW_KINDS[family], "row"
-    if kind is None and seat_role in SEAT_KINDS:
-        kind, basis = SEAT_KINDS[seat_role], "seat role"
-    return (kind, basis) if kind else ("unknown", "no row or seat role")
+    """(kind, basis) of a session's own work from typed metadata only: its launch-stamp row through
+    ``oc_stamp.work_kind`` (the sole ``config/stamp_rows.json`` registry; ``IMPL.repair_chain`` is remediation),
+    else its seat role through the same registry; role-less titles stay unknown."""
+    return oc_stamp.work_kind(row_code=row_code, seat_role=seat_role)
 
 
 def program_shape(program_kind, rows) -> tuple[str, int]:

@@ -90,6 +90,13 @@ cash caps; an unknown meter fails closed rather than closing unrelated families.
 on malformed active YAML; steady-state readers never call it. See
 [optimizer clock](opc-optimizer-clock.md) for accepted work and cadence.
 
+The allocator's seat kinds and blocks are registry projections, not local tables: `oc_allocator` resolves a ledger
+seat role's solver kind through `oc_stamp.allocator_seat_kind` (the legacy alias, then a row's `ledger_seat_role`
+reverse index, then the `row=` argument; `Manager` and `fork / forklift` stay unmapped, so neither enters a
+seat-rate band), and `rules.role_block` reads `oc_stamp.allocator_block` for the seven design blocks, audit positions
+included. Both read `config/stamp_rows.json` through `scripts/oc_stamp.py`, so a role's kind or block follows the
+registry rather than a code edit.
+
 ## Inputs and outputs
 
 | Component | Reads | Writes |
@@ -99,3 +106,4 @@ on malformed active YAML; steady-state readers never call it. See
 | `oc_allocator_statements` / `oc_allocator_compile` | statements, demand and ladders pages, agent files, `config/allocator-providers.json` | `settings.json`, `statements.json` (last good) |
 | `oc_seat_posture` | posture output, ladder page or compiled ladder cache, `Room.allocator` | the chosen agent; no closure cache |
 | `oc_allocator_loop` (when run) | statements, ledger, prices, Room execution | `alloc_*` through `Allocator`, planning `state.json`, journal, display mirrors |
+| `oc_stamp` (the role-code registry) | `config/stamp_rows.json` (standard-library `json`, stat-keyed live reload) | nothing: read-only projections for every consumer above |

@@ -11,6 +11,7 @@ import re
 import sqlite3
 import time
 
+import oc_stamp
 from oc_claude_usage import read_host
 from engine.meta.rules import is_manager_agent, session_of
 from oc_running import program_handle
@@ -265,68 +266,6 @@ def lane_display_name(owner: str) -> str:
     return " ".join(words) if words else key
 
 
-# Typed launch-stamp row codes → ledger seat role, when no explicit seat_role metadata is carried.
-ROW_SEAT_ROLES = {
-    "ANALYST.wallclock": "wall-clock optimizer",
-    "ANALYST.test_analyst": "test analyst",
-    "READER.navigator": "Navigator",
-    "READER.planner": "planner",
-    "PROSE.prose": "prose worker",
-    "PROSE.docs": "documentation maintainer",
-    "PREPASS.base": "pre-pass / base",
-    "PREPASS": "pre-pass / base",
-    "FORKLIFT": "fork / forklift",
-    "FORKLIFT.seed_launch": "fork / forklift",
-    "IMPL.primary": "implementer",
-    "IMPL.repair": "implementer",
-    "IMPL.repair_chain": "implementer",
-    "IMPL.step_up": "step up implementer",
-    "IMPL.acceptance_tests": "test author",
-    "SPEC_AUTHOR.write": "spec author",
-    "SPEC_AUTHOR.revise": "spec author",
-    "SPEC_AUTHOR": "spec author",
-    "PROMPT_AUTHOR": "prompt author",
-    "CONSOLIDATOR.report": "consolidator",
-    "CONSOLIDATOR": "consolidator",
-    "AUDIT_CONSOL.single": "consolidation auditor",
-    "AUDIT_CONSOL": "consolidation auditor",
-    "AUDIT_SPEC.strictness": "strictness pass",
-    "AUDIT_SPEC.readiness": "readiness reader",
-    "AUDIT_SPEC.single": "spec auditor",
-    "AUDIT_SPEC": "auditor",
-    "AUDIT_IMPL.piece_check": "piece checker",
-    "AUDIT_IMPL.closure": "closure auditor",
-    "AUDIT_IMPL.single": "whole unit auditor",
-    "AUDIT_IMPL": "auditor",
-    "AUDIT_REMED.focused": "focused auditor",
-    "AUDIT_REMED": "auditor",
-    "AUDIT_WAVE": "auditor",
-    "AUDIT_SPEC.findings": "findings auditor",
-    "AUDIT_IMPL.findings": "findings auditor",
-    "AUDIT_REMED.findings": "findings auditor",
-    "AUDIT_SPEC.adjudicator": "adjudicator",
-    "AUDIT_IMPL.adjudicator": "adjudicator",
-    "AUDIT_REMED.adjudicator": "adjudicator",
-    "RECON_FALLBACK": "RECON",
-}
-# Additional exact declared metadata.seat_role tokens beyond rules.ROLE_NAMES (never matched on titles).
-EXTRA_SEAT_ROLES = {
-    "pre pass": "pre-pass / base",
-    "pre-pass": "pre-pass / base",
-    "base": "pre-pass / base",
-    "adjudicator": "adjudicator / verdict",
-    "verdict": "adjudicator / verdict",
-    "verdict writer": "adjudicator / verdict",
-    "navigator": "Navigator",
-    "wall clock optimizer": "wall-clock optimizer",
-    "wallclock optimizer": "wall-clock optimizer",
-    "test analyst": "test analyst",
-    "planner": "planner",
-    "findings auditor": "findings auditor",
-    "prose worker": "prose worker",
-}
-
-
 def role(session, conductor=False, forked=False, forked_by=0, row=None):
     """One session's ledger role and the evidence for it, from typed metadata, launch stamp row and agent alone
     (never title words), first match wins.
@@ -374,10 +313,12 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
     if existing:
         return {"CONDUCTOR": "Conductor", "RECON": "RECON"}.get(existing, existing.lower()), "Stored seat role metadata"
     own = re.sub(r"[\s_-]+", " ", raw).strip().casefold()
-    if own in EXTRA_SEAT_ROLES:
-        return EXTRA_SEAT_ROLES[own], "Stored seat role metadata"
-    if row in ROW_SEAT_ROLES:
-        return ROW_SEAT_ROLES[row], "Launch row"
+    alias = oc_stamp.resolve_seat_role_alias(own)
+    if alias is not None:
+        return alias, "Stored seat role metadata"
+    ledger = oc_stamp.ledger_seat_role(row)
+    if ledger is not None:
+        return ledger, "Launch row"
     if is_manager_agent(session.get("agent"), md.get("kind")) and not md.get("quick"):
         return "Manager", "Stored Manager agent"
     owner_lane = birth_lane_owner(md.get("accounting_owner"))
@@ -396,7 +337,7 @@ def role(session, conductor=False, forked=False, forked_by=0, row=None):
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,opc-data-map,opc-usage-store,
 #   kind=ast,
-#   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; honor birth-stamped accounting_owner (and helper/subagent parent-lane inheritance) for non-program lanes ('lane:<owner>') with display names from config/standing_roles.toml without re-attributing past rows on registry edits. Pre-cutover standing base fork and Manager-job rows stay unchanged.,
+#   comment=Classify OpenCode Claude and additive native telemetry sessions through Meta's one ownership and role ladder; honor birth-stamped accounting_owner (and helper/subagent parent-lane inheritance) for non-program lanes ('lane:<owner>') with display names from config/standing_roles.toml without re-attributing past rows on registry edits. Pre-cutover standing base fork and Manager-job rows stay unchanged. The ledger seat role projects from the sole config/stamp_rows.json registry (launch-stamp rows and legacy seat-role aliases), never a second table.,
 # ]
 def classify_sessions(db, source, records, native_sessions=()):
     """Use one ownership and role classifier for existing sessions and normalized native telemetry."""
