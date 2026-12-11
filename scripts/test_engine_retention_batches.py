@@ -634,6 +634,7 @@ def test_meta_kinds_and_carriers_stepped_writes_reuse_one_snapshot_and_drop_map(
 
     monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: [])
     s, _ = wired()
+    meta_index.ensure(s.store)   # main's record kinds advance the listing counters, so the index schema exists in a real store
     # 620 AP-bearing nodes -> exceeds 500-row step on both inserts and carrier reconciliation
     nodes = [{"id": f"node-{i:04d}", "name": f"[ap:RK{i:04d}] Page {i}"} for i in range(620)]
     reads = []

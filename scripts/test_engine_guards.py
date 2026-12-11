@@ -1549,9 +1549,12 @@ def test_w2a_msg_and_strand_never_use_json_extract(tmp_path):
 
 
 def test_w2a_closed_outbox_owners_and_allowlist():
-    """§6.1: the mailbox and the Strand own their code, and ("strand", "msg") is W2-A's only cross-module pair."""
+    """§6.1: the mailbox and the Strand own their code, and the allowlist is exactly the seven declared pairs."""
     assert OWNERS["msg"] == "msg" and OWNERS["strand"] == "strand"
-    assert OUTBOX_WRITES == frozenset({("strand", "msg")})
+    assert OUTBOX_WRITES == frozenset({
+        ("strand", "msg"), ("desk", "msg"), ("msg", "desk"), ("seats", "msg"),
+        ("msg", "seats"), ("sb", "msg"), ("alloc", "msg"),
+    })
 
 
 @pytest.mark.parametrize("line", ["import engine.msg", "import engine.strand", "from engine import msg",
@@ -2007,9 +2010,28 @@ W2C_BASE_PIN_KNOWN_RED = {
         "transcription-pane/server.py opens SQLite where the engine's store lives",
         'transcription-pane/tests/test_app_cpu_hotspots.py names engine.sqlite3',
         'transcription-pane/tests/test_w1f2_room_programs_drain.py names engine.sqlite3',
+        # main's live W5-A marks / p0-3 listing delta (absent from the 27e744d4 base): test-side store fixtures only.
+        "test_claude_working_store.py opens SQLite where the engine's store lives",
+        "test_mem_app_notes.py opens SQLite where the engine's store lives",
+        "test_oc_history.py opens SQLite where the engine's store lives",
+        'test_oc_pins.py names engine.sqlite3',
+        "test_oc_seal.py opens SQLite where the engine's store lives",
+        "test_oc_seal_status.py opens SQLite where the engine's store lives",
+        'test_p0_3_listing_revision_and_followers.py names engine.sqlite3',
+        'test_w5a_mark_core.py names engine.sqlite3',
+        'test_w5a_migrate_parity.py names engine.sqlite3',
+        'transcription-pane/tests/_mark_store_fixture.py names engine.sqlite3',
+        'transcription-pane/tests/test_mark_document.py names engine.sqlite3',
+        'transcription-pane/tests/test_marks_legacy.py names engine.sqlite3',
+        'transcription-pane/tests/test_marks_route.py names engine.sqlite3',
+        'transcription-pane/tests/test_note_saves.py names engine.sqlite3',
+        'transcription-pane/tests/test_round_reads.py names engine.sqlite3',
+        'transcription-pane/tests/test_session_notes.py names engine.sqlite3',
+        'transcription-pane/tests/test_view_roots.py names engine.sqlite3',
     ),
     "meta_tables": (
         'engine/keeper.py names meta_sessions',
+        'engine/mark/migrate.py names meta_sessions',   # W5-A's legacy marks importer reads the index it migrates from
         'oc_steer.py names meta_records',
     ),
     "private_witnesses": (
