@@ -1339,7 +1339,7 @@ class ClaudeList:
     #   id=opc-programs@ClaudeList._fill,
     #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
     #   kind=ast,
-    #   comment=Room-owned Claude and Neon inventory refill validates the unfiltered head probe and both 20-row drains before changing publication, enriches through native selectors, then commits lifecycle placement and the backend coverage baseline; cold/established-Room-loss/reset refills run without any temporary revision side channel, established Room loss retains the prior list, and initial no-store start keeps legacy host fill.,
+    #   comment=Room-owned Claude and Neon inventory refill validates the unfiltered head probe and both DRAIN_PAGE drains plus running programs before changing publication, enriches through native selectors with explicit enrichment-error disclosure, then commits lifecycle placement and the backend coverage baseline; cold/established-Room-loss/reset refills run without any temporary revision side channel, established Room loss retains the prior list, and initial no-store start keeps legacy host fill.,
     # ]
     def _fill(self, touched, views, *, reset=False):
         """Validate complete Room inventory, initialize backend coverage, and enrich its members natively."""
@@ -1348,6 +1348,7 @@ class ClaudeList:
             room = pane_room.open_room()
             if room is None:
                 if self.room_store_id is not None:
+                    self._room_error = 'established Room store unavailable'
                     raise ReaderError(502, 'read-failure', 'established Room store unavailable')
             else:
                 store_id = pane_room.store_identity()
@@ -1360,23 +1361,43 @@ class ClaudeList:
                             and isinstance((probe.get('data') or {}).get('head'), int)
                             and not isinstance((probe.get('data') or {}).get('head'), bool))
                 try:
-                    cc_items, cc_ans = pane_room.drain_sessions(room, backend='claude', page_size=20)
+                    cc_items, cc_ans = pane_room.drain_sessions(
+                        room, backend='claude', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     cc_items, cc_ans = [], None
                 try:
-                    agy_items, agy_ans = pane_room.drain_sessions(room, backend='antigravity', page_size=20)
+                    agy_items, agy_ans = pane_room.drain_sessions(
+                        room, backend='antigravity', page_size=pane_room.DRAIN_PAGE)
                 except pane_room.ROOM_READ_ERRORS:
                     agy_items, agy_ans = [], None
                 if not (probe_ok and pane_room.drain_ok(cc_ans) and pane_room.drain_ok(agy_ans)):
+                    self._room_error = 'Room inventory drain failed'
                     raise ReaderError(502, 'read-failure', 'Room inventory drain failed')
+                self._room_error = None
+                try:
+                    prog_items, prog_ans = pane_room.drain_programs(room, running=True, page_size=200)
+                except pane_room.ROOM_READ_ERRORS as error:
+                    self._programs_error = _drain_reason(None, error, 'Room programs drain failed')
+                else:
+                    if (pane_room.drain_ok(prog_ans)
+                            and not (prog_ans.get('has_more') and prog_ans.get('next_cursor'))):
+                        self._running_program_cores = {
+                            core for item in prog_items if isinstance(item, dict)
+                            and (core := _program_core(item.get('program')))}
+                        self._programs_error = None
+                        self._room_observed_at = float(self.clock())
+                    else:
+                        self._programs_error = _drain_reason(prog_ans, None, 'Room programs drain failed')
 
                 self._state('filling')
                 host_by_id: dict[str, dict] = {}
+                enrichment_errors: list[str] = []
                 try:
                     for r in self._read('list', summary=True, role='Manager'):
                         if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                             host_by_id[r['execution_id']] = r
-                except ReaderError:
+                except ReaderError as error:
+                    enrichment_errors.append(f'native host enrichment failed: {error}')
                     self._host_error = None
                 covered = {'Manager'}
                 settings = self.facade.universe.settings
@@ -1393,7 +1414,8 @@ class ClaudeList:
                             if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
                                 host_by_id[r['execution_id']] = r
                         covered.add(view)
-                    except ReaderError:
+                    except ReaderError as error:
+                        enrichment_errors.append(f'native host enrichment failed: {error}')
                         self._host_error = None
                 if self._agy_enabled():
                     try:
@@ -1404,7 +1426,8 @@ class ClaudeList:
                                     norm = normalize_agy_record(r)
                                     if isinstance(norm.get('execution_id'), str):
                                         host_by_id[norm['execution_id']] = norm
-                    except ReaderError:
+                    except ReaderError as error:
+                        enrichment_errors.append(f'native host enrichment failed: {error}')
                         self._host_error = None
                     for item in agy_items:
                         sid = item.get('id')
@@ -1414,9 +1437,11 @@ class ClaudeList:
                             for norm in self._agy_select_one(sid):
                                 if isinstance(norm.get('execution_id'), str):
                                     host_by_id[norm['execution_id']] = norm
-                        except ReaderError:
+                        except ReaderError as error:
+                            enrichment_errors.append(f'native host enrichment failed: {error}')
                             self._host_error = None
                             break
+                self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
 
                 reset = reset or (self.room_store_id is not None and store_id != self.room_store_id)
                 if reset:
@@ -1638,7 +1663,7 @@ class ClaudeList:
                     for core in sorted(missing_cores):
                         try:
                             _, p_items, p_ans = pane_room.drain_program_sessions(
-                                room, f'[ap:{core}]', page_size=200, index_only=True)
+                                room, f'[ap:{core}]', page_size=pane_room.DRAIN_PAGE, index_only=True)
                         except pane_room.ROOM_READ_ERRORS as error:
                             raise ReaderError(502, 'read-failure',
                                               f'Room program membership drain failed for {core}') from error
@@ -2059,7 +2084,7 @@ class ClaudeList:
     #   id=opc-pane@ClaudeList.follow,
     #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
     #   kind=ast,
-    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus bounded backend coverage; canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
+    #   comment=Single list and card-map writer following paged Room changes narrowed by the canonical SESSION_EVENT_KINDS (filtered to EVENT_KINDS) plus bounded backend coverage; per-session events reconcile only their named session, program.changed refreshes running-program status via Room.programs(handles=...) without draining program sessions, structural program events (leg/tenure/conductor) apply drained p_items directly without per-session re-queries, and large session batches read via Room.sessions_by_id. Canonical projections reconcile from the follower's own Room inventory on every path that updates it, so a steady healthy lap runs zero per-session Room scans and no host fallback, while an injected reader keeps its unconditional projection refresh. A cold lap or a reset=True answer runs exactly ONE clean _fill, with no temporary revision side channel. Preserve unknown lifecycle recovery degraded native enrichment lookup health and idle evidence; publish projected rows membership and watched cards together.,
     # ]
     def follow(self):
         """Follow Room changes and coverage; recover held unknown lifecycle without events or a coverage transition."""
@@ -2100,7 +2125,8 @@ class ClaudeList:
                             self._enrichment_retry_at = now
                         force = refill
                         lap_feed = {}
-                        changed_sessions, changed_programs, removed_sessions = set(), set(), set()
+                        changed_sessions, changed_programs, changed_program_status, removed_sessions = (
+                            set(), set(), set(), set())
                         pending_cursor = self.room_cursor
                         reconcile_ok = True
                         reconcile_error = None
@@ -2129,12 +2155,18 @@ class ClaudeList:
                                 for ev in ans['items']:
                                     if not isinstance(ev, dict):
                                         continue
+                                    ev_kind = ev.get('kind')
                                     ev_sid = ev.get('session')
                                     if isinstance(ev_sid, str) and ev_sid.startswith(('cc-', 'agy-')):
                                         changed_sessions.add(ev_sid)
                                     ev_prog = ev.get('program')
                                     if isinstance(ev_prog, str) and ev_prog:
-                                        changed_programs.add(ev_prog)
+                                        if ev_kind == 'program.changed':
+                                            changed_program_status.add(ev_prog)
+                                        elif (ev_kind in ('leg.changed', 'conductor.seated', 'conductor.gone',
+                                                          'tenure.changed')
+                                              or not (isinstance(ev_sid, str) and ev_sid)):
+                                            changed_programs.add(ev_prog)
                                 next_cur = ans.get('next_cursor')
                                 next_int = None
                                 if next_cur is not None:
@@ -2191,6 +2223,39 @@ class ClaudeList:
                                         else:
                                             self._programs_error = _drain_reason(
                                                 prog_ans, None, 'Room programs drain failed')
+                                elif changed_program_status:
+                                    # program.changed updates materialized summary status (running vs idle/sealed)
+                                    # without altering meta_sessions; update running-program cores directly via
+                                    # indexed Room.programs(handles=...) instead of draining program sessions.
+                                    status_handles = sorted(changed_program_status)
+                                    for start in range(0, len(status_handles), 200):
+                                        chunk = status_handles[start:start + 200]
+                                        try:
+                                            prog_ans = room.programs(
+                                                handles=chunk, include_sealed=True, limit=max(len(chunk), 20))
+                                        except pane_room.ROOM_READ_ERRORS as error:
+                                            self._programs_error = _drain_reason(
+                                                None, error, 'Room programs read failed')
+                                            break
+                                        if pane_room.drain_ok(prog_ans):
+                                            found_progs = {
+                                                it.get('program'): it for it in (prog_ans.get('items') or ())
+                                                if isinstance(it, dict) and isinstance(it.get('program'), str)
+                                            }
+                                            for handle in chunk:
+                                                core = _program_core(handle)
+                                                if not core:
+                                                    continue
+                                                item = found_progs.get(handle)
+                                                if isinstance(item, dict) and item.get('status') == 'running':
+                                                    self._running_program_cores.add(core)
+                                                else:
+                                                    self._running_program_cores.discard(core)
+                                            self._programs_error = None
+                                        else:
+                                            self._programs_error = _drain_reason(
+                                                prog_ans, None, 'Room programs read failed')
+                                            break
                                 for sid, held in tuple(self.rows.items()):
                                     backend = 'antigravity' if is_agy_execution(sid) else 'claude'
                                     current = coverage.get(backend, 'unknown')
@@ -2205,10 +2270,45 @@ class ClaudeList:
                                             item.pop(stale_key, None)
                                         self._apply_room_place(sid, item)
                                         self._hold([self._merge_room_host(item, held)], touched)
+
+                                def _apply_room_item(sid, item):
+                                    backend = 'antigravity' if is_agy_execution(sid) else 'claude'
+                                    if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
+                                        item = {**item, 'state': 'unknown', 'phase': 'unknown'}
+                                        for stale_key in ('assessment', 'turn_live', 'settled',
+                                                          'process_kept'):
+                                            item.pop(stale_key, None)
+                                    self._apply_room_place(sid, item)
+                                    merged = self._merge_room_host(item, self.rows.get(sid))
+                                    self._hold([merged], touched)
+                                    if merged.get('role') == 'Manager':
+                                        self.manager_selection.add(sid)
+                                    else:
+                                        self.manager_selection.discard(sid)
+
+                                def _drop_room_item(sid):
+                                    self.rows.pop(sid, None)
+                                    self._room_items.pop(sid, None)
+                                    self.evidence.pop(sid, None)
+                                    self.observed.pop(sid, None)
+                                    self.signatures.pop(sid, None)
+                                    self.manager_ids.discard(sid)
+                                    self.manager_selection.discard(sid)
+                                    self.places.pop(sid, None)
+                                    self.one_rows.pop(sid, None)
+                                    with self.lookup_lock:
+                                        self.lookup_rows.pop(sid, None)
+                                    wanted_cards.discard(sid)
+                                    removed_sessions.add(sid)
+                                    if self.cards.pop(sid, None) is not None:
+                                        self._cards_dirty.add(sid)
+                                    touched.add(sid)
+
+                                prefetched_sessions: dict[str, dict] = {}
                                 for prog in sorted(changed_programs):
                                     try:
                                         p_data, p_items, p_ans = pane_room.drain_program_sessions(
-                                            room, prog, page_size=200, index_only=True)
+                                            room, prog, page_size=pane_room.DRAIN_PAGE, index_only=True)
                                     except pane_room.ROOM_READ_ERRORS as error:
                                         reconcile_ok = False
                                         reconcile_error = reconcile_error or (
@@ -2217,12 +2317,13 @@ class ClaudeList:
                                     if (pane_room.drain_ok(p_ans)
                                             and (p_ans.get('coverage') or {}).get('store') != 'silent'):
                                         canon_prog = (p_data or {}).get('program') or prog
-                                        seen_in_prog = {
-                                            it['id'] for it in p_items
-                                            if isinstance(it, dict) and isinstance(it.get('id'), str)
-                                            and it['id'].startswith(('cc-', 'agy-'))
-                                        }
-                                        changed_sessions.update(seen_in_prog)
+                                        seen_in_prog = set()
+                                        for it in p_items:
+                                            if (isinstance(it, dict) and isinstance(it.get('id'), str)
+                                                    and it['id'].startswith(('cc-', 'agy-'))):
+                                                sid_in_prog = it['id']
+                                                seen_in_prog.add(sid_in_prog)
+                                                prefetched_sessions[sid_in_prog] = it
                                         changed_sessions.update(
                                             k for k, r in self.rows.items()
                                             if r.get('program') == canon_prog and k not in seen_in_prog
@@ -2232,56 +2333,55 @@ class ClaudeList:
                                         reconcile_ok = False
                                         reconcile_error = reconcile_error or (
                                             f'Room program sessions read failed for {prog}')
-                                for sid in sorted(changed_sessions):
+                                # Apply full Room session items already returned by drain_program_sessions directly
+                                # instead of re-querying each member one by one via Room.session().
+                                for sid in sorted(prefetched_sessions):
+                                    _apply_room_item(sid, prefetched_sessions[sid])
+                                changed_sessions.difference_update(prefetched_sessions)
+
+                                remaining_sids = sorted(changed_sessions)
+                                if (len(remaining_sids) > 8 and bool(coverage)
+                                        and callable(getattr(room, 'sessions_by_id', None))):
                                     try:
-                                        res = room.session(sid, index_only=True)
+                                        batch_found = room.sessions_by_id(remaining_sids)
                                     except pane_room.ROOM_READ_ERRORS as error:
                                         reconcile_ok = False
                                         reconcile_error = reconcile_error or (
-                                            f'Room session read failed for {sid}: {error}')
-                                        continue
-                                    cov = (res.get('coverage')
-                                           if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
-                                    if isinstance(res, dict) and (
-                                            (res.get('error') or {}).get('code') == 'not_found'
-                                            or (cov.get('store') != 'silent' and cov.get('index') == 'not_indexed')):
-                                        self.rows.pop(sid, None)
-                                        self._room_items.pop(sid, None)
-                                        self.evidence.pop(sid, None)
-                                        self.observed.pop(sid, None)
-                                        self.signatures.pop(sid, None)
-                                        self.manager_ids.discard(sid)
-                                        self.manager_selection.discard(sid)
-                                        self.places.pop(sid, None)
-                                        self.one_rows.pop(sid, None)
-                                        with self.lookup_lock:
-                                            self.lookup_rows.pop(sid, None)
-                                        wanted_cards.discard(sid)
-                                        removed_sessions.add(sid)
-                                        if self.cards.pop(sid, None) is not None:
-                                            self._cards_dirty.add(sid)
-                                        touched.add(sid)
-                                    elif (isinstance(res, dict) and res.get('ok')
-                                          and cov.get('store') != 'silent'
-                                          and isinstance(res.get('data'), dict)
-                                          and isinstance(res['data'].get('id'), str)):
-                                        item = res['data']
-                                        backend = 'antigravity' if is_agy_execution(sid) else 'claude'
-                                        if coverage.get(backend, 'unknown') not in ('ok', 'stale'):
-                                            item = {**item, 'state': 'unknown', 'phase': 'unknown'}
-                                            for stale_key in ('assessment', 'turn_live', 'settled',
-                                                              'process_kept'):
-                                                item.pop(stale_key, None)
-                                        self._apply_room_place(sid, item)
-                                        merged = self._merge_room_host(item, self.rows.get(sid))
-                                        self._hold([merged], touched)
-                                        if merged.get('role') == 'Manager':
-                                            self.manager_selection.add(sid)
-                                        else:
-                                            self.manager_selection.discard(sid)
+                                            f'Room sessions batch read failed: {error}')
                                     else:
-                                        reconcile_ok = False
-                                        reconcile_error = reconcile_error or (f'Room session read failed for {sid}')
+                                        if not isinstance(batch_found, dict):
+                                            reconcile_ok = False
+                                            reconcile_error = reconcile_error or 'Room sessions batch read failed'
+                                        else:
+                                            for sid in remaining_sids:
+                                                item = batch_found.get(sid)
+                                                if isinstance(item, dict) and isinstance(item.get('id'), str):
+                                                    _apply_room_item(sid, item)
+                                                else:
+                                                    _drop_room_item(sid)
+                                else:
+                                    for sid in remaining_sids:
+                                        try:
+                                            res = room.session(sid, index_only=True)
+                                        except pane_room.ROOM_READ_ERRORS as error:
+                                            reconcile_ok = False
+                                            reconcile_error = reconcile_error or (
+                                                f'Room session read failed for {sid}: {error}')
+                                            continue
+                                        cov = (res.get('coverage')
+                                               if isinstance(res, dict) and isinstance(res.get('coverage'), dict) else {})
+                                        if isinstance(res, dict) and (
+                                                (res.get('error') or {}).get('code') == 'not_found'
+                                                or (cov.get('store') != 'silent' and cov.get('index') == 'not_indexed')):
+                                            _drop_room_item(sid)
+                                        elif (isinstance(res, dict) and res.get('ok')
+                                              and cov.get('store') != 'silent'
+                                              and isinstance(res.get('data'), dict)
+                                              and isinstance(res['data'].get('id'), str)):
+                                            _apply_room_item(sid, res['data'])
+                                        else:
+                                            reconcile_ok = False
+                                            reconcile_error = reconcile_error or (f'Room session read failed for {sid}')
                                 if not reconcile_ok and reconcile_error:
                                     # A failed changed-session reconcile holds the cursor back and names its concrete
                                     # reason for this lap's observation; the next clean lap clears it at the coverage read.

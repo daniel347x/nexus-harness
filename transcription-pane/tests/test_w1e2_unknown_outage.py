@@ -264,7 +264,9 @@ def test_failed_global_room_drain_with_complete_cache_retains_rows_unknown_set_a
     assert reader.programs(view="all")["status"] == "complete"
 
 
-def test_room_pagination_drains_beyond_200_sessions_and_program_members(room_app):
+def test_room_pagination_drains_beyond_200_sessions_and_program_members(room_app, monkeypatch):
+    # Pin DRAIN_PAGE to 200 so this test exercises multi-page continuation across 205 rows.
+    monkeypatch.setattr(pane_room, "DRAIN_PAGE", 200)
     rig = room_app
     rig.program()
     ids = [execution("opencode", 1000 + n) for n in range(205)]

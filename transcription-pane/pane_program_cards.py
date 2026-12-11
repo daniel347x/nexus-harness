@@ -184,8 +184,15 @@ def seal_block(owner, *, default_queue=None, default_scan=None):
     and the queue. Never a Workflowy read. Reuses cached projections when ledger, queue and scan marks stand."""
     queue = getattr(owner, 'seal_queue', None) or default_queue
     scan = getattr(owner, 'seal_scan', None) or default_scan
-    ledger_mark = _UNMARKED
-    q_mark = _queue_mark(queue)
+    room_seals = getattr(_builder_ctx, 'room_seals_witness', None)
+    if room_seals is not None:
+        ledger_mark = ('room', room_seals[0], room_seals[1])
+        q_mark = ('room', room_seals[0], room_seals[2]) if (
+            queue is None or getattr(type(queue), '__module__', None) == 'seal_queue'
+        ) else _queue_mark(queue)
+    else:
+        ledger_mark = _UNMARKED
+        q_mark = _queue_mark(queue)
     scan_as_of = _scan_as_of(scan)
     mark = (ledger_mark, q_mark, scan_as_of) if ledger_mark is not _UNMARKED and q_mark is not _UNMARKED else _UNMARKED
     if mark is not _UNMARKED:
@@ -596,7 +603,7 @@ def snapshot(cards, pins, evidence, *, pauses=None, seals=None, previous=None, p
 #   id=opc-pane@SnapshotBuilder,
 #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
 #   kind=ast,
-#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs calls and a changed program refreshes only its own handles. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
+#   comment=One builder joins change-marked local cards pins seals and canonical Room program projections including missing display names and kinds. The production program reader is one read-only pane_room follower driven by Room.changes(kinds=engine.room.PROGRAM_CARD_EVENT_KINDS): a cold start, a store_identity change or a retention reset performs one fast meta_program_summaries drain, while an idle lap makes zero Room.programs and zero seal-ledger/queue SQLite reads (prog.sealed, prog.reopened, prog.seal_request_changed and prog.record_changed/prog.wait_changed advance their Room-event witnesses) and a changed program refreshes only its own handles. Publish one immutable revision for every tab; canonical pause and lifecycle never come from private tables and unchanged inputs retain quiet-grace memoization and request-thread separation. Room's prog_migration_pending envelope raises ProgNotMigrated (never an empty program cache).,
 # ]
 class SnapshotBuilder:
     """The sole snapshot writer; HTTP readers take a pointer and copy at most 100 cores."""
@@ -621,17 +628,22 @@ class SnapshotBuilder:
         self._pins_mark, self._pins_cache = _UNMARKED, None
         self._rows_mark, self._cores_cache = _UNMARKED, None
         self._ledger_mark, self._ledger_cache = _UNMARKED, None
+        self._default_ledger = _is_default_fn(getattr(evidence, 'ledger', None), 'oc_seal_ledger', 'read')
         self._programs_cache = None
         self._seals_token, self._seals_norm_cache = None, None
         self._pauses_cache = None
         self._pauses_cores = None
         # The read-only Room follower behind the production program reader: its store identity,
-        # event cursor and generation, plus the seal-queue events it consumed (builder thread only).
+        # event cursor and generation, plus the prog.* events it consumed (builder thread only).
         self._room, self._room_store_id = None, None
         self._room_cursor = None
+        self._room_events_ready = False
         self._room_generation = 0
         self._room_generation_seen = 0
         self._seal_queue_events_seen = 0
+        self._seal_ledger_events_seen = 0
+        self._card_record_events_seen = 0
+        self._card_record_events_built = 0
 
     def _reset_room(self):
         """Close any cached Room and forget its identity, event cursor and program answer."""
@@ -639,6 +651,7 @@ class SnapshotBuilder:
         self._room = None
         self._room_store_id = None
         self._room_cursor = None
+        self._room_events_ready = False
         self._programs_cache = None
 
     def _fail_room(self):
@@ -716,7 +729,11 @@ class SnapshotBuilder:
                     return self._fail_room()
                 self._programs_cache = {core: _freeze(value) for core, value in raw.items()}
                 self._room_cursor = int(head_ans['data']['head'])
+                self._room_events_ready = True
                 self._room_generation += 1
+                self._seal_queue_events_seen += 1
+                self._seal_ledger_events_seen += 1
+                self._card_record_events_seen += 1
                 return MappingProxyType(self._programs_cache)
             changed_handles: set[str] = set()
             while True:
@@ -730,7 +747,11 @@ class SnapshotBuilder:
                         return self._fail_room()
                     self._programs_cache = {core: _freeze(value) for core, value in raw.items()}
                     self._room_cursor = int(data['head'])
+                    self._room_events_ready = True
                     self._room_generation += 1
+                    self._seal_queue_events_seen += 1
+                    self._seal_ledger_events_seen += 1
+                    self._card_record_events_seen += 1
                     return MappingProxyType(self._programs_cache)
                 events = ev_ans.get('items') or ()
                 for event in events:
@@ -739,14 +760,20 @@ class SnapshotBuilder:
                     program = event.get('program')
                     if isinstance(program, str) and program:
                         changed_handles.add(program)
-                    if event.get('kind') == 'prog.seal_request_changed':
+                    ev_kind = event.get('kind')
+                    if ev_kind == 'prog.seal_request_changed':
                         self._seal_queue_events_seen += 1
+                    elif ev_kind in ('prog.sealed', 'prog.reopened'):
+                        self._seal_ledger_events_seen += 1
+                    elif ev_kind in ('prog.record_changed', 'prog.wait_changed'):
+                        self._card_record_events_seen += 1
                 if ev_ans.get('has_more'):
                     nxt = ev_ans.get('next_cursor')
                     self._room_cursor = int(nxt if nxt is not None else events[-1]['id'])
                 else:
                     self._room_cursor = int(data['head'])
                     break
+            self._room_events_ready = True
             if not changed_handles:
                 return MappingProxyType(self._programs_cache)
             updated = dict(self._programs_cache)
@@ -781,7 +808,7 @@ class SnapshotBuilder:
         rows_mark = _evidence_rows_mark(self.evidence)
         ledger_mark = _ledger_mark(self.evidence)
         custom_programs = self.programs is not None and self.programs is not _DEFAULT_ROOM_PROGRAMS
-        seal_events_before = self._seal_queue_events_seen
+        seal_events_before = (self._seal_queue_events_seen, self._seal_ledger_events_seen)
         programs_now = self._programs()
         if custom_programs:
             programs_dirty = (programs_now is not None
@@ -789,14 +816,22 @@ class SnapshotBuilder:
         else:
             programs_dirty = (programs_now is not None
                               and (not self._built_once or self._room_generation != self._room_generation_seen))
-        seals_forced = self._seal_queue_events_seen != seal_events_before
+        seals_forced = (self._seal_queue_events_seen, self._seal_ledger_events_seen) != seal_events_before
+        if not custom_programs and self._room_events_ready and self._default_ledger:
+            ledger_mark = ('room', self._room_store_id, self._seal_ledger_events_seen)
 
-        cards_dirty = (not self._built_once or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
+        cards_dirty = (not self._built_once
+                       or self._card_record_events_seen != self._card_record_events_built
+                       or cards_mark is _UNMARKED or cards_mark != self._cards_mark)
         pins_dirty = (not self._built_once or pins_mark is _UNMARKED or pins_mark != self._pins_mark)
         rows_dirty = (not self._built_once or rows_mark is _UNMARKED or not _same_rows_mark(rows_mark, self._rows_mark))
         ledger_dirty = (not self._built_once or ledger_mark is _UNMARKED or ledger_mark != self._ledger_mark)
 
         _builder_ctx.active = True
+        _builder_ctx.room_seals_witness = (
+            (self._room_store_id, self._seal_ledger_events_seen, self._seal_queue_events_seen)
+            if (not custom_programs and self._room_events_ready) else None
+        )
         try:
             seals_raw = self.seals() if self.seals else None
             if isinstance(seals_raw, dict) and seals_raw.get('_cached_seals'):
@@ -834,6 +869,7 @@ class SnapshotBuilder:
                 raw_cards = self.cards.all()
                 self._cards_cache = {k: _freeze(v) for k, v in raw_cards.items()}
                 self._cards_mark = cards_mark
+                self._card_record_events_built = self._card_record_events_seen
             if pins_dirty:
                 raw_pins = self.pins.all()
                 self._pins_cache = {k: _freeze(v) for k, v in raw_pins.items()}
@@ -874,6 +910,7 @@ class SnapshotBuilder:
                              _seals_norm=self._seals_norm_cache)
         finally:
             _builder_ctx.active = False
+            _builder_ctx.room_seals_witness = None
 
         self._built_once = True
         changed = previous is None or any(
