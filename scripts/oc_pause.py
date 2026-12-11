@@ -348,6 +348,7 @@ def pause_words(pause: dict | None, status: str | None = None) -> str:
 async def act(args, reply: PauseReply) -> int:
     """⏸ Pause or ▶ Unpause, with the program's lock held: §6.3's preconditions, the no-op, then the SQLite-first
     commit and the guarded one-way Workflowy mirror (``FM-3``: a mirror failure is a warning, never a rollback)."""
+    from engine.meta import islands
     from engine.prog.store import ProgRecords, pause_source_sha256
     from engine.store import Store
 
@@ -420,7 +421,6 @@ async def act(args, reply: PauseReply) -> int:
                     reply.note(f"on Dan's word recorded at {args.ref} (an unpause's ref is reported here, not stored: "
                                "the block holds no field for it)")
             if args.dry_run:
-                from engine.meta import islands
                 reply.say("-" * 96 + "\n" + islands.render_program_pause(body) + "\n" + "-" * 96)
                 reply.note(f"would {'edit the program_pause block in place' if mapping_span(root['note']) else 'append the program_pause block'}"
                            f" in {program}'s root note")
@@ -437,12 +437,22 @@ async def act(args, reply: PauseReply) -> int:
             else:
                 saved = prog.clear_pause(program, by="Dan", via=args.via, unpaused_at=now,
                                          expected_version=existing.version if existing is not None else None)
-            # Guarded one-way Workflowy mirror, strictly AFTER the commit and still under the lock.
-            mirror = await write_block(wf, reply, core, root["note"], saved.body)
-            if mirror.get("warning"):
-                reply.warn(f"SQLite pause committed; Workflowy mirror: {mirror['warning']}")
-            elif mirror.get("state") in ("written", "unchanged"):
-                prog.set_mirror_digest(program, "pause", mirror["target_sha256"])
+            # Guarded one-way Workflowy mirror, strictly AFTER the commit and still under the lock: a live block
+            # that diverged from the last mirrored digest (and is not absent) is preserved with a warning, never
+            # blindly overwritten (Tower B2), while the committed SQLite truth stands.
+            last_sha = ProgRecords.mirror_digest(store, program, "pause")
+            absent_sha = pause_source_sha256("")
+            target_sha = pause_source_sha256(islands.render_program_pause(saved.body))
+            if (verified_at is not None and live_sha != target_sha and live_sha != absent_sha
+                    and (last_sha is None or live_sha != last_sha)):
+                reply.warn("MirrorDriftConflict: Workflowy program_pause diverged from the last mirrored digest; "
+                           "SQLite truth kept and the Workflowy witness preserved")
+            else:
+                mirror = await write_block(wf, reply, core, root["note"], saved.body)
+                if mirror.get("warning"):
+                    reply.warn(f"SQLite pause committed; Workflowy mirror: {mirror['warning']}")
+                elif mirror.get("state") in ("written", "unchanged"):
+                    prog.set_mirror_digest(program, "pause", mirror["target_sha256"])
             reply.data["pause"] = rules.pause_now(saved.body, now=now)
             after = await answer_after(program, reply)
             if after is not None:
